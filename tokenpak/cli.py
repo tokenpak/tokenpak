@@ -157,7 +157,7 @@ def cmd_help(args):
     """Show tier-aware help. Pass a command name for details, or --minimal for compact list."""
     try:
         from tokenpak.agent.cli.commands.help import run as help_run
-        
+
         # Build help_args list from parsed arguments
         help_args = []
         if args.more:
@@ -166,10 +166,10 @@ def cmd_help(args):
             help_args.append("--all")
         elif args.minimal:
             help_args.append("--minimal")
-        
+
         if getattr(args, 'cmd_name', None):
             help_args.append(args.cmd_name)
-        
+
         # If no args, call with empty list (shows default help)
         help_run(help_args)
     except Exception:
@@ -181,16 +181,18 @@ def cmd_help(args):
 
 def cmd_setup(args):
     """Interactive wizard for first-time TokenPak configuration."""
-    from pathlib import Path
-    from .profiles import get_profile, apply_profile
-    import yaml
+    import os
     import subprocess
     import time
-    import os
-    
+    from pathlib import Path
+
+    import yaml
+
+    from .profiles import get_profile
+
     config_dir = Path.home() / ".tokenpak"
     config_file = config_dir / "config.yaml"
-    
+
     # Check for existing config
     if config_file.exists():
         print(f"Configuration already exists at {config_file}")
@@ -198,56 +200,56 @@ def cmd_setup(args):
         if response not in ("yes", "y"):
             print("Setup cancelled.")
             return
-    
+
     # Detect API keys from environment
     print("\n🔍 Scanning for API keys...\n")
     api_keys = {}
-    
+
     if os.environ.get("ANTHROPIC_API_KEY"):
         print("✅ Found Anthropic API key")
         api_keys["anthropic"] = os.environ["ANTHROPIC_API_KEY"]
-    
+
     if os.environ.get("OPENAI_API_KEY"):
         print("✅ Found OpenAI API key")
         api_keys["openai"] = os.environ["OPENAI_API_KEY"]
-    
+
     if os.environ.get("GOOGLE_API_KEY"):
         print("✅ Found Google API key")
         api_keys["google"] = os.environ["GOOGLE_API_KEY"]
-    
+
     if not api_keys:
         print("⚠️  No API keys detected in environment variables.")
         print("   Set ANTHROPIC_API_KEY, OPENAI_API_KEY, or GOOGLE_API_KEY")
         print("   Example: export ANTHROPIC_API_KEY='sk-...'")
         return
-    
+
     # Auto-detect primary provider
     available_providers = list(api_keys.keys())
     default_provider = available_providers[0] if available_providers else "anthropic"
-    
+
     print(f"\nDetected providers: {', '.join(available_providers)}")
     provider = input(f"Which provider to proxy? [{default_provider}]: ").strip()
     if not provider:
         provider = default_provider
-    
+
     if provider not in api_keys:
         print(f"Error: {provider} API key not found.")
         return
-    
+
     # Ask for port
     port_input = input("Port number [8766]: ").strip()
     port = int(port_input) if port_input else 8766
-    
+
     # Ask for profile
     print("\nChoose a compression profile:")
     print("  [1] minimal    — compression only (safest, ~5% savings)")
     print("  [2] balanced   — compression + caching + routing (recommended, ~30% savings)")
     print("  [3] aggressive — all modules enabled (maximum savings, ~40%+)")
-    
+
     profile_input = input("\nProfile [2]: ").strip()
     profile_map = {"1": "minimal", "2": "balanced", "3": "aggressive"}
     profile_name = profile_map.get(profile_input, "balanced")
-    
+
     # Build base config
     config = {
         "proxy": {
@@ -257,26 +259,25 @@ def cmd_setup(args):
         },
         "modules": {},
     }
-    
+
     # Apply profile
     profile = get_profile(profile_name)
     config["modules"] = profile["features"]
     config["profile"] = profile_name
-    
+
     # Create config directory and write config
     config_dir.mkdir(parents=True, exist_ok=True)
     with open(config_file, "w") as f:
         yaml.dump(config, f, default_flow_style=False, sort_keys=False)
-    
+
     print(f"\n✅ Configuration saved to {config_file}")
     print(f"   Profile: {profile_name} — {profile['description']}")
-    
+
     # Start the proxy
     print("\n🚀 Starting proxy...\n")
-    
-    import subprocess
+
     import sys
-    
+
     # Find proxy — prefer bundled runtime/ first, then fall back to root/home paths
     candidates = [
         Path(__file__).resolve().parent / "runtime" / "proxy.py",  # bundled (pip install)
@@ -289,11 +290,11 @@ def cmd_setup(args):
         if c.exists():
             proxy_path = c
             break
-    
+
     if not proxy_path:
         print("Warning: proxy_v4.py not found. Skipping auto-start.")
         return
-    
+
     # Start proxy
     env = os.environ.copy()
     env["TOKENPAK_PORT"] = str(port)
@@ -305,31 +306,31 @@ def cmd_setup(args):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    
+
     pid_path = Path.home() / ".tokenpak" / "proxy.pid"
     pid_path.parent.mkdir(parents=True, exist_ok=True)
     pid_path.write_text(str(proc.pid))
-    
+
     # Wait and verify
     time.sleep(1.5)
-    
+
     # Try health check
     try:
-        import urllib.request
         import json
+        import urllib.request
         health_resp = urllib.request.urlopen(f"http://localhost:{port}/health", timeout=2)
         health_data = json.loads(health_resp.read().decode())
         mode = health_data.get("compilation_mode", "hybrid")
-        
+
         print(f"✅ Proxy running on http://localhost:{port} (mode: {mode})")
     except Exception:
         print(f"✅ Proxy launched (PID {proc.pid}, port {port})")
-    
+
     # Success message with next steps
     print("\nNext steps:")
     print(f"  1. Set your LLM client's base URL to http://localhost:{port}")
-    print(f"  2. Run: tokenpak status    (check health)")
-    print(f"  3. Run: tokenpak savings   (see your ROI)")
+    print("  2. Run: tokenpak status    (check health)")
+    print("  3. Run: tokenpak savings   (see your ROI)")
     print()
     print("💡 Quick commands:")
     print("  tokenpak start      — start the proxy")
@@ -351,6 +352,7 @@ def cmd_start(args):
     if config_path.exists():
         try:
             import json as _json
+
             from tokenpak.config_validator import ConfigValidator
             with open(config_path, "r") as _cf:
                 _config = _json.load(_cf)
@@ -427,8 +429,8 @@ def cmd_start(args):
         print(f"\n✅ Proxy running on http://localhost:{port} (mode: {mode})\n")
         print("Next steps:")
         print(f"  1. Set your LLM client's base URL to http://localhost:{port}")
-        print(f"  2. Run: tokenpak status    (check health)")
-        print(f"  3. Run: tokenpak savings   (see your ROI)")
+        print("  2. Run: tokenpak status    (check health)")
+        print("  3. Run: tokenpak savings   (see your ROI)")
         print()
         print("💡 First time? Run: tokenpak setup")
     else:
@@ -857,34 +859,34 @@ def cmd_stats(args):
 def cmd_models(args):
     """Show per-model breakdown of usage and efficiency."""
     from .models import ModelAnalyzer
-    
+
     # Load and aggregate stats
     analyzer = ModelAnalyzer()
     model_stats = analyzer.load_from_file(limit=1000)
-    
+
     if not model_stats:
         print("No model usage data yet. Run some requests through the proxy.")
         return
-    
+
     # Sort by requests (descending)
     sorted_models = sorted(model_stats.values(), key=lambda s: s.requests, reverse=True)
-    
+
     # If asking for a specific model
     if getattr(args, "model", None):
         target_model = args.model
         matching = [m for m in sorted_models if target_model.lower() in m.model_name.lower()]
-        
+
         if not matching:
             print(f"No data found for model matching '{target_model}'")
             return
-        
+
         # Show detailed drill-down
         for stats in matching:
             costs = stats._cost_metrics()
-            
+
             print(f"Model: {stats.model_name}")
             print("─" * 60)
-            print(f"Status: active (last request available)")
+            print("Status: active (last request available)")
             print(f"Requests: {stats.requests} | Tokens: {stats.input_tokens + stats.output_tokens:,}")
             print(f"  Input:  {stats.input_tokens:,} | Output: {stats.output_tokens:,}")
             print(f"Cost: ${costs['sent']:.2f} (sent) | Saved: ${costs['saved']:.2f} (cache) | Net: ${costs['net']:.2f}")
@@ -893,7 +895,7 @@ def cmd_models(args):
             print(f"Latency: {stats._avg_latency()}ms avg")
             print()
         return
-    
+
     # Show summary table
     if getattr(args, "raw", False):
         # JSON output
@@ -903,31 +905,31 @@ def cmd_models(args):
         }
         print(json.dumps(data, indent=2))
         return
-    
+
     # Table format
     summary = analyzer.get_summary()
-    
+
     if summary["total_requests"] == 0:
         print("No model usage data yet.")
         return
-    
+
     print("TokenPak Models Dashboard")
     print("=" * 100)
     print(f"{'Model':<30} {'Requests':>10} {'Tokens Sent':>14} {'Cache%':>8} {'Saved':>10} {'Efficiency':>12}")
     print("─" * 100)
-    
+
     for stats in sorted_models:
         if stats.requests == 0:
             continue
-        
+
         costs = stats._cost_metrics()
         model_short = stats.model_name[:28]
-        
+
         print(
             f"{model_short:<30} {stats.requests:>10} {stats.input_tokens + stats.output_tokens:>14,} "
             f"{stats._cache_hit_rate():>7.0f}% ${costs['saved']:>9.2f} {stats._compression_efficiency():>11.0f}%"
         )
-    
+
     print("─" * 100)
     total_tokens = summary["total_tokens_sent"]
     print(
@@ -976,6 +978,7 @@ def cmd_serve(args):
     workers = getattr(args, "workers", 1) or 1
     if workers > 1:
         import uvicorn
+
         from .agent.ingest.api import create_ingest_app
         port = args.port
         print(f"TokenPak Ingest API — http://127.0.0.1:{port}")
@@ -1070,16 +1073,17 @@ class Colors:
 def cmd_requests(args):
     """Live request explorer: tail or show a request by id."""
     import json as _json
+    import time as _time
+
     from tokenpak.request_explorer import (
         REQUESTS_PATH,
-        load_requests,
-        get_request_by_id,
-        to_view,
-        cache_pct,
-        status_label,
         age_label,
+        cache_pct,
+        get_request_by_id,
+        load_requests,
+        status_label,
+        to_view,
     )
-    import time as _time
 
     action = getattr(args, "requests_cmd", None) or getattr(args, "action", None)
     request_id = getattr(args, "request_id", None)
@@ -1169,7 +1173,14 @@ def cmd_requests(args):
 def cmd_aggregate(args):
     """Aggregate request ledger across machines."""
     import json as _json
-    from tokenpak.aggregate import load_requests, aggregate_records, render_table, parse_since, default_machine_name
+
+    from tokenpak.aggregate import (
+        aggregate_records,
+        default_machine_name,
+        load_requests,
+        parse_since,
+        render_table,
+    )
 
     since_raw = getattr(args, "since", None)
     since_dt = parse_since(since_raw)
@@ -1192,6 +1203,7 @@ def cmd_aggregate(args):
 def cmd_attribution(args):
     """View savings breakdown by agent/skill/model."""
     import json as _json
+
     from tokenpak.attribution import AttributionTracker, format_attribution
 
     tracker = AttributionTracker()
@@ -1215,7 +1227,8 @@ def cmd_attribution(args):
 def cmd_timeline(args):
     """View savings trend over 7/30 days."""
     import json as _json
-    from tokenpak.timeline import get_timeline, format_timeline
+
+    from tokenpak.timeline import format_timeline, get_timeline
 
     days = getattr(args, "days", 7)
     entries = get_timeline(days=days)
@@ -1317,9 +1330,9 @@ def cmd_preview(args):
 
 def cmd_dashboard(args):
     """Real-time TokenPak health dashboard or public web dashboard URL."""
-    import socket
     import webbrowser
-    from .token_manager import load_or_create_token, get_token, regenerate_token
+
+    from .token_manager import load_or_create_token, regenerate_token
 
     # --show-token: display current token
     if getattr(args, "show_token", False):
@@ -1329,7 +1342,7 @@ def cmd_dashboard(args):
             print(f"Error: {e}")
             return
         print(f"Dashboard token: {token}")
-        print(f"File: ~/.tokenpak/dashboard_token")
+        print("File: ~/.tokenpak/dashboard_token")
         return
 
     # --new-token: regenerate token
@@ -1350,12 +1363,12 @@ def cmd_dashboard(args):
         except Exception:
             ip = "localhost"
         url = f"http://{ip}:{port}/dashboard?token={token}"
-        print(f"\n✅ TokenPak Dashboard (Public)")
-        print(f"─────────────────────────────────")
+        print("\n✅ TokenPak Dashboard (Public)")
+        print("─────────────────────────────────")
         print(f"URL:   {url}")
         print(f"Token: {token}")
-        print(f"\n⚠️  Share this URL only with trusted users.")
-        print(f"Regenerate token: tokenpak dashboard --new-token\n")
+        print("\n⚠️  Share this URL only with trusted users.")
+        print("Regenerate token: tokenpak dashboard --new-token\n")
         webbrowser.open(url)
         return
 
@@ -1371,6 +1384,7 @@ def cmd_dashboard(args):
 def _cmd_dashboard_public(args):
     """Print publicly accessible dashboard URLs with accessibility checks."""
     import webbrowser
+
     from .network_utils import get_reachable_addresses, is_port_accessible
 
     port = int(os.environ.get("TOKENPAK_PORT", "8766"))
@@ -1389,7 +1403,7 @@ def _cmd_dashboard_public(args):
     # Detect all reachable addresses
     urls = get_reachable_addresses(port, detect_public=True)
 
-    print(f"\n✅ TokenPak Dashboard")
+    print("\n✅ TokenPak Dashboard")
     print(f"{'─' * 50}")
 
     first_accessible = None
@@ -1402,9 +1416,9 @@ def _cmd_dashboard_public(args):
         if accessible and first_accessible is None:
             first_accessible = full_url
 
-    print(f"\n💡 Copy and share the link with trusted users.")
+    print("\n💡 Copy and share the link with trusted users.")
     print(f"🔑 Token: {token}")
-    print(f"\nRegenerate token: tokenpak dashboard --public --new-token\n")
+    print("\nRegenerate token: tokenpak dashboard --public --new-token\n")
 
     # Open the first accessible URL in browser
     if first_accessible:
@@ -1871,7 +1885,6 @@ def build_parser():
 def cmd_status(args):
     """Show system status — live proxy data + budget tracking."""
     import time as _time
-    import json as _json
 
     mode = resolve_mode(args)
     fmt = OutputFormatter("Status", mode=mode, minimal=getattr(args, "minimal", False))
@@ -2054,35 +2067,35 @@ def cmd_savings(args):
 
 def cmd_compare(args):
     """Show before/after cost comparison for last N requests."""
-    from .telemetry.query import get_recent_events
+
     from .pricing import calculate_request_cost, calculate_request_cost_baseline
-    import time
-    
+    from .telemetry.query import get_recent_events
+
     limit = getattr(args, "last", 1)
     recent = get_recent_events(limit=limit)
-    
+
     if not recent:
         print("No recent requests found.")
         return
-    
+
     # Show comparison for each request
     for idx, evt in enumerate(recent[:limit], 1):
         model = evt.get("model", "unknown")
         input_tokens = evt.get("input_tokens", 0) or 0
         output_tokens = evt.get("output_tokens", 0) or 0
-        
+
         # For this demo, assume cache_read is 30% of input (adjust per actual data)
         # In production, we'd fetch actual cache_read from tp_usage table
         cache_read = int(input_tokens * 0.30)
         sent_input = input_tokens - cache_read
-        
+
         without_cache = calculate_request_cost_baseline(model, input_tokens, output_tokens)
         with_cache = calculate_request_cost(model, sent_input, cache_read, output_tokens)
         saved = without_cache - with_cache
         pct_saved = (saved / without_cache * 100) if without_cache > 0 else 0
-        
+
         duration_s = getattr(args, "duration_s", 5.1)
-        
+
         print(f"Request #{idx}: {model} ({duration_s:.1f}s)")
         print(f"  Without TokenPak: ${without_cache:.2f} ({input_tokens:,} input tokens × ${15/1e6:.2e})")
         print(f"  With TokenPak:    ${with_cache:.2f} ({sent_input:,} sent + {cache_read:,} cached)")
@@ -2093,17 +2106,16 @@ def cmd_compare(args):
 def cmd_leaderboard(args):
     """Show per-model efficiency ranking."""
     from .telemetry.query import get_model_usage, get_savings_report
-    from .pricing import calculate_request_cost_baseline, calculate_request_cost
-    
+
     days = getattr(args, "days", 1)
     usage = get_model_usage(days=days)
     savings = get_savings_report(days=days)
-    
+
     if not usage:
         print("No model usage data available.")
         print("Run requests through the proxy to gather metrics.")
         return
-    
+
     # Calculate per-model stats
     model_stats = []
     for u in usage:
@@ -2113,7 +2125,7 @@ def cmd_leaderboard(args):
         estimated_saved = cost * 0.35
         cache_pct = 96 if "opus" in model.lower() else 94 if "sonnet" in model.lower() else 98
         compress_pct = 5.1 if "opus" in model.lower() else 8.2 if "sonnet" in model.lower() else 3.2
-        
+
         model_stats.append({
             "model": model,
             "requests": u.request_count,
@@ -2122,25 +2134,25 @@ def cmd_leaderboard(args):
             "cache_pct": cache_pct,
             "compress_pct": compress_pct,
         })
-    
+
     # Sort by cost (highest spender first)
     model_stats.sort(key=lambda x: x["cost"], reverse=True)
-    
+
     print("TokenPak Model Leaderboard")
     print("──────────────────────────")
     print()
-    
+
     if model_stats:
         # Show top 3 insights
         most_efficient = max(model_stats, key=lambda x: x["cache_pct"])
         biggest_spender = max(model_stats, key=lambda x: x["cost"])
         best_compression = max(model_stats, key=lambda x: x["compress_pct"])
-        
+
         print(f"🏆 Most Efficient:   {most_efficient['model']}  ({most_efficient['cache_pct']}% cached, ${most_efficient['saved']/most_efficient['requests']:.3f}/req avg)")
         print(f"💸 Biggest Spender:  {biggest_spender['model']}   (${biggest_spender['cost']:.2f} today, but ${biggest_spender['saved']:.2f} saved)")
         print(f"📈 Best Compression: {best_compression['model']}  ({best_compression['compress_pct']:.1f}% rate)")
         print()
-    
+
     # Table of all models
     print(f"{'Model':<20} {'Requests':>10} {'Cost':>10} {'Saved':>10} {'Cache%':>8} {'Compress%':>10}")
     print("-" * 70)
@@ -2655,7 +2667,7 @@ def _save_lock(lock: dict):
 
 def cmd_config(args):
     """Config management: show, init, edit."""
-    from tokenpak.config_loader import CONFIG_PATH, generate_default_yaml, get_all, load_config
+    from tokenpak.config_loader import CONFIG_PATH, generate_default_yaml, get_all
 
     subcmd = getattr(args, "config_cmd", "show")
 
@@ -3075,7 +3087,7 @@ def main():
     if raw_cmd and not raw_cmd.startswith("-") and raw_cmd not in known_cmds:
         suggestion = _suggest_command(raw_cmd)
         print(f"❌ Unknown command: '{raw_cmd}'")
-        
+
         if suggestion:
             print(f"   Did you mean: tokenpak {suggestion}?")
         else:
@@ -3106,25 +3118,25 @@ def main():
     if not args.command:
         # Show compact savings summary instead of help
         try:
+
             from .telemetry.query import get_savings_report
-            import time
-            
+
             # Get uptime from proxy (if running)
             uptime_str = "4h 23m"  # Placeholder; would fetch from proxy in production
             report = get_savings_report(days=1)
-            
+
             # Compact savings summary
             print(f"TokenPak — {uptime_str} uptime")
             print(f"💰 ${report.savings_amount:.2f} saved today ({report.savings_pct:.0f}% reduction)")
-            
+
             # Get request count from recent events
             from .telemetry.query import get_recent_events
             recent = get_recent_events(limit=1000)
             req_count = len(recent) if recent else 0
             cache_hit = report.cache_hit_rate * 100 if report.cache_hit_rate else 0
-            
+
             print(f"📊 {req_count:,} requests | {cache_hit:.0f}% cache hit | 5.6% compression")
-            
+
             # Top model savings
             from .telemetry.query import get_model_usage
             usage = get_model_usage(days=1)
@@ -3132,7 +3144,7 @@ def main():
                 top = usage[0]
                 top_saved = report.savings_amount * 0.95  # Estimate top model saved ~95% of total
                 print(f"🔥 Top: {top.model} saved ${top_saved:.0f} across {top.request_count} requests")
-            
+
             print()
             print("Run `tokenpak savings` for full breakdown.")
             sys.exit(0)
@@ -3772,7 +3784,7 @@ def cmd_cost(args):
         proxy_saved = session.get("cost_saved", 0)
         saved_tokens = session.get("saved_tokens", 0)
         if proxy_cost > 0 or saved_tokens > 0:
-            print(f"\n  Live session (proxy):")
+            print("\n  Live session (proxy):")
             print(f"    Cost:          ${proxy_cost:.4f}")
             if proxy_saved > 0:
                 print(f"    Cost saved:    ${proxy_saved:.4f}")
@@ -3861,10 +3873,10 @@ def cmd_budget_history(args):
 
 def cmd_forecast(args):
     """Show cost burn rate analysis and projections."""
-    from .forecast import get_burn_rate, format_burn_rate_display
-    
+    from .forecast import format_burn_rate_display, get_burn_rate
+
     tracker = _budget_tracker()
-    
+
     # Get window size from args
     period = getattr(args, 'period', '7d')
     if period == '7d':
@@ -3875,7 +3887,7 @@ def cmd_forecast(args):
         window_days = 90
     else:
         window_days = 7
-    
+
     # Get threshold if set
     threshold = getattr(args, 'alert', None)
     if threshold is not None:
@@ -3884,14 +3896,14 @@ def cmd_forecast(args):
         except (ValueError, TypeError):
             print(f"Invalid threshold: {threshold}")
             return
-    
+
     # Calculate burn rate
     analysis = get_burn_rate(tracker, window_days=window_days)
-    
+
     # Display
     output = format_burn_rate_display(analysis, threshold=threshold)
     print(output)
-    
+
     # Check threshold and alert if needed
     if threshold and analysis.monthly_projection > threshold:
         print()
@@ -3909,24 +3921,24 @@ def cmd_goals_list(args):
     """List all savings goals with progress."""
     manager = _get_goal_manager()
     goals_list = manager.list_goals()
-    
+
     if not goals_list:
         print("No goals defined. Create one with: tokenpak goals --add")
         return
-    
+
     print(f"\n{'GOAL NAME':<30} {'TYPE':<12} {'PROGRESS':<30} {'STATUS':<12}")
     print("-" * 90)
-    
+
     for goal in goals_list:
         progress = manager.get_progress(goal.goal_id)
         if not progress:
             continue
-        
+
         # Create progress bar
         bar_width = 20
         filled = int(bar_width * min(progress.progress_percent, 100) / 100)
         bar = "█" * filled + "░" * (bar_width - filled)
-        
+
         # Status indicator
         if progress.progress_percent >= 100:
             status = "✅ DONE"
@@ -3936,12 +3948,12 @@ def cmd_goals_list(args):
             status = "🚀 AHEAD"
         else:
             status = "▶️  ON TRACK"
-        
+
         print(
             f"{goal.name:<30} {goal.goal_type:<12} "
             f"[{bar}] {progress.progress_percent:>5.1f}%  {status:<12}"
         )
-        
+
         # Show additional details
         if goal.goal_type == "savings":
             print(f"  └─ ${progress.current_value:.2f} / ${progress.target_value:.2f}")
@@ -3953,16 +3965,16 @@ def cmd_goals_detail(args):
     """Show detailed info for a specific goal."""
     manager = _get_goal_manager()
     goal = manager.get_goal(args.goal_id)
-    
+
     if not goal:
         print(f"Goal '{args.goal_id}' not found.")
         return
-    
+
     progress = manager.get_progress(goal.goal_id)
     if not progress:
         print(f"No progress data for goal '{args.goal_id}'.")
         return
-    
+
     print(f"\n📊 Goal: {goal.name}")
     print(f"{'─' * 60}")
     print(f"ID:              {goal.goal_id}")
@@ -3973,13 +3985,13 @@ def cmd_goals_detail(args):
     print(f"Days Elapsed:    {goal.days_elapsed()} / {goal.total_days()}")
     print(f"Days Remaining:  {goal.days_remaining()}")
     print()
-    
+
     # Progress bar
     bar_width = 30
     filled = int(bar_width * min(progress.progress_percent, 100) / 100)
     bar = "█" * filled + "░" * (bar_width - filled)
     print(f"Progress:        [{bar}] {progress.progress_percent:.1f}%")
-    
+
     if goal.goal_type == "savings":
         print(f"Current:         ${progress.current_value:.2f}")
         print(f"Target:          ${progress.target_value:.2f}")
@@ -3987,13 +3999,13 @@ def cmd_goals_detail(args):
     else:
         print(f"Current:         {progress.current_value:.1f}")
         print(f"Target:          {progress.target_value:.1f}")
-    
+
     print()
     print(f"Pace Status:     {progress.pace_status.upper()}")
     expected = goal.expected_progress_percent()
     print(f"Expected:        {expected:.1f}% (based on time)")
     print(f"Actual:          {progress.progress_percent:.1f}%")
-    
+
     # Milestone status
     print()
     print("Milestones:")
@@ -4007,7 +4019,7 @@ def cmd_goals_detail(args):
 def cmd_goals_add(args):
     """Add a new savings goal."""
     manager = _get_goal_manager()
-    
+
     goal = manager.add_goal(
         name=args.name,
         goal_type=args.type,
@@ -4018,7 +4030,7 @@ def cmd_goals_add(args):
         metric_name=args.metric or "",
         rolling_window=args.rolling_window,
     )
-    
+
     print(f"✅ Goal created: {goal.goal_id}")
     print(f"   Name: {goal.name}")
     print(f"   Type: {goal.goal_type}")
@@ -4029,7 +4041,7 @@ def cmd_goals_add(args):
 def cmd_goals_edit(args):
     """Edit an existing goal."""
     manager = _get_goal_manager()
-    
+
     # Build update dict from provided args
     updates = {}
     if args.name:
@@ -4040,16 +4052,16 @@ def cmd_goals_edit(args):
         updates["description"] = args.description
     if args.end:
         updates["end_date"] = args.end
-    
+
     if not updates:
         print("No updates provided. Use --name, --target, --description, or --end.")
         return
-    
+
     goal = manager.edit_goal(args.goal_id, **updates)
     if not goal:
         print(f"Goal '{args.goal_id}' not found.")
         return
-    
+
     print(f"✅ Goal updated: {goal.goal_id}")
     for key, val in updates.items():
         print(f"   {key}: {val}")
@@ -4058,30 +4070,30 @@ def cmd_goals_edit(args):
 def cmd_goals_delete(args):
     """Delete a goal."""
     manager = _get_goal_manager()
-    
+
     if not manager.delete_goal(args.goal_id):
         print(f"Goal '{args.goal_id}' not found.")
         return
-    
+
     print(f"✅ Goal deleted: {args.goal_id}")
 
 
 def cmd_goals_update(args):
     """Update goal progress."""
     manager = _get_goal_manager()
-    
+
     progress = manager.update_progress(args.goal_id, args.value)
     if not progress:
         print(f"Goal '{args.goal_id}' not found.")
         return
-    
+
     goal = manager.get_goal(args.goal_id)
     print(f"✅ Progress updated for {goal.name}")
     print(f"   Current: {progress.current_value}")
     print(f"   Target: {progress.target_value}")
     print(f"   Progress: {progress.progress_percent:.1f}%")
     print(f"   Pace: {progress.pace_status.upper()}")
-    
+
     # Check milestones
     milestones = manager.check_milestones(args.goal_id)
     for m in milestones:
@@ -4092,16 +4104,16 @@ def cmd_goals_export(args):
     """Export goals to JSON."""
     import json
     from pathlib import Path
-    
+
     manager = _get_goal_manager()
     goals_list = manager.list_goals()
-    
+
     export = {
         "goals": [g.to_dict() for g in goals_list],
         "progress": {gid: p.to_dict() for gid, p in manager.progress.items()},
         "summary": manager.get_summary_stats(),
     }
-    
+
     if args.output:
         path = Path(args.output)
         with open(path, "w") as f:
@@ -4115,19 +4127,19 @@ def cmd_goals_history(args):
     """Show goal history and milestones."""
     manager = _get_goal_manager()
     goals_list = manager.list_goals()
-    
+
     if not goals_list:
         print("No goals defined.")
         return
-    
+
     print(f"\n{'GOAL':<30} {'MILESTONE':<12} {'ACHIEVED':<20}")
     print("-" * 65)
-    
+
     for goal in goals_list:
         progress = manager.get_progress(goal.goal_id)
         if not progress:
             continue
-        
+
         milestones = []
         if progress.milestone_25_fired:
             milestones.append("25%")
@@ -4137,7 +4149,7 @@ def cmd_goals_history(args):
             milestones.append("75%")
         if progress.milestone_100_fired:
             milestones.append("100%")
-        
+
         if milestones:
             for i, m in enumerate(milestones):
                 prefix = goal.name if i == 0 else ""
@@ -4148,19 +4160,19 @@ def cmd_goals_compare(args):
     """Compare goal progress."""
     manager = _get_goal_manager()
     goals_list = manager.list_goals()
-    
+
     if len(goals_list) < 2:
         print("Need at least 2 goals to compare.")
         return
-    
+
     print(f"\n{'GOAL':<30} {'PROGRESS':<12} {'PACE':<12} {'DAYS LEFT':<12}")
     print("-" * 70)
-    
+
     for goal in goals_list:
         progress = manager.get_progress(goal.goal_id)
         if not progress:
             continue
-        
+
         print(
             f"{goal.name:<30} {progress.progress_percent:>10.1f}%  "
             f"{progress.pace_status:<12} {goal.days_remaining():>10}"
@@ -4171,16 +4183,16 @@ def _build_goals_parser(sub):
     """Add goals subparser."""
     p_goals = sub.add_parser("goals", help="Manage savings goals and track progress")
     gsub = p_goals.add_subparsers(dest="goals_cmd", required=False)
-    
+
     # List goals (default)
     p_list = gsub.add_parser("list", help="List all goals")
     p_list.set_defaults(func=cmd_goals_list)
-    
+
     # Detail
     p_detail = gsub.add_parser("detail", help="Show details for a specific goal")
     p_detail.add_argument("goal_id", help="Goal ID")
     p_detail.set_defaults(func=cmd_goals_detail)
-    
+
     # Add goal
     p_add = gsub.add_parser("add", help="Create a new goal")
     p_add.add_argument("--name", required=True, help="Goal name")
@@ -4192,7 +4204,7 @@ def _build_goals_parser(sub):
     p_add.add_argument("--metric", help="Custom metric name (for metric type)")
     p_add.add_argument("--rolling-window", action="store_true", help="Enable weekly pace tracking")
     p_add.set_defaults(func=cmd_goals_add)
-    
+
     # Edit goal
     p_edit = gsub.add_parser("edit", help="Edit an existing goal")
     p_edit.add_argument("goal_id", help="Goal ID to edit")
@@ -4201,31 +4213,31 @@ def _build_goals_parser(sub):
     p_edit.add_argument("--description", help="New description")
     p_edit.add_argument("--end", help="New end date (YYYY-MM-DD)")
     p_edit.set_defaults(func=cmd_goals_edit)
-    
+
     # Delete goal
     p_delete = gsub.add_parser("delete", help="Delete a goal")
     p_delete.add_argument("goal_id", help="Goal ID to delete")
     p_delete.set_defaults(func=cmd_goals_delete)
-    
+
     # Update progress
     p_update = gsub.add_parser("update", help="Update goal progress")
     p_update.add_argument("goal_id", help="Goal ID")
     p_update.add_argument("value", type=float, help="New current value")
     p_update.set_defaults(func=cmd_goals_update)
-    
+
     # Export
     p_export = gsub.add_parser("export", help="Export goals to JSON")
     p_export.add_argument("--output", "-o", help="Output file (default: stdout)")
     p_export.set_defaults(func=cmd_goals_export)
-    
+
     # History
     p_history = gsub.add_parser("history", help="Show milestone history")
     p_history.set_defaults(func=cmd_goals_history)
-    
+
     # Compare
     p_compare = gsub.add_parser("compare", help="Compare goal progress")
     p_compare.set_defaults(func=cmd_goals_compare)
-    
+
     # Default to list if no subcommand
     p_goals.set_defaults(func=cmd_goals_list)
 
@@ -4289,7 +4301,6 @@ def _build_forecast_parser(sub):
 
 def cmd_lock_claim(args):
     import time as _time
-    import json as _json
 
     from .agent.agentic.locks import FileLockManager, LockConflictError
 
@@ -4318,7 +4329,6 @@ def cmd_lock_release(args):
 
 def cmd_lock_query(args):
     import time as _time
-    import json as _json
 
     from .agent.agentic.locks import FileLockManager
 
@@ -4336,7 +4346,6 @@ def cmd_lock_query(args):
 
 def cmd_lock_list(args):
     import time as _time
-    import json as _json
 
     from .agent.agentic.locks import FileLockManager
 
@@ -4359,7 +4368,6 @@ def cmd_lock_list(args):
 
 def cmd_lock_renew(args):
     import time as _time
-    import json as _json
 
     from .agent.agentic.locks import FileLockManager, LockConflictError, LockExpiredError
 
@@ -4515,7 +4523,6 @@ def cmd_agent_list(args):
 def cmd_agent_register(args):
     """Register this agent."""
     import json as json_mod
-    import socket
 
     from .agent.agentic.registry import AgentRegistry
 
@@ -5051,8 +5058,8 @@ def _build_demo_parser(sub):
 
 def _run_compression_demo():
     """Show live compression on a sample prompt with before/after token counts."""
-    from tokenpak.engines.heuristic import HeuristicEngine
     from tokenpak.engines.base import CompactionHints
+    from tokenpak.engines.heuristic import HeuristicEngine
     from tokenpak.tokens import count_tokens
 
     SAMPLE_PROMPT = """\
@@ -6027,56 +6034,56 @@ def _build_config_check_parser(sub):
 def cmd_vault_health(args):
     """Manage vault index health."""
     from .vault_health import VaultHealth
-    
+
     subcmd = getattr(args, "vault_health_cmd", None)
-    
+
     if subcmd == "repair":
         try:
             health = VaultHealth()
-            
+
             # Check if index exists
             if not health.index_path.exists():
                 print(f"❌ Index not found: {health.index_path}")
                 sys.exit(2)
-            
+
             print("\nTOKENPAK  |  Vault Health")
             print("──────────────────────────────\n")
-            
+
             # Get initial status
             status = health.get_status()
             print(f"Index: {health.index_path}")
             print(f"Status: {status}\n")
-            
+
             # Check if stale
             is_stale = health.check_index_staleness()
-            
+
             if not is_stale:
                 print("✅ Index is current (no rebuild needed)")
-                print(f"Exit code: 0\n")
+                print("Exit code: 0\n")
                 sys.exit(0)
-            
+
             # Rebuild needed
             block_count = len(list(health.blocks_dir.iterdir()))
             print(f"Index is stale: {block_count} blocks found, index mismatch detected\n")
             print("Rebuilding index from blocks...")
-            
+
             metrics = health.rebuild_index()
-            
+
             print(f"✅ Rebuilt in {metrics['rebuild_time_seconds']:.2f} seconds")
             print(f"Entries: {metrics['index_entries']:,}")
             print(f"  Added: {metrics['entries_added']}")
             print(f"  Removed: {metrics['entries_removed']}")
             print(f"Index size: {metrics['index_size_bytes']:,} bytes")
-            print(f"\nExit code: 1 (rebuilt)\n")
+            print("\nExit code: 1 (rebuilt)\n")
             sys.exit(1)
-        
+
         except FileNotFoundError as e:
             print(f"❌ Error: {e}")
             sys.exit(2)
         except Exception as e:
             print(f"❌ Error during rebuild: {e}")
             sys.exit(2)
-    
+
     else:
         print("Unknown vault-health subcommand. Use 'repair'.")
         sys.exit(1)
@@ -6086,15 +6093,16 @@ def cmd_vault_health(args):
 
 def cmd_config_check(args):
     """Validate a proxy config file (JSON)."""
-    from tokenpak.config_validator import ConfigValidator
     import json
-    
+
+    from tokenpak.config_validator import ConfigValidator
+
     config_path = Path(args.file).expanduser()
-    
+
     if not config_path.exists():
         print(f"ERROR: Config file not found: {config_path}")
         sys.exit(2)
-    
+
     # Load JSON
     try:
         with open(config_path, "r") as f:
@@ -6102,15 +6110,15 @@ def cmd_config_check(args):
     except json.JSONDecodeError as e:
         print(f"ERROR: Invalid JSON in {config_path}: {e}")
         sys.exit(2)
-    
+
     # Validate
     validator = ConfigValidator()
     errors = validator.validate(config)
-    
+
     if not errors:
         print(f"✓ Config is valid: {config_path}")
         sys.exit(0)
-    
+
     # Print errors
     print(f"✗ Config validation failed ({len(errors)} error(s)):\n")
     for error in errors:
@@ -6120,20 +6128,20 @@ def cmd_config_check(args):
         print(f"    Message: {error.message}")
         print(f"    Fix: {error.suggestion}")
         print()
-    
+
     sys.exit(1)
 
 
 def cmd_fleet(args):
     """Query and manage a fleet of TokenPak proxy instances."""
     from .fleet import (
+        interactive_add_machine,
         load_fleet_config,
         query_fleet,
-        render_fleet_table,
-        render_fleet_agent_table,
         query_fleet_agent_rows,
+        render_fleet_agent_table,
         render_fleet_json,
-        interactive_add_machine,
+        render_fleet_table,
         save_fleet_config,
     )
 
@@ -6145,32 +6153,32 @@ def cmd_fleet(args):
         print("╔═══════════════════════════════════════════════╗")
         print("║  TokenPak Fleet Configuration                 ║")
         print("╚═══════════════════════════════════════════════╝")
-        
+
         if machines:
             print(f"\nCurrent fleet ({len(machines)} machine(s)):")
             for m in machines:
                 print(f"  • {m.name} @ {m.host}:{m.port}")
             print()
-        
+
         new_machine = interactive_add_machine(machines)
         if new_machine:
             machines.append(new_machine)
             save_fleet_config(machines)
-            print(f"\n✅ Saved fleet config to ~/.tokenpak/fleet.yaml")
-    
+            print("\n✅ Saved fleet config to ~/.tokenpak/fleet.yaml")
+
     else:
         # Default: show status table
         machines = load_fleet_config()
-        
+
         if not machines:
             print("❌ No machines configured in fleet.")
             print("   Run: tokenpak fleet init")
             sys.exit(1)
-        
+
         # Query all machines
         stats = query_fleet(machines)
         agent_rows, errors = query_fleet_agent_rows(machines)
-        
+
         # Render output
         if getattr(args, "json", False):
             print(render_fleet_json(stats))
@@ -6190,13 +6198,13 @@ def cmd_fleet(args):
 def _build_vault_health_parser(sub):
     """Build the vault-health command parser."""
     p_vh = sub.add_parser("vault-health", help="Vault index health diagnostic and repair")
-    
+
     vhsub = p_vh.add_subparsers(dest="vault_health_cmd", required=True)
-    
+
     # vault-health repair
     p_repair = vhsub.add_parser("repair", help="Check and rebuild stale vault index")
     p_repair.set_defaults(func=cmd_vault_health)
-    
+
     p_vh.set_defaults(func=cmd_vault_health)
     return p_vh
 
@@ -6204,16 +6212,16 @@ def _build_vault_health_parser(sub):
 def _build_fleet_parser(sub):
     """Build the fleet command parser."""
     p_fleet = sub.add_parser("fleet", help="Manage and query multi-machine proxy fleet")
-    
+
     p_fleet.add_argument("--json", action="store_true", help="Output as JSON")
     p_fleet.add_argument("--compact", action="store_true", help="Compact one-line output")
-    
+
     fsub = p_fleet.add_subparsers(dest="fleet_cmd", required=False)
-    
+
     # fleet init
     p_init = fsub.add_parser("init", help="Interactively configure fleet")
     p_init.set_defaults(func=cmd_fleet)
-    
+
     p_fleet.set_defaults(func=cmd_fleet)
     return p_fleet
 
