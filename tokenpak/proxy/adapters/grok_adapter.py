@@ -17,7 +17,6 @@ from typing import Any, Dict, List, Mapping, Optional
 from .base import FormatAdapter
 from .canonical import CanonicalRequest
 
-
 # xAI published pricing as of 2025-Q1 (USD per 1M tokens)
 # Source: https://docs.x.ai/docs/models
 _GROK_PRICING: Dict[str, Dict[str, float]] = {
