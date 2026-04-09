@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 """tokenpak.agent.agentic.state_collector — Structured pre-reasoning fact gathering.
 
 Collects deterministic environment facts before any LLM reasoning begins.
