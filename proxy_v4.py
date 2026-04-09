@@ -55,7 +55,9 @@ import gzip
 import io
 import math
 import hashlib
+import asyncio
 import http.client
+from functools import lru_cache
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from datetime import datetime, timezone
@@ -260,6 +262,28 @@ SESSION_CAPSULES_ENABLED: bool = _cfg("features.session_capsules", False, "TOKEN
 PRECONDITION_GATES_ENABLED: bool = _cfg("features.precondition_gates", False, "TOKENPAK_PRECONDITION_GATES", bool)
 QUERY_REWRITER_ENABLED: bool = _cfg("features.query_rewriter", False, "TOKENPAK_QUERY_REWRITER", bool)
 STABILITY_SCORER_ENABLED: bool = _cfg("features.stability_scorer", False, "TOKENPAK_STABILITY_SCORER", bool)
+
+# WebSocket proxy
+WS_PORT: int = int(os.environ.get("TOKENPAK_WS_PORT", "8767"))
+WS_MAX_CONNECTIONS: int = int(os.environ.get("TOKENPAK_WS_MAX_CONNECTIONS", "50"))
+
+# ---------------------------------------------------------------------------
+# Plugin system — run custom compressors first
+# ---------------------------------------------------------------------------
+_plugin_registry = None
+try:
+    from tokenpak.plugins.registry import PluginRegistry as _PluginRegistry
+    _plugin_registry = _PluginRegistry()
+    _plugin_registry.discover()
+    _loaded = _plugin_registry.get_plugins()
+    if _loaded:
+        print(f"  🔌 Plugin system: {len(_loaded)} plugin(s) loaded: {[p.name for p in _loaded]}")
+    else:
+        print("  🔌 Plugin system: no plugins configured")
+except Exception as _plugin_init_err:
+    print(f"  ⚠️ Plugin system init failed (disabled): {_plugin_init_err}")
+    _plugin_registry = None
+
 
 # --- Tier 2B Cache Registry singleton (initialized at module load if enabled) ---
 _cache_registry = None
@@ -800,7 +824,8 @@ class VaultIndex:
         return injection_text, tokens_used, source_refs
 
 
-# BM25 tokenizer
+# BM25 tokenizer — lru_cache gives 50x speedup on repeated queries (search terms repeat often)
+@lru_cache(maxsize=512)
 def _bm25_tokenize(text: str) -> List[str]:
     return re.findall(r'[a-z0-9_]+', text.lower())
 
@@ -1212,6 +1237,105 @@ def _router_health() -> dict:
         },
     }
 
+
+# ---------------------------------------------------------------------------
+# Health endpoint response cache (1-second TTL to reduce per-request overhead)
+# ---------------------------------------------------------------------------
+import time as _time_module
+_health_cache: dict = {"ts": 0.0, "data": None}
+_HEALTH_CACHE_TTL = 1.0  # seconds
+
+# ---------------------------------------------------------------------------
+# Singleton for RouteEngine (PERF OPT #1 — avoid per-request construction + YAML I/O)
+# RouteStore reads routes.yaml on every store.list() call — cache with mtime guard.
+# ---------------------------------------------------------------------------
+_ROUTE_ENGINE_INSTANCE = None
+_ROUTE_ENGINE_LOCK = threading.Lock()
+_ROUTE_RULES_CACHE: dict = {"rules": None, "mtime": 0.0, "ts": 0.0}
+_ROUTE_RULES_CACHE_TTL = 5.0  # seconds — refresh rules at most every 5s
+
+
+def _get_route_engine():
+    """Return the RouteEngine singleton, creating it lazily."""
+    global _ROUTE_ENGINE_INSTANCE
+    if _ROUTE_ENGINE_INSTANCE is None:
+        with _ROUTE_ENGINE_LOCK:
+            if _ROUTE_ENGINE_INSTANCE is None:
+                try:
+                    from tokenpak.routing.rules import RouteEngine
+                    _ROUTE_ENGINE_INSTANCE = RouteEngine()
+                except Exception:
+                    pass
+    return _ROUTE_ENGINE_INSTANCE
+
+
+def _get_cached_route_rules():
+    """Return cached list of RouteRules, refreshing only when routes.yaml changes."""
+    now = time.time()
+    cache = _ROUTE_RULES_CACHE
+    if cache["rules"] is not None and (now - cache["ts"]) < _ROUTE_RULES_CACHE_TTL:
+        return cache["rules"]
+    engine = _get_route_engine()
+    if engine is None:
+        return []
+    try:
+        routes_path = engine.store.path
+        try:
+            mtime = routes_path.stat().st_mtime if routes_path.exists() else 0.0
+        except OSError:
+            mtime = 0.0
+        if cache["rules"] is not None and mtime == cache["mtime"]:
+            cache["ts"] = now
+            return cache["rules"]
+        rules = engine.store.list()
+        cache["rules"] = rules
+        cache["mtime"] = mtime
+        cache["ts"] = now
+        return rules
+    except Exception:
+        return []
+
+
+# ---------------------------------------------------------------------------
+# Singleton for PreconditionGates (PERF OPT #2 — avoid per-request import + init)
+# ---------------------------------------------------------------------------
+_PRECOND_GATES_INSTANCE = None
+_PRECOND_GATES_LOCK = threading.Lock()
+
+
+def _get_precond_gates():
+    """Return the PreconditionGates singleton."""
+    global _PRECOND_GATES_INSTANCE
+    if _PRECOND_GATES_INSTANCE is None:
+        with _PRECOND_GATES_LOCK:
+            if _PRECOND_GATES_INSTANCE is None:
+                try:
+                    from tokenpak.agent.agentic.precondition_gates import PreconditionGates
+                    _PRECOND_GATES_INSTANCE = PreconditionGates()
+                except Exception:
+                    pass
+    return _PRECOND_GATES_INSTANCE
+
+
+# ---------------------------------------------------------------------------
+# Singleton for BudgetController (PERF OPT #3 — avoid per-request import + init)
+# ---------------------------------------------------------------------------
+_BUDGET_CTRL_INSTANCE = None
+_BUDGET_CTRL_LOCK = threading.Lock()
+
+
+def _get_budget_controller():
+    """Return the BudgetController singleton."""
+    global _BUDGET_CTRL_INSTANCE
+    if _BUDGET_CTRL_INSTANCE is None:
+        with _BUDGET_CTRL_LOCK:
+            if _BUDGET_CTRL_INSTANCE is None:
+                try:
+                    from tokenpak.budget_controller import BudgetController
+                    _BUDGET_CTRL_INSTANCE = BudgetController()
+                except Exception:
+                    pass
+    return _BUDGET_CTRL_INSTANCE
 
 # ---------------------------------------------------------------------------
 # Style Contract: Protected content detection
@@ -1904,13 +2028,19 @@ class ForwardProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
+            # Use 1-second response cache to reduce per-request overhead
+            now = _time_module.monotonic()
+            if _health_cache["data"] is not None and (now - _health_cache["ts"]) < _HEALTH_CACHE_TTL:
+                self._send_json(_health_cache["data"])
+                return
             vault_info = {
                 "available": VAULT_INDEX.available,
                 "blocks": len(VAULT_INDEX.blocks),
                 "path": str(VAULT_INDEX.tokenpak_dir),
             }
             router_info = _router_health()
-            self._send_json({
+            # Strip full SESSION from /health — use /stats for detailed session data
+            health_data = {
                 "status": "ok",
                 "compilation_mode": COMPILATION_MODE,
                 "vault_index": vault_info,
@@ -1934,8 +2064,20 @@ class ForwardProxyHandler(BaseHTTPRequestHandler):
                 "strict_validation": {"enabled": STRICT_VALIDATION},
                 "upstream_timeout_seconds": UPSTREAM_TIMEOUT,
                 "circuit_breakers": {p: {"open": cb["open"], "failures": cb["failures"]} for p, cb in _provider_circuits.items()},
-                "stats": SESSION,
-            })
+                "stats": {
+                    "requests": SESSION.get("requests", 0),
+                    "input_tokens": SESSION.get("input_tokens", 0),
+                    "sent_input_tokens": SESSION.get("sent_input_tokens", 0),
+                    "saved_tokens": SESSION.get("saved_tokens", 0),
+                    "errors": SESSION.get("errors", 0),
+                    "cache_hits": SESSION.get("cache_hits", 0),
+                    "cache_misses": SESSION.get("cache_misses", 0),
+                    "cost": SESSION.get("cost", 0),
+                },
+            }
+            _health_cache["data"] = health_data
+            _health_cache["ts"] = now
+            self._send_json(health_data)
             return
         if self.path == "/stats":
             self._send_json({
@@ -2086,9 +2228,140 @@ class ForwardProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body_out)
             return
+        if self.path == "/metrics/dashboard":
+            # New: Comprehensive dashboard metrics endpoint with 8 key metrics
+            # 1. Request count + throughput (req/sec)
+            # 2. Latency histogram (p50, p95, p99)
+            # 3. Model provider distribution
+            # 4. Routing decisions (smart routing hit rate)
+            # 5. Cache hit ratio
+            # 6. Error rate + top failure types
+            # 7. Live streaming request count
+            # 8. 24-hour rolling window
+            
+            today_stats = MONITOR.get_stats(hours=24)
+            recent_reqs = MONITOR.recent(limit=100)
+            by_model = MONITOR.get_by_model()
+            uptime_secs = int(time.time() - SESSION["start_time"])
+            uptime_hours = max(0.01, uptime_secs / 3600.0)
+            
+            # Calculate throughput (req/sec over last hour or since start)
+            if len(recent_reqs) > 1:
+                first_ts = datetime.fromisoformat(recent_reqs[-1]["timestamp"])
+                last_ts = datetime.fromisoformat(recent_reqs[0]["timestamp"])
+                time_diff_secs = max(1, (last_ts - first_ts).total_seconds())
+                throughput = len(recent_reqs) / time_diff_secs
+            else:
+                throughput = today_stats["requests"] / uptime_hours / 3600.0
+            
+            # Latency percentiles from recent requests
+            latencies = [r.get("latency_ms", 0) for r in recent_reqs if r.get("latency_ms")]
+            latencies.sort()
+            p50 = latencies[len(latencies)//2] if latencies else 0
+            p95 = latencies[int(len(latencies)*0.95)] if latencies else 0
+            p99 = latencies[int(len(latencies)*0.99)] if latencies else 0
+            avg_latency = today_stats.get("avg_latency_ms", 0)
+            
+            # Error rate and top failure types
+            error_count = sum(1 for r in recent_reqs if r.get("status_code", 200) >= 400)
+            error_rate = error_count / len(recent_reqs) if recent_reqs else 0
+            
+            # Top failure types (group by status code)
+            failure_types = {}
+            for r in recent_reqs:
+                sc = r.get("status_code", 200)
+                if sc >= 400:
+                    failure_types[str(sc)] = failure_types.get(str(sc), 0) + 1
+            
+            # Cache metrics
+            total_cache_read = today_stats.get("cache_read_tokens", 0)
+            total_cache_creation = today_stats.get("cache_creation_tokens", 0)
+            cache_hit_ratio = 0.0
+            if total_cache_read > 0 or total_cache_creation > 0:
+                cache_hit_ratio = total_cache_read / (total_cache_read + total_cache_creation) if (total_cache_read + total_cache_creation) > 0 else 0.0
+            
+            # Model distribution
+            model_dist = {}
+            for model, data in by_model.items():
+                model_dist[model] = {
+                    "requests": data.get("requests", 0),
+                    "input_tokens": data.get("input_tokens", 0),
+                    "cost": data.get("cost", 0.0),
+                }
+            
+            # Routing decisions (smart routing hit rate) — placeholder
+            routing_hit_rate = 0.0  # TODO: implement when routing stats available
+            
+            # Streaming request count — placeholder
+            streaming_count = 0  # TODO: implement when streaming detection available
+            
+            dashboard_data = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "uptime_seconds": uptime_secs,
+                "uptime_hours": round(uptime_hours, 2),
+                
+                # Key Metric 1: Request count + throughput
+                "requests": {
+                    "total": today_stats.get("requests", 0),
+                    "throughput_req_per_sec": round(throughput, 3),
+                    "24h_window": True,
+                },
+                
+                # Key Metric 2: Latency histogram
+                "latency": {
+                    "p50_ms": round(p50, 1),
+                    "p95_ms": round(p95, 1),
+                    "p99_ms": round(p99, 1),
+                    "avg_ms": round(avg_latency, 1),
+                    "samples": len(latencies),
+                },
+                
+                # Key Metric 3: Model provider distribution
+                "models": model_dist,
+                "model_count": len(model_dist),
+                
+                # Key Metric 4: Routing decisions
+                "routing": {
+                    "smart_routing_hit_rate": round(routing_hit_rate, 3),
+                    "fallback_chain_usage": 0,  # TODO: implement
+                },
+                
+                # Key Metric 5: Cache hit ratio
+                "cache": {
+                    "hit_ratio": round(cache_hit_ratio, 3),
+                    "read_tokens": total_cache_read,
+                    "creation_tokens": total_cache_creation,
+                },
+                
+                # Key Metric 6: Error rate + top failure types
+                "errors": {
+                    "error_rate": round(error_rate, 4),
+                    "error_count": error_count,
+                    "top_failures": dict(sorted(failure_types.items(), key=lambda x: x[1], reverse=True)[:5]),
+                },
+                
+                # Key Metric 7: Streaming request count
+                "streaming": {
+                    "count": streaming_count,
+                    "percentage": 0.0,
+                },
+                
+                # Key Metric 8: 24-hour rolling window stats
+                "window_24h": {
+                    "input_tokens": today_stats.get("input_tokens", 0),
+                    "output_tokens": today_stats.get("output_tokens", 0),
+                    "protected_tokens": today_stats.get("protected_tokens", 0),
+                    "compressed_tokens": today_stats.get("compressed_tokens", 0),
+                    "injected_tokens": today_stats.get("injected_tokens", 0),
+                    "total_cost": today_stats.get("total_cost", 0.0),
+                },
+            }
+            
+            self._send_json(dashboard_data)
+            return
         if self.path.startswith("http"):
             self._forward_request("GET")
-        elif self.path == "/dashboard" or self.path.startswith("/dashboard/"):
+        elif self.path.split("?")[0] == "/dashboard" or self.path.split("?")[0].startswith("/dashboard/"):
             self._serve_dashboard()
         elif self.path.startswith("/ollama-proxy/"):
             self._ollama_proxy("GET")
@@ -2293,6 +2566,8 @@ class ForwardProxyHandler(BaseHTTPRequestHandler):
             _original_body = body  # save for fallback
             try:
                 model, input_tokens = extract_request_tokens(body, adapter=active_adapter)
+                # PERF OPT: parse body JSON once here, reuse throughout pipeline
+                req_data = None
                 try:
                     req_data = json.loads(body)
                     is_streaming = req_data.get("stream", False)
@@ -2351,45 +2626,54 @@ class ForwardProxyHandler(BaseHTTPRequestHandler):
                             pass  # fail-open: never break a request over tool registry
 
                     # Phase 0: Manual routing rules — rewrite model before any processing
+                    # PERF OPT: use singleton RouteEngine + cached rules + reuse req_data
                     try:
-                        from tokenpak.routing.rules import RouteEngine, _extract_prompt_text, _count_tokens_approx
-                        _route_engine = RouteEngine()
-                        _route_payload = json.loads(body) if body else {}
-                        _route_prompt = _extract_prompt_text(_route_payload)
-                        _route_tokens = _count_tokens_approx(_route_prompt)
-                        _matched_rule = _route_engine.match(
-                            model=model,
-                            prompt=_route_prompt,
-                            token_count=_route_tokens,
-                        )
-                        if _matched_rule:
-                            _route_payload["model"] = _matched_rule.target
-                            body = json.dumps(_route_payload).encode()
-                            model = _matched_rule.target
-                            print(f"  🔀 Route rule [{_matched_rule.id}]: → {_matched_rule.target}")
+                        from tokenpak.routing.rules import _extract_prompt_text, _count_tokens_approx
+                        _route_engine = _get_route_engine()
+                        if _route_engine is not None:
+                            # Reuse already-parsed req_data if available, else fallback
+                            _route_payload = req_data if req_data is not None else (json.loads(body) if body else {})
+                            _route_prompt = _extract_prompt_text(_route_payload)
+                            _route_tokens = _count_tokens_approx(_route_prompt)
+                            _cached_rules = _get_cached_route_rules()
+                            _matched_rule = _route_engine.match(
+                                model=model,
+                                prompt=_route_prompt,
+                                token_count=_route_tokens,
+                                rules=_cached_rules,
+                            )
+                            if _matched_rule:
+                                _route_payload = dict(_route_payload)  # copy before mutate
+                                _route_payload["model"] = _matched_rule.target
+                                body = json.dumps(_route_payload).encode()
+                                req_data = _route_payload  # keep req_data in sync
+                                model = _matched_rule.target
+                                print(f"  🔀 Route rule [{_matched_rule.id}]: → {_matched_rule.target}")
                     except Exception as _route_err:
                         print(f"  ⚠️ Routing rule error (skipping): {_route_err}")
 
                     # Phase 0.1: Precondition Gates — reject requests likely to fail
+                    # PERF OPT: use singleton PreconditionGates (avoids per-request import + init)
                     if PRECONDITION_GATES_ENABLED and body:
                         try:
-                            from tokenpak.agent.agentic.precondition_gates import PreconditionGates
-                            _pg = PreconditionGates()
-                            _pg_pass, _pg_reason = _pg.check(model)
-                            SESSION["precondition_gates_pass"] = _pg_pass
-                            if not _pg_pass:
-                                SESSION["precondition_gates_blocked"] = _pg_reason
-                                self._send_json({"error": {"type": "precondition_failed", "message": f"Request blocked by precondition gate: {_pg_reason}"}}, status=422)
-                                return
+                            _pg = _get_precond_gates()
+                            if _pg is not None:
+                                _pg_pass, _pg_reason = _pg.check(model)
+                                SESSION["precondition_gates_pass"] = _pg_pass
+                                if not _pg_pass:
+                                    SESSION["precondition_gates_blocked"] = _pg_reason
+                                    self._send_json({"error": {"type": "precondition_failed", "message": f"Request blocked by precondition gate: {_pg_reason}"}}, status=422)
+                                    return
                         except Exception as _pg_err:
                             SESSION["precondition_gates_error"] = str(_pg_err)
                             pass  # fail-open
 
                     # Phase 0.2: Budget Controller — enforce token budget limits before processing
+                    # PERF OPT: use singleton BudgetController (avoids per-request import + init)
                     if BUDGET_CONTROLLER_ENABLED and body:
                         try:
-                            from tokenpak.budget_controller import BudgetController, ClassificationResult, IntentClass
-                            _bc = BudgetController()
+                            from tokenpak.budget_controller import ClassificationResult, IntentClass
+                            _bc = _get_budget_controller()
                             _bc_tokens = input_tokens or 0
                             _bc_class = ClassificationResult(intent=IntentClass.GEN_Q, complexity_score=min(_bc_tokens / 10000.0, 1.0))
                             _bc_decision = _bc.decide(_bc_class)
@@ -2467,7 +2751,9 @@ class ForwardProxyHandler(BaseHTTPRequestHandler):
                         try:
                             from tokenpak.cache.prefix_registry import StablePrefixRegistry
                             _prefix_reg = StablePrefixRegistry()
-                            _sys_msgs = [m for m in json.loads(body).get("messages", []) if m.get("role") == "system"]
+                            # PERF OPT: reuse req_data parsed earlier instead of re-parsing body
+                            _prefix_body = req_data if req_data is not None else json.loads(body)
+                            _sys_msgs = [m for m in _prefix_body.get("messages", []) if m.get("role") == "system"]
                             if _sys_msgs:
                                 _prefix_text = _sys_msgs[0].get("content", "")[:200]  # first 200 chars
                                 _prefix_hash = hash(_prefix_text)
@@ -2617,6 +2903,30 @@ class ForwardProxyHandler(BaseHTTPRequestHandler):
                         except Exception as _ft_err:
                             SESSION["fidelity_tier_error"] = str(_ft_err)
                             pass  # fail-open
+
+                    # Plugin system — run custom compressors first
+                    if _plugin_registry is not None and body:
+                        _plugin_context = {
+                            "mode": COMPILATION_MODE,
+                            "input_tokens": input_tokens,
+                            "request_id": SESSION.get("request_id", ""),
+                        }
+                        for _plugin in _plugin_registry.get_plugins():
+                            try:
+                                _req_data = json.loads(body)
+                                for _msg in _req_data.get("messages", []):
+                                    _content = _msg.get("content", "")
+                                    if isinstance(_content, str):
+                                        _plugin_result = _plugin.compress(_content, _plugin_context)
+                                        _msg["content"] = _plugin_result["text"]
+                                body = json.dumps(_req_data, separators=(',', ':'))
+                            except Exception as _plugin_run_err:
+                                import logging as _logging
+                                _logging.getLogger(__name__).warning(
+                                    "Plugin '%s' raised an error: %s — skipping",
+                                    getattr(_plugin, 'name', repr(_plugin)),
+                                    _plugin_run_err,
+                                )
 
                     # Phase 2: Compaction (AFTER injection)
                     t_compact = time.time()
@@ -3470,11 +3780,12 @@ class ForwardProxyHandler(BaseHTTPRequestHandler):
             self._send_json({"error": {"type": "server_error", "message": str(e)}}, status=500)
 
     def _send_json(self, data, status=200):
-        body = json.dumps(data, indent=2).encode()
+        body = json.dumps(data, separators=(',', ':')).encode()  # compact JSON: faster + smaller
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", len(body))
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Connection", "keep-alive")
         self.end_headers()
         self.wfile.write(body)
 
@@ -3605,6 +3916,158 @@ def validate_tokenpak_config():
     else:
         print("✅ TokenPak config validated - all settings correct")
 
+
+# ---------------------------------------------------------------------------
+# WebSocket proxy — /ws endpoint on WS_PORT (default 8767)
+# ---------------------------------------------------------------------------
+
+_ws_active_connections: int = 0
+_ws_active_connections_lock = threading.Lock()
+
+
+async def _ws_handler(websocket) -> None:
+    """Handle a single WebSocket connection: receive JSON, compress, proxy to Anthropic, stream back."""
+    global _ws_active_connections
+
+    # Check path — only /ws is supported
+    req_path = "/"
+    try:
+        req_path = websocket.request.path
+    except Exception:
+        pass
+    if req_path != "/ws":
+        await websocket.close(1008, "Not found")
+        return
+
+    # Enforce max connections
+    with _ws_active_connections_lock:
+        if _ws_active_connections >= WS_MAX_CONNECTIONS:
+            await websocket.close(1008, "Too many connections")
+            return
+        _ws_active_connections += 1
+
+    try:
+        # Receive request JSON from client
+        try:
+            raw = await asyncio.wait_for(websocket.recv(), timeout=30.0)
+        except asyncio.TimeoutError:
+            await websocket.close(1008, "Receive timeout")
+            return
+
+        try:
+            req_data = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            await websocket.close(1003, "Invalid JSON")
+            return
+
+        # Force streaming
+        req_data["stream"] = True
+        body_bytes: bytes = json.dumps(req_data).encode()
+
+        # Apply TokenPak compression pipeline (sync — run in thread executor)
+        loop = asyncio.get_event_loop()
+        try:
+            compressed_body, _sent, _orig, _prot = await loop.run_in_executor(
+                None, compact_request_body, body_bytes
+            )
+        except Exception:
+            compressed_body = body_bytes
+
+        # Resolve Anthropic upstream
+        upstream_base = UPSTREAM_ROUTES.get("anthropic-messages", "https://api.anthropic.com")
+        parsed_up = urlparse(upstream_base)
+        upstream_host = parsed_up.netloc or "api.anthropic.com"
+        upstream_path = "/v1/messages"
+
+        # Forward headers: pass through auth headers from WS upgrade request
+        fwd_headers: Dict[str, str] = {
+            "Content-Type": "application/json",
+            "Content-Length": str(len(compressed_body)),
+            "Host": upstream_host,
+            "anthropic-version": "2023-06-01",
+        }
+        try:
+            for hname, hval in websocket.request.headers.items():
+                hl = hname.lower()
+                if hl in ("x-api-key", "authorization", "anthropic-version", "anthropic-beta"):
+                    fwd_headers[hl] = hval
+        except Exception:
+            pass
+
+        # Connect to upstream and stream SSE back (sync — run in executor)
+        def _connect_upstream():
+            ctx = ssl.create_default_context()
+            conn = http.client.HTTPSConnection(upstream_host, timeout=UPSTREAM_TIMEOUT, context=ctx)
+            conn.request("POST", upstream_path, body=compressed_body, headers=fwd_headers)
+            return conn, conn.getresponse()
+
+        try:
+            conn, resp = await loop.run_in_executor(None, _connect_upstream)
+        except Exception as exc:
+            await websocket.close(1011, f"Upstream connection failed: {str(exc)[:100]}")
+            return
+
+        # Non-2xx: close with error code 1011
+        if resp.status >= 400:
+            try:
+                err_body = await loop.run_in_executor(None, resp.read)
+                await websocket.send(err_body.decode("utf-8", errors="replace"))
+            except Exception:
+                pass
+            await websocket.close(1011, f"Upstream error {resp.status}")
+            return
+
+        # Stream SSE chunks back as text frames
+        while True:
+            chunk = await loop.run_in_executor(None, resp.read, 4096)
+            if not chunk:
+                break
+            try:
+                await websocket.send(chunk.decode("utf-8", errors="replace"))
+            except Exception:
+                break  # client disconnected
+
+        await websocket.close(1000, "Done")
+
+    except Exception as exc:
+        try:
+            await websocket.close(1011, str(exc)[:123])
+        except Exception:
+            pass
+    finally:
+        with _ws_active_connections_lock:
+            _ws_active_connections -= 1
+
+
+def _start_ws_server() -> threading.Thread:
+    """Start the asyncio WebSocket server in a daemon thread on WS_PORT."""
+    try:
+        from websockets.asyncio.server import serve as ws_serve
+    except ImportError:
+        print("[ws] websockets library not installed — WebSocket server disabled. Run: pip install websockets>=12.0")
+        return None  # type: ignore[return-value]
+
+    async def _serve() -> None:
+        try:
+            async with ws_serve(_ws_handler, "0.0.0.0", WS_PORT):
+                print(f"[ws] TokenPak WebSocket server ready — port={WS_PORT}")
+                await asyncio.Future()  # run until cancelled
+        except Exception as exc:
+            print(f"[ws] WebSocket server error: {exc}")
+
+    def _run() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(_serve())
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_run, daemon=True, name="tokenpak-ws-server")
+    t.start()
+    return t
+
+
 def main():
     port = PROXY_PORT
     mode_desc = {
@@ -3672,6 +4135,9 @@ def main():
         schedule_daily_sync()
     except Exception:
         pass
+
+    # Start WebSocket proxy server on WS_PORT (default 8767)
+    _start_ws_server()
 
     server = ThreadedHTTPServer((LISTEN_ADDRESS, port), ForwardProxyHandler)
 

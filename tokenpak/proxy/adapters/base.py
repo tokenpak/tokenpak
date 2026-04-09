@@ -49,7 +49,7 @@ class FormatAdapter(ABC):
         tokens = 0
 
         system = canonical.system
-        if isinstance(system, str):
+        if isinstance(system, str) and system:
             tokens += counter(system)
         elif isinstance(system, list):
             for part in system:
