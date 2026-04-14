@@ -1,5 +1,5 @@
 """tokenpak.agentic.workflow — re-export shim for workflow classes."""
-from tokenpak._internal.agentic.workflow import (
+from tokenpak.orchestration.workflow import (
     WorkflowManager,
     WorkflowStatus,
     StepStatus,

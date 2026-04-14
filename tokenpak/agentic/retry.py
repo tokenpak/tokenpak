@@ -1,5 +1,5 @@
 """
-tokenpak.agent.agentic.retry
+tokenpak.orchestration.retry
 ─────────────────────────────
 Automatic retry with 5-level escalation:
 
