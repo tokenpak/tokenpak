@@ -373,7 +373,7 @@ class RequestLogger:
 
         Honours an ``X-Request-ID`` header in any casing if present,
         otherwise generates one. HTTP header names are case-insensitive
-        (RFC 9110 §5.1), so ``X-request-id`` and ``X-REQUEST-ID`` count.
+        (RFC 9110, section 5.1), so ``X-request-id`` and ``X-REQUEST-ID`` count.
         """
         if headers:
             for name, value in headers.items():
