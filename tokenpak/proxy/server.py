@@ -2614,10 +2614,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _stream_wrote_to_client = False
                 for _ustream_attempt in range(_retry_policy.max_attempts):
                     _stream_retry = False
+                    _stream_request_started = False
+                    _stream_response: httpx.Response | None = None
                     try:
                         self._guard_accounting.before_send(
                             body=body, url=target_url, headers=fwd_headers
                         )
+                        _stream_request_started = True
                         with pool.stream(
                             method,
                             target_url,
@@ -2625,6 +2628,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             headers=fwd_headers,
                             session_key=_session_key,
                         ) as resp:
+                            _stream_response = resp
                             _final_upstream_status = resp.status_code
                             _retry_decision = _retry_policy.retry_for_response(
                                 resp.status_code,
@@ -2738,17 +2742,46 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     _stream_duration_ms = int(
                                         (time.time() - _stream_first_byte_time) * 1000
                                     )
-                    except _retry_policy.retryable_exceptions as _stream_exc:
+                    except Exception as _stream_exc:
+                        _stream_failure_traced = (
+                            trace is not None
+                            and _stream_request_started
+                            and isinstance(_stream_exc, httpx.HTTPError)
+                        )
+                        if _stream_failure_traced and trace is not None:
+                            if _stream_response is None:
+                                _failure_phase = "before_response_headers"
+                            elif _stream_response.num_bytes_downloaded:
+                                # Counts raw body bytes even when iter_bytes buffers
+                                # a short chunk while draining an error response.
+                                _failure_phase = "after_body_chunk"
+                            else:
+                                _failure_phase = "before_first_body_chunk"
+                            trace.stages.append(
+                                StageTrace(
+                                    name="upstream_stream_failure",
+                                    details={
+                                        "attempt": _ustream_attempt + 1,
+                                        "phase": _failure_phase,
+                                    },
+                                )
+                            )
                         # Once we've committed to writing to the client, can't retry —
                         # the CLI's SSE parser would see a truncated-then-restarted stream.
-                        _retry_decision = _retry_policy.retry_for_exception(
-                            _stream_exc,
-                            _ustream_attempt,
-                            stream_started=_stream_wrote_to_client,
-                        )
-                        if not _retry_decision.should_retry:
+                        if _retry_policy.is_retryable_exception(_stream_exc):
+                            _retry_decision = _retry_policy.retry_for_exception(
+                                _stream_exc,
+                                _ustream_attempt,
+                                stream_started=_stream_wrote_to_client,
+                            )
+                            _stream_retry = _retry_decision.should_retry
+                        if not _stream_retry:
+                            if _stream_failure_traced and trace is not None:
+                                trace.model = model
+                                trace.duration_ms = (time.time() - t0) * 1000
+                                trace.status = "error"
+                                ps.trace_storage.store(trace)
                             raise
-                        _stream_retry = True
 
                     if _stream_retry:
                         time.sleep(_retry_decision.delay_seconds)
