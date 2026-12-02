@@ -1267,6 +1267,120 @@ def test_config_with_anchors_still_takes_whole_missing_sections(homes, capsys):
     assert (canonical / "config.yaml").read_text().startswith(canonical_text)
 
 
+@pytest.mark.parametrize(
+    "canonical_text, legacy_text, missing, complete",
+    [
+        pytest.param(
+            "node: &a {self: *a, value: 1}\n",
+            "node: &a {self: *a, value: 1}\nextra: 2\n",
+            ["extra"],
+            True,
+            id="self-reference",
+        ),
+        pytest.param(
+            "&a\nself: *a\nvalue: 1\n",
+            "&a\nself: *a\nvalue: 1\nextra: 2\n",
+            ["extra"],
+            True,
+            id="root-self-reference",
+        ),
+        pytest.param(
+            "a: &a {x: 1}\nb: *a\n",
+            "a: &a {x: 1, y: 2}\nb: *a\n",
+            ["a.y", "b.y"],
+            False,
+            id="shared-reference",
+        ),
+        pytest.param(
+            "node: &a {self: *a, value: 1}\n",
+            "node: &a {self: *a, value: 1, extra: 2}\n",
+            ["node.extra"],
+            False,
+            id="self-reference-with-nested-setting",
+        ),
+    ],
+)
+def test_config_merge_yaml_alias_graphs(
+    homes, capsys, canonical_text, legacy_text, missing, complete
+):
+    """Regression: cycles terminate and shared aliases retain each setting path."""
+    import yaml
+
+    legacy, canonical = homes
+    _config_fixture(legacy, canonical, legacy_text, canonical_text)
+    try:
+        ignored = home_migrate.shadowed_settings(legacy, canonical)
+    except RecursionError:
+        pytest.fail("YAML alias traversal raised RecursionError", pytrace=False)
+    assert ignored == missing
+    before = tree_hash(legacy), tree_hash(canonical)
+    item = _items(capsys)["config.yaml"]
+    assert (tree_hash(legacy), tree_hash(canonical)) == before
+    assert item["action"] == ("MERGE" if complete else "CONFLICT")
+    for _ in range(2):
+        assert run(apply=True, as_json=True) == (0 if complete else EXIT_FAILURE)
+        report = json.loads(capsys.readouterr().out)
+        assert report["outcome"] == ("complete" if complete else "incomplete")
+        text = (canonical / "config.yaml").read_text()
+        if complete:
+            assert text.startswith(canonical_text)
+            data = yaml.safe_load(text)
+            assert data["extra"] == 2
+            node = data.get("node", data)
+            assert node["self"] is node
+            assert home_migrate.shadowed_settings(legacy, canonical) == []
+        else:
+            assert text == canonical_text
+            assert (canonical / "config.yaml.legacy").read_text() == legacy_text
+    assert tree_hash(legacy) == before[0]
+
+
+@pytest.mark.parametrize(
+    "canonical_key, legacy_key", [("true", "1"), ("1", "true"), ("false", "0"), ("0", "false")]
+)
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested"])
+def test_config_merge_boolean_integer_keys_stay_distinct(
+    homes, capsys, canonical_key, legacy_key, nested
+):
+    """Regression: equal Python keys of different YAML types are not migrated."""
+    import yaml
+
+    legacy, canonical = homes
+    prefix = "section:\n  " if nested else ""
+    canonical_text = f"{prefix}{canonical_key}: same\n"
+    legacy_text = f"{prefix}{legacy_key}: same\n"
+    _config_fixture(legacy, canonical, legacy_text, canonical_text)
+    key = next(iter(yaml.safe_load(f"{legacy_key}: same")))
+    name = ("section." if nested else "") + str(key)
+    assert home_migrate.shadowed_settings(legacy, canonical) == [name]
+    for _ in range(2):
+        assert run(apply=True, as_json=True) == EXIT_FAILURE
+        report = json.loads(capsys.readouterr().out)
+        assert report["outcome"] == "incomplete"
+        assert report["unresolved"][0]["path"] == "config.yaml"
+        assert (canonical / "config.yaml").read_text() == canonical_text
+        assert (canonical / "config.yaml.legacy").read_text() == legacy_text
+    assert (legacy / "config.yaml").read_text() == legacy_text
+
+
+@pytest.mark.parametrize("keys", ["true: first\n1: second\n", "false: first\n0: second\n"])
+@pytest.mark.parametrize("collision_in", ["legacy", "canonical"])
+def test_config_merge_preserves_keys_colliding_within_one_document(
+    homes, capsys, keys, collision_in
+):
+    """Regression: parsing must not silently discard a differently typed key."""
+    legacy, canonical = homes
+    legacy_text, canonical_text = (
+        (keys, "extra: 2\n") if collision_in == "legacy" else ("extra: 2\n", keys)
+    )
+    _config_fixture(legacy, canonical, legacy_text, canonical_text)
+    assert run(apply=True, as_json=True) == EXIT_FAILURE
+    assert json.loads(capsys.readouterr().out)["outcome"] == "incomplete"
+    assert (canonical / "config.yaml").read_text() == canonical_text
+    assert (canonical / "config.yaml.legacy").read_text() == legacy_text
+    assert (legacy / "config.yaml").read_text() == legacy_text
+
+
 def test_config_setting_counts_only_when_its_own_value_arrives(homes, capsys):
     legacy, canonical = homes
     _config_fixture(

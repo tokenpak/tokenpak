@@ -592,14 +592,33 @@ def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
 
     An empty, comment-only or null document holds no settings. Anything else
     that is not a single mapping (a list, a scalar, several documents, invalid
-    YAML) is ``None``.
+    YAML), or has distinct key types that Python dictionaries conflate, is
+    ``None``.
     """
     try:
         import yaml
     except ImportError:
         return None
+
+    class _SettingsLoader(yaml.SafeLoader):
+        def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+            mapping = super().construct_mapping(node, deep=deep)
+            key_types: dict[Any, type] = {}
+            for key_node, _ in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                if key in key_types and key_types[key] is not type(key):
+                    # SafeLoader would silently discard one of e.g. true / 1.
+                    # Leave such a document intact for the user to resolve.
+                    raise ValueError("distinct YAML key types collide")
+                key_types[key] = type(key)
+            return mapping
+
     try:
-        data = yaml.safe_load(text)
+        loader = _SettingsLoader(text)
+        try:
+            data = loader.get_single_data()
+        finally:
+            loader.dispose()
     except (ValueError, yaml.YAMLError):
         return None
     if data is None:
@@ -640,17 +659,30 @@ def _same(a: Any, b: Any, seen: Optional[set[tuple[int, int]]] = None) -> bool:
 
 
 def _compare_settings(
-    canonical: dict[Any, Any], legacy: dict[Any, Any], prefix: str = ""
+    canonical: dict[Any, Any],
+    legacy: dict[Any, Any],
+    prefix: str = "",
+    ancestors: Optional[set[tuple[int, int]]] = None,
 ) -> tuple[list[str], list[str]]:
-    """Dotted names of settings only in *legacy*, and of those set differently."""
+    """Dotted names of settings only in *legacy*, and of those set differently.
+
+    Stop cycles on the current path, while still visiting shared nodes reached
+    through another key so that each affected setting path is reported.
+    """
+    pair = (id(canonical), id(legacy))
+    ancestors = set() if ancestors is None else ancestors
+    if pair in ancestors:
+        return [], []
+    ancestors = ancestors | {pair}
+    keys = {(type(k), k) for k in canonical}
     missing: list[str] = []
     differ: list[str] = []
     for key, value in legacy.items():
         name = f"{prefix}{key}"
-        if key not in canonical:
+        if (type(key), key) not in keys:
             missing.append(name)
         elif isinstance(canonical[key], dict) and isinstance(value, dict):
-            more, other = _compare_settings(canonical[key], value, name + ".")
+            more, other = _compare_settings(canonical[key], value, name + ".", ancestors)
             missing += more
             differ += other
         elif not _same(canonical[key], value):
@@ -658,19 +690,33 @@ def _compare_settings(
     return missing, differ
 
 
-def _with_missing(canonical: dict[Any, Any], legacy: dict[Any, Any]) -> dict[Any, Any]:
+def _with_missing(
+    canonical: dict[Any, Any],
+    legacy: dict[Any, Any],
+    ancestors: Optional[dict[tuple[int, int], dict[Any, Any]]] = None,
+) -> dict[Any, Any]:
     """*canonical* plus the settings only *legacy* has, canonical values winning.
 
     Builds new mappings along every path it extends and changes neither
     argument, so a mapping YAML anchors share between two keys is never written
-    through one key into the other.
+    through one key into the other. Cycles reuse the mapping already being
+    built on this path. Raises ``ValueError`` when differently typed keys
+    cannot coexist in the dictionary that the config loader would read.
     """
+    pair = (id(canonical), id(legacy))
+    ancestors = {} if ancestors is None else ancestors
+    if pair in ancestors:
+        return ancestors[pair]
     out = dict(canonical)
+    ancestors = {**ancestors, pair: out}
+    keys = {(type(k), k) for k in canonical}
     for key, value in legacy.items():
-        if key not in canonical:
+        if (type(key), key) not in keys:
+            if key in canonical:
+                raise ValueError("distinct YAML key types collide")
             out[key] = value
         elif isinstance(canonical[key], dict) and isinstance(value, dict):
-            out[key] = _with_missing(canonical[key], value)
+            out[key] = _with_missing(canonical[key], value, ancestors)
     return out
 
 
@@ -707,7 +753,10 @@ def _merged_text(
     """
     import yaml
 
-    expected = _with_missing(canonical, legacy)
+    try:
+        expected = _with_missing(canonical, legacy)
+    except ValueError:
+        return None, False
     top = [k for k in legacy if k not in canonical]
     tries: list[tuple[str, bool]] = []
     try:
