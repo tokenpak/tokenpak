@@ -122,7 +122,7 @@ def test_same_request_id_twice_produces_two_rows(proxy):
 def test_request_id_header_lookup_is_case_insensitive(proxy, request_id_header):
     """A client request-id is echoed back whatever casing its header name has.
 
-    HTTP header names are case-insensitive (RFC 9110 §5.1), so the proxy
+    HTTP header names are case-insensitive (RFC 9110, section 5.1), so the proxy
     must honour the client's ID under any spelling, not only the literal
     'X-Request-ID' and 'x-request-id'.
     """
