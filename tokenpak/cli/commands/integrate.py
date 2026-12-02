@@ -249,13 +249,18 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
     Cribs from tokenpak/cli/commands/install.py which already has atomic-write
     + backup logic. Always backs up the existing settings.json first so users
     can revert with `cp ~/.claude/settings.json.bak ~/.claude/settings.json`.
+
+    An existing settings.json that cannot be parsed is a failure, reported
+    before anything is written: neither the file nor an earlier ``.bak`` is
+    touched.
     """
     try:
         from tokenpak.cli.commands.install import (
             MODE_PROFILE_MAP,
+            ClaudeSettingsError,
             _atomic_write_settings,
             _backup_settings,
-            _read_settings,
+            _load_settings_for_update,
             _settings_path,
             auto_detect_mode,
         )
@@ -266,10 +271,18 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             error=str(exc),
         )
 
+    try:
+        settings = _load_settings_for_update()
+    except ClaudeSettingsError as exc:
+        return ApplyResult(
+            ok=False,
+            summary="Could not parse existing Claude Code settings.json — left unchanged.",
+            error=str(exc),
+        )
+
     bak: Optional[Path] = None
     try:
         bak = _backup_settings()
-        settings = _read_settings()
         env = settings.setdefault("env", {})
         prev_base = env.get("ANTHROPIC_BASE_URL")
         prev_profile = env.get("TOKENPAK_PROFILE")
@@ -719,9 +732,19 @@ def _bak_continue() -> Optional[Path]:
 
 def _preview_claude_code(proxy_url: str) -> str:
     try:
-        from tokenpak.cli.commands.install import _read_settings, _settings_path
+        from tokenpak.cli.commands.install import (
+            ClaudeSettingsError,
+            _load_settings_for_update,
+            _settings_path,
+        )
 
-        settings = _read_settings()
+        try:
+            settings = _load_settings_for_update()
+        except ClaudeSettingsError as exc:
+            # Apply will refuse this file; do not preview a change we won't make.
+            return (
+                f"  File:  {exc.path}\n  Cannot apply — the file could not be parsed: {exc.reason}"
+            )
         current = settings.get("env", {}).get("ANTHROPIC_BASE_URL", "(unset)")
         return f"  File:  {_settings_path()}\n  env.ANTHROPIC_BASE_URL: {current!r} → {proxy_url!r}"
     except Exception:
