@@ -13,9 +13,24 @@ import time
 from pathlib import Path
 
 from tokenpak.core.runtime.update_pending import cached_detect, marker_path
-from tokenpak.status.binding import current_session, run_dir
+from tokenpak.status.binding import current_session, run_dir, valid_session
 from tokenpak.status.display import WIDTHS, render
 from tokenpak.status.snapshot import MAX_AGE, fetch_snapshot
+
+__all__ = [
+    "MAX_AGE",
+    "WIDTHS",
+    "atomic_write",
+    "cached_detect",
+    "current_session",
+    "fetch_snapshot",
+    "main",
+    "pending_version",
+    "refresh",
+    "render",
+    "run_dir",
+    "valid_session",
+]
 
 _last_written: tuple[Path, str] | None = None
 POLL_SECONDS = 2.0
