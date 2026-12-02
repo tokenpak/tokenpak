@@ -19,7 +19,7 @@ baseline, not a new measurement of the combined suite discussed in
 Measured on 2026-12-02 at main commit
 `53a5740c51d1c21992d73ac68b59d486a17f1ec8`, fetched immediately before creating
 this documentation branch. The source is the
-[integration workflow](../.github/workflows/integration.yml) at that commit.
+[integration workflow](https://github.com/tokenpak/tokenpak/blob/53a5740c51d1c21992d73ac68b59d486a17f1ec8/.github/workflows/integration.yml) at that commit.
 Environment: Linux x86_64, kernel 7.0.0-38-generic, Python 3.12.3;
 pytest 9.2.0, pytest-cov 7.1.0 and coverage.py 7.18.0. The editable package
 reported version 1.31.1. Dependencies were resolved using the workflow's
