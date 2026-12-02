@@ -535,29 +535,5 @@ def test_bash_hook_completes_under_50ms_on_200k(tmp_path):
     assert median_ms < 50, f"Bash hook took {median_ms:.1f}ms (limit: 50ms, times: {times})"
 
 
-def test_performance_bash_faster_than_python(tmp_path):
-    """Bash hook should be faster than the Python fallback on a 200k transcript."""
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path, size_bytes=200_000)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
-
-    # Time bash hook (median of 3)
-    bash_times = []
-    for _ in range(3):
-        t0 = time.perf_counter()
-        _run_bash_hook(hook_input, tmp_path=tmp_path)
-        bash_times.append((time.perf_counter() - t0) * 1000)
-    bash_median = sorted(bash_times)[1]
-
-    # Time Python hook (median of 3)
-    python_times = []
-    for _ in range(3):
-        t0 = time.perf_counter()
-        _run_hook(hook_input, tmp_path=tmp_path)
-        python_times.append((time.perf_counter() - t0) * 1000)
-    python_median = sorted(python_times)[1]
-
-    assert bash_median < python_median, (
-        f"Bash ({bash_median:.1f}ms) not faster than Python ({python_median:.1f}ms)"
-    )
+# Relative runtimes belong in companion_benchmark/stress_test.py: scheduling
+# noise on shared runners must not decide whether functional behavior passes.
