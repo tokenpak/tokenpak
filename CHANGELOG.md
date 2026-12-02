@@ -6,7 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [1.31.1] — 2026-11-10
+## [1.31.1] — 2026-12-02
 
 ### Fixed
 
@@ -83,11 +83,13 @@ This project follows [Semantic Versioning](https://semver.org/).
 - TokenPak Pro 0.6.1 requires `tokenpak==1.31.0` exactly. Hosts with Pro stay
   on 1.31.0 until a Pro release that accepts 1.31.1 is published; upgrade the
   pair together. See the [1.31.1 release log](docs/release-log/v1.31.1.md).
-- The public API snapshot gains 42 symbols, among them the Windows launcher
-  modules and the Spend Guard `media`, `approvals` and `usage_anchor` modules.
-  It drops `tokenpak.status.worker.valid_session`, an incidental import; import
-  `valid_session` from `tokenpak.status.binding`, where it has always been
-  defined. See the release log.
+- All 4,925 public API symbols from 1.31.0 are preserved, including
+  `tokenpak.status.worker.valid_session`. (#377)
+
+### Security
+
+- The development lockfile pins NLTK 3.10.4, the first version listed as
+  patched for [GHSA-8mgp-746c-j5xp](https://github.com/advisories/GHSA-8mgp-746c-j5xp).
 
 ## [1.31.0] — 2026-10-09
 

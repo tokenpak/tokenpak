@@ -10,6 +10,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+__all__: list[str] = []
+
 _LOCK = threading.Lock()
 _MAX_ANCHORS = 256
 
