@@ -16,6 +16,8 @@ from tokenpak.companion import _proxy_endpoint as _endpoint
 from tokenpak.companion._python_spawn import python_spawn_prefix
 from tokenpak.companion.config import CompanionConfig
 
+__all__: list[str] = []
+
 _PROMPT_MODULE = "tokenpak.companion.hooks.pre_send"
 _NATIVE_MODULE = "tokenpak.companion.hooks.windows_native"
 # Seconds one proxy health probe may take, unless
