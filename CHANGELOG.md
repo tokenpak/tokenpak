@@ -80,7 +80,8 @@ This project follows [Semantic Versioning](https://semver.org/).
   `tokenpak start`, or set `TOKENPAK_ALLOW_DIRECT=1`.
 - The upgrade is package-only: no migration and no configuration change. To
   roll back, install `tokenpak==1.31.0`.
-- TokenPak Pro 0.6.1 requires `tokenpak==1.31.0` exactly. Hosts with Pro stay
+- The [official TokenPak docs](https://docs.tokenpak.ai/) list OSS 1.31.0 as
+  the exact supported version for Pro 0.6.1. Hosts with Pro stay
   on 1.31.0 until a Pro release that accepts 1.31.1 is published; upgrade the
   pair together. See the [1.31.1 release log](docs/release-log/v1.31.1.md).
 - All 4,925 public API symbols from 1.31.0 are preserved, including
