@@ -8,14 +8,14 @@ commitments and have no scheduled version or delivery date.
 
 As checked on December 2, 2026, [v1.31.0](https://github.com/tokenpak/tokenpak/releases/tag/v1.31.0)
 is the latest published GitHub release and PyPI version. The v1.31.1 tag and
-[changelog entry](../CHANGELOG.md#1311--2026-12-02) are present on main, but do
+[changelog entry](https://github.com/tokenpak/tokenpak/blob/main/CHANGELOG.md#1311--2026-12-02) are present on main, but do
 not by themselves establish package publication. Check the
 [release history](https://github.com/tokenpak/tokenpak/releases) before upgrading.
 
 ## Released capabilities
 
 These replace the old v0.2.0 and v1.0.0 delivery checklists. See the
-[changelog](../CHANGELOG.md) for changes and limitations by version.
+[changelog](https://github.com/tokenpak/tokenpak/blob/main/CHANGELOG.md) for changes and limitations by version.
 
 - [x] Local HTTP proxy, deterministic compression tools, deduplication, and
   context indexing and retrieval tools.
@@ -84,4 +84,4 @@ are not delivery guarantees. We follow [Semantic Versioning](https://semver.org/
 - MINOR: Backward-compatible features.
 - PATCH: Backward-compatible fixes.
 
-See [CONTRIBUTING.md](../CONTRIBUTING.md) to get involved in development.
+See [CONTRIBUTING.md](https://github.com/tokenpak/tokenpak/blob/main/CONTRIBUTING.md) to get involved in development.
