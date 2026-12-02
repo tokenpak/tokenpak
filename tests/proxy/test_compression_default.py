@@ -124,6 +124,19 @@ def pv4():
     _restore_env(stashed, old_cfg)
 
 
+@pytest.fixture
+def proxy_config():
+    """Load the supported proxy configuration with clean defaults."""
+    from tokenpak.proxy import config
+
+    stashed, old_cfg = _set_clean_env()
+    try:
+        yield importlib.reload(config)
+    finally:
+        _restore_env(stashed, old_cfg)
+        importlib.reload(config)
+
+
 # ---------------------------------------------------------------------------
 # Test payload: a realistic multi-turn conversation with a long history message
 # The first "user" turn is ~6 kB so it is well above the new 1500-token threshold.
@@ -156,12 +169,16 @@ def _make_anthropic_payload(history: str) -> bytes:
 class TestProxyV4Defaults:
     """Verify the default-compression constant flip in proxy.py."""
 
-    @pytest.mark.skip(reason=SKIP_COMPACT_THRESHOLD_RAISED_TO_4500)
-    def test_compact_threshold_is_1500(self, pv4):
-        """COMPACT_THRESHOLD_TOKENS must default to 1500 (was 4500 pre-flip)."""
-        assert pv4.COMPACT_THRESHOLD_TOKENS == 1500, (
-            f"Expected 1500, got {pv4.COMPACT_THRESHOLD_TOKENS}"
-        )
+    def test_safe_mode_sets_compact_threshold_to_4500(self, proxy_config):
+        """Safe mode raises the explicit helper threshold from its package default."""
+        from unittest.mock import patch
+
+        from tokenpak._cli_core import _apply_safe_mode_defaults
+
+        assert proxy_config.COMPACT_THRESHOLD_TOKENS == 1500
+        with patch.dict(os.environ):
+            _apply_safe_mode_defaults()
+            assert importlib.reload(proxy_config).COMPACT_THRESHOLD_TOKENS == 4500
 
     def test_enable_compaction_is_true(self, pv4):
         """ENABLE_COMPACTION keeps its compatibility default."""
@@ -187,36 +204,23 @@ class TestCompressionFires:
         payload = _make_anthropic_payload(_LONG_HISTORY)
         assert len(payload) >= 6000, f"Payload {len(payload)} bytes is too small"
 
-    @pytest.mark.skip(reason=SKIP_COMPACT_THRESHOLD_RAISED_TO_4500)
-    def test_6kb_payload_compressed(self, pv4):
-        """
-        compact_request_body must return sent_tokens < original_tokens for a 6kB payload
-        in Anthropic format, proving the directly invoked helper uses the 1500-token
-        threshold. This is not a default HTTP call-site test.
-        """
+    def test_6kb_payload_bypasses_compaction_at_4500(self, proxy_config, monkeypatch):
+        """The explicit helper preserves requests below the configured 4500-token floor."""
+        from tokenpak.compression.pipeline import compact_request_body
+        from tokenpak.proxy.adapters.utils import _detect_adapter
+
+        monkeypatch.setattr(proxy_config, "COMPACT_THRESHOLD_TOKENS", 4500)
         payload = _make_anthropic_payload(_LONG_HISTORY)
+        adapter = _detect_adapter("/v1/messages", {"content-type": "application/json"}, payload)
+        assert adapter.source_format == "anthropic-messages"
 
-        # Pass adapter explicitly to simulate a /v1/messages request (Anthropic format).
-        # Without a path hint, _detect_adapter falls back to passthrough which skips compression.
-        adapter = pv4._detect_adapter("/v1/messages", {"content-type": "application/json"}, payload)
-
-        result = pv4.compact_request_body(payload, adapter=adapter)
-        new_body, sent_tokens, original_tokens, protected_tokens = result
-
-        assert original_tokens > 0, "Token estimation returned 0 — check adapter detection"
-        assert original_tokens >= 1500, (
-            f"Payload too small for threshold: only {original_tokens} tokens estimated"
+        new_body, sent_tokens, original_tokens, protected_tokens = compact_request_body(
+            payload, adapter=adapter
         )
-        assert sent_tokens < original_tokens, (
-            f"No compression occurred: sent={sent_tokens}, original={original_tokens}. "
-            "The explicit helper threshold may not have taken effect."
-        )
-
-        reduction_pct = (original_tokens - sent_tokens) / original_tokens * 100
-        assert reduction_pct >= 5.0, (
-            f"Compression ratio too low: {reduction_pct:.1f}% "
-            f"(sent={sent_tokens}, original={original_tokens})"
-        )
+        assert 1500 <= original_tokens < 4500
+        assert new_body == payload
+        assert sent_tokens == original_tokens
+        assert protected_tokens == 0
 
 
 # ---------------------------------------------------------------------------

@@ -98,17 +98,19 @@ def _make_blocks(n: int, base_score: float = 1.0) -> List[Tuple[Dict[str, Any], 
 class TestLargeQueryHandling:
     """Retrieval with very large content blocks."""
 
-    @pytest.mark.skip(reason=SKIP_INJECT_NO_HEADER_WHEN_EMPTY)
-    def test_large_content_block_truncated_by_token_budget(self):
-        """A single huge block should be budget-capped, not crash."""
+    def test_large_content_block_omitted_when_it_cannot_fit(self):
+        """An oversized block that still exceeds the budget leaves no injection."""
         large_content = "word " * 50_000  # ~250KB of text
         blocks = [_make_block(content=large_content, score=2.0)]
 
-        injection, token_count, paths = inject_retrieved_context(blocks, max_tokens=2000)
+        def count_tokens(text):
+            return (len(text) + 3) // 4
 
-        # Should not overflow budget significantly
-        assert token_count <= 2200, f"Token count {token_count} exceeded budget+10%"
-        assert "## Retrieved Context" in injection
+        assert inject_retrieved_context(blocks, max_tokens=2000, count_tokens_fn=count_tokens) == (
+            "",
+            0,
+            [],
+        )
 
     def test_many_blocks_respects_token_budget(self):
         """100 blocks: only blocks fitting within budget should be injected."""
