@@ -6,8 +6,10 @@ import json
 import os
 import shutil
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, Iterator, Optional, cast
 
 PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", "http://127.0.0.1:8766")
 
@@ -83,27 +85,67 @@ def _load_settings_for_update(path: Optional[Path] = None) -> Dict[str, Any]:
     return cast(Dict[str, Any], data)
 
 
+@contextmanager
+def _atomic_replacement(path: Path) -> Iterator[Path]:
+    """Stage a replacement beside its destination and clean up on failure."""
+    fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    tmp = Path(name)
+    try:
+        os.close(fd)
+        yield tmp
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _atomic_write_settings(data: Dict[str, Any]) -> None:
     p = _settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=p.parent, delete=False, suffix=".tmp") as f:
+    with _atomic_replacement(p) as tmp, tmp.open("w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-        tmp = f.name
-    os.replace(tmp, p)
 
 
 def _backup_settings() -> Optional[Path]:
     p = _settings_path()
     if not p.exists():
         return None
-    bak = p.with_suffix(".json.bak")
-    shutil.copy2(p, bak)
+    timestamp = time.time_ns()
+    while True:
+        bak = p.with_name(f"{p.name}.bak.{timestamp}")
+        try:
+            fd = os.open(bak, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            timestamp += 1
+        else:
+            break
+    try:
+        with os.fdopen(fd, "wb") as backup, p.open("rb") as source:
+            shutil.copyfileobj(source, backup)
+    except BaseException:
+        bak.unlink()
+        raise
     return bak
+
+
+def _latest_settings_backup() -> Optional[Path]:
+    p = _settings_path()
+    legacy = p.with_suffix(".json.bak")
+    backups = (
+        candidate
+        for candidate in p.parent.glob(f"{legacy.name}.*")
+        if candidate.suffix[1:].isascii() and candidate.suffix[1:].isdigit() and candidate.is_file()
+    )
+    return max(
+        backups,
+        key=lambda candidate: int(candidate.suffix[1:]),
+        default=legacy if legacy.is_file() else None,
+    )
 
 
 def restore_backup(bak: Optional[Path]) -> bool:
     if bak and bak.exists():
-        shutil.copy2(bak, _settings_path())
+        with _atomic_replacement(_settings_path()) as tmp:
+            shutil.copyfile(bak, tmp)
         return True
     return False
 
@@ -143,6 +185,7 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
     env = settings.setdefault("env", {})
     env["ANTHROPIC_BASE_URL"] = proxy_url
     env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP.get(mode, "balanced")
+    _backup_settings()
     _atomic_write_settings(settings)
     return settings
 
