@@ -168,20 +168,35 @@ def test_query_by_model_returns_breakdown(temp_db):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_SAVINGS_CMD_DEPRECATED)
-def test_json_output(temp_db, capsys):
-    """AC5 (json flag): output must be valid JSON with summary key."""
+@pytest.fixture
+def offline_status(monkeypatch):
+    """Run the real status renderer with an explicit database and no proxy."""
+    from tokenpak.cli.commands import status
+
+    monkeypatch.setattr(status, "_fetch", lambda url: None)
+
+    def use_database(path):
+        monkeypatch.setattr(status, "_get_db_path", lambda: str(path))
+
+    return use_database
+
+
+def test_json_delegates_to_status(temp_db, capsys, offline_status):
+    """The deprecated JSON route prints its notice and invokes status JSON."""
     args = SimpleNamespace(period="24h", verbose=False, as_json=True)
-    with patch("tokenpak.cli.commands.savings._MONITOR_DB", temp_db):
-        run_savings_cmd(args)
+    offline_status(temp_db)
+    run_savings_cmd(args)
 
     captured = capsys.readouterr()
-    out = json.loads(captured.out)
-    assert "summary" in out
-    assert "avg_raw_tokens" in out["summary"]
-    assert "avg_compressed_tokens" in out["summary"]
-    assert "reduction_pct" in out["summary"]
-    assert "tokens_saved_total" in out["summary"]
+    notice, separator, payload = captured.out.partition("\n\n")
+    assert "`tokenpak savings` is deprecated." in notice
+    assert "tokenpak status" in notice
+    assert separator == "\n\n"
+    status = json.loads(payload)
+    assert status["proxy"]["reachable"] is False
+    all_time = status["savings"]["all_time"]
+    assert all_time["totals"]["requests"] == 4
+    assert {model["model"] for model in all_time["models"]} == {"claude-sonnet-4-5", "gpt-4o"}
 
 
 # ---------------------------------------------------------------------------
@@ -189,18 +204,21 @@ def test_json_output(temp_db, capsys):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_SAVINGS_CMD_DEPRECATED)
-def test_human_output_shows_four_values(temp_db, capsys):
-    """AC2 via rendered output: raw/compressed/delta/% all present."""
+def test_human_output_delegates_to_status(temp_db, capsys, offline_status):
+    """The default route shows the deprecation notice and status measurements."""
     args = SimpleNamespace(period="24h", verbose=False, as_json=False)
-    with patch("tokenpak.cli.commands.savings._MONITOR_DB", temp_db):
-        run_savings_cmd(args)
+    offline_status(temp_db)
+    run_savings_cmd(args)
 
     out = capsys.readouterr().out
-    # Output format: "Tokens trimmed: X (▼ Y%)" or raw/compressed style
-    assert "Tokens" in out or "tokens" in out.lower()
-    assert "%" in out
-    assert "Saved" in out or "saved" in out.lower() or "Trimmed" in out or "trimmed" in out.lower()
+    assert "`tokenpak savings` is deprecated." in out
+    assert "Measured savings (all time)" in out
+    assert "Proxy unreachable — figures above come from the local database." in out
+    traffic = out.split("📡 Traffic\n", 1)[1].split("\n\n", 1)[0]
+    assert [line.split() for line in traffic.splitlines()[:2]] == [
+        ["Requests", "4"],
+        ["Input", "tokens", "29.0K", "sent", "to", "provider"],
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -208,13 +226,15 @@ def test_human_output_shows_four_values(temp_db, capsys):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_SAVINGS_CMD_DEPRECATED)
-def test_no_db_graceful(tmp_path, capsys):
-    """Missing DB should print error, not crash."""
-    missing = str(tmp_path / "nonexistent.db")
+def test_no_db_graceful(tmp_path, capsys, offline_status):
+    """The deprecated command displays the status explanation for a missing database."""
+    missing = tmp_path / "nonexistent.db"
     args = SimpleNamespace(period="24h", verbose=False, as_json=False)
-    with patch("tokenpak.cli.commands.savings._MONITOR_DB", missing):
-        run_savings_cmd(args)
+    offline_status(missing)
+    run_savings_cmd(args)
 
-    out = capsys.readouterr().out
-    assert "No data" in out or "✖" in out or "not found" in out.lower()
+    captured = capsys.readouterr()
+    assert "`tokenpak savings` is deprecated." in captured.out
+    assert "No measurements yet — no request database exists." in captured.out
+    assert captured.err == ""
+    assert not missing.exists()

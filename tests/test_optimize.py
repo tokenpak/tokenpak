@@ -93,11 +93,12 @@ class TestModelCostCalc(unittest.TestCase):
         # (1000 * 5.00 + 500 * 25.00) / 1_000_000 = 0.0175
         self.assertAlmostEqual(cost, 0.0175, places=4)
 
-    @pytest.mark.skip(reason=SKIP_FALLBACK_MODEL_RATE_DRIFT)
     def test_fallback_model(self):
-        cost = _model_cost_per_request("unknown-model-xyz", avg_input=1000, avg_output=500)
-        # (1000 * 1.00 + 500 * 3.00) / 1_000_000 = 0.0025
-        self.assertAlmostEqual(cost, 0.0025, places=5)
+        model = "unknown-model-xyz"
+        # Unknown models use $3 per million input tokens and $15 per million output tokens.
+        self.assertAlmostEqual(_model_cost_per_request(model, 1000, 0), 0.003, places=7)
+        self.assertAlmostEqual(_model_cost_per_request(model, 0, 500), 0.0075, places=7)
+        self.assertAlmostEqual(_model_cost_per_request(model, 1000, 500), 0.0105, places=7)
 
     def test_haiku_cheaper_than_opus(self):
         opus = _model_cost_per_request("claude-opus-4-6", 1000, 500)
