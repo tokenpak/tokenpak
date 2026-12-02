@@ -7181,17 +7181,6 @@ def main() -> None:
             _rc = _dispatch_plugin_command(raw_cmd, sys.argv[_verb_idx + 1 :])
             sys.exit(_rc)
 
-    # If user asks --help on an unrecognised command, just show that command's usage + exit 0
-    if (
-        raw_cmd
-        and not raw_cmd.startswith("-")
-        and raw_cmd not in known_cmds
-        and "--help" in sys.argv
-    ):
-        print(f"tokenpak {raw_cmd}: no additional help available")
-        print("Run `tokenpak help` for all commands.")
-        sys.exit(0)
-
     if raw_cmd and not raw_cmd.startswith("-") and raw_cmd not in known_cmds:
         suggestion = _suggest_command(raw_cmd)
         import sys as _sys_err
