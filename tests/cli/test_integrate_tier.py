@@ -74,6 +74,7 @@ def _seed_codex(home: Path) -> Path:
 
 def test_apply_tier_standard_claude(tmp_home, capsys):
     p = _seed_claude(tmp_home)
+    original = p.read_bytes()
     rc = run_integrate(_args(tier="standard"))
     assert rc == 0
     data = json.loads(p.read_text())
@@ -82,9 +83,11 @@ def test_apply_tier_standard_claude(tmp_home, capsys):
     assert data["permissions"]["allow"] == ["mcp__example__*"]
     assert data["permissions"]["deny"] == ["WebFetch"]
     assert data["env"]["KEEP"] == "yes"
-    # Backed up first — the .bak holds the pre-apply state (no tier key,
-    # no proxy env wiring yet)
-    bak = json.loads((tmp_home / ".claude" / "settings.json.bak").read_text())
+    # The timestamped backup holds the pre-apply state.
+    (backup,) = p.parent.glob("settings.json.bak.*")
+    assert backup.suffix[1:].isdigit()
+    assert backup.read_bytes() == original
+    bak = json.loads(backup.read_text())
     assert "defaultMode" not in bak.get("permissions", {})
     assert "ANTHROPIC_BASE_URL" not in bak.get("env", {})
     out = capsys.readouterr().out

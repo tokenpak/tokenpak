@@ -208,7 +208,8 @@ def test_valid_settings_are_still_updated_and_backed_up(tmp_home):
     assert data["theme"] == "dark"
     assert data["env"]["KEEP_ME"] == "yes"
     assert data["env"]["ANTHROPIC_BASE_URL"] == PROXY
-    bak = p.with_suffix(".json.bak")
+    (bak,) = p.parent.glob("settings.json.bak.*")
+    assert bak.suffix[1:].isdigit()
     assert result.backup_path == str(bak)
     assert bak.read_bytes() == VALID_SETTINGS
 
