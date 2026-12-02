@@ -275,13 +275,30 @@ The hard-block ceiling (default 1M tokens / $50) is immutable on purpose — thi
 Your reply isn't matching the strict-whole-string vocab. Check `~/tokenpak/tokenpak/proxy/spend_guard/intent.py:_POSITIVE` for the exact accepted set. Anything with extra words around the keyword (e.g. `"yes please"`) is AMBIGUOUS by design.
 
 **"The guard isn't firing — I see big requests going through."**
-Check `tokenpak status` and `sqlite3 ~/.tokenpak/spend_guard.db "SELECT COUNT(*) FROM spend_guard_audit"`. If zero rows: confirm `spend_guard.enabled=true` (`TOKENPAK_SPEND_GUARD_ENABLED=0` in env disables it), and that you restarted the proxy after upgrading. The proxy holds modules in memory — only restarts pick up code changes.
+Check `tokenpak status`, then resolve the audit database using Python from the TokenPak installation and the same configuration, environment, and working directory as the proxy:
+
+```bash
+audit_db="$(python -c 'from pathlib import Path; from tokenpak.proxy.spend_guard.policy import load_config; print(Path(load_config().audit_db_path).expanduser().resolve())')" &&
+  sqlite3 -readonly "$audit_db" "SELECT COUNT(*) FROM spend_guard_audit"
+```
+
+This uses the configured `audit_db_path` if set. Otherwise, it uses `spend_guard.db` in TokenPak's write home, which honors `TOKENPAK_HOME` and keeps using an active legacy home.
+
+If zero rows: confirm `spend_guard.enabled=true` (`TOKENPAK_SPEND_GUARD_ENABLED=0` in env disables it), and that you restarted the proxy after upgrading. The proxy holds modules in memory — only restarts pick up code changes.
 
 **"How do I know what session_id the proxy assigned me?"**
 The proxy resolves session via the `X-Claude-Code-Session-Id` header (Claude Code), `X-TokenPak-Session` (configured clients), or falls back to the model name. To force a specific session id: send `X-TokenPak-Session: my-explicit-id` on every request.
 
 **"My request is blocked because of session-cumulative — but my session has been quiet."**
-The session window reads from `~/.tokenpak/monitor.db`, which is the proxy's wire-side cost log (every completed request). If you ran an expensive cycle in the last hour under the same session id, that counts toward the cumulative. Either wait out the window, set a different session id, or temporarily raise `session_block_cost_usd`.
+The session window reads the proxy's wire-side cost log (every completed request). To find the monitor database it reads, use Python from the TokenPak installation with the same environment and working directory as the proxy:
+
+```bash
+python -c 'from tokenpak._paths import monitor_db; print(monitor_db(mode="read") or "No valid monitor database found")'
+```
+
+This uses the monitor database's own resolution order, including a valid explicit database override and the configured `TOKENPAK_HOME` when set.
+
+If you ran an expensive cycle in the last hour under the same session id, that counts toward the cumulative. Either wait out the window, set a different session id, or temporarily raise `session_block_cost_usd`.
 
 ---
 
