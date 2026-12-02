@@ -17,6 +17,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 MODULES = {
     "claude": "tokenpak.companion.windows_claude",
@@ -27,22 +28,43 @@ PROMPT = 'local smoke with spaces, "quotes", and café'
 
 # Run the actual packaged __main__ with an audit guard, not patched launcher
 # functions. Unexpected network access or daemon startup fails the smoke test.
-BOOTSTRAP = r"""
-import os, pathlib, runpy, sys
+AUDIT_GUARD = r"""
+import os, pathlib, subprocess
 def guard(event, args):
     forbidden = event == "socket.connect" and args[1][0] != "127.0.0.1"
     if event == "subprocess.Popen":
-        forbidden = pathlib.Path(args[0]).resolve() not in {
-            pathlib.Path(os.environ["SMOKE_BIN"], name + ".exe").resolve()
+        clients = {
+            pathlib.Path(os.environ["SMOKE_BIN"], name + ".exe")
             for name in ("claude", "codex")
         }
+        executable, command_line = args[:2]
+        if executable is not None:
+            forbidden = pathlib.Path(executable).resolve() not in {
+                client.resolve() for client in clients
+            }
+        else:
+            # Windows leaves executable=None and supplies list2cmdline(argv).
+            # Match only a complete, known absolute executable token; do not
+            # parse Windows quoting with POSIX shlex or accept arbitrary prefixes.
+            prefixes = [subprocess.list2cmdline([str(client)]) for client in clients]
+            forbidden = not isinstance(command_line, str) or not any(
+                command_line == prefix or command_line.startswith(prefix + " ")
+                for prefix in prefixes
+            )
     if forbidden:
         pathlib.Path(os.environ["SMOKE_BLOCKED"]).write_text(event)
         raise RuntimeError("smoke refused external network or non-fixture process")
+"""
+
+BOOTSTRAP = (
+    AUDIT_GUARD
+    + r"""
+import runpy, sys
 sys.addaudithook(guard)
 sys.argv = sys.argv[1:]
 runpy.run_module(sys.argv[0], run_name="__main__")
 """
+)
 
 FAKE_CLIENT = r"""#!python
 import json, os, sys
@@ -76,6 +98,67 @@ Path(os.environ["SMOKE_RECORD"]).write_text(json.dumps(record), encoding="utf-8"
 print("local fake client executed")
 raise SystemExit(int(os.environ["SMOKE_EXIT"]))
 """
+
+
+class LauncherAuditGuardTests(unittest.TestCase):
+    """Exercise both audit event shapes on every platform, without spawning clients."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="audit guard café ")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bin = self.root / "fake clients"
+        self.blocked = self.root / "blocked.txt"
+        environment = patch.dict(
+            os.environ, {"SMOKE_BIN": str(self.bin), "SMOKE_BLOCKED": str(self.blocked)}
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
+        scope = {}
+        exec(AUDIT_GUARD, scope)
+        self.guard = scope["guard"]
+
+    def test_windows_none_executable_accepts_only_complete_fixture_tokens(self):
+        for client in ("claude", "codex"):
+            for args in ([], ["--help"], ["-p", PROMPT]):
+                with self.subTest(client=client, args=args):
+                    command = subprocess.list2cmdline([str(self.bin / (client + ".exe")), *args])
+                    self.guard("subprocess.Popen", (None, command, None, {}))
+        self.assertFalse(self.blocked.exists())
+
+    def test_windows_none_executable_rejects_other_or_ambiguous_commands(self):
+        client = self.bin / "claude.exe"
+        prefix = subprocess.list2cmdline([str(client)])
+        for command in (
+            None,
+            [],
+            "",
+            "claude.exe --help",
+            prefix + "suffix --help",
+            subprocess.list2cmdline([str(client) + ".other", "--help"]),
+            subprocess.list2cmdline([sys.executable, "-m", "tokenpak", "start"]),
+        ):
+            with self.subTest(command=command):
+                with self.assertRaisesRegex(RuntimeError, "non-fixture process"):
+                    self.guard("subprocess.Popen", (None, command, None, {}))
+                self.assertEqual(self.blocked.read_text(), "subprocess.Popen")
+
+    def test_explicit_executable_controls_admission(self):
+        for client in ("claude", "codex"):
+            executable = str(self.bin / (client + ".exe"))
+            self.guard("subprocess.Popen", (executable, [executable, "--help"], None, {}))
+        with self.assertRaisesRegex(RuntimeError, "non-fixture process"):
+            self.guard(
+                "subprocess.Popen", (sys.executable, [str(self.bin / "claude.exe")], None, {})
+            )
+        self.assertEqual(self.blocked.read_text(), "subprocess.Popen")
+
+    def test_network_remains_loopback_only(self):
+        self.guard("socket.connect", (None, ("127.0.0.1", 12345)))
+        self.assertFalse(self.blocked.exists())
+        with self.assertRaisesRegex(RuntimeError, "external network"):
+            self.guard("socket.connect", (None, ("192.0.2.1", 443)))
+        self.assertEqual(self.blocked.read_text(), "socket.connect")
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires native Windows and an installed wheel")
