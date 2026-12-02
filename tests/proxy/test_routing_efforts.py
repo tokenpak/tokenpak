@@ -34,7 +34,10 @@ def test_provider_and_legacy_effort_labels(effort):
     assert observation["reasoning_effort_raw"] == effort
     assert observation["reasoning_effort_source"] == "provider_usage_object"
     assert _reasoning_effort_cell("", effort, "request_body_unrecognized") == (effort, False)
-    assert _reasoning_effort_cell("", effort, "provider_usage_object_unrecognized") == (effort, False)
+    assert _reasoning_effort_cell("", effort, "provider_usage_object_unrecognized") == (
+        effort,
+        False,
+    )
     assert _reasoning_effort_cell("high", effort, "request_body_unrecognized") == ("unknown", True)
 
 
