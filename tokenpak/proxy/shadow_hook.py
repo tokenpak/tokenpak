@@ -16,6 +16,7 @@ Usage in proxy.py:
     _shadow.record_response(txn_id, response_text, response_tokens, latency_ms)
 """
 
+import sys
 import threading
 import time
 from typing import Any, Optional, TypedDict
@@ -136,23 +137,26 @@ class ShadowHook:
     ) -> bool:
         """
         Record user feedback (retry = rejected, continued = accepted).
-        Also triggers Elo update.
+        Returns whether the ledger recorded the outcome. Elo updates are best effort.
         """
         if not self.enabled or self._ledger is None:
             return False
         try:
-            txn = self._ledger.get_transaction(transaction_id)
-            if txn:
-                # Update Elo rating
-                from .elo import update_elo
-
-                update_elo(txn["model_used"], txn["task_type"], accepted)
-            return self._ledger.record_outcome(transaction_id, accepted, reason)
+            if not self._ledger.record_outcome(transaction_id, accepted, reason):
+                return False
         except Exception as e:
-            import sys
-
             print(f"[shadow-mode] record_feedback error: {e}", file=sys.stderr)
             return False
+
+        try:
+            txn = self._ledger.get_transaction(transaction_id)
+            if txn:
+                from tokenpak.telemetry.elo import update_elo
+
+                update_elo(txn["model_used"], txn["task_type"], accepted)
+        except Exception as e:
+            print(f"[shadow-mode] Elo update error: {e}", file=sys.stderr)
+        return True
 
     def get_stats(self) -> dict[str, Any]:
         """Return ledger stats, or empty dict on failure."""
