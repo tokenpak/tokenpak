@@ -20,6 +20,8 @@ import re
 import struct
 from typing import Any
 
+__all__: list[str] = []
+
 _HEADER_BYTES = 1_048_576
 _PDF_BYTES = 32 * 1024 * 1024
 UNKNOWN_PDF_PAGES = 600
