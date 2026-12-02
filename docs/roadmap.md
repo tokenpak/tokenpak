@@ -1,99 +1,87 @@
 # TokenPak Roadmap
 
-This document outlines the planned development of TokenPak.
+This roadmap separates released capabilities from proposals. It is for developers
+using TokenPak locally with coding agents or model APIs. Proposals are not release
+commitments and have no scheduled version or delivery date.
 
-## Current Release: v0.1.0
+## Latest published release: v1.31.0
 
-**Shipped:**
-- Deterministic compression engine
-- Multi-mode compression (hybrid, aggressive, minimal)
-- Vault context injection (BM25)
-- CANON deduplication
-- Prompt caching integration
-- CLI tools (`tokenpak compress`, `tokenpak cost`, `tokenpak doctor`)
-- Local telemetry and monitoring
-- HTTP proxy server
-- systemd service support
-- Apache-2.0 licensed
+As checked on December 2, 2026, [v1.31.0](https://github.com/tokenpak/tokenpak/releases/tag/v1.31.0)
+is the latest published GitHub release and PyPI version. The v1.31.1 tag and
+[changelog entry](../CHANGELOG.md#1311--2026-12-02) are present on main, but do
+not by themselves establish package publication. Check the
+[release history](https://github.com/tokenpak/tokenpak/releases) before upgrading.
 
----
+## Released capabilities
 
-## Q2 2026: v0.2.0
+These replace the old v0.2.0 and v1.0.0 delivery checklists. See the
+[changelog](../CHANGELOG.md) for changes and limitations by version.
 
-- [ ] Performance optimization (10x faster compression)
-- [ ] Plugin system for custom compressors
-- [ ] WebSocket support
-- [ ] OpenTelemetry export
-- [ ] Docker official image
-- [ ] Cloud dashboard
-- [ ] Usage analytics
-- [ ] Cost tracking across projects
+- [x] Local HTTP proxy, deterministic compression tools, deduplication, and
+  context indexing and retrieval tools.
+- [x] Anthropic and OpenAI-compatible provider routing; streaming SSE passthrough.
+  This does not promise equal support for every provider or streaming compression
+  on every request path.
+- [x] Local usage and cost records, telemetry, and a local dashboard. These are
+  distinct from a hosted cloud dashboard or shared team workspace.
+- [x] Session spend, burn, runway, and forecasts with explicit unavailable states;
+  Spend Guard controls and approval/audit records. Forecasts are estimates.
+- [x] Claude Code and Codex companion surfaces and CLI diagnostics.
+- [x] Docker build support and local service deployment. Self-hosting is available;
+  managed hosting, enterprise support, and SLA guarantees are separate proposals.
+- [x] Automated tests and release checks. Their presence is not a guarantee of
+  defect-free behavior or an indefinitely frozen API.
 
----
+### WebSocket implementation and runtime scope
 
-## Q3 2026: v1.0.0
+The changelog records a `/ws` endpoint in v0.5.0, and the released v1.31.0 tree
+contains the [WebSocket handler](https://github.com/tokenpak/tokenpak/blob/v1.31.0/tokenpak/proxy/websocket.py)
+and tests. It accepts JSON requests, forwards to Anthropic, and returns SSE chunks
+as WebSocket text frames on a separate listener (default port 8767).
 
-- [ ] Stable API (no breaking changes)
-- [ ] Multi-provider support (Anthropic, OpenAI, Google, Mistral)
-- [ ] Streaming compression
-- [ ] Batch processing mode
-- [ ] Comprehensive test suite
-- [ ] Managed proxy service
-- [ ] API key management
+The module exposes `start_ws_server`, but the current proxy startup path does not
+call it. WebSocket implementation is therefore shipped, while automatic listener
+startup and general client/provider compatibility are not claimed here. Do not
+assume that starting the HTTP proxy also enables `/ws`.
 
----
+## Proposals and unverified delivery scope
 
-## Q4 2026
+The following ideas from the earlier roadmap are not commitments or claims that
+the complete feature is released. Existing modules, configuration options, or
+limited integrations do not establish the broader capability described here.
 
-- [ ] Multi-user workspaces
-- [ ] Role-based access control
-- [ ] Shared dashboards
-- [ ] Audit logs
-- [ ] Slack/Discord integrations
+- Measured compression performance improvements; no promised 10x speedup.
+- A supported custom-compressor plugin system.
+- OpenTelemetry export and a supported Prometheus exporter integration.
+- General batch processing and broader provider compatibility, including Google
+  and Mistral.
+- Cross-project cost reporting beyond the existing local usage records.
+- Hosted dashboards, managed proxy service, shared workspaces, role-based access
+  control, and centralized API key management.
+- Team-wide audit reporting beyond the existing Spend Guard audit records.
+- Slack/Discord integrations, SSO/SAML, and custom enterprise integrations.
+- Compliance documentation for SOC2 or HIPAA, dedicated support, and SLA guarantees.
+- GraphQL, gRPC compression, browser and VS Code extensions, and a Kubernetes operator.
 
----
+These proposals are separate from the current focus on trustworthy session cost
+accounting, Spend Guard, and forecast quality. OSS provides information and guard
+controls; Pro route comparisons and recommendations are a separate product scope.
+Automatic rerouting is not a released-feature promise.
 
-## 2027
+## Feature requests
 
-- [ ] On-premises deployment
-- [ ] SSO/SAML authentication
-- [ ] Custom integrations
-- [ ] Compliance documentation (SOC2, HIPAA)
-- [ ] Dedicated support
-- [ ] SLA guarantees
+Open an issue on GitHub with the `feature-request` label. Include the workflow you
+need and the limitation you encounter today.
 
----
+Model hosting, fine-tuning, and prompt engineering remain outside this roadmap.
 
-## Feature Requests
+## Releases and versioning
 
-Have an idea? Open an issue on GitHub with the `feature-request` label.
+Use published releases for availability; the earlier monthly and quarterly dates
+are not delivery guarantees. We follow [Semantic Versioning](https://semver.org/):
 
-### Under Consideration
-- GraphQL support
-- gRPC compression
-- Browser extension
-- VS Code extension
-- Prometheus metrics exporter
-- Kubernetes operator
+- MAJOR: Breaking API changes.
+- MINOR: Backward-compatible features.
+- PATCH: Backward-compatible fixes.
 
-### Not Planned
-- Model hosting (out of scope)
-- Fine-tuning (out of scope)
-- Prompt engineering (separate tool)
-
----
-
-## Release Cadence
-
-- Monthly releases (patch), quarterly features (minor)
-
-## Versioning
-
-We follow [Semantic Versioning](https://semver.org/):
-- MAJOR: Breaking API changes
-- MINOR: New features, backward compatible
-- PATCH: Bug fixes, backward compatible
-
-## Contributing
-
-See [CONTRIBUTING.md](https://github.com/tokenpak/tokenpak/blob/main/CONTRIBUTING.md) for how to get involved in development.
+See [CONTRIBUTING.md](../CONTRIBUTING.md) to get involved in development.
