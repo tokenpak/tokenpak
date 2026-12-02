@@ -1,15 +1,14 @@
 """
-tests/test_health.py — P1-T3: Health & Readiness Endpoints
+tests/test_health.py — P1-T3: Proxy Health Endpoint
 
-Tests for /health and /ready endpoints on proxy.py.
+Tests for the proxy's /health endpoint.
 
 Covers:
 - /health schema (status, uptime, version, timestamp, components, suggestions)
 - /health healthy/degraded/critical state transitions
 - /health 200 for healthy/degraded; 503 for critical
 - /health response < 100ms, no auth required
-- /ready 200 when ready; 503 during startup/shutdown
-- /ready response < 50ms
+- /health stays available and reports shutdown while draining
 - Integration: circuit breaker → degraded
 - Integration: all circuits open → critical (503)
 """
@@ -18,11 +17,6 @@ from __future__ import annotations
 
 import json
 import threading
-
-# Compat shims — the old monolith exposed these as module-level globals.
-# The modular tree uses ProxyServer instances with GracefulShutdown instead.
-# For test purposes, we provide lightweight module-level stand-ins.
-import threading as _threading
 import time
 from typing import Tuple
 
@@ -35,9 +29,6 @@ from tokenpak.proxy.fallback import _provider_circuit_lock, _provider_circuits
 # Modular imports (migrated from proxy monolith)
 # ---------------------------------------------------------------------------
 from tokenpak.proxy.server import ForwardProxyHandler
-
-_proxy_ready: bool = False
-_shutdown_event = _threading.Event()
 
 # Grep-able skip reasons (2026-05-08) for two
 # speculative-contract test classes in this file.
@@ -57,17 +48,11 @@ _shutdown_event = _threading.Event()
 #      provides `connection_pool` + `circuit_breakers` (not
 #      `components` / `suggestions`). Git history shows the
 #      speculative shape never existed in any production version.
-#   3. The 8 TestReadiness tests probe GET /ready, which is not a
-#      handled route — same finding as the /ready skip in test_lifecycle.py.
 #
 # Resolution: tests that match the canonical production /health
 # schema (status field present, version, timestamp, no-auth, response
 # time, 200-on-healthy) stay live; speculative-contract tests are
 # skipped per Path B with grep-able reason constants.
-SKIP_READY_ENDPOINT = (
-    "/ready endpoint never existed in modular proxy; lifecycle readiness "
-    "is covered by ProxyServer shutdown state / supported health surfaces."
-)
 SKIP_HEALTH_SPECULATIVE_SCHEMA = (
     "Test asserts a /health response shape that never existed in production: "
     "status enum 'healthy/degraded/critical' (canonical: 'ok/degraded/shutting_down'), "
@@ -103,15 +88,15 @@ def _reset_circuits():
 
 
 # ---------------------------------------------------------------------------
-# Fixture — start the proxy server once for the module
+# Fixture — disposable loopback proxy handler
 # ---------------------------------------------------------------------------
 
 _HEALTH_TEST_PORT: int | None = None
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def proxy_server():
-    """Spin up proxy server on an ephemeral port for all tests.
+    """Spin up a fresh proxy server on an ephemeral port.
 
     Fixture fix (2026-05-08): the previous version built
     a vanilla HTTPServer without setting `server.proxy_server` — the
@@ -138,21 +123,15 @@ def proxy_server():
     ps = ProxyServer(host="127.0.0.1", port=_HEALTH_TEST_PORT)
     server.proxy_server = ps  # canonical back-reference (proxy/server.py:2569)
 
-    # Compat shim — the old monolith's _proxy_ready / _shutdown_event
-    # globals are no longer wired into the handler (it uses
-    # ProxyServer.shutdown.is_shutting_down). Kept here as no-op
-    # mutations so any test that touches them continues to do so
-    # without NameError; runtime behavior is governed by `ps.shutdown`.
-    global _proxy_ready
-    _proxy_ready = True
-    _shutdown_event.clear()
-
     t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     t.start()
-    time.sleep(0.1)  # settle
-    yield server
-    _proxy_ready = False
-    server.shutdown()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join()
+        ps.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -347,80 +326,20 @@ class TestHealthStates:
 
 
 # ---------------------------------------------------------------------------
-# /ready — Readiness probe tests
+# /health — Lifecycle reporting
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_READY_ENDPOINT)
-class TestReadiness:
-    """Validate /ready lifecycle probe.
-
-    History (2026-05-08): every test in this class probes GET /ready,
-    which has never been a handled route in the modular proxy
-    (do_GET handles /health, /status, /metrics, etc., but not
-    /ready). Same finding as the /ready skip in test_lifecycle.py. Class-
-    level skip; lifecycle readiness is canonically observable via
-    ProxyServer.shutdown.is_shutting_down + the /health endpoint.
-    """
-
-    def test_ready_200_when_ready(self, proxy_server):
-        _proxy_ready = True
-        _shutdown_event.clear()
-        status, _ = _make_request("/ready", _HEALTH_TEST_PORT)
+class TestHealthLifecycle:
+    def test_health_reports_shutdown_transition(self, proxy_server):
+        port = proxy_server.server_address[1]
+        status, data = _make_request("/health", port)
         assert status == 200
+        assert data["is_shutting_down"] is False
 
-    def test_ready_body_true_when_ready(self, proxy_server):
-        _proxy_ready = True
-        _shutdown_event.clear()
-        _, data = _make_request("/ready", _HEALTH_TEST_PORT)
-        assert data["ready"] is True
+        proxy_server.proxy_server.shutdown.begin()
 
-    def test_ready_503_when_not_ready(self, proxy_server):
-        _proxy_ready = False
-        try:
-            status, _ = _make_request("/ready", _HEALTH_TEST_PORT)
-            assert status == 503
-        finally:
-            _proxy_ready = True
-
-    def test_ready_body_false_when_not_ready(self, proxy_server):
-        _proxy_ready = False
-        try:
-            _, data = _make_request("/ready", _HEALTH_TEST_PORT)
-            assert data["ready"] is False
-        finally:
-            _proxy_ready = True
-
-    def test_ready_503_during_shutdown(self, proxy_server):
-        _proxy_ready = False
-        _shutdown_event.set()
-        try:
-            status, data = _make_request("/ready", _HEALTH_TEST_PORT)
-            assert status == 503
-            assert data["status"] == "shutting_down"
-        finally:
-            _proxy_ready = True
-            _shutdown_event.clear()
-
-    def test_ready_no_auth_required(self, proxy_server):
-        _proxy_ready = True
-        _shutdown_event.clear()
-        status, _ = _make_request("/ready", _HEALTH_TEST_PORT)
+        status, data = _make_request("/health", port)
         assert status == 200
-
-    def test_ready_response_under_50ms(self, proxy_server):
-        _proxy_ready = True
-        _shutdown_event.clear()
-        t0 = time.monotonic()
-        _make_request("/ready", _HEALTH_TEST_PORT)
-        elapsed_ms = (time.monotonic() - t0) * 1000
-        assert elapsed_ms < 50, f"/ready took {elapsed_ms:.1f}ms (>50ms)"
-
-    def test_ready_starting_up_reason(self, proxy_server):
-        _proxy_ready = False
-        _shutdown_event.clear()
-        try:
-            _, data = _make_request("/ready", _HEALTH_TEST_PORT)
-            assert data["status"] == "starting_up"
-        finally:
-            _proxy_ready = True
+        assert data["status"] == "shutting_down"
+        assert data["is_shutting_down"] is True
