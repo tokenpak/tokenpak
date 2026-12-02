@@ -10,6 +10,8 @@ from pathlib import Path
 
 from tokenpak.status.binding import ENV, valid_session, write_session
 
+__all__: list[str] = []
+
 
 def handle(payload: dict, action: str) -> int:
     sid = payload.get("session_id")
