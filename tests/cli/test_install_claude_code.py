@@ -42,6 +42,8 @@ Coverage retained for current production:
   9. auto_detect_mode (tmux / IDE via TERM_PROGRAM / cli fallback)
  10. MODE_PROFILE_MAP (asserted against current canonical values)
  11. restore_backup (round-trip)
+ 12. unparseable settings.json (refused before any write, bytes preserved;
+     missing-file and valid-file paths unchanged)
 """
 
 from __future__ import annotations
@@ -53,10 +55,13 @@ from unittest import mock
 
 import pytest
 
+from tokenpak.cli.commands import install as install_mod
 from tokenpak.cli.commands.install import (
     MODE_PROFILE_MAP,
     PROXY_URL,
+    ClaudeSettingsError,
     _atomic_write_settings,
+    _load_settings_for_update,
     _read_settings,
     _settings_path,
     _systemd_unit_path,
@@ -219,6 +224,8 @@ def test_read_settings_missing(tmp_home):
 
 
 def test_read_settings_invalid_json(claude_dir):
+    """The inspect-only reader stays lenient; writers use
+    _load_settings_for_update (section 13) so this ``{}`` is never written back."""
     p = claude_dir / "settings.json"
     p.write_text("not json", encoding="utf-8")
     assert _read_settings() == {}
@@ -468,3 +475,130 @@ def test_no_claude_code_exits(tmp_home):
     """Spec: if neither binary nor ~/.claude/ exists, installer exits 1.
     v1.5.2 run_install_cmd doesn't gate on these. Restoration tracked
     under #106 follow-up."""
+
+
+# ---------------------------------------------------------------------------
+# 13. unparseable settings.json — refused before any write, bytes intact
+#
+# The installer read settings through a helper that answers ``{}`` for a file
+# it cannot parse, the same as for a missing one, and wrote that dict back:
+# one stray comma in a hand-edited settings.json and the whole file was
+# replaced by two routing keys, with no backup.
+# ---------------------------------------------------------------------------
+
+# CRLF line endings, a comment and a trailing comma: what a hand edit on
+# Windows leaves behind. Compared byte-for-byte, never re-serialised.
+MALFORMED_SETTINGS = (
+    b'{\r\n  // hand-edited\r\n  "env": {"KEEP_ME": "yes",},\r\n'
+    b'  "permissions": {"allow": ["Bash(git status)"]}\r\n}\r\n'
+)
+
+
+def _json_error(raw: bytes) -> str:
+    """The parse error json itself reports for *raw* (stable across versions)."""
+    with pytest.raises(json.JSONDecodeError) as excinfo:
+        json.loads(raw)
+    return str(excinfo.value)
+
+
+@pytest.fixture()
+def malformed_settings(claude_dir):
+    f = claude_dir / "settings.json"
+    f.write_bytes(MALFORMED_SETTINGS)
+    return f
+
+
+@pytest.fixture()
+def no_openclaw(monkeypatch):
+    """Keep run_install_cmd off the OpenClaw detection path; report calls."""
+    stub = mock.MagicMock()
+    monkeypatch.setattr(install_mod, "_setup_openclaw_if_present", stub)
+    return stub
+
+
+def _assert_untouched(settings_file):
+    assert settings_file.read_bytes() == MALFORMED_SETTINGS
+    # No backup, no temp file, nothing else written next to it.
+    assert sorted(p.name for p in settings_file.parent.iterdir()) == ["settings.json"]
+
+
+def test_load_settings_for_update_missing_is_empty(tmp_home):
+    assert _load_settings_for_update() == {}
+
+
+def test_load_settings_for_update_names_file_and_parse_error(malformed_settings):
+    with pytest.raises(ClaudeSettingsError) as excinfo:
+        _load_settings_for_update()
+    assert excinfo.value.path == malformed_settings
+    message = str(excinfo.value)
+    assert str(malformed_settings) in message
+    assert _json_error(MALFORMED_SETTINGS) in message
+
+
+def test_load_settings_for_update_rejects_non_object(claude_dir):
+    p = claude_dir / "settings.json"
+    p.write_bytes(b'["not", "an", "object"]\n')
+    with pytest.raises(ClaudeSettingsError) as excinfo:
+        _load_settings_for_update()
+    assert str(p) in str(excinfo.value)
+    assert "JSON object" in str(excinfo.value)
+    assert p.read_bytes() == b'["not", "an", "object"]\n'
+
+
+def test_configure_settings_refuses_malformed_settings(malformed_settings):
+    with pytest.raises(ClaudeSettingsError) as excinfo:
+        configure_settings(mode="cli")
+    assert str(malformed_settings) in str(excinfo.value)
+    assert _json_error(MALFORMED_SETTINGS) in str(excinfo.value)
+    _assert_untouched(malformed_settings)
+
+
+def test_configure_settings_refuses_unreadable_settings(claude_dir):
+    """A settings.json we cannot read at all is not a missing one either."""
+    (claude_dir / "settings.json").mkdir()
+    with pytest.raises(ClaudeSettingsError):
+        configure_settings(mode="cli")
+    assert (claude_dir / "settings.json").is_dir()
+    assert sorted(p.name for p in claude_dir.iterdir()) == ["settings.json"]
+
+
+def test_run_install_cmd_refuses_malformed_settings(tmp_home, malformed_settings, no_openclaw):
+    """The failure comes first: no systemd unit, no OpenClaw setup, no write."""
+    args = _fake_args(systemd=True, mode="cli")
+    with pytest.raises(ClaudeSettingsError) as excinfo:
+        run_install_cmd(args)
+    assert str(malformed_settings) in str(excinfo.value)
+    _assert_untouched(malformed_settings)
+    assert not _systemd_unit_path().exists()
+    no_openclaw.assert_not_called()
+
+
+def test_setup_platform_does_not_report_configured_for_malformed_settings(
+    tmp_home, malformed_settings, no_openclaw
+):
+    """setup_platform returns status=configured whenever run_install_cmd
+    returns, so the refusal has to be an exception, not a return value."""
+    from tokenpak.sdk.registry import setup_platform
+
+    with pytest.raises(ClaudeSettingsError):
+        setup_platform("claude_cli")
+    _assert_untouched(malformed_settings)
+
+
+def test_run_install_cmd_still_creates_missing_settings(tmp_home, no_openclaw):
+    """Missing file (and missing ~/.claude/) is unchanged: it gets created."""
+    run_install_cmd(_fake_args(mode="cli"))
+    data = json.loads(_settings_path().read_text())
+    assert data == {"env": {"ANTHROPIC_BASE_URL": PROXY_URL, "TOKENPAK_PROFILE": "balanced"}}
+    no_openclaw.assert_called_once_with(PROXY_URL)
+
+
+def test_configure_settings_reads_utf8_with_bom_as_valid(claude_dir):
+    """A valid file is not 'unparseable' because of its encoding: a UTF-8 BOM
+    (PowerShell's default) and non-ASCII values parse on every platform."""
+    p = claude_dir / "settings.json"
+    p.write_bytes(b"\xef\xbb\xbf" + '{"env": {"NOTE": "café"}}'.encode("utf-8"))
+    configure_settings(mode="cli")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    assert data["env"]["NOTE"] == "café"
+    assert data["env"]["ANTHROPIC_BASE_URL"] == PROXY_URL
