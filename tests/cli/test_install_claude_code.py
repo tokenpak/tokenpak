@@ -88,11 +88,6 @@ SKIP_BACKUP_TUPLE = (
     "configure_settings returns Dict in v1.5.2; (changed, backup) tuple "
     "contract not implemented. Restoration tracked under #106 follow-up."
 )
-SKIP_BACKUP_TIMESTAMP = (
-    "_backup_settings creates `.json.bak` (single, no timestamp) in v1.5.2; "
-    "`settings.json.bak.<ts>` timestamped pattern not implemented. "
-    "Restoration tracked under #106 follow-up."
-)
 SKIP_SMOKE_RESTORE = (
     "run_install_cmd does not run smoke test or restore backup on failure "
     "in v1.5.2. Restoration tracked under #106 follow-up."
@@ -105,11 +100,6 @@ SKIP_NO_CLAUDE_GUARD = (
     "run_install_cmd does not gate on detect_claude_binary/detect_claude_dir "
     "in v1.5.2 (no SystemExit on missing Claude). Restoration tracked under "
     "#106 follow-up."
-)
-SKIP_TMP_CLEANUP = (
-    "_atomic_write_settings does not clean the tempfile on a json.dump "
-    "TypeError in v1.5.2 (the tempfile is left in place). Restoration of "
-    "tmp-cleanup-on-validation-failure tracked under #106 follow-up."
 )
 SKIP_SYSTEMD_IDEMPOTENT_BOOL = (
     "install_systemd_unit returns Path (always rewrites) in v1.5.2; "
@@ -241,16 +231,27 @@ def test_atomic_write_settings_creates_file(claude_dir):
     assert leftover == []
 
 
-@pytest.mark.skip(reason=SKIP_TMP_CLEANUP)
-def test_atomic_write_settings_no_tmp_on_validation_failure(claude_dir):
-    """Spec: if json.dump raises TypeError mid-write, no .tmp file persists.
-    v1.5.2 production leaves the tempfile in place because os.replace never
-    runs. Restoration tracked under #106 follow-up."""
+def test_atomic_write_settings_no_tmp_on_validation_failure(claude_settings):
+    """A serialization failure leaves the existing bytes and removes the temp file."""
+    before = claude_settings.read_bytes()
     data = {"key": object()}
     with pytest.raises(TypeError):
         _atomic_write_settings(data)
-    leftover = [p for p in claude_dir.iterdir() if p.suffix == ".tmp"]
-    assert leftover == []
+    assert claude_settings.read_bytes() == before
+    assert list(claude_settings.parent.glob("*.tmp")) == []
+
+
+def test_atomic_write_settings_no_tmp_on_replace_failure(claude_settings, monkeypatch):
+    before = claude_settings.read_bytes()
+
+    def fail_replace(*args):
+        raise PermissionError("settings file is busy")
+
+    monkeypatch.setattr("tokenpak.cli.commands.install.os.replace", fail_replace)
+    with pytest.raises(PermissionError, match="settings file is busy"):
+        _atomic_write_settings({"theme": "dark"})
+    assert claude_settings.read_bytes() == before
+    assert list(claude_settings.parent.glob("*.tmp")) == []
 
 
 # ---------------------------------------------------------------------------
@@ -347,15 +348,45 @@ def test_smoke_fail_restores_backup(tmp_home, claude_settings):
 
 
 # ---------------------------------------------------------------------------
-# 8. idempotency / second-run — timestamped backups not implemented
+# 8. idempotency / second-run
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_BACKUP_TIMESTAMP)
-def test_idempotent_second_run(tmp_home, claude_settings):
-    """Spec: counts settings.json.bak.<ts> across two runs.
-    v1.5.2 _backup_settings creates `.json.bak` (no timestamp).
-    Restoration tracked under #106 follow-up."""
+@pytest.mark.parametrize("entrypoint", ["install", "integrate"])
+def test_idempotent_second_run(claude_settings, monkeypatch, entrypoint):
+    from tokenpak.cli.commands.integrate import _apply_claude_code, _find, _revert_integration
+
+    monkeypatch.setattr("tokenpak.cli.commands.install.time.time_ns", lambda: 123456789)
+
+    def run():
+        if entrypoint == "install":
+            run_install_cmd(_fake_args())
+        else:
+            assert _apply_claude_code("http://localhost:8766").ok
+
+    legacy = claude_settings.with_suffix(".json.bak")
+    legacy.write_bytes(b'{"theme": "dark"}\n')
+    integration = _find("claude-code")
+    assert integration is not None
+    assert integration.backup_locator() == legacy
+    original = claude_settings.read_bytes()
+    run()
+    first_run = claude_settings.read_bytes()
+    run()
+
+    backups = sorted(claude_settings.parent.glob("settings.json.bak.*"))
+    assert [backup.name for backup in backups] == [
+        "settings.json.bak.123456789",
+        "settings.json.bak.123456790",
+    ]
+    assert [backup.read_bytes() for backup in backups] == [original, first_run]
+    assert claude_settings.read_bytes() == first_run
+    claude_settings.write_bytes(b"{}")
+    restored = _revert_integration(integration)
+    assert restored.ok
+    assert restored.backup_path == str(backups[-1])
+    assert claude_settings.read_bytes() == first_run
+    assert legacy.read_bytes() == b'{"theme": "dark"}\n'
 
 
 # ---------------------------------------------------------------------------

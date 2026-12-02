@@ -119,17 +119,17 @@ class Receipt:
 def _unroute_settings() -> "tuple[str, str]":
     """Restore Claude Code settings.json (strip tokenpak routing keys).
 
-    Prefers restoring the ``.json.bak`` written at install time; falls back to
-    stripping the keys directly so it is idempotent even with no backup.
+    Prefers restoring a timestamped backup or a legacy fixed-name backup.
+    With no backup it strips the keys directly, so it is still idempotent.
     Strips ``env.ANTHROPIC_BASE_URL`` / ``env.OPENAI_BASE_URL`` /
     ``env.TOKENPAK_PROFILE``.
     """
     from . import install as _install
 
     settings_path = _install._settings_path()
-    bak = settings_path.with_suffix(".json.bak")
+    bak = _install._latest_settings_backup()
 
-    if bak.exists():
+    if bak is not None:
         try:
             # restore_backup copies the backup over the live settings.
             _install.restore_backup(bak)
