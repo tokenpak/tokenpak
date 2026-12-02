@@ -39,6 +39,7 @@ Coverage retained for current production:
   4. run_setup_cmd (writes via configure_claude_code; honors claude_dir
      attr in args)
   5. configure_claude_code never writes credentials into settings.json
+  6. unparseable settings.json (refused before any write, bytes preserved)
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ from pathlib import Path
 
 import pytest
 
+from tokenpak.cli.commands.install import ClaudeSettingsError
 from tokenpak.cli.commands.setup import (
     OPENAI_PROXY_URL,
     PROXY_URL,
@@ -374,3 +376,68 @@ def test_no_credentials_written(claude_settings, monkeypatch):
     assert "sk-secret-key" not in raw
     assert "sk-openai-secret" not in raw
     assert PROXY_URL in raw
+
+
+# ---------------------------------------------------------------------------
+# 9. unparseable settings.json — refused before any write, bytes intact
+#
+# configure_claude_code swallowed the parse error, started over from ``{}``
+# and replaced the file. A missing file is still created (section 5).
+# ---------------------------------------------------------------------------
+
+# CRLF line endings, a comment and a trailing comma. Compared byte-for-byte.
+MALFORMED_SETTINGS = (
+    b'{\r\n  // hand-edited\r\n  "env": {"KEEP_ME": "yes",},\r\n'
+    b'  "permissions": {"allow": ["Bash(git status)"]}\r\n}\r\n'
+)
+
+
+def _json_error(raw: bytes) -> str:
+    """The parse error json itself reports for *raw* (stable across versions)."""
+    with pytest.raises(json.JSONDecodeError) as excinfo:
+        json.loads(raw)
+    return str(excinfo.value)
+
+
+def _assert_refused(excinfo, settings_file):
+    message = str(excinfo.value)
+    assert str(settings_file) in message
+    assert _json_error(MALFORMED_SETTINGS) in message
+    assert settings_file.read_bytes() == MALFORMED_SETTINGS
+    # No backup, no temp file, nothing else written next to it.
+    assert sorted(p.name for p in settings_file.parent.iterdir()) == ["settings.json"]
+
+
+def test_configure_refuses_malformed_settings(claude_settings, monkeypatch):
+    # OPENAI_API_KEY set: the widest write the wizard would otherwise make.
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    claude_settings.write_bytes(MALFORMED_SETTINGS)
+    with pytest.raises(ClaudeSettingsError) as excinfo:
+        configure_claude_code()
+    _assert_refused(excinfo, claude_settings)
+
+
+def test_run_setup_refuses_malformed_settings(claude_settings):
+    claude_settings.write_bytes(MALFORMED_SETTINGS)
+    with pytest.raises(ClaudeSettingsError) as excinfo:
+        run_setup_cmd(types.SimpleNamespace(claude_dir=None))
+    _assert_refused(excinfo, claude_settings)
+
+
+def test_run_setup_refuses_malformed_settings_in_explicit_claude_dir(tmp_path):
+    custom = tmp_path / "custom-claude"
+    custom.mkdir()
+    settings_file = custom / "settings.json"
+    settings_file.write_bytes(MALFORMED_SETTINGS)
+    with pytest.raises(ClaudeSettingsError) as excinfo:
+        run_setup_cmd(types.SimpleNamespace(claude_dir=str(custom)))
+    _assert_refused(excinfo, settings_file)
+
+
+def test_run_setup_still_creates_missing_explicit_claude_dir(tmp_path):
+    """Missing-file behavior is unchanged, including a claude_dir that does
+    not exist yet: it is created and the file written."""
+    custom = tmp_path / "not-there-yet" / ".claude"
+    run_setup_cmd(types.SimpleNamespace(claude_dir=str(custom)))
+    data = json.loads((custom / "settings.json").read_text())
+    assert data["env"]["ANTHROPIC_BASE_URL"] == PROXY_URL
