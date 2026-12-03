@@ -45,10 +45,17 @@ Callsites that need a directory must call ``ensure_home()`` (creates
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import closing, contextmanager
+from functools import partial
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 CANONICAL_DIRNAME = ".tpk"
 LEGACY_DIRNAME = ".tokenpak"
@@ -875,24 +882,114 @@ def is_legacy() -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _is_valid_monitor_db(p: Path) -> bool:
-    """Check whether *p* is a usable monitor DB (exists, SQLite, has schema)."""
+_MONITOR_PROBE_TIMEOUT = 2
+
+
+def _monitor_file_version(path: Path) -> tuple[int, int, int, int]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _stage_monitor_files(path: Path, snapshot: Path) -> None:
+    """Stage matching database and recovery files for a private SQLite probe."""
+    sidecars = [
+        (path.with_name(path.name + suffix), snapshot.with_name(snapshot.name + suffix))
+        for suffix in ("-wal", "-journal")
+    ]
+    deadline = time.monotonic() + _MONITOR_PROBE_TIMEOUT
+    while True:
+        try:
+            present = [source.exists() for source, _ in sidecars]
+            sources = [(path, snapshot)]
+            for (original, staged), exists in zip(sidecars, present):
+                if exists:
+                    sources.append((original, staged))
+                else:
+                    staged.unlink(missing_ok=True)
+            versions = [_monitor_file_version(original) for original, _ in sources]
+
+            for original, staged in sources:
+                shutil.copyfile(original, staged)
+            # A writer may checkpoint or recycle the WAL during the copy.
+            # Compare bytes as well as filesystem metadata.
+            for original, staged in sources:
+                with original.open("rb") as source, staged.open("rb") as copy:
+                    chunks = iter(partial(source.read, 1024 * 1024), b"")
+                    if not all(chunk == copy.read(len(chunk)) for chunk in chunks) or copy.read(1):
+                        break
+            else:
+                if present == [source.exists() for source, _ in sidecars] and versions == [
+                    _monitor_file_version(original) for original, _ in sources
+                ]:
+                    return
+        except FileNotFoundError:
+            # Last close can checkpoint the main file and remove the WAL.
+            pass
+        if time.monotonic() >= deadline:
+            raise sqlite3.OperationalError("monitor database changed during staging")
+        time.sleep(0.01)
+
+
+@contextmanager
+def _open_monitor_probe(path: Path) -> Iterator[sqlite3.Connection]:
+    with tempfile.TemporaryDirectory(prefix="tokenpak-monitor-") as directory:
+        snapshot = Path(directory) / "monitor.db"
+        if os.name == "posix":
+            # Closing raw file descriptors here could drop this process's
+            # SQLite record locks on the same inode, including writer locks.
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "import sys; from pathlib import Path; "
+                    "sys.path.insert(0, sys.argv[1]); "
+                    "from tokenpak._paths import _stage_monitor_files; "
+                    "_stage_monitor_files(Path(sys.argv[2]), Path(sys.argv[3]))",
+                    str(Path(__file__).resolve().parents[1]),
+                    str(path),
+                    str(snapshot),
+                ],
+                capture_output=True,
+                check=True,
+                timeout=_MONITOR_PROBE_TIMEOUT + 5,
+            )
+        else:
+            _stage_monitor_files(path, snapshot)
+        # SQLite rebuilds the WAL index or rolls back a hot journal here.
+        with closing(sqlite3.connect(snapshot, timeout=_MONITOR_PROBE_TIMEOUT)) as conn:
+            yield conn
+
+
+def _probe_monitor_db(p: Path, *, count_rows: bool = False) -> tuple[bool, int]:
+    """Check the monitor schema and optionally count rows in the same database."""
     try:
-        resolved = p.resolve() if p.is_symlink() else p
+        resolved = p.resolve()
         if not resolved.is_file():
-            return False
+            return False, 0
         if resolved.stat().st_size < 100:
-            return False
-        conn = sqlite3.connect(str(resolved), timeout=2)
-        cur = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-            (_MONITOR_TABLE,),
-        )
-        found = cur.fetchone() is not None
-        conn.close()
-        return found
+            return False, 0
+        with _open_monitor_probe(resolved) as conn:
+            found = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                (_MONITOR_TABLE,),
+            ).fetchone()
+            if found is None:
+                return False, 0
+            if count_rows:
+                try:
+                    return True, conn.execute(f"SELECT COUNT(*) FROM {_MONITOR_TABLE}").fetchone()[
+                        0
+                    ]
+                except sqlite3.Error:
+                    pass
+            return True, 0
     except Exception:
-        return False
+        return False, 0
+
+
+def _is_valid_monitor_db(p: Path) -> bool:
+    return _probe_monitor_db(p)[0]
 
 
 def _monitor_db_candidates() -> list[Path]:
@@ -956,7 +1053,7 @@ def monitor_db_candidates() -> list[dict[str, Any]]:
     Each entry: {path, exists, valid, rows, selected}.
     """
     results: list[dict[str, Any]] = []
-    selected_path = monitor_db(mode="read")
+    selected_path = None
     for candidate in _monitor_db_candidates():
         entry: dict[str, Any] = {
             "path": str(candidate),
@@ -965,18 +1062,14 @@ def monitor_db_candidates() -> list[dict[str, Any]]:
             "rows": 0,
             "selected": False,
         }
-        if _is_valid_monitor_db(candidate):
+        valid, rows = _probe_monitor_db(candidate, count_rows=True)
+        if valid:
+            resolved = candidate.resolve()
+            if selected_path is None:
+                selected_path = resolved
             entry["valid"] = True
-            entry["selected"] = (
-                selected_path is not None and candidate.resolve() == selected_path.resolve()
-            )
-            try:
-                conn = sqlite3.connect(str(candidate.resolve()), timeout=2)
-                cur = conn.execute(f"SELECT COUNT(*) FROM {_MONITOR_TABLE}")
-                entry["rows"] = cur.fetchone()[0]
-                conn.close()
-            except Exception:
-                pass
+            entry["selected"] = resolved == selected_path
+            entry["rows"] = rows
         results.append(entry)
     return results
 
