@@ -81,103 +81,89 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
 
     log_path = _proxy_stats.default_log_path()
     backup = log_path.with_suffix(".jsonl.1")
-    if count > 0:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
     cache_hits = 0
     total_cache_read = 0
 
     now = datetime.now(tz=timezone.utc)
     start_time = now - timedelta(hours=hours)
 
-    for _ in range(count):
-        # Spread requests across the time window, favoring business hours (9-17)
-        # Total seconds in the window
-        total_seconds = hours * 3600
+    total_events = demo_events = 0
+    with _proxy_stats._locked_log_family(log_path, create=count > 0) as locked:
+        for _ in range(count):
+            # Spread requests across the time window, favoring business hours (9-17)
+            # Total seconds in the window
+            total_seconds = hours * 3600
 
-        # Pick a random timestamp within the window
-        random_seconds = random.randint(0, int(total_seconds))
-        base_ts_dt = start_time + timedelta(seconds=random_seconds)
+            # Pick a random timestamp within the window
+            random_seconds = random.randint(0, int(total_seconds))
+            base_ts_dt = start_time + timedelta(seconds=random_seconds)
 
-        # If this hour is off-hours and we're in the 70% business hour bucket,
-        # or it's business hours and we're in the 30% off-hours bucket,
-        # adjust the hour
-        current_hour = base_ts_dt.hour
-        is_business_hour = 9 <= current_hour <= 17
-        prefer_business = random.random() < 0.7
+            # If this hour is off-hours and we're in the 70% business hour bucket,
+            # or it's business hours and we're in the 30% off-hours bucket,
+            # adjust the hour
+            current_hour = base_ts_dt.hour
+            is_business_hour = 9 <= current_hour <= 17
+            prefer_business = random.random() < 0.7
 
-        if prefer_business and not is_business_hour:
-            # Move to a business hour while preserving the day
-            target_hour = random.randint(9, 17)
-            ts_dt = base_ts_dt.replace(hour=target_hour)
-        elif not prefer_business and is_business_hour:
-            # Move to an off-hour while preserving the day
-            target_hour = random.choice(list(range(0, 9)) + list(range(18, 24)))
-            ts_dt = base_ts_dt.replace(hour=target_hour)
-        else:
-            ts_dt = base_ts_dt
+            if prefer_business and not is_business_hour:
+                # Move to a business hour while preserving the day
+                target_hour = random.randint(9, 17)
+                ts_dt = base_ts_dt.replace(hour=target_hour)
+            elif not prefer_business and is_business_hour:
+                # Move to an off-hour while preserving the day
+                target_hour = random.choice(list(range(0, 9)) + list(range(18, 24)))
+                ts_dt = base_ts_dt.replace(hour=target_hour)
+            else:
+                ts_dt = base_ts_dt
 
-        # Select model
-        model = random.choice(models)
+            # Select model
+            model = random.choice(models)
 
-        # Token counts with realistic ranges
-        input_tokens_raw = random.randint(500, 4000)
-        is_cache_hit = random.random() < 0.70
+            # Token counts with realistic ranges
+            input_tokens_raw = random.randint(500, 4000)
+            is_cache_hit = random.random() < 0.70
 
-        if is_cache_hit:
-            cache_hits += 1
-            cache_read = random.randint(100, input_tokens_raw // 2)
-            total_cache_read += cache_read
-            compression_ratio = random.uniform(0.65, 0.85)
-        else:
-            cache_read = 0
-            compression_ratio = random.uniform(0.80, 0.95)
+            if is_cache_hit:
+                cache_hits += 1
+                cache_read = random.randint(100, input_tokens_raw // 2)
+                total_cache_read += cache_read
+                compression_ratio = random.uniform(0.65, 0.85)
+            else:
+                cache_read = 0
+                compression_ratio = random.uniform(0.80, 0.95)
 
-        input_tokens_sent = int(input_tokens_raw * compression_ratio)
-        output_tokens = random.randint(100, 2000)
-        latency_ms = random.randint(500, 5000)
+            input_tokens_sent = int(input_tokens_raw * compression_ratio)
+            output_tokens = random.randint(100, 2000)
+            latency_ms = random.randint(500, 5000)
 
-        event_dict = {
-            "ts": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model": model,
-            "input_tokens": input_tokens_raw,
-            "output_tokens": output_tokens,
-            "ratio": round(compression_ratio, 4),
-            "latency_ms": int(latency_ms),
-            "status": "ok",
-            _DEMO_MARKER: True,
-            "cache_read": cache_read,
-            "input_tokens_sent": input_tokens_sent,
-        }
+            event_dict = {
+                "ts": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "model": model,
+                "input_tokens": input_tokens_raw,
+                "output_tokens": output_tokens,
+                "ratio": round(compression_ratio, 4),
+                "latency_ms": int(latency_ms),
+                "status": "ok",
+                _DEMO_MARKER: True,
+                "cache_read": cache_read,
+                "input_tokens_sent": input_tokens_sent,
+            }
 
-        # Match the shutdown writer: rotate at the limit before appending,
-        # keeping one backup. An append may take the active file over the limit.
-        try:
-            size = log_path.stat().st_size
-        except FileNotFoundError:
-            size = 0
-        if size >= _proxy_stats.MAX_LOG_BYTES:
-            log_path.replace(backup)
-        with log_path.open("a+b") as fh:
-            # A retained tail may lack its newline. Keep its bytes intact
-            # and start the new record on a separate line.
-            separator = b""
-            if fh.seek(0, os.SEEK_END):
-                fh.seek(-1, os.SEEK_END)
-                if fh.read(1) != b"\n":
-                    separator = b"\n"
-            fh.write(separator + json.dumps(event_dict).encode("utf-8") + b"\n")
+            _proxy_stats._append_log_record(
+                log_path, json.dumps(event_dict).encode("utf-8") + b"\n"
+            )
+
+        if locked:
+            for path in (log_path, backup):
+                try:
+                    with path.open("rb") as fh:
+                        for line in fh:
+                            total_events += bool(line.strip())
+                            demo_events += _is_demo_record(line)
+                except FileNotFoundError:
+                    continue
 
     cache_hit_rate = cache_hits / count if count > 0 else 0
-    total_events = demo_events = 0
-    for path in (log_path, backup):
-        try:
-            with path.open("rb") as fh:
-                for line in fh:
-                    total_events += bool(line.strip())
-                    demo_events += _is_demo_record(line)
-        except FileNotFoundError:
-            continue
-
     return {
         "events": count,
         "cache_hit_rate": cache_hit_rate,
@@ -252,8 +238,10 @@ def clear_demo_data() -> dict[str, Any]:
     """Remove explicitly marked demo events from the active log and its backup."""
     log_path = _proxy_stats.default_log_path()
     deleted = remaining = 0
-    for path in (log_path, log_path.with_suffix(".jsonl.1")):
-        file_deleted, file_remaining = _clear_demo_log(path)
-        deleted += file_deleted
-        remaining += file_remaining
+    with _proxy_stats._locked_log_family(log_path, create=False) as locked:
+        if locked:
+            for path in (log_path, log_path.with_suffix(".jsonl.1")):
+                file_deleted, file_remaining = _clear_demo_log(path)
+                deleted += file_deleted
+                remaining += file_remaining
     return {"deleted_events": deleted, "remaining_events": remaining}
