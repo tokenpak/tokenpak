@@ -162,3 +162,93 @@ def test_proxy_server_uses_compression_stats(log_path):
 
     assert isinstance(proxy.compression_stats, CompressionStats)
     assert proxy.compression_stats.log_path == log_path
+
+
+@pytest.mark.parametrize("bytes_below_limit", [0, 1], ids=["at-limit", "cross-limit"])
+def test_demo_seed_rotates_at_the_shared_limit(log_path, monkeypatch, bytes_below_limit):
+    from tokenpak.telemetry import _proxy_stats
+    from tokenpak.telemetry.demo import seed_demo_data
+
+    real = b'{"model":"historical","input_tokens":100,"output_tokens":50}\r\n'
+    log_path.parent.mkdir()
+    log_path.write_bytes(real)
+    backup = log_path.with_suffix(".jsonl.1")
+    backup.write_bytes(b'{"model":"expired"}\n')
+    limit = len(real) + bytes_below_limit
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", limit)
+
+    result = seed_demo_data(count=1)
+    archived = real
+    if bytes_below_limit:
+        assert backup.read_bytes() == b'{"model":"expired"}\n'
+        assert log_path.stat().st_size > limit
+        assert result["total_events"] == 3
+        assert result["demo_events"] == 1
+        archived = log_path.read_bytes()
+        result = seed_demo_data(count=1)
+
+    assert backup.read_bytes() == archived
+    assert json.loads(log_path.read_bytes())["is_demo"] is True
+    assert result["total_events"] == 2 + bytes_below_limit
+    assert result["demo_events"] == 1 + bytes_below_limit
+
+
+def test_demo_cleanup_after_proxy_shutdown_rotation(log_path, monkeypatch):
+    from tokenpak.proxy.server import ProxyServer
+    from tokenpak.telemetry import _proxy_stats
+    from tokenpak.telemetry.demo import clear_demo_data, seed_demo_data
+
+    seed_demo_data(count=1)
+    historical = b' {"model":"historical","input_tokens":100,"output_tokens":50} \r\n'
+    summary = b'{"type":"shutdown","requests_total":1}\n'
+    with log_path.open("ab") as log:
+        log.write(historical + summary)
+    before_shutdown = log_path.read_bytes()
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", len(before_shutdown))
+
+    proxy = ProxyServer()
+    proxy._server = Mock()
+    proxy.session["requests"] = 1
+    proxy.stop()
+
+    backup = log_path.with_suffix(".jsonl.1")
+    assert backup.read_bytes() == before_shutdown
+    shutdown = log_path.read_bytes()
+    assert json.loads(shutdown)["event"] == "shutdown"
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", MAX_LOG_BYTES)
+    result = seed_demo_data(count=1)
+
+    assert result["total_events"] == 5
+    assert result["demo_events"] == 2
+    assert clear_demo_data() == {"deleted_events": 2, "remaining_events": 3}
+    assert log_path.read_bytes() == shutdown
+    assert backup.read_bytes() == historical + summary
+    assert clear_demo_data() == {"deleted_events": 0, "remaining_events": 3}
+
+
+def test_demo_cleanup_preserves_unclassified_records_in_backup(log_path):
+    from tokenpak.telemetry.demo import clear_demo_data, seed_demo_data
+
+    assert seed_demo_data(count=0)["total_events"] == 0
+    assert clear_demo_data() == {"deleted_events": 0, "remaining_events": 0}
+    assert not log_path.parent.exists()
+    log_path.parent.mkdir()
+    backup = log_path.with_suffix(".jsonl.1")
+    opaque = (
+        b'{"model":"legacy","tokens_in":100,"tokens_out":50}\r\n'
+        b'{"is_demo":false}\n{"is_demo":"true"}\n{"is_demo":1}\n'
+        b'{"is_demo":null}\n{"payload":{"is_demo":true}}\n'
+        b'{"is_demo":false,"is_demo":true}\n'
+        b'{"is_demo":true,"ratio":NaN}\n{"is_demo":true,"ratio":Infinity}\n'
+        b'["is_demo",true]\n"opaque"\n0\ntrue\nnull\n'
+        b'\r\n{"is_demo":true,\n\xff'
+    )
+    backup.write_bytes(b'{"is_demo":true}\n' + opaque)
+
+    result = seed_demo_data(count=0)
+    assert result["demo_events"] == 1
+    assert result["total_events"] == 17
+    assert clear_demo_data() == {"deleted_events": 1, "remaining_events": 16}
+    assert backup.read_bytes() == opaque
+    assert not log_path.exists()
+    assert clear_demo_data() == {"deleted_events": 0, "remaining_events": 16}
