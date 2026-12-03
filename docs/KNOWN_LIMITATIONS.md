@@ -1,6 +1,6 @@
 # TokenPak — Known Limitations & When NOT to Use
 
-An honest list of what isn't yet at production quality in the open-source release, and where TokenPak is *not* the right fit today. Current as of **v1.14.0**. Each entry names a **retirement condition** — the concrete signal that removes it.
+An honest list of what isn't yet at production quality in the open-source release, and where TokenPak is *not* the right fit today. Current as of **v1.31.1**. Each entry names a **retirement condition** — the concrete signal that removes it.
 
 ## Activation does not unlock Pro features yet
 
@@ -10,29 +10,26 @@ An honest list of what isn't yet at production quality in the open-source releas
 - **Workaround:** none needed for open-source use — every OSS feature works without activation.
 - **Retirement condition:** the Pro signature verifier ships with a production key and `activate` reports a verified entitlement.
 
-## Spend Guard is warn-only in the open-source build
+## Spend Guard stops a request and waits for you; Pro automation is not shipped
 
-- **What this affects:** budget / spend caps in the open-source proxy.
-- **Intentional vs. bug:** intentional (tier boundary).
-- **Current behavior:** the open-source Spend Guard surfaces warnings and reports on spend; the hard-stop "actually block the request" enforcement path is a Pro feature.
-- **Workaround:** use the warnings and reports to monitor spend; set conservative caps and act on the surfaced signals.
-- **Retirement condition:** hard-stop enforcement becomes available in the open-source build, or is documented as permanently Pro-only.
+- **What this affects:** what happens when a request crosses a Spend Guard limit in the open-source proxy.
+- **Intentional vs. bug:** intentional (tier boundary and roadmap).
+- **Current behavior:** the open-source build enforces Spend Guard limits locally, and the guard is on by default. Before a request leaves your machine, the proxy estimates its size and cost against the selected model.
+    - **Block (held):** by default, a request estimated at 90% or more of the model's context window gets HTTP `402` with `error.type` `tokenpak_spend_guard_blocked` and a `pending_id`. The proxy holds it and sends it to the provider only after you release it with a `yes` reply or a leading `[TIP: allow=once]` directive. A `no` reply cancels it.
+    - **Hard stop:** a request estimated at 100% or more of the context window gets HTTP `402` with `error.type` `tokenpak_spend_guard_hard_blocked`. No reply or directive releases it.
+    - The local proxy answers a blocked request itself and does not forward it. Guard decisions are recorded in the local `spend_guard.db` audit log in your TokenPak home.
+    - Limits apply only to requests sent through the TokenPak proxy, and they use pre-send estimates, not your provider's final bill.
+    - The open-source build has no automation that acts on a block for you. Pro reroute recommendations are planned and are not part of this release.
+- **Workaround:** release or cancel held requests yourself. For a run you expect to be large, pre-declare it with `[TIP: allow=once max=$N]`. Thresholds, the `402` response shape and audit queries are in the [Spend Guard guide](spend-guard.md).
+- **Retirement condition:** Pro automation for held requests ships and is documented as available.
 
-## `tokenpak setup` has rough edges — prefer `tokenpak home init`
+## Some CLI messages still print the legacy path string
 
-- **What this affects:** first-run setup.
-- **Intentional vs. bug:** known rough edge (convergence in progress).
-- **Current behavior:** the `setup` flow has more than one code path and can behave inconsistently in some edge cases.
-- **Workaround:** use `tokenpak home init` — the cleaner path for establishing the canonical home directory.
-- **Retirement condition:** the setup flow converges to a single implementation and `setup` is the recommended entry point.
-
-## Some `doctor` messages still print the legacy path string
-
-- **What this affects:** cosmetic diagnostic output in `tokenpak doctor`.
+- **What this affects:** cosmetic output outside `tokenpak doctor`.
 - **Intentional vs. bug:** cosmetic bug (display only).
-- **Current behavior:** several diagnostic messages still print the legacy `~/.tokenpak/` path even when the canonical `~/.tpk/` home is in use. Actual path *resolution* honors the canonical home — only the printed strings lag.
-- **Workaround:** trust `tokenpak home path` for the active home; a legacy string in a message does not change behavior.
-- **Retirement condition:** the diagnostic strings are migrated to the canonical home path.
+- **Current behavior:** `tokenpak doctor` prints the active home. A few other messages still print the legacy `~/.tokenpak/` path when the canonical `~/.tpk/` home is in use. For example, `tokenpak logs` prints `~/.tokenpak/proxy.log` when no log file exists yet, and `tokenpak start --help` names `~/.tokenpak/config.yaml`. Path resolution follows the active home; only these printed strings lag.
+- **Workaround:** run `tokenpak home path` to see the active home. A legacy string in a message does not change behavior.
+- **Retirement condition:** CLI messages and help text print the active home path.
 
 ## Pro Cloud, marketplace, and additional-language SDKs are not shipped
 
@@ -47,7 +44,8 @@ An honest list of what isn't yet at production quality in the open-source releas
 TokenPak earns trust by being honest about non-fit. It is **not** the right choice today when:
 
 - **There is nothing to measure or reuse** — a pure byte-pass path (no repeated context to pack, no eligible savings) won't show savings; TokenPak reports "unknown" rather than a fabricated percentage.
-- **You need hard spend enforcement in the open-source build** — the OSS Spend Guard warns but does not block; if you require a hard stop, that is a Pro feature today.
+- **You need a spend limit across all of your provider usage** — Spend Guard blocks only requests sent through the local TokenPak proxy. It does not replace the limits you set in your provider account.
+- **You want TokenPak to act on a spend limit for you** — the open-source Spend Guard blocks the request and waits for your decision. Pro reroute recommendations are planned, not shipped.
 - **You need at-rest encryption of local stores** — the open-source build does not encrypt local cache or telemetry at rest, and plugins run in-process (it is not a sandbox).
 - **You want a managed cloud service** — TokenPak runs locally on your machine, loopback-only; there is no hosted offering in this release.
 
