@@ -20,7 +20,7 @@ def settings_path(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("original", "error"),
     [
-        (b'{\r\n  "theme": "dark",\r\n}\r\n', "Expecting property name"),
+        (b'{\r\n  "theme": "dark",\r\n}\r\n', None),
         (b"", "Expecting value"),
         (b"{\xff}", "invalid start byte"),
         (b'["dark"]\r\n', "expected a JSON object"),
@@ -42,9 +42,15 @@ def test_invalid_settings_preserved(settings_path, original, error, existing_bac
     assert {path.name: path.read_bytes() for path in settings_path.parent.iterdir()} == expected
     assert not result.ok
     assert result.backup_path is None
-    assert error in result.error
-    if error != "permissions_not_dict":
-        assert str(settings_path) in result.error
+    if error is None:
+        with pytest.raises(json.JSONDecodeError) as exc_info:
+            json.loads(original)
+        error = str(exc_info.value)
+    if error == "permissions_not_dict":
+        assert result.error == error
+    else:
+        assert result.error.startswith(f"{settings_path} could not be parsed: ")
+        assert error in result.error
 
 
 def test_unreadable_settings_preserved(settings_path, monkeypatch):
