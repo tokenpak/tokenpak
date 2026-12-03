@@ -304,13 +304,25 @@ def _migration_unresolved_count(receipt: Optional[dict[str, Any]]) -> Optional[i
     per-action ``summary``; their conflict count is the best record there is.
     """
     if not isinstance(receipt, dict):
-        return 0
+        return None
     listed = receipt.get("unresolved")
     summary = receipt.get("summary")
     listed_count = len(listed) if isinstance(listed, list) else None
+    if not isinstance(summary, dict):
+        return listed_count
+
+    # The writer only records actions that occurred, so a missing CONFLICT key
+    # in a summary means zero. Preserve whole floats and integer text.
+    count = summary.get(_RECEIPT_CONFLICT, 0)
+    if isinstance(count, bool) or not isinstance(count, (int, float, str)):
+        return listed_count
+    if isinstance(count, float) and not count.is_integer():
+        return listed_count
     try:
-        conflicts = int(summary.get(_RECEIPT_CONFLICT, 0)) if isinstance(summary, dict) else 0
-    except (TypeError, ValueError, OverflowError):
+        conflicts = int(count)
+    except ValueError:
+        return listed_count
+    if conflicts < 0:
         return listed_count
     return max(listed_count or 0, conflicts)
 
