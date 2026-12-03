@@ -127,6 +127,10 @@ def pessimistic_output_reservation(
 
 def _private_connection(path: Path, *, write: bool, create: bool = False) -> sqlite3.Connection:
     if create:
+        # Windows can follow a dangling file symlink during exclusive creation.
+        # Inspect the directory entry before attempting to create the store.
+        if os.name == "nt" and path.is_symlink():
+            raise ReservationUnavailable("reservation store must be an owned regular file")
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             fd = os.open(

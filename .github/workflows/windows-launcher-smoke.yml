@@ -75,6 +75,11 @@ jobs:
           Set-Location $smoke
           & $python -I -X utf8 -m pytest -q test_cli_surface_trust.py::test_unknown_command_help_flag_exits_nonzero
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Spend Guard reservation-store tests
+        run: |
+          $python = Join-Path $env:RUNNER_TEMP 'launcher smoke venv/Scripts/python.exe'
+          & $python -X utf8 -m pytest -q -rs tests/proxy/spend_guard/test_durable_reservations.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload wheel and native execution evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
