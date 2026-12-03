@@ -11,6 +11,9 @@ from tokenpak.proxy.stats import ROLLING_WINDOW, CompressionStats
 @pytest.fixture
 def log_path(tmp_path, monkeypatch):
     home = tmp_path / "tokenpak"
+    # Existing logs can resolve from either user-home directory.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("TOKENPAK_HOME", str(home))
     return home / "compression_events.jsonl"
 
