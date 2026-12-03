@@ -2,10 +2,11 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
 import pytest
 
-from tokenpak.proxy.stats import ROLLING_WINDOW, CompressionStats
+from tokenpak.proxy.stats import MAX_LOG_BYTES, ROLLING_WINDOW, CompressionStats
 
 
 @pytest.fixture
@@ -95,6 +96,53 @@ def test_shutdown_reports_log_write_failure(stats, log_path, capsys):
 
     assert stats.flush_shutdown_record({"type": "shutdown"}) is False
     assert "telemetry write dropped (shutdown_record)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bytes_below_limit", [0, 1], ids=["at-limit", "cross-limit"])
+def test_proxy_shutdown_rotates_compression_log(log_path, bytes_below_limit):
+    from tokenpak.proxy.server import ProxyServer
+
+    def stop_session(requests):
+        proxy = ProxyServer()
+        proxy._server = Mock()
+        proxy.session["requests"] = requests
+        proxy.stop()
+
+    log_path.parent.mkdir(parents=True)
+    legacy_event = {"model": "legacy", "input_tokens": 100, "output_tokens": 50}
+    legacy_line = json.dumps(legacy_event).encode("utf-8")
+    initial_size = MAX_LOG_BYTES - bytes_below_limit
+    previous_log = legacy_line + b" " * (initial_size - len(legacy_line) - 2) + b"\r\n"
+    log_path.write_bytes(previous_log)
+    backup = log_path.with_suffix(".jsonl.1")
+    previous_backup = b'{"event": "shutdown", "session_requests": 0}\r\n'
+    backup.write_bytes(previous_backup)
+
+    stop_session(1)
+    if bytes_below_limit:
+        assert log_path.stat().st_size > MAX_LOG_BYTES
+        assert backup.read_bytes() == previous_backup
+        previous_log = log_path.read_bytes()
+        stop_session(2)
+
+    assert log_path.stat().st_size < MAX_LOG_BYTES
+    active_lines = log_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    assert len(active_lines) == 1
+    assert active_lines[0].endswith("\n")
+    active = json.loads(active_lines[0])
+    assert active["event"] == "shutdown"
+    assert active["session_requests"] == (2 if bytes_below_limit else 1)
+    assert backup.read_bytes() == previous_log
+    assert previous_log.endswith(b"\n")
+    assert set(log_path.parent.glob(f"{log_path.name}*")) == {log_path, backup}
+    archived = [json.loads(line) for line in backup.read_text(encoding="utf-8").splitlines()]
+    assert archived[0] == legacy_event
+    if bytes_below_limit:
+        assert len(archived) == 2
+        assert archived[1]["event"] == "shutdown"
+        assert archived[1]["session_requests"] == 1
+    else:
+        assert archived == [legacy_event]
 
 
 def test_concurrent_records_keep_all_requests(stats):
