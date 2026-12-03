@@ -15,8 +15,8 @@ from tokenpak.proxy.monitor import Monitor
 
 @pytest.fixture
 def monitor_db(tmp_path, monkeypatch):
-    # Include URI-sensitive characters to exercise the read-only SQLite URI.
-    home = tmp_path / "home #?"
+    # Space and hash exercise URI escaping while remaining valid on Windows.
+    home = tmp_path / "home #"
     state = home / ".tpk"
     state.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
