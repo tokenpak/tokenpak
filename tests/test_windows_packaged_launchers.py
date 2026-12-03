@@ -83,7 +83,10 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 args = sys.argv[1:]
+record_path = Path(os.environ["SMOKE_RECORD"])
 record = {"args": args}
+# A rejected launch must detect a client even if it exits before HTTP.
+record_path.write_text(json.dumps(record), encoding="utf-8")
 if args not in (["--help"], ["--version"]):
     settings = {}
     for index, arg in enumerate(args[:-1]):
@@ -104,7 +107,7 @@ if args not in (["--help"], ["--version"]):
     record.update(url=url, overrides=settings,
                   session=os.environ["TOKENPAK_COMPANION_SESSION_DIR"],
                   python=os.environ["TOKENPAK_COMPANION_PYTHON"])
-Path(os.environ["SMOKE_RECORD"]).write_text(json.dumps(record), encoding="utf-8")
+    record_path.write_text(json.dumps(record), encoding="utf-8")
 print("local fake client executed")
 raise SystemExit(int(os.environ["SMOKE_EXIT"]))
 """
