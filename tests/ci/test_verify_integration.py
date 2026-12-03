@@ -154,6 +154,49 @@ def test_ratchet_rejects_incompatible_commands(verifier, old, new, side):
         verifier.check_ratchet(*args)
 
 
+@pytest.mark.parametrize("side", ["current", "base"])
+@pytest.mark.parametrize(
+    "scope,key,value",
+    [
+        (scope, "env", env)
+        for scope in ("workflow", "job", "step")
+        for env in (
+            {"PYTEST_ADDOPTS": "--no-cov"},
+            {"COVERAGE_RCFILE": "alternate.ini"},
+            {"PATH": "/tmp/alternate-bin"},
+        )
+    ]
+    + [
+        ("step", "shell", "bash -c 'exit 0' {0}"),
+        ("step", "working-directory", "alternate"),
+    ]
+    + [
+        (scope, "defaults", {"run": override})
+        for scope in ("workflow", "job")
+        for override in (
+            {"shell": "bash -c 'exit 0' {0}"},
+            {"working-directory": "alternate"},
+        )
+    ],
+)
+def test_ratchet_rejects_execution_context_overrides(
+    verifier, monkeypatch, side, scope, key, value
+):
+    def forbidden_execution(*args, **kwargs):
+        pytest.fail("workflow context validation must not execute commands")
+
+    monkeypatch.setattr(subprocess, "Popen", forbidden_execution)
+    monkeypatch.setattr(os, "system", forbidden_execution)
+    document = yaml.safe_load(workflow())
+    job = document["jobs"]["coverage-gate"]
+    target = {"workflow": document, "job": job, "step": job["steps"][0]}[scope]
+    target[key] = value
+    bad = yaml.safe_dump(document)
+    args = (bad, workflow()) if side == "current" else (workflow(), bad)
+    with pytest.raises(ValueError, match="execution context"):
+        verifier.check_ratchet(*args)
+
+
 def test_real_workflow_command_matches_fixture(verifier):
     assert verifier.check_ratchet(WORKFLOW.read_text(), workflow()) == (56, 56)
     assert verifier.check_ratchet(workflow(), WORKFLOW.read_text()) == (56, 56)
