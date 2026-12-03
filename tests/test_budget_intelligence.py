@@ -97,8 +97,9 @@ def test_burn_rate_trend_decreasing():
 # ---------------------------------------------------------------------------
 
 
-def test_eta_calculation_correct():
-    """ETA days should equal remaining / daily_avg."""
+@pytest.mark.parametrize("day", [9, 10])
+def test_eta_calculation_correct(day):
+    """ETA should reflect remaining spend and display the day without padding."""
     burn = {
         "daily_avg_7d": 2.0,
         "trend_7d_pct": 0.0,
@@ -109,12 +110,19 @@ def test_eta_calculation_correct():
         "today_usd": 2.0,
     }
     monthly_limit = 50.0
-    with patch("tokenpak.cli.commands.budget._get_spent", return_value=10.0):
+    with (
+        patch("tokenpak.cli.commands.budget._get_spent", return_value=10.0),
+        patch("tokenpak.cli.commands.budget.date") as budget_date,
+    ):
+        budget_date.today.return_value = date(2026, 2, day) - timedelta(days=20)
         eta = _calc_depletion_eta(monthly_limit, burn)
-    assert eta is not None
     # remaining = 40, daily = 2.0 → 20 days
-    assert abs(eta["days_remaining"] - 20.0) < 0.5
-    assert eta["eta_date"] is not None
+    assert eta == {
+        "days_remaining": 20.0,
+        "eta_date": f"{date(2026, 2, day):%b} {day}",
+        "eta_iso": f"2026-02-{day:02d}",
+        "remaining_usd": 40.0,
+    }
 
 
 def test_eta_returns_none_when_no_limit():
@@ -207,10 +215,12 @@ def test_intelligence_json_output(capsys):
         patch("tokenpak.cli.commands.budget._get_spent", return_value=10.0),
         patch("tokenpak.cli.commands.budget._calc_burn_rate", return_value=burn),
         patch("tokenpak.cli.commands.budget._get_model_daily_avg", return_value=[]),
+        patch("tokenpak.cli.commands.budget.date") as budget_date,
         patch(
             "tokenpak.cli.commands.budget._generate_suggestions", return_value=["test suggestion"]
         ),
     ):
+        budget_date.today.return_value = date(2026, 1, 1)
         print_budget_intelligence(raw=True)
     captured = capsys.readouterr()
     data = json.loads(captured.out)
@@ -218,6 +228,11 @@ def test_intelligence_json_output(capsys):
     assert data["spent_mtd_usd"] == 10
     assert data["remaining_usd"] == 40
     assert data["burn_rate"] == {"daily_avg_7d": 1.0, "weekly_avg": 7.0, "monthly_projection": 30.0}
-    assert data["depletion_eta"]["days_remaining"] == 40
+    assert data["depletion_eta"] == {
+        "days_remaining": 40.0,
+        "eta_date": f"{date(2026, 2, 10):%b} 10",
+        "eta_iso": "2026-02-10",
+        "remaining_usd": 40.0,
+    }
     assert data["suggestions"] == ["test suggestion"]
     assert data["trend_7d_pct"] == 5.0
