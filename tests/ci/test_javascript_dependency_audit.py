@@ -123,6 +123,21 @@ def assert_lockfiles_covered(workflow, tracked):
     assert not unaudited, (
         f"Audit matrix directories without a committed package.json and npm lockfile: {unaudited}"
     )
+    # npm-shrinkwrap.json takes precedence; npm ignores package-lock.json when
+    # both exist. Directory membership alone does not prove a lockfile is audited.
+    audited = {
+        directory: next(
+            directory / name
+            for name in ("npm-shrinkwrap.json", "package-lock.json")
+            if directory / name in tracked
+        )
+        for directory in directories
+    }
+    unread = sorted(str(path) for path in set(lockfiles) - set(audited.values()))
+    assert not unread, (
+        f"Committed lockfiles not read by npm audit (unsupported or shadowed): {unread}"
+    )
+    return audited
 
 
 def _assert_repository_lockfiles_covered(workflow):
@@ -382,19 +397,86 @@ def test_matrix_directory_needs_a_committed_lockfile(workflow, repository):
 
 
 @pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
+@pytest.mark.parametrize("lockfile", ["pnpm-lock.yaml", "yarn.lock", "npm-shrinkwrap.json"])
+def test_extra_lockfile_in_matrix_directory_is_not_covered(
+    workflow, repository, directory, lockfile
+):
+    root, commit = repository
+    commit(f"{directory}/{lockfile}")
+    unread = "package-lock.json" if lockfile == "npm-shrinkwrap.json" else lockfile
+    with pytest.raises(
+        AssertionError,
+        match=f"not read by npm audit.*{re.escape(directory + '/' + unread)}",
+    ):
+        assert_lockfiles_covered(workflow, _tracked_files(root))
+
+
+@pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
+@pytest.mark.parametrize("lockfile", sorted(NPM_LOCKFILES))
+def test_single_npm_lockfile_is_selected(workflow, repository, directory, lockfile):
+    root, commit = repository
+    if lockfile == "npm-shrinkwrap.json":
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "mv",
+                f"{directory}/package-lock.json",
+                f"{directory}/{lockfile}",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        commit(f"{directory}/{lockfile}")
+    audited = assert_lockfiles_covered(workflow, _tracked_files(root))
+    assert audited[PurePosixPath(directory)] == PurePosixPath(directory) / lockfile
+
+
+@pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
 @pytest.mark.parametrize(
     ("severity", "status"), [(None, 0), ("moderate", 0), ("high", 1), ("critical", 1)]
 )
 def test_npm_audit_severity(workflow, directory, severity, status, tmp_path):
+    _assert_npm_audit_severity(workflow, ROOT, directory, severity, status, tmp_path)
+
+
+@pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
+@pytest.mark.parametrize(
+    ("severity", "status"), [(None, 0), ("moderate", 0), ("high", 1), ("critical", 1)]
+)
+def test_shrinkwrap_only_audit_severity(
+    workflow, repository, directory, severity, status, tmp_path
+):
+    root, commit = repository
+    package = root / directory
+    shutil.copyfile(ROOT / directory / "package.json", package / "package.json")
+    source_lock = assert_lockfiles_covered(workflow, _tracked_files(ROOT))[PurePosixPath(directory)]
+    lock = json.loads((ROOT / source_lock).read_text(encoding="utf-8"))
+    # Make the active lock distinguishable from the repository lockfile.
+    lock["packages"]["node_modules/typescript"]["version"] = "5.0.0"
+    (package / "npm-shrinkwrap.json").write_text(json.dumps(lock), encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(root), "rm", "--quiet", f"{directory}/package-lock.json"],
+        check=True,
+        capture_output=True,
+    )
+    commit(f"{directory}/package.json", f"{directory}/npm-shrinkwrap.json")
+    _assert_npm_audit_severity(workflow, root, directory, severity, status, tmp_path / "audit")
+
+
+def _assert_npm_audit_severity(workflow, root, directory, severity, status, tmp_path):
     npm = shutil.which("npm.cmd") or shutil.which("npm")
     if npm is None:
         pytest.skip("npm is required to exercise the audit command")
 
+    audited = assert_lockfiles_covered(workflow, _tracked_files(root))
+    lockfile = audited[PurePosixPath(directory)].name
     package = tmp_path / directory
     package.mkdir(parents=True)
-    for filename in ("package.json", "package-lock.json"):
-        shutil.copyfile(ROOT / directory / filename, package / filename)
-    lock = json.loads((package / "package-lock.json").read_text(encoding="utf-8"))
+    for filename in ("package.json", lockfile):
+        shutil.copyfile(root / directory / filename, package / filename)
+    lock = json.loads((package / lockfile).read_text(encoding="utf-8"))
     typescript = lock["packages"]["node_modules/typescript"]
     assert typescript["dev"] is True
     version = typescript["version"]
@@ -405,6 +487,8 @@ def test_npm_audit_severity(workflow, directory, severity, status, tmp_path):
         "severity": severity,
         "vulnerable_versions": version,
     }
+
+    audit_requests = []
 
     class Registry(BaseHTTPRequestHandler):
         def send_json(self, payload):
@@ -418,9 +502,10 @@ def test_npm_audit_severity(workflow, directory, severity, status, tmp_path):
             if self.headers.get("Content-Encoding") == "gzip":
                 body = gzip.decompress(body)
             payload = json.loads(body)
-            if self.path != "/-/npm/v1/security/advisories/bulk" or version not in payload.get(
-                "typescript", []
-            ):
+            audit_requests.append(payload)
+            if self.path != "/-/npm/v1/security/advisories/bulk" or payload.get("typescript") != [
+                version
+            ]:
                 self.send_error(400)
                 return
             self.send_json({"typescript": [advisory]} if severity else {})
@@ -458,6 +543,8 @@ def test_npm_audit_severity(workflow, directory, severity, status, tmp_path):
             thread.join()
 
     output = result.stdout + result.stderr
+    assert audit_requests, output
+    assert all(payload.get("typescript") == [version] for payload in audit_requests), output
     assert result.returncode == status, output
     if severity:
         assert "Synthetic audit advisory" in output
