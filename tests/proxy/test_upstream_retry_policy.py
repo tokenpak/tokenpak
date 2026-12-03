@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 
@@ -154,7 +155,8 @@ def test_extract_tip_plan_id_prefers_headers_then_body() -> None:
 
 
 def test_failed_request_metadata_persists_redacted_recovery_record(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(tmp_path))
+    recovery_dir = tmp_path / "recovery"
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(recovery_dir))
 
     path = persist_failed_request_metadata(
         request_id="req-1",
@@ -170,6 +172,9 @@ def test_failed_request_metadata_persists_redacted_recovery_record(tmp_path, mon
     )
 
     assert path is not None
+    assert recovery_dir.is_dir()
+    assert path.parent == recovery_dir
+    assert path.is_file()
     data = json.loads(path.read_text())
     assert "Authorization" not in data["headers"]
     assert data["headers"]["Content-Type"] == "application/json"
@@ -177,8 +182,9 @@ def test_failed_request_metadata_persists_redacted_recovery_record(tmp_path, mon
     assert data["supports_hidden_replay"] is False
     assert "body_utf8" not in data
     assert data["body_sha256"]
-    assert oct(tmp_path.stat().st_mode & 0o777) == "0o700"
-    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    if os.name == "posix":
+        assert recovery_dir.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
 
 
 def test_failed_request_metadata_persists_full_body_only_when_enabled(
