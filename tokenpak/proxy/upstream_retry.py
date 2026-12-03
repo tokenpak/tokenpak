@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -361,6 +362,140 @@ def _redact_headers(headers: Mapping[str, object] | None) -> dict[str, str]:
     }
 
 
+def _windows_recovery_sddl() -> str:
+    """Build a protected DACL for the process user and system administrators."""
+    import ctypes
+    from ctypes import wintypes
+
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    security.OpenProcessToken.argtypes = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    )
+    security.GetTokenInformation.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    security.ConvertSidToStringSidW.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.LPWSTR),
+    )
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.LocalFree.argtypes = (wintypes.HLOCAL,)
+    kernel.LocalFree.restype = wintypes.HLOCAL
+
+    token = wintypes.HANDLE()
+    token_query = 0x0008
+    token_user = 1
+    if not security.OpenProcessToken(wintypes.HANDLE(-1), token_query, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        size = wintypes.DWORD()
+        security.GetTokenInformation(token, token_user, None, 0, ctypes.byref(size))
+        if not size.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = ctypes.create_string_buffer(size.value)
+        if not security.GetTokenInformation(token, token_user, info, size, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # TOKEN_USER starts with a SID pointer. Keep its backing buffer alive.
+        sid = ctypes.cast(info, ctypes.POINTER(ctypes.c_void_p))[0]
+        sid_text = wintypes.LPWSTR()
+        if not security.ConvertSidToStringSidW(sid, ctypes.byref(sid_text)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return f"D:P(A;;FA;;;{sid_text.value})(A;;FA;;;SY)(A;;FA;;;BA)"
+        finally:
+            kernel.LocalFree(sid_text)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def _set_windows_recovery_acl(path: Path, sddl: str) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    security.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    security.SetFileSecurityW.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    )
+    security.GetFileSecurityW.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    security.GetSecurityDescriptorControl.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.WORD),
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    kernel.LocalFree.argtypes = (wintypes.HLOCAL,)
+    kernel.LocalFree.restype = wintypes.HLOCAL
+
+    descriptor = ctypes.c_void_p()
+    if not security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(descriptor), None
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # SetFileSecurity applies the DACL to this object without propagating
+        # changes to unrelated files a configured directory may contain.
+        dacl_security_information = 0x00000004
+        if not security.SetFileSecurityW(str(path), dacl_security_information, descriptor):
+            raise ctypes.WinError(ctypes.get_last_error())
+        size = wintypes.DWORD()
+        security.GetFileSecurityW(str(path), dacl_security_information, None, 0, ctypes.byref(size))
+        if not size.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        actual = ctypes.create_string_buffer(size.value)
+        if not security.GetFileSecurityW(
+            str(path), dacl_security_information, actual, size, ctypes.byref(size)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        control = wintypes.WORD()
+        revision = wintypes.DWORD()
+        if not security.GetSecurityDescriptorControl(
+            actual, ctypes.byref(control), ctypes.byref(revision)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not control.value & 0x1000:  # SE_DACL_PROTECTED
+            raise PermissionError("Windows recovery path did not retain a protected DACL")
+    finally:
+        kernel.LocalFree(descriptor)
+
+
+def _write_windows_recovery_record(path: Path, text: str) -> None:
+    sddl = _windows_recovery_sddl()
+    _set_windows_recovery_acl(path.parent, sddl)
+    # Protect an empty staging file before writing any metadata. Replacing the
+    # destination installs the new DACL even when the previous record had
+    # explicit grants, and each concurrent writer has its own staging file.
+    record = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
+    staged_path = Path(record.name)
+    try:
+        with record:
+            _set_windows_recovery_acl(staged_path, sddl)
+            record.write(text)
+        staged_path.replace(path)
+    finally:
+        staged_path.unlink(missing_ok=True)
+
+
 def _recovery_dir() -> Path:
     path = Path(
         os.path.expanduser(
@@ -371,6 +506,8 @@ def _recovery_dir() -> Path:
         )
     )
     path.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        return path
     try:
         os.chmod(path, 0o700)
     except OSError:
@@ -414,8 +551,17 @@ def persist_failed_request_metadata(
         }
         if os.environ.get("TOKENPAK_RETRY_PERSIST_BODY", "0") == "1":
             payload["body_utf8"] = body_bytes.decode("utf-8", errors="replace")
-        path = _recovery_dir() / f"{request_id}.json"
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        filename = f"{request_id}.json"
+        if os.name == "nt" and any(separator in filename for separator in ("/", "\\", ":")):
+            # A request ID can come from a header. It must not select another
+            # directory for an ACL update or address an alternate data stream.
+            return None
+        path = _recovery_dir() / filename
+        text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        if os.name == "nt":
+            _write_windows_recovery_record(path, text)
+            return path
+        path.write_text(text)
         try:
             os.chmod(path, 0o600)
         except OSError:
