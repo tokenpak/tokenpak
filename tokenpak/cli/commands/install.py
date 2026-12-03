@@ -30,7 +30,25 @@ def _systemd_unit_path() -> Path:
     return Path.home() / ".config" / "systemd" / "user" / "tokenpak-proxy.service"
 
 
+class ClaudeSettingsError(ValueError):
+    """An existing Claude Code ``settings.json`` could not be read as a JSON object.
+
+    ``str()`` names the file and the underlying parse error, so it can be shown
+    to the user as-is.
+    """
+
+    def __init__(self, path: Path, reason: str) -> None:
+        self.path = path
+        self.reason = reason
+        super().__init__(f"{path} could not be parsed: {reason}")
+
+
 def _read_settings() -> Dict[str, Any]:
+    """Best-effort read for callers that only *inspect* settings.
+
+    Returns ``{}`` both when the file is missing and when it cannot be parsed,
+    so it must not be the start of a write: use ``_load_settings_for_update``.
+    """
     p = _settings_path()
     if not p.exists():
         return {}
@@ -38,6 +56,31 @@ def _read_settings() -> Dict[str, Any]:
         return cast(Dict[str, Any], json.loads(p.read_text()))
     except Exception:
         return {}
+
+
+def _load_settings_for_update(path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read ``settings.json`` as the starting point of a read-modify-write.
+
+    A missing file is ``{}`` (the caller creates it). A file that exists but
+    cannot be parsed raises ``ClaudeSettingsError`` instead: treating it as
+    ``{}`` made every writer replace the user's file — hand-edited settings
+    with one stray comma included — with a fresh one holding only our keys.
+    """
+    p = path if path is not None else _settings_path()
+    if not p.exists():
+        return {}
+    try:
+        # Bytes, not locale-decoded text: json detects UTF-8/16/32 and a BOM
+        # itself, so a valid file is never reported as unparseable just because
+        # the platform's default encoding is not the one it was saved in.
+        data = json.loads(p.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ClaudeSettingsError(p, str(exc)) from exc
+    if not isinstance(data, dict):
+        raise ClaudeSettingsError(
+            p, f"expected a JSON object at the top level, found {type(data).__name__}"
+        )
+    return cast(Dict[str, Any], data)
 
 
 def _atomic_write_settings(data: Dict[str, Any]) -> None:
@@ -91,7 +134,12 @@ def select_mode(mode: Optional[str] = None) -> str:
 
 
 def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[str, Any]:
-    settings = _read_settings()
+    """Route Claude Code through the proxy by updating ``settings.json``.
+
+    Raises ``ClaudeSettingsError`` before writing anything when an existing
+    ``settings.json`` cannot be parsed; the file is left byte-for-byte intact.
+    """
+    settings = _load_settings_for_update()
     env = settings.setdefault("env", {})
     env["ANTHROPIC_BASE_URL"] = proxy_url
     env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP.get(mode, "balanced")
@@ -128,6 +176,12 @@ def run_smoke_test(proxy_url: str = PROXY_URL) -> bool:
 
 
 def run_install_cmd(args: Any) -> None:
+    """Configure Claude Code (and the optional extras) for the proxy.
+
+    An unparseable ``settings.json`` raises ``ClaudeSettingsError`` from the
+    first step, so nothing else is installed around a file we refused to
+    touch and no caller can mistake the run for a completed install.
+    """
     mode = getattr(args, "mode", None) or auto_detect_mode()
     proxy_url = getattr(args, "proxy_url", PROXY_URL) or PROXY_URL
     configure_settings(mode=mode, proxy_url=proxy_url)
@@ -179,11 +233,14 @@ def _setup_openclaw_if_present(proxy_url: str) -> None:
         print(f"  {path}: {summary}")
 
 
+# ``ClaudeSettingsError`` is importable but deliberately not listed: ``__all__``
+# is the snapshotted public API, and callers can catch it as ``ValueError``.
 __all__ = [
     "PROXY_URL",
     "MODE_PROFILE_MAP",
     "_atomic_write_settings",
     "_backup_settings",
+    "_load_settings_for_update",
     "_read_settings",
     "_settings_path",
     "_systemd_unit_path",

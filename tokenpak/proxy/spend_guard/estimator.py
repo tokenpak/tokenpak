@@ -15,6 +15,8 @@ from typing import Any
 
 from .contracts import RiskEstimate
 
+__all__ = ["RiskEstimate", "estimate"]
+
 # char-per-token heuristic. Anthropic tokens are ~3.6 chars on average
 # for English; using 4 keeps us conservative-on-the-low-side.
 _CHARS_PER_TOKEN = 4
