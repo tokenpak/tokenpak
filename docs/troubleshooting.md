@@ -228,6 +228,24 @@ curl -v --max-time 10 https://api.anthropic.com 2>&1 | head -20
 
 See also: [TP-E501: Provider Error](errors.md#tp-e501-provider-error)
 
+### Missing upstream recovery record
+
+When the proxy saves metadata for an upstream failure, it uses the request ID
+as the filename `<request_id>.json` in the upstream recovery directory. Both
+proxy implementations use a nonempty `X-Request-ID` header when supplied and
+generate an ID otherwise.
+
+Use 1 to 128 ASCII characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, and `-`.
+For example, `Req_1.2` and standard UUIDs are supported. The IDs `.` and `..`
+are excluded. The part before the first period also cannot be `CON`, `PRN`,
+`AUX`, `NUL`, `COM1` through `COM9`, or `LPT1` through `LPT9`, regardless of
+case. For example, `nul.backup` is excluded on POSIX as well as Windows.
+
+On both Windows and POSIX, an unsupported ID skips the recovery write before
+TokenPak accesses the recovery directory. The upstream error is still reported.
+In structured errors, TokenPak keeps the `request_id` and omits the
+`recovery_record` field when no record was saved.
+
 ---
 
 ## 4. Rate Limit Errors (429)
