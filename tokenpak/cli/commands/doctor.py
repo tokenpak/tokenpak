@@ -32,6 +32,23 @@ from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
 
+class _YamlDecodeError(UnicodeError):
+    pass
+
+
+def _decode_yaml(source: bytes) -> str:
+    try:
+        return source.decode("utf-8")
+    except UnicodeDecodeError:
+        encoding = locale.getpreferredencoding(False)
+        try:
+            return source.decode(encoding)
+        except UnicodeDecodeError:
+            raise _YamlDecodeError(
+                f"Cannot decode file as UTF-8 or the locale encoding ({encoding})."
+            ) from None
+
+
 def _color_enabled() -> bool:
     """Whether to emit ANSI, per the shared contract.
 
@@ -960,7 +977,7 @@ def run_doctor(
     runtime_config_error: Exception | None = None
     try:
         if runtime_config_path.exists():
-            runtime_config = _parse_yaml(runtime_config_path.read_text(encoding="utf-8"))
+            runtime_config = _parse_yaml(_decode_yaml(runtime_config_path.read_bytes()))
     except Exception as exc:
         runtime_config_error = exc
 
@@ -1370,9 +1387,22 @@ def run_doctor(
         from tokenpak.vault.config import default_config_path
 
         vault_config_path = default_config_path()
-        if vault_config_path.is_file():
-            _parse_yaml(vault_config_path.read_text(encoding="utf-8"))
-        _vds03_findings, _vds03_err = _vds03.load_and_check(vault_config_path)
+        original = vault_config_path.read_bytes() if vault_config_path.is_file() else None
+        utf8_source = None
+        if original is not None:
+            source = _decode_yaml(original)
+            _parse_yaml(source)
+            utf8_source = source.encode("utf-8")
+        if utf8_source is not None and utf8_source != original:
+            import tempfile
+
+            # The vault loader also validates its schema and expects UTF-8.
+            with tempfile.TemporaryDirectory(prefix="tokenpak-doctor-") as scratch:
+                utf8_copy = Path(scratch) / vault_config_path.name
+                utf8_copy.write_bytes(utf8_source)
+                _vds03_findings, _vds03_err = _vds03.load_and_check(utf8_copy)
+        else:
+            _vds03_findings, _vds03_err = _vds03.load_and_check(vault_config_path)
         if _vds03_err is not None:
             _record(
                 "vault_paths_staleness",
@@ -1630,7 +1660,7 @@ def run_doctor(
             if config_path.suffix == ".json":
                 json.loads(config_path.read_text(encoding="utf-8"))
             elif config_path != runtime_config_path:
-                _parse_yaml(config_path.read_text(encoding="utf-8"))
+                _parse_yaml(_decode_yaml(config_path.read_bytes()))
         except _YamlGraphLimit as exc:
             graph_refused = True
             parse_error = f"{exc}. Review the settings and keep the original file."
@@ -1788,7 +1818,7 @@ def run_doctor(
                     raise runtime_config_error
                 _fc = runtime_config or {}
             else:
-                _fc = _parse_yaml(failover_cfg_path.read_text(encoding="utf-8")) or {}
+                _fc = _parse_yaml(_decode_yaml(failover_cfg_path.read_bytes())) or {}
             fo = _fc.get("failover", {})
             if fo.get("enabled") and fo.get("chain"):
                 _record(
@@ -2396,17 +2426,7 @@ def load_fleet_config(fix: bool = False) -> FleetConfig:
         with path.open("x", encoding="utf-8", newline="\n") as stream:
             yaml.safe_dump(DEFAULT_FLEET_CONFIG, stream, default_flow_style=False)
     else:
-        try:
-            source = original.decode("utf-8")
-        except UnicodeDecodeError:
-            encoding = locale.getpreferredencoding(False)
-            try:
-                source = original.decode(encoding)
-            except UnicodeDecodeError:
-                raise _FleetConfigError(
-                    f"Cannot decode file as UTF-8 or the locale encoding ({encoding})."
-                ) from None
-
+        source = _decode_yaml(original)
         try:
             data = _parse_yaml(source)
         except (ValueError, yaml.YAMLError):
@@ -2548,7 +2568,7 @@ def run_fleet_doctor(fix: bool = False, deploy: bool = False) -> int:
 
     try:
         fleet_cfg = load_fleet_config(fix=fix)
-    except (_YamlGraphLimit, _FleetConfigError, OSError) as exc:
+    except (_YamlGraphLimit, _FleetConfigError, _YamlDecodeError, OSError) as exc:
         print(Colors.fail(f"Fleet config {_fleet_config_file()} — {exc}"))
         return 2
     agents = fleet_cfg.get("agents", [])

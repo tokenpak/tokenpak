@@ -210,6 +210,33 @@ def test_doctor_fix_preserves_runtime_valid_config(configs, capsys, setting, exp
     assert not canonical.with_suffix(".yaml.backup").exists()
 
 
+@pytest.mark.parametrize("fix", [False, True])
+def test_doctor_preserves_locale_encoded_managed_yaml(configs, monkeypatch, capsys, fix):
+    _, canonical = configs
+    vault = canonical.with_name("vault.yaml")
+    original = b"description: Caf\xe9\r\nfailover: {enabled: true, chain: [example]}\r\n"
+    vault_original = b"description: Caf\xe9\r\npaths: []\r\n"
+    canonical.write_bytes(original)
+    vault.write_bytes(vault_original)
+    monkeypatch.setattr(doctor.locale, "getpreferredencoding", lambda _: "iso-8859-1")
+    rename = Path.rename
+
+    def guard_config_reset(path, target):
+        assert path != canonical, "Doctor attempted to reset valid settings"
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", guard_config_reset)
+    run_doctor(fix=fix)
+    report = capsys.readouterr().out
+    assert f"Config file         {canonical} — valid" in report
+    assert f"Failover config     {canonical} — 1 provider(s)" in report
+    assert "Vault paths        no registered paths" in report
+    assert "Backed up invalid config" not in report
+    assert not canonical.with_suffix(".yaml.backup").exists()
+    assert canonical.read_bytes() == original
+    assert vault.read_bytes() == vault_original
+
+
 def test_fleet_doctor_preserves_runtime_valid_config(configs, monkeypatch, capsys):
     _, canonical = configs
     fleet = canonical.with_name("fleet.yaml")
