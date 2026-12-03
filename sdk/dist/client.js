@@ -24,11 +24,12 @@ function isSameOrigin(requestUrl, redirectUrl) {
 class TokenPakHttpClient {
     constructor(config = {}) {
         this.baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
+        this.timeoutMs = config.timeout ?? DEFAULT_TIMEOUT_MS;
         this.http = axios_1.default.create({
             // Axios runs beforeRedirect on its Node HTTP adapter.
             adapter: 'http',
             baseURL: this.baseUrl,
-            timeout: config.timeout ?? DEFAULT_TIMEOUT_MS,
+            timeout: this.timeoutMs,
             headers: {
                 'Content-Type': 'application/json',
                 ...(config.apiKey ? { [API_KEY_HEADER]: config.apiKey } : {}),
@@ -78,7 +79,7 @@ class TokenPakHttpClient {
                 return new types_1.TokenPakConnectionError(this.baseUrl, err);
             }
             if (axiosErr.code === 'ECONNABORTED' || axiosErr.message?.includes('timeout')) {
-                return new types_1.TokenPakTimeoutError(DEFAULT_TIMEOUT_MS);
+                return new types_1.TokenPakTimeoutError(this.timeoutMs);
             }
             return new types_1.TokenPakError(axiosErr.message, axiosErr.response?.status, err);
         }
