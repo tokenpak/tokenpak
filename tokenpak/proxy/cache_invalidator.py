@@ -21,7 +21,7 @@ cap of 100 sessions prevents unbounded memory growth; oldest session is evicted
 when the cap is reached.
 
 The cache holds a compact signature of each session's last request (the
-canonical tools, system, thinking and tool_choice values and whether images
+UTF-8 encoded tools, system, thinking and tool_choice values and whether images
 are present), not the raw body, so each request body is parsed once rather
 than the previous body being parsed again on every POST. Entries are also
 bounded by total size: ``TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES`` (default
@@ -69,16 +69,16 @@ def _cache_max_bytes() -> int:
 class _BodySignature(NamedTuple):
     """The request fields the detector compares, in canonical form."""
 
-    tools: str
-    system: str
-    thinking: str
-    tool_choice: str
+    tools: bytes
+    system: bytes
+    thinking: bytes
+    tool_choice: bytes
     has_images: bool
 
     @property
     def nbytes(self) -> int:
-        # Object sizes, not character counts: a non-ASCII string takes up to
-        # four bytes per character.
+        # Bytes have a stable size. SQLite can cache an additional UTF-8
+        # representation on a str when binding it as an event value.
         return (
             sys.getsizeof(self.tools)
             + sys.getsizeof(self.system)
@@ -191,6 +191,10 @@ def _has_images(messages: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _canonical_json_bytes(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogatepass")
+
+
 def _body_signature(body: Union[bytes, str]) -> Optional[_BodySignature]:
     """Parse a request body once into the fields the detector compares.
 
@@ -202,16 +206,11 @@ def _body_signature(body: Union[bytes, str]) -> Optional[_BodySignature]:
         return None
     if not isinstance(parsed, dict):
         return None
-    thinking = parsed.get("thinking")
     return _BodySignature(
-        tools=_canonical_tools(parsed.get("tools", [])),
-        system=json.dumps(parsed.get("system", ""), sort_keys=True, ensure_ascii=False),
-        thinking=(
-            json.dumps(thinking, sort_keys=True, ensure_ascii=False)
-            if thinking is not None
-            else "null"
-        ),
-        tool_choice=json.dumps(parsed.get("tool_choice"), sort_keys=True, ensure_ascii=False),
+        tools=_canonical_tools(parsed.get("tools", [])).encode("utf-8", "surrogatepass"),
+        system=_canonical_json_bytes(parsed.get("system", "")),
+        thinking=_canonical_json_bytes(parsed.get("thinking")),
+        tool_choice=_canonical_json_bytes(parsed.get("tool_choice")),
         has_images=_has_images(parsed.get("messages", [])),
     )
 
@@ -222,20 +221,20 @@ def _diff_signatures(
 ) -> List[CacheInvalidatorEvent]:
     """Events for the cache-relevant fields that differ between two requests."""
     events: List[CacheInvalidatorEvent] = []
-    # ── tools_changed ──────────────────────────────────────────────────────
-    if prev.tools != curr.tools:
-        events.append(CacheInvalidatorEvent("tools_changed", prev.tools, curr.tools))
-    # ── system_changed ─────────────────────────────────────────────────────
-    if prev.system != curr.system:
-        events.append(CacheInvalidatorEvent("system_changed", prev.system, curr.system))
-    # ── thinking_mode_changed ──────────────────────────────────────────────
-    if prev.thinking != curr.thinking:
-        events.append(CacheInvalidatorEvent("thinking_mode_changed", prev.thinking, curr.thinking))
-    # ── tool_choice_changed ────────────────────────────────────────────────
-    if prev.tool_choice != curr.tool_choice:
-        events.append(
-            CacheInvalidatorEvent("tool_choice_changed", prev.tool_choice, curr.tool_choice)
-        )
+    for event_type, before, after in (
+        ("tools_changed", prev.tools, curr.tools),
+        ("system_changed", prev.system, curr.system),
+        ("thinking_mode_changed", prev.thinking, curr.thinking),
+        ("tool_choice_changed", prev.tool_choice, curr.tool_choice),
+    ):
+        if before != after:
+            events.append(
+                CacheInvalidatorEvent(
+                    event_type,
+                    before.decode("utf-8", "surrogatepass"),
+                    after.decode("utf-8", "surrogatepass"),
+                )
+            )
     # ── image_mode_changed ─────────────────────────────────────────────────
     if prev.has_images != curr.has_images:
         events.append(
