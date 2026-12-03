@@ -39,6 +39,7 @@ def test_changes_job_exports_complete_classifier_contract() -> None:
     expected = {
         "base",
         "head",
+        "uv_lock_changed",
         "classifier_ok",
         *CATEGORY_NAMES,
         "shared_core",
@@ -50,7 +51,7 @@ def test_changes_job_exports_complete_classifier_contract() -> None:
 
     assert set(outputs) == expected
     assert all(
-        "steps.classify.outputs" in value or "steps.range.outputs" in value
+        any(f"steps.{step}.outputs" in value for step in ("classify", "range", "lock"))
         for value in outputs.values()
     )
 
@@ -100,7 +101,9 @@ def test_every_selectable_job_uses_a_job_level_condition() -> None:
 def test_aggregator_depends_on_and_verifies_every_job() -> None:
     job = _workflow()["jobs"]["ci_required"]
     assert job["if"] == "${{ always() }}"
-    assert set(job["needs"]) == {"changes", "trust_baseline", *JOB_NAMES}
+    assert set(job["needs"]) == {
+        "changes", "trust_baseline", "frozen_optional_integrations", *JOB_NAMES
+    }
 
     env = job["steps"][-1]["env"]
     for name in JOB_NAMES:
@@ -108,6 +111,33 @@ def test_aggregator_depends_on_and_verifies_every_job() -> None:
         assert env[f"SELECTED_{key}"] == f"${{{{ needs.changes.outputs.run_{name} }}}}"
         assert env[f"RESULT_{key}"] == f"${{{{ needs.{name}.result }}}}"
     assert job["steps"][-1]["run"] == "python3 scripts/ci/verify_selected_jobs.py"
+
+
+def test_lockfile_selects_frozen_integrations_at_supported_python_endpoints() -> None:
+    jobs = _workflow()["jobs"]
+    changes = jobs["changes"]
+    detector = next(step for step in changes["steps"] if step.get("id") == "lock")
+    assert changes["outputs"]["uv_lock_changed"] == "${{ steps.lock.outputs.changed }}"
+    assert detector["env"] == {
+        "BASE": "${{ steps.range.outputs.base }}",
+        "HEAD": "${{ steps.range.outputs.head }}",
+    }
+    assert 'git diff --name-only --no-renames "$BASE" "$HEAD" -- uv.lock' in detector["run"]
+
+    frozen = jobs["frozen_optional_integrations"]
+    assert frozen["needs"] == "changes"
+    assert frozen["if"] == "${{ needs.changes.outputs.uv_lock_changed == 'true' }}"
+    supported = jobs["full_python"]["strategy"]["matrix"]["python-version"]
+    assert frozen["strategy"]["matrix"]["python-version"] == [supported[0], supported[-1]]
+    assert "uv sync --frozen" in _commands(frozen)
+    assert "uv run --no-sync python -m pytest" in _commands(frozen)
+
+    result_check = jobs["ci_required"]["steps"][-2]
+    assert result_check["env"] == {
+        "LOCK_CHANGED": "${{ needs.changes.outputs.uv_lock_changed }}",
+        "RESULT": "${{ needs.frozen_optional_integrations.result }}",
+    }
+    assert "true:success|false:skipped" in result_check["run"]
 
 
 def test_javascript_and_workflow_jobs_carry_the_required_commands() -> None:
