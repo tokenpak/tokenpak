@@ -227,15 +227,15 @@ def _unrouted_backup_values(backups: "list[dict[str, Any]]", keys: list[str]) ->
 # Marks a routed key that has no prior value to restore.
 _DELETE = object()
 _KEPT_ENDPOINT = "ANTHROPIC_BASE_URL stays: TokenPak has no record of setting its current value"
+_SAME_ENDPOINT = "ANTHROPIC_BASE_URL stays: an earlier settings backup has the same value"
 
 
 def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], str]":
     """Compute the un-route once, for both the plan and the run.
 
     Returns each TokenPak key with its prior value, or ``_DELETE``, and a note
-    when an Anthropic endpoint stays because TokenPak has no record of it.
-    A key whose prior value equals its current one is left out, so a repeat
-    run reports nothing it does not change.
+    when the Anthropic endpoint stays. A key whose prior value equals its
+    current one is left out, so a repeat run reports nothing it does not change.
     """
     keys = _routing_keys(env)
     if not keys:
@@ -243,8 +243,9 @@ def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], st
     previous = _unrouted_backup_values(_backup_envs(settings_path), keys)
     changes = {key: previous.get(key, _DELETE) for key in keys}
     changes = {key: value for key, value in changes.items() if value != env[key]}
-    kept = "ANTHROPIC_BASE_URL" in env and "ANTHROPIC_BASE_URL" not in keys
-    return changes, _KEPT_ENDPOINT if kept else ""
+    if "ANTHROPIC_BASE_URL" not in env or "ANTHROPIC_BASE_URL" in changes:
+        return changes, ""
+    return changes, _KEPT_ENDPOINT if "ANTHROPIC_BASE_URL" not in keys else _SAME_ENDPOINT
 
 
 def _unroute_settings() -> "tuple[str, str]":

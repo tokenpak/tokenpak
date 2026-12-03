@@ -239,6 +239,7 @@ PRIOR_GATEWAY = "https://prior-gateway.example.invalid"
 CUSTOM_PROXY = "https://proxy.example.invalid:9443"
 ROUTE = "Un-route Claude Code settings.json [active → un-route]"
 KEPT = "ANTHROPIC_BASE_URL stays: TokenPak has no record of setting its current value"
+SAME = "ANTHROPIC_BASE_URL stays: an earlier settings backup has the same value"
 # Where install and integrate record the Anthropic URL they wrote.
 RECORD = "TOKENPAK_INSTALLED_BASE_URL"
 MISSING = object()
@@ -264,13 +265,13 @@ def _plan_then_uninstall(settings_path, capsys):
     return plan, step
 
 
-def _assert_reported(plan, step, settings_path, kept):
+def _assert_reported(plan, step, settings_path, kept, note=KEPT):
     assert plan["op"] == ROUTE
     assert step["outcome"] == "done"
     done = f"removed TokenPak routing ({settings_path})"
     if kept:
-        assert plan["detail"] == KEPT
-        assert step["detail"] == f"{done}; {KEPT}"
+        assert plan["detail"] == note
+        assert step["detail"] == f"{done}; {note}"
     else:
         assert plan["detail"] == ""
         assert step["detail"] == done
@@ -339,7 +340,7 @@ def test_soft_uninstall_settings_routed_before_the_record(
 
 
 @pytest.mark.parametrize("record_first_route", [False, True])
-def test_soft_uninstall_walks_back_by_recorded_endpoints(settings_path, record_first_route):
+def test_soft_uninstall_walks_back_by_recorded_endpoints(settings_path, record_first_route, capsys):
     install._atomic_write_settings({"env": {"ANTHROPIC_BASE_URL": PRIOR_GATEWAY}})
     install.configure_settings(proxy_url=CUSTOM_PROXY)
     live = install._load_settings_for_update()
@@ -356,8 +357,10 @@ def test_soft_uninstall_walks_back_by_recorded_endpoints(settings_path, record_f
     install._atomic_write_settings(live)
     install.configure_settings(proxy_url=CUSTOM_PROXY)
 
-    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    plan, step = _plan_then_uninstall(settings_path, capsys)
     assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": expected}}
+    # The value restored from the older snapshot is the live one: say why it stays.
+    _assert_reported(plan, step, settings_path, kept=not record_first_route, note=SAME)
 
 
 @pytest.mark.parametrize("value", [None, 8766, ["http://127.0.0.1:8766"], {"url": CUSTOM_PROXY}])
@@ -460,7 +463,9 @@ def test_soft_uninstall_judges_each_snapshot_by_its_own_record(
     plan, step = _plan_then_uninstall(settings_path, capsys)
     restored = {"env": {**PRIOR, "ANTHROPIC_BASE_URL": CUSTOM_GATEWAY}}
     assert install._load_settings_for_update() == restored
-    _assert_reported(plan, step, settings_path, kept=False)
+    # The value stays when the snapshot it comes from has the live one.
+    same = history != "stale-record-elsewhere"
+    _assert_reported(plan, step, settings_path, kept=same, note=SAME)
     assert _repeat_uninstall(capsys) == "noop"
     assert install._load_settings_for_update() == restored
 
