@@ -14,6 +14,9 @@ from tokenpak import _cli_core
 
 def test_setup_continues_without_api_key_or_model_override(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Windows resolves Path.home() through USERPROFILE.
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
     for name in (
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
