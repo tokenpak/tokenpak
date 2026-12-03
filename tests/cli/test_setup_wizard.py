@@ -1,45 +1,9 @@
-"""tests/cli/test_setup_wizard.py
+"""Public setup helpers: detection, configuration, backups and no-op behavior.
 
-Tests for ``tokenpak setup`` wizard (tokenpak/cli/commands/setup.py).
-
-History (test-suite alignment continuation, 2026-05-08): the original test file specified
-a richer setup wizard than current production carries — the spec asserted
-``yes=`` kwarg on ``configure_claude_code`` for prompt-skip control,
-``(changed: bool)`` return contract for idempotency, ``settings.bak.*``
-backup creation, ``importlib.util.find_spec``-based provider detection,
-and informational output ("No recognized LLM clients detected" / "Setup
-complete"). Current production in ``tokenpak/cli/commands/setup.py``
-(1.5.2) ships a thinner shim:
-
-  detect_claude_code() -> Optional[Path]              (NOT bool)
-  detect_openai() -> bool                              (env-var based, NOT importlib)
-  detect_google() -> bool                              (env-var based, NOT importlib)
-  configure_claude_code(proxy_url, openai_proxy_url,   (NO `yes` kwarg)
-                        claude_dir) -> Dict             (NO backup, NO `(changed,)` return)
-  run_setup_cmd(args) -> None                          (NO setup-complete output)
-
-Per the test-suite alignment sweep (#106 initiative, Phase 2 continuation), tests have been split:
-
-  • Pure-alignment cases (production canonical was acceptable) are kept
-    and updated to call current signatures / mock current detection
-    strategy / assert current return shapes.
-
-  • Feature-gap cases (the test asserts a load-bearing behavior — backup
-    creation, idempotency tuple, prompt-skip flag, wizard output text
-    — that production lacks) are marked ``pytest.skip(reason="...")``
-    with grep-able ``SKIP_*`` constants citing the feature gap.
-    Restoration of these features is feature work tracked under #106
-    follow-up; opening that work is out of scope for the alignment sweep.
-
-Coverage retained for current production:
-  1. detect_claude_code (present/absent — Path-or-None)
-  2. detect_openai / detect_google (env-var detection)
-  3. configure_claude_code (writes URL, preserves other keys, creates
-     missing parent dirs)
-  4. run_setup_cmd (writes via configure_claude_code; honors claude_dir
-     attr in args)
-  5. configure_claude_code never writes credentials into settings.json
-  6. unparseable settings.json (refused before any write, bytes preserved)
+The public configure_claude_code signature and dict return remain unchanged.
+Changed settings receive byte-exact timestamped backups and atomic writes;
+unchanged settings are untouched. Seven unrelated feature-gap placeholders
+remain skipped for provider package detection, prompts and wizard output.
 """
 
 from __future__ import annotations
@@ -62,16 +26,6 @@ from tokenpak.cli.commands.setup import (
 # Reason strings for the feature-gap skips. Pulled to module top so the
 # initiative tracking ticket can grep for them and the restoration plan
 # has a canonical list of what to re-add.
-SKIP_BACKUP = (
-    "configure_claude_code does not create backups in v1.5.2 production. "
-    "`settings.bak.*` pattern not implemented. Restoration tracked under "
-    "release-test-suite-recovery (#106) feature follow-up."
-)
-SKIP_IDEMPOTENT_BOOL = (
-    "configure_claude_code returns Dict (always rewrites) in v1.5.2; "
-    "(changed: bool) idempotency contract not implemented. Restoration "
-    "tracked under #106 follow-up."
-)
 SKIP_YES_KWARG = (
     "configure_claude_code does not accept `yes=` kwarg in v1.5.2 (no "
     "prompt to skip — production never calls input()). Prompt-skip "
@@ -248,23 +202,80 @@ def test_configure_no_openai_url_when_not_detected(claude_settings, monkeypatch)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_BACKUP)
-def test_configure_creates_backup(claude_settings):
-    """Spec: configure_claude_code creates settings.bak.<ts> on first write.
-    v1.5.2 does not create backups. Restoration tracked under #106 follow-up."""
+def test_configure_creates_backup(tmp_path, monkeypatch):
+    """Back up exact original bytes beside an explicitly selected file."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    settings_file = tmp_path / "settings.json"
+    original = b'{\r\n  "env": {"KEEP": "yes"}, "other": 42\r\n}\r\n'
+    settings_file.write_bytes(original)
+    result = configure_claude_code(claude_dir=tmp_path)
+    backups = list(tmp_path.glob("settings.json.bak.*"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == original
+    assert result["env"]["KEEP"] == "yes"
+    assert result["other"] == 42
+    assert json.loads(settings_file.read_bytes()) == result
 
 
-@pytest.mark.skip(reason=SKIP_IDEMPOTENT_BOOL)
-def test_configure_idempotent(claude_settings):
-    """Spec: configure_claude_code returns False on no-op second run.
-    v1.5.2 returns Dict (always rewrites). Restoration tracked under
-    #106 follow-up."""
+@pytest.mark.parametrize("openai", [False, True])
+def test_configure_idempotent(claude_settings, monkeypatch, openai):
+    """A semantic no-op preserves formatting, mtime and the dict return."""
+    from tokenpak.cli.commands import setup as setup_mod
+
+    monkeypatch.setattr(setup_mod, "detect_openai", lambda: openai)
+    env = {"ANTHROPIC_BASE_URL": PROXY_URL}
+    if openai:
+        env["OPENAI_BASE_URL"] = OPENAI_PROXY_URL
+    expected = {"env": env, "keep": True}
+    original = (json.dumps(expected, indent=4) + "\r\n").encode()
+    claude_settings.write_bytes(original)
+    before = claude_settings.stat().st_mtime_ns
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("no-op attempted a backup or write")
+
+    monkeypatch.setattr(setup_mod, "_backup_settings", unexpected)
+    monkeypatch.setattr(setup_mod, "_atomic_write_settings", unexpected)
+    result = configure_claude_code()
+    assert isinstance(result, dict)
+    assert result == expected
+    assert claude_settings.read_bytes() == original
+    assert claude_settings.stat().st_mtime_ns == before
+    assert list(claude_settings.parent.iterdir()) == [claude_settings]
 
 
-@pytest.mark.skip(reason=SKIP_BACKUP)
 def test_configure_idempotent_no_second_backup(claude_settings):
-    """Spec: only one settings.bak.* across two runs.
-    v1.5.2 does not create backups. Restoration tracked under #106 follow-up."""
+    original = claude_settings.read_bytes()
+    first = configure_claude_code()
+    backups = list(claude_settings.parent.glob("settings.json.bak.*"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == original
+    assert configure_claude_code() == first
+    assert list(claude_settings.parent.glob("settings.json.bak.*")) == backups
+
+
+@pytest.mark.parametrize("failure", ["serialize", "replace"])
+def test_configure_failed_write_preserves_original_and_cleans_temp(
+    claude_settings, monkeypatch, failure
+):
+    from tokenpak.cli.commands import install as install_mod
+
+    original = claude_settings.read_bytes()
+
+    def fail(*args, **kwargs):
+        backups = list(claude_settings.parent.glob("settings.json.bak.*"))
+        assert len(backups) == 1
+        assert backups[0].read_bytes() == original
+        raise OSError("injected write failure")
+
+    if failure == "serialize":
+        monkeypatch.setattr(install_mod.json, "dump", fail)
+    else:
+        monkeypatch.setattr(install_mod.os, "replace", fail)
+    with pytest.raises(OSError, match="injected write failure"):
+        configure_claude_code()
+    assert claude_settings.read_bytes() == original
+    assert list(claude_settings.parent.glob("*.tmp")) == []
 
 
 # ---------------------------------------------------------------------------
@@ -283,11 +294,10 @@ def test_configure_creates_missing_settings(tmp_home):
 
 
 def test_configure_no_backup_for_missing_file(tmp_home):
-    """No backup file is created when the file didn't exist (v1.5.2 doesn't
-    create backups at all; this assertion holds incidentally)."""
+    """A new settings file has no original bytes to back up."""
     configure_claude_code()
     claude_dir = tmp_home / ".claude"
-    backups = list(claude_dir.glob("settings.bak.*"))
+    backups = list(claude_dir.glob("settings.json.bak.*"))
     assert len(backups) == 0
 
 

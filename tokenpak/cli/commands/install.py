@@ -99,15 +99,15 @@ def _atomic_replacement(path: Path) -> Iterator[Path]:
         tmp.unlink(missing_ok=True)
 
 
-def _atomic_write_settings(data: Dict[str, Any]) -> None:
-    p = _settings_path()
+def _atomic_write_settings(data: Dict[str, Any], path: Optional[Path] = None) -> None:
+    p = path if path is not None else _settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     with _atomic_replacement(p) as tmp, tmp.open("w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
 
-def _backup_settings() -> Optional[Path]:
-    p = _settings_path()
+def _backup_settings(path: Optional[Path] = None) -> Optional[Path]:
+    p = path if path is not None else _settings_path()
     if not p.exists():
         return None
     timestamp = time.time_ns()
