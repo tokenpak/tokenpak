@@ -4,6 +4,7 @@
 import http.client
 import json
 from contextlib import contextmanager
+from threading import Event
 
 import httpx
 import pytest
@@ -109,6 +110,103 @@ def test_upstream_stream_failure_phases(monkeypatch, tmp_path, responses, phases
             for stage in trace["stages"]
             if stage["name"] == "upstream_stream_failure"
         ] == [{"attempt": attempt, "phase": phase} for attempt, phase in enumerate(phases, start=1)]
+        assert all(stage["name"] != "upstream_attempt_unrecorded" for stage in trace["stages"])
+        for private_value in (
+            "mock-client-key",
+            "mock-upstream-error-detail",
+            "mock-upstream-body",
+        ):
+            assert private_value not in json.dumps(trace)
+    finally:
+        conn.close()
+        proxy.stop()
+
+
+class _UnrecordedPool:
+    attempts = 0
+
+    def request(self, *args, **kwargs):
+        self.attempts += 1
+        raise RuntimeError("mock-private-exception-detail")
+
+    @contextmanager
+    def stream(self, *args, **kwargs):
+        yield self.request(*args, **kwargs)
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("trace_mode", ["enabled", "disabled", "broken_sink"])
+def test_attempt_exit_without_recorded_outcome(monkeypatch, tmp_path, streaming, trace_mode):
+    cleaned_up = Event()
+    original_fail_plan = proxy_server_module._execution_ledger_fail_plan
+
+    def fail_plan(*args, **kwargs):
+        try:
+            return original_fail_plan(*args, **kwargs)
+        finally:
+            cleaned_up.set()
+
+    monkeypatch.setattr(proxy_server_module, "_execution_ledger_fail_plan", fail_plan)
+    registry = CircuitBreakerRegistry()
+    monkeypatch.setattr(proxy_server_module, "get_circuit_breaker_registry", lambda: registry)
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(tmp_path))
+    proxy = ProxyServer(host="127.0.0.1", port=free_port())
+    if trace_mode == "disabled":
+        proxy._intercept_hosts = set()
+    elif trace_mode == "broken_sink":
+
+        def broken_store(trace):
+            raise RuntimeError("mock-trace-store-failure")
+
+        monkeypatch.setattr(proxy.trace_storage, "store", broken_store)
+    pool = _UnrecordedPool()
+    proxy._connection_pool.close()
+    proxy._connection_pool = pool
+    proxy.start(blocking=False)
+    conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=10)
+    try:
+        conn.request(
+            "POST",
+            "https://api.anthropic.com/v1/messages",
+            body=json.dumps(
+                {
+                    "model": "claude-sonnet-4-8",
+                    "stream": streaming,
+                    "messages": [{"role": "user", "content": "mock-private-request-content"}],
+                }
+            ),
+            headers={"Content-Type": "application/json", "x-api-key": "mock-private-key"},
+        )
+        response = conn.getresponse()
+        assert response.status == 502
+        response.read()
+        assert pool.attempts == 1
+        assert cleaned_up.wait(5), "handler cleanup did not run"
+        conn.request("GET", "/trace/last")
+        response = conn.getresponse()
+        raw_trace = response.read().decode()
+        if trace_mode != "enabled":
+            assert json.loads(raw_trace) == {"error": "no_traces"}
+            return
+        assert response.status == 200
+        trace = json.loads(raw_trace)
+        assert trace["status"] == "error"
+        assert trace["model"] == "claude-sonnet-4-8"
+        assert [
+            stage["details"]
+            for stage in trace["stages"]
+            if stage["name"] == "upstream_attempt_unrecorded"
+        ] == [{"attempt": 1, "streaming": streaming, "reason": "handler_exit_unrecorded"}]
+        for private_value in (
+            "mock-private-exception-detail",
+            "mock-private-request-content",
+            "mock-private-key",
+        ):
+            assert private_value not in raw_trace
     finally:
         conn.close()
         proxy.stop()

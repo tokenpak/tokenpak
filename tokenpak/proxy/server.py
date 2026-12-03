@@ -2562,6 +2562,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(err_body)
             return
 
+        _last_upstream_attempt = 0
         try:
             pool = self._ps._connection_pool
             _cb_success = False  # track whether request succeeded for circuit breaker
@@ -2622,6 +2623,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             body=body, url=target_url, headers=fwd_headers
                         )
                         _stream_request_started = True
+                        _last_upstream_attempt = _ustream_attempt + 1
                         with pool.stream(
                             method,
                             target_url,
@@ -2832,6 +2834,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         self._guard_accounting.before_send(
                             body=body, url=target_url, headers=fwd_headers
                         )
+                        _last_upstream_attempt = _ustream_attempt + 1
                         resp = pool.request(
                             method,
                             target_url,
@@ -3675,6 +3678,27 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         finally:
+            # Observation only: a dispatched request can exit outside the HTTP
+            # failure path without storing an outcome. This does not prove a
+            # connection was established, and cannot observe process death.
+            if trace is not None and trace.status == "pending" and _last_upstream_attempt:
+                try:
+                    trace.stages.append(
+                        StageTrace(
+                            name="upstream_attempt_unrecorded",
+                            details={
+                                "attempt": _last_upstream_attempt,
+                                "streaming": is_streaming,
+                                "reason": "handler_exit_unrecorded",
+                            },
+                        )
+                    )
+                    trace.model = model
+                    trace.duration_ms = (time.time() - t0) * 1000
+                    trace.status = "error"
+                    ps.trace_storage.store(trace)
+                except Exception:
+                    pass  # Observation must not interfere with cleanup or routing.
             # Durable-ledger safety net: mark this plan failed on every exit
             # path that did not already reach the success-path
             # complete_plan() call above (exceptions, client disconnects,
