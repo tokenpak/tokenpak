@@ -88,14 +88,6 @@ def test_help_all_labels_unsupported_commands():
     assert "Outside the supported surface" in text
 
 
-@pytest.mark.xfail(
-    reason=(
-        "pre-existing 1.9.3 behavior: `tokenpak <unknown> --help` exits 0 instead of "
-        "nonzero. The fix lives in the later cli/_impl refactor (9831050ba1) which is "
-        "out of scope for the v1.10.0 Dispatch-graduation release; tracked as a residual."
-    ),
-    strict=False,
-)
 def test_unknown_command_help_flag_exits_nonzero():
     """`tokenpak <unknown> --help` should exit nonzero (currently rc0 — known residual)."""
     code, _, _ = _run(["zzz-not-a-real-command", "--help"])
