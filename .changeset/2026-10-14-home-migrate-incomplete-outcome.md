@@ -23,3 +23,20 @@ and the general "both homes exist" warning no longer tells you to remove
 `~/.tokenpak`; it says to keep it until a migration has finished with nothing
 unresolved. A clean apply is unchanged and can be repeated. No public symbol is removed or
 renamed.
+
+Apply can copy legacy `config.yaml` into an empty destination or add
+legacy-only settings to an existing canonical YAML file while keeping
+canonical values. Appending whole top-level entries preserves the canonical
+comments. A nested merge rewrites the file as plain YAML and drops comments,
+as can a top-level addition that requires a rewrite. Before either an append
+or a rewrite, apply backs up the original at
+`~/.tpk/backups/home-migrate-<time>/config.yaml`. A first copy has no
+canonical file to back up. Differing values or a YAML merge the planner
+cannot safely perform can leave an unresolved `config.yaml.legacy` copy.
+
+In the default canonical home, doctor reports
+`Ignored settings    <count> only in <legacy-home>/config.yaml` when
+both files can be read as YAML settings and the legacy file contains keys
+the canonical file lacks. After a completed migration, the row returns
+only if doctor detects a newer write to the legacy YAML and it still has
+missing keys. Review the dry-run plan to see whether apply can add them.
