@@ -2382,7 +2382,7 @@ class _FleetConfigError(ValueError):
 
 
 def load_fleet_config(fix: bool = False) -> FleetConfig:
-    """Load bounded fleet YAML and only create or repair it in fix mode."""
+    """Load agent configuration with YAML graph limits and write only in fix mode."""
     from tokenpak.cli.commands.home_migrate import _parse_yaml
     from tokenpak.vault._atomic import _atomic_write
 
