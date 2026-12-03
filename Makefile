@@ -78,6 +78,10 @@ bench:  ## Run the blocking Claude Code passthrough p50 regression gate
 	$(VENV_BIN)/python3 scripts/benchmark_claude_passthrough.py
 
 # ── Linting & formatting ───────────────────────────────────────────────────────
+.PHONY: pre-push-ruff
+pre-push-ruff:  ## Run CI's pinned Ruff formatting and lint checks
+	$(PYTHON) scripts/ci_ruff.py
+
 lint:  ## Run ruff linter
 	$(RUFF) check tokenpak/ tests/
 
