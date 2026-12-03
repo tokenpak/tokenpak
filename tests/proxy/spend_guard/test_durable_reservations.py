@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 import sqlite3
+import stat
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 
@@ -15,6 +18,7 @@ from tokenpak.proxy.spend_guard.reservation import (
     Projection,
     ReservationStore,
     ReservationUnavailable,
+    _private_connection,
     pessimistic_output_reservation,
 )
 from tokenpak.proxy.spend_guard.rolling_caps import RollingCapsConfig
@@ -91,6 +95,51 @@ def _rows(store):
     with sqlite3.connect(store.path) as conn:
         conn.row_factory = sqlite3.Row
         return [dict(row) for row in conn.execute("SELECT * FROM budget_reservations")]
+
+
+def test_store_lifecycle_without_posix_apis(domain, monkeypatch):
+    monkeypatch.delattr(os, "getuid", raising=False)
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    store, monitor = domain
+    with closing(_private_connection(store.path, write=True, create=True)) as conn:
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+    ref, breach = _reserve(store)
+    assert ref is not None and breach is None
+    assert store.read_active("agent-a")["fleet_cost_usd"] == 4.0
+    _log(monitor, ref, cost=1.0)
+    assert _rows(store)[0]["status"] == "settled"
+    assert store.read_active("agent-a")["fleet_cost_usd"] == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ownership and mode bits require Linux")
+def test_store_posix_owner_and_modes(tmp_path, monkeypatch):
+    path = tmp_path / "store.db"
+    _private_connection(path, write=True, create=True).close()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    path.chmod(0o644)
+    with pytest.raises(ReservationUnavailable, match="not private"):
+        _private_connection(path, write=False)
+    _private_connection(path, write=True, create=True).close()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    monkeypatch.setattr(os, "getuid", lambda: path.stat().st_uid + 1)
+    with pytest.raises(ReservationUnavailable, match="owned regular file"):
+        _private_connection(path, write=True, create=True)
+
+
+@pytest.mark.parametrize("no_follow_available", [True, False])
+def test_store_rejects_symlink(tmp_path, monkeypatch, no_follow_available):
+    target = tmp_path / "target.db"
+    target.write_bytes(b"unchanged")
+    path = tmp_path / "store.db"
+    try:
+        path.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+    if not no_follow_available:
+        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    with pytest.raises(ReservationUnavailable, match="owned regular file"):
+        _private_connection(path, write=True, create=True)
+    assert target.read_bytes() == b"unchanged"
 
 
 @pytest.mark.parametrize(

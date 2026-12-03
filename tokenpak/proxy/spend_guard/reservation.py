@@ -129,15 +129,18 @@ def _private_connection(path: Path, *, write: bool, create: bool = False) -> sql
     if create:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            fd = os.open(
+                path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600
+            )
         except FileExistsError:
             pass
         else:
             os.close(fd)
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+    if not stat.S_ISREG(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
         raise ReservationUnavailable("reservation store must be an owned regular file")
-    if info.st_mode & 0o077:
+    # Windows reports synthetic mode bits; access is governed by directory ACLs.
+    if os.name != "nt" and info.st_mode & 0o077:
         if not create:
             raise ReservationUnavailable("reservation store is not private")
         os.chmod(path, 0o600, follow_symlinks=False)
