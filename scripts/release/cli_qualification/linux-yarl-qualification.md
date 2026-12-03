@@ -34,20 +34,24 @@ no root cause or timeout fix is claimed.
 PR #398 also reports an unrelated `test_pak_create_missing_source_exits_nonzero` timeout
 in a 72-pass/1-fail test selection, reproduced on both its base and candidate. That separate
 test selection was not rerun for this qualification-lock-only patch and is not declared fixed.
-Independent Claude review is assigned to the coordinator after hosted checks; it is pending
-at handoff. This run neither merges the PR nor waits for CI.
 
 ## Commands and timing method
 
 Commands below were run from the repository root unless a `cd` is shown. Setup and package
 installation may access PyPI; the CLI runs use the unchanged qualification guard and contact
-no service. Raw local logs are under `/tmp/tokenpak-qual-300-linux/logs` and each variant's
-`evidence` directory. Per-case times below are differences between the Bash `EPOCHREALTIME`
-trace before `timeout 30` and the immediately following exit capture; totals are `/usr/bin/time -p`.
+no service. The raw logs were local to this run. Per-case times below are differences between
+the Bash `EPOCHREALTIME` trace before `timeout 30` and the immediately following exit capture.
+Phase totals use `/usr/bin/time -p`.
 The harness returns zero even for adverse case exits, so every case's exit and sentinel
 transition was separately asserted. No timeout or exit 2 occurred.
 
-```sh
+The historical baseline phases inherited the caller's environment, subject to the
+harness's exports. The historical candidate phases started with `env -i` and the
+explicit variables shown below. To reproduce the setup, use the base commit above
+and switch only `requirements-client.lock.txt` to the version from
+[PR #471](https://github.com/tokenpak/tokenpak/pull/471) at the indicated step.
+
+```bash
 mkdir -p /tmp/tokenpak-qual-300-linux/baseline/{home/.tokenpak,evidence,guard} /tmp/tokenpak-qual-300-linux/logs
 cp scripts/release/cli_qualification/guard_sitecustomize.py /tmp/tokenpak-qual-300-linux/baseline/guard/sitecustomize.py
 python3 -m venv /tmp/tokenpak-qual-300-linux/baseline/venv-client
@@ -66,6 +70,20 @@ python3 -m venv /tmp/tokenpak-qual-300-linux/candidate/venv-client
 env -i PATH=/usr/bin:/bin LANG=C.UTF-8 QUAL_WORK=/tmp/tokenpak-qual-300-linux/candidate PS4='+ ${EPOCHREALTIME} ' /usr/bin/time -p bash -x scripts/release/cli_qualification/run-matrix.sh A
 env -i PATH=/usr/bin:/bin LANG=C.UTF-8 QUAL_WORK=/tmp/tokenpak-qual-300-linux/candidate PS4='+ ${EPOCHREALTIME} ' /usr/bin/time -p bash -x scripts/release/cli_qualification/run-matrix.sh B
 ```
+
+The independent rerun used `env -i` for both the baseline and the candidate.
+To reproduce that environment setup, prepare fresh work directories as above
+and use these phase commands in place of the historical phase commands.
+
+```sh
+for variant in baseline candidate; do
+  for phase in A B; do
+    env -i PATH=/usr/bin:/bin LANG=C.UTF-8 QUAL_WORK="/tmp/tokenpak-qual-300-linux/$variant" PS4='+ ${EPOCHREALTIME} ' /usr/bin/time -p bash -x scripts/release/cli_qualification/run-matrix.sh "$phase"
+  done
+done
+```
+
+The timings and outputs below are from the historical run.
 
 The same source wheel is used for both: no wheel source changed in this patch.
 Wheel SHA-256: `7fd3ccb46ca992dc0228e7428bb33bcbebe78ddf04349612322ae1bd416d5a7f`.

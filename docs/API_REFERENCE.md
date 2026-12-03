@@ -8605,19 +8605,100 @@ def wait_time(self, attempt: int, *, retry_after: float | None = None) -> float
 - **Returns:** `float`
 - **Description:** Return the number of seconds to wait before the next attempt.
 
-### `tokenpak.integrations.litellm.middleware.TokenPakMiddleware`
+### `tokenpak.sdk.integrations.litellm.middleware.TokenPakMiddleware`
 
 **Bases:** object
 
-LiteLLM Router middleware that compiles TokenPak packs before sending.
+Compile TokenPak packs before sending LiteLLM requests.
+
+Import it from the package:
+
+```python
+from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+```
 
 Args:
- compaction: Default compaction strategy for all calls.
+ compaction: Compaction strategy, checked when the middleware is created.
  ``"none"`` — no compaction (raw blocks concatenated)
  ``"balanced"`` — heuristic compaction (default)
  ``"aggressive"`` — hard-truncate to fit budget
- budget: Default token budget. Per-call ``tokenpak_budget=`` overrides this.
- telemetry: Whether to attach ``tokenpak_stats`` to responses.
+ budget: Token budget stored on the middleware.
+ telemetry: Enable stats when calling the pre- and post-call hooks directly.
+
+`wrap_kwargs()` and `pre_call_hook()` take the strategy from the per-call
+`tokenpak_compaction=` argument and use `"balanced"` when it is missing or
+invalid. They take the budget from `tokenpak_budget=`, then `max_tokens=`, then
+8000. The constructor's `compaction` and `budget` values are not applied to
+calls, so pass the per-call arguments to change them.
+
+**Preparing LiteLLM Router requests.** `Router` has no middleware argument, so
+it does not run these hooks. Prepare each request with `wrap_kwargs()` and pass
+the result to `Router.completion()` or `Router.acompletion()`:
+
+```python
+from litellm import Router
+from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+
+router = Router(
+    model_list=[
+        {"model_name": "gpt-4", "litellm_params": {"model": "openai/gpt-4"}},
+    ],
+)
+mw = TokenPakMiddleware()
+pack = {"blocks": [{"ref": "intro", "content": "TokenPak compiles context packs."}]}
+response = router.completion(
+    **mw.wrap_kwargs(
+        model="gpt-4",
+        tokenpak=pack,
+        messages=[{"role": "user", "content": "Summarize the context."}],
+    )
+)
+```
+
+When the request contains a pack, the compiled pack becomes the first `system`
+message and replaces any existing `system` message, and `wrap_kwargs()` removes
+`tokenpak_budget`, `tokenpak_compaction` and other TokenPak-only keys.
+`wrap_kwargs()` does not attach `tokenpak_stats` to the response.
+
+**Calling the hooks directly.** Use `pre_call_hook()` and
+`post_call_success_hook()` when your own code runs the request. The hooks do
+not use `user_api_key_dict`, `cache` or `call_type`. When `telemetry=True` and
+the request contains a pack, `pre_call_hook()` adds a `_tokenpak_meta` entry to
+the dict it returns, with `compile_ms`, `budget`, `compaction` and
+`system_tokens`. Pass that same dict to `post_call_success_hook()` as `data`.
+The hook removes `_tokenpak_meta` from `data` and sets `response.tokenpak_stats`
+to those values plus `prompt_tokens` from `response.usage`. It adds
+`savings_pct` when both token counts are non-zero, then returns the same
+response. If the response does not accept new attributes, it is returned
+without stats. With `telemetry=False`, or when the request has no pack, no
+metadata is added and the response is returned unchanged.
+
+`pre_call_hook()` leaves `_tokenpak_meta`, `tokenpak_budget` and
+`tokenpak_compaction` in its result, so remove them from the arguments you send
+to LiteLLM:
+
+```python
+import litellm
+from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+
+mw = TokenPakMiddleware()
+pack = {"blocks": [{"ref": "intro", "content": "TokenPak compiles context packs."}]}
+data = mw.pre_call_hook(
+    None,
+    None,
+    {
+        "model": "gpt-4",
+        "tokenpak": pack,
+        "messages": [{"role": "user", "content": "Summarize the context."}],
+    },
+    "completion",
+)
+internal_keys = ("_tokenpak_meta", "tokenpak_budget", "tokenpak_compaction")
+request = {key: value for key, value in data.items() if key not in internal_keys}
+response = litellm.completion(**request)
+response = mw.post_call_success_hook(data, None, response)
+print(response.tokenpak_stats)
+```
 
 #### `__init__`
 
@@ -8626,6 +8707,7 @@ def __init__(self, compaction: str = 'balanced', budget: int = 8000, telemetry: 
 ```
 
 - **Returns:** `None`
+- **Raises:** `ValueError` if `compaction` is not `"none"`, `"balanced"` or `"aggressive"`.
 
 #### `pre_call_hook`
 
@@ -8634,7 +8716,7 @@ def pre_call_hook(self, user_api_key_dict: Any, cache: Any, data: Dict[str, Any]
 ```
 
 - **Returns:** `Dict[str, Any]`
-- **Description:** Called by LiteLLM Router before forwarding to provider.
+- **Description:** Compile any TokenPak in ``data`` and prepare metadata for the success hook.
 
 #### `post_call_success_hook`
 
@@ -8652,19 +8734,25 @@ def wrap_kwargs(self, **kwargs: Any) -> Dict[str, Any]
 ```
 
 - **Returns:** `Dict[str, Any]`
-- **Description:** Pre-process kwargs for ``litellm.completion(**wrapped)``.
+- **Description:** Pre-process completion kwargs for LiteLLM or a Router.
 
-### `tokenpak.integrations.litellm.proxy.ProxyHandler`
+### `tokenpak.sdk.integrations.litellm.proxy.ProxyHandler`
 
 **Bases:** object
 
-ASGI-compatible handler for the ``/tokenpak`` proxy endpoint.
+Request handler for a ``/tokenpak`` proxy endpoint.
+
+Import it from the package:
+
+```python
+from tokenpak.sdk.integrations.litellm import ProxyHandler
+```
 
 Args:
  default_model: Fallback model if request doesn't specify one.
  budget: Default token budget.
  compaction: Default compaction strategy.
- litellm_kwargs: Extra kwargs forwarded to every ``litellm.completion`` call.
+ litellm_kwargs: Extra kwargs forwarded to every ``litellm.acompletion`` call.
 
 #### `__init__`
 
@@ -8681,7 +8769,7 @@ async def handle(self, request: Any) -> Any
 ```
 
 - **Returns:** `Any`
-- **Description:** Starlette-compatible request handler.
+- **Description:** Accepts a Starlette request or a plain dict body, compiles its `tokenpak` field and calls `litellm.acompletion()`. Returns the LiteLLM response with `tokenpak_stats` attached, or an error dict of the form `{"error": {"status": ..., "message": ...}}`. It does not return a Starlette `Response`, so wrap the result before returning it from a route.
 
 ### `tokenpak.intelligence.ab_optimizer.ABOptimizerStore`
 
