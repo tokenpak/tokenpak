@@ -231,6 +231,108 @@ def test_fleet_doctor_preserves_runtime_valid_config(configs, monkeypatch, capsy
     assert fleet.read_bytes() == original
 
 
+@pytest.mark.parametrize("fix", [False, True])
+def test_fleet_doctor_preserves_locale_encoded_config(configs, monkeypatch, fix):
+    _, canonical = configs
+    fleet = canonical.with_name("fleet.yaml")
+    original = b"agents: [{name: caf\xe9, host: localhost, user: operator}]\r\n"
+    fleet.write_bytes(original)
+    monkeypatch.setattr(doctor.locale, "getpreferredencoding", lambda _: "cp1252")
+    inspected = []
+
+    def check_agent(agent, fix):
+        inspected.append((agent, fix))
+        return {**agent, "success": True, "errors": 0, "warnings": 0, "output": ""}
+
+    monkeypatch.setattr(doctor, "_run_remote_doctor", check_agent)
+    assert run_fleet_doctor(fix=fix) == 0
+    assert inspected == [({"name": "caf\u00e9", "host": "localhost", "user": "operator"}, fix)]
+    assert fleet.read_bytes() == original
+    assert not fleet.with_suffix(".yaml.backup").exists()
+
+
+@pytest.mark.parametrize("fix", [False, True])
+def test_fleet_doctor_reports_and_preserves_undecodable_bytes(configs, monkeypatch, capsys, fix):
+    _, canonical = configs
+    fleet = canonical.with_name("fleet.yaml")
+    original = b"agents: [\x81]\r\n"
+    fleet.write_bytes(original)
+    monkeypatch.setattr(doctor.locale, "getpreferredencoding", lambda _: "cp1252")
+
+    assert run_fleet_doctor(fix=fix) == 2
+    report = capsys.readouterr().out
+    assert str(fleet) in report
+    assert "Cannot decode file as UTF-8 or the locale encoding (cp1252)" in report
+    assert fleet.read_bytes() == original
+    assert not fleet.with_suffix(".yaml.backup").exists()
+
+
+@pytest.mark.parametrize("original", [b"agents: [broken,\r\n", b"agents: wrong shape\r\n"])
+def test_fleet_doctor_requires_fix_and_backup_before_rewrite(
+    configs, monkeypatch, capsys, original
+):
+    from tokenpak.vault import _atomic
+
+    _, canonical = configs
+    fleet = canonical.with_name("fleet.yaml")
+    backup = fleet.with_suffix(".yaml.backup")
+    fleet.write_bytes(original)
+
+    assert run_fleet_doctor() == 2
+    assert "Run with --fix to repair it" in capsys.readouterr().out
+    assert fleet.read_bytes() == original
+    assert not backup.exists()
+
+    atomic_write = _atomic._atomic_write
+
+    def check_backup(path, content):
+        assert fleet.read_bytes() == original
+        assert backup.read_bytes() == original
+        atomic_write(path, content)
+
+    def check_agent(agent, fix):
+        return {**agent, "success": True, "errors": 0, "warnings": 0, "output": ""}
+
+    monkeypatch.setattr(_atomic, "_atomic_write", check_backup)
+    monkeypatch.setattr(doctor, "_run_remote_doctor", check_agent)
+    assert run_fleet_doctor(fix=True) == 0
+    assert "Backed up invalid fleet config" in capsys.readouterr().out
+    assert backup.read_bytes() == original
+    assert fleet.read_bytes() == yaml.safe_dump(doctor.DEFAULT_FLEET_CONFIG).encode("utf-8")
+
+
+def test_fleet_doctor_preserves_existing_file_if_backup_fails(configs, capsys):
+    _, canonical = configs
+    fleet = canonical.with_name("fleet.yaml")
+    backup = fleet.with_suffix(".yaml.backup")
+    original = b"agents: [broken,\r\n"
+    prior_backup = b"# Previous configuration\r\n"
+    fleet.write_bytes(original)
+    backup.write_bytes(prior_backup)
+
+    assert run_fleet_doctor(fix=True) == 2
+    assert "Could not back up fleet config" in capsys.readouterr().out
+    assert fleet.read_bytes() == original
+    assert backup.read_bytes() == prior_backup
+
+
+def test_fleet_doctor_creates_missing_config_only_in_fix_mode(configs, monkeypatch, capsys):
+    _, canonical = configs
+    fleet = canonical.with_name("fleet.yaml")
+
+    assert run_fleet_doctor() == 2
+    assert "Run with --fix to create it" in capsys.readouterr().out
+    assert not fleet.exists()
+
+    def check_agent(agent, fix):
+        return {**agent, "success": True, "errors": 0, "warnings": 0, "output": ""}
+
+    monkeypatch.setattr(doctor, "_run_remote_doctor", check_agent)
+    assert run_fleet_doctor(fix=True) == 0
+    assert fleet.read_bytes() == yaml.safe_dump(doctor.DEFAULT_FLEET_CONFIG).encode("utf-8")
+    assert not fleet.with_suffix(".yaml.backup").exists()
+
+
 def test_doctor_bounds_auxiliary_yaml_reads(configs, monkeypatch, capsys):
     _, canonical = configs
     canonical.write_bytes(b"enabled: true\n")

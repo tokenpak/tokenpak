@@ -19,6 +19,7 @@ __all__ = (
 
 import importlib.util
 import json
+import locale
 import os
 import socket
 import sqlite3
@@ -2376,24 +2377,56 @@ class DeployDoctorResult(TypedDict):
     output: str
 
 
-def load_fleet_config() -> FleetConfig:
-    """Load fleet.yaml; create with defaults if missing."""
-    from tokenpak.cli.commands.home_migrate import _parse_yaml, _YamlGraphLimit
+class _FleetConfigError(ValueError):
+    pass
+
+
+def load_fleet_config(fix: bool = False) -> FleetConfig:
+    """Load bounded fleet YAML and only create or repair it in fix mode."""
+    from tokenpak.cli.commands.home_migrate import _parse_yaml
+    from tokenpak.vault._atomic import _atomic_write
 
     path = _fleet_config_file()
-    if path.exists():
+    try:
+        original = path.read_bytes()
+    except FileNotFoundError:
+        if not fix:
+            raise _FleetConfigError("File is missing. Run with --fix to create it.") from None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8", newline="\n") as stream:
+            yaml.safe_dump(DEFAULT_FLEET_CONFIG, stream, default_flow_style=False)
+    else:
         try:
-            data = _parse_yaml(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("agents"), list):
-                return cast(FleetConfig, data)
-        except _YamlGraphLimit:
-            raise
-        except Exception:
-            pass
-    # Create default
-    _fleet_config_file().parent.mkdir(parents=True, exist_ok=True)
-    with open(_fleet_config_file(), "w") as f:
-        yaml.safe_dump(DEFAULT_FLEET_CONFIG, f, default_flow_style=False)
+            source = original.decode("utf-8")
+        except UnicodeDecodeError:
+            encoding = locale.getpreferredencoding(False)
+            try:
+                source = original.decode(encoding)
+            except UnicodeDecodeError:
+                raise _FleetConfigError(
+                    f"Cannot decode file as UTF-8 or the locale encoding ({encoding})."
+                ) from None
+
+        try:
+            data = _parse_yaml(source)
+        except (ValueError, yaml.YAMLError):
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("agents"), list):
+            return cast(FleetConfig, data)
+        if not fix:
+            raise _FleetConfigError("Expected a YAML agents list. Run with --fix to repair it.")
+
+        backup = path.with_suffix(".yaml.backup")
+        try:
+            with backup.open("xb") as stream:
+                stream.write(original)
+        except OSError as exc:
+            raise _FleetConfigError(f"Could not back up fleet config to {backup}: {exc}") from exc
+        if path.read_bytes() != original:
+            raise _FleetConfigError("File changed during repair. Retry after reviewing the backup.")
+        replacement = yaml.safe_dump(DEFAULT_FLEET_CONFIG, default_flow_style=False).encode("utf-8")
+        _atomic_write(path.resolve(), replacement)
+        print(Colors.ok(f"Backed up invalid fleet config to {backup}"))
     return cast(FleetConfig, DEFAULT_FLEET_CONFIG)
 
 
@@ -2514,8 +2547,8 @@ def run_fleet_doctor(fix: bool = False, deploy: bool = False) -> int:
     from tokenpak.cli.commands.home_migrate import _YamlGraphLimit
 
     try:
-        fleet_cfg = load_fleet_config()
-    except _YamlGraphLimit as exc:
+        fleet_cfg = load_fleet_config(fix=fix)
+    except (_YamlGraphLimit, _FleetConfigError, OSError) as exc:
         print(Colors.fail(f"Fleet config {_fleet_config_file()} — {exc}"))
         return 2
     agents = fleet_cfg.get("agents", [])
