@@ -7326,7 +7326,7 @@ def main() -> None:
     suppress_update_nudge = _update_nudge_suppressed(args)
     if _is_first_run() and args.command not in ("help",) and not machine_output:
         print(
-            "👋 Welcome to TokenPak! It looks like this is your first time.\n"
+            "Welcome to TokenPak! It looks like this is your first time.\n"
             "   First measured receipt: "
             "https://github.com/tokenpak/tokenpak/blob/main/docs/first-receipt.md\n"
             "   Offline fixture (no provider request): `tokenpak demo`\n"

@@ -23,48 +23,6 @@ from tokenpak.telemetry.recommendations import (
 )
 from tokenpak.telemetry.storage import TelemetryDB
 
-# API-drift skip reason (grep-able)
-# ─────────────────────────────────────────────
-# Two production changes have moved past these tests:
-#
-# 1. `TelemetryDB.__init__` now auto-creates the attribution tables
-#    (`tp_savings_attribution`, `tp_cache_miss_reasons`) on every DB open.
-#    Tests #3/#4/#5 manually `CREATE TABLE` (without IF NOT EXISTS) → fail
-#    with `sqlite3.OperationalError: table … already exists`. Even with
-#    `IF NOT EXISTS`, the test schemas diverge from production
-#    (`timestamp TEXT` in tests vs `REAL` in production, missing
-#    `route_class`/`platform`/`model` columns), so a one-line fix is
-#    insufficient.
-#
-# 2. `_rule_high_unattributed` in `tokenpak/telemetry/recommendations.py`
-#    now prefers the `tp_savings_attribution` table whenever it
-#    exists — and post-(1) it always exists. Empty table → `total=0` →
-#    rule returns `[]`. The legacy `tp_usage`-based fallback path that
-#    tests #1/#2 exercise is therefore unreachable. They fail with
-#    `StopIteration` / `assert None is not None` because the
-#    `attribution.high-unattributed` recommendation never fires.
-#
-# Both are real API/behavior drifts in production; the tests encode the
-# earlier contract. Rewriting them to populate `tp_savings_attribution`
-# directly (with the divergent prod schema) and to skip the manual CREATE
-# is deferred API-drift work, not a real test bug.
-# Same pattern as the other drift skips: a grep-able reason
-# that points at the drift.
-#
-# The 18 live tests in this file (zero-cache-lookups rule, missing-pricing
-# rule, schema-instability skipped paths, low-unattributed-does-not-fire,
-# engine-empty cases, formatters) are unaffected — they don't depend on
-# the dropped fallback path or the manual table-creation shape.
-SKIP_TIP06_AUTOTABLE_AND_ENGINE_PREFERENCE_DRIFT = (
-    "Test predates auto-creation of `tp_savings_attribution` / "
-    "`tp_cache_miss_reasons` in TelemetryDB and the engine's preference "
-    "for the attribution table over the tp_usage fallback. Either the "
-    "manual CREATE TABLE conflicts with auto-creation, or the engine "
-    "no longer reaches the legacy fallback path. Rewriting to the "
-    "current contract is deferred API-drift work."
-)
-
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -207,31 +165,33 @@ def test_window_filter_excludes_old_events(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_TIP06_AUTOTABLE_AND_ENGINE_PREFERENCE_DRIFT)
-def test_high_unattributed_via_usage_source_high_severity(tmp_path):
+def test_high_unattributed_high_severity(tmp_path):
     db_path = _make_db(tmp_path)
-    _insert_traces(db_path, n=10, usage_source="unknown")
-    engine = RecommendationsEngine(db_path=db_path)
-    result = engine.run()
+    with TelemetryDB(str(db_path)) as db:
+        db.insert_savings_attribution(
+            {"request_id": "r1", "source": "unknown", "saved_tokens": 100}
+        )
+    result = RecommendationsEngine(db_path=db_path).run()
     rec = next(r for r in result.recommendations if r.id == "attribution.high-unattributed")
     assert rec.severity == SEVERITY_HIGH
-    assert rec.evidence["unattributed_pct"] >= 30.0
+    assert rec.evidence["unattributed_pct"] == 100.0
+    assert rec.evidence["saved_tokens"] == 100
 
 
-@pytest.mark.skip(reason=SKIP_TIP06_AUTOTABLE_AND_ENGINE_PREFERENCE_DRIFT)
 def test_high_unattributed_medium_severity(tmp_path):
     db_path = _make_db(tmp_path)
-    # Mix: 8 known + 2 unknown — pct = 20%, hits medium (>=10) but not high (>=30)
-    _insert_traces(db_path, n=8, usage_source="provider", model="gpt-5.5")
-    _insert_traces(db_path, n=2, usage_source="unknown", model="gpt-5.5", ts_offset=0.5)
-    engine = RecommendationsEngine(db_path=db_path)
-    result = engine.run()
-    rec = next(
-        (r for r in result.recommendations if r.id == "attribution.high-unattributed"),
-        None,
-    )
-    assert rec is not None, [r.id for r in result.recommendations]
+    with TelemetryDB(str(db_path)) as db:
+        db.batch_insert_savings_attributions(
+            [
+                {"request_id": "r1", "source": "platform_cache", "saved_tokens": 800},
+                {"request_id": "r2", "source": "unattributed", "saved_tokens": 200},
+            ]
+        )
+    result = RecommendationsEngine(db_path=db_path).run()
+    rec = next(r for r in result.recommendations if r.id == "attribution.high-unattributed")
     assert rec.severity == SEVERITY_MEDIUM
+    assert rec.evidence["unattributed_pct"] == 20.0
+    assert rec.evidence["saved_tokens"] == 1000
 
 
 def test_low_unattributed_does_not_fire(tmp_path):
@@ -242,39 +202,22 @@ def test_low_unattributed_does_not_fire(tmp_path):
     assert "attribution.high-unattributed" not in {r.id for r in result.recommendations}
 
 
-@pytest.mark.skip(reason=SKIP_TIP06_AUTOTABLE_AND_ENGINE_PREFERENCE_DRIFT)
 def test_high_unattributed_prefers_tip06_table_when_present(tmp_path):
     db_path = _make_db(tmp_path)
     _insert_traces(db_path, n=10, usage_source="provider")  # no usage-source signal
-    # Simulate the attribution table directly: 60% saved tokens are unknown.
-    conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE tp_savings_attribution (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            request_id TEXT NOT NULL,
-            source TEXT NOT NULL,
-            saved_tokens INTEGER NOT NULL DEFAULT 0
+    with TelemetryDB(str(db_path)) as db:
+        db.batch_insert_savings_attributions(
+            [
+                {"request_id": "r1", "source": "tokenpak_semantic_cache", "saved_tokens": 200},
+                {"request_id": "r2", "source": "unknown", "saved_tokens": 600},
+                {"request_id": "r3", "source": "platform_cache", "saved_tokens": 200},
+            ]
         )
-        """
-    )
-    rows = [
-        ("r1", "tokenpak_semantic_cache", 200),
-        ("r2", "unknown", 600),
-        ("r3", "platform_cache", 200),
-    ]
-    conn.executemany(
-        "INSERT INTO tp_savings_attribution (request_id, source, saved_tokens) VALUES (?,?,?)",
-        rows,
-    )
-    conn.commit()
-    conn.close()
 
-    engine = RecommendationsEngine(db_path=db_path)
-    result = engine.run()
+    result = RecommendationsEngine(db_path=db_path).run()
     rec = next(r for r in result.recommendations if r.id == "attribution.high-unattributed")
     assert rec.severity == SEVERITY_HIGH
-    # Falls back to saved_tokens denominator label
+    assert rec.evidence["unattributed_pct"] == 60.0
     assert rec.evidence["saved_tokens"] == 1000
 
 
@@ -327,64 +270,48 @@ def test_schema_instability_skipped_when_table_missing(tmp_path):
     assert "cache.schema-instability" not in {r.id for r in result.recommendations}
 
 
-@pytest.mark.skip(reason=SKIP_TIP06_AUTOTABLE_AND_ENGINE_PREFERENCE_DRIFT)
-def test_schema_instability_fires_when_misses_recent(tmp_path):
+def _insert_schema_misses(db_path: Path, *, timestamp: float) -> None:
+    with TelemetryDB(str(db_path)) as db:
+        for i in range(7):
+            db.insert_cache_miss(
+                {
+                    "request_id": f"r{i}",
+                    "reason": "tool_schema_digest_mismatch",
+                    "timestamp": timestamp,
+                }
+            )
+
+
+@pytest.mark.parametrize("age_seconds", [0, 24 * 3600 - 0.5, 24 * 3600])
+def test_schema_instability_fires_when_misses_recent(tmp_path, monkeypatch, age_seconds):
+    """Regression: REAL epoch timestamps include the exact window cutoff."""
+    now = 1_800_000_000.25
+    monkeypatch.setattr(time, "time", lambda: now)
     db_path = _make_db(tmp_path)
     _insert_traces(db_path, n=10, cache_read=400)
-    conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE tp_cache_miss_reasons (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            request_id TEXT NOT NULL,
-            cache_type TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            timestamp TEXT NOT NULL
-        )
-        """
-    )
-    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    rows = [(f"r{i}", "semantic", "tool_schema_digest_mismatch", now_iso) for i in range(7)]
-    conn.executemany(
-        "INSERT INTO tp_cache_miss_reasons (request_id, cache_type, reason, timestamp) VALUES (?,?,?,?)",
-        rows,
-    )
-    conn.commit()
-    conn.close()
-    engine = RecommendationsEngine(db_path=db_path)
-    result = engine.run()
+    _insert_schema_misses(db_path, timestamp=now - age_seconds)
+    result = RecommendationsEngine(db_path=db_path).run()
+    assert not any(r.id == "engine.rule-error" for r in result.recommendations)
     rec = next(r for r in result.recommendations if r.id == "cache.schema-instability")
     assert rec.severity == SEVERITY_MEDIUM
     assert rec.evidence["n_misses"] == 7
 
 
-@pytest.mark.skip(reason=SKIP_TIP06_AUTOTABLE_AND_ENGINE_PREFERENCE_DRIFT)
-def test_schema_instability_skipped_when_misses_old(tmp_path):
+@pytest.mark.parametrize("age_seconds", [24 * 3600 + 0.5, 30 * 3600])
+def test_schema_instability_skipped_when_misses_old(tmp_path, monkeypatch, age_seconds):
+    now = 1_800_000_000.25
+    monkeypatch.setattr(time, "time", lambda: now)
     db_path = _make_db(tmp_path)
     _insert_traces(db_path, n=10, cache_read=400)
-    conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE tp_cache_miss_reasons (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            request_id TEXT NOT NULL,
-            cache_type TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            timestamp TEXT NOT NULL
-        )
-        """
-    )
-    old_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 30 * 3600))
-    rows = [(f"r{i}", "semantic", "tool_schema_digest_mismatch", old_iso) for i in range(7)]
-    conn.executemany(
-        "INSERT INTO tp_cache_miss_reasons (request_id, cache_type, reason, timestamp) VALUES (?,?,?,?)",
-        rows,
-    )
-    conn.commit()
-    conn.close()
+    _insert_schema_misses(db_path, timestamp=now - age_seconds)
     engine = RecommendationsEngine(db_path=db_path)
     result = engine.run(window_hours=24)
+    assert not any(r.id == "engine.rule-error" for r in result.recommendations)
     assert "cache.schema-instability" not in {r.id for r in result.recommendations}
+    result = engine.run(window_hours=72)
+    assert not any(r.id == "engine.rule-error" for r in result.recommendations)
+    rec = next(r for r in result.recommendations if r.id == "cache.schema-instability")
+    assert rec.evidence["n_misses"] == 7
 
 
 # ---------------------------------------------------------------------------

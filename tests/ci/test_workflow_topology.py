@@ -39,6 +39,7 @@ def test_changes_job_exports_complete_classifier_contract() -> None:
     expected = {
         "base",
         "head",
+        "uv_lock_changed",
         "classifier_ok",
         *CATEGORY_NAMES,
         "shared_core",
@@ -50,7 +51,7 @@ def test_changes_job_exports_complete_classifier_contract() -> None:
 
     assert set(outputs) == expected
     assert all(
-        "steps.classify.outputs" in value or "steps.range.outputs" in value
+        any(f"steps.{step}.outputs" in value for step in ("classify", "range", "lock"))
         for value in outputs.values()
     )
 
@@ -100,7 +101,13 @@ def test_every_selectable_job_uses_a_job_level_condition() -> None:
 def test_aggregator_depends_on_and_verifies_every_job() -> None:
     job = _workflow()["jobs"]["ci_required"]
     assert job["if"] == "${{ always() }}"
-    assert set(job["needs"]) == {"changes", "trust_baseline", *JOB_NAMES}
+    assert set(job["needs"]) == {
+        "changes",
+        "trust_baseline",
+        "frozen_root_dependencies",
+        "frozen_optional_integrations",
+        *JOB_NAMES,
+    }
 
     env = job["steps"][-1]["env"]
     for name in JOB_NAMES:
@@ -110,14 +117,89 @@ def test_aggregator_depends_on_and_verifies_every_job() -> None:
     assert job["steps"][-1]["run"] == "python3 scripts/ci/verify_selected_jobs.py"
 
 
+def test_lockfile_selects_frozen_integrations_at_supported_python_endpoints() -> None:
+    jobs = _workflow()["jobs"]
+    changes = jobs["changes"]
+    detector = next(step for step in changes["steps"] if step.get("id") == "lock")
+    assert changes["outputs"]["uv_lock_changed"] == "${{ steps.lock.outputs.changed }}"
+    assert detector["env"] == {
+        "BASE": "${{ steps.range.outputs.base }}",
+        "HEAD": "${{ steps.range.outputs.head }}",
+    }
+    assert 'git diff --name-only --no-renames "$BASE" "$HEAD" -- uv.lock' in detector["run"]
+
+    frozen = jobs["frozen_optional_integrations"]
+    assert frozen["needs"] == "changes"
+    assert frozen["if"] == "${{ needs.changes.outputs.uv_lock_changed == 'true' }}"
+    supported = jobs["full_python"]["strategy"]["matrix"]["python-version"]
+    assert frozen["strategy"]["matrix"]["python-version"] == [supported[0], supported[-1]]
+    assert "uv sync --frozen" in _commands(frozen)
+    assert "uv run --no-sync python -m pytest" in _commands(frozen)
+
+    result_check = jobs["ci_required"]["steps"][-2]
+    assert result_check["env"] == {
+        "LOCK_CHANGED": "${{ needs.changes.outputs.uv_lock_changed }}",
+        "RESULT": "${{ needs.frozen_optional_integrations.result }}",
+    }
+    assert "true:success|false:skipped" in result_check["run"]
+
+
+def test_lockfile_requires_frozen_root_tests_on_every_supported_python() -> None:
+    jobs = _workflow()["jobs"]
+    root = jobs["frozen_root_dependencies"]
+    commands = _commands(root)
+    supported = re.findall(
+        r'^\s*"Programming Language :: Python :: (3\.\d+)",$',
+        (ROOT / "pyproject.toml").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+
+    assert root["needs"] == "changes"
+    assert root["if"] == "${{ needs.changes.outputs.uv_lock_changed == 'true' }}"
+    assert root["strategy"]["matrix"]["python-version"] == supported
+    assert root["strategy"]["fail-fast"] == "false"
+    assert root["steps"][0]["with"]["ref"] == "${{ needs.changes.outputs.head }}"
+    assert 'uv sync --frozen --python "${{ matrix.python-version }}" --extra dev' in commands
+    assert "uv pip check" in commands
+    assert "uv run --no-sync python -m pytest" in commands
+
+    result_check = next(
+        step
+        for step in jobs["ci_required"]["steps"]
+        if step.get("name") == "Verify frozen root dependencies result"
+    )
+    assert result_check["env"] == {
+        "LOCK_CHANGED": "${{ needs.changes.outputs.uv_lock_changed }}",
+        "RESULT": "${{ needs.frozen_root_dependencies.result }}",
+    }
+    assert "true:success|false:skipped" in result_check["run"]
+    assert "exit 1" in result_check["run"]
+
+
 def test_javascript_and_workflow_jobs_carry_the_required_commands() -> None:
     jobs = _workflow()["jobs"]
     javascript_job = jobs["javascript_sdk"]
     javascript = _commands(javascript_job)
     workflow = _commands(jobs["workflow_release"])
 
-    for command in ("npm ci", "npm run build", "npm test", "npm audit --omit=dev"):
+    for command in ("npm ci", "npm run build", "npm test"):
         assert command in javascript
+    audit_steps = [
+        step
+        for step in javascript_job["steps"]
+        if step.get("run", "").strip() == "npm audit --include=dev --audit-level=high"
+    ]
+    assert len(audit_steps) == 1, "javascript_sdk must run npm audit as a standalone step"
+    audit_step = audit_steps[0]
+
+    # Keep failure handling static and use the default success() step condition.
+    assert javascript_job.get("continue-on-error", "false") == "false", (
+        "javascript_sdk must fail when npm audit fails"
+    )
+    assert audit_step.get("continue-on-error", "false") == "false", (
+        "npm audit step must propagate failure"
+    )
+    assert "if" not in audit_step, "npm audit step must run whenever prior steps succeed"
     matrix = javascript_job["strategy"]["matrix"]["include"]
     assert {entry["package-directory"] for entry in matrix} == {
         "sdk",
