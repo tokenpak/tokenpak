@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -250,7 +251,19 @@ def test_windows_recovery_discards_broad_read_grants(tmp_path, monkeypatch, conf
     recovery_dir = tmp_path / relative_dir
     recovery_dir.mkdir(parents=True)
     path = recovery_dir / "req-acl.json"
-    path.write_text("synthetic old record")
+    path.write_text(
+        json.dumps(
+            {
+                "request_id": "req-acl",
+                "supports_hidden_replay": False,
+                "continue_requires_visible_turn": False,
+                "recovery_status": "terminally_failed",
+                "created_at": 1,
+                "body_sha256": "",
+                "body_preview_utf8": "",
+            }
+        )
+    )
     powershell(f"""
         foreach ($path in @('{relative_dir}', '{relative_dir}/req-acl.json')) {{
             $acl = [System.IO.File]::GetAccessControl([System.IO.Path]::GetFullPath($path))
@@ -297,10 +310,9 @@ def test_windows_recovery_discards_broad_read_grants(tmp_path, monkeypatch, conf
     original = path.read_bytes()
     set_acl = upstream_retry._set_windows_recovery_acl
 
-    def deny_staging_acl(target, sddl):
-        if target == recovery_dir:
-            set_acl(target, sddl)
-            return
+    def deny_staging_acl(target, sddl, *, directory=False):
+        if directory or target == path:
+            return set_acl(target, sddl, directory=directory)
         assert target.stat().st_size == 0
         raise PermissionError("synthetic ACL failure")
 
@@ -352,3 +364,149 @@ def test_max_upstream_retries_compat_alias() -> None:
 
     assert isinstance(MAX_UPSTREAM_RETRIES, int)
     assert MAX_UPSTREAM_RETRIES >= 1
+
+
+def _persist_windows_fixture(request_id="new-record"):
+    return persist_failed_request_metadata(
+        request_id=request_id,
+        tip_plan_id="fixture",
+        target_url="https://example.test",
+        method="POST",
+        headers=None,
+        body=b"synthetic private preview",
+        stream_started=False,
+        recovery_status="terminally_failed",
+        error_type="ReadError",
+        error_message="fixture",
+    )
+
+
+@pytest.fixture
+def windows_acl(tmp_path):
+    def run(script):
+        return subprocess.check_output(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; "
+                "function acl($path) { [System.IO.File]::GetAccessControl("
+                "[System.IO.Path]::GetFullPath($path)) }; " + script,
+            ],
+            cwd=tmp_path,
+            text=True,
+        ).strip()
+
+    return run
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows filesystem ACLs")
+def test_windows_protects_existing_recognized_records(tmp_path, monkeypatch, windows_acl):
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(tmp_path))
+    record_bytes = _persist_windows_fixture("old-record").read_bytes()
+    recovery = tmp_path / "legacy"
+    recovery.mkdir()
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(recovery))
+    original = recovery / "old-record.json"
+    unrelated = recovery / "unrelated.json"
+    unrelated.write_text('{"request_id": "unrelated"}')
+    windows_acl("""
+        $world = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+            $world, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $path = [System.IO.Path]::GetFullPath("legacy")
+        $acl = [System.IO.Directory]::GetAccessControl($path)
+        $acl.AddAccessRule($rule)
+        [System.IO.Directory]::SetAccessControl($path, $acl)
+    """)
+    original.write_bytes(record_bytes)
+    assert (
+        windows_acl("""
+        (acl legacy/old-record.json).GetAccessRules(
+            $false, $true, [System.Security.Principal.SecurityIdentifier]
+        ).IdentityReference.Value -contains 'S-1-1-0'
+    """)
+        == "True"
+    )
+    unrelated_acl = windows_acl("(acl legacy/unrelated.json).Sddl")
+    assert _persist_windows_fixture() is not None
+    assert windows_acl("(acl legacy/old-record.json).AreAccessRulesProtected") == "True"
+    assert ";;;WD)" not in windows_acl("(acl legacy/old-record.json).Sddl")
+    assert original.read_bytes() == record_bytes
+    assert unrelated.read_text() == '{"request_id": "unrelated"}'
+    assert windows_acl("(acl legacy/unrelated.json).Sddl") == unrelated_acl
+    assert _persist_windows_fixture("unrelated") is None
+    assert unrelated.read_text() == '{"request_id": "unrelated"}'
+    assert windows_acl("(acl legacy/unrelated.json).Sddl") == unrelated_acl
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows directory junctions")
+@pytest.mark.parametrize("parent_junction", [False, True])
+def test_windows_rejects_configured_junction(tmp_path, monkeypatch, windows_acl, parent_junction):
+    target = tmp_path / "target"
+    target.mkdir()
+    junction = tmp_path / "junction"
+    subprocess.run(
+        ["cmd.exe", "/c", "mklink", "/J", "junction", "target"], cwd=tmp_path, check=True
+    )
+    snapshot = "(acl target).Sddl; icacls.exe junction /L"
+    try:
+        before = windows_acl(snapshot)
+        configured = junction / "nested" / "recovery" if parent_junction else junction
+        monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(configured))
+        assert _persist_windows_fixture() is None
+        assert list(target.iterdir()) == []
+        assert windows_acl(snapshot) == before
+        assert junction.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    finally:
+        junction.rmdir()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows filesystem ACLs")
+@pytest.mark.parametrize(
+    "operation", ["protect recovery directory", "protect staged recovery record"]
+)
+def test_windows_logs_failed_recovery_write(tmp_path, monkeypatch, caplog, operation):
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(tmp_path))
+    set_acl = upstream_retry._set_windows_recovery_acl
+
+    def deny_acl(target, sddl, *, directory=False):
+        if target == tmp_path and operation == "protect staged recovery record":
+            return set_acl(target, sddl, directory=directory)
+        if target != tmp_path:
+            assert target.stat().st_size == 0
+        raise PermissionError("synthetic private preview")
+
+    monkeypatch.setattr(upstream_retry, "_set_windows_recovery_acl", deny_acl)
+    assert _persist_windows_fixture() is None
+    assert not list(tmp_path.iterdir())
+    assert operation in caplog.text
+    assert "synthetic private preview" not in caplog.text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows hard links")
+@pytest.mark.parametrize("alias_is_destination", [False, True])
+def test_windows_does_not_modify_hardlinked_record(
+    tmp_path, monkeypatch, windows_acl, alias_is_destination
+):
+    recovery = tmp_path / "recovery"
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(tmp_path))
+    request_id = "new-record" if alias_is_destination else "old-record"
+    target = _persist_windows_fixture(request_id)
+    windows_acl(f"""
+        $world = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($world, 'Read', 'Allow')
+        $acl = acl {target.name}
+        $acl.AddAccessRule($rule)
+        [System.IO.File]::SetAccessControl([System.IO.Path]::GetFullPath('{target.name}'), $acl)
+    """)
+    before = target.read_bytes(), windows_acl(f"(acl {target.name}).Sddl")
+    recovery.mkdir()
+    alias = recovery / target.name
+    os.link(target, alias)
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(recovery))
+    result = _persist_windows_fixture()
+    assert (result is None) == alias_is_destination
+    assert alias.samefile(target)
+    assert (target.read_bytes(), windows_acl(f"(acl {target.name}).Sddl")) == before
