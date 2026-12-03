@@ -169,18 +169,6 @@ class TestModelStats:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    reason=(
-        "ModelAnalyzer.load_from_file() calls CompressionStats.read_events(), "
-        "which does not exist on the current CompressionStats — a pre-existing "
-        "product bug, not a test-collection issue. ModelAnalyzer has no callers "
-        "elsewhere in the package, so nothing in the live call path hits this. "
-        "Left red-on-purpose (not deleted) to preserve the regression signal for "
-        "a product fix; strict=True so it flags loudly if load_from_file starts "
-        "working again without this marker being updated."
-    ),
-    strict=True,
-)
 class TestModelAnalyzer:
     def _write_events(self, tmp_path: Path, events: list) -> Path:
         log_file = tmp_path / "stats.jsonl"
@@ -312,8 +300,130 @@ class TestModelAnalyzer:
         assert summary["total_cost_saved"] > 0
         assert summary["total_cost_net"] < summary["total_cost_sent"]
 
-    def test_nonexistent_file_handled(self):
-        analyzer = ModelAnalyzer(log_path="/tmp/nonexistent_stats.jsonl")
-        result = analyzer.load_from_file()
-        # Should return empty dict or raise — both acceptable
-        assert isinstance(result, dict)
+    def test_nonexistent_file_handled(self, tmp_path):
+        analyzer = ModelAnalyzer(log_path=tmp_path / "missing.jsonl")
+        assert analyzer.load_from_file() == {}
+
+
+def test_load_default_log_with_legacy_request_demo_and_shutdown(tmp_path, monkeypatch):
+    from tokenpak.telemetry._proxy_stats import CompressionStats
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    log = tmp_path / "compression_events.jsonl"
+    log.with_suffix(".jsonl.1").write_text(
+        '{"model":"archived","input_tokens":999}\n', encoding="utf-8"
+    )
+
+    collector = CompressionStats(log_path=log)
+    records = [
+        {
+            "ts": "2026-01-01T00:00:00Z",
+            "model": "gpt-4o",
+            "input_tokens": 120,
+            "output_tokens": 30,
+            "ratio": 0.5,
+            "latency_ms": 30,
+            "status": "ok",
+        },
+        collector.record_compression("gpt-4o", 80, 20, 0.5, 20),
+        collector.record_compression("gpt-4o", 10, 0, 0.0, 5, status="error"),
+        {
+            "model": "gpt-4o",
+            "status": "ok",
+            "input_tokens": 100,
+            "input_tokens_sent": 80,
+            "output_tokens": 10,
+            "cache_read": 50,
+            "is_demo": True,
+            "latency_ms": 10,
+        },
+    ]
+    log.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    assert collector.flush_shutdown_record({"event": "shutdown", "session_requests": 100})
+    analyzer = ModelAnalyzer()
+    assert analyzer.log_path == log
+
+    assert analyzer.load_from_file() == {
+        "gpt-4o": ModelStats(
+            "gpt-4o",
+            requests=3,
+            input_tokens=300,
+            output_tokens=60,
+            cache_hits=1,
+            cache_read_tokens=50,
+            errors=1,
+            total_latency_ms=60,
+        )
+    }
+    summary = analyzer.get_summary()
+    assert summary["total_requests"] == 3
+    assert summary["total_tokens_sent"] == 360
+    assert summary["total_cache_hits"] == 1
+    assert summary["overall_compression_efficiency"] == 14.3
+
+    assert analyzer.load_from_file(limit=2) == {
+        "gpt-4o": ModelStats(
+            "gpt-4o",
+            requests=1,
+            input_tokens=100,
+            output_tokens=10,
+            cache_hits=1,
+            cache_read_tokens=50,
+            errors=1,
+            total_latency_ms=10,
+        )
+    }
+    log.unlink()
+    assert analyzer.load_from_file() == {}
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_load_nonpositive_limit_clears_previous_results(tmp_path, limit):
+    log = tmp_path / "events.jsonl"
+    log.write_text('{"model":"gpt-4o"}\n', encoding="utf-8")
+    analyzer = ModelAnalyzer(log)
+    assert analyzer.load_from_file()
+    assert analyzer.load_from_file(limit=limit) == {}
+    assert analyzer.get_summary()["total_requests"] == 0
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "input_tokens",
+        "output_tokens",
+        "tokens_in",
+        "tokens_out",
+        "cache_hits",
+        "cache_read_tokens",
+        "cache_read",
+        "latency_ms",
+    ],
+)
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -1, None, "42", True])
+def test_load_invalid_counter_skips_record(tmp_path, field, invalid):
+    log = tmp_path / "events.jsonl"
+    invalid_record = json.dumps({"model": "invalid", field: invalid})
+    log.write_text('{"model":"gpt-4o"}\n' + invalid_record + "\n", encoding="utf-8")
+
+    assert ModelAnalyzer(log).load_from_file(limit=1) == {
+        "gpt-4o": ModelStats("gpt-4o", requests=1)
+    }
+
+
+def test_load_unsupported_lines_and_missing_fields(tmp_path):
+    log = tmp_path / "events.jsonl"
+    log.write_bytes(
+        b'{"model":"older","input_tokens":12}\r\n'
+        b"\n{broken\n\xff\n[]\nnull\n{}\n"
+        b'{"event":"shutdown","session_requests":200}\n'
+        b'{"session_requests":200}\n'
+        b'{"model":[],"input_tokens":1}\n'
+        b'{"model":"invalid","status":null}\n'
+        b'{"status":"error"}\n'
+        b'{"input_tokens":42}'
+    )
+    assert ModelAnalyzer(log).load_from_file(limit=3) == {
+        "older": ModelStats("older", requests=1, input_tokens=12),
+        "unknown": ModelStats("unknown", requests=1, input_tokens=42, errors=1),
+    }
