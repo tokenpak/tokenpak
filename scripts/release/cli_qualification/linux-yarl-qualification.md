@@ -75,7 +75,10 @@ To replay both variants with an empty inherited environment, use the base
 commit and candidate lock from PR #471 as described above. In fresh work
 directories, complete the setup for **both** variants before starting the loop.
 For each variant, create `home/.tokenpak` and `evidence`, copy the guard to
-`guard/sitecustomize.py`, and create `venv-client` with the target Python.
+`guard/sitecustomize.py`, and create `venv-client` with CPython 3.12, the
+minor version used in the historical run. Use `python3.12 -m venv` in both
+setup commands. Both historical locks omit `tomli`, `exceptiongroup`, and
+`async-timeout`, which the harness requires for dependency closure on Python 3.10.
 Install the original hashed lock into the baseline environment and the repaired
 hashed lock into the candidate environment. Build the base wheel and install
 that same wheel into both environments using the commands above. Skip the four
