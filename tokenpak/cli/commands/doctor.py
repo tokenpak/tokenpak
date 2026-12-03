@@ -912,7 +912,7 @@ def run_doctor(
                 f" and {len(shadowed) - 5} more" if len(shadowed) > 5 else ""
             )
             legacy_config = legacy / config_name
-            canonical_config = canonical / config_name
+            canonical_config = _paths.config_write_path()
             effective = config_read_path()
             if effective == legacy_config:
                 label = "Active legacy settings"
