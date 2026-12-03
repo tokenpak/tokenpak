@@ -130,7 +130,8 @@ def _routing_keys(env: Any) -> list[str]:
         keys.append("TOKENPAK_PROFILE")
     if "ANTHROPIC_BASE_URL" in env and (
         has_profile
-        or env["ANTHROPIC_BASE_URL"] in (install.PROXY_URL, setup.PROXY_URL, "http://127.0.0.1:8766")
+        or env["ANTHROPIC_BASE_URL"]
+        in (install.PROXY_URL, setup.PROXY_URL, "http://127.0.0.1:8766")
     ):
         keys.append("ANTHROPIC_BASE_URL")
     if env.get("OPENAI_BASE_URL") in (setup.OPENAI_PROXY_URL, "http://127.0.0.1:8767"):
