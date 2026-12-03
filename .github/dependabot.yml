@@ -38,3 +38,16 @@ updates:
       - "javascript"
     commit-message:
       prefix: "deps"
+
+  # TokenPak JavaScript package (committed npm package with lockfile)
+  - package-ecosystem: "npm"
+    directory: "/packages/tokenpak-js"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "javascript"
+    commit-message:
+      prefix: "deps"
