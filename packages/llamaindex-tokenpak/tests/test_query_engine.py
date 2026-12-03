@@ -69,7 +69,7 @@ class TestQuery:
         async def _run():
             return await tp.aquery("question")
 
-        result = asyncio.get_event_loop().run_until_complete(_run())
+        result = asyncio.run(_run())
         assert str(result) == "Async answer."
 
 
@@ -148,7 +148,7 @@ class TestQueryAsTokenpak:
         async def _run():
             return await tp.aquery_as_tokenpak("async test")
 
-        pack = asyncio.get_event_loop().run_until_complete(_run())
+        pack = asyncio.run(_run())
         assert pack["query"] == "async test"
         assert "blocks" in pack
 

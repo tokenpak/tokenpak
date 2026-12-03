@@ -139,5 +139,5 @@ class TestAsyncSynthesizer:
         async def _run():
             return await s.asynthesize("question", nodes)
 
-        result = asyncio.get_event_loop().run_until_complete(_run())
+        result = asyncio.run(_run())
         assert "query" in result
