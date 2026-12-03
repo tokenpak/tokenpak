@@ -249,6 +249,38 @@ def test_recovery_record_must_resolve_inside_recovery_directory(tmp_path, monkey
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX recovery record replacement")
+def test_recovery_record_replacement_preserves_existing_file(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(tmp_path))
+    existing = tmp_path / "existing.json"
+    existing.write_text("{}")
+    record = tmp_path / "abc123.json"
+    record.symlink_to(existing)
+
+    def unexpected_direct_write(*args, **kwargs):
+        pytest.fail("Recovery records must be written through a staging file")
+
+    monkeypatch.setattr(type(record), "write_text", unexpected_direct_write)
+    assert (
+        persist_failed_request_metadata(
+            request_id="abc123",
+            tip_plan_id="tip-1",
+            target_url="https://example.test",
+            method="POST",
+            headers=None,
+            body=None,
+            stream_started=False,
+            recovery_status="terminally_failed",
+            error_type="ReadError",
+            error_message="connection closed",
+        )
+        == record
+    )
+    assert not record.is_symlink()
+    assert json.loads(record.read_text())["request_id"] == "abc123"
+    assert existing.read_text() == "{}"
+
+
 @pytest.mark.parametrize("request_id", _VALID_RECOVERY_IDS)
 def test_failed_request_metadata_persists_redacted_recovery_record(
     tmp_path, monkeypatch, request_id
