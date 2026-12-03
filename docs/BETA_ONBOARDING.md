@@ -94,10 +94,10 @@ came from (file vs default vs env override).
 
 ## 3. Migrate from `~/.tokenpak/` (if applicable)
 
-Only run this step if `tokenpak home path` told you the legacy
-directory is in use, or `tokenpak doctor` reports a split home (both
-`~/.tokenpak/` and `~/.tpk/` hold state). The migration merges; it
-never overwrites, and your old directory is left untouched.
+Run this step if `tokenpak home path` told you the legacy directory is
+in use, or `tokenpak doctor` reports a split home or legacy-only
+settings. Migration can update files in `~/.tpk/` and leaves the
+original `~/.tokenpak/` directory untouched.
 
 Print the plan first (this is the default and changes nothing):
 
@@ -113,15 +113,56 @@ where they are). Review it. If it looks right, apply it:
 tokenpak home migrate --apply
 ```
 
-Databases are merged row by row. A file that differs keeps the `~/.tpk/`
-copy and the legacy one is saved beside it as `<name>.legacy`. Every
-file it changes is backed up first under
-`~/.tpk/backups/home-migrate-<time>/`. It refuses, and changes nothing,
-while the proxy or a companion session is in use.
+Databases are merged row by row. Apply backs up existing target files
+before changing them, using their paths relative to `~/.tpk/` under
+`~/.tpk/backups/home-migrate-<time>/`. A new copy has no previous
+version to back up. Apply refuses while the proxy or a companion
+session is in use.
 
-A successful `--apply` leaves a small receipt, `~/.tpk/home-migrated.json`.
+If `~/.tpk/config.yaml` is absent, apply can copy the legacy file into
+place. When both files can be read as YAML settings, apply can add keys
+that exist only in the legacy file, including keys inside an existing
+mapping. Existing canonical values win. An append of whole top-level
+entries preserves existing canonical comments. A nested merge rewrites
+the file as plain YAML and drops comments. Some YAML layouts also
+require a rewrite for top-level additions. Before either kind of update,
+apply saves the original at
+`~/.tpk/backups/home-migrate-<time>/config.yaml`.
+
+Some items need review before the migration can finish:
+
+- A text or JSON file that differs keeps the `~/.tpk/` copy, and the legacy
+  one is saved beside it as `<name>.legacy`.
+- If YAML values differ on the same key, apply keeps the canonical value
+  and saves the legacy file as `~/.tpk/config.yaml.legacy`, even when it
+  successfully adds other keys. If either YAML file cannot be read as
+  settings, the canonical file is linked, or no merge can preserve the
+  existing settings, apply can leave canonical YAML intact and save the
+  legacy file beside it for review.
+- A database whose tables or columns differ from the `~/.tpk/` one is not
+  merged and nothing is copied. Rows unique to that database remain only in
+  `~/.tokenpak/`.
+
+If any item is left like this, `--apply` lists them, says the migration is not
+finished and exits with code 1. Keep `~/.tokenpak/` until you have resolved
+each item and run `tokenpak home migrate --apply` again; it is safe to repeat.
+
+A clean `--apply` leaves a small receipt, `~/.tpk/home-migrated.json`.
 `tokenpak doctor` then reports the migration instead of a split home, and
-warns again only if something writes to `~/.tokenpak/` afterwards.
+warns again only if something writes to `~/.tokenpak/` afterwards. An `--apply`
+that left items unresolved also writes the receipt, marked incomplete, and
+`tokenpak doctor` keeps warning until a later run finishes cleanly.
+
+Doctor shows the warning
+`Ignored settings    <count> only in <legacy-home>/config.yaml` when
+both YAML files can be read as settings and the legacy file has keys
+missing from the canonical one. The row is suppressed when the legacy
+home is active, `TOKENPAK_HOME` is set, or a completed migration is
+recorded and doctor detects no newer write to the legacy YAML. The
+detail lists up to five setting names, with a count for any remaining
+names. The row reflects a comparison of the two files. Check the dry-run
+plan for merge eligibility, and use `tokenpak home explain` to check
+where effective values come from.
 
 The original `~/.tokenpak/` directory is never modified or removed.
 Remove it yourself once you've run from `~/.tpk/` for a while and are

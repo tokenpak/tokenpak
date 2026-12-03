@@ -69,7 +69,7 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
     """
     from datetime import timezone
 
-    from tokenpak.proxy.stats import get_compression_stats
+    from tokenpak.telemetry._proxy_stats import get_compression_stats
 
     models = ["claude-haiku-3-5", "claude-sonnet-4", "gpt-4", "gpt-3.5-turbo", "claude-opus-4"]
 
@@ -144,7 +144,7 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
 
         # Write directly to JSONL file
 
-        from tokenpak.proxy.stats import default_log_path
+        from tokenpak.telemetry._proxy_stats import default_log_path
 
         # The same sink the proxy writes and the dashboard reads. Hardcoding
         # the legacy home here meant demo data landed where nothing looked.
@@ -158,7 +158,7 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
 
     # Count total events in file
     total_events = 0
-    from tokenpak.proxy.stats import default_log_path
+    from tokenpak.telemetry._proxy_stats import default_log_path
 
     log_path = default_log_path()
     if log_path.exists():
@@ -184,7 +184,7 @@ def clear_demo_data() -> dict[str, Any]:
         - deleted_events: number of demo events deleted
         - remaining_events: number of non-demo events kept
     """
-    from tokenpak.proxy.stats import default_log_path
+    from tokenpak.telemetry._proxy_stats import default_log_path
 
     log_path = default_log_path()
 

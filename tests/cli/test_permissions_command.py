@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -236,7 +237,12 @@ def test_state_file_user_owned_and_0644(tmp_home):
     p = tmp_home / ".config" / "tokenpak" / "permissions.toml"
     assert p.exists()
     assert str(p).startswith(str(tmp_home))  # user-owned dir, never a system path
-    assert (p.stat().st_mode & 0o777) == 0o644
+    file_stat = p.stat()
+    if os.name == "nt":
+        # Windows exposes the read-only attribute in place of POSIX mode bits.
+        assert not (file_stat.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+    else:
+        assert stat.S_IMODE(file_stat.st_mode) == 0o644
 
 
 def test_fleet_mode_enabled_never_raises_on_corrupt_state(tmp_home):

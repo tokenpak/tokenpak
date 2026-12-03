@@ -13,7 +13,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Dict, Optional
 
-from tokenpak.proxy.stats import CompressionStats, default_log_path
+from tokenpak.telemetry._proxy_stats import CompressionStats, default_log_path
 
 # Standard model pricing (USD per million tokens)
 # Canonical source: tokenpak/telemetry/data/pricing_catalog.json
