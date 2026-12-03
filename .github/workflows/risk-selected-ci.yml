@@ -530,8 +530,8 @@ jobs:
         run: npm run build
       - name: Run SDK tests
         run: npm test -- --runInBand
-      - name: Audit production dependencies
-        run: npm audit --omit=dev --audit-level=high
+      - name: Audit production and development dependencies
+        run: npm audit --include=dev --audit-level=high
 
   workflow_release:
     name: Workflow and release self-tests
