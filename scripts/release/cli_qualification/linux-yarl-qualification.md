@@ -71,9 +71,16 @@ env -i PATH=/usr/bin:/bin LANG=C.UTF-8 QUAL_WORK=/tmp/tokenpak-qual-300-linux/ca
 env -i PATH=/usr/bin:/bin LANG=C.UTF-8 QUAL_WORK=/tmp/tokenpak-qual-300-linux/candidate PS4='+ ${EPOCHREALTIME} ' /usr/bin/time -p bash -x scripts/release/cli_qualification/run-matrix.sh B
 ```
 
-The independent rerun used `env -i` for both the baseline and the candidate.
-To reproduce that environment setup, prepare fresh work directories as above
-and use these phase commands in place of the historical phase commands.
+To replay both variants with an empty inherited environment, use the base
+commit and candidate lock from PR #471 as described above. In fresh work
+directories, complete the setup for **both** variants before starting the loop.
+For each variant, create `home/.tokenpak` and `evidence`, copy the guard to
+`guard/sitecustomize.py`, and create `venv-client` with the target Python.
+Install the original hashed lock into the baseline environment and the repaired
+hashed lock into the candidate environment. Build the base wheel and install
+that same wheel into both environments using the commands above. Skip the four
+historical phase invocations during setup so the loop starts with fresh sentinel
+state. Run the loop from the repository root on Linux.
 
 ```sh
 for variant in baseline candidate; do
