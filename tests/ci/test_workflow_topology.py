@@ -158,15 +158,39 @@ def test_lockfile_requires_frozen_root_tests_on_every_supported_python() -> None
     assert root["if"] == "${{ needs.changes.outputs.uv_lock_changed == 'true' }}"
     assert root["strategy"]["matrix"]["python-version"] == supported
     assert root["strategy"]["fail-fast"] == "false"
+    assert root.get("continue-on-error", "false") == "false", (
+        "Frozen root dependencies must fail when a matrix job fails"
+    )
     assert root["steps"][0]["with"]["ref"] == "${{ needs.changes.outputs.head }}"
     assert 'uv sync --frozen --python "${{ matrix.python-version }}" --extra dev' in commands
     assert "uv pip check" in commands
-    assert "uv run --no-sync python -m pytest" in commands
+
+    runtime_check = next(
+        step
+        for step in root["steps"]
+        if step.get("name") == "Exercise the locked CLI and proxy runtime"
+    )
+    assert "if" not in runtime_check, "Frozen root runtime checks must run after setup succeeds"
+    assert runtime_check.get("continue-on-error", "false") == "false", (
+        "Frozen root runtime checks must propagate failures"
+    )
+    runtime_commands = re.sub(r"\\\n[ \t]*", "", runtime_check["run"]).strip().splitlines()
+    assert runtime_commands[:1] == ["uv run --no-sync python -m tokenpak --version"], (
+        "Frozen root dependencies must check the CLI version"
+    )
+    assert runtime_commands[1:] == [
+        "uv run --no-sync python -m pytest -q --tb=short "
+        "tests/test_cli_serve_smoke.py tests/test_core_runtime_proxy_compat.py"
+    ], "Frozen root dependencies must run the complete pytest command"
 
     result_check = next(
         step
         for step in jobs["ci_required"]["steps"]
         if step.get("name") == "Verify frozen root dependencies result"
+    )
+    assert "if" not in result_check, "Frozen root result must be checked after checkout succeeds"
+    assert result_check.get("continue-on-error", "false") == "false", (
+        "Frozen root result check must propagate failures"
     )
     assert result_check["env"] == {
         "LOCK_CHANGED": "${{ needs.changes.outputs.uv_lock_changed }}",
