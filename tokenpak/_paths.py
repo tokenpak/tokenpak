@@ -293,20 +293,38 @@ _RECEIPT_CONFLICT = "CONFLICT"
 
 
 def migration_unresolved(receipt: Optional[dict[str, Any]]) -> int:
-    """How many items a receipt records as still unresolved.
+    """How many unresolved items a receipt can account for."""
+    return _migration_unresolved_count(receipt) or 0
+
+
+def _migration_unresolved_count(receipt: Optional[dict[str, Any]]) -> Optional[int]:
+    """Return the unresolved count, or None if a malformed count has no list fallback.
 
     Receipts written before the ``unresolved`` list existed carry only the
     per-action ``summary``; their conflict count is the best record there is.
     """
     if not isinstance(receipt, dict):
-        return 0
+        return None
     listed = receipt.get("unresolved")
     summary = receipt.get("summary")
+    listed_count = len(listed) if isinstance(listed, list) else None
+    if not isinstance(summary, dict):
+        return listed_count
+
+    # The writer only records actions that occurred, so a missing CONFLICT key
+    # in a summary means zero. Preserve whole floats and integer text.
+    count = summary.get(_RECEIPT_CONFLICT, 0)
+    if isinstance(count, bool) or not isinstance(count, (int, float, str)):
+        return listed_count
+    if isinstance(count, float) and not count.is_integer():
+        return listed_count
     try:
-        conflicts = int(summary.get(_RECEIPT_CONFLICT, 0)) if isinstance(summary, dict) else 0
-    except (TypeError, ValueError):
-        conflicts = 0
-    return max(len(listed) if isinstance(listed, list) else 0, conflicts)
+        conflicts = int(count)
+    except ValueError:
+        return listed_count
+    if conflicts < 0:
+        return listed_count
+    return max(listed_count or 0, conflicts)
 
 
 def migration_receipt_complete(receipt: Optional[dict[str, Any]]) -> bool:
@@ -320,7 +338,7 @@ def migration_receipt_complete(receipt: Optional[dict[str, Any]]) -> bool:
     status = receipt.get("status")
     if status is not None and status != "complete":
         return False
-    return migration_unresolved(receipt) == 0
+    return _migration_unresolved_count(receipt) == 0
 
 
 def is_migrated_home() -> bool:
