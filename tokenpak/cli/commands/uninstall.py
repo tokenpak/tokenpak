@@ -119,22 +119,29 @@ class Receipt:
 # ---------------------------------------------------------------------------
 
 
-def _routing_keys(env: Any) -> list[str]:
-    """Identify settings written by TokenPak's Claude routing entry points."""
+def _routing_keys(env: Any, installed: "frozenset[str]" = frozenset()) -> list[str]:
+    """Identify settings written by TokenPak's Claude routing entry points.
+
+    ``ANTHROPIC_BASE_URL`` is TokenPak's only when it holds a default proxy URL
+    or a URL that install or integrate recorded writing, in ``env`` itself or in
+    ``installed``. The profile alone does not prove it: the user may have pointed
+    Claude Code at their own gateway since, and that value is kept.
+    """
     from . import install, setup
 
     if not isinstance(env, dict):
         return []
     loopback_proxy_urls = ("http://127.0.0.1:8766", "http://localhost:8766")
     keys = []
-    # Install and integrate pair the profile with the Anthropic URL, including
-    # when the caller supplies a custom proxy URL.
-    has_profile = env.get("TOKENPAK_PROFILE") in install.MODE_PROFILE_MAP.values()
-    if has_profile:
+    if env.get("TOKENPAK_PROFILE") in install.MODE_PROFILE_MAP.values():
         keys.append("TOKENPAK_PROFILE")
-    if "ANTHROPIC_BASE_URL" in env and (
-        has_profile
-        or env["ANTHROPIC_BASE_URL"] in (install.PROXY_URL, setup.PROXY_URL, *loopback_proxy_urls)
+    if install._INSTALLED_BASE_URL_KEY in env:
+        keys.append(install._INSTALLED_BASE_URL_KEY)
+    url = env.get("ANTHROPIC_BASE_URL")
+    if isinstance(url, str) and (
+        url in (install.PROXY_URL, setup.PROXY_URL, *loopback_proxy_urls)
+        or url in installed
+        or url in _installed_urls([env])
     ):
         keys.append("ANTHROPIC_BASE_URL")
     if env.get("OPENAI_BASE_URL") in (
@@ -147,12 +154,22 @@ def _routing_keys(env: Any) -> list[str]:
     return keys
 
 
-def _unrouted_backup_values(settings_path: Path, keys: list[str]) -> dict[str, Any]:
-    """Find each key's value in the newest readable snapshot that does not route it.
+def _installed_urls(envs: "list[Any]") -> "frozenset[str]":
+    """Anthropic URLs that install or integrate recorded writing in any of ``envs``."""
+    from . import install
 
-    A snapshot can hold a user's own value for one key and a TokenPak route for
-    another, so each key is looked up on its own. A snapshot without the key
-    ends that key's search: the key was not set before routing.
+    key = install._INSTALLED_BASE_URL_KEY
+    return frozenset(
+        env[key] for env in envs if isinstance(env, dict) and isinstance(env.get(key), str)
+    )
+
+
+def _backup_envs(settings_path: Path) -> "list[dict[str, Any]]":
+    """Return the ``env`` of each readable settings snapshot, newest first.
+
+    Timestamped backups come first by numeric suffix, then the legacy fixed
+    name. Unreadable backups and backups whose ``env`` is not an object are
+    skipped.
     """
     from . import install
 
@@ -166,25 +183,61 @@ def _unrouted_backup_values(settings_path: Path, keys: list[str]) -> dict[str, A
         key=lambda path: int(path.suffix[1:]),
         reverse=True,
     )
-    pending = list(keys)
-    values: dict[str, Any] = {}
+    envs = []
     for path in [*backups, legacy]:
-        if not pending:
-            break
         if not path.is_file():
             continue
         try:
             env = install._load_settings_for_update(path).get("env", {})
         except install.ClaudeSettingsError:
             continue
-        if not isinstance(env, dict):
-            continue
-        routed = _routing_keys(env)
+        if isinstance(env, dict):
+            envs.append(env)
+    return envs
+
+
+def _unrouted_backup_values(
+    backups: "list[dict[str, Any]]", keys: list[str], installed: "frozenset[str]"
+) -> dict[str, Any]:
+    """Find each key's value in the newest snapshot that does not route it.
+
+    A snapshot can hold a user's own value for one key and a TokenPak route for
+    another, so each key is looked up on its own. A snapshot without the key
+    ends that key's search: the key was not set before routing.
+    """
+    pending = list(keys)
+    values: dict[str, Any] = {}
+    for env in backups:
+        if not pending:
+            break
+        routed = _routing_keys(env, installed)
         for key in [key for key in pending if key not in routed]:
             pending.remove(key)
             if key in env:
                 values[key] = env[key]
     return values
+
+
+# Marks a routed key that has no prior value to restore.
+_DELETE = object()
+_KEPT_ENDPOINT = "ANTHROPIC_BASE_URL stays: TokenPak did not set its current value"
+
+
+def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], str]":
+    """Compute the un-route once, for both the plan and the run.
+
+    Returns each TokenPak key with its prior value, or ``_DELETE``, and a note
+    when an Anthropic endpoint stays because TokenPak did not set it.
+    """
+    backups = _backup_envs(settings_path)
+    installed = _installed_urls([env, *backups])
+    keys = _routing_keys(env, installed)
+    if not keys:
+        return {}, ""
+    previous = _unrouted_backup_values(backups, keys, installed)
+    changes = {key: previous.get(key, _DELETE) for key in keys}
+    kept = "ANTHROPIC_BASE_URL" in env and "ANTHROPIC_BASE_URL" not in keys
+    return changes, _KEPT_ENDPOINT if kept else ""
 
 
 def _unroute_settings() -> "tuple[str, str]":
@@ -200,21 +253,21 @@ def _unroute_settings() -> "tuple[str, str]":
         return _OUTCOME_FAIL, str(exc)
 
     env = data.get("env")
-    keys = _routing_keys(env)
-    if not keys:
+    changes, note = _unroute_changes(env, settings_path)
+    if not changes:
         return _OUTCOME_NOOP, f"already un-routed ({settings_path})"
 
-    previous = _unrouted_backup_values(settings_path, keys)
-    for key in keys:
-        if key in previous:
-            env[key] = previous[key]
-        else:
+    for key, value in changes.items():
+        if value is _DELETE:
             del env[key]
+        else:
+            env[key] = value
     try:
         install._atomic_write_settings(data)
     except OSError as exc:
         return _OUTCOME_FAIL, f"could not write {settings_path}: {exc}"
-    return _OUTCOME_DONE, f"removed TokenPak routing ({settings_path})"
+    detail = f"removed TokenPak routing ({settings_path})"
+    return _OUTCOME_DONE, f"{detail}; {note}" if note else detail
 
 
 def _routing_status() -> "tuple[str, str]":
@@ -230,8 +283,9 @@ def _routing_status() -> "tuple[str, str]":
         env = _install._load_settings_for_update().get("env")
     except _install.ClaudeSettingsError as exc:
         return "unreadable → left unchanged", str(exc)
-    if _routing_keys(env):
-        return "active → un-route", ""
+    changes, note = _unroute_changes(env, _install._settings_path())
+    if changes:
+        return "active → un-route", note
     return "not routed (idempotent)", ""
 
 
