@@ -238,9 +238,10 @@ LATER_GATEWAY = "https://later-gateway.example.invalid"
 PRIOR_GATEWAY = "https://prior-gateway.example.invalid"
 CUSTOM_PROXY = "https://proxy.example.invalid:9443"
 ROUTE = "Un-route Claude Code settings.json [active → un-route]"
-KEPT = "ANTHROPIC_BASE_URL stays: TokenPak did not set its current value"
+KEPT = "ANTHROPIC_BASE_URL stays: TokenPak has no record of setting its current value"
 # Where install and integrate record the Anthropic URL they wrote.
 RECORD = "TOKENPAK_INSTALLED_BASE_URL"
+MISSING = object()
 
 
 def _route(router, proxy_url):
@@ -303,15 +304,29 @@ def test_soft_uninstall_keeps_gateway_set_after_routing(
     assert settings_path.read_bytes() == after
 
 
+@pytest.mark.parametrize(
+    "record",
+    [
+        pytest.param(MISSING, id="no-record"),
+        pytest.param(None, id="null-record"),
+        pytest.param(8766, id="number-record"),
+    ],
+)
 @pytest.mark.parametrize("backup_name", [None, "settings.json.bak", "settings.json.bak.1"])
 @pytest.mark.parametrize("url", ["http://127.0.0.1:8766", "http://localhost:8766", CUSTOM_PROXY])
-def test_soft_uninstall_settings_routed_before_the_record(settings_path, url, backup_name, capsys):
+def test_soft_uninstall_settings_routed_before_the_record(
+    settings_path, url, backup_name, record, capsys
+):
     if backup_name is not None:
         settings_path.with_name(backup_name).write_text(
             json.dumps({"env": {"ANTHROPIC_BASE_URL": PRIOR_GATEWAY}})
         )
-    # What install and integrate wrote before they recorded their endpoint.
-    install._atomic_write_settings({"env": {"ANTHROPIC_BASE_URL": url, "TOKENPAK_PROFILE": "safe"}})
+    # What install and integrate wrote before they recorded their endpoint, or
+    # the same with a record that is not a string.
+    env = {"ANTHROPIC_BASE_URL": url, "TOKENPAK_PROFILE": "safe"}
+    if record is not MISSING:
+        env[RECORD] = record
+    install._atomic_write_settings({"env": env})
 
     plan, step = _plan_then_uninstall(settings_path, capsys)
     if url == CUSTOM_PROXY:
@@ -333,9 +348,11 @@ def test_soft_uninstall_walks_back_by_recorded_endpoints(settings_path, record_f
         live["env"]["ANTHROPIC_BASE_URL"] = LATER_GATEWAY
         expected = LATER_GATEWAY
     else:
-        # An install from before the record: the later record vouches for its URL.
+        # An install from before the record. The newer record belongs to the
+        # newer install only: the older snapshot does not show that TokenPak
+        # set its custom URL, so that value comes back.
         live["env"].pop(RECORD, None)
-        expected = PRIOR_GATEWAY
+        expected = CUSTOM_PROXY
     install._atomic_write_settings(live)
     install.configure_settings(proxy_url=CUSTOM_PROXY)
 
@@ -358,3 +375,111 @@ def test_soft_uninstall_keeps_malformed_endpoint(settings_path, value, capsys):
     plan, step = _plan_then_uninstall(settings_path, capsys)
     assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": value}}
     _assert_reported(plan, step, settings_path, kept=True)
+
+
+OTHER_PROXY = "https://other-proxy.example.invalid:9443"
+# What TOKENPAK_PROXY_URL holds for the process that runs uninstall.
+PROCESS_PROXY = "https://process-proxy.example.invalid"
+LOOPBACK_URLS = ("http://127.0.0.1:8766", "http://localhost:8766")
+PRIOR = {"ANTHROPIC_AUTH_TOKEN": "dummy-token"}
+
+
+@pytest.fixture
+def process_proxy(monkeypatch):
+    monkeypatch.setattr(install, "PROXY_URL", PROCESS_PROXY)
+    monkeypatch.setattr(setup, "PROXY_URL", PROCESS_PROXY)
+
+
+def _set_endpoint(url):
+    live = install._load_settings_for_update()
+    live["env"]["ANTHROPIC_BASE_URL"] = url
+    install._atomic_write_settings(live)
+
+
+def _repeat_uninstall(capsys):
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    return json.loads(capsys.readouterr().out)["operations"][0]["outcome"]
+
+
+@pytest.mark.parametrize("edit", [CUSTOM_PROXY, *LOOPBACK_URLS, PROCESS_PROXY])
+@pytest.mark.parametrize("router", ["install", "integrate"])
+def test_soft_uninstall_live_record_outranks_other_matches(
+    settings_path, process_proxy, router, edit, capsys
+):
+    install._atomic_write_settings({"env": dict(PRIOR)})
+    _route(router, CUSTOM_PROXY)
+    _route(router, OTHER_PROXY)
+    # The live record names OTHER_PROXY. The user then points Claude Code at the
+    # first proxy, at a conventional loopback URL, or at the URL this process
+    # is configured with. None of those shows that TokenPak set the value.
+    _set_endpoint(edit)
+    backups = {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")}
+
+    plan, step = _plan_then_uninstall(settings_path, capsys)
+    kept = {"env": {**PRIOR, "ANTHROPIC_BASE_URL": edit}}
+    assert install._load_settings_for_update() == kept
+    _assert_reported(plan, step, settings_path, kept=True)
+
+    outcome = _repeat_uninstall(capsys)
+    if edit in LOOPBACK_URLS:
+        # With the record gone, nothing tells this URL apart from a route that
+        # setup wrote, so a repeat uninstall clears it like one.
+        assert outcome == "done"
+        assert install._load_settings_for_update() == {"env": PRIOR}
+    else:
+        assert outcome == "noop"
+        assert install._load_settings_for_update() == kept
+    assert {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")} == backups
+
+
+@pytest.mark.parametrize(
+    "history", ["unrecorded-snapshot", "snapshot-records-other-url", "stale-record-elsewhere"]
+)
+@pytest.mark.parametrize("router", ["install", "integrate"])
+def test_soft_uninstall_judges_each_snapshot_by_its_own_record(
+    settings_path, router, history, capsys
+):
+    if history == "unrecorded-snapshot":
+        # The user's gateway, from before any routing, is the URL TokenPak installs.
+        install._atomic_write_settings({"env": {**PRIOR, "ANTHROPIC_BASE_URL": CUSTOM_GATEWAY}})
+        _route(router, CUSTOM_GATEWAY)
+    elif history == "snapshot-records-other-url":
+        install._atomic_write_settings({"env": dict(PRIOR)})
+        _route(router, CUSTOM_PROXY)
+        _set_endpoint(CUSTOM_GATEWAY)
+        _route(router, CUSTOM_GATEWAY)
+    else:
+        # Each snapshot records a different URL. The user's gateway, set between
+        # two routings, matches the record of an older, unrelated snapshot.
+        install._atomic_write_settings({"env": dict(PRIOR)})
+        _route(router, CUSTOM_GATEWAY)
+        _route(router, CUSTOM_PROXY)
+        _set_endpoint(CUSTOM_GATEWAY)
+        _route(router, OTHER_PROXY)
+
+    plan, step = _plan_then_uninstall(settings_path, capsys)
+    restored = {"env": {**PRIOR, "ANTHROPIC_BASE_URL": CUSTOM_GATEWAY}}
+    assert install._load_settings_for_update() == restored
+    _assert_reported(plan, step, settings_path, kept=False)
+    assert _repeat_uninstall(capsys) == "noop"
+    assert install._load_settings_for_update() == restored
+
+
+@pytest.mark.parametrize("profile", [None, "balanced"])
+def test_soft_uninstall_process_proxy_url_is_not_ownership(
+    settings_path, process_proxy, profile, capsys
+):
+    env = {"ANTHROPIC_BASE_URL": PROCESS_PROXY}
+    if profile is not None:
+        env["TOKENPAK_PROFILE"] = profile
+    install._atomic_write_settings({"env": env})
+
+    if profile is None:
+        before = settings_path.read_bytes()
+        assert _repeat_uninstall(capsys) == "noop"
+        assert settings_path.read_bytes() == before
+        return
+    plan, step = _plan_then_uninstall(settings_path, capsys)
+    assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": PROCESS_PROXY}}
+    _assert_reported(plan, step, settings_path, kept=True)
+    assert _repeat_uninstall(capsys) == "noop"

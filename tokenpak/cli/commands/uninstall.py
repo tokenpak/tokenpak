@@ -119,49 +119,56 @@ class Receipt:
 # ---------------------------------------------------------------------------
 
 
-def _routing_keys(env: Any, installed: "frozenset[str]" = frozenset()) -> list[str]:
+_LOOPBACK_PROXY_URLS = ("http://127.0.0.1:8766", "http://localhost:8766")
+
+
+def _owns_base_url(env: "dict[str, Any]") -> bool:
+    """Whether TokenPak set ``ANTHROPIC_BASE_URL`` in this one settings entry.
+
+    Only the entry's own evidence counts, never another snapshot's record or
+    the uninstalling process's ``TOKENPAK_PROXY_URL``. A string record from
+    install or integrate decides on its own: a different value is a later edit.
+    Without a usable record (settings from before the record, or written by
+    setup), only a conventional loopback proxy URL counts. Any other value may
+    be the user's gateway, so it is kept.
+    """
+    from . import install
+
+    url = env.get("ANTHROPIC_BASE_URL")
+    if not isinstance(url, str):
+        return False
+    recorded = env.get(install._INSTALLED_BASE_URL_KEY)
+    if isinstance(recorded, str):
+        return url == recorded
+    return url in _LOOPBACK_PROXY_URLS
+
+
+def _routing_keys(env: Any) -> list[str]:
     """Identify settings written by TokenPak's Claude routing entry points.
 
-    ``ANTHROPIC_BASE_URL`` is TokenPak's only when it holds a default proxy URL
-    or a URL that install or integrate recorded writing, in ``env`` itself or in
-    ``installed``. The profile alone does not prove it: the user may have pointed
-    Claude Code at their own gateway since, and that value is kept.
+    The profile alone does not make ``ANTHROPIC_BASE_URL`` TokenPak's: the user
+    may have pointed Claude Code at their own gateway since. See
+    ``_owns_base_url``.
     """
     from . import install, setup
 
     if not isinstance(env, dict):
         return []
-    loopback_proxy_urls = ("http://127.0.0.1:8766", "http://localhost:8766")
     keys = []
     if env.get("TOKENPAK_PROFILE") in install.MODE_PROFILE_MAP.values():
         keys.append("TOKENPAK_PROFILE")
     if install._INSTALLED_BASE_URL_KEY in env:
         keys.append(install._INSTALLED_BASE_URL_KEY)
-    url = env.get("ANTHROPIC_BASE_URL")
-    if isinstance(url, str) and (
-        url in (install.PROXY_URL, setup.PROXY_URL, *loopback_proxy_urls)
-        or url in installed
-        or url in _installed_urls([env])
-    ):
+    if _owns_base_url(env):
         keys.append("ANTHROPIC_BASE_URL")
     if env.get("OPENAI_BASE_URL") in (
         setup.OPENAI_PROXY_URL,
         "http://127.0.0.1:8767",
-        *loopback_proxy_urls,
-        *(f"{url}/v1" for url in loopback_proxy_urls),
+        *_LOOPBACK_PROXY_URLS,
+        *(f"{url}/v1" for url in _LOOPBACK_PROXY_URLS),
     ):
         keys.append("OPENAI_BASE_URL")
     return keys
-
-
-def _installed_urls(envs: "list[Any]") -> "frozenset[str]":
-    """Anthropic URLs that install or integrate recorded writing in any of ``envs``."""
-    from . import install
-
-    key = install._INSTALLED_BASE_URL_KEY
-    return frozenset(
-        env[key] for env in envs if isinstance(env, dict) and isinstance(env.get(key), str)
-    )
 
 
 def _backup_envs(settings_path: Path) -> "list[dict[str, Any]]":
@@ -196,21 +203,20 @@ def _backup_envs(settings_path: Path) -> "list[dict[str, Any]]":
     return envs
 
 
-def _unrouted_backup_values(
-    backups: "list[dict[str, Any]]", keys: list[str], installed: "frozenset[str]"
-) -> dict[str, Any]:
+def _unrouted_backup_values(backups: "list[dict[str, Any]]", keys: list[str]) -> dict[str, Any]:
     """Find each key's value in the newest snapshot that does not route it.
 
     A snapshot can hold a user's own value for one key and a TokenPak route for
     another, so each key is looked up on its own. A snapshot without the key
-    ends that key's search: the key was not set before routing.
+    ends that key's search: the key was not set before routing. Each snapshot
+    is judged by its own contents only.
     """
     pending = list(keys)
     values: dict[str, Any] = {}
     for env in backups:
         if not pending:
             break
-        routed = _routing_keys(env, installed)
+        routed = _routing_keys(env)
         for key in [key for key in pending if key not in routed]:
             pending.remove(key)
             if key in env:
@@ -220,22 +226,23 @@ def _unrouted_backup_values(
 
 # Marks a routed key that has no prior value to restore.
 _DELETE = object()
-_KEPT_ENDPOINT = "ANTHROPIC_BASE_URL stays: TokenPak did not set its current value"
+_KEPT_ENDPOINT = "ANTHROPIC_BASE_URL stays: TokenPak has no record of setting its current value"
 
 
 def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], str]":
     """Compute the un-route once, for both the plan and the run.
 
     Returns each TokenPak key with its prior value, or ``_DELETE``, and a note
-    when an Anthropic endpoint stays because TokenPak did not set it.
+    when an Anthropic endpoint stays because TokenPak has no record of it.
+    A key whose prior value equals its current one is left out, so a repeat
+    run reports nothing it does not change.
     """
-    backups = _backup_envs(settings_path)
-    installed = _installed_urls([env, *backups])
-    keys = _routing_keys(env, installed)
+    keys = _routing_keys(env)
     if not keys:
         return {}, ""
-    previous = _unrouted_backup_values(backups, keys, installed)
+    previous = _unrouted_backup_values(_backup_envs(settings_path), keys)
     changes = {key: previous.get(key, _DELETE) for key in keys}
+    changes = {key: value for key, value in changes.items() if value != env[key]}
     kept = "ANTHROPIC_BASE_URL" in env and "ANTHROPIC_BASE_URL" not in keys
     return changes, _KEPT_ENDPOINT if kept else ""
 
