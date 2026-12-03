@@ -164,7 +164,8 @@ def test_lockfile_requires_frozen_root_tests_on_every_supported_python() -> None
     assert "uv run --no-sync python -m pytest" in commands
 
     result_check = next(
-        step for step in jobs["ci_required"]["steps"]
+        step
+        for step in jobs["ci_required"]["steps"]
         if step.get("name") == "Verify frozen root dependencies result"
     )
     assert result_check["env"] == {
