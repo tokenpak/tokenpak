@@ -129,7 +129,9 @@ class TestSemanticCacheIntegration:
 
         # Near-duplicate query (slight wording variation)
         query2 = json.dumps(
-            make_anthropic_request("Be helpful.", "Describe how moss grows on shaded garden stones.")
+            make_anthropic_request(
+                "Be helpful.", "Describe how moss grows on shaded garden stones."
+            )
         )
         result = cache.lookup(query2)
         # Should hit via Jaccard similarity
