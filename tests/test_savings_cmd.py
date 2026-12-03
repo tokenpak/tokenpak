@@ -10,36 +10,11 @@ from unittest.mock import patch
 
 import pytest
 
-# Deprecated-command skip reason (grep-able)
-# ─────────────────────────────────────────────
-# `tokenpak savings` is now deprecated. `run_savings_cmd()` emits a
-# deprecation banner followed by `tokenpak status`'s default view:
-#
-#   ⚠️  `tokenpak savings` is deprecated.
-#       All savings data is now shown in `tokenpak status` (default view).
-#
-# Two tests encode the pre-deprecation contract:
-#   - `test_json_output` calls `json.loads(captured.out)` — banner text
-#     prefixed → `JSONDecodeError`.
-#   - `test_no_db_graceful` asserts `"No data" / "✖" / "not found"` —
-#     deprecation banner + delegated status output replace those markers.
-#
-# Both contracts are gone for good (the command is deprecated). Path B
-# skip with grep-able reason; the 5 live tests that don't depend on the
-# deprecated wire format remain meaningful guards on the
-# `query_savings()` business logic.
-SKIP_SAVINGS_CMD_DEPRECATED = (
-    "Test asserts the pre-deprecation `tokenpak savings` wire format. "
-    "The command now emits a deprecation banner and delegates to "
-    "`tokenpak status`; the old JSON / no-data output shape is gone. "
-    "Live tests covering `query_savings()` business logic remain."
-)
-
-
 from tokenpak.cli.commands.savings import (
     _query_by_model,
     _query_savings,
     run_savings_cmd,
+    savings_cmd,
 )
 
 # ---------------------------------------------------------------------------
@@ -182,17 +157,17 @@ def offline_status(monkeypatch):
 
 
 def test_json_delegates_to_status(temp_db, capsys, offline_status):
-    """The deprecated JSON route prints its notice and invokes status JSON."""
-    args = SimpleNamespace(period="24h", verbose=False, as_json=True)
+    """The Click command emits status JSON on stdout and its notice on stderr."""
+    pytest.importorskip("click")
     offline_status(temp_db)
-    run_savings_cmd(args)
+    with pytest.raises(SystemExit) as exited:
+        savings_cmd.main(["--json"])
+    assert exited.value.code == 0
 
     captured = capsys.readouterr()
-    notice, separator, payload = captured.out.partition("\n\n")
-    assert "`tokenpak savings` is deprecated." in notice
-    assert "tokenpak status" in notice
-    assert separator == "\n\n"
-    status = json.loads(payload)
+    status = json.loads(captured.out)
+    assert "`tokenpak savings` is deprecated." in captured.err
+    assert "tokenpak status" in captured.err
     assert status["proxy"]["reachable"] is False
     all_time = status["savings"]["all_time"]
     assert all_time["totals"]["requests"] == 4
