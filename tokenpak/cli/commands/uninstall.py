@@ -79,6 +79,9 @@ class Op:
     run: Callable[[], "tuple[str, str]"]
     # Cosmetic grouping label for the receipt ("soft" / "hard" / "package").
     phase: str = "soft"
+    # Shown under the op line in --dry-run when the plan already knows why the
+    # step cannot do its job (e.g. the parse error of an unreadable file).
+    plan_detail: str = ""
 
 
 @dataclass
@@ -200,18 +203,22 @@ def _unroute_settings() -> "tuple[str, str]":
     return _OUTCOME_DONE, f"removed TokenPak routing ({settings_path})"
 
 
-def _is_routed() -> bool:
-    """True if Claude Code settings currently carry a tokenpak routing key.
+def _routing_status() -> "tuple[str, str]":
+    """Describe the planned un-route honestly: (note for the plan line, detail).
 
-    Used only to describe the planned action honestly in the receipt header.
+    Reads settings the same way ``_unroute_settings`` does. A file it cannot
+    read is named as unreadable, with the same error the real run reports, so
+    the plan never calls settings "not routed" that the run will fail on.
     """
     from . import install as _install
 
     try:
         env = _install._load_settings_for_update().get("env")
-    except _install.ClaudeSettingsError:
-        return False
-    return bool(_routing_keys(env))
+    except _install.ClaudeSettingsError as exc:
+        return "unreadable → left unchanged", str(exc)
+    if _routing_keys(env):
+        return "active → un-route", ""
+    return "not routed (idempotent)", ""
 
 
 def _teardown_codex() -> "tuple[str, str]":
@@ -363,12 +370,13 @@ def _build_plan(*, hard: bool, keep_data: bool, home: Path) -> "tuple[list[Op], 
     """Assemble the ordered operation plan and the retained-path list."""
     ops: list[Op] = []
 
-    routed_note = "active → un-route" if _is_routed() else "not routed (idempotent)"
+    routed_note, routed_detail = _routing_status()
     ops.append(
         Op(
             describe=f"Un-route Claude Code settings.json [{routed_note}]",
             run=_unroute_settings,
             phase="soft",
+            plan_detail=routed_detail,
         )
     )
     ops.append(
@@ -642,9 +650,10 @@ def run_uninstall(
     # ── Dry-run: describe the exact plan, touch nothing ─────────────────────
     if dry_run:
         for op in ops:
-            # Detail is empty: the op line already carries the full description,
-            # so we avoid printing it twice in the receipt.
-            receipt.record(op, _OUTCOME_SKIP, "")
+            # Detail is empty unless the plan knows more than the op line says:
+            # the line already carries the full description, so we avoid
+            # printing it twice in the receipt.
+            receipt.record(op, _OUTCOME_SKIP, op.plan_detail)
         if run_pip:
             receipt.lines.append(
                 {
