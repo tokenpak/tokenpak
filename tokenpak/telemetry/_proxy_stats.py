@@ -464,11 +464,13 @@ import pathlib as _pathlib
 import sys as _sys
 import threading as _threading
 
-
 # Canonical compression-events sink. The proxy, the telemetry demo writer,
 # and the dashboard/analytics readers all use compression_events.jsonl;
 # the previous default (compression.log) was never written or read by
 # anything.
+COMPRESSION_LOG_NAME = "compression_events.jsonl"
+
+
 def default_log_path() -> "_pathlib.Path":
     """Compression event log, resolved at call time.
 
@@ -478,11 +480,11 @@ def default_log_path() -> "_pathlib.Path":
     from tokenpak import _paths
 
     for home in _paths.read_candidates():
-        candidate = home / "compression_events.jsonl"
+        candidate = home / COMPRESSION_LOG_NAME
         # The active file is briefly absent between rotation and append.
         if candidate.exists() or candidate.with_suffix(".jsonl.1").exists():
             return candidate
-    return _paths.write_home() / "compression_events.jsonl"
+    return _paths.write_home() / COMPRESSION_LOG_NAME
 
 
 MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -490,6 +492,10 @@ ROLLING_WINDOW = 1000  # last N events for rolling stats
 
 _compression_singleton: "CompressionStats | None" = None
 _compression_lock = _threading.Lock()
+
+
+def _log_lock_path(path: _pathlib.Path) -> _pathlib.Path:
+    return path.with_suffix(".jsonl.1.lock")
 
 
 @_contextlib.contextmanager
@@ -500,7 +506,7 @@ def _locked_log_family(path: _pathlib.Path, *, create: bool = True):
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        stream = path.with_suffix(".jsonl.1.lock").open("a+b")
+        stream = _log_lock_path(path).open("a+b")
     except FileNotFoundError:
         if create:
             raise
