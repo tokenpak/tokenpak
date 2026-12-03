@@ -480,17 +480,18 @@ def _set_windows_recovery_acl(path: Path, sddl: str) -> None:
         kernel.LocalFree(descriptor)
 
 
-def _write_windows_recovery_record(path: Path, text: str) -> None:
-    sddl = _windows_recovery_sddl()
-    _set_windows_recovery_acl(path.parent, sddl)
-    # Protect an empty staging file before writing any metadata. Replacing the
-    # destination installs the new DACL even when the previous record had
-    # explicit grants, and each concurrent writer has its own staging file.
+def _write_recovery_record(path: Path, text: str) -> None:
+    sddl = None
+    if os.name == "nt":
+        sddl = _windows_recovery_sddl()
+        _set_windows_recovery_acl(path.parent, sddl)
+    # Stage each write in a private file and replace the record after closing it.
     record = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
     staged_path = Path(record.name)
     try:
         with record:
-            _set_windows_recovery_acl(staged_path, sddl)
+            if sddl is not None:
+                _set_windows_recovery_acl(staged_path, sddl)
             record.write(text)
         staged_path.replace(path)
     finally:
@@ -544,7 +545,7 @@ def persist_failed_request_metadata(
     error_type: str,
     error_message: str,
 ) -> Optional[Path]:
-    """Persist redacted metadata for a later explicit drain/continue command."""
+    """Persist redacted metadata when the request ID can name a recovery record."""
 
     if not _valid_recovery_request_id(request_id):
         return None
@@ -580,14 +581,7 @@ def persist_failed_request_metadata(
             payload["body_utf8"] = body_bytes.decode("utf-8", errors="replace")
         text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
         _prepare_recovery_dir(recovery_dir)
-        if os.name == "nt":
-            _write_windows_recovery_record(path, text)
-            return path
-        path.write_text(text)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        _write_recovery_record(path, text)
         return path
     except OSError:
         return None
