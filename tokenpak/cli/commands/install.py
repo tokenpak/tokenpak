@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -156,7 +157,7 @@ def detect_claude_binary() -> Optional[str]:
 
 def detect_claude_dir() -> Optional[Path]:
     p = Path.home() / ".claude"
-    return p if p.exists() else None
+    return p if p.is_dir() else None
 
 
 def auto_detect_mode() -> str:
@@ -172,7 +173,12 @@ def auto_detect_mode() -> str:
 
 
 def select_mode(mode: Optional[str] = None) -> str:
-    return mode or auto_detect_mode()
+    selected = auto_detect_mode() if mode is None else mode
+    if selected not in MODE_PROFILE_MAP:
+        raise ValueError(
+            f"Invalid Claude Code mode {selected!r}. Choose one of: {', '.join(MODE_PROFILE_MAP)}"
+        )
+    return selected
 
 
 def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[str, Any]:
@@ -181,10 +187,11 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
     Raises ``ClaudeSettingsError`` before writing anything when an existing
     ``settings.json`` cannot be parsed; the file is left byte-for-byte intact.
     """
+    mode = select_mode(mode)
     settings = _load_settings_for_update()
     env = settings.setdefault("env", {})
     env["ANTHROPIC_BASE_URL"] = proxy_url
-    env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP.get(mode, "balanced")
+    env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP[mode]
     _backup_settings()
     _atomic_write_settings(settings)
     return settings
@@ -225,7 +232,14 @@ def run_install_cmd(args: Any) -> None:
     first step, so nothing else is installed around a file we refused to
     touch and no caller can mistake the run for a completed install.
     """
-    mode = getattr(args, "mode", None) or auto_detect_mode()
+    mode = select_mode(getattr(args, "mode", None))
+    if not detect_claude_binary() and not detect_claude_dir():
+        print(
+            "Claude Code was not found: no 'claude' binary on PATH or ~/.claude directory. "
+            "Install Claude Code before configuring TokenPak.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
     proxy_url = getattr(args, "proxy_url", PROXY_URL) or PROXY_URL
     configure_settings(mode=mode, proxy_url=proxy_url)
     if getattr(args, "systemd", False):
