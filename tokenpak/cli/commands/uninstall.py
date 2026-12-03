@@ -122,6 +122,7 @@ def _routing_keys(env: Any) -> list[str]:
 
     if not isinstance(env, dict):
         return []
+    loopback_proxy_urls = ("http://127.0.0.1:8766", "http://localhost:8766")
     keys = []
     # Install and integrate pair the profile with the Anthropic URL, including
     # when the caller supplies a custom proxy URL.
@@ -130,11 +131,15 @@ def _routing_keys(env: Any) -> list[str]:
         keys.append("TOKENPAK_PROFILE")
     if "ANTHROPIC_BASE_URL" in env and (
         has_profile
-        or env["ANTHROPIC_BASE_URL"]
-        in (install.PROXY_URL, setup.PROXY_URL, "http://127.0.0.1:8766")
+        or env["ANTHROPIC_BASE_URL"] in (install.PROXY_URL, setup.PROXY_URL, *loopback_proxy_urls)
     ):
         keys.append("ANTHROPIC_BASE_URL")
-    if env.get("OPENAI_BASE_URL") in (setup.OPENAI_PROXY_URL, "http://127.0.0.1:8767"):
+    if env.get("OPENAI_BASE_URL") in (
+        setup.OPENAI_PROXY_URL,
+        "http://127.0.0.1:8767",
+        *loopback_proxy_urls,
+        *(f"{url}/v1" for url in loopback_proxy_urls),
+    ):
         keys.append("OPENAI_BASE_URL")
     return keys
 
