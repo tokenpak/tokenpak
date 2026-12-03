@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import threading
 import time
 
 import httpx
+import pytest
 
+from tokenpak.proxy import upstream_retry
 from tokenpak.proxy.handlers.rate_limit import RateLimitBackoff
 from tokenpak.proxy.upstream_retry import (
     UpstreamRetryPolicy,
@@ -209,6 +212,104 @@ def test_failed_request_metadata_persists_full_body_only_when_enabled(
     assert path is not None
     data = json.loads(path.read_text())
     assert data["body_utf8"] == '{"messages":[{"role":"user","content":"continue"}]}'
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows filesystem ACLs")
+@pytest.mark.parametrize("configured", [False, True])
+def test_windows_recovery_discards_broad_read_grants(tmp_path, monkeypatch, configured) -> None:
+    def powershell(script: str) -> None:
+        subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; " + script,
+            ],
+            check=True,
+            cwd=tmp_path,
+        )
+
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", raising=False)
+    relative_dir = ".tpk/recovery/upstream"
+    if configured:
+        relative_dir = "configured"
+        monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(tmp_path / relative_dir))
+
+    powershell("""
+        $world = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+            $world, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $acl = [System.IO.Directory]::GetAccessControl([Environment]::CurrentDirectory)
+        $acl.SetAccessRuleProtection($true, $true)
+        $acl.AddAccessRule($rule)
+        [System.IO.Directory]::SetAccessControl([Environment]::CurrentDirectory, $acl)
+    """)
+    recovery_dir = tmp_path / relative_dir
+    recovery_dir.mkdir(parents=True)
+    path = recovery_dir / "req-acl.json"
+    path.write_text("synthetic old record")
+    powershell(f"""
+        foreach ($path in @('{relative_dir}', '{relative_dir}/req-acl.json')) {{
+            $acl = [System.IO.File]::GetAccessControl([System.IO.Path]::GetFullPath($path))
+            $rules = $acl.GetAccessRules($false, $true,
+                [System.Security.Principal.SecurityIdentifier])
+            if (-not ($rules | Where-Object {{ $_.IdentityReference.Value -eq 'S-1-1-0' }})) {{
+                throw 'Missing inherited Everyone access'
+            }}
+        }}
+        $path = '{relative_dir}/req-acl.json'
+        $world = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($world, 'Read', 'Allow')
+        $acl = [System.IO.File]::GetAccessControl([System.IO.Path]::GetFullPath($path))
+        $acl.AddAccessRule($rule)
+        [System.IO.File]::SetAccessControl([System.IO.Path]::GetFullPath($path), $acl)
+    """)
+    request = dict(
+        request_id="req-acl",
+        tip_plan_id="tip-acl",
+        target_url="https://api.example.test",
+        method="POST",
+        headers=None,
+        body=None,
+        stream_started=False,
+        recovery_status="terminally_failed",
+        error_type="ReadError",
+        error_message="dropped",
+    )
+    assert persist_failed_request_metadata(**request) == path
+    assert json.loads(path.read_text())["request_id"] == "req-acl"
+    powershell(f"""
+        $writer = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        foreach ($path in @('{relative_dir}', '{relative_dir}/req-acl.json')) {{
+            $acl = [System.IO.File]::GetAccessControl([System.IO.Path]::GetFullPath($path))
+            $rules = $acl.GetAccessRules($true, $true,
+                [System.Security.Principal.SecurityIdentifier])
+            if (-not $acl.AreAccessRulesProtected -or ($rules | Where-Object {{
+                $_.IsInherited -or $_.IdentityReference.Value -notin @($writer, 'S-1-5-18', 'S-1-5-32-544')
+            }})) {{
+                throw 'Recovery path still permits broad access'
+            }}
+        }}
+    """)
+    original = path.read_bytes()
+    set_acl = upstream_retry._set_windows_recovery_acl
+
+    def deny_staging_acl(target, sddl):
+        if target == recovery_dir:
+            set_acl(target, sddl)
+            return
+        assert target.stat().st_size == 0
+        raise PermissionError("synthetic ACL failure")
+
+    monkeypatch.setattr(upstream_retry, "_set_windows_recovery_acl", deny_staging_acl)
+    assert persist_failed_request_metadata(**request) is None
+    assert path.read_bytes() == original
+    assert list(recovery_dir.iterdir()) == [path]
+    assert persist_failed_request_metadata(**(request | {"request_id": "../outside"})) is None
+    assert not recovery_dir.with_name("outside.json").exists()
 
 
 def test_high_concurrency_sends_queue_and_bound_correctly(monkeypatch) -> None:
