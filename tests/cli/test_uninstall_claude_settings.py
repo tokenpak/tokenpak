@@ -62,6 +62,75 @@ def test_soft_uninstall_after_two_installs(settings_path, backup_kind, capsys):
     assert list(settings_path.parent.glob("*.tmp")) == []
 
 
+CUSTOM_GATEWAY = "https://gateway.example.invalid"
+
+
+@pytest.mark.parametrize("backup_kind", ["timestamped", "legacy"])
+@pytest.mark.parametrize("router", ["install", "setup"])
+def test_soft_uninstall_restores_gateway_from_mixed_backup(
+    settings_path, monkeypatch, backup_kind, router, capsys
+):
+    # Setup with an OpenAI key routes both providers and, with no file yet, leaves no backup.
+    monkeypatch.setattr(setup, "detect_openai", lambda: True)
+    setup.configure_claude_code()
+    assert list(settings_path.parent.glob("settings.json.bak*")) == []
+    # The user then points Claude Code at their own gateway and routes again.
+    mixed = install._load_settings_for_update()
+    mixed["env"].update(ANTHROPIC_BASE_URL=CUSTOM_GATEWAY, USER_SETTING="before")
+    install._atomic_write_settings(mixed)
+    if router == "install":
+        install.configure_settings(proxy_url="http://localhost:9000")
+    else:
+        setup.configure_claude_code()
+
+    [backup] = settings_path.parent.glob("settings.json.bak*")
+    assert json.loads(backup.read_bytes()) == mixed
+    assert mixed["env"]["OPENAI_BASE_URL"] == setup.OPENAI_PROXY_URL
+    if backup_kind == "legacy":
+        backup = backup.rename(settings_path.with_suffix(".json.bak"))
+    backup_bytes = backup.read_bytes()
+    live = install._load_settings_for_update()
+    live["model"] = "example-model"
+    live["env"]["USER_SETTING"] = "after"
+    install._atomic_write_settings(live)
+
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["operations"][0]["outcome"] == "done"
+    assert install._load_settings_for_update() == {
+        "env": {"ANTHROPIC_BASE_URL": CUSTOM_GATEWAY, "USER_SETTING": "after"},
+        "model": "example-model",
+    }
+    assert backup.read_bytes() == backup_bytes
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["operations"][0]["outcome"] == "noop"
+
+
+@pytest.mark.parametrize("cycle_boundary", [False, True])
+def test_soft_uninstall_walks_each_route_back_on_its_own(settings_path, cycle_boundary):
+    older = {
+        "env": {
+            "ANTHROPIC_BASE_URL": "https://older-gateway.invalid",
+            "OPENAI_BASE_URL": "https://openai.example.invalid",
+        }
+    }
+    settings_path.with_name("settings.json.bak.1").write_text(json.dumps(older))
+    if cycle_boundary:
+        # The snapshot an install records when it found no settings file.
+        settings_path.with_name("settings.json.bak.2").write_bytes(b"{}")
+    mixed = {
+        "env": {"ANTHROPIC_BASE_URL": CUSTOM_GATEWAY, "OPENAI_BASE_URL": "http://127.0.0.1:8767"}
+    }
+    install._atomic_write_settings(mixed)
+    install.configure_settings()
+
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    # The newest snapshot that does not route a key decides that key alone.
+    expected = {"ANTHROPIC_BASE_URL": CUSTOM_GATEWAY}
+    if not cycle_boundary:
+        expected["OPENAI_BASE_URL"] = older["env"]["OPENAI_BASE_URL"]
+    assert install._load_settings_for_update() == {"env": expected}
+
+
 def test_soft_uninstall_without_backup(settings_path, monkeypatch):
     monkeypatch.setattr(setup, "detect_openai", lambda: True)
     setup.configure_claude_code()
