@@ -102,7 +102,10 @@ def test_aggregator_depends_on_and_verifies_every_job() -> None:
     job = _workflow()["jobs"]["ci_required"]
     assert job["if"] == "${{ always() }}"
     assert set(job["needs"]) == {
-        "changes", "trust_baseline", "frozen_optional_integrations", *JOB_NAMES
+        "changes",
+        "trust_baseline",
+        "frozen_optional_integrations",
+        *JOB_NAMES,
     }
 
     env = job["steps"][-1]["env"]
