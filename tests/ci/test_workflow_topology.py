@@ -104,6 +104,7 @@ def test_aggregator_depends_on_and_verifies_every_job() -> None:
     assert set(job["needs"]) == {
         "changes",
         "trust_baseline",
+        "frozen_root_dependencies",
         "frozen_optional_integrations",
         *JOB_NAMES,
     }
@@ -141,6 +142,38 @@ def test_lockfile_selects_frozen_integrations_at_supported_python_endpoints() ->
         "RESULT": "${{ needs.frozen_optional_integrations.result }}",
     }
     assert "true:success|false:skipped" in result_check["run"]
+
+
+def test_lockfile_requires_frozen_root_tests_on_every_supported_python() -> None:
+    jobs = _workflow()["jobs"]
+    root = jobs["frozen_root_dependencies"]
+    commands = _commands(root)
+    supported = re.findall(
+        r'^\s*"Programming Language :: Python :: (3\.\d+)",$',
+        (ROOT / "pyproject.toml").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+
+    assert root["needs"] == "changes"
+    assert root["if"] == "${{ needs.changes.outputs.uv_lock_changed == 'true' }}"
+    assert root["strategy"]["matrix"]["python-version"] == supported
+    assert root["strategy"]["fail-fast"] == "false"
+    assert root["steps"][0]["with"]["ref"] == "${{ needs.changes.outputs.head }}"
+    assert 'uv sync --frozen --python "${{ matrix.python-version }}" --extra dev' in commands
+    assert "uv pip check" in commands
+    assert "uv run --no-sync python -m pytest" in commands
+
+    result_check = next(
+        step
+        for step in jobs["ci_required"]["steps"]
+        if step.get("name") == "Verify frozen root dependencies result"
+    )
+    assert result_check["env"] == {
+        "LOCK_CHANGED": "${{ needs.changes.outputs.uv_lock_changed }}",
+        "RESULT": "${{ needs.frozen_root_dependencies.result }}",
+    }
+    assert "true:success|false:skipped" in result_check["run"]
+    assert "exit 1" in result_check["run"]
 
 
 def test_javascript_and_workflow_jobs_carry_the_required_commands() -> None:
