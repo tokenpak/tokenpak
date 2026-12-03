@@ -2,6 +2,14 @@
 
 TokenPak provides comprehensive observability tools for monitoring proxy health, performance, and errors.
 
+## OpenTelemetry Exporter
+
+For code that calls `tokenpak.telemetry.otel_exporter.record_request`, install the `otel` extra (`pip install 'tokenpak[otel]'`) and set `TOKENPAK_OTEL_ENDPOINT` before the process starts. Use an OTLP/HTTP collector base URL such as `http://localhost:4318`. The exporter appends `/v1/traces` and `/v1/metrics`.
+
+The exporter initializes on the first `record_request` call. It can send request spans and metrics with model, token counts, status, duration, cache result, and compression ratio. The production proxy request path does not call this exporter, so setting the endpoint alone does not export production proxy requests.
+
+The SDK dashboard shows whether the endpoint is configured in its process. It does not check SDK initialization, collector connectivity, or delivery.
+
 ## Error Telemetry Logging
 
 The error logger captures exceptions with full context for post-mortem analysis and troubleshooting.
