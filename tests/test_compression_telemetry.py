@@ -2,8 +2,10 @@
 
 import json
 import multiprocessing
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -318,6 +320,112 @@ def _append_shutdown_in_child(log_path, limit, started, finished):
     started.set()
     assert writer.flush_shutdown_record({"event": "shutdown", "session_requests": 79})
     finished.set()
+
+
+def _migrate_compression_log_in_child(started, finished):
+    from tokenpak.cli.commands import home_migrate
+
+    home_migrate.busy_reasons = lambda *_: []
+    started.set()
+    assert home_migrate.run(SimpleNamespace(apply=True)) == 0
+    finished.set()
+
+
+@pytest.mark.parametrize("case", ["copy-vs-shutdown", "append-vs-cleanup", "source-rotation"])
+def test_migration_serializes_log_mutations(tmp_path, monkeypatch, case):
+    from tokenpak import _paths
+    from tokenpak.cli.commands import home_migrate
+    from tokenpak.telemetry import _proxy_stats, demo
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.setattr(home_migrate, "busy_reasons", lambda *_: [])
+    legacy = _paths.legacy_home() / "compression_events.jsonl"
+    active = _paths.canonical_home() / legacy.name
+    for path in (legacy, active):
+        path.parent.mkdir()
+    migrated = b'{"model":"legacy","input_tokens":100,"output_tokens":50}'
+    historical = b'{"model":"canonical","input_tokens":100,"output_tokens":50}\r\n'
+    backup = active.with_suffix(".jsonl.1")
+    legacy.write_bytes(migrated)
+
+    ctx = multiprocessing.get_context("spawn")
+    started, finished = ctx.Event(), ctx.Event()
+    overlapped = []
+
+    def start_contender():
+        child.start()
+        assert started.wait(15)
+        overlapped.append(finished.wait(1))
+
+    if case == "copy-vs-shutdown":
+        limit = len(migrated)
+        child = ctx.Process(
+            target=_append_shutdown_in_child, args=(active, limit, started, finished)
+        )
+        replace = os.replace
+
+        def pause_migration(source, destination):
+            if destination == active:
+                start_contender()
+            return replace(source, destination)
+
+        monkeypatch.setattr(os, "replace", pause_migration)
+    elif case == "append-vs-cleanup":
+        active.write_bytes(b'{"is_demo":true}\n' + historical)
+        backup.write_bytes(b"null\n" + historical)
+        child = ctx.Process(target=_migrate_compression_log_in_child, args=(started, finished))
+        replace_path = Path.replace
+
+        def pause_cleanup(source, destination):
+            if destination == active:
+                start_contender()
+            return replace_path(source, destination)
+
+        monkeypatch.setattr(Path, "replace", pause_cleanup)
+    else:
+        monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", len(migrated))
+        child = ctx.Process(target=_migrate_compression_log_in_child, args=(started, finished))
+        replace_path = Path.replace
+
+        def pause_after_rotation(source, destination):
+            result = replace_path(source, destination)
+            if source == legacy:
+                start_contender()
+            return result
+
+        monkeypatch.setattr(Path, "replace", pause_after_rotation)
+
+    try:
+        if case == "copy-vs-shutdown":
+            assert home_migrate.run(SimpleNamespace(apply=True)) == 0
+        elif case == "append-vs-cleanup":
+            assert demo.clear_demo_data() == {"deleted_events": 1, "remaining_events": 3}
+        else:
+            assert CompressionStats(log_path=legacy).flush_shutdown_record(
+                {"event": "shutdown", "session_requests": 79}
+            )
+        child.join(15)
+        assert child.exitcode == 0
+    finally:
+        if child.pid is not None and child.is_alive():
+            child.terminate()
+            child.join(5)
+
+    if case == "copy-vs-shutdown":
+        assert legacy.read_bytes() == migrated
+        assert backup.read_bytes() == migrated
+        assert json.loads(active.read_bytes()) == {"event": "shutdown", "session_requests": 79}
+    elif case == "append-vs-cleanup":
+        assert legacy.read_bytes() == migrated
+        assert backup.read_bytes() == b"null\n" + historical
+        assert active.read_bytes() == historical + migrated + b"\n"
+    else:
+        assert legacy.with_suffix(".jsonl.1").read_bytes() == migrated
+        assert active.read_bytes() == legacy.read_bytes()
+        assert json.loads(active.read_bytes()) == {"event": "shutdown", "session_requests": 79}
+    assert overlapped == [False]
 
 
 @pytest.mark.parametrize("case", ["cleanup-append", "cleanup-rotation", "seed-rotation"])
