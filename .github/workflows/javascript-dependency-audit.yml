@@ -1,0 +1,32 @@
+name: JavaScript dependency audit
+
+on:
+  schedule:
+    - cron: '23 10 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: JavaScript dependency audit (${{ matrix.package-directory }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        package-directory: [sdk, packages/tokenpak-js]
+    defaults:
+      run:
+        working-directory: ${{ matrix.package-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.18.0"
+          package-manager-cache: false
+      - name: Audit production and development dependencies
+        run: npm audit --package-lock-only --include=dev --audit-level=high
