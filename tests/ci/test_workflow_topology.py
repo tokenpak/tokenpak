@@ -184,7 +184,22 @@ def test_javascript_and_workflow_jobs_carry_the_required_commands() -> None:
 
     for command in ("npm ci", "npm run build", "npm test"):
         assert command in javascript
-    assert "npm audit --include=dev --audit-level=high" in javascript.splitlines()
+    audit_steps = [
+        step
+        for step in javascript_job["steps"]
+        if step.get("run", "").strip() == "npm audit --include=dev --audit-level=high"
+    ]
+    assert len(audit_steps) == 1, "javascript_sdk must run npm audit as a standalone step"
+    audit_step = audit_steps[0]
+
+    # Keep failure handling static and use the default success() step condition.
+    assert javascript_job.get("continue-on-error", "false") == "false", (
+        "javascript_sdk must fail when npm audit fails"
+    )
+    assert audit_step.get("continue-on-error", "false") == "false", (
+        "npm audit step must propagate failure"
+    )
+    assert "if" not in audit_step, "npm audit step must run whenever prior steps succeed"
     matrix = javascript_job["strategy"]["matrix"]["include"]
     assert {entry["package-directory"] for entry in matrix} == {
         "sdk",

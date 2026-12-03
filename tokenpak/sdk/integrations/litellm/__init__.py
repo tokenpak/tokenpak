@@ -1,9 +1,8 @@
 """TokenPak × LiteLLM integration.
 
 Provides:
-- ``TokenPakMiddleware``   — Router middleware that auto-compiles TokenPak packs
+- ``TokenPakMiddleware``   — Prepares completion kwargs from TokenPak packs
 - ``compile_pack``         — Low-level helper: TokenPack → LiteLLM messages
-- ``patch_completion``     — Monkey-patch litellm.completion to accept ``tokenpak=``
 - ``ProxyHandler``         — ASGI handler for ``/tokenpak`` proxy endpoint
 
 Quick start::
@@ -12,15 +11,19 @@ Quick start::
     from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
 
     router = Router(
-        model_list=[...],
-        middleware=[TokenPakMiddleware(compaction="balanced", budget=8000)],
+        model_list=[
+            {"model_name": "gpt-4", "litellm_params": {"model": "openai/gpt-4"}},
+        ],
     )
-
-    from tokenpak import BlockRegistry
-    pack = BlockRegistry()
-    # ... populate pack ...
-
-    response = await router.acompletion(model="gpt-4", tokenpak=pack)
+    mw = TokenPakMiddleware()
+    pack = {"blocks": [{"ref": "intro", "content": "TokenPak compiles context packs."}]}
+    response = router.completion(
+        **mw.wrap_kwargs(
+            model="gpt-4",
+            tokenpak=pack,
+            messages=[{"role": "user", "content": "Summarize the context."}],
+        )
+    )
 
 """
 

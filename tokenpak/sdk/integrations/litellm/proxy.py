@@ -39,10 +39,13 @@ Usage with Starlette::
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any, Dict
 
 from .formatter import compile_pack
+
+logger = logging.getLogger(__name__)
 
 
 class ProxyHandler:
@@ -95,11 +98,14 @@ class ProxyHandler:
 
         try:
             import litellm
-        except ImportError:
-            return _json_error(
-                500,
-                "litellm is not installed. Run: pip install tokenpak[integrations-litellm]",
-            )
+        except ImportError as exc:
+            if isinstance(exc, ModuleNotFoundError) and exc.name == "litellm":
+                return _json_error(
+                    500,
+                    "litellm is not installed. Run: pip install tokenpak[integrations-litellm]",
+                )
+            logger.warning("LiteLLM import failed (%s)", type(exc).__name__)
+            return _json_error(500, "LiteLLM is installed but failed to import.")
 
         model = body.get("model") or self.default_model
         extra_messages = body.get("messages", [])
