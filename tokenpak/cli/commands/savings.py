@@ -26,10 +26,9 @@ _DEPRECATION_NOTICE = """\
 
 def run_savings_cmd(args) -> None:
     """Dispatch handler for 'tokenpak savings' — prints notice then delegates to status."""
-    print(_DEPRECATION_NOTICE)
-
     verbose = getattr(args, "verbose", False)
     as_json = getattr(args, "json", False) or getattr(args, "as_json", False)
+    print(_DEPRECATION_NOTICE, file=sys.stderr if as_json else sys.stdout)
 
     try:
         from tokenpak.cli.commands.status import _run_json, run, run_full
