@@ -44,6 +44,16 @@ def coverage_floor(source: str) -> Decimal:
         if len(steps) != 1:
             raise ValueError("expected one combined coverage step")
         step = steps[0]
+        # The literal command is only meaningful in its expected context.
+        # Pin the existing absence of overrides, including inherited defaults;
+        # new context must be reviewed here instead of silently changing pytest.
+        for scope, config, keys in (
+            ("workflow", workflow, ("env", "defaults")),
+            ("coverage job", job, ("env", "defaults")),
+            ("coverage step", step, ("env", "shell", "working-directory")),
+        ):
+            if any(key in config for key in keys):
+                raise ValueError(f"unexpected execution context override in {scope}")
         if job.get("continue-on-error") or step.get("continue-on-error") or step.get("if"):
             raise ValueError("coverage must be enforced unconditionally within the job")
         command = step["run"].replace("\\\n", "").strip()
