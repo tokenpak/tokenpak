@@ -12,73 +12,97 @@ unable to write, still unable to create an absent file.
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import sys
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 
 from tokenpak.proxy import session_forecast_calibration, time_forecast_calibration
 
-pytestmark = pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="counts descriptors in /proc/self/fd"
-)
-
 READERS = [session_forecast_calibration, time_forecast_calibration]
+PROC_FDS = Path("/proc/self/fd")
 
 
-def _db_fds(path: str) -> int:
+def _db_fds(path: Path) -> int:
+    real_path = os.fspath(path.resolve(strict=True))
+    try:
+        names = os.listdir(PROC_FDS)
+    except (FileNotFoundError, PermissionError) as exc:
+        pytest.skip(f"cannot list {PROC_FDS}: {exc}")
     count = 0
-    for name in os.listdir("/proc/self/fd"):
+    for name in names:
         try:
-            if os.readlink(f"/proc/self/fd/{name}") == path:
+            if os.readlink(PROC_FDS / name) == real_path:
                 count += 1
-        except OSError:
+        except FileNotFoundError:
+            # The descriptor used by listdir is already closed.
             pass
     return count
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux /proc/self/fd")
+@pytest.mark.parametrize("symlinked", [False, True], ids=["direct", "symlink"])
 @pytest.mark.parametrize("module", READERS, ids=lambda m: m.__name__.rsplit(".", 1)[1])
-def test_readers_share_the_read_write_descriptor(tmp_path, module) -> None:
-    db = str(tmp_path / "monitor.db")
-    writer = sqlite3.connect(db)
-    try:
-        writer.execute("PRAGMA journal_mode=WAL")
+def test_readers_share_the_read_write_descriptor(tmp_path, module, symlinked) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_db = real_dir / "monitor.db"
+    db = real_db
+    if symlinked:
+        alias = tmp_path / "alias"
+        try:
+            alias.symlink_to(real_dir, target_is_directory=True)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP):
+                pytest.skip(f"cannot create a directory symlink: {exc}")
+            raise
+        assert alias.is_symlink()
+        db = alias / real_db.name
+
+    with closing(sqlite3.connect(real_db)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
         writer.execute("CREATE TABLE requests (id INTEGER PRIMARY KEY, session_id TEXT)")
         writer.execute("INSERT INTO requests (session_id) VALUES ('s')")
         writer.commit()
-        for _ in range(5):
-            conn = module._connect_ro(db)
-            try:
-                assert conn.execute("SELECT COUNT(*) FROM requests").fetchone() == (1,)
-            finally:
-                conn.close()
-            other = sqlite3.connect(db)
-            try:
-                other.execute("SELECT COUNT(*) FROM requests").fetchone()
-            finally:
-                other.close()
-        # The writer and one descriptor parked for reuse; a read-only reader
-        # would have parked a second one.
+        assert db.resolve(strict=True) == real_db.resolve(strict=True)
+        assert _db_fds(db) == 1
+
+        with closing(sqlite3.connect(real_db)) as other:
+            assert other.execute("SELECT COUNT(*) FROM requests").fetchone() == (1,)
         assert _db_fds(db) == 2
-    finally:
-        writer.close()
+
+        for _ in range(5):
+            with closing(module._connect_ro(os.fspath(db))) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM requests").fetchone() == (1,)
+                opened_db = conn.execute("PRAGMA database_list").fetchone()[2]
+                assert real_db.samefile(opened_db)
+            # A reader opened with mode=ro would park a third descriptor.
+            assert _db_fds(db) == 2
 
 
 @pytest.mark.parametrize("module", READERS, ids=lambda m: m.__name__.rsplit(".", 1)[1])
-def test_readers_cannot_write_or_create(tmp_path, module) -> None:
-    db = str(tmp_path / "monitor.db")
-    setup = sqlite3.connect(db)
-    setup.execute("CREATE TABLE requests (id INTEGER PRIMARY KEY)")
-    setup.commit()
-    setup.close()
-    conn = module._connect_ro(db)
-    try:
-        with pytest.raises(sqlite3.OperationalError):
+def test_readers_cannot_write(tmp_path, module) -> None:
+    db = tmp_path / "monitor.db"
+    with closing(sqlite3.connect(db)) as setup:
+        setup.execute("CREATE TABLE requests (id INTEGER PRIMARY KEY)")
+        setup.execute("INSERT INTO requests DEFAULT VALUES")
+        setup.commit()
+
+    with closing(module._connect_ro(os.fspath(db))) as conn:
+        assert conn.execute("SELECT id FROM requests").fetchall() == [(1,)]
+        with pytest.raises(sqlite3.OperationalError, match="readonly database"):
             conn.execute("INSERT INTO requests DEFAULT VALUES")
-    finally:
-        conn.close()
+        assert conn.execute("SELECT id FROM requests").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("module", READERS, ids=lambda m: m.__name__.rsplit(".", 1)[1])
+def test_readers_cannot_create_missing_database(tmp_path, module) -> None:
     missing = tmp_path / "absent.db"
-    with pytest.raises(sqlite3.OperationalError):
-        module._connect_ro(str(missing)).close()
+    assert not missing.exists()
+    with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+        module._connect_ro(os.fspath(missing)).close()
     assert not missing.exists()
