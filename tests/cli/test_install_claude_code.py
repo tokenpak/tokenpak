@@ -9,8 +9,8 @@ richer installer than current production carries — the spec asserted
 ``settings.json.bak.*`` backups, smoke-test-failure restore, ``SystemExit``
 codes 1/2 for missing-Claude / smoke-fail, ``ValueError`` on invalid mode,
 ``"claude-code-{mode}"`` profile names, atomic-write tmp-cleanup on
-``TypeError``, and ``VSCODE_PID``-based IDE detection. Current production
-in ``tokenpak/cli/commands/install.py`` (1.5.2) ships a thinner shim:
+``TypeError``, and ``VSCODE_PID``-based IDE detection. Production at the time
+in ``tokenpak/cli/commands/install.py`` (1.5.2) shipped a thinner shim:
 ``configure_settings(mode, proxy_url) -> Dict``, ``run_smoke_test(proxy_url)
 -> bool`` via ``urllib``, ``install_systemd_unit(proxy_url) -> Path``,
 ``detect_claude_dir() -> Optional[Path]``, ``select_mode(mode) -> str``
@@ -30,6 +30,9 @@ Per the test-suite alignment sweep (`#106` initiative, Phase 2), tests have been
     of these features is a separate feature ticket; opening that work
     is out of scope for the alignment sweep.
 
+Mode validation and the missing-Claude guard have since been restored;
+their regression tests below run without feature-gap skips.
+
 Coverage retained for current production:
   1. detect_claude_binary (found/not-found)
   2. detect_claude_dir (present/absent — Path-or-None)
@@ -38,12 +41,13 @@ Coverage retained for current production:
   5. configure_settings (writes URL, preserves other fields)
   6. run_smoke_test (200/non-200/exception)
   7. install_systemd_unit (writes unit at canonical path)
-  8. select_mode (explicit pass-through)
+  8. select_mode (valid modes and rejection before writes)
   9. auto_detect_mode (tmux / IDE via TERM_PROGRAM / cli fallback)
  10. MODE_PROFILE_MAP (asserted against current canonical values)
  11. restore_backup (round-trip)
  12. unparseable settings.json (refused before any write, bytes preserved;
      missing-file and valid-file paths unchanged)
+ 13. missing Claude Code (exit 1 before any writes; binary or directory suffices)
 """
 
 from __future__ import annotations
@@ -91,15 +95,6 @@ SKIP_BACKUP_TUPLE = (
 SKIP_SMOKE_RESTORE = (
     "run_install_cmd does not run smoke test or restore backup on failure "
     "in v1.5.2. Restoration tracked under #106 follow-up."
-)
-SKIP_MODE_VALIDATION = (
-    "select_mode accepts any string in v1.5.2 (no ValueError on invalid). "
-    "Restoration tracked under #106 follow-up."
-)
-SKIP_NO_CLAUDE_GUARD = (
-    "run_install_cmd does not gate on detect_claude_binary/detect_claude_dir "
-    "in v1.5.2 (no SystemExit on missing Claude). Restoration tracked under "
-    "#106 follow-up."
 )
 SKIP_SYSTEMD_IDEMPOTENT_BOOL = (
     "install_systemd_unit returns Path (always rewrites) in v1.5.2; "
@@ -400,10 +395,42 @@ def test_select_mode_explicit():
     assert select_mode("cron") == "cron"
 
 
-@pytest.mark.skip(reason=SKIP_MODE_VALIDATION)
-def test_select_mode_invalid():
-    """Spec: select_mode("invalid") raises ValueError.
-    v1.5.2 accepts any string. Restoration tracked under #106 follow-up."""
+@pytest.mark.parametrize("mode", ["invalid", "", "CLI", " cli "])
+def test_select_mode_invalid(mode):
+    with pytest.raises(ValueError, match="Invalid Claude Code mode") as excinfo:
+        select_mode(mode)
+    assert repr(mode) in str(excinfo.value)
+    assert all(valid in str(excinfo.value) for valid in MODE_PROFILE_MAP)
+
+
+@pytest.mark.parametrize("mode", MODE_PROFILE_MAP)
+def test_configure_settings_valid_modes(claude_settings, mode):
+    assert configure_settings(mode)["env"]["TOKENPAK_PROFILE"] == MODE_PROFILE_MAP[mode]
+
+
+@pytest.mark.parametrize("mode", ["invalid", ""])
+def test_invalid_mode_has_no_side_effects(claude_settings, no_openclaw, mode):
+    original = claude_settings.read_bytes()
+    with pytest.raises(ValueError, match="Invalid Claude Code mode"):
+        configure_settings(mode)
+    with pytest.raises(ValueError, match="Invalid Claude Code mode"):
+        run_install_cmd(_fake_args(mode=mode, systemd=True))
+    assert claude_settings.read_bytes() == original
+    assert list(claude_settings.parent.iterdir()) == [claude_settings]
+    assert not _systemd_unit_path().exists()
+    no_openclaw.assert_not_called()
+
+
+def test_select_mode_validates_auto_detection(monkeypatch):
+    monkeypatch.setattr(install_mod, "auto_detect_mode", lambda: "invalid")
+    with pytest.raises(ValueError, match="Invalid Claude Code mode"):
+        select_mode()
+
+
+def test_install_auto_detects_mode(claude_dir, monkeypatch, no_openclaw):
+    monkeypatch.setattr(install_mod, "auto_detect_mode", lambda: "ide")
+    run_install_cmd(_fake_args())
+    assert json.loads(_settings_path().read_text())["env"]["TOKENPAK_PROFILE"] == "safe"
 
 
 def test_auto_detect_mode_tmux(monkeypatch):
@@ -497,15 +524,36 @@ def test_restore_backup_none_is_noop(claude_dir):
 
 
 # ---------------------------------------------------------------------------
-# 12. no Claude Code → exit 1 — not enforced in v1.5.2
+# 12. no Claude Code → exit 1 before any writes
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_NO_CLAUDE_GUARD)
-def test_no_claude_code_exits(tmp_home):
-    """Spec: if neither binary nor ~/.claude/ exists, installer exits 1.
-    v1.5.2 run_install_cmd doesn't gate on these. Restoration tracked
-    under #106 follow-up."""
+def test_no_claude_code_exits(tmp_home, monkeypatch, no_openclaw, capsys):
+    monkeypatch.setattr(install_mod, "detect_claude_binary", lambda: None)
+    with pytest.raises(SystemExit) as excinfo:
+        run_install_cmd(_fake_args(mode="cli", systemd=True))
+    assert excinfo.value.code == 1
+    assert "Claude Code was not found" in capsys.readouterr().err
+    assert list(tmp_home.iterdir()) == []
+    no_openclaw.assert_not_called()
+
+
+def test_claude_directory_is_sufficient(claude_dir, monkeypatch, no_openclaw):
+    monkeypatch.setattr(install_mod, "detect_claude_binary", lambda: None)
+    run_install_cmd(_fake_args(mode="cli"))
+    assert _settings_path().is_file()
+
+
+def test_claude_file_is_not_a_directory(tmp_home, monkeypatch, no_openclaw):
+    marker = tmp_home / ".claude"
+    marker.write_text("not a directory")
+    monkeypatch.setattr(install_mod, "detect_claude_binary", lambda: None)
+    assert detect_claude_dir() is None
+    with pytest.raises(SystemExit) as excinfo:
+        run_install_cmd(_fake_args(mode="cli"))
+    assert excinfo.value.code == 1
+    assert marker.read_text() == "not a directory"
+    no_openclaw.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -616,8 +664,9 @@ def test_setup_platform_does_not_report_configured_for_malformed_settings(
     _assert_untouched(malformed_settings)
 
 
-def test_run_install_cmd_still_creates_missing_settings(tmp_home, no_openclaw):
-    """Missing file (and missing ~/.claude/) is unchanged: it gets created."""
+def test_run_install_cmd_still_creates_missing_settings(tmp_home, no_openclaw, monkeypatch):
+    """A binary on PATH is sufficient even without an existing directory."""
+    monkeypatch.setattr(install_mod, "detect_claude_binary", lambda: "/bin/claude")
     run_install_cmd(_fake_args(mode="cli"))
     data = json.loads(_settings_path().read_text())
     assert data == {"env": {"ANTHROPIC_BASE_URL": PROXY_URL, "TOKENPAK_PROFILE": "balanced"}}
