@@ -304,7 +304,7 @@ def migration_unresolved(receipt: Optional[dict[str, Any]]) -> int:
     summary = receipt.get("summary")
     try:
         conflicts = int(summary.get(_RECEIPT_CONFLICT, 0)) if isinstance(summary, dict) else 0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         conflicts = 0
     return max(len(listed) if isinstance(listed, list) else 0, conflicts)
 
