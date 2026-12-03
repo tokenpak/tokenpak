@@ -30,6 +30,8 @@ from os import PathLike
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
+from ._loopback_url import same_endpoint
+
 
 def _color_enabled() -> bool:
     """Whether to emit ANSI, per the shared contract.
@@ -247,35 +249,34 @@ def _route_state() -> tuple[str, str | None]:
     - ``"active"``      — base URL points at the canonical TokenPak proxy.
     - ``"other"``       — base URL is set but points elsewhere (a non-TokenPak gateway).
     - ``"not routed"``  — no settings file / no ANTHROPIC_BASE_URL key.
-    - ``"unknown"``     — settings file present but unreadable (never fabricate).
+    - ``"unknown"``     — settings file present but unreadable or not a JSON
+                          object (never fabricate).
 
     Never raises. A corrupt/unreadable settings file yields ``"unknown"`` rather
-    than a made-up state (truth-over-polish).
+    than a made-up state (truth-over-polish). The file is read the way soft
+    uninstall reads it, so a file one command can parse the other can too.
     """
+    from . import install
+
     settings = _claude_settings_path()
     if not settings.exists():
         return ("not routed", None)
     try:
-        data = json.loads(settings.read_text())
+        data = install._load_settings_for_update(settings)
     except Exception:
         # File exists but is unreadable/corrupt — honest "unknown", not "not routed".
         return ("unknown", None)
+    env = data.get("env")
     base_url = ""
-    if isinstance(data, dict):
-        env = data.get("env")
-        if isinstance(env, dict):
-            base_url = str(env.get("ANTHROPIC_BASE_URL", "") or "").strip()
+    if isinstance(env, dict):
+        base_url = str(env.get("ANTHROPIC_BASE_URL", "") or "").strip()
     if not base_url:
         return ("not routed", None)
 
-    def _norm(u: str) -> str:
-        # Treat the loopback aliases as one host: a proxy at localhost:8766 and
-        # 127.0.0.1:8766 is the same TokenPak proxy, so don't report a textual
-        # mismatch as "other gateway".
-        u = u.rstrip("/").lower()
-        return u.replace("://localhost", "://127.0.0.1")
-
-    if _norm(base_url) == _norm(CANONICAL_PROXY_URL):
+    # Compare endpoints, not spellings: localhost:8766/ and 127.0.0.1:8766 are
+    # the same TokenPak proxy. Soft uninstall compares the default loopback
+    # proxy URLs the same way, so both commands agree on those routes.
+    if same_endpoint(base_url, CANONICAL_PROXY_URL):
         return ("active", base_url)
     return ("other", base_url)
 
