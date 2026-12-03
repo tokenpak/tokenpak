@@ -369,7 +369,9 @@ class WindowsPackagedLaunchers(unittest.TestCase):
     def test_codex_explicit_url(self):
         self.exercise("codex", "url")
 
-    def test_codex_port_fallback(self):
+    def test_codex_path_discovery_with_port_fallback(self):
+        # The isolated PATH puts the synthetic codex.exe first.
+        del self.env["TOKENPAK_CODEX_BINARY"]
         self.exercise("codex", "port")
 
     def test_help_and_version_without_proxy(self):
