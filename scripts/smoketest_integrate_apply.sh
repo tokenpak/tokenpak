@@ -41,10 +41,12 @@ step "claude-code — apply + idempotent + rollback"
 CC_TMP=$(mktemp -d)
 trap 'rm -rf "$CC_TMP"' EXIT
 
-# Pre-create fresh ~/.claude/settings.json
+# Seed settings with synthetic content and keep the original bytes for comparison.
+CC_SETTINGS="$CC_TMP/.claude/settings.json"
+CC_ORIGINAL="$CC_TMP/original-settings.json"
 mkdir -p "$CC_TMP/.claude"
-printf '{}' > "$CC_TMP/.claude/settings.json"
-ORIGINAL_CC=$(cat "$CC_TMP/.claude/settings.json")
+printf '{\n  "env": {"SMOKE_TEST": "original"}\n}\n' > "$CC_ORIGINAL"
+cp "$CC_ORIGINAL" "$CC_SETTINGS"
 
 # First apply
 CC_OUT=$(tp_apply "$CC_TMP" claude-code)
@@ -63,19 +65,16 @@ else
     fail "claude-code: expected 'Applied' in output"
 fi
 
-# Backup assertion
-CC_BAK="$CC_TMP/.claude/settings.json.bak"
-if [[ -f "$CC_BAK" ]]; then
-    pass "claude-code: backup exists at settings.json.bak"
+# Capture the first backup before a second apply creates another one.
+CC_BACKUPS=("$CC_SETTINGS".bak.*)
+CC_BAK="${CC_BACKUPS[0]}"
+if [[ ${#CC_BACKUPS[@]} -ne 1 || ! -f "$CC_BAK" || ! ${CC_BAK##*.} =~ ^[0-9]+$ ]]; then
+    fail "claude-code: expected one timestamped settings.json backup"
+elif cmp -s "$CC_ORIGINAL" "$CC_BAK"; then
+    pass "claude-code: timestamped backup matches original settings byte-for-byte"
 else
-    fail "claude-code: backup not found at $CC_BAK"
+    fail "claude-code: ${CC_BAK##*/} differs from original settings"
 fi
-
-# Save a snapshot of the backup BEFORE idempotent apply overwrites it.
-# The idempotent run calls _backup_settings() again, replacing the backup
-# with the already-applied content — so we must snapshot now.
-CC_BAK_SNAP="$CC_TMP/.claude/settings.json.bak.snap"
-cp "$CC_BAK" "$CC_BAK_SNAP" 2>/dev/null || true
 
 # Key assertion — ANTHROPIC_BASE_URL in env block
 CC_HAS_KEY=$(HOME="$CC_TMP" python3 - <<'EOF'
@@ -102,13 +101,11 @@ else
     fail "claude-code: second apply did not report 'no changes' (exit=$CC_EXIT2)"
 fi
 
-# Rollback assertion — use snapshot (pre-apply backup) not current .bak
-cp "$CC_BAK_SNAP" "$CC_TMP/.claude/settings.json"
-RESTORED_CC=$(cat "$CC_TMP/.claude/settings.json")
-if [[ "$RESTORED_CC" == "$ORIGINAL_CC" ]]; then
+# Rollback assertion — restore the backup captured on the first apply.
+if [[ -f "$CC_BAK" ]] && cp "$CC_BAK" "$CC_SETTINGS" && cmp -s "$CC_ORIGINAL" "$CC_SETTINGS"; then
     pass "claude-code: rollback restores original content byte-for-byte"
 else
-    fail "claude-code: rollback mismatch — original='$ORIGINAL_CC' restored='$RESTORED_CC'"
+    fail "claude-code: rollback did not restore original settings"
 fi
 
 trap - EXIT
