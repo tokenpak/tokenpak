@@ -457,6 +457,7 @@ def build_stats_response(
 # CompressionStats — compression telemetry tracker used by tests
 # ---------------------------------------------------------------------------
 import collections as _collections
+import contextlib as _contextlib
 import json as _json
 import os as _os
 import pathlib as _pathlib
@@ -476,8 +477,12 @@ def default_log_path() -> "_pathlib.Path":
     """
     from tokenpak import _paths
 
-    found = _paths.resolve_existing("compression_events.jsonl")
-    return found if found is not None else _paths.write_home() / "compression_events.jsonl"
+    for home in _paths.read_candidates():
+        candidate = home / "compression_events.jsonl"
+        # The active file is briefly absent between rotation and append.
+        if candidate.exists() or candidate.with_suffix(".jsonl.1").exists():
+            return candidate
+    return _paths.write_home() / "compression_events.jsonl"
 
 
 MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -485,6 +490,50 @@ ROLLING_WINDOW = 1000  # last N events for rolling stats
 
 _compression_singleton: "CompressionStats | None" = None
 _compression_lock = _threading.Lock()
+
+
+@_contextlib.contextmanager
+def _locked_log_family(path: _pathlib.Path, *, create: bool = True):
+    """Lock the active log and backup, yielding False if creation is disabled and home is absent."""
+    from tokenpak.licensing import _lock_acquire
+
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        stream = path.with_suffix(".jsonl.1.lock").open("a+b")
+    except FileNotFoundError:
+        if create:
+            raise
+        yield False
+        return
+    # Keep the sidecar in place so waiters and new arrivals lock the same file.
+    with stream:
+        # Use the same kernel lock primitive as the license store.
+        release = _lock_acquire(stream)
+        try:
+            yield True
+        finally:
+            release()
+
+
+def _append_log_record(path: _pathlib.Path, line: bytes, *, durable: bool = False) -> None:
+    """Rotate and append while the caller holds the log family lock."""
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        size = 0
+    if size >= MAX_LOG_BYTES:
+        path.replace(path.with_suffix(".jsonl.1"))
+    with path.open("a+b") as stream:
+        # Preserve an unterminated tail and start the new record on its own line.
+        if stream.seek(0, _os.SEEK_END):
+            stream.seek(-1, _os.SEEK_END)
+            if stream.read(1) != b"\n":
+                line = b"\n" + line
+        stream.write(line)
+        if durable:
+            stream.flush()
+            _os.fsync(stream.fileno())
 
 
 class CompressionStats:
@@ -545,18 +594,10 @@ class CompressionStats:
         """
         line = _json.dumps(record, default=str)
         try:
-            with self._lock:
-                self.log_path.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    size = self.log_path.stat().st_size
-                except FileNotFoundError:
-                    size = 0
-                if size >= MAX_LOG_BYTES:
-                    self.log_path.replace(self.log_path.with_suffix(".jsonl.1"))
-                with self.log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(line + "\n")
-                    fh.flush()
-                    _os.fsync(fh.fileno())
+            with _locked_log_family(self.log_path):
+                _append_log_record(
+                    self.log_path, (line + _os.linesep).encode("utf-8"), durable=True
+                )
             return True
         except OSError as exc:
             print(

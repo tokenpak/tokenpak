@@ -1,7 +1,9 @@
 """Coverage for proxy compression counters, rolling averages, and shutdown logging."""
 
 import json
+import multiprocessing
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -98,6 +100,18 @@ def test_shutdown_reports_log_write_failure(stats, log_path, capsys):
     assert "telemetry write dropped (shutdown_record)" in capsys.readouterr().err
 
 
+def test_shutdown_appends_after_unterminated_historical_record(stats, log_path):
+    log_path.parent.mkdir()
+    historical = b' {"model":"historical","input_tokens":100,"output_tokens":50} '
+    log_path.write_bytes(historical)
+
+    shutdown = {"event": "shutdown"}
+    assert stats.flush_shutdown_record(shutdown)
+    first, second = log_path.read_bytes().splitlines()
+    assert first == historical
+    assert json.loads(second) == shutdown
+
+
 @pytest.mark.parametrize("bytes_below_limit", [0, 1], ids=["at-limit", "cross-limit"])
 def test_proxy_shutdown_rotates_compression_log(log_path, bytes_below_limit):
     from tokenpak.proxy.server import ProxyServer
@@ -134,7 +148,8 @@ def test_proxy_shutdown_rotates_compression_log(log_path, bytes_below_limit):
     assert active["session_requests"] == (2 if bytes_below_limit else 1)
     assert backup.read_bytes() == previous_log
     assert previous_log.endswith(b"\n")
-    assert set(log_path.parent.glob(f"{log_path.name}*")) == {log_path, backup}
+    logs = set(log_path.parent.glob(f"{log_path.name}*"))
+    assert logs == {log_path, backup, backup.with_name(backup.name + ".lock")}
     archived = [json.loads(line) for line in backup.read_text(encoding="utf-8").splitlines()]
     assert archived[0] == legacy_event
     if bytes_below_limit:
@@ -293,3 +308,132 @@ def test_demo_seed_preserves_unterminated_tail(log_path, monkeypatch, tail, rota
     else:
         assert log_path.read_bytes() == tail + b"\n"
         assert not backup.exists()
+
+
+def _append_shutdown_in_child(log_path, limit, started, finished):
+    from tokenpak.telemetry import _proxy_stats
+
+    _proxy_stats.MAX_LOG_BYTES = limit
+    writer = CompressionStats(log_path=log_path)
+    started.set()
+    assert writer.flush_shutdown_record({"event": "shutdown", "session_requests": 79})
+    finished.set()
+
+
+@pytest.mark.parametrize("case", ["cleanup-append", "cleanup-rotation", "seed-rotation"])
+def test_demo_and_proxy_serialize_log_mutations(log_path, monkeypatch, case):
+    from tokenpak.telemetry import _proxy_stats, demo
+
+    historical = b' {"model":"historical","input_tokens":100,"output_tokens":50}' + b" " * 512
+    historical += b"\r\n"
+    demo_line = b'{"is_demo":true}\n'
+    previous = b'{"event":"shutdown","session_requests":0}\n'
+    original = historical + demo_line
+    log_path.parent.mkdir()
+    log_path.write_bytes(original)
+    backup = log_path.with_suffix(".jsonl.1")
+    backup.write_bytes(previous)
+    limit = {
+        "cleanup-append": len(original) + 1,
+        "cleanup-rotation": len(historical),
+        "seed-rotation": len(original),
+    }[case]
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", limit)
+
+    ctx = multiprocessing.get_context("spawn")
+    started, finished = ctx.Event(), ctx.Event()
+    child = ctx.Process(target=_append_shutdown_in_child, args=(log_path, limit, started, finished))
+    replace = Path.replace
+    overlapped = []
+
+    def replace_with_contender(source, destination):
+        pause = source == log_path if case == "seed-rotation" else destination == log_path
+        if pause:
+            child.start()
+            assert started.wait(15)
+            overlapped.append(finished.wait(1))
+        return replace(source, destination)
+
+    monkeypatch.setattr(Path, "replace", replace_with_contender)
+    try:
+        result = demo.seed_demo_data(count=1) if case == "seed-rotation" else demo.clear_demo_data()
+        child.join(15)
+        assert child.exitcode == 0
+    finally:
+        if child.pid is not None and child.is_alive():
+            child.terminate()
+            child.join(5)
+
+    active_lines = log_path.read_bytes().splitlines()
+    assert json.loads(active_lines[-1]) == {"event": "shutdown", "session_requests": 79}
+    if case == "cleanup-append":
+        assert active_lines[:-1] == [historical.rstrip(b"\r\n")]
+        assert backup.read_bytes() == previous
+        assert result == {"deleted_events": 1, "remaining_events": 2}
+    elif case == "cleanup-rotation":
+        assert len(active_lines) == 1
+        assert backup.read_bytes() == historical
+        assert result == {"deleted_events": 1, "remaining_events": 2}
+    else:
+        # This rotation retains the former active file. The contender stays
+        # below its own threshold and appends to the newly active demo log.
+        assert len(active_lines) == 2
+        assert json.loads(active_lines[0])["is_demo"] is True
+        assert backup.read_bytes() == original
+        assert result["total_events"] == 3
+        assert result["demo_events"] == 2
+    assert overlapped == [False]
+
+
+@pytest.mark.parametrize("writer", ["cleanup", "shutdown"])
+def test_log_family_lock_releases_after_replace_error(log_path, stats, monkeypatch, writer):
+    from tokenpak.telemetry import _proxy_stats, demo
+
+    log_path.parent.mkdir()
+    original = b'{"is_demo":true}\n{"model":"historical"}\n'
+    log_path.write_bytes(original)
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", len(original))
+
+    def fail_replace(*args):
+        raise OSError("simulated replacement failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_replace)
+        if writer == "shutdown":
+            assert not stats.flush_shutdown_record({"event": "shutdown"})
+        else:
+            with pytest.raises(OSError, match="simulated replacement failure"):
+                demo.clear_demo_data()
+    assert log_path.read_bytes() == original
+
+    ctx = multiprocessing.get_context("spawn")
+    started, finished = ctx.Event(), ctx.Event()
+    child = ctx.Process(
+        target=_append_shutdown_in_child,
+        args=(log_path, len(original), started, finished),
+    )
+    child.start()
+    try:
+        assert finished.wait(10)
+        child.join(5)
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join(5)
+    assert log_path.with_suffix(".jsonl.1").read_bytes() == original
+
+
+def test_demo_finds_legacy_backup_without_active_log(log_path, tmp_path):
+    from tokenpak import _paths
+    from tokenpak.telemetry import demo
+
+    legacy = tmp_path / _paths.LEGACY_DIRNAME
+    legacy.mkdir()
+    backup = legacy / log_path.with_suffix(".jsonl.1").name
+    backup.write_bytes(b'{"is_demo":true}\n{"model":"historical"}\n')
+
+    assert demo.seed_demo_data(count=0)["total_events"] == 2
+    assert demo.clear_demo_data() == {"deleted_events": 1, "remaining_events": 1}
+    assert backup.read_bytes() == b'{"model":"historical"}\n'
+    assert not log_path.parent.exists()
