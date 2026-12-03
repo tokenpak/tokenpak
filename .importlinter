@@ -77,12 +77,9 @@ ignore_imports =
     tokenpak.vault.indexer -> tokenpak.telemetry.tokens
     tokenpak.vault.search -> tokenpak.telemetry.tokens
     tokenpak.vault.retrieval.vault_index -> tokenpak.telemetry.tokens
-    ; Group 6 — telemetry upward imports (IMP-048..IMP-053)
+    ; Group 6 — telemetry upward imports (IMP-048, IMP-049, IMP-053)
     tokenpak.telemetry.pipeline -> tokenpak.proxy.shadow_hook
     tokenpak.telemetry.pipeline -> tokenpak.proxy.shadow_reader
-    tokenpak.telemetry.model_analytics -> tokenpak.proxy.stats
-    tokenpak.telemetry.monitoring.health -> tokenpak.proxy.stats
-    tokenpak.telemetry.demo -> tokenpak.proxy.stats
     tokenpak.telemetry.server -> tokenpak.companion.capsules
 
 [importlinter:contract:std01-entrypoint-siblings]
