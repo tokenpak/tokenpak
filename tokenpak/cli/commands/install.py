@@ -113,7 +113,13 @@ def _backup_settings(
     exists = p.exists()
     if not exists and not record_missing:
         return None
+    latest = _latest_settings_backup(p)
+    if not exists and latest is None:
+        return None
     timestamp = time.time_ns()
+    # Restore orders snapshots by their numeric suffix, even if the clock moves back.
+    if latest is not None and latest.suffix != ".bak":
+        timestamp = max(timestamp, int(latest.suffix[1:]) + 1)
     while True:
         bak = p.with_name(f"{p.name}.bak.{timestamp}")
         try:
@@ -135,8 +141,8 @@ def _backup_settings(
     return bak
 
 
-def _latest_settings_backup() -> Optional[Path]:
-    p = _settings_path()
+def _latest_settings_backup(path: Optional[Path] = None) -> Optional[Path]:
+    p = path if path is not None else _settings_path()
     legacy = p.with_suffix(".json.bak")
     backups = (
         candidate
@@ -201,7 +207,7 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
     env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP[mode]
     # An empty snapshot stops uninstall from walking into an older cycle
     # when there was no settings file to back up for this install.
-    record_missing = not _settings_path().exists() and _latest_settings_backup() is not None
+    record_missing = not _settings_path().exists()
     backup = _backup_settings(record_missing=record_missing)
     try:
         _atomic_write_settings(settings)

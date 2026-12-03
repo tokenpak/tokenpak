@@ -86,6 +86,27 @@ def test_soft_uninstall_after_install_creates_settings(settings_path, backup_nam
     assert old_backup.read_bytes() == original
 
 
+def test_soft_uninstall_after_clock_rollback(settings_path, monkeypatch):
+    monkeypatch.setattr(install.time, "time_ns", lambda: 100)
+    old_backup = settings_path.with_name("settings.json.bak.200")
+    original = b'{"env":{"ANTHROPIC_BASE_URL":"https://old-gateway.invalid"}}'
+    old_backup.write_bytes(original)
+    assert not settings_path.exists()
+
+    install.configure_settings(proxy_url="http://localhost:9000")
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert old_backup.read_bytes() == original
+    assert install._load_settings_for_update() == {"env": {}}
+
+    # A later install must still restore its own settings while the clock is behind.
+    current = {"env": {"ANTHROPIC_BASE_URL": "https://current-gateway.invalid"}}
+    install._atomic_write_settings(current)
+    install.configure_settings(proxy_url="http://localhost:9001")
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update() == current
+    assert old_backup.read_bytes() == original
+
+
 def test_failed_uninstall_write_preserves_live_settings(settings_path, monkeypatch):
     install.configure_settings()
     before = settings_path.read_bytes()
