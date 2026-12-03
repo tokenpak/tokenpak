@@ -6,6 +6,7 @@ import stat
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -217,7 +218,9 @@ def test_failed_request_metadata_persists_full_body_only_when_enabled(
 
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows filesystem ACLs")
 @pytest.mark.parametrize("configured", [False, True])
-def test_windows_recovery_discards_broad_read_grants(tmp_path, monkeypatch, configured) -> None:
+def test_windows_recovery_discards_broad_read_grants(
+    tmp_path, monkeypatch, caplog, configured
+) -> None:
     def powershell(script: str) -> None:
         subprocess.run(
             [
@@ -292,7 +295,12 @@ def test_windows_recovery_discards_broad_read_grants(tmp_path, monkeypatch, conf
         error_type="ReadError",
         error_message="dropped",
     )
-    assert persist_failed_request_metadata(**request) == path
+    original = path.read_bytes()
+    identity = path.stat()
+    assert persist_failed_request_metadata(**request) is None
+    assert "Could not publish recovery record" in caplog.text
+    assert path.read_bytes() == original
+    assert os.path.samestat(identity, path.stat())
     assert json.loads(path.read_text())["request_id"] == "req-acl"
     powershell(f"""
         $writer = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -307,7 +315,6 @@ def test_windows_recovery_discards_broad_read_grants(tmp_path, monkeypatch, conf
             }}
         }}
     """)
-    original = path.read_bytes()
     set_acl = upstream_retry._set_windows_recovery_acl
 
     def deny_staging_acl(target, sddl, *, directory=False):
@@ -317,7 +324,8 @@ def test_windows_recovery_discards_broad_read_grants(tmp_path, monkeypatch, conf
         raise PermissionError("synthetic ACL failure")
 
     monkeypatch.setattr(upstream_retry, "_set_windows_recovery_acl", deny_staging_acl)
-    assert persist_failed_request_metadata(**request) is None
+    assert persist_failed_request_metadata(**(request | {"request_id": "req-new"})) is None
+    assert "Could not protect staged recovery record" in caplog.text
     assert path.read_bytes() == original
     assert list(recovery_dir.iterdir()) == [path]
     assert persist_failed_request_metadata(**(request | {"request_id": "../outside"})) is None
@@ -510,3 +518,48 @@ def test_windows_does_not_modify_hardlinked_record(
     assert (result is None) == alias_is_destination
     assert alias.samefile(target)
     assert (target.read_bytes(), windows_acl(f"(acl {target.name}).Sddl")) == before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows no-replace rename semantics")
+def test_windows_publication_preserves_file_created_at_boundary(
+    tmp_path, monkeypatch, windows_acl, caplog
+):
+    recovery = tmp_path / "recovery"
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(recovery))
+    prior = _persist_windows_fixture("prior-record")
+    prior_state = prior.stat(), prior.read_bytes()
+    prior_acl = windows_acl("(acl recovery/prior-record.json).Sddl")
+    directory_acl = windows_acl("(acl recovery).Sddl")
+    fixture = tmp_path / "unrelated.json"
+    fixture.write_bytes(b"unrelated file")
+    # Keep the fixture's ACL independent of inheritance at its temporary location.
+    windows_acl("""
+        $acl = acl unrelated.json
+        $acl.SetAccessRuleProtection($true, $true)
+        [System.IO.File]::SetAccessControl([System.IO.Path]::GetFullPath('unrelated.json'), $acl)
+    """)
+    fixture_state = fixture.stat(), fixture.read_bytes()
+    fixture_acl = windows_acl("(acl unrelated.json).Sddl")
+    destination = recovery / "new-record.json"
+    rename = Path.rename
+
+    def publish_with_occupied_destination(staged, target):
+        assert target == destination
+        assert staged.is_file()
+        assert not destination.exists()
+        rename(fixture, destination)
+        return rename(staged, target)
+
+    monkeypatch.setattr(Path, "rename", publish_with_occupied_destination)
+    assert _persist_windows_fixture() is None
+    assert os.path.samestat(fixture_state[0], destination.stat())
+    assert destination.read_bytes() == fixture_state[1]
+    assert windows_acl("(acl recovery/new-record.json).Sddl") == fixture_acl
+    assert os.path.samestat(prior_state[0], prior.stat())
+    assert prior.read_bytes() == prior_state[1]
+    assert windows_acl("(acl recovery/prior-record.json).Sddl") == prior_acl
+    assert windows_acl("(acl recovery).Sddl") == directory_acl
+    assert set(recovery.iterdir()) == {prior, destination}
+    assert [message for message in caplog.messages if "recovery" in message] == [
+        "Could not publish recovery record"
+    ]

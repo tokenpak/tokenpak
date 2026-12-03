@@ -588,9 +588,8 @@ def _is_windows_recovery_record(path: Path) -> bool:
     )
 
 
-def _protect_windows_recovery_records(path: Path, sddl: str) -> bool:
-    replacing = False
-    for candidate in path.parent.iterdir():
+def _protect_windows_recovery_records(directory: Path, sddl: str) -> None:
+    for candidate in directory.iterdir():
         if not candidate.name.lower().endswith(".json"):
             continue
         with ExitStack() as stack:
@@ -599,18 +598,10 @@ def _protect_windows_recovery_records(path: Path, sddl: str) -> bool:
             except FileNotFoundError:
                 continue
             except _UnsafeWindowsRecoveryPath:
-                # Never follow an alias or publish over an unsafe entry.
-                if candidate.name == path.name:
-                    raise
+                # Leave unsafe entries alone. Publication refuses any collision.
                 continue
-            recognized = _is_windows_recovery_record(candidate)
-            if recognized:
+            if _is_windows_recovery_record(candidate):
                 _set_windows_recovery_acl(candidate, sddl)
-        if candidate.name == path.name:
-            if not recognized:
-                raise FileExistsError("Recovery destination is not a recognized record")
-            replacing = True
-    return replacing
 
 
 def _write_windows_recovery_record(path: Path, text: str) -> None:
@@ -622,7 +613,7 @@ def _write_windows_recovery_record(path: Path, text: str) -> None:
             sddl = _windows_recovery_sddl()
             _set_windows_recovery_acl(directory, sddl, directory=True)
             operation = "protect existing recovery records"
-            replacing = _protect_windows_recovery_records(path, sddl)
+            _protect_windows_recovery_records(directory, sddl)
             operation = "create recovery staging file"
             record = tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False)
             staged_path = Path(record.name)
@@ -633,10 +624,9 @@ def _write_windows_recovery_record(path: Path, text: str) -> None:
                     operation = "write staged recovery record"
                     record.write(text)
                 operation = "publish recovery record"
-                if replacing:
-                    staged_path.replace(path)
-                else:
-                    staged_path.rename(path)
+                # Windows rename fails atomically if the destination exists.
+                # A prior record keeps its identity even for a repeated request ID.
+                staged_path.rename(path)
             finally:
                 staged_path.unlink(missing_ok=True)
     except OSError:
