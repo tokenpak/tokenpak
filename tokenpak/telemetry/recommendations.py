@@ -424,14 +424,13 @@ def _rule_schema_instability(ctx: _RuleContext) -> list[Recommendation]:
 
     has_ts = ctx.column_exists("tp_cache_miss_reasons", "timestamp")
     if has_ts:
-        cutoff_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ctx.cutoff))
         cur = ctx.conn.execute(
             """
             SELECT COUNT(*) FROM tp_cache_miss_reasons
             WHERE reason = 'tool_schema_digest_mismatch'
               AND timestamp >= ?
             """,
-            (cutoff_iso,),
+            (ctx.cutoff,),
         )
     else:
         cur = ctx.conn.execute(
