@@ -457,7 +457,7 @@ def apply_claude_tier(tier: str, backup: bool = True) -> TierApplyResult:
         from tokenpak.cli.commands.install import (
             _atomic_write_settings,
             _backup_settings,
-            _read_settings,
+            _load_settings_for_update,
             _settings_path,
         )
     except Exception as exc:  # pragma: no cover — import failure
@@ -467,26 +467,25 @@ def apply_claude_tier(tier: str, backup: bool = True) -> TierApplyResult:
 
     bak: Optional[Path] = None
     try:
-        if backup:
-            bak = _backup_settings()
-        settings = _read_settings()
+        settings_p = _settings_path()
+        settings = _load_settings_for_update(settings_p)
         perms = settings.setdefault("permissions", {})
         if not isinstance(perms, dict):
             return TierApplyResult(
                 ok=False,
                 summary="settings.json 'permissions' is not an object — refusing to touch.",
                 error="permissions_not_dict",
-                backup_path=str(bak) if bak else None,
             )
+        if backup:
+            bak = _backup_settings(settings_p)
         prev = perms.get("defaultMode")
         new = CLAUDE_TIER_TO_MODE[tier]
         changes: list[str] = []
         if prev != new:
             perms["defaultMode"] = new
-            _atomic_write_settings(settings)
+            _atomic_write_settings(settings, settings_p)
             changes.append(f"permissions.defaultMode: {prev or '(unset)'} → {new} (tier: {tier})")
         _record_last_set_tier("claude-code", tier)
-        settings_p = _settings_path()
         rollback = f"cp {bak} {settings_p}" if bak else None
         summary = (
             f"Claude Code persistent tier set to {tier}."
