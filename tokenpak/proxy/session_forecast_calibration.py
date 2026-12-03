@@ -31,11 +31,18 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import sqlite3
+import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 from typing import Sequence, TypeVar
+from urllib.parse import quote
 
 from tokenpak.core.contracts.session_economics import (
     Coverage,
@@ -239,19 +246,109 @@ def _ledger_fingerprint(conn: sqlite3.Connection) -> tuple[int, int]:
     return int(row[0] or 0), int(row[1] or 0)
 
 
+class _SnapshotConnection(sqlite3.Connection):
+    """Keep a private copy available until SQLite closes its sidecars."""
+
+    directory: TemporaryDirectory
+
+    def close(self) -> None:
+        super().close()
+        self.directory.cleanup()
+
+
+def _snapshot_file_state(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _database_header(path: Path) -> bytes:
+    if os.name == "posix":
+        # Closing an ordinary descriptor here could release SQLite's POSIX
+        # locks on this inode from another connection in this process.
+        return subprocess.check_output(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read(20))",
+                str(path),
+            ],
+            stderr=subprocess.DEVNULL,
+        )
+    with path.open("rb") as db:
+        return db.read(20)
+
+
+def _connect_snapshot(path: Path, wal: Path, shm: Path) -> sqlite3.Connection:
+    files = (path, wal, Path(f"{path}-journal"))
+    directory = TemporaryDirectory()
+    try:
+        target = Path(directory.name)
+        shm_before = shm.exists()
+        before = tuple(_snapshot_file_state(file) for file in files)
+        if before[0] is None:
+            raise sqlite3.OperationalError("unable to open calibration database")
+        present = [file for file, state in zip(files, before) if state is not None]
+        if os.name == "posix":
+            # Keep source-file opens in a separate process for the same
+            # reason as the header read.
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    "from pathlib import Path; from shutil import copyfile; import sys\n"
+                    "for name in sys.argv[2:]: copyfile(name, Path(sys.argv[1]) / Path(name).name)",
+                    str(target),
+                    *map(str, present),
+                ],
+                check=True,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            for file in present:
+                copyfile(file, target / file.name)
+        if shm_before != shm.exists() or before != tuple(
+            _snapshot_file_state(file) for file in files
+        ):
+            raise sqlite3.OperationalError("calibration database changed during snapshot copy")
+        copy = target / path.name
+        conn = sqlite3.connect(
+            f"{copy.as_uri()}?mode=rw", uri=True, timeout=5.0, factory=_SnapshotConnection
+        )
+        conn.directory = directory
+        return conn
+    except (OSError, subprocess.CalledProcessError) as exc:
+        directory.cleanup()
+        raise sqlite3.OperationalError("unable to copy calibration snapshot") from exc
+    except BaseException:
+        directory.cleanup()
+        raise
+
+
 def _connect_ro(path: str) -> sqlite3.Connection:
-    """Read-only use: an absent file errors instead of being created.
-
-    Opened ``mode=rw`` with ``query_only`` rather than ``mode=ro``: while the
-    proxy's ledger writer holds ``monitor.db`` open, SQLite keeps a closed
-    connection's descriptor for reuse by the next connection opened in the
-    same mode, so a single read-only reader would pin one more descriptor for
-    the life of the process. ``mode=rw`` still never creates the file, and
-    the operating system's write protection still applies.
-    """
-    from urllib.parse import quote
-
-    conn = sqlite3.connect(f"file:{quote(path)}?mode=rw", uri=True, timeout=5.0)
+    """Open an existing ledger for queries without altering offline WAL files."""
+    # SQLite reuses a live in-process writer's WAL index and read-write
+    # descriptor mode. An index opened by this reader alone is read-only,
+    # which also prevents checkpointing on close. If either sidecar is
+    # absent, let SQLite open or recover the database on a private copy.
+    try:
+        db = Path(path).resolve(strict=True)
+        wal = Path(f"{db}-wal")
+        shm = Path(f"{db}-shm")
+        if (wal.is_file() and shm.is_file()) or _database_header(db)[18:20] != b"\x02\x02":
+            conn = sqlite3.connect(
+                f"file:{quote(str(db))}?mode=rw&readonly_shm=1", uri=True, timeout=5.0
+            )
+        else:
+            conn = _connect_snapshot(db, wal, shm)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise sqlite3.OperationalError("unable to open calibration database") from exc
     try:
         conn.execute("PRAGMA query_only = ON")
     except BaseException:
