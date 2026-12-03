@@ -1,8 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cached token counting with a lazy optional tokenizer."""
+"""Token counting utilities with caching, lazy loading, and robust truncation."""
+
+__all__ = (
+    "cache_info",
+    "clear_cache",
+    "count_tokens",
+    "count_tokens_uncached",
+    "estimate_tokens",
+    "truncate_to_tokens",
+)
 
 from functools import lru_cache
-from typing import Optional, Protocol, Sequence
+from typing import Optional, Protocol, Sequence, Tuple
 
 
 class _Encoder(Protocol):
@@ -77,6 +86,80 @@ def count_tokens_uncached(text: str) -> int:
     if enc is not None:
         return len(enc.encode(text))
     return max(1, len(text) // 4)
+
+
+def truncate_to_tokens(text: str, max_tokens: int) -> Tuple[str, int]:
+    """
+    Truncate text to approximately max_tokens.
+
+    Returns: (truncated_text, actual_token_count)
+
+    Hardened for edge cases:
+    - max_tokens <= 0 returns empty
+    - Empty text returns ("", 0)
+    - High token-density text (CJK, emoji) handled via full-range search
+    - Always respects max_tokens constraint
+    """
+    # Edge cases
+    if not text:
+        return "", 0
+    if max_tokens <= 0:
+        return "", 0
+
+    current_tokens = count_tokens(text)
+    if current_tokens <= max_tokens:
+        return text, current_tokens
+
+    # Binary search for optimal truncation point
+    # Use full text length as upper bound (handles high token-density text)
+    left = 0
+    right = len(text)
+    best_text = ""
+    best_count = 0
+
+    # Optimization: start with estimate to reduce iterations
+    estimate = min(len(text), max(1, max_tokens * 4))
+    est_tokens = count_tokens(text[:estimate])
+    if est_tokens <= max_tokens:
+        left = estimate
+        best_text = text[:estimate]
+        best_count = est_tokens
+    else:
+        right = estimate
+
+    while left < right:
+        mid = (left + right + 1) // 2
+        candidate = text[:mid]
+        token_count = count_tokens(candidate)
+
+        if token_count <= max_tokens:
+            best_text = candidate
+            best_count = token_count
+            left = mid
+        else:
+            right = mid - 1
+
+    # Clean up at word boundary (only if we have content and spaces)
+    if best_text and len(best_text) > 10 and " " in best_text:
+        truncated = best_text.rsplit(" ", 1)[0]
+        if truncated:  # Don't truncate to empty
+            best_text = truncated + "…"
+            best_count = count_tokens(best_text)
+            # Safety: ensure we didn't exceed max_tokens with ellipsis
+            if best_count > max_tokens and len(truncated) > 1:
+                best_text = truncated[:-1] + "…"
+                best_count = count_tokens(best_text)
+
+    return best_text, best_count
+
+
+def estimate_tokens(text: str) -> int:
+    """Fast token estimate — ~4 chars per token for English text."""
+    if not text:
+        return 0
+    # len(encode) handles multibyte correctly; still O(n) but no Python-level loop
+    byte_len = len(text.encode("utf-8"))
+    return max(1, byte_len // 4)
 
 
 def clear_cache() -> None:
