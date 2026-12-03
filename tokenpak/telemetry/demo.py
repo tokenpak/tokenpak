@@ -157,8 +157,15 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
             size = 0
         if size >= _proxy_stats.MAX_LOG_BYTES:
             log_path.replace(backup)
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event_dict) + "\n")
+        with log_path.open("a+b") as fh:
+            # A retained tail may lack its newline. Keep its bytes intact
+            # and start the new record on a separate line.
+            separator = b""
+            if fh.seek(0, os.SEEK_END):
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    separator = b"\n"
+            fh.write(separator + json.dumps(event_dict).encode("utf-8") + b"\n")
 
     cache_hit_rate = cache_hits / count if count > 0 else 0
     total_events = demo_events = 0
