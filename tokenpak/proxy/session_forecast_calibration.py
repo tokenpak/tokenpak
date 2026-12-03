@@ -341,10 +341,23 @@ def _connect_ro(path: str) -> sqlite3.Connection:
         db = Path(path).resolve(strict=True)
         wal = Path(f"{db}-wal")
         shm = Path(f"{db}-shm")
-        if (wal.is_file() and shm.is_file()) or _database_header(db)[18:20] != b"\x02\x02":
+        has_sidecars = wal.is_file() and shm.is_file()
+        if has_sidecars or _database_header(db)[18:20] != b"\x02\x02":
             conn = sqlite3.connect(
                 f"file:{quote(str(db))}?mode=rw&readonly_shm=1", uri=True, timeout=5.0
             )
+            # The last writer can checkpoint and remove the sidecars during
+            # connect. Check before the first schema read, which could create
+            # a WAL on the original database even with readonly_shm enabled.
+            if has_sidecars:
+                try:
+                    sidecars_remain = wal.is_file() and shm.is_file()
+                except BaseException:
+                    conn.close()
+                    raise
+                if not sidecars_remain:
+                    conn.close()
+                    conn = _connect_snapshot(db, wal, shm)
         else:
             conn = _connect_snapshot(db, wal, shm)
     except (OSError, subprocess.CalledProcessError) as exc:
