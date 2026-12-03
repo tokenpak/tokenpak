@@ -69,6 +69,23 @@ def test_soft_uninstall_without_backup(settings_path, monkeypatch):
     assert install._load_settings_for_update() == {"env": {}}
 
 
+@pytest.mark.parametrize("backup_name", ["settings.json.bak", "settings.json.bak.1"])
+@pytest.mark.parametrize("repeat_install", [False, True])
+def test_soft_uninstall_after_install_creates_settings(settings_path, backup_name, repeat_install):
+    old_backup = settings_path.with_name(backup_name)
+    original = b'{"env": {"ANTHROPIC_BASE_URL": "https://old-gateway.invalid"}}'
+    old_backup.write_bytes(original)
+    assert not settings_path.exists()
+
+    install.configure_settings(proxy_url="http://localhost:9000")
+    if repeat_install:
+        install.configure_settings(proxy_url="http://localhost:9001")
+
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update() == {"env": {}}
+    assert old_backup.read_bytes() == original
+
+
 def test_failed_uninstall_write_preserves_live_settings(settings_path, monkeypatch):
     install.configure_settings()
     before = settings_path.read_bytes()
