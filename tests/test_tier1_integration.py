@@ -30,6 +30,15 @@ from tokenpak.cache.prefix_registry import (
 )
 from tokenpak.cache.semantic_cache import SemanticCache, SemanticCacheConfig
 from tokenpak.compression.dictionary import CompressionDictionary, DictionaryResult
+from tokenpak.proxy.adapters.openai_responses_adapter import OpenAIResponsesAdapter
+from tokenpak.services.optimization import (
+    OptimizationContext,
+    SemanticCacheStage,
+    get_cached_response,
+)
+from tokenpak.services.optimization.cache_stage import _get_cache_result
+from tokenpak.services.optimization.cache_trace import CacheMissReason
+from tokenpak.services.optimization.trace import OptimizationTrace
 
 # ---------------------------------------------------------------------------
 # Test Data: Realistic Anthropic API Messages
@@ -152,40 +161,46 @@ class TestSemanticCacheIntegration:
         assert result.hit is False
         assert result.match_strategy == "disabled"
 
-    def test_semantic_cache_session_dict_entries(self):
-        """Verify SESSION dict would be populated correctly."""
-        # Simulate SESSION dict tracking
-        session = {
-            "semantic_cache_hit": False,
-            "phase_semantic_cache": "miss",
-        }
+    def test_semantic_cache_response_metadata(self):
+        """The cache stage reports a miss, then an exact hit with the stored response."""
+        stage = SemanticCacheStage(env={"TOKENPAK_SEMANTIC_CACHE_STAGE": "1"})
+        adapter = OpenAIResponsesAdapter()
+        body = b'{"model":"gpt-4o-mini","input":"What is the current status?","stream":false}'
+        upstream_response = {"id": "resp_test", "status": "completed", "output": []}
 
-        cache = SemanticCache(SemanticCacheConfig(enabled=True))
-        request_body = json.dumps(make_anthropic_request("test", "query"))
+        def lookup(request_id: str) -> OptimizationContext:
+            ctx = OptimizationContext(
+                request_id=request_id,
+                raw_body=body,
+                trace=OptimizationTrace(request_id=request_id, mode="observe"),
+                canonical=adapter.normalize(body),
+                adapter=adapter,
+                route="status_check",
+                headers={"x-session-id": "tier1-cache-test"},
+            )
+            assert stage.eligible(ctx).eligible
+            return stage.apply(ctx)
 
-        # Miss case
-        result = cache.lookup(request_body)
-        if result.hit:
-            session["semantic_cache_hit"] = True
-            session["phase_semantic_cache"] = "hit"
-        else:
-            session["phase_semantic_cache"] = "miss"
+        miss = lookup("cache-miss")
+        miss_trace = _get_cache_result(miss)
+        assert miss_trace is not None
+        miss_metadata = json.loads(miss_trace.to_detail_str())
+        assert miss_metadata["hit"] is False
+        assert miss_metadata["strategy"] == "none"
+        assert miss_metadata["miss_reason"] == CacheMissReason.BELOW_SIMILARITY_THRESHOLD
+        assert get_cached_response(miss) is None
 
-        assert session["phase_semantic_cache"] == "miss"
-        assert session["semantic_cache_hit"] is False
+        stage.record(miss, upstream_response)
+        assert miss_trace.recorded is True
 
-        # Store and hit case
-        response = b'{"content":"response"}'
-        cache.store(request_body, response)
-        result = cache.lookup(request_body)
-        if result.hit:
-            session["semantic_cache_hit"] = True
-            session["phase_semantic_cache"] = "hit"
-
-        assert session["semantic_cache_hit"] is True
-        assert session["phase_semantic_cache"] == "hit"
-        assert result.entry is not None
-        assert result.entry.response == response
+        hit = lookup("cache-hit")
+        hit_trace = _get_cache_result(hit)
+        assert hit_trace is not None
+        hit_metadata = json.loads(hit_trace.to_detail_str())
+        assert hit_metadata["hit"] is True
+        assert hit_metadata["strategy"] == "exact"
+        assert hit_metadata["miss_reason"] == ""
+        assert get_cached_response(hit) == upstream_response
 
     def test_semantic_cache_multiple_queries(self):
         """Cache should maintain separate entries for distinct queries."""
@@ -667,7 +682,7 @@ class TestIntegrationSuite:
             TestSemanticCacheIntegration.test_semantic_cache_store_and_hit,
             TestSemanticCacheIntegration.test_semantic_cache_near_duplicate_hit,
             TestSemanticCacheIntegration.test_semantic_cache_toggle_disabled,
-            TestSemanticCacheIntegration.test_semantic_cache_session_dict_entries,
+            TestSemanticCacheIntegration.test_semantic_cache_response_metadata,
             # PrefixRegistryIntegration: 6
             TestPrefixRegistryIntegration.test_prefix_registry_get_or_create_returns_metadata,
             TestPrefixRegistryIntegration.test_prefix_registry_repeated_call_same_id,
