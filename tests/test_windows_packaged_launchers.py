@@ -182,6 +182,7 @@ class LauncherAuditGuardTests(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires native Windows and an installed wheel")
+@unittest.skipUnless(__name__ == "__main__", "run this smoke script directly in a wheel-only venv")
 class WindowsPackagedLaunchers(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="launcher smoke café ")
