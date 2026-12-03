@@ -1612,17 +1612,13 @@ def run_doctor(
             f"Python version      {py_version} — requires ≥3.10",
         )
 
-    # Config file — resolved through the shared resolver so this check agrees
-    # with what `tokenpak setup` actually wrote (YAML canonical, JSON accepted
-    # for compatibility) and searches every read home. Looking only for
-    # config.json here is what made doctor say "no config" right after a
-    # successful setup.
-    from tokenpak import _paths as _tp_paths
-
+    # Diagnose the runtime selection, but keep reset eligibility tied to the
+    # managed resolver used by Doctor before runtime overrides were inspected.
+    managed_config_path = _paths.config_read_path()
     config_path = (
         runtime_config_path
         if runtime_config_path.exists() or runtime_config_error is not None
-        else _tp_paths.config_read_path()
+        else managed_config_path
     )
     if config_path is not None:
         parse_error: str | None = None
@@ -1642,6 +1638,16 @@ def run_doctor(
         if parse_error is None:
             _record("config_file", "pass", f"Config file         {config_path} — valid")
         else:
+            if not graph_refused:
+                if (
+                    managed_config_path is not None
+                    and config_path.absolute() == managed_config_path.absolute()
+                ):
+                    fixes.append(("reset config", managed_config_path))
+                else:
+                    parse_error += (
+                        "\nCorrect the selected configuration file and run `tokenpak doctor` again."
+                    )
             _record(
                 "config_file",
                 "fail",
@@ -1653,10 +1659,8 @@ def run_doctor(
                 ),
                 detail=parse_error,
             )
-            if not graph_refused:
-                fixes.append(("reset config", config_path))
     else:
-        expected = _tp_paths.config_write_path()
+        expected = _paths.config_write_path()
         _record(
             "config_file",
             "warn",

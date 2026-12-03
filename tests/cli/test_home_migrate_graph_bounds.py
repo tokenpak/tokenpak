@@ -147,6 +147,48 @@ def test_doctor_refuses_active_yaml_without_resetting_it(configs, monkeypatch, c
     assert not active.with_suffix(".yaml.backup").exists()
 
 
+def test_doctor_fix_preserves_malformed_external_override(configs, tmp_path, monkeypatch, capsys):
+    legacy, canonical = configs
+    managed = b"enabled: true\n"
+    canonical.write_bytes(managed)
+    legacy.write_bytes(managed)
+    external = tmp_path / "external" / "settings.yaml"
+    external.parent.mkdir()
+    malformed = b"section: [1,\r\n"
+    external.write_bytes(malformed)
+    original_stat = external.stat()
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(external))
+
+    assert run_doctor(output_json=True, fix=True) == 2
+    checks = {row["check"]: row for row in json.loads(capsys.readouterr().out)["checks"]}
+    assert checks["config_file"]["status"] == "fail"
+    assert str(external) in checks["config_file"]["message"]
+    assert "could not be parsed" in checks["config_file"]["message"]
+    assert "Correct the selected configuration file" in checks["config_file"]["detail"]
+    assert external.read_bytes() == malformed
+    assert external.stat().st_ino == original_stat.st_ino
+    assert list(external.parent.iterdir()) == [external]
+    for path in (legacy, canonical):
+        assert path.read_bytes() == managed
+        assert not path.with_suffix(".yaml.backup").exists()
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_doctor_fix_resets_the_managed_config(configs, monkeypatch, capsys, override):
+    legacy, canonical = configs
+    malformed = b"section: [1,\n"
+    canonical.write_bytes(malformed)
+    legacy.write_bytes(b"enabled: true\n")
+    if override:
+        monkeypatch.setenv("TOKENPAK_CONFIG", str(canonical))
+
+    assert run_doctor(fix=True) == 2
+    assert "Backed up invalid config" in capsys.readouterr().out
+    assert canonical.with_suffix(".yaml.backup").read_bytes() == malformed
+    assert json.loads(canonical.read_bytes())["version"] == "1.0"
+    assert legacy.read_bytes() == b"enabled: true\n"
+
+
 def test_doctor_bounds_auxiliary_yaml_reads(configs, monkeypatch, capsys):
     _, canonical = configs
     canonical.write_bytes(b"enabled: true\n")
