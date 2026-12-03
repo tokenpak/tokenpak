@@ -168,7 +168,9 @@ def test_window_filter_excludes_old_events(tmp_path):
 def test_high_unattributed_high_severity(tmp_path):
     db_path = _make_db(tmp_path)
     with TelemetryDB(str(db_path)) as db:
-        db.insert_savings_attribution({"request_id": "r1", "source": "unknown", "saved_tokens": 100})
+        db.insert_savings_attribution(
+            {"request_id": "r1", "source": "unknown", "saved_tokens": 100}
+        )
     result = RecommendationsEngine(db_path=db_path).run()
     rec = next(r for r in result.recommendations if r.id == "attribution.high-unattributed")
     assert rec.severity == SEVERITY_HIGH
@@ -280,15 +282,14 @@ def _insert_schema_misses(db_path: Path, *, timestamp: float) -> None:
             )
 
 
-@pytest.mark.xfail(
-    reason="The rule compares REAL epoch timestamps with an ISO text cutoff",
-    raises=StopIteration,
-    strict=True,
-)
-def test_schema_instability_fires_when_misses_recent(tmp_path):
+@pytest.mark.parametrize("age_seconds", [0, 24 * 3600 - 0.5, 24 * 3600])
+def test_schema_instability_fires_when_misses_recent(tmp_path, monkeypatch, age_seconds):
+    """Regression: REAL epoch timestamps include the exact window cutoff."""
+    now = 1_800_000_000.25
+    monkeypatch.setattr(time, "time", lambda: now)
     db_path = _make_db(tmp_path)
     _insert_traces(db_path, n=10, cache_read=400)
-    _insert_schema_misses(db_path, timestamp=time.time())
+    _insert_schema_misses(db_path, timestamp=now - age_seconds)
     result = RecommendationsEngine(db_path=db_path).run()
     assert not any(r.id == "engine.rule-error" for r in result.recommendations)
     rec = next(r for r in result.recommendations if r.id == "cache.schema-instability")
@@ -296,13 +297,21 @@ def test_schema_instability_fires_when_misses_recent(tmp_path):
     assert rec.evidence["n_misses"] == 7
 
 
-def test_schema_instability_skipped_when_misses_old(tmp_path):
+@pytest.mark.parametrize("age_seconds", [24 * 3600 + 0.5, 30 * 3600])
+def test_schema_instability_skipped_when_misses_old(tmp_path, monkeypatch, age_seconds):
+    now = 1_800_000_000.25
+    monkeypatch.setattr(time, "time", lambda: now)
     db_path = _make_db(tmp_path)
     _insert_traces(db_path, n=10, cache_read=400)
-    _insert_schema_misses(db_path, timestamp=time.time() - 30 * 3600)
-    result = RecommendationsEngine(db_path=db_path).run(window_hours=24)
+    _insert_schema_misses(db_path, timestamp=now - age_seconds)
+    engine = RecommendationsEngine(db_path=db_path)
+    result = engine.run(window_hours=24)
     assert not any(r.id == "engine.rule-error" for r in result.recommendations)
     assert "cache.schema-instability" not in {r.id for r in result.recommendations}
+    result = engine.run(window_hours=72)
+    assert not any(r.id == "engine.rule-error" for r in result.recommendations)
+    rec = next(r for r in result.recommendations if r.id == "cache.schema-instability")
+    assert rec.evidence["n_misses"] == 7
 
 
 # ---------------------------------------------------------------------------
