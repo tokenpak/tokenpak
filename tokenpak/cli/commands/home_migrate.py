@@ -608,18 +608,9 @@ class _YamlWork:
             raise _YamlGraphLimit()
 
 
-def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
-    """The settings in one YAML document, or ``None`` when *text* is not exactly that.
-
-    An empty, comment-only or null document holds no settings. Anything else
-    that is not a single mapping (a list, a scalar, several documents, invalid
-    YAML), or has distinct key types that Python dictionaries conflate, is
-    ``None``.
-    """
-    try:
-        import yaml
-    except ImportError:
-        return None
+def _parse_yaml(text: str) -> Any:
+    """Read one safe YAML document with the limits used by home migration."""
+    import yaml
 
     composing = _YamlWork()
     constructing = _YamlWork()
@@ -689,6 +680,17 @@ def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
             loader.dispose()
     except RecursionError as exc:
         raise _YamlGraphLimit() from exc
+    return data
+
+
+def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
+    """Read settings, treating an empty document as an empty mapping."""
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        data = _parse_yaml(text)
     except (ValueError, yaml.YAMLError):
         return None
     if data is None:

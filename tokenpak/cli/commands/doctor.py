@@ -710,6 +710,8 @@ def run_doctor(
         lifecycle: Render only the compact lifecycle summary panel and exit.
     """
     from tokenpak import _paths
+    from tokenpak.cli.commands.home_migrate import _parse_yaml, _YamlGraphLimit
+    from tokenpak.core.config_loader import config_read_path as runtime_config_read_path
 
     # Resolve through _paths so doctor reports the canonical home (~/.tpk/) when
     # present, and surfaces the legacy fallback when the user hasn't migrated.
@@ -949,8 +951,24 @@ def run_doctor(
                 detail=f"{detail} {advice}",
             )
 
+    # Proxy diagnostics can import config on first use. Check the path the
+    # runtime loader selects (including its override and empty-file fallback)
+    # before allowing any of those probes to run.
+    runtime_config_path = runtime_config_read_path()
+    runtime_config: Any = None
+    runtime_config_error: Exception | None = None
+    try:
+        if runtime_config_path.exists():
+            runtime_config = _parse_yaml(runtime_config_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        runtime_config_error = exc
+
     # === Check 0b: custom-provider registration truth ===========================
-    custom_configured, custom_registered, custom_provider_error = _custom_provider_counts()
+    if runtime_config_error is None:
+        custom_configured, custom_registered, custom_provider_error = _custom_provider_counts()
+    else:
+        custom_configured, custom_registered = None, None
+        custom_provider_error = f"{runtime_config_path}: {runtime_config_error}"
     custom_provider_summary: dict[str, int | str | None] = {
         "configured": custom_configured,
         "registered": custom_registered,
@@ -1231,6 +1249,8 @@ def run_doctor(
     # resolved proxy configuration instead of treating a missing field as a
     # measured disabled or failure state.
     try:
+        if runtime_config_error is not None:
+            raise runtime_config_error
         from tokenpak.proxy.config import SHADOW_ENABLED
 
         if SHADOW_ENABLED:
@@ -1261,6 +1281,8 @@ def run_doctor(
     # that genuinely enabled tracing was invisible here.
     active_profile = ""
     try:
+        if runtime_config_error is not None:
+            raise runtime_config_error
         from tokenpak.proxy import config as _pxcfg
 
         trace_enabled = bool(_pxcfg.TRACE_ENABLED)
@@ -1278,7 +1300,14 @@ def run_doctor(
         "config": "config file",
     }.get(trace_origin, trace_origin)
 
-    if trace_enabled:
+    if runtime_config_error is not None:
+        _record(
+            "trace_enabled",
+            "warn",
+            "Trace mode          configuration unavailable",
+            detail=str(runtime_config_error),
+        )
+    elif trace_enabled:
         _record(
             "trace_enabled",
             "pass",
@@ -1337,8 +1366,12 @@ def run_doctor(
     # don't warn solely on age. Does not fail unrelated checks.
     try:
         from tokenpak.vault import doctor_check as _vds03
+        from tokenpak.vault.config import default_config_path
 
-        _vds03_findings, _vds03_err = _vds03.load_and_check()
+        vault_config_path = default_config_path()
+        if vault_config_path.is_file():
+            _parse_yaml(vault_config_path.read_text(encoding="utf-8"))
+        _vds03_findings, _vds03_err = _vds03.load_and_check(vault_config_path)
         if _vds03_err is not None:
             _record(
                 "vault_paths_staleness",
@@ -1586,17 +1619,24 @@ def run_doctor(
     # successful setup.
     from tokenpak import _paths as _tp_paths
 
-    config_path = _tp_paths.config_read_path()
+    config_path = (
+        runtime_config_path
+        if runtime_config_path.exists() or runtime_config_error is not None
+        else _tp_paths.config_read_path()
+    )
     if config_path is not None:
         parse_error: str | None = None
+        graph_refused = False
         try:
-            text = config_path.read_text()
+            if config_path == runtime_config_path and runtime_config_error is not None:
+                raise runtime_config_error
             if config_path.suffix == ".json":
-                json.loads(text)
-            else:
-                import yaml as _yaml
-
-                _yaml.safe_load(text)
+                json.loads(config_path.read_text(encoding="utf-8"))
+            elif config_path != runtime_config_path:
+                _parse_yaml(config_path.read_text(encoding="utf-8"))
+        except _YamlGraphLimit as exc:
+            graph_refused = True
+            parse_error = f"{exc}. Review the settings and keep the original file."
         except Exception as exc:
             parse_error = f"{type(exc).__name__}: {exc}"
         if parse_error is None:
@@ -1605,10 +1645,16 @@ def run_doctor(
             _record(
                 "config_file",
                 "fail",
-                f"Config file         {config_path} — could not be parsed",
+                f"Config file         {config_path} — "
+                + (
+                    "YAML graph exceeds migration limits"
+                    if graph_refused
+                    else "could not be parsed"
+                ),
                 detail=parse_error,
             )
-            fixes.append(("reset config", config_path))
+            if not graph_refused:
+                fixes.append(("reset config", config_path))
     else:
         expected = _tp_paths.config_write_path()
         _record(
@@ -1732,10 +1778,12 @@ def run_doctor(
     failover_cfg_path = tokenpak_dir / "config.yaml"
     if failover_cfg_path.exists():
         try:
-            import yaml
-
-            with open(failover_cfg_path) as _f:
-                _fc = yaml.safe_load(_f) or {}
+            if failover_cfg_path == runtime_config_path:
+                if runtime_config_error is not None:
+                    raise runtime_config_error
+                _fc = runtime_config or {}
+            else:
+                _fc = _parse_yaml(failover_cfg_path.read_text(encoding="utf-8")) or {}
             fo = _fc.get("failover", {})
             if fo.get("enabled") and fo.get("chain"):
                 _record(
@@ -1767,9 +1815,14 @@ def run_doctor(
     # Spend Guard (TIP Spend Guard — proxy-side circuit breaker)
     # Ref: standards/29-spend-guard-agent-contract.md, docs/spend-guard.md
     try:
+        if runtime_config_error is not None:
+            raise runtime_config_error
         from tokenpak.proxy.spend_guard.policy import load_config as _load_sg_cfg
 
-        sg = _load_sg_cfg()
+        raw_config = runtime_config if isinstance(runtime_config, dict) else {}
+        if not all(isinstance(key, str) for key in raw_config):
+            raw_config = {}
+        sg = _load_sg_cfg(raw_config=raw_config)
         if sg.enabled:
             sg_audit = Path(os.path.expanduser(sg.audit_db_path))
             audit_present = "audit-db present" if sg_audit.exists() else "audit-db not yet created"
@@ -1899,7 +1952,14 @@ def run_doctor(
         )
 
     # === Claude Code integration checks (--claude-code) =========================
-    if claude_code:
+    if claude_code and runtime_config_error is not None:
+        _record(
+            "claude_code_config",
+            "warn",
+            "Claude Code operational checks unavailable",
+            detail=str(runtime_config_error),
+        )
+    elif claude_code:
         if not output_json:
             print()
             print("── Claude Code checks ─────────────────")
@@ -2314,12 +2374,16 @@ class DeployDoctorResult(TypedDict):
 
 def load_fleet_config() -> FleetConfig:
     """Load fleet.yaml; create with defaults if missing."""
-    if _fleet_config_file().exists():
+    from tokenpak.cli.commands.home_migrate import _parse_yaml, _YamlGraphLimit
+
+    path = _fleet_config_file()
+    if path.exists():
         try:
-            with open(_fleet_config_file()) as f:
-                data = yaml.safe_load(f)
+            data = _parse_yaml(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("agents"), list):
                 return cast(FleetConfig, data)
+        except _YamlGraphLimit:
+            raise
         except Exception:
             pass
     # Create default
@@ -2443,7 +2507,13 @@ def _deploy_doctor(agent: FleetAgent, timeout: int = 30) -> DeployDoctorResult:
 
 def run_fleet_doctor(fix: bool = False, deploy: bool = False) -> int:
     """Run fleet-wide doctor checks. Returns 0 if all pass, 1 if any warn, 2 if any fail."""
-    fleet_cfg = load_fleet_config()
+    from tokenpak.cli.commands.home_migrate import _YamlGraphLimit
+
+    try:
+        fleet_cfg = load_fleet_config()
+    except _YamlGraphLimit as exc:
+        print(Colors.fail(f"Fleet config {_fleet_config_file()} — {exc}"))
+        return 2
     agents = fleet_cfg.get("agents", [])
 
     if not agents:
