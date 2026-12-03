@@ -42,6 +42,8 @@ With `QUAL_WORK` exported, run `bash run-matrix.sh A` and then `bash run-matrix.
 - `$QUAL_WORK/venv-client/bin/tokenpak` is missing or is not an executable file.
 - `$QUAL_WORK/guard/sitecustomize.py` is missing or unreadable.
 - `$QUAL_WORK/evidence` or `$QUAL_WORK/home/.tokenpak` is not a writable directory.
+- An evidence file the phase writes (`matrix.txt`, `sentinels.txt`, or a case's `<case>.out` or `<case>.err`) exists but is not a writable regular file. Examples are a directory, a read-only file, a FIFO, and a link to a device or to a missing path. Move it aside, or make it writable if it is a read-only file, then run the phase again.
+- `$QUAL_WORK/home/.tokenpak/license.json` or `$QUAL_WORK/home/.tokenpak/license.bin-sentinel` exists but is not a regular file.
 - `timeout` or `sha256sum` is not on `PATH`.
 
 It exits 2 when the phase argument is not `A` or `B`.
@@ -57,6 +59,8 @@ Every other variable comes from your shell, including `PATH`, any other `TOKENPA
 
 Each case writes `<case>.out` and `<case>.err` under `evidence/` and appends its exit code to `evidence/matrix.txt`. Each phase adds the license and binary sentinel hashes to `evidence/sentinels.txt` before and after its cases. The script records each exit code from the CLI as a case result, failures included, and exits 0 when every case has run. It flags exit code 2 as a usage error, not a product outcome. If the client does not start in a case (exit code 125, 126 or 127 from `timeout`), the script marks that case `ERROR`, finishes the phase and exits 1, because the phase is not qualification evidence.
 
+The script opens each case's `.out` and `.err` files before it starts the client, so a CLI exit code is recorded only for a case whose output files opened. It checks every line it appends to `matrix.txt` and `sentinels.txt`, and it records a sentinel hash only after it has read the file. If it cannot open or write an evidence file, or read a sentinel file, it stops the phase at once, starts no further case and exits 1 with a message that names the path. The phase is not qualification evidence. Lines that the phase already appended stay in `matrix.txt` and `sentinels.txt`, the last one possibly cut short, and `sentinels.txt` has no complete `after-` line for that run. Fix the path and run the phase again.
+
 ## What to expect
 
 `tokenpak activate <key>` with a key that passes the shape check stores and stages it: exit 0, status `pending_validation`. It rewrites a license file that is not a current paid license, so the license sentinel's hash changes after phase A. A key that fails the shape check (empty, fewer than 16 characters, characters outside the allowed set, or a placeholder string) exits 1 and leaves the file's bytes unchanged.
@@ -64,3 +68,5 @@ Each case writes `<case>.out` and `<case>.err` under `evidence/` and appends its
 ## Limits
 
 The sentinel license is not a signed license, so unchanged bytes do not show that a valid signed license is preserved. The OSS CLI has no signature-failure path without the Pro daemon, and a staged activation is not one. The harness does not qualify any server environment.
+
+The client writes its own output to the case's `.out` and `.err` files, so the script cannot see a write error inside the client, such as a full disk during a case. Such an error shows only in the case's exit code and output.
