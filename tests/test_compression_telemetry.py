@@ -252,3 +252,44 @@ def test_demo_cleanup_preserves_unclassified_records_in_backup(log_path):
     assert backup.read_bytes() == opaque
     assert not log_path.exists()
     assert clear_demo_data() == {"deleted_events": 0, "remaining_events": 16}
+
+
+def test_demo_cleanup_preserves_null_before_historical_active_request(log_path):
+    from tokenpak.telemetry.demo import clear_demo_data
+
+    kept = b'null\r\n  {"output_tokens": 50, "model": "historical", "input_tokens": 100} \n'
+    log_path.parent.mkdir()
+    log_path.write_bytes(b'{"is_demo":true}\n' + kept)
+
+    result = clear_demo_data()
+
+    assert log_path.read_bytes() == kept
+    assert result == {"deleted_events": 1, "remaining_events": 2}
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [b' {"model":"historical","input_tokens":100,"output_tokens":50} ', b"\xff"],
+    ids=["historical", "opaque"],
+)
+@pytest.mark.parametrize("rotate", [False, True], ids=["append", "rotate"])
+def test_demo_seed_preserves_unterminated_tail(log_path, monkeypatch, tail, rotate):
+    from tokenpak.telemetry import _proxy_stats
+    from tokenpak.telemetry.demo import clear_demo_data, seed_demo_data
+
+    log_path.parent.mkdir()
+    log_path.write_bytes(tail)
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", len(tail) + (not rotate))
+    backup = log_path.with_suffix(".jsonl.1")
+
+    result = seed_demo_data(count=1)
+
+    assert result["total_events"] == 2
+    assert result["demo_events"] == 1
+    assert clear_demo_data() == {"deleted_events": 1, "remaining_events": 1}
+    if rotate:
+        assert backup.read_bytes() == tail
+        assert log_path.read_bytes() == b""
+    else:
+        assert log_path.read_bytes() == tail + b"\n"
+        assert not backup.exists()
