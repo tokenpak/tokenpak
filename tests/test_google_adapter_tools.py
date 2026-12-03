@@ -4,31 +4,48 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
 
 from tokenpak.proxy.adapters import GoogleGenerativeAIAdapter
 from tokenpak.proxy.adapters.canonical import CanonicalRequest
 
-# Grep-able skip reason (2026-05-08) for tests that
-# assert behaviors the canonical GoogleGenerativeAIAdapter never had:
-#   - Production accepts `$ref` and `["string","integer"]` multi-type
-#     unions silently (no ValueError raised) — tests expect raise.
-#   - Production strips $schema/additionalProperties/title/default but
-#     KEEPS `pattern` and `minLength` — test expects those stripped too.
-#   - Production omits `tools` from the request payload entirely when
-#     the canonical request has empty tools=[] — test expects
-#     `payload["tools"] == []`.
-# Verified via direct call against the live adapter on a current
-# install. None of these behaviors appear in git history (`git log -S`
-# for the speculative messages returns 0 hits).
-SKIP_GOOGLE_ADAPTER_SPECULATIVE_BEHAVIOR = (
-    "Test asserts a GoogleGenerativeAIAdapter behavior that doesn't "
-    "match the canonical adapter: speculative ValueError raises ($ref, "
-    "multi-type union), speculative stripping (pattern, minLength), or "
-    "speculative empty-tools=[] preservation. Reach-out: see "
-    "tokenpak.proxy.adapters.GoogleGenerativeAIAdapter for the canonical "
-    "behavior."
-)
+
+@pytest.fixture
+def send_tools():
+    """Capture adapter output at a mock HTTP boundary, without provider access.
+
+    This characterizes serialization, not Google's acceptance of the schema.
+    """
+
+    def send(tools):
+        canonical = CanonicalRequest(
+            model="gemini-2-flash",
+            system="You are helpful.",
+            messages=[{"role": "user", "content": "Hello"}],
+            tools=tools,
+            generation={},
+            stream=False,
+            raw_extra={},
+            source_format="google-generative-ai",
+        )
+        requests = []
+
+        def capture(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"candidates": []})
+
+        with httpx.Client(transport=httpx.MockTransport(capture), trust_env=False) as client:
+            response = client.post(
+                "https://google.invalid/v1beta/models/gemini-2-flash:generateContent",
+                content=GoogleGenerativeAIAdapter().denormalize(canonical),
+                headers={"Content-Type": "application/json"},
+            )
+        assert response.status_code == 200
+        assert len(requests) == 1
+        return requests[0]
+
+    return send
 
 
 class TestGoogleAdapterFunctionCalling:
@@ -255,9 +272,8 @@ class TestGoogleAdapterFunctionCalling:
 
     # --- unsupported schema features stripped --------------------------------
 
-    @pytest.mark.skip(reason=SKIP_GOOGLE_ADAPTER_SPECULATIVE_BEHAVIOR)
-    def test_unsupported_keys_stripped(self):
-        """Unsupported JSON Schema keys are stripped without error."""
+    def test_pattern_and_min_length_sent_while_other_keys_stripped(self, send_tools):
+        """The outgoing schema retains pattern/minLength but drops the listed keys."""
         schema = {
             "type": "object",
             "$schema": "http://json-schema.org/draft-07/schema#",
@@ -273,17 +289,26 @@ class TestGoogleAdapterFunctionCalling:
                 }
             },
         }
-        frozen = self.adapter._freeze_schema_for_google(schema)
-        assert "$schema" not in frozen
-        assert "additionalProperties" not in frozen
-        assert "title" not in frozen
-        assert "default" not in frozen
-        prop_name = frozen["properties"]["name"]
-        assert "format" not in prop_name
-        assert "pattern" not in prop_name
-        assert "minLength" not in prop_name
-        # supported fields preserved
-        assert prop_name["type"] == "STRING"
+        payload = send_tools([{"name": "my_tool", "parameters": schema}])
+        assert payload["tools"] == [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "my_tool",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "name": {
+                                    "type": "STRING",
+                                    "pattern": "^[a-z]+$",
+                                    "minLength": 1,
+                                }
+                            },
+                        },
+                    }
+                ]
+            }
+        ]
 
     def test_enum_preserved(self):
         """enum values are preserved in the frozen schema."""
@@ -294,19 +319,19 @@ class TestGoogleAdapterFunctionCalling:
 
     # --- error cases --------------------------------------------------------
 
-    @pytest.mark.skip(reason=SKIP_GOOGLE_ADAPTER_SPECULATIVE_BEHAVIOR)
-    def test_ref_schema_raises_value_error(self):
-        """$ref in schema raises ValueError with clear message."""
+    def test_ref_only_schema_sent_without_parameters(self, send_tools):
+        """Dropping a root $ref leaves no parameters in the outgoing declaration."""
         schema = {"$ref": "#/definitions/MyType"}
-        with pytest.raises(ValueError, match=r"\$ref"):
-            self.adapter._freeze_schema_for_google(schema)
+        payload = send_tools([{"name": "my_tool", "parameters": schema}])
+        assert payload["tools"] == [{"functionDeclarations": [{"name": "my_tool"}]}]
 
-    @pytest.mark.skip(reason=SKIP_GOOGLE_ADAPTER_SPECULATIVE_BEHAVIOR)
-    def test_multi_type_union_raises_value_error(self):
-        """["string", "integer"] union raises ValueError (not a T|null union)."""
+    def test_multi_type_union_sends_first_type(self, send_tools):
+        """A non-null type union is reduced to its first member on the wire."""
         schema = {"type": ["string", "integer"]}
-        with pytest.raises(ValueError, match="multi-type union"):
-            self.adapter._freeze_schema_for_google(schema)
+        payload = send_tools([{"name": "my_tool", "parameters": schema}])
+        assert payload["tools"] == [
+            {"functionDeclarations": [{"name": "my_tool", "parameters": {"type": "STRING"}}]}
+        ]
 
     def test_unrecognized_tool_format_raises_value_error(self):
         """Tool with unrecognized format raises ValueError."""
@@ -350,22 +375,12 @@ class TestGoogleAdapterFunctionCalling:
         assert payload["stream"] is False
         assert "tools" not in payload
 
-    @pytest.mark.skip(reason=SKIP_GOOGLE_ADAPTER_SPECULATIVE_BEHAVIOR)
-    def test_google_adapter_empty_tools_preserved(self):
-        """Empty tools array is preserved as-is (backward compat)."""
-        canonical = CanonicalRequest(
-            model="gemini-2-flash",
-            system="You are helpful.",
-            messages=[{"role": "user", "content": "Hello"}],
-            tools=[],
-            generation={},
-            stream=False,
-            raw_extra={},
-            source_format="google-generative-ai",
-        )
-
-        result = self.adapter.denormalize(canonical)
-        payload = json.loads(result)
-
-        assert payload["model"] == "gemini-2-flash"
-        assert payload["tools"] == []
+    def test_google_adapter_empty_tools_omitted_from_request(self, send_tools):
+        """An empty canonical tools list produces a request without tools."""
+        payload = send_tools([])
+        assert payload == {
+            "model": "gemini-2-flash",
+            "stream": False,
+            "systemInstruction": {"parts": [{"text": "You are helpful."}]},
+            "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+        }
