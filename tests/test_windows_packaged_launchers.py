@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native Windows smoke: run this file outside the checkout in a wheel-only venv.
 
-No provider clients or credentials are used. Real launcher subprocesses discover
-local PE client shims and talk only to an ephemeral loopback HTTP fixture.
+The smoke uses synthetic PE clients, a disposable home and an ephemeral
+loopback HTTP server. The launcher audit hook limits the CPython operations
+these paths use: subprocess.Popen for client and daemon starts, and
+socket.getaddrinfo and socket.connect for urllib health probes. Its scope is
+the Python launcher process. The trusted PE shims check their own HTTP target.
+This harness is designed for these fixtures and provides no OS sandbox.
 """
 
 from __future__ import annotations
@@ -26,13 +30,17 @@ MODULES = {
 SESSION_ENV = "TOKENPAK_COMPANION_SESSION_DIR"
 PROMPT = 'local smoke with spaces, "quotes", and café'
 
-# Run the actual packaged __main__ with an audit guard, not patched launcher
-# functions. Unexpected network access or daemon startup fails the smoke test.
+# Install the audit hook before entering the packaged __main__.
 AUDIT_GUARD = r"""
 import os, pathlib, subprocess
 def guard(event, args):
-    forbidden = event == "socket.connect" and args[1][0] != "127.0.0.1"
-    if event == "subprocess.Popen":
+    forbidden = False
+    if event == "socket.getaddrinfo":
+        # urllib resolves the host before attempting a connection.
+        forbidden = args[0] != "127.0.0.1"
+    elif event == "socket.connect":
+        forbidden = args[1] != ("127.0.0.1", int(os.environ["SMOKE_PORT"]))
+    elif event == "subprocess.Popen":
         clients = {
             pathlib.Path(os.environ["SMOKE_BIN"], name + ".exe")
             for name in ("claude", "codex")
@@ -52,7 +60,9 @@ def guard(event, args):
                 for prefix in prefixes
             )
     if forbidden:
-        pathlib.Path(os.environ["SMOKE_BLOCKED"]).write_text(event)
+        # A refused health probe can lead to a second refusal at daemon startup.
+        with pathlib.Path(os.environ["SMOKE_BLOCKED"]).open("a", encoding="ascii") as log:
+            log.write(event + "\n")
         raise RuntimeError("smoke refused external network or non-fixture process")
 """
 
@@ -73,7 +83,10 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 args = sys.argv[1:]
+record_path = Path(os.environ["SMOKE_RECORD"])
 record = {"args": args}
+# A rejected launch must detect a client even if it exits before HTTP.
+record_path.write_text(json.dumps(record), encoding="utf-8")
 if args not in (["--help"], ["--version"]):
     settings = {}
     for index, arg in enumerate(args[:-1]):
@@ -86,7 +99,7 @@ if args not in (["--help"], ["--version"]):
     else:
         provider = settings["model_provider"]
         url = settings["model_providers." + provider + ".base_url"] + "/responses"
-    assert urlsplit(url).hostname == "127.0.0.1", url
+    assert urlsplit(url).netloc == "127.0.0.1:" + os.environ["SMOKE_PORT"], url
     request = Request(url, data=b'{"smoke": true}',
                       headers={"Content-Type": "application/json"})
     with urlopen(request, timeout=5) as response:
@@ -94,14 +107,14 @@ if args not in (["--help"], ["--version"]):
     record.update(url=url, overrides=settings,
                   session=os.environ["TOKENPAK_COMPANION_SESSION_DIR"],
                   python=os.environ["TOKENPAK_COMPANION_PYTHON"])
-Path(os.environ["SMOKE_RECORD"]).write_text(json.dumps(record), encoding="utf-8")
+    record_path.write_text(json.dumps(record), encoding="utf-8")
 print("local fake client executed")
 raise SystemExit(int(os.environ["SMOKE_EXIT"]))
 """
 
 
 class LauncherAuditGuardTests(unittest.TestCase):
-    """Exercise both audit event shapes on every platform, without spawning clients."""
+    """Exercise audit event shapes on every platform using synthetic arguments."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="audit guard café ")
@@ -110,7 +123,12 @@ class LauncherAuditGuardTests(unittest.TestCase):
         self.bin = self.root / "fake clients"
         self.blocked = self.root / "blocked.txt"
         environment = patch.dict(
-            os.environ, {"SMOKE_BIN": str(self.bin), "SMOKE_BLOCKED": str(self.blocked)}
+            os.environ,
+            {
+                "SMOKE_BIN": str(self.bin),
+                "SMOKE_BLOCKED": str(self.blocked),
+                "SMOKE_PORT": "12345",
+            },
         )
         environment.start()
         self.addCleanup(environment.stop)
@@ -139,9 +157,10 @@ class LauncherAuditGuardTests(unittest.TestCase):
             subprocess.list2cmdline([sys.executable, "-m", "tokenpak", "start"]),
         ):
             with self.subTest(command=command):
+                self.blocked.unlink(missing_ok=True)
                 with self.assertRaisesRegex(RuntimeError, "non-fixture process"):
                     self.guard("subprocess.Popen", (None, command, None, {}))
-                self.assertEqual(self.blocked.read_text(), "subprocess.Popen")
+                self.assertEqual(self.blocked.read_text().splitlines(), ["subprocess.Popen"])
 
     def test_explicit_executable_controls_admission(self):
         for client in ("claude", "codex"):
@@ -151,14 +170,15 @@ class LauncherAuditGuardTests(unittest.TestCase):
             self.guard(
                 "subprocess.Popen", (sys.executable, [str(self.bin / "claude.exe")], None, {})
             )
-        self.assertEqual(self.blocked.read_text(), "subprocess.Popen")
+        self.assertEqual(self.blocked.read_text().splitlines(), ["subprocess.Popen"])
 
-    def test_network_remains_loopback_only(self):
+    def test_network_remains_fixture_only(self):
+        self.guard("socket.getaddrinfo", ("127.0.0.1", 12345, 0, 1, 0))
         self.guard("socket.connect", (None, ("127.0.0.1", 12345)))
         self.assertFalse(self.blocked.exists())
         with self.assertRaisesRegex(RuntimeError, "external network"):
-            self.guard("socket.connect", (None, ("192.0.2.1", 443)))
-        self.assertEqual(self.blocked.read_text(), "socket.connect")
+            self.guard("socket.connect", (None, ("192.0.2.1", 12345)))
+        self.assertEqual(self.blocked.read_text().splitlines(), ["socket.connect"])
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires native Windows and an installed wheel")
@@ -187,6 +207,8 @@ class WindowsPackagedLaunchers(unittest.TestCase):
             TEMP=str(self.root),
             TMP=str(self.root),
             PATH=os.pathsep.join((str(self.bin), str(Path(sys.executable).parent))),
+            # Keep urllib from falling back to Windows registry proxy settings.
+            NO_PROXY="*",
             PYTHONUTF8="1",
             TOKENPAK_HOME=str(self.state),
             CODEX_HOME=str(self.home / ".codex"),
@@ -242,6 +264,7 @@ class WindowsPackagedLaunchers(unittest.TestCase):
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.stop_server)
+        self.env["SMOKE_PORT"] = str(self.server.server_port)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
         settings = self.home / ".claude" / "settings.json"
         settings.parent.mkdir()
@@ -254,8 +277,9 @@ class WindowsPackagedLaunchers(unittest.TestCase):
         self.thread.join(timeout=5)
         self.assertFalse(self.thread.is_alive())
 
-    def launch(self, client, args, expected=0):
+    def launch(self, client, args, expected=0, *, blocked=()):
         self.record.unlink(missing_ok=True)
+        self.blocked.unlink(missing_ok=True)
         self.requests.clear()
         result = subprocess.run(
             [sys.executable, "-I", "-X", "utf8", "-c", BOOTSTRAP, MODULES[client], *args],
@@ -266,7 +290,8 @@ class WindowsPackagedLaunchers(unittest.TestCase):
             encoding="utf-8",
             timeout=30,
         )
-        self.assertFalse(self.blocked.exists(), result.stdout + result.stderr)
+        denied = tuple(self.blocked.read_text().splitlines()) if self.blocked.exists() else ()
+        self.assertEqual(denied, blocked, result.stdout + result.stderr)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result
 
@@ -364,6 +389,26 @@ class WindowsPackagedLaunchers(unittest.TestCase):
                 self.launch(client, [PROMPT], expected=1)
                 self.assertFalse(self.record.exists())
                 self.assertEqual(self.requests, [])
+
+    def test_unhealthy_fixture_cannot_start_daemon(self):
+        self.env["TOKENPAK_PROXY_URL"] = self.base + "/unhealthy"
+        for client in MODULES:
+            with self.subTest(client=client):
+                self.launch(client, [PROMPT], expected=1, blocked=("subprocess.Popen",))
+                self.assertEqual(self.requests, [("GET", "/unhealthy/health")])
+                self.assertFalse(self.record.exists())
+
+    def test_proxy_probe_is_blocked_before_resolving_external_host_or_connecting_elsewhere(self):
+        for url, event in (
+            ("http://launcher-smoke.invalid:80", "socket.getaddrinfo"),
+            ("http://127.0.0.1:1", "socket.connect"),
+        ):
+            self.env["TOKENPAK_PROXY_URL"] = url
+            for client in MODULES:
+                with self.subTest(client=client, event=event):
+                    self.launch(client, [PROMPT], expected=1, blocked=(event, "subprocess.Popen"))
+                    self.assertEqual(self.requests, [])
+                    self.assertFalse(self.record.exists())
 
     def test_imports_are_from_installed_wheel(self):
         self.assertNotEqual(sys.prefix, sys.base_prefix, "use a disposable venv")
