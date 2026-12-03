@@ -2,11 +2,12 @@
 
 import gzip
 import json
+import re
 import shlex
 import shutil
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Thread
 
 import pytest
@@ -17,28 +18,367 @@ from scripts.ci.classify_changes import ChangedPath, classify_changes, github_ou
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/javascript-dependency-audit.yml"
 PACKAGE_DIRECTORIES = ("sdk", "packages/tokenpak-js")
+AUDIT_COMMAND = "npm audit --package-lock-only --include=dev --audit-level=high"
+DAILY_SCHEDULE = [{"cron": "23 10 * * *"}]
+# The lockfiles that `npm audit --package-lock-only` reads, as named by the
+# JavaScript surface in scripts/ci/classify_changes.py.
+NPM_LOCKFILES = frozenset({"package-lock.json", "npm-shrinkwrap.json"})
+# Every JavaScript lockfile name in scripts/release_gate/license_policy_scan.py.
+# A committed lockfile of another package manager is not covered by npm audit,
+# so it fails the matrix check until the audit can read it.
+JAVASCRIPT_LOCKFILES = NPM_LOCKFILES | {"pnpm-lock.yaml", "yarn.lock"}
+AUDIT_RUN = f"        run: {AUDIT_COMMAND}\n"
+JOB_TIMEOUT = "    timeout-minutes: 10\n"
+
+
+def _load(text):
+    return yaml.load(text, Loader=yaml.BaseLoader)
 
 
 @pytest.fixture
 def workflow():
-    return yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    return _load(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def _tracked_files(root):
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+        ).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("git ls-files needs a git checkout")
+    return {PurePosixPath(path) for path in listed.split("\0") if path}
+
+
+def _audit_step(workflow):
+    run_steps = [step for step in workflow["jobs"]["audit"]["steps"] if "run" in step]
+    assert len(run_steps) == 1, (
+        f"The audit job must have exactly one run step, the npm audit: {run_steps}"
+    )
+    return run_steps[0]
+
+
+def assert_triggers(workflow):
+    triggers = workflow.get("on")
+    assert isinstance(triggers, dict), f"Unexpected trigger configuration: {triggers!r}"
+    assert triggers.get("schedule") == DAILY_SCHEDULE, (
+        f"The audit must keep its daily schedule {DAILY_SCHEDULE}: {triggers.get('schedule')!r}"
+    )
+    assert "workflow_dispatch" in triggers, "The audit must keep manual dispatch"
+    assert set(triggers) == {"schedule", "workflow_dispatch"}, (
+        "The only triggers are the daily schedule and manual dispatch, so no push or "
+        f"pull_request path filter decides whether the audit runs: {sorted(triggers)}"
+    )
+
+
+def assert_audit_job_always_runs(workflow):
+    job = workflow["jobs"]["audit"]
+    for key in ("if", "needs"):
+        assert key not in job, f"The audit job must not set {key}, which can skip the audit"
+    assert "continue-on-error" not in job, (
+        "The audit job must not set continue-on-error, which hides audit failures"
+    )
+    assert "defaults" not in workflow, "Workflow defaults must not change the audit shell"
+    assert job["defaults"] == {"run": {"working-directory": "${{ matrix.package-directory }}"}}, (
+        f"Job defaults may only set the working directory: {job['defaults']}"
+    )
+    strategy = job["strategy"]
+    assert strategy["fail-fast"] == "false"
+    assert set(strategy["matrix"]) == {"package-directory"}, (
+        "Matrix include or exclude entries can drop or change an audited directory: "
+        f"{sorted(strategy['matrix'])}"
+    )
+    assert tuple(strategy["matrix"]["package-directory"]) == PACKAGE_DIRECTORIES, (
+        "The npm severity tests must exercise every audited directory"
+    )
+
+
+def assert_audit_step(workflow):
+    step = _audit_step(workflow)
+    assert step["run"].strip() == AUDIT_COMMAND, (
+        f"The audit step must run exactly {AUDIT_COMMAND!r} with no other shell text, "
+        f"which can hide its exit status: {step['run']!r}"
+    )
+    for key in ("if", "continue-on-error"):
+        assert key not in step, f"The audit step must not set {key}"
+    assert set(step) == {"name", "run"}, (
+        f"The audit step must not change how it runs: {sorted(set(step) - {'name', 'run'})}"
+    )
+
+
+def assert_lockfiles_covered(workflow, tracked):
+    directories = {
+        PurePosixPath(directory)
+        for directory in workflow["jobs"]["audit"]["strategy"]["matrix"]["package-directory"]
+    }
+    lockfiles = sorted(path for path in tracked if path.name in JAVASCRIPT_LOCKFILES)
+    assert lockfiles, "git ls-files found no committed JavaScript lockfile"
+    missing = [str(path) for path in lockfiles if path.parent not in directories]
+    assert not missing, f"Committed JavaScript lockfiles missing from the audit matrix: {missing}"
+    locked = {path.parent for path in lockfiles if path.name in NPM_LOCKFILES}
+    manifests = {path.parent for path in tracked if path.name == "package.json"}
+    unaudited = sorted(str(path) for path in directories - (locked & manifests))
+    assert not unaudited, (
+        f"Audit matrix directories without a committed package.json and npm lockfile: {unaudited}"
+    )
+
+
+def _assert_repository_lockfiles_covered(workflow):
+    assert_lockfiles_covered(workflow, _tracked_files(ROOT))
 
 
 def test_schedule_runs_both_lockfiles_without_javascript_changes(workflow):
     summary = classify_changes([ChangedPath("M", "README.md")])
     assert github_outputs(summary)["run_javascript_sdk"] == "false"
-    assert workflow["on"]["schedule"][0]["cron"]
-    assert "paths" not in workflow["on"]["schedule"][0]
-    job = workflow["jobs"]["audit"]
-    assert "if" not in job
-    assert "needs" not in job
-    assert job["strategy"]["fail-fast"] == "false"
-    assert tuple(job["strategy"]["matrix"]["package-directory"]) == PACKAGE_DIRECTORIES
-    assert job["defaults"]["run"]["working-directory"] == "${{ matrix.package-directory }}"
-    assert "continue-on-error" not in job
-    assert "continue-on-error" not in job["steps"][-1]
-    for directory in PACKAGE_DIRECTORIES:
-        assert (ROOT / directory / "package-lock.json").is_file()
+    assert_triggers(workflow)
+    assert_audit_job_always_runs(workflow)
+
+
+def test_audit_step_runs_the_complete_command(workflow):
+    assert_audit_step(workflow)
+
+
+def test_matrix_covers_every_committed_javascript_lockfile(workflow):
+    _assert_repository_lockfiles_covered(workflow)
+
+
+def _mutation(name, old, new, check, message):
+    return pytest.param(old, new, check, message, id=name)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "check", "message"),
+    [
+        _mutation(
+            "audit-or-true",
+            AUDIT_RUN,
+            f"        run: {AUDIT_COMMAND} || true\n",
+            assert_audit_step,
+            "must run exactly",
+        ),
+        _mutation(
+            "audit-semicolon-exit-0",
+            AUDIT_RUN,
+            f"        run: {AUDIT_COMMAND}; exit 0\n",
+            assert_audit_step,
+            "must run exactly",
+        ),
+        _mutation(
+            "audit-or-echo",
+            AUDIT_RUN,
+            f"        run: {AUDIT_COMMAND} || echo audit failed\n",
+            assert_audit_step,
+            "must run exactly",
+        ),
+        _mutation(
+            "audit-multiline-exit-0",
+            AUDIT_RUN,
+            f"        run: |\n          set +e\n          {AUDIT_COMMAND}\n          exit 0\n",
+            assert_audit_step,
+            "must run exactly",
+        ),
+        _mutation(
+            "audit-multiline-warning",
+            AUDIT_RUN,
+            f"        run: |\n          if ! {AUDIT_COMMAND}; then\n"
+            "            echo '::warning::npm audit failed'\n          fi\n",
+            assert_audit_step,
+            "must run exactly",
+        ),
+        _mutation(
+            "audit-replaced-by-echo",
+            AUDIT_RUN,
+            "        run: echo audit skipped\n",
+            assert_audit_step,
+            "must run exactly",
+        ),
+        _mutation(
+            "audit-step-removed",
+            "      - name: Audit production and development dependencies\n" + AUDIT_RUN,
+            "",
+            assert_audit_step,
+            "exactly one run step",
+        ),
+        _mutation(
+            "audit-step-continue-on-error",
+            AUDIT_RUN,
+            AUDIT_RUN + "        continue-on-error: true\n",
+            assert_audit_step,
+            "must not set continue-on-error",
+        ),
+        _mutation(
+            "audit-step-if-dispatch-only",
+            AUDIT_RUN,
+            AUDIT_RUN + "        if: github.event_name == 'workflow_dispatch'\n",
+            assert_audit_step,
+            "must not set if",
+        ),
+        _mutation(
+            "audit-step-if-false",
+            AUDIT_RUN,
+            AUDIT_RUN + "        if: ${{ false }}\n",
+            assert_audit_step,
+            "must not set if",
+        ),
+        _mutation(
+            "audit-step-shell-without-errexit",
+            AUDIT_RUN,
+            AUDIT_RUN + "        shell: bash {0}\n",
+            assert_audit_step,
+            "must not change how it runs",
+        ),
+        _mutation(
+            "job-continue-on-error",
+            JOB_TIMEOUT,
+            JOB_TIMEOUT + "    continue-on-error: true\n",
+            assert_audit_job_always_runs,
+            "must not set continue-on-error",
+        ),
+        _mutation(
+            "job-if-dispatch-only",
+            JOB_TIMEOUT,
+            JOB_TIMEOUT + "    if: github.event_name == 'workflow_dispatch'\n",
+            assert_audit_job_always_runs,
+            "must not set if",
+        ),
+        _mutation(
+            "job-default-shell-without-errexit",
+            "        working-directory: ${{ matrix.package-directory }}\n",
+            "        working-directory: ${{ matrix.package-directory }}\n        shell: bash {0}\n",
+            assert_audit_job_always_runs,
+            "may only set the working directory",
+        ),
+        _mutation(
+            "matrix-exclude",
+            "        package-directory: [sdk, packages/tokenpak-js]\n",
+            "        package-directory: [sdk, packages/tokenpak-js]\n"
+            "        exclude:\n          - package-directory: sdk\n",
+            assert_audit_job_always_runs,
+            "include or exclude",
+        ),
+        _mutation(
+            "schedule-removed",
+            "  schedule:\n    - cron: '23 10 * * *'\n",
+            "",
+            assert_triggers,
+            "daily schedule",
+        ),
+        _mutation(
+            "schedule-weekly",
+            "'23 10 * * *'",
+            "'23 10 * * 1'",
+            assert_triggers,
+            "daily schedule",
+        ),
+        _mutation(
+            "workflow-dispatch-removed",
+            "  workflow_dispatch:\n",
+            "",
+            assert_triggers,
+            "manual dispatch",
+        ),
+        _mutation(
+            "path-filtered-pull-request",
+            "  workflow_dispatch:\n",
+            "  workflow_dispatch:\n  pull_request:\n    paths: ['sdk/**']\n",
+            assert_triggers,
+            "path filter",
+        ),
+        _mutation(
+            "matrix-drops-committed-lockfile",
+            "[sdk, packages/tokenpak-js]",
+            "[sdk]",
+            _assert_repository_lockfiles_covered,
+            r"missing from the audit matrix: \['packages/tokenpak-js/package-lock.json'\]",
+        ),
+    ],
+)
+def test_contracts_reject_weakened_workflow(old, new, check, message):
+    source = WORKFLOW.read_text(encoding="utf-8")
+    assert source.count(old) == 1, f"Mutation anchor is not unique: {old!r}"
+    check(_load(source))
+    with pytest.raises(AssertionError, match=message):
+        check(_load(source.replace(old, new)))
+
+
+@pytest.fixture
+def repository(tmp_path):
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git is required to discover committed lockfiles")
+
+    def commit(*paths):
+        for path in paths:
+            target = tmp_path / path
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("{}\n", encoding="utf-8")
+        for args in (
+            ("add", "--", *paths),
+            (
+                "-c",
+                "user.name=Audit fixture",
+                "-c",
+                "user.email=audit-fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--no-verify",
+                "--message",
+                "fixture",
+            ),
+        ):
+            subprocess.run([git, "-C", str(tmp_path), *args], check=True, capture_output=True)
+
+    subprocess.run([git, "init", "--quiet", str(tmp_path)], check=True, capture_output=True)
+    commit(
+        *(
+            f"{directory}/{name}"
+            for directory in PACKAGE_DIRECTORIES
+            for name in ("package.json", "package-lock.json")
+        )
+    )
+    return tmp_path, commit
+
+
+def test_fixture_with_only_audited_lockfiles_is_covered(workflow, repository):
+    root, _commit = repository
+    assert_lockfiles_covered(workflow, _tracked_files(root))
+
+
+@pytest.mark.parametrize("lockfile", sorted(JAVASCRIPT_LOCKFILES))
+def test_new_committed_lockfile_must_join_the_matrix(workflow, repository, lockfile):
+    root, commit = repository
+    commit(f"examples/web/{lockfile}")
+    with pytest.raises(
+        AssertionError, match=f"missing from the audit matrix.*{re.escape(lockfile)}"
+    ):
+        assert_lockfiles_covered(workflow, _tracked_files(root))
+
+
+def test_untracked_and_ignored_lockfiles_do_not_drive_coverage(workflow, repository):
+    root, commit = repository
+    (root / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+    commit(".gitignore")
+    for path in ("examples/web/package-lock.json", "ignored/yarn.lock"):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("{}\n", encoding="utf-8")
+    assert_lockfiles_covered(workflow, _tracked_files(root))
+
+
+def test_matrix_directory_needs_a_committed_lockfile(workflow, repository):
+    root, _commit = repository
+    subprocess.run(
+        ["git", "-C", str(root), "rm", "--cached", "--quiet", "sdk/package-lock.json"],
+        check=True,
+        capture_output=True,
+    )
+    assert (root / "sdk/package-lock.json").is_file()
+    with pytest.raises(AssertionError, match=r"without a committed .*\['sdk'\]"):
+        assert_lockfiles_covered(workflow, _tracked_files(root))
 
 
 @pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
@@ -91,7 +431,7 @@ def test_npm_audit_severity(workflow, directory, severity, status, tmp_path):
                 return
             self.send_json({"name": "typescript", "versions": {version: {"version": version}}})
 
-    command = shlex.split(workflow["jobs"]["audit"]["steps"][-1]["run"])
+    command = shlex.split(_audit_step(workflow)["run"])
     assert command[0] == "npm"
     with ThreadingHTTPServer(("127.0.0.1", 0), Registry) as registry:
         thread = Thread(target=registry.serve_forever, daemon=True)
