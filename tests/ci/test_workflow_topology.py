@@ -116,8 +116,9 @@ def test_javascript_and_workflow_jobs_carry_the_required_commands() -> None:
     javascript = _commands(javascript_job)
     workflow = _commands(jobs["workflow_release"])
 
-    for command in ("npm ci", "npm run build", "npm test", "npm audit --omit=dev"):
+    for command in ("npm ci", "npm run build", "npm test"):
         assert command in javascript
+    assert "npm audit --include=dev --audit-level=high" in javascript.splitlines()
     matrix = javascript_job["strategy"]["matrix"]["include"]
     assert {entry["package-directory"] for entry in matrix} == {
         "sdk",
