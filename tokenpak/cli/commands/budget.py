@@ -577,7 +577,7 @@ def _calc_depletion_eta(monthly_limit: float | None, burn: dict) -> dict | None:
     eta_date = date.today() + timedelta(days=days_to_depletion)
     return {
         "days_remaining": round(days_to_depletion, 1),
-        "eta_date": eta_date.strftime("%b %-d"),
+        "eta_date": f"{eta_date:%b} {eta_date.day}",
         "eta_iso": eta_date.isoformat(),
         "remaining_usd": round(remaining, 4),
     }
