@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass
@@ -479,25 +480,39 @@ def _set_windows_recovery_acl(path: Path, sddl: str) -> None:
         kernel.LocalFree(descriptor)
 
 
-def _write_windows_recovery_record(path: Path, text: str) -> None:
-    sddl = _windows_recovery_sddl()
-    _set_windows_recovery_acl(path.parent, sddl)
-    # Protect an empty staging file before writing any metadata. Replacing the
-    # destination installs the new DACL even when the previous record had
-    # explicit grants, and each concurrent writer has its own staging file.
+def _write_recovery_record(path: Path, text: str) -> None:
+    sddl = None
+    if os.name == "nt":
+        sddl = _windows_recovery_sddl()
+        _set_windows_recovery_acl(path.parent, sddl)
+    # Stage each write in a private file and replace the record after closing it.
     record = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
     staged_path = Path(record.name)
     try:
         with record:
-            _set_windows_recovery_acl(staged_path, sddl)
+            if sddl is not None:
+                _set_windows_recovery_acl(staged_path, sddl)
             record.write(text)
         staged_path.replace(path)
     finally:
         staged_path.unlink(missing_ok=True)
 
 
+_RECOVERY_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_WINDOWS_RECOVERY_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", re.IGNORECASE)
+
+
+def _valid_recovery_request_id(request_id: str) -> bool:
+    return (
+        isinstance(request_id, str)
+        and request_id not in {".", ".."}
+        and _RECOVERY_REQUEST_ID.fullmatch(request_id) is not None
+        and _WINDOWS_RECOVERY_DEVICE.fullmatch(request_id.partition(".")[0]) is None
+    )
+
+
 def _recovery_dir() -> Path:
-    path = Path(
+    return Path(
         os.path.expanduser(
             os.environ.get(
                 "TOKENPAK_UPSTREAM_RECOVERY_DIR",
@@ -505,14 +520,16 @@ def _recovery_dir() -> Path:
             )
         )
     )
+
+
+def _prepare_recovery_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
-        return path
+        return
     try:
         os.chmod(path, 0o700)
     except OSError:
         pass
-    return path
 
 
 def persist_failed_request_metadata(
@@ -528,7 +545,18 @@ def persist_failed_request_metadata(
     error_type: str,
     error_message: str,
 ) -> Optional[Path]:
-    """Persist redacted metadata for a later explicit drain/continue command."""
+    """Persist redacted metadata when the request ID can name a recovery record."""
+
+    if not _valid_recovery_request_id(request_id):
+        return None
+
+    try:
+        recovery_dir = _recovery_dir()
+        path = recovery_dir / f"{request_id}.json"
+        if path.resolve().parent != recovery_dir.resolve():
+            return None
+    except (OSError, RuntimeError):
+        return None
 
     try:
         body_bytes = body or b""
@@ -551,21 +579,9 @@ def persist_failed_request_metadata(
         }
         if os.environ.get("TOKENPAK_RETRY_PERSIST_BODY", "0") == "1":
             payload["body_utf8"] = body_bytes.decode("utf-8", errors="replace")
-        filename = f"{request_id}.json"
-        if os.name == "nt" and any(separator in filename for separator in ("/", "\\", ":")):
-            # A request ID can come from a header. It must not select another
-            # directory for an ACL update or address an alternate data stream.
-            return None
-        path = _recovery_dir() / filename
         text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-        if os.name == "nt":
-            _write_windows_recovery_record(path, text)
-            return path
-        path.write_text(text)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        _prepare_recovery_dir(recovery_dir)
+        _write_recovery_record(path, text)
         return path
     except OSError:
         return None
