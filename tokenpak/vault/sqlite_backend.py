@@ -171,12 +171,12 @@ class SQLiteRetrievalBackend:
 
         # Import count_tokens lazily to avoid circular imports
         try:
-            from tokenpak.telemetry.tokens import count_tokens as _count_tokens
+            from tokenpak.core.tokens import count_tokens as _count_tokens
 
             count_tokens_fn = _count_tokens
         except ImportError:
 
-            def count_tokens_fn(t: str) -> int:  # type: ignore[misc]  # heuristic fallback redefines count_tokens_fn with a simpler signature when the telemetry tokens import fails
+            def count_tokens_fn(t: str) -> int:  # type: ignore[misc]  # heuristic fallback redefines count_tokens_fn with a simpler signature when the core tokens import fails
                 return max(1, len(t) // 4)
 
         injection_parts: List[str] = []
