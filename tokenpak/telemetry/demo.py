@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import random
+import stat
+import tempfile
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Optional
 
+from . import _proxy_stats
 from .proxy_collector import TelemetryCollector as ProxyCollector
+
+_DEMO_MARKER = "is_demo"
 
 
 def run_demo(request_id: Optional[str] = None) -> str:
@@ -47,12 +54,12 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
     """Generate realistic demo telemetry events for dashboard population.
 
     Writes `count` compression events spread across `hours` time window to
-    ~/.tokenpak/compression_events.jsonl with:
+    the compression events log with:
     - Time distribution favoring business hours (9-17)
     - Multiple models (haiku, sonnet, gpt-4, gpt-3.5, opus)
     - ~70% cache hit rate
     - Realistic token counts and latencies
-    - Demo marker in payload
+    - A top-level demo marker
 
     Uses the real telemetry storage backend (CompressionStats JSONL format).
 
@@ -64,23 +71,25 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
         Dict with:
         - events: number of events written
         - cache_hit_rate: calculated hit rate (float 0-1)
-        - total_events: total now in the file (including demo)
+        - total_events: nonblank records retained in the active log and backup
+        - demo_events: demo records retained in the active log and backup
         - cache_read_total: total cache-read tokens across demo set
     """
     from datetime import timezone
 
-    from tokenpak.telemetry._proxy_stats import get_compression_stats
-
     models = ["claude-haiku-3-5", "claude-sonnet-4", "gpt-4", "gpt-3.5-turbo", "claude-opus-4"]
 
-    stats = get_compression_stats()
+    log_path = _proxy_stats.default_log_path()
+    backup = log_path.with_suffix(".jsonl.1")
+    if count > 0:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
     cache_hits = 0
     total_cache_read = 0
 
     now = datetime.now(tz=timezone.utc)
     start_time = now - timedelta(hours=hours)
 
-    for i in range(count):
+    for _ in range(count):
         # Spread requests across the time window, favoring business hours (9-17)
         # Total seconds in the window
         total_seconds = hours * 3600
@@ -127,8 +136,6 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
         output_tokens = random.randint(100, 2000)
         latency_ms = random.randint(500, 5000)
 
-        # Write using the real stats backend
-        # This appends to ~/.tokenpak/compression_events.jsonl
         event_dict = {
             "ts": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "model": model,
@@ -137,97 +144,109 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
             "ratio": round(compression_ratio, 4),
             "latency_ms": int(latency_ms),
             "status": "ok",
-            "is_demo": True,  # Mark as demo data
+            _DEMO_MARKER: True,
             "cache_read": cache_read,
             "input_tokens_sent": input_tokens_sent,
         }
 
-        # Write directly to JSONL file
-
-        from tokenpak.telemetry._proxy_stats import default_log_path
-
-        # The same sink the proxy writes and the dashboard reads. Hardcoding
-        # the legacy home here meant demo data landed where nothing looked.
-        log_path = default_log_path()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-
+        # Match the shutdown writer: rotate at the limit before appending,
+        # keeping one backup. An append may take the active file over the limit.
+        try:
+            size = log_path.stat().st_size
+        except FileNotFoundError:
+            size = 0
+        if size >= _proxy_stats.MAX_LOG_BYTES:
+            log_path.replace(backup)
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(event_dict) + "\n")
 
     cache_hit_rate = cache_hits / count if count > 0 else 0
-
-    # Count total events in file
-    total_events = 0
-    from tokenpak.telemetry._proxy_stats import default_log_path
-
-    log_path = default_log_path()
-    if log_path.exists():
-        with log_path.open("r", encoding="utf-8") as fh:
-            total_events = sum(1 for _ in fh if _.strip())
+    total_events = demo_events = 0
+    for path in (log_path, backup):
+        try:
+            with path.open("rb") as fh:
+                for line in fh:
+                    total_events += bool(line.strip())
+                    demo_events += _is_demo_record(line)
+        except FileNotFoundError:
+            continue
 
     return {
         "events": count,
         "cache_hit_rate": cache_hit_rate,
         "total_events": total_events,
+        "demo_events": demo_events,
         "cache_read_total": total_cache_read,
     }
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON object keys")
+    return obj
+
+
+def _reject_constant(constant: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {constant}")
+
+
+def _is_demo_record(line: bytes) -> bool:
+    try:
+        record = json.loads(
+            line.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+        )
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and record.get(_DEMO_MARKER) is True
+
+
+def _clear_demo_log(path: Path) -> tuple[int, int]:
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        return 0, 0
+    kept = []
+    deleted = remaining = 0
+    with stream:
+        original = os.fstat(stream.fileno())
+        for line in stream:
+            if _is_demo_record(line):
+                deleted += 1
+            else:
+                kept.append(line)
+                remaining += bool(line.strip())
+
+    if deleted:
+        # Stage the replacement beside the original so a write failure leaves
+        # the original intact. Keep opaque records and line endings verbatim.
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+            replacement = Path(staged.name)
+            try:
+                staged.writelines(kept)
+                staged.close()
+                replacement.chmod(stat.S_IMODE(original.st_mode))
+                current = path.stat()
+                if (
+                    not os.path.samestat(current, original)
+                    or current.st_size != original.st_size
+                    or current.st_mtime_ns != original.st_mtime_ns
+                ):
+                    raise OSError(f"Compression log changed during demo cleanup: {path}")
+                replacement.replace(path)
+            finally:
+                replacement.unlink(missing_ok=True)
+    return deleted, remaining
+
+
 def clear_demo_data() -> dict[str, Any]:
-    """Remove all demo data from telemetry storage.
-
-    Reads ~/.tokenpak/compression_events.jsonl, filters out records with
-    is_demo=true, and rewrites the file with only non-demo records.
-
-    Returns:
-        Dict with deletion counts:
-        - deleted_events: number of demo events deleted
-        - remaining_events: number of non-demo events kept
-    """
-    from tokenpak.telemetry._proxy_stats import default_log_path
-
-    log_path = default_log_path()
-
-    if not log_path.exists():
-        return {
-            "deleted_events": 0,
-            "remaining_events": 0,
-        }
-
-    # Read all events
-    all_events = []
-    deleted_count = 0
-
-    try:
-        with log_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                    if event.get("is_demo"):
-                        deleted_count += 1
-                    else:
-                        all_events.append(event)
-                except json.JSONDecodeError:
-                    # Keep malformed lines as-is
-                    all_events.append(line)
-    except Exception:
-        pass  # File may not exist or be readable yet
-
-    # Write back only non-demo events
-    try:
-        with log_path.open("w", encoding="utf-8") as fh:
-            for event in all_events:
-                if isinstance(event, dict):
-                    fh.write(json.dumps(event) + "\n")
-                else:
-                    fh.write(event + "\n")
-    except Exception:
-        pass
-
-    return {
-        "deleted_events": deleted_count,
-        "remaining_events": len(all_events),
-    }
+    """Remove explicitly marked demo events from the active log and its backup."""
+    log_path = _proxy_stats.default_log_path()
+    deleted = remaining = 0
+    for path in (log_path, log_path.with_suffix(".jsonl.1")):
+        file_deleted, file_remaining = _clear_demo_log(path)
+        deleted += file_deleted
+        remaining += file_remaining
+    return {"deleted_events": deleted, "remaining_events": remaining}
