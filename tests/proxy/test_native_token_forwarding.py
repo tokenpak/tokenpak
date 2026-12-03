@@ -481,24 +481,37 @@ def test_native_no_tools_shape_cannot_expand_the_token_cap(domain):
     assert domain[3] == []
 
 
-def test_repeated_local_native_refusals_do_not_mark_provider_unhealthy(domain):
+@pytest.mark.parametrize("stream", [False, True])
+def test_repeated_local_native_refusals_do_not_mark_provider_unhealthy(domain, stream):
     from .spend_guard.native_text_fixtures import BETA, native_text_body
 
-    body = native_text_body(max_tokens=16)
+    body = native_text_body(max_tokens=16, stream=stream)
     body["context_management"] = None
     native_headers = {"anthropic-beta": BETA, "X-Claude-Code-Session-Id": "session-a"}
     registry = breaker_module.get_circuit_breaker_registry()
-    for _ in range(6):
+    for refusal_count in range(1, 7):
         status, raw = send(domain, body=body, url=URL + "?beta=true", headers=native_headers)
-        assert status == 402
-        assert json.loads(raw)["error"]["failure_kind"] == "spend_guard_internal_error"
+        payload = json.loads(raw)
+        assert status == 402, payload
+        assert "failure_kind" in payload["error"], payload
+        assert payload["error"]["failure_kind"] == "spend_guard_internal_error", payload
         assert domain[3] == []
         health = registry.all_statuses()["anthropic"]
         assert health["total_failures"] == 0 and health["state"] == "closed"
+        # Read immediately: a client-visible refusal must already have released
+        # its unsent reservation and finished its coverage audit record.
+        with sqlite3.connect(domain[1]) as conn:
+            assert conn.execute(
+                "SELECT status, COUNT(*) FROM budget_reservations GROUP BY status"
+            ).fetchall() == [("released", refusal_count)]
+            assert conn.execute(
+                "SELECT state, attempts, ended_at IS NOT NULL, COUNT(*) "
+                "FROM budget_guard_coverage GROUP BY state, attempts, ended_at IS NOT NULL"
+            ).fetchall() == [("unsent", 0, 1, refusal_count)]
     assert (
         send(
             domain,
-            body=native_text_body(max_tokens=16),
+            body=native_text_body(max_tokens=16, stream=stream),
             url=URL + "?beta=true",
             headers=native_headers,
         )[0]
@@ -508,7 +521,11 @@ def test_repeated_local_native_refusals_do_not_mark_provider_unhealthy(domain):
     assert settled(domain)[2]["token_coverage_complete"]
 
 
-def test_local_refusal_settles_its_holds_before_the_client_can_read_it(domain, monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("cleanup", ["release_unsent", "finish_request"])
+def test_local_refusal_settles_its_holds_before_the_client_can_read_it(
+    domain, monkeypatch, stream, cleanup
+):
     # A refusal is the request's final answer. If a client could read it before
     # the request released its unsent reservation and half-open probe, an
     # immediate retry could be refused by the hold it was just refused for (a
@@ -522,24 +539,24 @@ def test_local_refusal_settles_its_holds_before_the_client_can_read_it(domain, m
     )
     monkeypatch.setattr(breaker_module, "_registry", registry)
     registry.record_failure("anthropic")  # Synthetic health setup; no provider request.
-    release_started, may_finish = threading.Event(), threading.Event()
-    original_release = ReservationStore.release_unsent
+    cleanup_started, may_finish = threading.Event(), threading.Event()
+    original_cleanup = getattr(ReservationStore, cleanup)
 
-    def held_release(store, ref):
-        release_started.set()
+    def held_cleanup(store, ref):
+        cleanup_started.set()
         assert may_finish.wait(10)
-        return original_release(store, ref)
+        return original_cleanup(store, ref)
 
-    monkeypatch.setattr(ReservationStore, "release_unsent", held_release)
-    body = native_text_body(max_tokens=16)
+    monkeypatch.setattr(ReservationStore, cleanup, held_cleanup)
+    body = native_text_body(max_tokens=16, stream=stream)
     body["context_management"] = None
     headers = {"anthropic-beta": BETA, "X-Claude-Code-Session-Id": "session-a"}
     with ThreadPoolExecutor(max_workers=1) as pool:
         refused = pool.submit(send, domain, body=body, url=URL + "?beta=true", headers=headers)
         try:
-            assert release_started.wait(8)
+            assert cleanup_started.wait(8)
             with pytest.raises(FutureTimeoutError):
-                refused.result(timeout=0.3)  # The release is pending, so no refusal is readable.
+                refused.result(timeout=0.3)  # Cleanup is pending, so no refusal is readable.
         finally:
             may_finish.set()
         status, raw = refused.result(timeout=8)
@@ -547,6 +564,9 @@ def test_local_refusal_settles_its_holds_before_the_client_can_read_it(domain, m
     assert json.loads(raw)["error"]["failure_kind"] == "spend_guard_internal_error"
     assert domain[3] == []
     with sqlite3.connect(domain[1]) as conn:
+        assert conn.execute(
+            "SELECT state, attempts, ended_at IS NOT NULL FROM budget_guard_coverage"
+        ).fetchall() == [("unsent", 0, 1)]
         assert (
             conn.execute(
                 "SELECT COUNT(*) FROM budget_reservations WHERE status='active'"

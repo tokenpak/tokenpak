@@ -1082,7 +1082,7 @@ def run_doctor(
     db_path = _resolved_db if _resolved_db is not None else (tokenpak_dir / "monitor.db")
     if db_path.exists():
         try:
-            conn = sqlite3.connect(str(db_path))
+            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) FROM requests")
             row_count = cur.fetchone()[0]
@@ -1110,7 +1110,7 @@ def run_doctor(
     # === Check 3: DB schema version =============================================
     if db_path.exists():
         try:
-            conn = sqlite3.connect(str(db_path))
+            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"
@@ -1137,10 +1137,13 @@ def run_doctor(
                         "DB schema version   schema_version table empty",
                     )
             else:
+                # Monitor initializes tables directly; version metadata comes
+                # from an optional migration module. Its absence cannot date
+                # the database, even when requests have already been recorded.
                 _record(
                     "db_schema_version",
                     "warn",
-                    "DB schema version   no schema_version table (legacy DB)",
+                    "DB schema version   not recorded (no schema_version table)",
                 )
             conn.close()
         except Exception as exc:
@@ -1153,7 +1156,7 @@ def run_doctor(
     # === Check 4: Budget controller row count ===================================
     if db_path.exists():
         try:
-            conn = sqlite3.connect(str(db_path))
+            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='budget_alerts'"
@@ -1183,7 +1186,7 @@ def run_doctor(
                 _record(
                     "budget_controller",
                     "warn",
-                    "Budget controller   budget_alerts table not found (legacy DB)",
+                    "Budget controller   alert history unavailable (no budget_alerts table)",
                 )
             conn.close()
         except Exception as exc:
@@ -1372,7 +1375,7 @@ def run_doctor(
     # === Check 8: Recent error rate from last 100 requests ======================
     if db_path.exists():
         try:
-            conn = sqlite3.connect(str(db_path))
+            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT COUNT(*) FROM (  SELECT id FROM requests ORDER BY id DESC LIMIT 100)"
@@ -1433,7 +1436,7 @@ def run_doctor(
     # === Check 9: Token savings summary from last 100 requests ==================
     if db_path.exists():
         try:
-            conn = sqlite3.connect(str(db_path))
+            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT "
