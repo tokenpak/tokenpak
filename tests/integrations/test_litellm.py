@@ -9,6 +9,7 @@ offline stand-in wherever litellm itself would be called.
 # It imports litellm lazily, so this suite needs neither litellm nor provider
 # credentials. It is imported directly below: a moved or broken module must
 # fail collection instead of skipping the whole file.
+import builtins
 import sys
 from types import SimpleNamespace
 
@@ -272,28 +273,58 @@ class TestProxyHandler:
         assert "error" in result
         assert result["error"]["status"] == 400
 
-    def test_process_compiles_when_litellm_absent(self, monkeypatch):
-        """If litellm not installed, should return 500."""
+    def test_missing_litellm_returns_install_hint(self, monkeypatch):
         import asyncio
 
-        # Hide litellm; monkeypatch restores sys.modules even if an assert fails.
+        from tokenpak.sdk.integrations.litellm import ProxyHandler
+
         monkeypatch.setitem(sys.modules, "litellm", None)
+        result = asyncio.run(ProxyHandler().handle({"tokenpak": {"blocks": []}}))
 
-        from tokenpak.sdk.integrations.litellm.proxy import ProxyHandler
+        assert result == {
+            "error": {
+                "status": 500,
+                "message": "litellm is not installed. Run: pip install tokenpak[integrations-litellm]",
+            }
+        }
 
-        handler = ProxyHandler()
+    @pytest.mark.parametrize(
+        ("error_type", "missing_name"),
+        [
+            (ImportError, None),
+            (ModuleNotFoundError, "litellm.internal"),
+            (ModuleNotFoundError, "transitive_dependency"),
+        ],
+        ids=["import-error", "nested-module", "transitive-dependency"],
+    )
+    def test_litellm_import_failure_returns_safe_error(
+        self, monkeypatch, caplog, error_type, missing_name
+    ):
+        import asyncio
 
-        async def run():
-            return await handler._process(
-                {
-                    "model": "gpt-4",
-                    "tokenpak": {"version": "1.0", "blocks": []},
-                }
-            )
+        from tokenpak.sdk.integrations.litellm import ProxyHandler
 
-        result = asyncio.run(run())
-        assert "error" in result
-        assert result["error"]["status"] == 500
+        original_import = builtins.__import__
+        private_path = "/private/example/litellm.py"
+        private_value = "private-import-detail"
+
+        def failing_import(name, *args, **kwargs):
+            if name == "litellm":
+                raise error_type(private_value, name=missing_name, path=private_path)
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", failing_import)
+        result = asyncio.run(ProxyHandler().handle({"tokenpak": {"blocks": []}}))
+
+        assert result == {
+            "error": {"status": 500, "message": "LiteLLM is installed but failed to import."}
+        }
+        assert f"LiteLLM import failed ({error_type.__name__})" in caplog.messages
+        assert private_value not in caplog.text
+        assert private_path not in caplog.text
+        if missing_name:
+            assert missing_name not in caplog.text
+        assert all(record.exc_info is None for record in caplog.records)
 
     def test_process_forwards_compiled_messages_to_litellm(self, monkeypatch):
         """With an offline stand-in for litellm, the compiled pack is forwarded
