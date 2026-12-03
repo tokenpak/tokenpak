@@ -388,7 +388,12 @@ class WindowsPackagedLaunchers(unittest.TestCase):
         self.env["TOKENPAK_PROXY_URL"] = "http://127.0.0.1:invalid"
         for client in MODULES:
             with self.subTest(client=client):
-                self.launch(client, [PROMPT], expected=1)
+                result = self.launch(client, [PROMPT], expected=1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(
+                    result.stderr.splitlines(),
+                    ["tokenpak: Port could not be cast to integer value as 'invalid'"],
+                )
                 self.assertFalse(self.record.exists())
                 self.assertEqual(self.requests, [])
 
