@@ -127,19 +127,27 @@ def test_store_posix_owner_and_modes(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("no_follow_available", [True, False])
-def test_store_rejects_symlink(tmp_path, monkeypatch, no_follow_available):
+@pytest.mark.parametrize("target_exists", [True, False], ids=["existing", "dangling"])
+def test_store_rejects_symlink(tmp_path, monkeypatch, no_follow_available, target_exists):
     target = tmp_path / "target.db"
-    target.write_bytes(b"unchanged")
+    original_bytes = b"unchanged"
+    if target_exists:
+        target.write_bytes(original_bytes)
     path = tmp_path / "store.db"
     try:
-        path.symlink_to(target)
+        path.symlink_to(target, target_is_directory=False)
     except OSError as exc:
-        pytest.skip(f"symlink creation unavailable: {exc}")
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows file symlink creation requires privilege (WinError 1314)")
+        raise
     if not no_follow_available:
         monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
     with pytest.raises(ReservationUnavailable, match="owned regular file"):
         _private_connection(path, write=True, create=True)
-    assert target.read_bytes() == b"unchanged"
+    if target_exists:
+        assert target.read_bytes() == original_bytes
+    else:
+        assert not target.exists()
 
 
 @pytest.mark.parametrize(

@@ -25,4 +25,4 @@ files:
   risk-selected-ci.yml: 99ece03faa720e6453fc62195f5eb1ee3245960f5c4bb1d95466b98bdcfdbf56
   secret-scan.yml: 27e18d447e55e645f75c990034c3a5d4385249000bf2225112eb49e0755158f8
   trust-conformance.yml: 020200c06172ff51a7bcc42eb3e3b373d2cfecc6c8a7d8ceaaddb1c3ba7489f7
-  windows-launcher-smoke.yml: 0f6f7338112951072da8d402f04c6c7085313403e60f9dd50070b6c36e17091f
+  windows-launcher-smoke.yml: 5622b079efc0707189dff87f205fcd5b5b1d45131789b5ae0c51f60081996c85
