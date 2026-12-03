@@ -8,11 +8,208 @@ Covers P-PATHS-01a (resolver + fail-loud subdir enum) and P-PATHS-01b
 from __future__ import annotations
 
 import os
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from tokenpak import _paths
+
+
+@pytest.fixture
+def monitor_path(tmp_path, monkeypatch):
+    scoped = tmp_path / "scoped # % café"
+    scoped.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(scoped))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    return scoped / "monitor.db"
+
+
+def _wal_files(db):
+    return [db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")]
+
+
+def _file_contents(paths):
+    return [path.read_bytes() if path.exists() else None for path in paths]
+
+
+def _seed_monitor_writer(writer):
+    assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    writer.execute("CREATE TABLE requests (id INTEGER PRIMARY KEY, payload BLOB)")
+    writer.execute("INSERT INTO requests (id) VALUES (1)")
+    writer.commit()
+    assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    writer.execute("INSERT INTO requests (id) VALUES (2)")
+    writer.commit()
+
+
+@pytest.mark.parametrize("shm_present", [True, False], ids=["with-shm", "without-shm"])
+@pytest.mark.parametrize("resolve", ["read", "write", "diagnostics"])
+def test_monitor_resolver_preserves_offline_wal(tmp_path, monitor_path, shm_present, resolve):
+    # The writer only ever opens the donor. Its private copy becomes a fixture
+    # with committed WAL frames and no process holding any of its SQLite locks.
+    donor = tmp_path / "donor.db"
+    with closing(sqlite3.connect(donor)) as writer:
+        _seed_monitor_writer(writer)
+        db_bytes, wal_bytes, shm_bytes = _file_contents(_wal_files(donor))
+    assert wal_bytes and shm_bytes
+    main_only = tmp_path / "main-only.db"
+    main_only.write_bytes(db_bytes)
+    with closing(sqlite3.connect(main_only)) as conn:
+        assert conn.execute("SELECT id FROM requests").fetchall() == [(1,)]
+
+    source_files = _wal_files(monitor_path)
+    for path, contents in zip(
+        source_files, (db_bytes, wal_bytes, shm_bytes if shm_present else None)
+    ):
+        if contents is not None:
+            path.write_bytes(contents)
+    before = _file_contents(source_files)
+    if resolve == "diagnostics":
+        entries = _paths.monitor_db_candidates()
+        assert entries == [
+            {"path": str(monitor_path), "exists": True, "valid": True, "rows": 2, "selected": True}
+        ]
+    else:
+        assert _paths.monitor_db(mode=resolve) == monitor_path
+    assert _file_contents(source_files) == before
+
+
+def test_monitor_resolver_reads_live_wal_and_writer_continues(monitor_path):
+    with closing(sqlite3.connect(monitor_path)) as writer:
+        _seed_monitor_writer(writer)
+        wal = _wal_files(monitor_path)[1]
+        committed_size = wal.stat().st_size
+        writer.execute("PRAGMA cache_size=1")
+        writer.execute("INSERT INTO requests VALUES (3, zeroblob(65536))")
+        assert wal.stat().st_size > committed_size
+        assert _paths.monitor_db(mode="read") == monitor_path
+        assert _paths.monitor_db_candidates()[0]["rows"] == 2
+        writer.commit()
+        assert _paths.monitor_db_candidates()[0]["rows"] == 3
+        assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        writer.execute("INSERT INTO requests (id) VALUES (4)")
+        writer.commit()
+        assert _paths.monitor_db_candidates()[0]["rows"] == 4
+
+
+def test_monitor_resolver_finds_schema_committed_only_in_wal(tmp_path, monitor_path):
+    donor = tmp_path / "schema-donor.db"
+    with closing(sqlite3.connect(donor)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE requests (id INTEGER PRIMARY KEY)")
+        writer.execute("INSERT INTO requests VALUES (1)")
+        writer.commit()
+        db_bytes, wal_bytes, _ = _file_contents(_wal_files(donor))
+    main, wal, shm = _wal_files(monitor_path)
+    main.write_bytes(db_bytes)
+    wal.write_bytes(wal_bytes)
+    assert _paths.monitor_db() == monitor_path
+    assert _paths.monitor_db_candidates()[0]["rows"] == 1
+    assert _file_contents((main, wal, shm)) == [db_bytes, wal_bytes, None]
+
+
+def test_monitor_wal_staging_retries_after_checkpoint(tmp_path, monitor_path, monkeypatch):
+    donor = tmp_path / "checkpoint-donor.db"
+    with closing(sqlite3.connect(donor)) as writer:
+        _seed_monitor_writer(writer)
+        db_bytes, wal_bytes, _ = _file_contents(_wal_files(donor))
+    main, wal, _ = _wal_files(monitor_path)
+    main.write_bytes(db_bytes)
+    wal.write_bytes(wal_bytes)
+    copyfile = _paths.shutil.copyfile
+    post_checkpoint = None
+
+    def checkpoint_after_main_copy(source, target):
+        nonlocal post_checkpoint
+        result = copyfile(source, target)
+        if source == main and post_checkpoint is None:
+            with closing(sqlite3.connect(main)) as conn:
+                assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+            post_checkpoint = _file_contents(_wal_files(monitor_path))
+        return result
+
+    monkeypatch.setattr(_paths.shutil, "copyfile", checkpoint_after_main_copy)
+    snapshot = tmp_path / "snapshot.db"
+    _paths._stage_monitor_files(main, snapshot)
+    assert post_checkpoint is not None and post_checkpoint[1:] == [None, None]
+    assert _file_contents(_wal_files(snapshot)) == post_checkpoint
+    with closing(sqlite3.connect(snapshot)) as conn:
+        assert conn.execute("SELECT id FROM requests ORDER BY id").fetchall() == [(1,), (2,)]
+    assert _file_contents(_wal_files(monitor_path)) == post_checkpoint
+
+
+def test_monitor_resolver_recovers_hot_rollback_journal_privately(monitor_path):
+    # Force SQLite to spill an uncommitted change into the database, then
+    # exit without closing the connection so the rollback journal is hot.
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import os, sqlite3, sys; "
+            "db = sqlite3.connect(sys.argv[1]); "
+            "db.execute('CREATE TABLE requests (value BLOB)'); "
+            "db.execute('INSERT INTO requests VALUES (zeroblob(16384))'); db.commit(); "
+            "db.execute('PRAGMA cache_size=1'); "
+            "db.execute('UPDATE requests SET value=randomblob(16384)'); "
+            "db.execute('INSERT INTO requests VALUES (zeroblob(16384))'); "
+            "os._exit(0)",
+            str(monitor_path),
+        ],
+        check=True,
+    )
+    journal = monitor_path.with_name(monitor_path.name + "-journal")
+    assert journal.read_bytes()[:8] == bytes.fromhex("d9 d5 05 f9 20 a1 63 d7")
+    files = _wal_files(monitor_path) + [journal]
+    before = _file_contents(files)
+    assert _paths.monitor_db() == monitor_path
+    assert _paths.monitor_db_candidates()[0]["rows"] == 1
+    assert _file_contents(files) == before
+
+
+@pytest.mark.parametrize("invalid_kind", ["missing", "short", "non-sqlite", "wrong-schema"])
+def test_monitor_resolver_skips_invalid_override(monitor_path, monkeypatch, invalid_kind):
+    override = monitor_path.with_name("override.db")
+    monkeypatch.setenv("TOKENPAK_DB", str(override))
+    if invalid_kind == "short":
+        override.write_bytes(b"short")
+    elif invalid_kind == "non-sqlite":
+        override.write_bytes(b"x" * 120)
+    elif invalid_kind == "wrong-schema":
+        with closing(sqlite3.connect(override)) as conn:
+            conn.execute("CREATE TABLE other (id INTEGER)")
+    with closing(sqlite3.connect(monitor_path)) as conn:
+        conn.execute("CREATE TABLE requests (id INTEGER)")
+        conn.execute("INSERT INTO requests VALUES (1)")
+        conn.commit()
+
+    files = _wal_files(override) + _wal_files(monitor_path)
+    before = _file_contents(files)
+    assert _paths.monitor_db() == monitor_path
+    assert _paths.monitor_db("write") == monitor_path
+    rejected, selected = _paths.monitor_db_candidates()
+    assert rejected == {
+        "path": str(override),
+        "exists": invalid_kind != "missing",
+        "valid": False,
+        "rows": 0,
+        "selected": False,
+    }
+    assert selected == {
+        "path": str(monitor_path),
+        "exists": True,
+        "valid": True,
+        "rows": 1,
+        "selected": True,
+    }
+    assert _file_contents(files) == before
 
 
 @pytest.fixture
