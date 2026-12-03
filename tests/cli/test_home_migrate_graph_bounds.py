@@ -5,9 +5,10 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tokenpak.cli.commands import home_migrate
-from tokenpak.cli.commands.doctor import run_doctor
+from tokenpak.cli.commands.doctor import run_doctor, run_fleet_doctor
 from tokenpak.cli.commands.home_cmd import cmd_home_migrate
 
 
@@ -48,6 +49,8 @@ def test_serialization_charges_for_scalar_output(monkeypatch):
 @pytest.fixture
 def configs(tmp_path, monkeypatch):
     monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    monkeypatch.delenv("TOKENPAK_VAULT_CONFIG", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(home_migrate, "busy_reasons", lambda *args, **kwargs: [])
     legacy = tmp_path / ".tokenpak" / "config.yaml"
@@ -103,3 +106,63 @@ def test_normal_recursive_alias_can_be_added(configs, capsys):
     loop = home_migrate._load_mapping(canonical)["loop"]
     assert loop["self"] is loop
     assert legacy.read_bytes() == original
+    run_doctor(output_json=True)
+    checks = {row["check"]: row for row in json.loads(capsys.readouterr().out)["checks"]}
+    assert checks["config_file"]["status"] == "pass"
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_doctor_refuses_active_yaml_without_resetting_it(configs, monkeypatch, capsys, override):
+    legacy, canonical = configs
+    active = legacy if override else canonical
+    if override:
+        monkeypatch.setenv("TOKENPAK_CONFIG", str(active))
+    original = b"service: {nested: {enabled: true}}\n"
+    active.write_bytes(original)
+    other = canonical if override else legacy
+    other.write_bytes(b"enabled: false\n")
+    monkeypatch.setattr(home_migrate, "_YAML_GRAPH_DEPTH", 3)
+
+    ordinary_yaml_loads = []
+    original_load = yaml.safe_load
+
+    def track_load(stream):
+        ordinary_yaml_loads.append(stream)
+        return original_load(stream)
+
+    monkeypatch.setattr(yaml, "safe_load", track_load)
+    assert run_doctor(output_json=True, fix=True, claude_code=True) == 2
+    checks = {row["check"]: row for row in json.loads(capsys.readouterr().out)["checks"]}
+    assert checks["config_file"]["status"] == "fail"
+    assert str(active) in checks["config_file"]["message"]
+    assert "YAML graph exceeds migration limits" in checks["config_file"]["detail"]
+    assert checks["custom_providers"]["status"] == "warn"
+    assert checks["failover_config"]["status"] == ("pass" if override else "warn")
+    assert checks["spend_guard"]["status"] == "warn"
+    assert "migration limits" in checks["spend_guard"]["detail"]
+    assert checks["claude_code_config"]["status"] == "warn"
+    assert not ordinary_yaml_loads
+    assert active.read_bytes() == original
+    assert other.read_bytes() == b"enabled: false\n"
+    assert not active.with_suffix(".yaml.backup").exists()
+
+
+def test_doctor_bounds_auxiliary_yaml_reads(configs, monkeypatch, capsys):
+    _, canonical = configs
+    canonical.write_bytes(b"enabled: true\n")
+    vault = canonical.with_name("vault.yaml")
+    fleet = canonical.with_name("fleet.yaml")
+    vault.write_bytes(b"paths: [{path: /tmp, schedule: daily}]\n")
+    fleet.write_bytes(b"agents: [{name: agent, host: localhost, user: operator}]\n")
+    originals = {path: path.read_bytes() for path in (canonical, vault, fleet)}
+    monkeypatch.setattr(home_migrate, "_YAML_GRAPH_DEPTH", 3)
+
+    run_doctor(output_json=True)
+    checks = {row["check"]: row for row in json.loads(capsys.readouterr().out)["checks"]}
+    assert checks["config_file"]["status"] == "pass"
+    assert checks["vault_paths_staleness"]["status"] == "warn"
+    assert "migration limits" in checks["vault_paths_staleness"]["detail"]
+    assert run_fleet_doctor() == 2
+    assert "migration limits" in capsys.readouterr().out
+    for path, original in originals.items():
+        assert path.read_bytes() == original
