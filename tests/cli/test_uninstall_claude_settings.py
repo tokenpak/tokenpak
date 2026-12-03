@@ -118,3 +118,48 @@ def test_failed_uninstall_write_preserves_live_settings(settings_path, monkeypat
     assert uninstall.run_uninstall(soft=True, output_json=True) == 1
     assert settings_path.read_bytes() == before
     assert list(settings_path.parent.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize("content", [b'{"env": {"ANTHROPIC_BASE_URL": "x",}', b"[]"])
+def test_unreadable_settings_named_in_plan_and_preserved(settings_path, content, capsys):
+    settings_path.write_bytes(content)
+
+    assert uninstall.run_uninstall(soft=True, dry_run=True) == 0
+    plan = capsys.readouterr().out
+    assert "settings.json [unreadable → left unchanged]" in plan
+    assert f"{settings_path} could not be parsed" in plan
+    assert "not routed" not in plan
+
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 1
+    step = json.loads(capsys.readouterr().out)["operations"][0]
+    assert step["op"] == "Un-route Claude Code settings.json [unreadable → left unchanged]"
+    assert step["outcome"] == "fail"
+    assert step["detail"].startswith(f"{settings_path} could not be parsed")
+    assert settings_path.read_bytes() == content
+    assert sorted(p.name for p in settings_path.parent.iterdir()) == ["settings.json"]
+
+
+@pytest.mark.parametrize(
+    ("settings", "note"),
+    [
+        ("routed", "active → un-route"),
+        ({"env": {"ANTHROPIC_BASE_URL": "https://anthropic.example"}}, "not routed (idempotent)"),
+        (None, "not routed (idempotent)"),
+    ],
+)
+def test_plan_note_for_readable_or_absent_settings(settings_path, settings, note, capsys):
+    if settings == "routed":
+        install.configure_settings()
+    elif settings is not None:
+        install._atomic_write_settings(settings)
+    before = settings_path.read_bytes() if settings_path.exists() else None
+
+    assert uninstall.run_uninstall(soft=True, dry_run=True, output_json=True) == 0
+    step = json.loads(capsys.readouterr().out)["operations"][0]
+    assert step == {
+        "phase": "soft",
+        "op": f"Un-route Claude Code settings.json [{note}]",
+        "outcome": "skip",
+        "detail": "",
+    }
+    assert (settings_path.read_bytes() if settings_path.exists() else None) == before
