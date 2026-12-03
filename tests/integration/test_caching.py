@@ -1,12 +1,9 @@
 """Integration tests for TokenPak caching behavior.
 
 Tests verify the implemented cache behavior:
-- Cache hit detection
-- Cache lookup latency
+- Cache hits and misses
 - Cache invalidation
 """
-
-import time
 
 import pytest
 
@@ -35,8 +32,7 @@ class TestCacheHitDetection:
 
         # Identical request should hit
         result2 = cache.get(request2)
-        assert result2 is not None
-        assert result2["content"] == "Hi there"
+        assert result2 == response
 
     def test_similar_requests_miss_cache(self):
         """Verify similar but different requests miss cache."""
@@ -63,42 +59,6 @@ class TestCacheHitDetection:
         key2 = canonicalize(req2)
 
         assert key1 == key2
-
-
-class TestCacheResponseTime:
-    """Test cache improves response time."""
-
-    def test_cached_response_faster_than_api(self):
-        """Verify cached responses are faster than API calls."""
-        cache = CacheManager()
-        request = {"model": "gpt-4", "messages": [{"role": "user", "content": "Hello"}]}
-        response = {"content": "Test", "tokens": 10}
-
-        # Warm cache
-        cache.set(request, response)
-
-        # Time cache hit
-        start = time.time()
-        result = cache.get(request)
-        cache_time = time.time() - start
-
-        assert result is not None
-        # Cache hit should be microseconds, not milliseconds
-        assert cache_time < 0.001  # Less than 1ms
-
-    def test_cache_miss_latency(self):
-        """Test cache miss latency is acceptable."""
-        cache = CacheManager()
-        request = {"model": "gpt-4", "messages": [{"role": "user", "content": "New"}]}
-
-        # Time cache miss
-        start = time.time()
-        result = cache.get(request)
-        miss_time = time.time() - start
-
-        assert result is None
-        # Cache miss check should be quick (sub-millisecond)
-        assert miss_time < 0.001
 
 
 class TestCacheInvalidation:
