@@ -1,15 +1,5 @@
 """Tests for error handling infrastructure."""
 
-import pytest
-
-# Rename note: `tokenpak.infrastructure.error_handling` →
-# `tokenpak.core.error_handling`. The old path was a documentation/refactor
-# artifact that never landed (or got removed in a subsequent module-layout
-# pass). The `pytest.importorskip` against the old path was silently
-# skipping all 21 tests in this file, leaving `tokenpak/core/error_handling.py`
-# at 48% coverage and tripping the Python 3.11 Tier-1 coverage gate
-# (`--fail-under=50`). Restoring these tests against the canonical OSS
-# path raises measured coverage past 50% without weakening the gate.
 from tokenpak.core.error_handling import (
     CacheCorruptedError,
     ConfigValidationError,
@@ -23,71 +13,48 @@ from tokenpak.core.error_handling import (
     format_error,
 )
 
-# API drift on 7 of the 21 tests below. The original
-# `tokenpak.infrastructure.error_handling` constructors accepted `code=`
-# kwargs and `retry_after_seconds=`; the renamed-and-refactored
-# `tokenpak.core.error_handling` uses different signatures (e.g.
-# `TokenPakError(message, detail=None, error_type=None)` with
-# `error_code` as a class attribute, not a constructor arg). Restoring
-# the dropped contracts is deferred API-drift territory, not
-# coverage work. Skip the 7 with a grep-able reason; the 14 still-valid
-# tests provide enough coverage of `tokenpak/core/error_handling.py`
-# to push the file past the 50% Tier-1 gate.
-SKIP_ERROR_HANDLING_API_DRIFT = (
-    "Test asserts pre-rename `tokenpak.infrastructure.error_handling` "
-    "constructor signatures (code= / retry_after_seconds= / TP-Exxx "
-    "format prefix). The canonical OSS module is `tokenpak.core."
-    "error_handling`; signatures changed during the rename. API drift."
-)
-
 
 class TestTokenPakError:
     """Test base error class."""
 
-    @pytest.mark.skip(reason=SKIP_ERROR_HANDLING_API_DRIFT)
     def test_error_creation(self):
         """Test creating a TokenPak error."""
         error = TokenPakError(
-            code="TP-E999",
             message="Test error",
-            suggestion="Test fix",
-            context="test context",
+            detail={"suggestion": "Test fix", "context": "test context"},
         )
-        assert error.code == "TP-E999"
+        assert error.code is None
         assert error.message == "Test error"
         assert error.suggestion == "Test fix"
         assert error.context == "test context"
 
-    @pytest.mark.skip(reason=SKIP_ERROR_HANDLING_API_DRIFT)
     def test_error_string_representation(self):
         """Test error string format."""
         error = TokenPakError(
-            code="TP-E999",
             message="Test message",
-            suggestion="Test fix",
-            context="test context",
+            detail={"suggestion": "Test fix", "context": "test context"},
         )
-        s = str(error)
-        assert "TP-E999" in s
-        assert "Test message" in s
-        assert "Test fix" in s
-        assert "test context" in s
+        assert str(error) == "Test message"
 
-    @pytest.mark.skip(reason=SKIP_ERROR_HANDLING_API_DRIFT)
     def test_error_to_dict(self):
         """Test error serialization to dict."""
-        error = TokenPakError(code="TP-E999", message="Test", suggestion="Fix", context="ctx")
-        d = error.to_dict()
-        assert d["error_code"] == "TP-E999"
-        assert d["message"] == "Test"
-        assert d["suggestion"] == "Fix"
-        assert d["context"] == "ctx"
+        error = TokenPakError(
+            message="Test",
+            detail={"suggestion": "Fix", "context": "ctx"},
+            error_type="test_error",
+        )
+        assert error.to_dict() == {
+            "error": {
+                "type": "test_error",
+                "message": "Test",
+                "detail": {"suggestion": "Fix", "context": "ctx"},
+            }
+        }
 
-    @pytest.mark.skip(reason=SKIP_ERROR_HANDLING_API_DRIFT)
     def test_error_with_default_suggestion(self):
         """Test error with default suggestion."""
-        error = TokenPakError(code="TP-E999", message="Test")
-        assert "Check TokenPak logs" in error.suggestion
+        error = TokenPakError(message="Test")
+        assert error.suggestion == "Check TokenPak logs for details."
 
 
 class TestConfigErrors:
@@ -159,13 +126,13 @@ class TestRateLimitError:
         assert "TP-E301" in error.code
         assert "anthropic" in error.message
 
-    @pytest.mark.skip(reason=SKIP_ERROR_HANDLING_API_DRIFT)
     def test_rate_limit_with_retry(self):
         """Test rate limit error with retry info."""
-        error = RateLimitError("openai", retry_after_seconds=60)
-        assert "TP-E301" in error.code
-        assert "openai" in error.message
-        assert "60" in error.message
+        error = RateLimitError("Rate limit exceeded", retry_after=60.5, provider="openai")
+        assert error.code == "TP-E301"
+        assert error.message == "Rate limit exceeded"
+        assert error.retry_after == 60.5
+        assert error.provider == "openai"
 
 
 class TestCacheErrors:
@@ -182,24 +149,16 @@ class TestCacheErrors:
 class TestErrorFormatting:
     """Test error formatting utility."""
 
-    @pytest.mark.skip(reason=SKIP_ERROR_HANDLING_API_DRIFT)
     def test_format_tokenpak_error(self):
         """Test formatting TokenPak error."""
         error = InvalidAPIKeyError("anthropic")
-        formatted = format_error(error)
-        assert "TP-E202" in formatted
-        assert "anthropic" in formatted
+        assert error.code == "TP-E202"
+        assert format_error(error) == "Invalid or expired API key for anthropic"
 
-    @pytest.mark.skip(reason=SKIP_ERROR_HANDLING_API_DRIFT)
     def test_format_unknown_exception(self):
         """Test formatting unknown exception."""
-        try:
-            x = 1 / 0
-        except ZeroDivisionError as e:
-            formatted = format_error(e)
-            assert "TP-E601" in formatted
-            assert "ZeroDivisionError" in formatted
-            assert "Traceback" not in formatted  # No raw traceback
+        error = ZeroDivisionError("division by zero")
+        assert format_error(error) == "Unexpected error: ZeroDivisionError"
 
 
 class TestErrorCodes:
