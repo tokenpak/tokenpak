@@ -43,7 +43,7 @@ With `QUAL_WORK` exported, run `bash run-matrix.sh A` and then `bash run-matrix.
 - `$QUAL_WORK/guard/sitecustomize.py` is missing or unreadable.
 - `$QUAL_WORK/evidence` or `$QUAL_WORK/home/.tokenpak` is not a writable directory.
 - An evidence file the phase writes (`matrix.txt`, `sentinels.txt`, or a case's `<case>.out` or `<case>.err`) exists but is not a writable regular file. Examples are a directory, a read-only file, a FIFO, and a link to a device or to a missing path. Move it aside, or make it writable if it is a read-only file, then run the phase again.
-- `$QUAL_WORK/home/.tokenpak/license.json` or `$QUAL_WORK/home/.tokenpak/license.bin-sentinel` exists but is not a regular file.
+- A sentinel file in `$QUAL_WORK/home/.tokenpak` (`license.json` or `license.bin-sentinel`) exists but is not a regular file.
 - `timeout` or `sha256sum` is not on `PATH`.
 
 It exits 2 when the phase argument is not `A` or `B`.
