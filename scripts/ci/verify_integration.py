@@ -49,14 +49,22 @@ def coverage_floor(source: str) -> Decimal:
         command = step["run"].replace("\\\n", "").strip()
         if any(char in command for char in "\n;&|`$"):
             raise ValueError("coverage must use a single literal pytest command")
-        args = shlex.split(command, comments=True)
-        precision = [arg for arg in args if arg.startswith("--cov-precision")]
-        if args[:2] != ["pytest", "tests/"] or precision != ["--cov-precision=12"]:
-            raise ValueError("expected full-suite pytest with explicit coverage precision")
-        floors = [arg for arg in args if arg.startswith("--cov-fail-under")]
-        if len(floors) != 1 or not re.fullmatch(r"--cov-fail-under=[0-9]+(?:\.[0-9]+)?", floors[0]):
+        args = shlex.split(command)
+        expected = [
+            "pytest",
+            "tests/",
+            "-q",
+            "--tb=short",
+            "--cov=tokenpak",
+            "--cov-report=xml:coverage-combined.xml",
+            "--cov-report=term-missing",
+            "--cov-precision=12",
+        ]
+        if args[:-1] != expected:
+            raise ValueError("expected the exact unfiltered full-suite coverage command")
+        if not re.fullmatch(r"--cov-fail-under=[0-9]+(?:\.[0-9]+)?", args[-1]):
             raise ValueError("expected exactly one literal numeric coverage floor")
-        floor = Decimal(floors[0].split("=", 1)[1])
+        floor = Decimal(args[-1].split("=", 1)[1])
         if not 0 <= floor <= 100:
             raise ValueError("coverage floor must be between 0 and 100")
         return floor

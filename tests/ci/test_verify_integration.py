@@ -3,9 +3,9 @@
 import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import yaml
@@ -33,8 +33,11 @@ def workflow(floor="56"):
                     "steps": [
                         {
                             "name": "Full test suite with combined coverage",
-                            "run": "pytest tests/ --cov=tokenpak --cov-precision=12 --cov-fail-under="
-                            + floor,
+                            "run": (
+                                "pytest tests/ -q --tb=short --cov=tokenpak "
+                                "--cov-report=xml:coverage-combined.xml --cov-report=term-missing "
+                                "--cov-precision=12 --cov-fail-under=" + floor
+                            ),
                         }
                     ]
                 }
@@ -113,6 +116,47 @@ def test_ratchet_rejects_missing_and_malformed_inputs(verifier, bad, side):
     args = (bad, workflow()) if side == "current" else (workflow(), bad)
     with pytest.raises(ValueError):
         verifier.check_ratchet(*args)
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("--cov=tokenpak", ""),
+        ("--cov=tokenpak", "--cov"),
+        ("--cov=tokenpak", "--cov=tokenpak.version"),
+        ("--cov=tokenpak", "--cov=tokenpak --cov=tests"),
+        ("--cov=tokenpak", "--cov tokenpak"),
+        ("tests/", "tests/ci/"),
+        ("tests/", "tests/ tests/ci/test_verify_integration.py"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 -k selected"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 -m unit"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 --collect-only"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 --co"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 --no-cov"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 -p no:pytest_cov"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 -c alternate.ini"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 -o addopts=--no-cov"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 --cov-config=alternate.ini"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 --ignore=tests/integration"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 --deselect=tests/test_example.py"),
+        ("--cov-fail-under=56", "--cov-fail-under=56 --help"),
+        ("--cov-precision=12", ""),
+        ("--cov-report=xml:coverage-combined.xml", "--cov-report=xml:other.xml"),
+        ("--cov-report=term-missing", ""),
+        ("-q --tb=short", ""),
+    ],
+)
+@pytest.mark.parametrize("side", ["current", "base"])
+def test_ratchet_rejects_incompatible_commands(verifier, old, new, side):
+    bad = workflow().replace(old, new)
+    args = (bad, workflow()) if side == "current" else (workflow(), bad)
+    with pytest.raises(ValueError):
+        verifier.check_ratchet(*args)
+
+
+def test_real_workflow_command_matches_fixture(verifier):
+    assert verifier.check_ratchet(WORKFLOW.read_text(), workflow()) == (56, 56)
+    assert verifier.check_ratchet(workflow(), WORKFLOW.read_text()) == (56, 56)
 
 
 def git(repo, *args):
