@@ -364,9 +364,9 @@ def test_soft_strips_routing_keys_no_backup(isolated_home):
 
 
 def test_soft_restores_from_backup(isolated_home):
-    """When a .json.bak exists, soft restores it then strips routing keys."""
+    """Soft removes routing and preserves unrelated settings with a legacy backup."""
     home = isolated_home["home"]
-    settings = _write_settings(home, {"ANTHROPIC_BASE_URL": "http://x", "PRE": "1"})
+    settings = _write_settings(home, {"ANTHROPIC_BASE_URL": "http://localhost:8766", "PRE": "1"})
     # Simulate the install-time backup: a clean pre-tokenpak settings.
     bak = settings.with_suffix(".json.bak")
     bak.write_text(json.dumps({"env": {"PRE": "1"}}, indent=2))
@@ -381,7 +381,9 @@ def test_soft_round_trip_setup_restores(isolated_home):
     """After --soft, re-applying configure_settings re-routes (reversibility)."""
     from tokenpak.cli.commands import install as I
 
-    settings = _write_settings(isolated_home["home"], {"ANTHROPIC_BASE_URL": "http://x"})
+    settings = _write_settings(
+        isolated_home["home"], {"ANTHROPIC_BASE_URL": "http://localhost:8766"}
+    )
     U.run_uninstall(soft=True)
     env = json.loads(settings.read_text())["env"]
     assert "ANTHROPIC_BASE_URL" not in env

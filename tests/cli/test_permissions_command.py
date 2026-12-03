@@ -108,7 +108,8 @@ SAMPLE_CODEX = (
     ],
 )
 def test_set_tier_claude_mapping(tmp_home, tier, mode):
-    _write_claude_settings(tmp_home, SAMPLE_CLAUDE)
+    p = _write_claude_settings(tmp_home, SAMPLE_CLAUDE)
+    original = p.read_bytes()
     result = perms.apply_claude_tier(tier)
     assert result.ok, result.error
     data = json.loads((tmp_home / ".claude" / "settings.json").read_text())
@@ -120,7 +121,9 @@ def test_set_tier_claude_mapping(tmp_home, tier, mode):
     assert data["env"] == {"EXAMPLE": "1"}
     assert data["mcpServers"] == {"example": {"command": "example-server"}}
     # Backup created before write
-    assert (tmp_home / ".claude" / "settings.json.bak").exists()
+    (bak,) = p.parent.glob("settings.json.bak.*")
+    assert bak.suffix[1:].isdigit()
+    assert bak.read_bytes() == original
 
 
 @pytest.mark.parametrize(
@@ -578,9 +581,11 @@ def test_reset_when_nothing_managed_is_noop_success(tmp_home):
 def test_backup_restore_roundtrip(tmp_home):
     p = _write_claude_settings(tmp_home, SAMPLE_CLAUDE)
     original = p.read_text()
+    original_bytes = p.read_bytes()
     assert perms.apply_claude_tier("auto").ok
-    bak = tmp_home / ".claude" / "settings.json.bak"
-    assert bak.exists()
+    (bak,) = p.parent.glob("settings.json.bak.*")
+    assert bak.suffix[1:].isdigit()
+    assert bak.read_bytes() == original_bytes
     assert json.loads(bak.read_text()) == json.loads(original)
     # Full restore path (user-driven) round-trips
     p.write_text(bak.read_text())
