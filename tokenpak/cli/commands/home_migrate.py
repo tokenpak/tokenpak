@@ -608,17 +608,16 @@ class _YamlWork:
             raise _YamlGraphLimit()
 
 
-def _parse_yaml(text: str) -> Any:
-    """Read one safe YAML document with the limits used by home migration."""
+def _parse_yaml(text: str, *, strict_keys: bool = False) -> Any:
+    """Read bounded safe YAML, optionally rejecting key collisions for migration."""
     import yaml
 
     composing = _YamlWork()
     constructing = _YamlWork()
-    flattened: set[Any] = set()
-    flattening: set[Any] = set()
 
     class _SettingsLoader(yaml.SafeLoader):
         depth = 0
+        merge_depth = 0
 
         def compose_node(self, parent: Any, index: Any) -> Any:
             composing.charge(1)
@@ -631,37 +630,53 @@ def _parse_yaml(text: str) -> Any:
                 self.depth -= 1
 
         def flatten_mapping(self, node: Any) -> None:
-            if node in flattened:
-                return
-            if node in flattening:
-                raise ValueError("recursive YAML merge key")
-            if len(flattening) >= _YAML_GRAPH_DEPTH:
+            if not isinstance(node, yaml.MappingNode):
+                raise ValueError("YAML merge requires mappings")
+            if self.merge_depth >= _YAML_GRAPH_DEPTH:
                 raise _YamlGraphLimit()
-            flattening.add(node)
-            merged, own = [], []
-            for key, value in node.value:
-                if key.tag == "tag:yaml.org,2002:merge":
-                    sources = (
-                        reversed(value.value) if isinstance(value, yaml.SequenceNode) else (value,)
-                    )
-                    for source in sources:
-                        constructing.charge(1)
-                        if not isinstance(source, yaml.MappingNode):
-                            raise ValueError("YAML merge requires mappings")
-                        self.flatten_mapping(source)
-                        constructing.charge(len(source.value))
-                        merged.extend(source.value)
-                else:
+            self.merge_depth += 1
+            try:
+                self._flatten_with_budget(node)
+            finally:
+                self.merge_depth -= 1
+
+        def _flatten_with_budget(self, node: Any) -> None:
+            # Follow SafeLoader's mutation order. Removing a merge key before
+            # following its alias allows self-merges to see the remaining keys.
+            merged = []
+            index = 0
+            while index < len(node.value):
+                constructing.charge(1)
+                key, value = node.value[index]
+                if key.tag != "tag:yaml.org,2002:merge":
                     if key.tag == "tag:yaml.org,2002:value":
                         key.tag = "tag:yaml.org,2002:str"
-                    own.append((key, value))
-            merged.extend(own)
-            node.value = merged
-            flattening.remove(node)
-            flattened.add(node)
+                    index += 1
+                    continue
+
+                constructing.charge(len(node.value) - index - 1)
+                del node.value[index]
+                if isinstance(value, yaml.SequenceNode):
+                    sources = []
+                    for source in value.value:
+                        constructing.charge(1)
+                        self.flatten_mapping(source)
+                        sources.append(source.value)
+                    for entries in reversed(sources):
+                        constructing.charge(len(entries))
+                        merged.extend(entries)
+                else:
+                    self.flatten_mapping(value)
+                    constructing.charge(len(value.value))
+                    merged.extend(value.value)
+            if merged:
+                constructing.charge(len(merged) + len(node.value))
+                node.value = merged + node.value
 
         def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
             mapping = super().construct_mapping(node, deep=deep)
+            if not strict_keys:
+                return mapping
             key_types: dict[Any, type] = {}
             for key_node, _ in node.value:
                 key = self.construct_object(key_node, deep=deep)
@@ -690,7 +705,7 @@ def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
     except ImportError:
         return None
     try:
-        data = _parse_yaml(text)
+        data = _parse_yaml(text, strict_keys=True)
     except (ValueError, yaml.YAMLError):
         return None
     if data is None:

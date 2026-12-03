@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tokenpak.cli.commands import home_migrate
+from tokenpak.cli.commands import doctor, home_migrate
 from tokenpak.cli.commands.doctor import run_doctor, run_fleet_doctor
 from tokenpak.cli.commands.home_cmd import cmd_home_migrate
 
@@ -33,8 +33,8 @@ def test_yaml_merge_keys_charge_for_inherited_entries(monkeypatch):
     source = "base: &base {a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8}\n"
     text = source + "settings: {<<: [*base, *base, *base, *base], a: 2}\n"
     assert home_migrate._parse_mapping(text)["settings"]["a"] == 2
-    # Composition visits 29 nodes and alias edges. Flattening would copy 32 entries.
-    monkeypatch.setattr(home_migrate, "_YAML_GRAPH_WORK", 30)
+    # Composition and scanning fit. Copying the four inherited mappings does not.
+    monkeypatch.setattr(home_migrate, "_YAML_GRAPH_WORK", 50)
     with pytest.raises(RuntimeError, match="YAML graph exceeds migration limits"):
         home_migrate._parse_mapping(text)
 
@@ -189,6 +189,48 @@ def test_doctor_fix_resets_the_managed_config(configs, monkeypatch, capsys, over
     assert legacy.read_bytes() == b"enabled: true\n"
 
 
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [
+        (b"section: {true: first, 1: last}\r\n", {True: "last"}),
+        (b"section: &section {<<: *section, enabled: true}\r\n", {"enabled": True}),
+    ],
+)
+def test_doctor_fix_preserves_runtime_valid_config(configs, capsys, setting, expected):
+    legacy, canonical = configs
+    canonical.write_bytes(setting)
+    legacy.write_bytes(b"enabled: false\n")
+    assert home_migrate._parse_yaml(setting.decode())["section"] == expected
+
+    run_doctor(output_json=True, fix=True)
+    checks = {row["check"]: row for row in json.loads(capsys.readouterr().out)["checks"]}
+    assert checks["config_file"]["status"] == "pass"
+    assert canonical.read_bytes() == setting
+    assert legacy.read_bytes() == b"enabled: false\n"
+    assert not canonical.with_suffix(".yaml.backup").exists()
+
+
+def test_fleet_doctor_preserves_runtime_valid_config(configs, monkeypatch, capsys):
+    _, canonical = configs
+    fleet = canonical.with_name("fleet.yaml")
+    original = (
+        b"settings: {true: first, 1: last}\r\n"
+        b"agents: [&agent {<<: *agent, name: test, host: localhost, user: operator}]\r\n"
+    )
+    fleet.write_bytes(original)
+    inspected = []
+
+    def check_agent(agent, fix):
+        inspected.append((agent, fix))
+        return {**agent, "success": True, "errors": 0, "warnings": 0, "output": ""}
+
+    monkeypatch.setattr(doctor, "_run_remote_doctor", check_agent)
+    assert run_fleet_doctor() == 0
+    assert inspected == [({"name": "test", "host": "localhost", "user": "operator"}, False)]
+    assert "across 1 agents" in capsys.readouterr().out
+    assert fleet.read_bytes() == original
+
+
 def test_doctor_bounds_auxiliary_yaml_reads(configs, monkeypatch, capsys):
     _, canonical = configs
     canonical.write_bytes(b"enabled: true\n")
@@ -205,6 +247,8 @@ def test_doctor_bounds_auxiliary_yaml_reads(configs, monkeypatch, capsys):
     assert checks["vault_paths_staleness"]["status"] == "warn"
     assert "migration limits" in checks["vault_paths_staleness"]["detail"]
     assert run_fleet_doctor() == 2
+    assert "migration limits" in capsys.readouterr().out
+    assert run_fleet_doctor(fix=True) == 2
     assert "migration limits" in capsys.readouterr().out
     for path, original in originals.items():
         assert path.read_bytes() == original
