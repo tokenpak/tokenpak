@@ -12,14 +12,14 @@ The client lock must give every target its full dependency closure. Python 3.10 
 
 ## Set up
 
-Repeat these steps for each target.
+Run every Set up and Run command from `scripts/release/cli_qualification` in a checkout of this repository. The commands name `requirements-client.lock.txt`, `guard_sitecustomize.py` and `run-matrix.sh` by paths relative to that directory. Repeat these steps for each target.
 
-1. Choose a work directory and export it as `QUAL_WORK`.
-2. Create the client environment at `$QUAL_WORK/venv-client` with the target's Python, for example `python3.12 -m venv "$QUAL_WORK/venv-client"`. `run-matrix.sh` runs the CLI from this path. From this directory, install the pinned client closure, which is selected from `uv.lock` (official PyPI, wheel hashes):
+1. Choose a work directory, export its path as `QUAL_WORK` and create it, for example `export QUAL_WORK="$HOME/tokenpak-qual/py3.12"` and then `mkdir -p "$QUAL_WORK"`. The path can be absolute or relative, and it can contain spaces. `run-matrix.sh` resolves a relative path from the directory you run it in, before it changes directory, so a relative path works only when Set up and Run use the same directory.
+2. Create the client environment at `$QUAL_WORK/venv-client` with the target's Python, for example `python3.12 -m venv "$QUAL_WORK/venv-client"`. `run-matrix.sh` runs the CLI from `$QUAL_WORK/venv-client/bin/tokenpak`, so the client must be at that path. Do not move or copy the work directory after this step: the environment's scripts start Python by its absolute path. Install the pinned client closure, which is selected from `uv.lock` (official PyPI, wheel hashes):
    `"$QUAL_WORK/venv-client/bin/python" -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-client.lock.txt`.
    Then install the wheels under test with `--no-deps --no-index` and run `"$QUAL_WORK/venv-client/bin/python" -m pip check` to confirm the dependency closure.
-3. Copy `guard_sitecustomize.py` to `$QUAL_WORK/guard/sitecustomize.py`. The script puts that directory on `PYTHONPATH`, so every child process blocks outbound sockets and key generation.
-4. Inside `$QUAL_WORK`, create the directories `home/.tokenpak` and `evidence`.
+3. Copy the guard into the work directory: `mkdir -p "$QUAL_WORK/guard"` and then `cp guard_sitecustomize.py "$QUAL_WORK/guard/sitecustomize.py"`. The script puts that directory on `PYTHONPATH`, so every child process blocks outbound sockets and key generation.
+4. Create the home and evidence directories: `mkdir -p "$QUAL_WORK/home/.tokenpak" "$QUAL_WORK/evidence"`.
 
 ## Refresh the client lock
 
@@ -31,12 +31,31 @@ Refresh `requirements-client.lock.txt` manually when the qualification client's 
 
 ## Run
 
-`run-matrix.sh` reads `QUAL_WORK` and runs every case with `$QUAL_WORK/venv-client/bin/tokenpak`, the client environment from Set up step 2. It does not activate an environment or look up `tokenpak` on `PATH`, so the client environment must be at that path. The script sets `HOME` to `$QUAL_WORK/home` and `TOKENPAK_HOME` to `$QUAL_WORK/home/.tokenpak`, puts `$QUAL_WORK/guard` on `PYTHONPATH`, empties `HTTP_PROXY` and `HTTPS_PROXY`, and runs from `$QUAL_WORK`. It leaves other `TOKENPAK_*` variables in place, so run it from a shell where none are set.
-
-With `QUAL_WORK` exported, run `bash run-matrix.sh A` and then `bash run-matrix.sh B`. Each case writes `<case>.out` and `<case>.err` under `evidence/`, appends its exit code to `evidence/matrix.txt` (an exit code of 2 is flagged as a usage error, not a product outcome) and adds the license and binary sentinel hashes to `evidence/sentinels.txt`.
+With `QUAL_WORK` exported, run `bash run-matrix.sh A` and then `bash run-matrix.sh B` from the directory you used for Set up.
 
 - Phase A: `--version`, `license --json`, `activate` with a synthetic key that passes the shape check, `plan` and `doctor`.
 - Phase B: `license --json`, `--version`, `compress --help` and `activate` with a key that is too short.
+
+`run-matrix.sh` reads `QUAL_WORK` and runs every case with `$QUAL_WORK/venv-client/bin/tokenpak`, the client environment from Set up step 2. It does not activate an environment or look up `tokenpak` on `PATH`. Before any case runs, it checks the setup. It exits 1 with a message that names what to fix when:
+
+- `QUAL_WORK` is unset or empty, or is not a directory it can enter.
+- `$QUAL_WORK/venv-client/bin/tokenpak` is missing or is not an executable file.
+- `$QUAL_WORK/guard/sitecustomize.py` is missing or unreadable.
+- `$QUAL_WORK/evidence` or `$QUAL_WORK/home/.tokenpak` is not a writable directory.
+- `timeout` or `sha256sum` is not on `PATH`.
+
+It exits 2 when the phase argument is not `A` or `B`.
+
+The script sets these variables, using the resolved absolute path of `QUAL_WORK`, and then runs from `$QUAL_WORK`:
+
+- `HOME` to `$QUAL_WORK/home` and `TOKENPAK_HOME` to `$QUAL_WORK/home/.tokenpak`.
+- `PYTHONPATH` to `$QUAL_WORK/guard`, replacing any value from your shell.
+- `HTTP_PROXY` and `HTTPS_PROXY` to empty values, and `NO_PROXY` to `*`.
+- `PYTHONDONTWRITEBYTECODE` to `1`.
+
+Every other variable comes from your shell, including `PATH`, any other `TOKENPAK_*` variable and lowercase proxy variables such as `https_proxy`. To run without them, start the script with an empty environment, for example `env -i PATH="$PATH" QUAL_WORK="$QUAL_WORK" bash run-matrix.sh A`.
+
+Each case writes `<case>.out` and `<case>.err` under `evidence/` and appends its exit code to `evidence/matrix.txt`. Each phase adds the license and binary sentinel hashes to `evidence/sentinels.txt` before and after its cases. The script records each exit code from the CLI as a case result, failures included, and exits 0 when every case has run. It flags exit code 2 as a usage error, not a product outcome. If the client does not start in a case (exit code 125, 126 or 127 from `timeout`), the script marks that case `ERROR`, finishes the phase and exits 1, because the phase is not qualification evidence.
 
 ## What to expect
 
