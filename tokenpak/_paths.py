@@ -293,7 +293,12 @@ _RECEIPT_CONFLICT = "CONFLICT"
 
 
 def migration_unresolved(receipt: Optional[dict[str, Any]]) -> int:
-    """How many items a receipt records as still unresolved.
+    """How many unresolved items a receipt can account for."""
+    return _migration_unresolved_count(receipt) or 0
+
+
+def _migration_unresolved_count(receipt: Optional[dict[str, Any]]) -> Optional[int]:
+    """Return the unresolved count, or None if a malformed count has no list fallback.
 
     Receipts written before the ``unresolved`` list existed carry only the
     per-action ``summary``; their conflict count is the best record there is.
@@ -302,11 +307,12 @@ def migration_unresolved(receipt: Optional[dict[str, Any]]) -> int:
         return 0
     listed = receipt.get("unresolved")
     summary = receipt.get("summary")
+    listed_count = len(listed) if isinstance(listed, list) else None
     try:
         conflicts = int(summary.get(_RECEIPT_CONFLICT, 0)) if isinstance(summary, dict) else 0
     except (TypeError, ValueError, OverflowError):
-        conflicts = 0
-    return max(len(listed) if isinstance(listed, list) else 0, conflicts)
+        return listed_count
+    return max(listed_count or 0, conflicts)
 
 
 def migration_receipt_complete(receipt: Optional[dict[str, Any]]) -> bool:
@@ -320,7 +326,7 @@ def migration_receipt_complete(receipt: Optional[dict[str, Any]]) -> bool:
     status = receipt.get("status")
     if status is not None and status != "complete":
         return False
-    return migration_unresolved(receipt) == 0
+    return _migration_unresolved_count(receipt) == 0
 
 
 def is_migrated_home() -> bool:
