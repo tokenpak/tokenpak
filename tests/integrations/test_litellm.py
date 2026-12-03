@@ -1,25 +1,20 @@
 """Tests for TokenPak × LiteLLM integration.
 
 These tests do NOT require litellm or an API key — they exercise the
-formatter, parser, and middleware in isolation.
+formatter, parser, middleware and proxy handler in isolation, with an
+offline stand-in wherever litellm itself would be called.
 """
 
+# The LiteLLM adapter ships in the wheel as tokenpak.sdk.integrations.litellm.
+# It imports litellm lazily, so this suite needs neither litellm nor provider
+# credentials. It is imported directly below: a moved or broken module must
+# fail collection instead of skipping the whole file.
 import sys
 from types import SimpleNamespace
 
 import pytest
 
-# Residual import guard (slim-install surface).
-# tokenpak.integrations.litellm is the LiteLLM adapter module; it is not
-# part of the slim OSS surface (only the canonical proxy + companion
-# ship). On slim [dev] install every test in this file
-# fails at first sub-import; skip the file cleanly so the release test
-# gate stays green.
-pytest.importorskip(
-    "tokenpak.integrations.litellm",
-    reason="LiteLLM adapter not part of slim OSS surface — install full extras to exercise",
-)
-
+import tokenpak.sdk.integrations.litellm  # noqa: F401
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -46,7 +41,7 @@ def _make_block(path="docs/intro.md", content="This is the content of the intro.
 
 class TestFormatter:
     def test_blocks_to_messages_basic(self):
-        from tokenpak.integrations.litellm.formatter import blocks_to_messages
+        from tokenpak.sdk.integrations.litellm.formatter import blocks_to_messages
 
         blocks = [_make_block()]
         messages = blocks_to_messages(blocks, budget=8000)
@@ -57,7 +52,7 @@ class TestFormatter:
         assert "TOKPAK:1" in system["content"]
 
     def test_blocks_to_messages_appends_existing(self):
-        from tokenpak.integrations.litellm.formatter import blocks_to_messages
+        from tokenpak.sdk.integrations.litellm.formatter import blocks_to_messages
 
         blocks = [_make_block()]
         existing = [{"role": "user", "content": "Hello"}]
@@ -68,7 +63,7 @@ class TestFormatter:
         assert "user" in roles
 
     def test_blocks_to_messages_skips_existing_system(self):
-        from tokenpak.integrations.litellm.formatter import blocks_to_messages
+        from tokenpak.sdk.integrations.litellm.formatter import blocks_to_messages
 
         blocks = [_make_block()]
         existing = [
@@ -82,7 +77,7 @@ class TestFormatter:
         assert "TOKPAK:1" in system_msgs[0]["content"]
 
     def test_compile_pack_from_list(self):
-        from tokenpak.integrations.litellm.formatter import compile_pack
+        from tokenpak.sdk.integrations.litellm.formatter import compile_pack
 
         blocks = [_make_block(), _make_block(path="docs/api.md", content="API reference")]
         messages = compile_pack(blocks, budget=4000)
@@ -90,7 +85,7 @@ class TestFormatter:
         assert "TOKPAK:1" in messages[0]["content"]
 
     def test_compile_pack_from_dict(self):
-        from tokenpak.integrations.litellm.formatter import compile_pack
+        from tokenpak.sdk.integrations.litellm.formatter import compile_pack
 
         pack_dict = {
             "version": "1.0",
@@ -103,7 +98,7 @@ class TestFormatter:
         assert "TOKPAK:1" in messages[0]["content"]
 
     def test_compaction_aggressive_truncates(self):
-        from tokenpak.integrations.litellm.formatter import blocks_to_messages
+        from tokenpak.sdk.integrations.litellm.formatter import blocks_to_messages
 
         long_content = "word " * 10000  # ~50k chars
         blocks = [_make_block(content=long_content, tokens=12500)]
@@ -120,7 +115,7 @@ class TestFormatter:
 
 class TestParser:
     def test_explicit_tokenpak_kwarg(self):
-        from tokenpak.integrations.litellm.parser import parse_tokenpak_request
+        from tokenpak.sdk.integrations.litellm.parser import parse_tokenpak_request
 
         fake_pack = object()
         pack, cleaned = parse_tokenpak_request({"model": "gpt-4", "tokenpak": fake_pack})
@@ -128,7 +123,7 @@ class TestParser:
         assert "tokenpak" not in cleaned
 
     def test_message_content_auto_detect(self):
-        from tokenpak.integrations.litellm.parser import parse_tokenpak_request
+        from tokenpak.sdk.integrations.litellm.parser import parse_tokenpak_request
 
         pack_data = {"version": "1.0", "blocks": []}
         kwargs = {
@@ -146,7 +141,7 @@ class TestParser:
         )
 
     def test_no_tokenpak_returns_none(self):
-        from tokenpak.integrations.litellm.parser import parse_tokenpak_request
+        from tokenpak.sdk.integrations.litellm.parser import parse_tokenpak_request
 
         kwargs = {"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}]}
         pack, cleaned = parse_tokenpak_request(kwargs)
@@ -154,7 +149,7 @@ class TestParser:
         assert cleaned["messages"][0]["content"] == "Hi"
 
     def test_existing_tokpak_wire_format_passthrough(self):
-        from tokenpak.integrations.litellm.parser import parse_tokenpak_request
+        from tokenpak.sdk.integrations.litellm.parser import parse_tokenpak_request
 
         wire = "TOKPAK:1\nBUDGET: {max:8000, used:100}\nBLOCKS: 1\n---\n[REF: x]\ncontent\n---"
         kwargs = {
@@ -165,27 +160,27 @@ class TestParser:
         assert pack is None  # Already compiled — pass through
 
     def test_extract_budget_default(self):
-        from tokenpak.integrations.litellm.parser import extract_budget_from_kwargs
+        from tokenpak.sdk.integrations.litellm.parser import extract_budget_from_kwargs
 
         assert extract_budget_from_kwargs({}) == 8000
 
     def test_extract_budget_override(self):
-        from tokenpak.integrations.litellm.parser import extract_budget_from_kwargs
+        from tokenpak.sdk.integrations.litellm.parser import extract_budget_from_kwargs
 
         assert extract_budget_from_kwargs({"tokenpak_budget": 4000}) == 4000
 
     def test_extract_compaction_default(self):
-        from tokenpak.integrations.litellm.parser import extract_compaction_from_kwargs
+        from tokenpak.sdk.integrations.litellm.parser import extract_compaction_from_kwargs
 
         assert extract_compaction_from_kwargs({}) == "balanced"
 
     def test_extract_compaction_override(self):
-        from tokenpak.integrations.litellm.parser import extract_compaction_from_kwargs
+        from tokenpak.sdk.integrations.litellm.parser import extract_compaction_from_kwargs
 
         assert extract_compaction_from_kwargs({"tokenpak_compaction": "aggressive"}) == "aggressive"
 
     def test_invalid_compaction_falls_back(self):
-        from tokenpak.integrations.litellm.parser import extract_compaction_from_kwargs
+        from tokenpak.sdk.integrations.litellm.parser import extract_compaction_from_kwargs
 
         assert extract_compaction_from_kwargs({"tokenpak_compaction": "unknown"}) == "balanced"
 
@@ -197,20 +192,20 @@ class TestParser:
 
 class TestTokenPakMiddleware:
     def test_init_default(self):
-        from tokenpak.integrations.litellm.middleware import TokenPakMiddleware
+        from tokenpak.sdk.integrations.litellm.middleware import TokenPakMiddleware
 
         mw = TokenPakMiddleware()
         assert mw.compaction == "balanced"
         assert mw.budget == 8000
 
     def test_invalid_compaction_raises(self):
-        from tokenpak.integrations.litellm.middleware import TokenPakMiddleware
+        from tokenpak.sdk.integrations.litellm.middleware import TokenPakMiddleware
 
         with pytest.raises(ValueError):
             TokenPakMiddleware(compaction="invalid")
 
     def test_wrap_kwargs_compiles_pack(self):
-        from tokenpak.integrations.litellm.middleware import TokenPakMiddleware
+        from tokenpak.sdk.integrations.litellm.middleware import TokenPakMiddleware
 
         mw = TokenPakMiddleware()
         blocks = [_make_block()]
@@ -222,7 +217,7 @@ class TestTokenPakMiddleware:
         assert "TOKPAK:1" in result["messages"][0]["content"]
 
     def test_wrap_kwargs_no_tokenpak_passthrough(self):
-        from tokenpak.integrations.litellm.middleware import TokenPakMiddleware
+        from tokenpak.sdk.integrations.litellm.middleware import TokenPakMiddleware
 
         mw = TokenPakMiddleware()
         kwargs = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}
@@ -230,7 +225,7 @@ class TestTokenPakMiddleware:
         assert result == kwargs
 
     def test_pre_call_hook_injects_messages(self):
-        from tokenpak.integrations.litellm.middleware import TokenPakMiddleware
+        from tokenpak.sdk.integrations.litellm.middleware import TokenPakMiddleware
 
         mw = TokenPakMiddleware()
         blocks = [_make_block()]
@@ -241,7 +236,7 @@ class TestTokenPakMiddleware:
         assert result["messages"][0]["role"] == "system"
 
     def test_post_call_hook_attaches_stats(self):
-        from tokenpak.integrations.litellm.middleware import TokenPakMiddleware
+        from tokenpak.sdk.integrations.litellm.middleware import TokenPakMiddleware
 
         mw = TokenPakMiddleware()
         blocks = [_make_block()]
@@ -266,7 +261,7 @@ class TestProxyHandler:
     def test_missing_tokenpak_returns_error(self):
         import asyncio
 
-        from tokenpak.integrations.litellm.proxy import ProxyHandler
+        from tokenpak.sdk.integrations.litellm.proxy import ProxyHandler
 
         handler = ProxyHandler()
 
@@ -281,11 +276,10 @@ class TestProxyHandler:
         """If litellm not installed, should return 500."""
         import asyncio
 
-        # Temporarily hide litellm
-        orig = sys.modules.get("litellm", None)
-        sys.modules["litellm"] = None  # type: ignore
+        # Hide litellm; monkeypatch restores sys.modules even if an assert fails.
+        monkeypatch.setitem(sys.modules, "litellm", None)
 
-        from tokenpak.integrations.litellm.proxy import ProxyHandler
+        from tokenpak.sdk.integrations.litellm.proxy import ProxyHandler
 
         handler = ProxyHandler()
 
@@ -301,8 +295,73 @@ class TestProxyHandler:
         assert "error" in result
         assert result["error"]["status"] == 500
 
-        # Restore
-        if orig is not None:
-            sys.modules["litellm"] = orig
-        else:
-            del sys.modules["litellm"]
+    def test_process_forwards_compiled_messages_to_litellm(self, monkeypatch):
+        """With an offline stand-in for litellm, the compiled pack is forwarded
+        and compile stats are attached to the response. No network, no keys."""
+        import asyncio
+
+        calls = []
+
+        async def fake_acompletion(**kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=42))
+
+        monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(acompletion=fake_acompletion))
+
+        from tokenpak.sdk.integrations.litellm.proxy import ProxyHandler
+
+        handler = ProxyHandler(temperature=0)
+        pack = {
+            "version": "1.0",
+            "blocks": [
+                {"ref": "intro", "type": "text", "content": "Intro content.", "tokens": 5},
+            ],
+        }
+
+        async def run():
+            return await handler._process(
+                {
+                    "model": "gpt-4",
+                    "tokenpak": pack,
+                    "tokenpak_budget": 4000,
+                    "messages": [{"role": "user", "content": "Summarise"}],
+                }
+            )
+
+        response = asyncio.run(run())
+
+        assert len(calls) == 1
+        sent = calls[0]
+        assert sent["model"] == "gpt-4"
+        assert sent["temperature"] == 0
+        assert "tokenpak" not in sent
+        assert "tokenpak_budget" not in sent
+        assert sent["messages"][0]["role"] == "system"
+        assert "TOKPAK:1" in sent["messages"][0]["content"]
+        assert sent["messages"][-1] == {"role": "user", "content": "Summarise"}
+        assert response.tokenpak_stats["budget"] == 4000
+        assert response.tokenpak_stats["prompt_tokens"] == 42
+
+    def test_process_maps_litellm_failure_to_502(self, monkeypatch):
+        """A provider-side error from litellm surfaces as a 502, not a crash."""
+        import asyncio
+
+        async def failing_acompletion(**kwargs):
+            raise RuntimeError("synthetic upstream failure")
+
+        monkeypatch.setitem(
+            sys.modules, "litellm", SimpleNamespace(acompletion=failing_acompletion)
+        )
+
+        from tokenpak.sdk.integrations.litellm.proxy import ProxyHandler
+
+        handler = ProxyHandler()
+
+        async def run():
+            return await handler._process(
+                {"model": "gpt-4", "tokenpak": {"version": "1.0", "blocks": []}}
+            )
+
+        result = asyncio.run(run())
+        assert result["error"]["status"] == 502
+        assert "synthetic upstream failure" in result["error"]["message"]
