@@ -230,6 +230,12 @@ after-B a54aefb07bba1c530d92d0ab57b5245d64044977473e2864f1c93aa8e56941b9 37db4ac
 
 Each command ran with the environment exported by the unchanged `run-matrix.sh`. Empty stdout/stderr is explicitly marked.
 
+Output excerpts below normalize disposable home paths to `<baseline-home>` and
+`<candidate-home>`, meaning `/tmp/tokenpak-qual-300-linux/baseline/home` and
+`/tmp/tokenpak-qual-300-linux/candidate/home`, respectively. These placeholders are
+editorial substitutions, not literal CLI output. Reproduction commands, measured results,
+hashes and qualification limits are unchanged.
+
 <details>
 <summary>baseline: A1-version, exit 0, 0.385255s</summary>
 
@@ -270,7 +276,7 @@ stdout:
   "expires_at": null,
   "seats": 1,
   "has_key": false,
-  "license_path": "/tmp/tokenpak-qual-300-linux/baseline/home/.tokenpak/license.json",
+  "license_path": "<baseline-home>/.tokenpak/license.json",
   "gated_feature_count": 52,
   "enabled_gated_count": 0
 }
@@ -301,7 +307,7 @@ stdout:
 
 
   ✅ License key stored. Pro daemon not running — Pro features remain locked until the daemon is reachable and verification succeeds.
-  stored at: /tmp/tokenpak-qual-300-linux/baseline/home/.tokenpak/license.json
+  stored at: <baseline-home>/.tokenpak/license.json
   activated: 2026-12-03T02:25:34Z
 
 
@@ -375,11 +381,11 @@ TOKENPAK  |  Doctor
 │ ⚠️  Update     not checked  →  Run: tokenpak update --check  │
 └───────────────────────────────────────────────────────────────┘
 
-⚠️   ~/.tpk/ boundary    legacy: /tmp/tokenpak-qual-300-linux/baseline/home/.tokenpak
+⚠️   ~/.tpk/ boundary    legacy: <baseline-home>/.tokenpak
 ✅  Custom providers    0/0 registered
 ⚠️   Proxy not reachable port 8766 — check failed
    ·  Routing             Claude Code → TokenPak proxy (not routed) — run: tokenpak integrate claude-code
-   ·  Monitor DB          not found — /tmp/tokenpak-qual-300-linux/baseline/home/.tokenpak/monitor.db (starts populating on first request)
+   ·  Monitor DB          not found — <baseline-home>/.tokenpak/monitor.db (starts populating on first request)
 ✅  Shadow reader       enabled by resolved proxy configuration
 ✅  Trace mode          enabled (profile default: balanced)
 ⚠️   Vault index         not found (run: tokenpak index <path>)
@@ -388,7 +394,7 @@ TOKENPAK  |  Doctor
    ·  Token savings       monitor.db not found
 ✅  Env var conflicts   none detected
 ✅  Python version      3.12.3 — OK
-⚠️   Config file         /tmp/tokenpak-qual-300-linux/baseline/home/.tokenpak/config.yaml — not found
+⚠️   Config file         <baseline-home>/.tokenpak/config.yaml — not found
 ✅  Disk usage          0.0 MB — OK
 ⚠️   Dependencies        missing optional: fastapi (install for full features)
 ✅  Debug log           (not present)
@@ -437,7 +443,7 @@ stdout:
   "expires_at": null,
   "seats": 1,
   "has_key": true,
-  "license_path": "/tmp/tokenpak-qual-300-linux/baseline/home/.tokenpak/license.json",
+  "license_path": "<baseline-home>/.tokenpak/license.json",
   "gated_feature_count": 52,
   "enabled_gated_count": 0
 }
@@ -567,7 +573,7 @@ stdout:
   "expires_at": null,
   "seats": 1,
   "has_key": false,
-  "license_path": "/tmp/tokenpak-qual-300-linux/candidate/home/.tokenpak/license.json",
+  "license_path": "<candidate-home>/.tokenpak/license.json",
   "gated_feature_count": 52,
   "enabled_gated_count": 0
 }
@@ -598,7 +604,7 @@ stdout:
 
 
   ✅ License key stored. Pro daemon not running — Pro features remain locked until the daemon is reachable and verification succeeds.
-  stored at: /tmp/tokenpak-qual-300-linux/candidate/home/.tokenpak/license.json
+  stored at: <candidate-home>/.tokenpak/license.json
   activated: 2026-12-03T02:27:14Z
 
 
@@ -672,11 +678,11 @@ TOKENPAK  |  Doctor
 │ ⚠️  Update     not checked  →  Run: tokenpak update --check  │
 └───────────────────────────────────────────────────────────────┘
 
-⚠️   ~/.tpk/ boundary    legacy: /tmp/tokenpak-qual-300-linux/candidate/home/.tokenpak
+⚠️   ~/.tpk/ boundary    legacy: <candidate-home>/.tokenpak
 ✅  Custom providers    0/0 registered
 ⚠️   Proxy not reachable port 8766 — check failed
    ·  Routing             Claude Code → TokenPak proxy (not routed) — run: tokenpak integrate claude-code
-   ·  Monitor DB          not found — /tmp/tokenpak-qual-300-linux/candidate/home/.tokenpak/monitor.db (starts populating on first request)
+   ·  Monitor DB          not found — <candidate-home>/.tokenpak/monitor.db (starts populating on first request)
 ✅  Shadow reader       enabled by resolved proxy configuration
 ✅  Trace mode          enabled (profile default: balanced)
 ⚠️   Vault index         not found (run: tokenpak index <path>)
@@ -685,7 +691,7 @@ TOKENPAK  |  Doctor
    ·  Token savings       monitor.db not found
 ✅  Env var conflicts   none detected
 ✅  Python version      3.12.3 — OK
-⚠️   Config file         /tmp/tokenpak-qual-300-linux/candidate/home/.tokenpak/config.yaml — not found
+⚠️   Config file         <candidate-home>/.tokenpak/config.yaml — not found
 ✅  Disk usage          0.0 MB — OK
 ⚠️   Dependencies        missing optional: fastapi (install for full features)
 ✅  Debug log           (not present)
@@ -734,7 +740,7 @@ stdout:
   "expires_at": null,
   "seats": 1,
   "has_key": true,
-  "license_path": "/tmp/tokenpak-qual-300-linux/candidate/home/.tokenpak/license.json",
+  "license_path": "<candidate-home>/.tokenpak/license.json",
   "gated_feature_count": 52,
   "enabled_gated_count": 0
 }
