@@ -68,6 +68,9 @@ from tokenpak.proxy.session_forecast_calibration import (
     _pooled,
     _split,
 )
+from tokenpak.proxy.session_forecast_calibration import (
+    _connect_ro as _connect_ledger_ro,
+)
 from tokenpak.proxy.spend_guard.session_state import _reasoning_effort_cell
 
 logger = logging.getLogger(__name__)
@@ -343,24 +346,7 @@ def _row_duration_ms(row: sqlite3.Row) -> float | None:
 
 
 def _connect_ro(path: str) -> sqlite3.Connection:
-    """Read-only use: an absent file errors instead of being created.
-
-    Opened ``mode=rw`` with ``query_only`` rather than ``mode=ro``: while the
-    proxy's ledger writer holds ``monitor.db`` open, SQLite keeps a closed
-    connection's descriptor for reuse by the next connection opened in the
-    same mode, so a single read-only reader would pin one more descriptor for
-    the life of the process. ``mode=rw`` still never creates the file, and
-    the operating system's write protection still applies.
-    """
-    from urllib.parse import quote
-
-    conn = sqlite3.connect(f"file:{quote(path)}?mode=rw", uri=True, timeout=5.0)
-    try:
-        conn.execute("PRAGMA query_only = ON")
-    except BaseException:
-        conn.close()
-        raise
-    return conn
+    return _connect_ledger_ro(path)
 
 
 def _parse_time_corpus(
