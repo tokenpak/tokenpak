@@ -65,6 +65,16 @@ jobs:
           Set-Location $smoke
           & $python -I -X utf8 test_windows_packaged_launchers.py 2>&1 | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify unknown-command help exits nonzero
+        run: |
+          $smoke = Join-Path $env:RUNNER_TEMP 'packaged launcher smoke'
+          $python = Join-Path $env:RUNNER_TEMP 'launcher smoke venv/Scripts/python.exe'
+          & $python -m pip install pytest==8.3.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item tests/cli/test_cli_surface_trust.py $smoke
+          Set-Location $smoke
+          & $python -I -X utf8 -m pytest -q test_cli_surface_trust.py::test_unknown_command_help_flag_exits_nonzero
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload wheel and native execution evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
