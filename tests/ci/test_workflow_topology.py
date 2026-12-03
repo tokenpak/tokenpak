@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -175,20 +174,14 @@ def test_lockfile_requires_frozen_root_tests_on_every_supported_python() -> None
     assert runtime_check.get("continue-on-error", "false") == "false", (
         "Frozen root runtime checks must propagate failures"
     )
-    runtime_commands = [
-        shlex.split(line, comments=True)
-        for line in runtime_check["run"].replace("\\\n", "").splitlines()
-    ]
-    uv_python = ["uv", "run", "--no-sync", "python", "-m"]
-    assert [*uv_python, "tokenpak", "--version"] in runtime_commands, (
+    runtime_commands = re.sub(r"\\\n[ \t]*", "", runtime_check["run"]).strip().splitlines()
+    assert runtime_commands[:1] == ["uv run --no-sync python -m tokenpak --version"], (
         "Frozen root dependencies must check the CLI version"
     )
-    pytest_command = [*uv_python, "pytest"]
-    for path in ("tests/test_cli_serve_smoke.py", "tests/test_core_runtime_proxy_compat.py"):
-        assert any(
-            line[: len(pytest_command)] == pytest_command and path in line[len(pytest_command) :]
-            for line in runtime_commands
-        ), f"Frozen root dependencies must run {path}"
+    assert runtime_commands[1:] == [
+        "uv run --no-sync python -m pytest -q --tb=short "
+        "tests/test_cli_serve_smoke.py tests/test_core_runtime_proxy_compat.py"
+    ], "Frozen root dependencies must run the complete pytest command"
 
     result_check = next(
         step
