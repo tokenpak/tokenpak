@@ -106,9 +106,12 @@ def _atomic_write_settings(data: Dict[str, Any], path: Optional[Path] = None) ->
         json.dump(data, f, indent=2)
 
 
-def _backup_settings(path: Optional[Path] = None) -> Optional[Path]:
+def _backup_settings(
+    path: Optional[Path] = None, *, record_missing: bool = False
+) -> Optional[Path]:
     p = path if path is not None else _settings_path()
-    if not p.exists():
+    exists = p.exists()
+    if not exists and not record_missing:
         return None
     timestamp = time.time_ns()
     while True:
@@ -120,8 +123,12 @@ def _backup_settings(path: Optional[Path] = None) -> Optional[Path]:
         else:
             break
     try:
-        with os.fdopen(fd, "wb") as backup, p.open("rb") as source:
-            shutil.copyfileobj(source, backup)
+        with os.fdopen(fd, "wb") as backup:
+            if exists:
+                with p.open("rb") as source:
+                    shutil.copyfileobj(source, backup)
+            else:
+                backup.write(b"{}")
     except BaseException:
         bak.unlink()
         raise
@@ -192,8 +199,16 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
     env = settings.setdefault("env", {})
     env["ANTHROPIC_BASE_URL"] = proxy_url
     env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP[mode]
-    _backup_settings()
-    _atomic_write_settings(settings)
+    # An empty snapshot stops uninstall from walking into an older cycle
+    # when there was no settings file to back up for this install.
+    record_missing = not _settings_path().exists() and _latest_settings_backup() is not None
+    backup = _backup_settings(record_missing=record_missing)
+    try:
+        _atomic_write_settings(settings)
+    except BaseException:
+        if record_missing and backup is not None:
+            backup.unlink(missing_ok=True)
+        raise
     return settings
 
 
