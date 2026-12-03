@@ -587,6 +587,27 @@ def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
 # --------------------------------------------------------------------------
 
 
+_YAML_GRAPH_WORK = 50_000
+_YAML_GRAPH_DEPTH = 64
+
+
+class _YamlGraphLimit(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("YAML graph exceeds migration limits")
+
+
+class _YamlWork:
+    """Charge graph entries before visiting them or allocating their copies."""
+
+    def __init__(self) -> None:
+        self.remaining = _YAML_GRAPH_WORK
+
+    def charge(self, entries: int) -> None:
+        self.remaining -= entries
+        if self.remaining < 0:
+            raise _YamlGraphLimit()
+
+
 def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
     """The settings in one YAML document, or ``None`` when *text* is not exactly that.
 
@@ -600,7 +621,54 @@ def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
     except ImportError:
         return None
 
+    composing = _YamlWork()
+    constructing = _YamlWork()
+    flattened: set[Any] = set()
+    flattening: set[Any] = set()
+
     class _SettingsLoader(yaml.SafeLoader):
+        depth = 0
+
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            composing.charge(1)
+            if self.depth >= _YAML_GRAPH_DEPTH:
+                raise _YamlGraphLimit()
+            self.depth += 1
+            try:
+                return super().compose_node(parent, index)
+            finally:
+                self.depth -= 1
+
+        def flatten_mapping(self, node: Any) -> None:
+            if node in flattened:
+                return
+            if node in flattening:
+                raise ValueError("recursive YAML merge key")
+            if len(flattening) >= _YAML_GRAPH_DEPTH:
+                raise _YamlGraphLimit()
+            flattening.add(node)
+            merged, own = [], []
+            for key, value in node.value:
+                if key.tag == "tag:yaml.org,2002:merge":
+                    sources = (
+                        reversed(value.value) if isinstance(value, yaml.SequenceNode) else (value,)
+                    )
+                    for source in sources:
+                        constructing.charge(1)
+                        if not isinstance(source, yaml.MappingNode):
+                            raise ValueError("YAML merge requires mappings")
+                        self.flatten_mapping(source)
+                        constructing.charge(len(source.value))
+                        merged.extend(source.value)
+                else:
+                    if key.tag == "tag:yaml.org,2002:value":
+                        key.tag = "tag:yaml.org,2002:str"
+                    own.append((key, value))
+            merged.extend(own)
+            node.value = merged
+            flattening.remove(node)
+            flattened.add(node)
+
         def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
             mapping = super().construct_mapping(node, deep=deep)
             key_types: dict[Any, type] = {}
@@ -619,6 +687,8 @@ def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
             data = loader.get_single_data()
         finally:
             loader.dispose()
+    except RecursionError as exc:
+        raise _YamlGraphLimit() from exc
     except (ValueError, yaml.YAMLError):
         return None
     if data is None:
@@ -635,7 +705,12 @@ def _load_mapping(path: Path) -> Optional[dict[Any, Any]]:
     return _parse_mapping(text)
 
 
-def _same(a: Any, b: Any, seen: Optional[set[tuple[int, int]]] = None) -> bool:
+def _same(
+    a: Any,
+    b: Any,
+    seen: Optional[set[tuple[int, int]]] = None,
+    work: Optional[_YamlWork] = None,
+) -> bool:
     """Equal values of the same types: ``1`` is not ``True`` or ``1.0`` here.
 
     A setting is carried over only when its own value arrives, not one that
@@ -644,18 +719,21 @@ def _same(a: Any, b: Any, seen: Optional[set[tuple[int, int]]] = None) -> bool:
     """
     if type(a) is not type(b):
         return False
-    if not isinstance(a, (dict, list)):
-        return bool(a == b)
+    work = _YamlWork() if work is None else work
     seen = set() if seen is None else seen
     pair = (id(a), id(b))
     if pair in seen:
         return True
     seen.add(pair)
-    if isinstance(a, list):
-        return len(a) == len(b) and all(_same(x, y, seen) for x, y in zip(a, b))
-    if {(type(k), k) for k in a} != {(type(k), k) for k in b}:
-        return False
-    return all(_same(value, b[key], seen) for key, value in a.items())
+    if isinstance(a, (dict, list, tuple, set)):
+        work.charge(len(a) + len(b))
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same(x, y, seen, work) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        if {(type(k), k) for k in a} != {(type(k), k) for k in b}:
+            return False
+        return all(_same(value, b[key], seen, work) for key, value in a.items())
+    return bool(a == b)
 
 
 def _compare_settings(
@@ -663,6 +741,7 @@ def _compare_settings(
     legacy: dict[Any, Any],
     prefix: str = "",
     ancestors: Optional[set[tuple[int, int]]] = None,
+    work: Optional[_YamlWork] = None,
 ) -> tuple[list[str], list[str]]:
     """Dotted names of settings only in *legacy*, and of those set differently.
 
@@ -673,19 +752,24 @@ def _compare_settings(
     ancestors = set() if ancestors is None else ancestors
     if pair in ancestors:
         return [], []
+    if len(ancestors) >= _YAML_GRAPH_DEPTH:
+        raise _YamlGraphLimit()
+    work = _YamlWork() if work is None else work
+    work.charge(len(canonical) + len(legacy))
     ancestors = ancestors | {pair}
     keys = {(type(k), k) for k in canonical}
     missing: list[str] = []
     differ: list[str] = []
     for key, value in legacy.items():
         name = f"{prefix}{key}"
+        work.charge(len(name) // 64)
         if (type(key), key) not in keys:
             missing.append(name)
         elif isinstance(canonical[key], dict) and isinstance(value, dict):
-            more, other = _compare_settings(canonical[key], value, name + ".", ancestors)
+            more, other = _compare_settings(canonical[key], value, name + ".", ancestors, work)
             missing += more
             differ += other
-        elif not _same(canonical[key], value):
+        elif not _same(canonical[key], value, work=work):
             differ.append(name)
     return missing, differ
 
@@ -694,6 +778,7 @@ def _with_missing(
     canonical: dict[Any, Any],
     legacy: dict[Any, Any],
     ancestors: Optional[dict[tuple[int, int], dict[Any, Any]]] = None,
+    work: Optional[_YamlWork] = None,
 ) -> dict[Any, Any]:
     """*canonical* plus the settings only *legacy* has, canonical values winning.
 
@@ -707,6 +792,10 @@ def _with_missing(
     ancestors = {} if ancestors is None else ancestors
     if pair in ancestors:
         return ancestors[pair]
+    if len(ancestors) >= _YAML_GRAPH_DEPTH:
+        raise _YamlGraphLimit()
+    work = _YamlWork() if work is None else work
+    work.charge(len(canonical) + len(legacy))
     out = dict(canonical)
     ancestors = {**ancestors, pair: out}
     keys = {(type(k), k) for k in canonical}
@@ -716,7 +805,7 @@ def _with_missing(
                 raise ValueError("distinct YAML key types collide")
             out[key] = value
         elif isinstance(canonical[key], dict) and isinstance(value, dict):
-            out[key] = _with_missing(canonical[key], value, ancestors)
+            out[key] = _with_missing(canonical[key], value, ancestors, work)
     return out
 
 
@@ -753,25 +842,37 @@ def _merged_text(
     """
     import yaml
 
+    class _SettingsDumper(yaml.SafeDumper):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.graph_work = _YamlWork()
+
+        def represent_data(self, data: Any) -> Any:
+            # PyYAML tracks container identities but emits scalar aliases as
+            # repeated values. Account for their size before emitting them.
+            self.graph_work.charge(1 + len(data) // 64 if isinstance(data, (str, bytes)) else 1)
+            return super().represent_data(data)
+
     try:
         expected = _with_missing(canonical, legacy)
     except ValueError:
         return None, False
     top = [k for k in legacy if k not in canonical]
-    tries: list[tuple[str, bool]] = []
     try:
         if len(top) == len(missing):
             head = text if not text or text.endswith("\n") else text + "\n"
-            chunk = yaml.safe_dump({k: legacy[k] for k in top}, sort_keys=False)
-            tries.append((head + chunk, False))
+            chunk = yaml.dump({k: legacy[k] for k in top}, Dumper=_SettingsDumper, sort_keys=False)
+            candidate = head + chunk
+            parsed = _parse_mapping(candidate)
+            if parsed is not None and _same(parsed, expected):
+                return candidate, False
         if not _uses_references(text):
-            tries.append((yaml.safe_dump(expected, sort_keys=False), True))
+            candidate = yaml.dump(expected, Dumper=_SettingsDumper, sort_keys=False)
+            parsed = _parse_mapping(candidate)
+            if parsed is not None and _same(parsed, expected):
+                return candidate, True
     except yaml.YAMLError:
         pass  # a value safe_dump cannot write: nothing written is tried
-    for candidate, rewrite in tries:
-        merged = _parse_mapping(candidate)
-        if merged is not None and _same(merged, expected):
-            return candidate, rewrite
     return None, False
 
 
@@ -784,11 +885,15 @@ def shadowed_settings(legacy: Path, canonical: Path) -> list[str]:
     from tokenpak import _paths
 
     name = _paths.CONFIG_CANONICAL
-    old = _load_mapping(legacy / name) if (legacy / name).is_file() else None
-    new = _load_mapping(canonical / name) if (canonical / name).is_file() else None
-    if old is None or new is None:
+    try:
+        old = _load_mapping(legacy / name) if (legacy / name).is_file() else None
+        new = _load_mapping(canonical / name) if (canonical / name).is_file() else None
+        if old is None or new is None:
+            return []
+        return _compare_settings(new, old)[0]
+    except (_YamlGraphLimit, RecursionError):
+        # Doctor's home boundary still advises reviewing the migration plan.
         return []
-    return _compare_settings(new, old)[0]
 
 
 def _preview(names: list[str], limit: int = 3) -> str:
@@ -812,6 +917,15 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     A canonical file that is a link, or whose settings no write would keep exactly,
     is kept as it is with the legacy copy beside it, and the item stays unresolved.
     """
+    try:
+        return _merge_config_within_limits(src, dest, rel, ctx)
+    except (_YamlGraphLimit, RecursionError):
+        return _keep_beside(
+            src, dest, rel, ctx, kept="YAML graph exceeds migration limits; canonical kept"
+        )
+
+
+def _merge_config_within_limits(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     old = _load_mapping(src)
     try:
         text = dest.read_text(encoding="utf-8")
