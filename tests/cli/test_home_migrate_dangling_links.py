@@ -57,7 +57,7 @@ def directory_link(request):
 
 @pytest.mark.parametrize("apply", [False, True])
 @pytest.mark.parametrize("as_json", [False, True])
-def test_dangling_canonical_home(homes, directory_link, apply, as_json, capsys):
+def test_dangling_canonical_home(homes, directory_link, apply, as_json, capsys, monkeypatch):
     legacy, canonical = homes
     source = legacy / "config.json"
     source.write_bytes(b'{"port": 8765}')
@@ -68,6 +68,10 @@ def test_dangling_canonical_home(homes, directory_link, apply, as_json, capsys):
     before = os.readlink(canonical)
     assert not canonical.exists()
 
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("a dangling canonical home should be rejected before the idle probe")
+
+    monkeypatch.setattr(home_migrate, "busy_reasons", unexpected_probe)
     code = cmd_home_migrate(argparse.Namespace(apply=apply, as_json=as_json))
     output = capsys.readouterr()
 
@@ -86,6 +90,36 @@ def test_dangling_canonical_home(homes, directory_link, apply, as_json, capsys):
         assert "CONFLICT" in output.out
         assert "dangling" in output.out
         assert str(canonical) in output.out
+        assert "Restore the target or repair the link before retrying." in output.out
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux reports ENOTDIR for this link target")
+def test_canonical_link_target_has_a_file_parent(homes, capsys):
+    legacy, canonical = homes
+    (legacy / "config.json").write_text("{}", encoding="utf-8")
+    target_parent = canonical.with_name("file-parent")
+    target_parent.touch()
+    canonical.symlink_to(target_parent / "child", target_is_directory=True)
+    with pytest.raises(NotADirectoryError):
+        canonical.stat()
+
+    assert cmd_home_migrate(argparse.Namespace(apply=False, as_json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["summary"] == {"CONFLICT": 1}
+
+
+def test_canonical_root_probe_leaves_other_stat_errors_to_migration(homes, capsys, monkeypatch):
+    legacy, canonical = homes
+    (legacy / "config.json").write_text("{}", encoding="utf-8")
+    original_stat = Path.stat
+
+    def deny_root_stat(path, *args, **kwargs):
+        if path == canonical:
+            raise PermissionError("stat denied")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_root_stat)
+    assert cmd_home_migrate(argparse.Namespace(apply=False, as_json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["summary"] == {"COPY": 1}
 
 
 def test_working_canonical_home_link(homes, directory_link, capsys):
