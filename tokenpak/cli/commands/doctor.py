@@ -918,7 +918,7 @@ def run_doctor(
         config_name = _paths.CONFIG_CANONICAL
         if shadowed and (
             not _paths.is_migrated_home()
-            or (config_writes := _paths.legacy_written_since_migration(limit=1000)) is None
+            or (config_writes := _paths.legacy_written_since_migration(config_only=True)) is None
             or config_name in config_writes
         ):
             names = ", ".join(shadowed[:5]) + (
