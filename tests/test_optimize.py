@@ -200,7 +200,18 @@ def test_optimize_json_without_license_or_database(session, capsys):
     assert data["recommendations"][0]["apply_cmd"] == "tokenpak config set compression aggressive"
 
 
-@pytest.mark.parametrize("case", ["retired", "negative-savings", "missing-rate", "bad-retirement"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "retired",
+        "negative-savings",
+        "missing-rate",
+        "bad-retirement",
+        "oversized-source",
+        "oversized-input",
+        "oversized-output",
+    ],
+)
 def test_optimize_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, case):
     models = {
         "gpt-source-1": {"tier": 3, "input": 10, "output": 20},
@@ -213,8 +224,16 @@ def test_optimize_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, case
         models["gpt-rejected-1"]["input"] = 12
     elif case == "missing-rate":
         del models["gpt-rejected-1"]["output"]
-    else:
+    elif case == "bad-retirement":
         models["gpt-rejected-1"]["retired_on"] = "2027-02-29"
+    elif case == "oversized-source":
+        models["gpt-source-1"]["input"] = 10**310
+        models["gpt-rejected-1"].update(input=10**309, output=21)
+        models["gpt-eligible-1"]["input"] = 0.5
+    else:
+        field = case.removeprefix("oversized-")
+        models["gpt-source-1"][field] = 10**311
+        models["gpt-rejected-1"][field] = 10**310
     for row in models.values():
         row["provider"] = "openai"
     catalog = tmp_path / "catalog.json"
@@ -224,6 +243,7 @@ def test_optimize_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, case
 
     db = tmp_path / "monitor.db"
     monkeypatch.setenv("TOKENPAK_DB", str(db))
+    input_tokens = 1000 if case in ("oversized-input", "oversized-output") else 0
     with sqlite3.connect(db) as conn:
         conn.execute(
             "CREATE TABLE requests (model TEXT, timestamp TEXT, input_tokens INTEGER, "
@@ -232,7 +252,7 @@ def test_optimize_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, case
         # Imported rows without an input token count use the registry savings directly.
         conn.execute(
             "INSERT INTO requests VALUES (?, ?, ?, ?, ?)",
-            ("gpt-source-1", date.today().isoformat(), 0, 1000, 0.02),
+            ("gpt-source-1", date.today().isoformat(), input_tokens, 1000, 0.02),
         )
     conn.close()
 
@@ -240,6 +260,10 @@ def test_optimize_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, case
         run_optimize(as_json=True)
     model = json.loads(capsys.readouterr().out)["model"]
     assert model["current_model"] == "gpt-source-1"
+    if case.startswith("oversized-"):
+        assert model["best_alternative"] is None
+        assert model["alt_savings_pct"] == 0
+        return
     assert model["best_alternative"] == "gpt-eligible-1"
     assert model["alt_savings_pct"] == 50
     assert model["alt_cost_per_request"] == 0.01

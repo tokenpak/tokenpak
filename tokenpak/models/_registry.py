@@ -14,6 +14,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
+from sys import float_info
 
 from ._families import PROVIDER_PREFIXES, FamilyRule, get_sorted_families
 from ._pricing import PricingContext, RateBand, select_rate_band
@@ -37,11 +38,11 @@ def _utc_today() -> date:
 
 
 def _is_lower_rate(candidate: float, current: float) -> bool:
-    # JSON can decode booleans and non-finite numbers as well as real tariffs.
+    # Bound both rates via the larger rate before using floating-point arithmetic.
     return (
         type(candidate) in (int, float)
         and type(current) in (int, float)
-        and 0 <= candidate < current < float("inf")
+        and 0 <= candidate < current <= float_info.max
     )
 
 

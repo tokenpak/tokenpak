@@ -242,7 +242,9 @@ def test_intelligence_json_output(capsys):
     assert data["trend_7d_pct"] == 5.0
 
 
-@pytest.mark.parametrize("case", ["retired", "negative-savings", "missing-rate", "bad-retirement"])
+@pytest.mark.parametrize(
+    "case", ["retired", "negative-savings", "missing-rate", "bad-retirement", "oversized-source"]
+)
 def test_budget_intelligence_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, case):
     models = {
         "gpt-source-1": {"tier": 3, "input": 10, "output": 20},
@@ -255,8 +257,12 @@ def test_budget_intelligence_suggests_an_eligible_model(tmp_path, monkeypatch, c
         models["gpt-rejected-1"]["input"] = 12
     elif case == "missing-rate":
         del models["gpt-rejected-1"]["output"]
-    else:
+    elif case == "bad-retirement":
         models["gpt-rejected-1"]["retired_on"] = "2027-02-29"
+    elif case == "oversized-source":
+        models["gpt-source-1"]["input"] = 10**310
+        models["gpt-rejected-1"].update(input=10**309, output=21)
+        models["gpt-eligible-1"]["input"] = 0.5
     for row in models.values():
         row["provider"] = "openai"
     catalog = tmp_path / "catalog.json"
@@ -274,6 +280,10 @@ def test_budget_intelligence_suggests_an_eligible_model(tmp_path, monkeypatch, c
     conn.close()
 
     run_budget_cmd(SimpleNamespace(budget_cmd="intelligence", raw=True))
-    assert json.loads(capsys.readouterr().out)["suggestions"] == [
+    suggestions = json.loads(capsys.readouterr().out)["suggestions"]
+    if case == "oversized-source":
+        assert not any("Switch" in suggestion for suggestion in suggestions)
+        return
+    assert suggestions == [
         "Switch gpt-source-1 → gpt-eligible-1 on low-priority queries (-$0.50/day)"
     ]
