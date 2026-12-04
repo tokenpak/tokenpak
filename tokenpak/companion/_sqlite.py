@@ -45,6 +45,7 @@ import sys
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -191,6 +192,8 @@ COSTS_ESTIMATE_INDEX_DDL = (
 #: estimate. Equivalent to recording per-turn deltas against a per-session
 #: high-water mark — the daily gate reads true marginal spend instead of
 #: summing a monotonically growing series (the historical over-count).
+#: SQLite orders TEXT and BLOB above positive infinity (1e999). Those keys,
+#: positive infinity itself, and NULL in older schemas cannot block replay.
 #: Parameters: (timestamp, date, session_id, input_tokens, estimated_cost).
 COSTS_ESTIMATE_UPSERT_SQL = """
     INSERT INTO companion_costs
@@ -203,6 +206,7 @@ COSTS_ESTIMATE_UPSERT_SQL = """
         input_tokens = excluded.input_tokens,
         estimated_cost = excluded.estimated_cost
     WHERE excluded.timestamp >= companion_costs.timestamp
+       OR NOT COALESCE(companion_costs.timestamp < 1e999, 0)
 """
 
 #: Truthful daily-spend aggregation. Per (session, day): sum the ACTUAL
@@ -345,6 +349,21 @@ def _pre_send_pending_dir(base_dir: Path | str) -> Path:
     return Path(base_dir) / "run" / PRE_SEND_PENDING_DIR
 
 
+def _pre_send_timestamp(value: object) -> float:
+    """Validate numeric Unix seconds that can be rendered as a journal date."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("pre-send timestamp must be a number")
+    if value < 0:
+        raise ValueError("pre-send timestamp must be non-negative")
+    try:
+        timestamp = float(value)
+        # This rejects non-finite values and matches the journal's UTC rendering range.
+        datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ValueError("pre-send timestamp is outside the journal range") from exc
+    return timestamp
+
+
 def queue_pre_send_event(
     base_dir: Path | str,
     *,
@@ -375,9 +394,7 @@ def queue_pre_send_event(
     """
     if not isinstance(session_id, str) or not session_id:
         raise ValueError("session_id must be a non-empty string")
-    timestamp = float(timestamp)
-    if not math.isfinite(timestamp) or timestamp < 0:
-        raise ValueError("timestamp must be finite and non-negative")
+    timestamp = _pre_send_timestamp(timestamp)
     if not isinstance(date, str) or not date:
         raise ValueError("date must be a non-empty string")
     if not isinstance(entry_type, str) or not entry_type:
@@ -483,9 +500,15 @@ def _parse_pre_send_event(path: Path) -> _PreSendEvent:
     if not isinstance(metadata, dict):
         raise ValueError("pending pre-send metadata must encode an object")
 
-    timestamp = float(event.get("timestamp", -1))
-    if not math.isfinite(timestamp) or timestamp < 0:
-        raise ValueError("pending pre-send event has invalid timestamp")
+    timestamp = _pre_send_timestamp(event.get("timestamp"))
+    if timestamp == 0.0 and math.copysign(1.0, timestamp) < 0:
+        # Signed zero can also come from a negative number that underflowed.
+        # Recover the lexeme only here, keeping normal JSON rounding for every
+        # other value and the same duplicate-key handling as the original read.
+        lexeme = json.loads(payload, parse_float=str)["timestamp"]
+        significand = lexeme.lower().partition("e")[0]
+        if any(digit in "123456789" for digit in significand):
+            raise ValueError("pre-send timestamp must be non-negative")
 
     cost = event.get("cost")
     clean_cost: _PreSendCost | None = None
@@ -726,6 +749,12 @@ def daily_spend_with_pending(
                             item["actual_count"] += 1
                             item["actual_spend"] += float(estimated_cost)
                         elif effective_kind == "estimate":
+                            # SQLite REAL affinity normalizes numeric text. Current
+                            # estimates only need finite, non-negative ordering keys.
+                            if not isinstance(timestamp, (int, float)):
+                                continue
+                            if not math.isfinite(timestamp) or timestamp < 0:
+                                continue
                             candidate = (float(timestamp), float(estimated_cost))
                             previous_current = item["current_estimate"]
                             if previous_current is None or candidate[0] >= previous_current[0]:
