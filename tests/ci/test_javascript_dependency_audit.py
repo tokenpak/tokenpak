@@ -319,8 +319,9 @@ def _assert_matrix_drop_rejected(workflow, root, directory):
     weakened = deepcopy(workflow)
     weakened["jobs"]["audit"]["strategy"]["matrix"]["package-directory"].remove(directory)
     message = f"Committed JavaScript lockfiles missing from the audit matrix: {[dropped_lockfile]}"
-    with pytest.raises(AssertionError, match=f"^{re.escape(message)}$"):
+    with pytest.raises(AssertionError) as failure:
         assert_lockfiles_covered(weakened, tracked)
+    assert str(failure.value).splitlines()[0] == message
 
 
 @pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
