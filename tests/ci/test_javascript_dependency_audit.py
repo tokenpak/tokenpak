@@ -2,10 +2,12 @@
 
 import gzip
 import json
+import re
 import shlex
 import shutil
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from os.path import lexists
 from pathlib import Path
 from threading import Thread
 
@@ -17,6 +19,9 @@ from scripts.ci.classify_changes import ChangedPath, classify_changes, github_ou
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/javascript-dependency-audit.yml"
 PACKAGE_DIRECTORIES = ("sdk", "packages/tokenpak-js")
+AUDIT_COMMAND = "npm audit --package-lock-only --include=dev --audit-level=high"
+AUDIT_NAME = "Audit production and development dependencies"
+AUDIT_STEP = f"      - name: {AUDIT_NAME}\n"
 
 
 @pytest.fixture
@@ -27,18 +32,152 @@ def workflow():
 def test_schedule_runs_both_lockfiles_without_javascript_changes(workflow):
     summary = classify_changes([ChangedPath("M", "README.md")])
     assert github_outputs(summary)["run_javascript_sdk"] == "false"
-    assert workflow["on"]["schedule"][0]["cron"]
-    assert "paths" not in workflow["on"]["schedule"][0]
-    job = workflow["jobs"]["audit"]
-    assert "if" not in job
-    assert "needs" not in job
-    assert job["strategy"]["fail-fast"] == "false"
-    assert tuple(job["strategy"]["matrix"]["package-directory"]) == PACKAGE_DIRECTORIES
-    assert job["defaults"]["run"]["working-directory"] == "${{ matrix.package-directory }}"
-    assert "continue-on-error" not in job
-    assert "continue-on-error" not in job["steps"][-1]
+    _assert_audit_topology(workflow)
+    _assert_audit_inputs(ROOT)
+
+
+def _assert_audit_topology(workflow):
+    steps = workflow["jobs"]["audit"]["steps"]
+    checkout, setup_node = steps[0]["uses"], steps[1]["uses"]
+    assert re.fullmatch(r"actions/checkout@[0-9a-fA-F]{40}", checkout)
+    assert re.fullmatch(r"actions/setup-node@[0-9a-fA-F]{40}", setup_node)
+    assert workflow == {
+        "name": "JavaScript dependency audit",
+        "on": {"schedule": [{"cron": "23 10 * * *"}], "workflow_dispatch": ""},
+        "permissions": {"contents": "read"},
+        "jobs": {
+            "audit": {
+                "name": "JavaScript dependency audit (${{ matrix.package-directory }})",
+                "runs-on": "ubuntu-latest",
+                "timeout-minutes": "10",
+                "strategy": {
+                    "fail-fast": "false",
+                    "matrix": {"package-directory": list(PACKAGE_DIRECTORIES)},
+                },
+                "defaults": {"run": {"working-directory": "${{ matrix.package-directory }}"}},
+                "steps": [
+                    {"uses": checkout, "with": {"persist-credentials": "false"}},
+                    {
+                        "uses": setup_node,
+                        "with": {"node-version": "22.18.0", "package-manager-cache": "false"},
+                    },
+                    {"name": AUDIT_NAME, "run": AUDIT_COMMAND},
+                ],
+            },
+        },
+    }
+
+
+def _assert_audit_inputs(root):
     for directory in PACKAGE_DIRECTORIES:
-        assert (ROOT / directory / "package-lock.json").is_file()
+        package = root / directory
+        assert (package / "package-lock.json").is_file()
+        for filename in (".npmrc", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"):
+            path = package / filename
+            assert not lexists(path), path
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        pytest.param(AUDIT_COMMAND, AUDIT_COMMAND + " || true", id="or-true"),
+        pytest.param(AUDIT_COMMAND, AUDIT_COMMAND + "; exit 0", id="exit-zero"),
+        pytest.param(AUDIT_COMMAND, AUDIT_COMMAND + " --omit=dev", id="omit-dev"),
+        pytest.param(AUDIT_COMMAND, AUDIT_COMMAND + " --audit-level=none", id="audit-level"),
+        pytest.param(AUDIT_COMMAND, AUDIT_COMMAND.replace(" --include=dev", ""), id="missing-flag"),
+        pytest.param(AUDIT_STEP, AUDIT_STEP + "        continue-on-error: true\n", id="step-mask"),
+        pytest.param("  audit:\n", "  audit:\n    continue-on-error: true\n", id="job-mask"),
+        pytest.param(AUDIT_STEP, AUDIT_STEP + "        if: ${{ false }}\n", id="step-condition"),
+        pytest.param(AUDIT_STEP, AUDIT_STEP + "        shell: bash {0}\n", id="step-shell"),
+        pytest.param(
+            AUDIT_STEP, AUDIT_STEP + "        working-directory: sdk\n", id="step-directory"
+        ),
+        pytest.param(
+            AUDIT_STEP, AUDIT_STEP + "        env: {NPM_CONFIG_OMIT: dev}\n", id="step-env"
+        ),
+        pytest.param("  audit:\n", "  audit:\n    env: {NPM_CONFIG_OMIT: dev}\n", id="job-env"),
+        pytest.param("jobs:\n", "env: {NPM_CONFIG_OMIT: dev}\njobs:\n", id="workflow-env"),
+        pytest.param(
+            "working-directory: ${{ matrix.package-directory }}",
+            "working-directory: sdk",
+            id="job-directory",
+        ),
+        pytest.param("      run:\n", "      run:\n        shell: bash {0}\n", id="job-shell"),
+        pytest.param(
+            "jobs:\n",
+            "defaults: {run: {shell: 'bash {0}', working-directory: sdk}}\njobs:\n",
+            id="workflow-defaults",
+        ),
+        pytest.param("ubuntu-latest", "windows-latest", id="runner"),
+        pytest.param("  audit:\n", "  audit:\n    container: node:22\n", id="container"),
+        pytest.param("  audit:\n", "  audit:\n    concurrency: shared\n", id="concurrency"),
+        pytest.param("[sdk, packages/tokenpak-js]", "[sdk]", id="matrix-drop"),
+        pytest.param("    - cron:", "    - paths: [sdk/**]\n      cron:", id="schedule-path"),
+        pytest.param("  workflow_dispatch:\n", "", id="manual-trigger"),
+        pytest.param("  contents: read", "  contents: write", id="permissions"),
+        pytest.param(
+            "          persist-credentials: false",
+            "          persist-credentials: false\n          ref: other-branch",
+            id="checkout-input",
+        ),
+        pytest.param(
+            "          package-manager-cache: false",
+            "          package-manager-cache: false\n          registry-url: https://example.invalid",
+            id="setup-node-input",
+        ),
+        pytest.param("actions/checkout@", "other/checkout@", id="checkout-action"),
+        pytest.param("actions/setup-node@", "other/setup-node@", id="setup-node-action"),
+        pytest.param(
+            AUDIT_STEP,
+            "      - uses: other/action@" + "a" * 40 + "\n" + AUDIT_STEP,
+            id="added-action",
+        ),
+        pytest.param(
+            AUDIT_STEP,
+            '      - run: echo NPM_CONFIG_OMIT=dev >> "$GITHUB_ENV"\n' + AUDIT_STEP,
+            id="github-env",
+        ),
+        pytest.param(
+            AUDIT_STEP,
+            '      - run: echo /tmp/bin >> "$GITHUB_PATH"\n' + AUDIT_STEP,
+            id="github-path",
+        ),
+    ],
+)
+def test_audit_topology_rejects_workflow_mutations(original, replacement):
+    source = WORKFLOW.read_text(encoding="utf-8")
+    assert original in source
+    mutated = yaml.load(source.replace(original, replacement, 1), Loader=yaml.BaseLoader)
+    with pytest.raises(AssertionError):
+        _assert_audit_topology(mutated)
+
+
+@pytest.mark.parametrize("step", [0, 1])
+@pytest.mark.parametrize("ref", ["v7", "a" * 39, "g" * 40])
+def test_audit_topology_requires_full_commit_sha(workflow, step, ref):
+    action = workflow["jobs"]["audit"]["steps"][step]
+    action["uses"] = action["uses"].split("@")[0] + "@" + ref
+    with pytest.raises(AssertionError):
+        _assert_audit_topology(workflow)
+
+
+def test_audit_topology_accepts_updated_action_shas(workflow):
+    for step in workflow["jobs"]["audit"]["steps"][:2]:
+        step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
+    _assert_audit_topology(workflow)
+
+
+@pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
+@pytest.mark.parametrize(
+    "filename", [".npmrc", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"]
+)
+def test_audit_inputs_reject_extra_config_or_lockfiles(tmp_path, directory, filename):
+    for package in PACKAGE_DIRECTORIES:
+        (tmp_path / package).mkdir(parents=True)
+        (tmp_path / package / "package-lock.json").touch()
+    (tmp_path / directory / filename).touch()
+    with pytest.raises(AssertionError, match=re.escape(filename)):
+        _assert_audit_inputs(tmp_path)
 
 
 @pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
