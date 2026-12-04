@@ -398,7 +398,9 @@ class TestRoutingDecision:
 
 
 # ---------------------------------------------------------------------------
-# tokenpak.routing.broker: only a listed tier from 1 (cheapest) to 4 ranks
+# tokenpak.routing.broker: a listed tier from 1 (cheapest) to 4 ranks, a
+# model that is not listed ranks as tier 2, and a model listed without a
+# valid tier never ranks
 # ---------------------------------------------------------------------------
 
 _MODEL_TIERS = {"claude-haiku-3-5": 1, "claude-sonnet-4-5": 2, "claude-opus-4-5": 3}
@@ -450,25 +452,128 @@ _INVALID_TIER_IDS = [
 ]
 
 
+# The tier helpers of tokenpak/routing/broker.py at 90c7b68647f97386c41b7188a76df8e9b6b84dea,
+# before this change. For a map whose tiers are all valid, the rankings must stay equal.
+def _base_get_tier(model, tiers):
+    if model in tiers:
+        return tiers[model]
+    short = model.split("/")[-1]
+    return tiers.get(short, 2)
+
+
+def _base_cheaper_models(model, tiers):
+    current_tier = _base_get_tier(model, tiers)
+    candidates = [(m, t) for m, t in tiers.items() if not m.startswith("_") and t < current_tier]
+    return [m for m, _ in sorted(candidates, key=lambda x: x[1])]
+
+
+def _base_more_capable_models(model, tiers):
+    current_tier = _base_get_tier(model, tiers)
+    candidates = [(m, t) for m, t in tiers.items() if not m.startswith("_") and t > current_tier]
+    return [m for m, _ in sorted(candidates, key=lambda x: x[1], reverse=True)]
+
+
+_VALID_MAP = {
+    "_comment": "tiers",
+    "cheap-1": 1,
+    "mid-1": 2,
+    "prem-1": 3,
+    "top-1": 4,
+    "pref-1": 1,
+    "anthropic/pref-1": 3,
+    "dated-1": 3,
+    "exact-1-20250929": 1,
+    "exact-1": 4,
+}
+_VALID_TIER_1 = ["cheap-1", "pref-1", "exact-1-20250929"]
+_VALID_TIER_3_AND_4 = ["top-1", "exact-1", "prem-1", "anthropic/pref-1", "dated-1"]
+
+
+@pytest.mark.parametrize(
+    ("requested", "tier"),
+    [
+        # Not listed: unknown, provider-prefixed, nested prefix.
+        ("unknown-1", 2),
+        ("openai/unknown-1", 2),
+        ("a/b/unknown-1", 2),
+        # The exact name decides before the name without a provider prefix.
+        ("pref-1", 1),
+        ("anthropic/pref-1", 3),
+        ("openai/pref-1", 1),
+        ("a/b/pref-1", 1),
+        # A dated name has no dateless match: it is not listed unless written as is.
+        ("dated-1-20250929", 2),
+        ("anthropic/dated-1-20250929", 2),
+        ("exact-1-20250929", 1),
+        ("anthropic/exact-1-20250929", 1),
+        ("exact-1", 4),
+        ("top-1", 4),
+    ],
+)
+def test_valid_map_ranks_as_before(requested, tier):
+    assert routing_broker.get_tier(requested, _VALID_MAP) == tier
+    assert routing_broker.get_tier(requested, _VALID_MAP) == _base_get_tier(requested, _VALID_MAP)
+    cheaper = routing_broker.cheaper_models(requested, _VALID_MAP)
+    capable = routing_broker.more_capable_models(requested, _VALID_MAP)
+    assert cheaper == _base_cheaper_models(requested, _VALID_MAP)
+    assert capable == _base_more_capable_models(requested, _VALID_MAP)
+    assert all(_VALID_MAP[m] < tier for m in cheaper)
+    assert all(_VALID_MAP[m] > tier for m in capable)
+    if tier == 2:
+        assert cheaper == _VALID_TIER_1
+        assert capable == _VALID_TIER_3_AND_4
+
+
+@pytest.mark.parametrize(
+    "requested",
+    ["unlisted-1", "anthropic/unlisted-1", "x/y/unlisted-1", "listed-1-20250929", "alias-1"],
+)
+@pytest.mark.parametrize("tier", [*_INVALID_TIERS, 2], ids=[*_INVALID_TIER_IDS, "valid-2"])
+def test_unlisted_source_ranks_as_tier_2(requested, tier):
+    # Only "listed-1" is listed, so its dated name and an alias are not.
+    tiers = {"listed-1": 3, "cheap-1": 1, "bad-1": tier, "mid-1": 2, "prem-1": 3, "top-1": 4}
+    assert routing_broker.get_tier(requested, tiers) == 2
+    # A tier-2 source has no tier-2 candidates, so "bad-1" never shows here.
+    assert routing_broker.cheaper_models(requested, tiers) == ["cheap-1"]
+    assert routing_broker.more_capable_models(requested, tiers) == ["top-1", "listed-1", "prem-1"]
+    valid = type(tier) is int and tier == 2
+    expected = ["cheap-1", "bad-1", "mid-1"] if valid else ["cheap-1", "mid-1"]
+    assert routing_broker.cheaper_models("listed-1", tiers) == expected
+
+
 @pytest.mark.parametrize("tier", _INVALID_TIERS, ids=_INVALID_TIER_IDS)
-@pytest.mark.parametrize("requested", ["source-1", "anthropic/source-1", "source-1-20250929"])
+@pytest.mark.parametrize("requested", ["source-1", "anthropic/source-1", "x/y/source-1"])
 def test_source_listed_with_an_invalid_tier_has_no_ranking(tier, requested):
     tiers = {"source-1": tier, "cheap-1": 1, "mid-1": 2, "top-1": 4}
     assert routing_broker.cheaper_models(requested, tiers) == []
     assert routing_broker.more_capable_models(requested, tiers) == []
+    # get_tier keeps its default for readers that show a tier.
     assert routing_broker.get_tier(requested, tiers) == 2
-    # Valid neighbours keep their rankings.
+    # The dated name is not listed, so it ranks as tier 2, as before.
+    assert routing_broker.cheaper_models("source-1-20250929", tiers) == ["cheap-1"]
+    assert routing_broker.more_capable_models("source-1-20250929", tiers) == ["top-1"]
+    # Valid neighbours keep their rankings and never list the invalid entry.
     assert routing_broker.cheaper_models("top-1", tiers) == ["cheap-1", "mid-1"]
     assert routing_broker.more_capable_models("cheap-1", tiers) == ["top-1", "mid-1"]
 
 
-@pytest.mark.parametrize("requested", ["unlisted-1", "anthropic/unlisted-1", "unlisted-1-20250929"])
-def test_unlisted_source_has_no_ranking(requested):
-    # get_tier keeps its default for display, but the rankings do not compare it.
-    tiers = {"cheap-1": 1, "mid-1": 2, "top-1": 4}
-    assert routing_broker.get_tier(requested, tiers) == 2
-    assert routing_broker.cheaper_models(requested, tiers) == []
-    assert routing_broker.more_capable_models(requested, tiers) == []
+@pytest.mark.parametrize("tier", _INVALID_TIERS, ids=_INVALID_TIER_IDS)
+def test_exact_listed_name_decides_before_the_bare_name(tier):
+    # An invalid exact entry is not replaced by a valid bare one, and the reverse.
+    tiers = {"anthropic/source-1": tier, "source-1": 3, "cheap-1": 1, "top-1": 4}
+    assert routing_broker.cheaper_models("anthropic/source-1", tiers) == []
+    assert routing_broker.more_capable_models("anthropic/source-1", tiers) == []
+    assert routing_broker.cheaper_models("source-1", tiers) == ["cheap-1"]
+    assert routing_broker.cheaper_models("openai/source-1", tiers) == ["cheap-1"]
+    tiers = {"anthropic/source-1": 3, "source-1": tier, "cheap-1": 1, "top-1": 4}
+    assert routing_broker.cheaper_models("anthropic/source-1", tiers) == ["cheap-1"]
+    assert routing_broker.more_capable_models("anthropic/source-1", tiers) == ["top-1"]
+    assert routing_broker.cheaper_models("openai/source-1", tiers) == []
+    assert routing_broker.more_capable_models("source-1", tiers) == []
+    # A dated entry written as is decides for that name only.
+    tiers = {"source-1-20250929": tier, "source-1": 3, "cheap-1": 1, "top-1": 4}
+    assert routing_broker.cheaper_models("source-1-20250929", tiers) == []
+    assert routing_broker.cheaper_models("source-1", tiers) == ["cheap-1"]
 
 
 @pytest.mark.parametrize("tier", _INVALID_TIERS, ids=_INVALID_TIER_IDS)
@@ -478,6 +583,9 @@ def test_candidate_with_an_invalid_tier_is_never_ranked(tier):
     assert routing_broker.more_capable_models("source-1", tiers) == ["top-1"]
     assert routing_broker.cheaper_models("top-1", tiers) == ["cheap-1", "mid-1", "source-1"]
     assert routing_broker.more_capable_models("cheap-1", tiers) == ["top-1", "source-1", "mid-1"]
+    # Nor for a source that is not listed.
+    assert routing_broker.cheaper_models("unlisted-1", tiers) == ["cheap-1"]
+    assert routing_broker.more_capable_models("unlisted-1", tiers) == ["top-1", "source-1"]
 
 
 @pytest.mark.parametrize(
@@ -493,17 +601,16 @@ def test_valid_tiers_keep_their_rank_order(tier, cheaper, more_capable):
     tiers = {"source-1": 3, "tested-1": tier, "cheap-1": 1, "mid-1": 2, "top-1": 4}
     assert routing_broker.cheaper_models("source-1", tiers) == cheaper
     assert routing_broker.more_capable_models("source-1", tiers) == more_capable
-    for name in ("tested-1", "anthropic/tested-1", "tested-1-20250929", "x/tested-1-20250929"):
+    assert routing_broker.cheaper_models("source-1", tiers) == _base_cheaper_models(
+        "source-1", tiers
+    )
+    assert routing_broker.more_capable_models("source-1", tiers) == _base_more_capable_models(
+        "source-1", tiers
+    )
+    for name in ("tested-1", "anthropic/tested-1", "x/y/tested-1"):
         assert routing_broker.get_tier(name, tiers) == tier
-    assert routing_broker.cheaper_models("source-1-20250929", tiers) == cheaper
-
-
-def test_first_listed_name_decides():
-    tiers = {"anthropic/source-1": None, "source-1": 3, "cheap-1": 1, "top-1": 4}
-    assert routing_broker.cheaper_models("anthropic/source-1", tiers) == []
-    assert routing_broker.cheaper_models("source-1", tiers) == ["cheap-1"]
-    dated = {"source-1-20250929": "3", "source-1": 3, "cheap-1": 1}
-    assert routing_broker.cheaper_models("source-1-20250929", dated) == []
+    for name in ("tested-1-20250929", "x/tested-1-20250929"):
+        assert routing_broker.get_tier(name, tiers) == 2
 
 
 def test_rankings_skip_keys_that_are_not_model_names():
@@ -535,11 +642,13 @@ def test_legacy_map_that_is_not_an_object_has_no_tiers(tmp_path, without_registr
     assert routing_broker.get_tier("source-1", tiers) == 2
 
 
-@pytest.mark.parametrize("tier", [None, "2", [], {}, 2.0, float("nan"), True, 0, 5, 10**400])
+@pytest.mark.parametrize("tier", _INVALID_TIERS, ids=_INVALID_TIER_IDS)
 def test_legacy_map_with_invalid_tiers_keeps_valid_rankings(tmp_path, without_registry, tier):
     path = tmp_path / "model_tiers.json"
     path.write_text(json.dumps({"_comment": "tiers", **_MODEL_TIERS, "bad-1": tier}))
     tiers = routing_broker._load_tiers(str(path))
+    # The invalid entry stays listed, so it is told apart from an unlisted name.
+    assert "bad-1" in tiers
     assert routing_broker.cheaper_models("claude-opus-4-5", tiers) == [
         "claude-haiku-3-5",
         "claude-sonnet-4-5",
@@ -548,8 +657,13 @@ def test_legacy_map_with_invalid_tiers_keeps_valid_rankings(tmp_path, without_re
         "claude-opus-4-5",
         "claude-sonnet-4-5",
     ]
-    assert routing_broker.cheaper_models("bad-1", tiers) == []
-    assert routing_broker.more_capable_models("bad-1", tiers) == []
+    for name in ("bad-1", "anthropic/bad-1"):
+        assert routing_broker.cheaper_models(name, tiers) == []
+        assert routing_broker.more_capable_models(name, tiers) == []
+        assert routing_broker.get_tier(name, tiers) == 2
+    for name in ("unlisted-1", "anthropic/unlisted-1", "bad-1-20250929"):
+        assert routing_broker.cheaper_models(name, tiers) == ["claude-haiku-3-5"]
+        assert routing_broker.more_capable_models(name, tiers) == ["claude-opus-4-5"]
 
 
 def test_bundled_legacy_map_still_ranks(without_registry):
@@ -557,6 +671,19 @@ def test_bundled_legacy_map_still_ranks(without_registry):
     tiers = routing_broker._load_tiers(path)
     raw = json.loads(Path(path).read_text())
     assert tiers == raw
+    names = [
+        *(m for m in raw if not m.startswith("_")),
+        "claude-sonnet-4-6-20250929",
+        "openrouter/claude-sonnet-4-6",
+        "claude-unknown-9",
+        "gpt-4o-2024-08-06",
+    ]
+    for name in names:
+        assert routing_broker.get_tier(name, tiers) == _base_get_tier(name, raw)
+        assert routing_broker.cheaper_models(name, tiers) == _base_cheaper_models(name, raw)
+        assert routing_broker.more_capable_models(name, tiers) == _base_more_capable_models(
+            name, raw
+        )
     cheaper = routing_broker.cheaper_models("claude-opus-4-6", tiers)
     assert cheaper == sorted((m for m, t in raw.items() if t in (1, 2, 3)), key=raw.get)
     capable = routing_broker.more_capable_models("claude-haiku-4-5", tiers)
@@ -608,10 +735,22 @@ def _routes(broker, tested):
     return decision.action, decision.selected_model
 
 
+def _upgrades(broker, tested):
+    """Route *tested* where no cheaper model is accepted, so only an upgrade can apply."""
+    broker._ledger = _Outcomes({(tested, _TASK_CODING): [False]})
+    decision = broker.route(tested, _TASK_CODING, complexity_score=9.0)
+    return decision.action, decision.selected_model
+
+
+# Names that the tier map does not list: an unknown id, its provider-prefixed
+# form, a dated name of a listed model and (on the registry path) an alias.
+_UNLISTED_NAMES = ("claude-unlisted-1", "anthropic/claude-unlisted-1", "claude-sonnet-4-5-20250929")
+
+
 @pytest.mark.parametrize(
     "tier",
-    [None, "2", [], 2.0, float("nan"), float("inf"), True, 0, 5, 10**400, 2],
-    ids=["null", "text", "list", "float", "nan", "inf", "true", "zero", "five", "oversized", "2"],
+    [*_INVALID_TIERS, 2],
+    ids=[*_INVALID_TIER_IDS, "2"],
 )
 def test_broker_routes_with_the_legacy_map(tmp_path, monkeypatch, tier):
     tiers = {"_comment": "tiers", **_MODEL_TIERS, "claude-sonnet-4-5": tier}
@@ -621,86 +760,103 @@ def test_broker_routes_with_the_legacy_map(tmp_path, monkeypatch, tier):
         broker = _new_broker(tmp_path)
     assert set(broker._tiers) == set(tiers)
     ranked = type(tier) is int and tier == 2
-    for tested in (
-        "claude-sonnet-4-5",
-        "anthropic/claude-sonnet-4-5",
-        "claude-sonnet-4-5-20250929",
-    ):
+    for tested in ("claude-sonnet-4-5", "anthropic/claude-sonnet-4-5", "x/y/claude-sonnet-4-5"):
         expected = ("downgrade", "claude-haiku-3-5") if ranked else ("passthrough", tested)
         assert _routes(broker, tested) == expected
-    assert _routes(broker, "claude-unlisted-1") == ("passthrough", "claude-unlisted-1")
+        expected = ("upgrade", "claude-opus-4-5") if ranked else ("passthrough", tested)
+        assert _upgrades(broker, tested) == expected
+    # A name that is not listed ranks as tier 2, as before this change.
+    for tested in _UNLISTED_NAMES:
+        assert _routes(broker, tested) == ("downgrade", "claude-haiku-3-5")
+        assert _upgrades(broker, tested) == ("upgrade", "claude-opus-4-5")
 
 
-@pytest.mark.parametrize(
-    "tier",
-    ["missing", None, "2", [], {}, 2.0, float("nan"), float("inf"), True, 0, 5, 10**400, 2],
-    ids=[
-        "missing",
-        "null",
-        "text",
-        "list",
-        "object",
-        "float",
-        "nan",
-        "inf",
-        "true",
-        "zero",
-        "five",
-        "oversized",
-        "2",
-    ],
-)
-def test_broker_routes_with_registry_tiers(tmp_path, monkeypatch, tier):
+def _registry_catalog(tmp_path, monkeypatch, sonnet):
     from tokenpak.models import _registry
 
-    sonnet = {"provider": "anthropic", "tier": tier, "input": 3, "output": 15}
-    sonnet["aliases"] = ["sonnet-alias"]
-    if tier == "missing":
-        del sonnet["tier"]
     models = {
         "claude-haiku-3-5": {"provider": "anthropic", "tier": 1, "input": 1, "output": 5},
         "claude-sonnet-4-5": sonnet,
-        "claude-opus-4-5": {"provider": "anthropic", "tier": 3, "input": 5, "output": 25},
+        "claude-opus-4-5": {
+            "provider": "anthropic",
+            "tier": 3,
+            "input": 5,
+            "output": 25,
+            "aliases": ["opus-alias"],
+        },
     }
     catalog = tmp_path / "catalog.json"
-    catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
-    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
-    monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
-    broker = _new_broker(tmp_path)
-    ranked = type(tier) is int and tier == 2
-    assert ("claude-sonnet-4-5" in broker._tiers) is ranked
-    assert ("anthropic/claude-sonnet-4-5" in broker._tiers) is ranked
-    assert broker._tiers["claude-opus-4-5"] == broker._tiers["anthropic/claude-opus-4-5"] == 3
-    for tested in (
-        "claude-sonnet-4-5",
-        "anthropic/claude-sonnet-4-5",
-        "claude-sonnet-4-5-20250929",
-    ):
-        expected = ("downgrade", "claude-haiku-3-5") if ranked else ("passthrough", tested)
-        assert _routes(broker, tested) == expected
-    # The broker map has no aliases, so a catalog alias is an unlisted name.
-    assert _routes(broker, "sonnet-alias") == ("passthrough", "sonnet-alias")
-
-
-@pytest.mark.parametrize("model", ["dall-e-3-unlisted", "my-finetune-x", "gpt-unknown-thing"])
-def test_registered_fallback_model_is_never_ranked(tmp_path, monkeypatch, model):
-    from tokenpak.models import _registry
-
-    catalog = tmp_path / "catalog.json"
-    models = {
-        "claude-haiku-3-5": {"provider": "anthropic", "tier": 1, "input": 1, "output": 5},
-        "claude-opus-4-5": {"provider": "anthropic", "tier": 3, "input": 5, "output": 25},
-    }
     catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
     monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
     registry = _registry.ModelRegistry()
     monkeypatch.setattr(_registry, "_instance", registry)
-    # Discovery registers what resolve() infers for a model the catalog does not list.
-    registry.register(registry.resolve(model))
+    return registry
+
+
+@pytest.mark.parametrize(
+    "tier",
+    ["missing", *_INVALID_TIERS, 2],
+    ids=["missing", *_INVALID_TIER_IDS, "2"],
+)
+def test_broker_routes_with_registry_tiers(tmp_path, monkeypatch, tier):
+    sonnet = {"provider": "anthropic", "tier": tier, "input": 3, "output": 15}
+    sonnet["aliases"] = ["sonnet-alias"]
+    if tier == "missing":
+        del sonnet["tier"]
+    registry = _registry_catalog(tmp_path, monkeypatch, sonnet)
     broker = _new_broker(tmp_path)
-    assert model not in broker._tiers
-    assert all(
-        not name.endswith(model)
-        for name in routing_broker.cheaper_models("claude-opus-4-5", broker._tiers)
+    ranked = type(tier) is int and tier == 2
+    # The row stays listed, so it is told apart from an unlisted name.
+    assert broker._tiers["claude-sonnet-4-5"] == (2 if ranked else None)
+    assert broker._tiers["anthropic/claude-sonnet-4-5"] == (2 if ranked else None)
+    assert broker._tiers["claude-opus-4-5"] == broker._tiers["anthropic/claude-opus-4-5"] == 3
+    assert set(broker._tiers) == set(registry.get_all_tiers())
+    # Readers that show a tier keep the default 2.
+    assert registry.get_all_tiers()["claude-sonnet-4-5"] == 2
+    assert routing_broker.get_tier("claude-sonnet-4-5", broker._tiers) == 2
+    for tested in ("claude-sonnet-4-5", "anthropic/claude-sonnet-4-5", "openai/claude-sonnet-4-5"):
+        expected = ("downgrade", "claude-haiku-3-5") if ranked else ("passthrough", tested)
+        assert _routes(broker, tested) == expected
+        expected = ("upgrade", "claude-opus-4-5") if ranked else ("passthrough", tested)
+        assert _upgrades(broker, tested) == expected
+    # The broker map has no aliases or dated names: those rank as tier 2, as before.
+    for tested in (*_UNLISTED_NAMES, "sonnet-alias", "opus-alias", "anthropic/sonnet-alias"):
+        assert _routes(broker, tested) == ("downgrade", "claude-haiku-3-5")
+        assert _upgrades(broker, tested) == ("upgrade", "claude-opus-4-5")
+
+
+@pytest.mark.parametrize(
+    "row",
+    [None, 5, "row", [], [{"tier": 2}], True, 1.5],
+    ids=["null", "number", "text", "empty-list", "list", "true", "float"],
+)
+def test_broker_never_ranks_an_unreadable_registry_row(tmp_path, monkeypatch, row):
+    _registry_catalog(tmp_path, monkeypatch, row)
+    broker = _new_broker(tmp_path)
+    assert broker._tiers["claude-sonnet-4-5"] is None
+    for tested in ("claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"):
+        assert _routes(broker, tested) == ("passthrough", tested)
+        assert _upgrades(broker, tested) == ("passthrough", tested)
+    assert routing_broker.cheaper_models("claude-opus-4-5", broker._tiers) == [
+        "claude-haiku-3-5",
+        "anthropic/claude-haiku-3-5",
+    ]
+    for tested in _UNLISTED_NAMES:
+        assert _routes(broker, tested) == ("downgrade", "claude-haiku-3-5")
+
+
+@pytest.mark.parametrize("model", ["dall-e-3-unlisted", "my-finetune-x", "claude-sonnet-unlisted"])
+def test_registered_discovered_model_ranks_as_before(tmp_path, monkeypatch, model):
+    registry = _registry_catalog(
+        tmp_path,
+        monkeypatch,
+        {"provider": "anthropic", "tier": 2, "input": 3, "output": 15},
     )
-    assert _routes(broker, model) == ("passthrough", model)
+    # Discovery registers what resolve() infers for a model the catalog does not list.
+    info = registry.resolve(model)
+    registry.register(info)
+    broker = _new_broker(tmp_path)
+    # As before this change, it ranks with the tier that resolve() gave it.
+    assert broker._tiers[model] == registry.get_all_tiers()[model] == info.tier == 2
+    assert model in routing_broker.cheaper_models("claude-opus-4-5", broker._tiers)
+    assert _routes(broker, model) == ("downgrade", "claude-haiku-3-5")

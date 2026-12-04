@@ -903,6 +903,7 @@ def test_malformed_catalog_containers_are_reported(
     registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, payload)
     assert registry.all_models() == []
     assert registry.get_all_tiers() == {}
+    assert registry.get_ranking_tiers() == {}
     assert registry.get_cheaper_alternative("gpt-eligible-1") is None
     # The pricing catalog keeps refusing a catalog without a models object.
     with pytest.raises(ValueError):
@@ -944,6 +945,9 @@ def test_skipped_row_is_not_priced_as_a_neighbour(
         assert catalog.get_model("gpt-4o-20240513").model == "gpt-4o"
         assert catalog.get_model("gpt-3.5-turbo-0125").model == "gpt-3.5-turbo"
     assert "gpt-4o-mini" not in bundled
+    # The broker's tier map lists the row as unranked, so it is not taken for an unlisted id.
+    assert registry.get_ranking_tiers()["gpt-4o-mini"] is None
+    assert registry.get_ranking_tiers()["gpt-4o"] == 3
     for request in requests:
         info = registry.resolve(request)
         if isinstance(bad_row, dict):
@@ -965,6 +969,7 @@ def test_reload_forgets_rows_skipped_by_the_previous_catalog(
     }
     registry, path, *_ = _readers(tmp_path, monkeypatch, {"models": models})
     assert registry.resolve("gpt-4o-mini").source == "inferred"
+    assert registry.get_ranking_tiers()["gpt-4o-mini"] is None
     models["gpt-4o-mini"] = {"provider": "openai", "tier": 1, "input": 0.15, "output": 0.6}
     path.write_text(json.dumps({"models": models}), encoding="utf-8")
     registry.reload(path)
@@ -972,11 +977,13 @@ def test_reload_forgets_rows_skipped_by_the_previous_catalog(
         "seed",
         1,
     )
+    assert registry.get_ranking_tiers()["gpt-4o-mini"] == 1
     # Without the row, the id resolves as any id the catalog does not list.
     del models["gpt-4o-mini"]
     path.write_text(json.dumps({"models": models}), encoding="utf-8")
     registry.reload(path)
     assert registry.resolve("gpt-4o-mini").model_id == "gpt-4o"
+    assert "gpt-4o-mini" not in registry.get_ranking_tiers()
 
 
 def test_skipped_dated_row_is_not_priced_as_its_undated_neighbour(
