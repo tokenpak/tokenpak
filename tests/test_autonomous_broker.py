@@ -1,20 +1,35 @@
 """Unit tests for Autonomous Broker (Phase 3.2)."""
 
-import pytest
+from __future__ import annotations
 
-pytest.importorskip("tokenpak.broker", reason="module not available in current build")
+import json
 import os
+import sys
 import tempfile
+from pathlib import Path
 
 import pytest
-from tokenpak.broker import (
-    DOWNGRADE_COOLDOWN,
-    Broker,
-    cheaper_models,
-    get_tier,
-    more_capable_models,
+
+from tokenpak.routing import broker as routing_broker
+
+try:
+    from tokenpak.broker import (
+        DOWNGRADE_COOLDOWN,
+        Broker,
+        cheaper_models,
+        get_tier,
+        more_capable_models,
+    )
+    from tokenpak.routing_ledger import RoutingLedger
+except ImportError:
+    _HAS_LEGACY_BROKER = False
+else:
+    _HAS_LEGACY_BROKER = True
+
+# The classes that use ``tokenpak.broker`` skip as the whole module used to.
+legacy_broker = pytest.mark.skipif(
+    not _HAS_LEGACY_BROKER, reason="module not available in current build"
 )
-from tokenpak.routing_ledger import RoutingLedger
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -75,6 +90,7 @@ def _flood_ledger(
 # ---------------------------------------------------------------------------
 
 
+@legacy_broker
 class TestModelTiers:
     def test_get_tier_known_model(self):
         assert get_tier("cheap-model", _TIERS) == 1
@@ -112,6 +128,7 @@ class TestModelTiers:
 # ---------------------------------------------------------------------------
 
 
+@legacy_broker
 class TestConfidenceGate:
     def setup_method(self):
         self.tmpdir = tempfile.mkdtemp()
@@ -141,6 +158,7 @@ class TestConfidenceGate:
 # ---------------------------------------------------------------------------
 
 
+@legacy_broker
 class TestDowngrade:
     def setup_method(self):
         self.tmpdir = tempfile.mkdtemp()
@@ -193,6 +211,7 @@ class TestDowngrade:
 # ---------------------------------------------------------------------------
 
 
+@legacy_broker
 class TestUpgrade:
     def setup_method(self):
         self.tmpdir = tempfile.mkdtemp()
@@ -237,6 +256,7 @@ class TestUpgrade:
 # ---------------------------------------------------------------------------
 
 
+@legacy_broker
 class TestForceModel:
     def setup_method(self):
         self.tmpdir = tempfile.mkdtemp()
@@ -261,6 +281,7 @@ class TestForceModel:
 # ---------------------------------------------------------------------------
 
 
+@legacy_broker
 class TestCooldown:
     def setup_method(self):
         self.tmpdir = tempfile.mkdtemp()
@@ -314,6 +335,7 @@ class TestCooldown:
 # ---------------------------------------------------------------------------
 
 
+@legacy_broker
 class TestRecordOutcome:
     def setup_method(self):
         self.tmpdir = tempfile.mkdtemp()
@@ -352,6 +374,7 @@ class TestRecordOutcome:
 # ---------------------------------------------------------------------------
 
 
+@legacy_broker
 class TestRoutingDecision:
     def setup_method(self):
         self.tmpdir = tempfile.mkdtemp()
@@ -372,3 +395,312 @@ class TestRoutingDecision:
             assert d.original_model != d.selected_model
             assert d.badge != ""
             assert d.confidence > 0.0
+
+
+# ---------------------------------------------------------------------------
+# tokenpak.routing.broker: only a listed tier from 1 (cheapest) to 4 ranks
+# ---------------------------------------------------------------------------
+
+_MODEL_TIERS = {"claude-haiku-3-5": 1, "claude-sonnet-4-5": 2, "claude-opus-4-5": 3}
+_TASK_SUMMARIZE = "SUMMARIZATION"
+_TASK_CODING = "CODING"
+_INVALID_TIERS = [
+    None,
+    "2",
+    "",
+    [],
+    [2],
+    {},
+    {"tier": 2},
+    1.0,
+    2.0,
+    2.5,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    True,
+    False,
+    0,
+    -1,
+    5,
+    10**18,
+    10**400,
+]
+_INVALID_TIER_IDS = [
+    "null",
+    "text",
+    "empty-text",
+    "empty-list",
+    "list",
+    "empty-object",
+    "object",
+    "float-1",
+    "float-2",
+    "fraction",
+    "nan",
+    "inf",
+    "-inf",
+    "true",
+    "false",
+    "zero",
+    "negative",
+    "above-frontier",
+    "oversized",
+    "oversized-float-overflow",
+]
+
+
+@pytest.mark.parametrize("tier", _INVALID_TIERS, ids=_INVALID_TIER_IDS)
+@pytest.mark.parametrize("requested", ["source-1", "anthropic/source-1", "source-1-20250929"])
+def test_source_listed_with_an_invalid_tier_has_no_ranking(tier, requested):
+    tiers = {"source-1": tier, "cheap-1": 1, "mid-1": 2, "top-1": 4}
+    assert routing_broker.cheaper_models(requested, tiers) == []
+    assert routing_broker.more_capable_models(requested, tiers) == []
+    assert routing_broker.get_tier(requested, tiers) == 2
+    # Valid neighbours keep their rankings.
+    assert routing_broker.cheaper_models("top-1", tiers) == ["cheap-1", "mid-1"]
+    assert routing_broker.more_capable_models("cheap-1", tiers) == ["top-1", "mid-1"]
+
+
+@pytest.mark.parametrize("requested", ["unlisted-1", "anthropic/unlisted-1", "unlisted-1-20250929"])
+def test_unlisted_source_has_no_ranking(requested):
+    # get_tier keeps its default for display, but the rankings do not compare it.
+    tiers = {"cheap-1": 1, "mid-1": 2, "top-1": 4}
+    assert routing_broker.get_tier(requested, tiers) == 2
+    assert routing_broker.cheaper_models(requested, tiers) == []
+    assert routing_broker.more_capable_models(requested, tiers) == []
+
+
+@pytest.mark.parametrize("tier", _INVALID_TIERS, ids=_INVALID_TIER_IDS)
+def test_candidate_with_an_invalid_tier_is_never_ranked(tier):
+    tiers = {"source-1": 3, "tested-1": tier, "cheap-1": 1, "mid-1": 2, "top-1": 4}
+    assert routing_broker.cheaper_models("source-1", tiers) == ["cheap-1", "mid-1"]
+    assert routing_broker.more_capable_models("source-1", tiers) == ["top-1"]
+    assert routing_broker.cheaper_models("top-1", tiers) == ["cheap-1", "mid-1", "source-1"]
+    assert routing_broker.more_capable_models("cheap-1", tiers) == ["top-1", "source-1", "mid-1"]
+
+
+@pytest.mark.parametrize(
+    ("tier", "cheaper", "more_capable"),
+    [
+        (1, ["tested-1", "cheap-1", "mid-1"], ["top-1"]),
+        (2, ["cheap-1", "tested-1", "mid-1"], ["top-1"]),
+        (3, ["cheap-1", "mid-1"], ["top-1"]),
+        (4, ["cheap-1", "mid-1"], ["tested-1", "top-1"]),
+    ],
+)
+def test_valid_tiers_keep_their_rank_order(tier, cheaper, more_capable):
+    tiers = {"source-1": 3, "tested-1": tier, "cheap-1": 1, "mid-1": 2, "top-1": 4}
+    assert routing_broker.cheaper_models("source-1", tiers) == cheaper
+    assert routing_broker.more_capable_models("source-1", tiers) == more_capable
+    for name in ("tested-1", "anthropic/tested-1", "tested-1-20250929", "x/tested-1-20250929"):
+        assert routing_broker.get_tier(name, tiers) == tier
+    assert routing_broker.cheaper_models("source-1-20250929", tiers) == cheaper
+
+
+def test_first_listed_name_decides():
+    tiers = {"anthropic/source-1": None, "source-1": 3, "cheap-1": 1, "top-1": 4}
+    assert routing_broker.cheaper_models("anthropic/source-1", tiers) == []
+    assert routing_broker.cheaper_models("source-1", tiers) == ["cheap-1"]
+    dated = {"source-1-20250929": "3", "source-1": 3, "cheap-1": 1}
+    assert routing_broker.cheaper_models("source-1-20250929", dated) == []
+
+
+def test_rankings_skip_keys_that_are_not_model_names():
+    tiers = {"source-1": 3, 1: 1, None: 2, ("cheap",): 1, "cheap-1": 1, "top-1": 4}
+    assert routing_broker.cheaper_models("source-1", tiers) == ["cheap-1"]
+    assert routing_broker.more_capable_models("source-1", tiers) == ["top-1"]
+
+
+def test_private_keys_are_never_ranked():
+    tiers = {"_comment": 1, "_meta": "tiers", "source-1": 3, "top-1": 4}
+    assert routing_broker.cheaper_models("source-1", tiers) == []
+    assert routing_broker.more_capable_models("source-1", tiers) == ["top-1"]
+
+
+@pytest.fixture
+def without_registry(monkeypatch):
+    """Make ``tokenpak.models`` unimportable, as when the broker reads its legacy map."""
+    monkeypatch.setitem(sys.modules, "tokenpak.models", None)
+
+
+@pytest.mark.parametrize("text", ["null", "[1, 2]", "5", "1.5", "true", '"tiers"'])
+def test_legacy_map_that_is_not_an_object_has_no_tiers(tmp_path, without_registry, text):
+    path = tmp_path / "model_tiers.json"
+    path.write_text(text)
+    tiers = routing_broker._load_tiers(str(path))
+    assert tiers == {}
+    assert routing_broker.cheaper_models("source-1", tiers) == []
+    assert routing_broker.more_capable_models("source-1", tiers) == []
+    assert routing_broker.get_tier("source-1", tiers) == 2
+
+
+@pytest.mark.parametrize("tier", [None, "2", [], {}, 2.0, float("nan"), True, 0, 5, 10**400])
+def test_legacy_map_with_invalid_tiers_keeps_valid_rankings(tmp_path, without_registry, tier):
+    path = tmp_path / "model_tiers.json"
+    path.write_text(json.dumps({"_comment": "tiers", **_MODEL_TIERS, "bad-1": tier}))
+    tiers = routing_broker._load_tiers(str(path))
+    assert routing_broker.cheaper_models("claude-opus-4-5", tiers) == [
+        "claude-haiku-3-5",
+        "claude-sonnet-4-5",
+    ]
+    assert routing_broker.more_capable_models("claude-haiku-3-5", tiers) == [
+        "claude-opus-4-5",
+        "claude-sonnet-4-5",
+    ]
+    assert routing_broker.cheaper_models("bad-1", tiers) == []
+    assert routing_broker.more_capable_models("bad-1", tiers) == []
+
+
+def test_bundled_legacy_map_still_ranks(without_registry):
+    path = routing_broker.DEFAULT_TIERS_PATH
+    tiers = routing_broker._load_tiers(path)
+    raw = json.loads(Path(path).read_text())
+    assert tiers == raw
+    cheaper = routing_broker.cheaper_models("claude-opus-4-6", tiers)
+    assert cheaper == sorted((m for m, t in raw.items() if t in (1, 2, 3)), key=raw.get)
+    capable = routing_broker.more_capable_models("claude-haiku-4-5", tiers)
+    assert capable == sorted(
+        (m for m, t in raw.items() if t in (2, 3, 4)), key=raw.get, reverse=True
+    )
+
+
+def _new_broker(tmp_path):
+    # The ledger is replaced by _Outcomes below, so it needs no file on disk.
+    return routing_broker.Broker(
+        ledger_path=":memory:",
+        elo_path=str(tmp_path / "elo.json"),
+        tiers_path=str(tmp_path / "model_tiers.json"),
+        min_samples=1,
+    )
+
+
+class _Outcomes:
+    """Reviewed outcomes held in memory, so route tests make no ledger writes."""
+
+    def __init__(self, outcomes):
+        self._outcomes = outcomes
+
+    def sample_count(self, model, task_type):
+        return len(self._outcomes.get((model, task_type), []))
+
+    def acceptance_rate(self, model, task_type):
+        results = self._outcomes.get((model, task_type), [])
+        return sum(results) / len(results) if results else 0.0
+
+
+def _routes(broker, tested):
+    """Route the reference models and *tested* through *broker*."""
+    # The cheap model is always accepted on summaries and every requested model is confident.
+    broker._ledger = _Outcomes(
+        {
+            ("claude-haiku-3-5", _TASK_SUMMARIZE): [True],
+            ("claude-opus-4-5", _TASK_SUMMARIZE): [True],
+            ("claude-haiku-3-5", _TASK_CODING): [False],
+            (tested, _TASK_SUMMARIZE): [False],
+        }
+    )
+    downgrade = broker.route("claude-opus-4-5", _TASK_SUMMARIZE, complexity_score=3.0)
+    upgrade = broker.route("claude-haiku-3-5", _TASK_CODING, complexity_score=9.0)
+    assert (downgrade.action, downgrade.selected_model) == ("downgrade", "claude-haiku-3-5")
+    assert (upgrade.action, upgrade.selected_model) == ("upgrade", "claude-opus-4-5")
+    decision = broker.route(tested, _TASK_SUMMARIZE, complexity_score=9.0)
+    return decision.action, decision.selected_model
+
+
+@pytest.mark.parametrize(
+    "tier",
+    [None, "2", [], 2.0, float("nan"), float("inf"), True, 0, 5, 10**400, 2],
+    ids=["null", "text", "list", "float", "nan", "inf", "true", "zero", "five", "oversized", "2"],
+)
+def test_broker_routes_with_the_legacy_map(tmp_path, monkeypatch, tier):
+    tiers = {"_comment": "tiers", **_MODEL_TIERS, "claude-sonnet-4-5": tier}
+    (tmp_path / "model_tiers.json").write_text(json.dumps(tiers))
+    with monkeypatch.context() as patched:
+        patched.setitem(sys.modules, "tokenpak.models", None)
+        broker = _new_broker(tmp_path)
+    assert set(broker._tiers) == set(tiers)
+    ranked = type(tier) is int and tier == 2
+    for tested in (
+        "claude-sonnet-4-5",
+        "anthropic/claude-sonnet-4-5",
+        "claude-sonnet-4-5-20250929",
+    ):
+        expected = ("downgrade", "claude-haiku-3-5") if ranked else ("passthrough", tested)
+        assert _routes(broker, tested) == expected
+    assert _routes(broker, "claude-unlisted-1") == ("passthrough", "claude-unlisted-1")
+
+
+@pytest.mark.parametrize(
+    "tier",
+    ["missing", None, "2", [], {}, 2.0, float("nan"), float("inf"), True, 0, 5, 10**400, 2],
+    ids=[
+        "missing",
+        "null",
+        "text",
+        "list",
+        "object",
+        "float",
+        "nan",
+        "inf",
+        "true",
+        "zero",
+        "five",
+        "oversized",
+        "2",
+    ],
+)
+def test_broker_routes_with_registry_tiers(tmp_path, monkeypatch, tier):
+    from tokenpak.models import _registry
+
+    sonnet = {"provider": "anthropic", "tier": tier, "input": 3, "output": 15}
+    sonnet["aliases"] = ["sonnet-alias"]
+    if tier == "missing":
+        del sonnet["tier"]
+    models = {
+        "claude-haiku-3-5": {"provider": "anthropic", "tier": 1, "input": 1, "output": 5},
+        "claude-sonnet-4-5": sonnet,
+        "claude-opus-4-5": {"provider": "anthropic", "tier": 3, "input": 5, "output": 25},
+    }
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
+    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+    monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+    broker = _new_broker(tmp_path)
+    ranked = type(tier) is int and tier == 2
+    assert ("claude-sonnet-4-5" in broker._tiers) is ranked
+    assert ("anthropic/claude-sonnet-4-5" in broker._tiers) is ranked
+    assert broker._tiers["claude-opus-4-5"] == broker._tiers["anthropic/claude-opus-4-5"] == 3
+    for tested in (
+        "claude-sonnet-4-5",
+        "anthropic/claude-sonnet-4-5",
+        "claude-sonnet-4-5-20250929",
+    ):
+        expected = ("downgrade", "claude-haiku-3-5") if ranked else ("passthrough", tested)
+        assert _routes(broker, tested) == expected
+    # The broker map has no aliases, so a catalog alias is an unlisted name.
+    assert _routes(broker, "sonnet-alias") == ("passthrough", "sonnet-alias")
+
+
+@pytest.mark.parametrize("model", ["dall-e-3-unlisted", "my-finetune-x", "gpt-unknown-thing"])
+def test_registered_fallback_model_is_never_ranked(tmp_path, monkeypatch, model):
+    from tokenpak.models import _registry
+
+    catalog = tmp_path / "catalog.json"
+    models = {
+        "claude-haiku-3-5": {"provider": "anthropic", "tier": 1, "input": 1, "output": 5},
+        "claude-opus-4-5": {"provider": "anthropic", "tier": 3, "input": 5, "output": 25},
+    }
+    catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
+    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+    registry = _registry.ModelRegistry()
+    monkeypatch.setattr(_registry, "_instance", registry)
+    # Discovery registers what resolve() infers for a model the catalog does not list.
+    registry.register(registry.resolve(model))
+    broker = _new_broker(tmp_path)
+    assert model not in broker._tiers
+    assert all(
+        not name.endswith(model)
+        for name in routing_broker.cheaper_models("claude-opus-4-5", broker._tiers)
+    )
+    assert _routes(broker, model) == ("passthrough", model)

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -575,3 +578,644 @@ def test_reprocess_honors_explicit_pricing_version(tmp_path: Path) -> None:
             "SELECT pricing_version FROM tp_costs WHERE trace_id='trace-1'"
         ).fetchone()[0]
     assert version == "override-v1"
+
+
+# ---------------------------------------------------------------------------
+# Malformed seed catalog parts: every reader keeps the valid rows
+# ---------------------------------------------------------------------------
+
+_BAND = {
+    "id": "standard-text",
+    "selectors": {"min_input_tokens": 0, "max_input_tokens": 1000001},
+    "rates": {"input": 9, "output": 18},
+    "provenance": {"source": "official", "source_url": "https://example.com/pricing"},
+}
+_BAD_RATES = [None, "8", "", True, False, -1, -0.5, float("nan"), float("inf"), 10**400, [], {}]
+_BAD_RATE_IDS = [
+    "null",
+    "text",
+    "empty-text",
+    "true",
+    "false",
+    "negative",
+    "negative-fraction",
+    "nan",
+    "inf",
+    "oversized",
+    "list",
+    "object",
+]
+
+
+def _catalog_models() -> dict[str, dict[str, object]]:
+    return {
+        "gpt-source-1": {"provider": "openai", "tier": 3, "input": 10, "output": 20},
+        "gpt-eligible-1": {
+            "provider": "openai",
+            "tier": 2,
+            "input": 5,
+            "output": 10,
+            "cache_read": 0.5,
+            "cache_write": None,
+            "aliases": ["gpt-eligible-alias"],
+        },
+        "gpt-banded-1": {
+            "provider": "openai",
+            "tier": 4,
+            "input": 9,
+            "output": 18,
+            "pricing_bands": [_BAND],
+        },
+        "gpt-tested-1": {
+            "provider": "openai",
+            "tier": 2,
+            "input": 8,
+            "output": 16,
+            "aliases": ["gpt-tested-alias"],
+        },
+    }
+
+
+# Rows and aliases each reader keeps when the tested part is valid.
+_VALID_ROWS = {"gpt-source-1": 10, "gpt-eligible-1": 5, "gpt-banded-1": 9, "gpt-tested-1": 8}
+_VALID_ALIASES = {"gpt-eligible-alias": "gpt-eligible-1", "gpt-tested-alias": "gpt-tested-1"}
+
+
+def _readers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: object):
+    """Load *payload* through the registry and both telemetry readers."""
+    from tokenpak.models import _registry
+    from tokenpak.telemetry.cost import _bundled_models_by_name
+    from tokenpak.telemetry.pricing import PricingCatalog
+
+    path = tmp_path / "seed_catalog.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", path)
+    registry = _registry.ModelRegistry()
+    registry.resolve("gpt-source-1")
+    return registry, path, PricingCatalog, _bundled_models_by_name(path)
+
+
+@pytest.mark.parametrize(
+    ("case", "value", "warning"),
+    [
+        *(
+            ("row", v, "Model gpt-tested-1: catalog row is not an object")
+            for v in (None, 5, 1.5, True, "gpt-eligible-1", [], [{"tier": 2}])
+        ),
+        *(
+            ("aliases", v, "Model gpt-tested-1: aliases is not a list")
+            for v in (None, 5, 1.5, True, False, "abc", {}, {"gpt-tested-alias": 1})
+        ),
+        *(
+            ("alias", v, "Model gpt-tested-1: invalid alias")
+            for v in (None, 5, 1.5, float("nan"), float("inf"), True, "", [], ["x"], {}, {"a": 1})
+        ),
+    ],
+)
+@pytest.mark.parametrize("reload", [False, True], ids=["lazy-load", "reload"])
+def test_rows_and_aliases_are_read_alike_by_every_reader(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+    value: object,
+    warning: str,
+    reload: bool,
+) -> None:
+    models: dict[str, object] = dict(_catalog_models())
+    tested = models["gpt-tested-1"]
+    assert isinstance(tested, dict)
+    rows, aliases = dict(_VALID_ROWS), dict(_VALID_ALIASES)
+    if case == "row":
+        models["gpt-tested-1"] = value
+        del rows["gpt-tested-1"], aliases["gpt-tested-alias"]
+    elif case == "aliases":
+        tested["aliases"] = value
+        del aliases["gpt-tested-alias"]
+    else:
+        tested["aliases"] = ["gpt-tested-alias", value, "gpt-tested-other"]
+        aliases["gpt-tested-other"] = "gpt-tested-1"
+    payload = {"models": models}
+    registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, payload)
+    if reload:
+        caplog.clear()
+        registry.reload(path)
+        bundled = cost_module._bundled_models_by_name(path)
+
+    # Registry: suggestions, aliases and prices of valid rows survive.
+    suggestion = ("gpt-tested-1", 0.2) if "gpt-tested-1" in rows else ("gpt-eligible-1", 0.5)
+    assert registry.get_cheaper_alternative("gpt-source-1") == suggestion
+    assert {m.model_id: m.input_per_mtok for m in registry.all_models()} == rows
+    for alias, model in aliases.items():
+        assert registry.resolve(alias).model_id == model
+    for info in registry.all_models():
+        assert all(type(alias) is str and alias for alias in info.aliases)
+
+    # Both telemetry readers accept the same rows and aliases as the registry.
+    for catalog in (catalog_type.load(path), catalog_type.from_dict(json.loads(path.read_text()))):
+        prices = {m: p.input_per_token * 1e6 for m, p in catalog.models.items()}
+        assert prices == pytest.approx(rows)
+        assert catalog.aliases == aliases
+        for alias, model in aliases.items():
+            assert catalog.get_model(alias) is catalog.models[model]
+    assert {m: row["input"] for m, row in bundled.items() if m in rows} == rows
+    assert set(bundled) == set(rows) | set(aliases)
+    for alias, model in aliases.items():
+        assert bundled[alias] is bundled[model]
+
+    messages = [record.getMessage() for record in caplog.records]
+    # The registry, PricingCatalog.load, PricingCatalog.from_dict and cost report it once each.
+    assert messages.count(warning) == 4
+    assert [m for m in messages if m.startswith("Model ") and m != warning] == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        (field, value)
+        for field in ("input", "output", "cache_read", "cache_write")
+        # null is a valid cache rate: the provider does not cache.
+        for value in _BAD_RATES
+        if not (field.startswith("cache_") and value is None)
+    ],
+    ids=[
+        f"{field}-{value_id}"
+        for field in ("input", "output", "cache_read", "cache_write")
+        for value_id in _BAD_RATE_IDS
+        if not (field.startswith("cache_") and value_id == "null")
+    ],
+)
+def test_invalid_rate_skips_only_its_row_in_the_telemetry_readers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    field: str,
+    value: object,
+) -> None:
+    models = _catalog_models()
+    models["gpt-tested-1"][field] = value
+    registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, {"models": models})
+    rows = {m: p for m, p in _VALID_ROWS.items() if m != "gpt-tested-1"}
+    for catalog in (catalog_type.load(path), catalog_type.from_dict(json.loads(path.read_text()))):
+        assert {m: p.input_per_token * 1e6 for m, p in catalog.models.items()} == pytest.approx(
+            rows
+        )
+        assert "gpt-tested-alias" not in catalog.aliases
+        assert catalog.get_model("gpt-eligible-alias") is catalog.models["gpt-eligible-1"]
+    assert set(bundled) == set(rows) | {"gpt-eligible-alias"}
+    # The registry keeps the row as written; its suggestions compare only input and
+    # output rates, and refuse invalid ones.
+    assert registry.resolve("gpt-tested-1").model_id == "gpt-tested-1"
+    suggestion = ("gpt-tested-1", 0.2) if field.startswith("cache_") else ("gpt-eligible-1", 0.5)
+    assert registry.get_cheaper_alternative("gpt-source-1") == suggestion
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages.count("Model gpt-tested-1: invalid rate") == 2
+    assert messages.count("Model gpt-tested-1: catalog row has no valid provider and rates") == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("input", None),
+        ("output", None),
+        ("provider", None),
+        *(("provider", v) for v in (None, "", 5, True, [], {"name": "openai"})),
+    ],
+    ids=[
+        "missing-input",
+        "missing-output",
+        "missing-provider",
+        "null-provider",
+        "empty-provider",
+        "int-provider",
+        "true-provider",
+        "list-provider",
+        "object-provider",
+    ],
+)
+def test_seed_rows_need_a_provider_and_published_rates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    field: str,
+    value: object,
+) -> None:
+    models = _catalog_models()
+    if value is None and field != "provider" or (field == "provider" and value is None):
+        del models["gpt-tested-1"][field]
+    else:
+        models["gpt-tested-1"][field] = value
+    registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, {"models": models})
+    # The seed store records only published rates, so the row is left out there ...
+    assert set(bundled) == set(_VALID_ROWS) - {"gpt-tested-1"} | {"gpt-eligible-alias"}
+    assert [r.getMessage() for r in caplog.records].count(
+        "Model gpt-tested-1: catalog row has no valid provider and rates"
+    ) == 1
+    # ... while the registry and the pricing catalog keep their existing defaults.
+    assert registry.resolve("gpt-tested-1").model_id == "gpt-tested-1"
+    catalog = catalog_type.load(path)
+    assert set(catalog.models) == set(_VALID_ROWS)
+    if field == "input":
+        assert catalog.models["gpt-tested-1"].input_per_token == 0.0
+
+
+@pytest.mark.parametrize(
+    "windows",
+    [
+        None,
+        [],
+        "gpt-tested-1",
+        5,
+        *(
+            {"gpt-tested-1": v, "gpt-eligible-1": 128000}
+            for v in (None, "200000", "", 1.5, 200000.0, 0, -1, True, 2**63, 10**400, [], {})
+        ),
+    ],
+)
+def test_invalid_context_windows_stay_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    windows: object,
+) -> None:
+    from tokenpak.models import _registry
+    from tokenpak.proxy.spend_guard._context_window import get_model_max_context
+
+    payload = {"context_windows": windows, "models": _catalog_models()}
+    registry, _path, _catalog, _bundled = _readers(tmp_path, monkeypatch, payload)
+    monkeypatch.setattr(_registry, "_instance", registry)
+    assert get_model_max_context("gpt-tested-1") is None
+    assert registry.resolve("gpt-tested-1").max_input_tokens is None
+    expected = 128000 if isinstance(windows, dict) else None
+    assert get_model_max_context("gpt-eligible-1") == expected
+    assert registry.get_cheaper_alternative("gpt-source-1") == ("gpt-tested-1", 0.2)
+    messages = [r.getMessage() for r in caplog.records if "context window" in r.getMessage()]
+    if isinstance(windows, dict):
+        assert messages == ["Model gpt-tested-1: invalid context window"]
+    else:
+        assert (
+            sum(r.getMessage().endswith("context_windows is not an object") for r in caplog.records)
+            == 1
+        )
+
+
+def test_valid_context_window_bounds_are_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = {"context_windows": {"gpt-tested-1": 1, "gpt-eligible-1": 2**63 - 1}}
+    registry, *_ = _readers(tmp_path, monkeypatch, {**payload, "models": _catalog_models()})
+    assert registry.get_max_context("gpt-tested-1") == 1
+    assert registry.get_max_context("gpt-eligible-1") == 2**63 - 1
+
+
+@pytest.mark.parametrize("meta", [None, [], "v9", 5, True])
+def test_meta_that_is_not_an_object_keeps_the_prices(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    meta: object,
+) -> None:
+    payload = {"_meta": meta, "models": _catalog_models()}
+    _registry_obj, path, catalog_type, _bundled = _readers(tmp_path, monkeypatch, payload)
+    for catalog in (catalog_type.load(path), catalog_type.from_dict(payload)):
+        assert (catalog.version, catalog.updated) == ("v1", None)
+        assert set(catalog.models) == set(_VALID_ROWS)
+    assert sum(r.getMessage().endswith("_meta is not an object") for r in caplog.records) == 2
+
+
+_BAD_CONTAINERS = [None, [], [{"gpt-eligible-1": {"tier": 2}}], "models", 5, 1.5, True]
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        *(({"models": v}, "models is not an object") for v in _BAD_CONTAINERS),
+        *((v, "is not a JSON object") for v in (None, [], "catalog", 5)),
+    ],
+)
+def test_malformed_catalog_containers_are_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    payload: object,
+    message: str,
+) -> None:
+    registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, payload)
+    assert registry.all_models() == []
+    assert registry.get_all_tiers() == {}
+    assert registry.get_cheaper_alternative("gpt-eligible-1") is None
+    # The pricing catalog keeps refusing a catalog without a models object.
+    with pytest.raises(ValueError):
+        catalog_type.load(path)
+    with pytest.raises(ValueError):
+        catalog_type.from_dict(payload)
+    assert bundled == {}
+    assert sum(record.getMessage().endswith(message) for record in caplog.records) == 2
+
+
+def test_missing_models_container_keeps_each_reader_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = {"_meta": {"version": "v9"}}
+    registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, payload)
+    assert registry.all_models() == []
+    with pytest.raises(ValueError, match="missing a 'models' key"):
+        catalog_type.load(path)
+    assert catalog_type.from_dict(payload).models == {}
+    assert bundled == {}
+
+
+@pytest.mark.parametrize("bad_row", [None, [{"tier": 2}], {"provider": "openai", "input": "1"}])
+def test_skipped_row_is_not_priced_as_a_neighbour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_row: object
+) -> None:
+    models: dict[str, object] = {
+        "gpt-4o": {"provider": "openai", "tier": 3, "input": 2.5, "output": 10},
+        "gpt-4o-mini": bad_row,
+        "gpt-3.5-turbo": {"provider": "openai", "tier": 1, "input": 0.5, "output": 1.5},
+    }
+    registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, {"models": models})
+    requests = ["gpt-4o-mini", "gpt-4o-mini-20240718", "gpt-4o-mini-high"]
+    for catalog in (catalog_type.load(path), catalog_type.from_dict({"models": models})):
+        for request in requests:
+            assert catalog.get_model(request) is None, request
+            assert catalog.compute_cost(request, 1000, 1000, 10).pricing_version == "unknown"
+        # Requests the readable rows answer keep their prices.
+        assert catalog.get_model("gpt-4o-20240513").model == "gpt-4o"
+        assert catalog.get_model("gpt-3.5-turbo-0125").model == "gpt-3.5-turbo"
+    assert "gpt-4o-mini" not in bundled
+    for request in requests:
+        info = registry.resolve(request)
+        if isinstance(bad_row, dict):
+            # The registry keeps a row whose rates it cannot use, as written.
+            assert info.model_id == "gpt-4o-mini"
+            continue
+        assert (info.source, info.model_id) == ("inferred", request)
+        assert registry.get_cheaper_alternative(request) is None
+    assert registry.resolve("gpt-4o-2024-05-13").model_id == "gpt-4o"
+    assert registry.get_cheaper_alternative("gpt-4o") == ("gpt-3.5-turbo", 0.8)
+
+
+def test_reload_forgets_rows_skipped_by_the_previous_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models: dict[str, object] = {
+        "gpt-4o": {"provider": "openai", "tier": 3, "input": 2.5, "output": 10},
+        "gpt-4o-mini": None,
+    }
+    registry, path, *_ = _readers(tmp_path, monkeypatch, {"models": models})
+    assert registry.resolve("gpt-4o-mini").source == "inferred"
+    models["gpt-4o-mini"] = {"provider": "openai", "tier": 1, "input": 0.15, "output": 0.6}
+    path.write_text(json.dumps({"models": models}), encoding="utf-8")
+    registry.reload(path)
+    assert (registry.resolve("gpt-4o-mini").source, registry.get_all_tiers()["gpt-4o-mini"]) == (
+        "seed",
+        1,
+    )
+    # Without the row, the id resolves as any id the catalog does not list.
+    del models["gpt-4o-mini"]
+    path.write_text(json.dumps({"models": models}), encoding="utf-8")
+    registry.reload(path)
+    assert registry.resolve("gpt-4o-mini").model_id == "gpt-4o"
+
+
+def test_skipped_dated_row_is_not_priced_as_its_undated_neighbour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models: dict[str, object] = {
+        "gpt-4o": {"provider": "openai", "tier": 3, "input": 2.5, "output": 10},
+        "gpt-4o-20240513": [{"input": 5}],
+    }
+    registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, {"models": models})
+    info = registry.resolve("gpt-4o-20240513")
+    assert (info.model_id, info.source) == ("gpt-4o-20240513", "inferred")
+    assert catalog_type.load(path).get_model("gpt-4o-20240513") is None
+    assert registry.resolve("gpt-4o-20240806").model_id == "gpt-4o"
+    assert catalog_type.load(path).get_model("gpt-4o-20240806").model == "gpt-4o"
+    assert set(bundled) == {"gpt-4o"}
+
+
+def test_dated_request_for_a_skipped_row_is_not_priced_as_a_longer_neighbour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models: dict[str, object] = {
+        "gpt-4o": None,
+        "gpt-4o-mini": {"provider": "openai", "tier": 1, "input": 0.15, "output": 0.6},
+    }
+    registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, {"models": models})
+    for catalog in (catalog_type.load(path), catalog_type.from_dict({"models": models})):
+        assert catalog.get_model("gpt-4o-20240513") is None
+        assert catalog.get_model("gpt-4o-mini-20240718").model == "gpt-4o-mini"
+    assert registry.resolve("gpt-4o-20240513").source == "inferred"
+    assert registry.resolve("gpt-4o-mini-20240718").model_id == "gpt-4o-mini"
+    assert set(bundled) == {"gpt-4o-mini"}
+
+
+def _mixed_pricing_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point the bundled pricing catalog at one with malformed and valid rows."""
+    from tokenpak.telemetry import pricing as pricing_module
+
+    models: dict[str, object] = dict(_catalog_models())
+    models["gpt-bad-row-1"] = [{"tier": 2}]
+    models["gpt-bad-rate-1"] = {"provider": "openai", "input": "8", "output": 16}
+    models["gpt-bad-alias-1"] = {"provider": "openai", "input": 7, "output": 14, "aliases": 5}
+    path = tmp_path / "pricing_catalog.json"
+    meta = {"version": "v9", "updated": "2026-12-01"}
+    path.write_text(json.dumps({"_meta": meta, "models": models}), encoding="utf-8")
+    monkeypatch.setattr(pricing_module, "_CATALOG_PATH", path)
+    monkeypatch.setattr(pricing_module, "_default_catalog", None)
+
+
+def test_baseline_cost_uses_valid_rows_of_a_mixed_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tokenpak.telemetry.pricing import compute_baseline_cost
+
+    _mixed_pricing_catalog(tmp_path, monkeypatch)
+    assert compute_baseline_cost("gpt-eligible-1", 1_000_000) == pytest.approx(5.0)
+    assert compute_baseline_cost("gpt-eligible-alias", 1_000_000) == pytest.approx(5.0)
+    assert compute_baseline_cost("gpt-bad-alias-1", 1_000_000) == pytest.approx(7.0)
+
+
+def test_pricing_endpoint_lists_valid_rows_of_a_mixed_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    testclient = pytest.importorskip("fastapi.testclient", reason="requires the serve extra")
+    from tokenpak.telemetry.server import create_app
+    from tokenpak.telemetry.storage import TelemetryDB
+
+    _mixed_pricing_catalog(tmp_path, monkeypatch)
+    db = tmp_path / "http.db"
+    CostEngine(str(db))
+    with testclient.TestClient(create_app(db_path=str(db), storage=TelemetryDB(db))) as client:
+        response = client.get("/v1/pricing")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["version"] == "v9"
+    assert body["models"] == sorted([*_VALID_ROWS, "gpt-bad-alias-1"])
+
+
+def test_forecast_provenance_uses_valid_rows_of_a_mixed_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from tokenpak.proxy.session_forecast import PriceFreshness, _catalog_provenance
+
+    _mixed_pricing_catalog(tmp_path, monkeypatch)
+    as_of = datetime(2026, 12, 4, tzinfo=timezone.utc)
+
+    def turns(*models: str) -> list[SimpleNamespace]:
+        return [
+            SimpleNamespace(row=SimpleNamespace(pricing_source="seed", model=m)) for m in models
+        ]
+
+    known = _catalog_provenance(turns("gpt-eligible-1", "gpt-eligible-alias"), as_of)
+    assert (known.catalog_version, known.freshness) == ("v9", PriceFreshness.FRESH)
+    unknown = _catalog_provenance(turns("gpt-eligible-1", "gpt-bad-rate-1"), as_of)
+    assert unknown.freshness == PriceFreshness.UNKNOWN
+
+
+# Imports the cost module with a replacement seed catalog, then reads the seed
+# rows through a fresh-database seed and through a seed refresh plan.
+_SEED_IMPORT_PROBE = r"""
+import json
+import logging
+import pathlib
+import sys
+
+catalog, fresh_db, legacy_db = (pathlib.Path(arg) for arg in sys.argv[1:4])
+read_text = pathlib.Path.read_text
+
+
+def replacement(self, *args, **kwargs):
+    if self.name == "seed_catalog.json":
+        return read_text(catalog, *args, **kwargs)
+    return read_text(self, *args, **kwargs)
+
+
+pathlib.Path.read_text = replacement
+warnings = []
+handler = logging.Handler()
+handler.emit = lambda record: warnings.append(record.getMessage())
+logging.getLogger("tokenpak.telemetry.cost").addHandler(handler)
+
+from tokenpak.telemetry import cost
+
+fresh = {
+    row["model"]: [row["input_rate"], row["rate_bands_json"]]
+    for row in cost.CostEngine(str(fresh_db)).list_pricing()
+    if str(row["model"]).startswith("gpt-")
+}
+keys = [f"openai/{model}" for model in sys.argv[4:]]
+plan = cost.CostEngine(str(legacy_db)).plan_seed_refresh(
+    selected_models=keys, overrides={key: True for key in keys}
+)
+planned = {row["target"]["model"]: row["target"]["input_rate"] for row in plan["selected_rows"]}
+print(json.dumps({"fresh": fresh, "planned": planned, "warnings": warnings}))
+"""
+
+
+def _import_cost_with_catalog(tmp_path: Path, payload: object, planned: list[str]) -> dict:
+    catalog = tmp_path / "seed_catalog.json"
+    catalog.write_text(json.dumps(payload), encoding="utf-8")
+    legacy = tmp_path / "legacy.db"
+    _legacy_db(legacy, [_row()])
+    repo = Path(__file__).resolve().parents[2]
+    pythonpath = os.pathsep.join([str(repo), os.environ.get("PYTHONPATH", "")])
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _SEED_IMPORT_PROBE,
+            str(catalog),
+            str(tmp_path / "fresh.db"),
+            str(legacy),
+            *planned,
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": pythonpath},
+        cwd=repo,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+_SEED_ROWS_WARNING = "Model gpt-tested-1: catalog row has no valid provider and rates"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "warning"),
+    [
+        ("row", [{"tier": 2}], "Model gpt-tested-1: catalog row is not an object"),
+        ("row", None, "Model gpt-tested-1: catalog row is not an object"),
+        ("aliases", 5, "Model gpt-tested-1: aliases is not a list"),
+        ("aliases", "abc", "Model gpt-tested-1: aliases is not a list"),
+        ("alias", ["x"], "Model gpt-tested-1: invalid alias"),
+        ("alias", float("nan"), "Model gpt-tested-1: invalid alias"),
+        ("input", "8", _SEED_ROWS_WARNING),
+        ("input", 10**400, _SEED_ROWS_WARNING),
+        ("output", float("inf"), _SEED_ROWS_WARNING),
+        ("output", -1, _SEED_ROWS_WARNING),
+        ("cache_read", "x", _SEED_ROWS_WARNING),
+        ("cache_write", True, _SEED_ROWS_WARNING),
+        ("provider", 5, _SEED_ROWS_WARNING),
+        ("missing", "provider", _SEED_ROWS_WARNING),
+        ("missing", "input", _SEED_ROWS_WARNING),
+        ("missing", "output", _SEED_ROWS_WARNING),
+    ],
+)
+def test_seed_import_keeps_valid_catalog_rows(
+    tmp_path: Path, field: str, value: object, warning: str
+) -> None:
+    models: dict[str, object] = dict(_catalog_models())
+    tested = models["gpt-tested-1"]
+    assert isinstance(tested, dict)
+    expected = {"gpt-eligible-1": 0.005, "gpt-eligible-alias": 0.005, "gpt-banded-1": 0.009}
+    expected.update({"gpt-source-1": 0.01, "gpt-tested-1": 0.008, "gpt-tested-alias": 0.008})
+    if field == "row":
+        models["gpt-tested-1"] = value
+    elif field == "aliases":
+        tested["aliases"] = value
+    elif field == "alias":
+        tested["aliases"].append(value)
+    elif field == "missing":
+        del tested[str(value)]
+    else:
+        tested[field] = value
+    kept = field in ("aliases", "alias")
+    if not kept:
+        del expected["gpt-tested-1"], expected["gpt-tested-alias"]
+    elif field == "aliases":
+        del expected["gpt-tested-alias"]
+    planned = ["gpt-eligible-1", "gpt-eligible-alias", "gpt-banded-1"]
+    result = _import_cost_with_catalog(tmp_path, {"models": models}, planned)
+    assert {m: rate for m, (rate, _bands) in result["fresh"].items()} == pytest.approx(expected)
+    assert json.loads(result["fresh"]["gpt-banded-1"][1])[0]["id"] == "standard-text"
+    assert result["planned"] == pytest.approx(
+        {"gpt-eligible-1": 0.005, "gpt-eligible-alias": 0.005, "gpt-banded-1": 0.009}
+    )
+    assert result["warnings"] == [warning]
+
+
+@pytest.mark.parametrize(
+    ("payload", "warning"),
+    [
+        *(({"models": v}, "models is not an object") for v in (None, [], "x", 5, 1.5, True)),
+        *((v, "is not a JSON object") for v in (None, [], "x", 5)),
+        ({}, None),
+    ],
+)
+def test_seed_import_survives_malformed_catalog_containers(
+    tmp_path: Path, payload: object, warning: str | None
+) -> None:
+    result = _import_cost_with_catalog(tmp_path, payload, [])
+    assert result["fresh"] == {}
+    assert result["planned"] == {}
+    if warning is None:
+        assert result["warnings"] == []
+    else:
+        assert len(result["warnings"]) == 1 and result["warnings"][0].endswith(warning)

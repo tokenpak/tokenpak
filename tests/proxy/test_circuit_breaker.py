@@ -24,6 +24,7 @@ Sections:
 from __future__ import annotations
 
 import copy
+import io
 import json
 import os
 import threading
@@ -845,6 +846,46 @@ class TestEnrichUpstreamError:
         assert "Did you mean: 'gpt-active-1'?" in suggestion
         assert "gpt-malformed-1" not in suggestion
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            *(("row", v) for v in (None, 5, 1.5, True, "gpt-active-1", [], [{"tier": 2}])),
+            *(("aliases", v) for v in (None, 5, 1.5, True, "abc", {}, {"a": 1})),
+            *(("alias", v) for v in (None, 5, 1.5, float("nan"), True, "", [], ["x"], {"a": 1})),
+            *(
+                ("tier", v)
+                for v in (None, "2", [], {}, 2.0, float("nan"), float("inf"), True, 0, 5, 10**400)
+            ),
+        ],
+    )
+    def test_404_suggestion_survives_malformed_catalog_parts(
+        self, tmp_path, monkeypatch, field, value
+    ):
+        models = {
+            "gpt-malformed-1": {"provider": "openai", "tier": 2, "aliases": ["gpt-good-alias"]},
+            "gpt-active-1": {"provider": "openai", "tier": 2, "aliases": ["gpt-active-alias"]},
+        }
+        if field == "row":
+            models["gpt-malformed-1"] = value
+        elif field == "aliases":
+            models["gpt-malformed-1"]["aliases"] = value
+        elif field == "alias":
+            models["gpt-malformed-1"]["aliases"].append(value)
+        else:
+            models["gpt-malformed-1"]["tier"] = value
+        catalog = tmp_path / "catalog.json"
+        catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
+        monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+        monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+
+        normalized = self._wrap("model_not_found", "Model 'gpt-active-1-typo' is unavailable")
+        suggestion = _enrich_upstream_error(normalized, 404)["error"]["suggestion"]
+        assert "Did you mean: 'gpt-active-1'?" in suggestion
+        registry = _registry.get_registry()
+        assert registry.resolve("gpt-active-alias").model_id == "gpt-active-1"
+        if field in ("alias", "tier"):
+            assert registry.resolve("gpt-good-alias").model_id == "gpt-malformed-1"
+
     def test_429_rate_limit_with_retry_after_header(self):
         normalized = self._wrap("rate_limit_error")
         result = _enrich_upstream_error(normalized, 429, retry_after_header="30")
@@ -1221,3 +1262,295 @@ class TestConcurrentAccess:
 
         assert not errors
         assert cb.status()["recent_429s_in_window"] == 500
+
+
+# ---------------------------------------------------------------------------
+# Catalog tiers behind the proxy's model hints and /models endpoint
+# ---------------------------------------------------------------------------
+
+_NO_TIER = object()
+# A catalog tier is a whole number from 1 (budget) to 4 (frontier).
+_VALID_TIERS = [1, 2, 3, 4]
+_INVALID_TIERS = [
+    None,
+    "2",
+    "",
+    [],
+    [2],
+    {},
+    {"tier": 2},
+    1.0,
+    2.0,
+    2.5,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    True,
+    False,
+    0,
+    -1,
+    5,
+    10**18,
+    10**400,
+]
+_INVALID_TIER_IDS = [
+    "null",
+    "text",
+    "empty-text",
+    "empty-list",
+    "list",
+    "empty-object",
+    "object",
+    "float-1",
+    "float-2",
+    "fraction",
+    "nan",
+    "inf",
+    "-inf",
+    "true",
+    "false",
+    "zero",
+    "negative",
+    "above-frontier",
+    "oversized",
+    "oversized-float-overflow",
+]
+
+
+def _is_catalog_tier(value):
+    # True == 1 and 2.0 == 2, so compare the type before the value.
+    return type(value) is int and value in _VALID_TIERS
+
+
+def _catalog_registry(tmp_path, monkeypatch, models, tested=None, tier=_NO_TIER):
+    """Load *models* as the seed catalog; *tested* gets *tier*, or none for _NO_TIER."""
+    models = {model: {"provider": "openai", **row} for model, row in models.items()}
+    if tested is not None and tier is not _NO_TIER:
+        models[tested]["tier"] = tier
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
+    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+    registry = _registry.ModelRegistry()
+    monkeypatch.setattr(_registry, "_instance", registry)
+    return registry
+
+
+def _within(seconds, fn):
+    """Run *fn* in a daemon thread and fail if it does not return in time."""
+    result = {}
+    worker = threading.Thread(target=lambda: result.update(value=fn()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), f"call did not return within {seconds}s"
+    return result["value"]
+
+
+class TestCatalogTiers:
+    @pytest.mark.parametrize(
+        "tier", [_NO_TIER, *_INVALID_TIERS], ids=["missing", *_INVALID_TIER_IDS]
+    )
+    def test_source_without_a_catalog_tier_has_no_suggestion(
+        self, tmp_path, monkeypatch, caplog, tier
+    ):
+        registry = _catalog_registry(
+            tmp_path,
+            monkeypatch,
+            {
+                "gpt-source-1": {"input": 10, "output": 20},
+                "gpt-valid-source-1": {"tier": 3, "input": 10, "output": 20},
+                "gpt-eligible-1": {"tier": 1, "input": 5, "output": 10},
+            },
+            "gpt-source-1",
+            tier,
+        )
+        assert _within(2, lambda: registry.get_cheaper_alternative("gpt-source-1")) is None
+        # Readers of ModelInfo.tier keep the legacy default, and the row keeps its prices.
+        info = registry.resolve("gpt-source-1")
+        assert (info.tier, info.input_per_mtok, info.output_per_mtok) == (2, 10, 20)
+        tiers = registry.get_all_tiers()
+        assert "gpt-source-1" not in tiers and "openai/gpt-source-1" not in tiers
+        assert tiers["gpt-valid-source-1"] == tiers["openai/gpt-valid-source-1"] == 3
+        assert registry.get_cheaper_alternative("gpt-valid-source-1") == ("gpt-eligible-1", 0.5)
+        warnings = [r.getMessage() for r in caplog.records if r.getMessage().endswith(" tier")]
+        assert warnings == ([] if tier is _NO_TIER else ["Model gpt-source-1: invalid tier"])
+
+    @pytest.mark.parametrize(
+        ("tier", "expected"),
+        [
+            (1, None),
+            (2, ("gpt-tier1-1", 0.6)),
+            (3, ("gpt-tier2-1", 0.5)),
+            (4, ("gpt-tier3-1", 0.4)),
+        ],
+    )
+    def test_valid_source_tiers_step_down_in_order(self, tmp_path, monkeypatch, tier, expected):
+        registry = _catalog_registry(
+            tmp_path,
+            monkeypatch,
+            {
+                "gpt-source-1": {"tier": tier, "input": 10, "output": 20},
+                "gpt-tier1-1": {"tier": 1, "input": 4, "output": 8},
+                "gpt-tier2-1": {"tier": 2, "input": 5, "output": 10},
+                "gpt-tier3-1": {"tier": 3, "input": 6, "output": 12},
+            },
+        )
+        assert registry.get_cheaper_alternative("gpt-source-1") == expected
+        assert registry.resolve("gpt-source-1").tier == tier
+        assert registry.get_all_tiers()["gpt-source-1"] == tier
+
+    def test_valid_source_tier_skips_tiers_without_candidates(self, tmp_path, monkeypatch):
+        registry = _catalog_registry(
+            tmp_path,
+            monkeypatch,
+            {
+                "gpt-source-1": {"tier": 4, "input": 10, "output": 20},
+                "gpt-tier1-1": {"tier": 1, "input": 4, "output": 8},
+                "gpt-tier2-1": {"tier": 2, "input": 5, "output": 10, "price_status": "estimate"},
+            },
+        )
+        assert registry.get_cheaper_alternative("gpt-source-1") == ("gpt-tier1-1", 0.6)
+
+    @staticmethod
+    def _candidate_rows():
+        return {
+            "gpt-srca-1": {"tier": 2, "input": 10, "output": 20},
+            "gpt-srcb-1": {"tier": 3, "input": 10, "output": 20},
+            # Priced above each eligible row, so it wins any tier it may compete in.
+            "gpt-candidate-1": {"input": 6, "output": 12},
+            "gpt-eligiblea-1": {"tier": 1, "input": 5, "output": 10},
+            "gpt-eligibleb-1": {"tier": 2, "input": 5, "output": 10},
+        }
+
+    @pytest.mark.parametrize(
+        "tier", [_NO_TIER, *_INVALID_TIERS], ids=["missing", *_INVALID_TIER_IDS]
+    )
+    def test_candidate_without_a_catalog_tier_is_never_selected(self, tmp_path, monkeypatch, tier):
+        registry = _catalog_registry(
+            tmp_path, monkeypatch, self._candidate_rows(), "gpt-candidate-1", tier
+        )
+        assert registry.get_cheaper_alternative("gpt-srca-1") == ("gpt-eligiblea-1", 0.5)
+        assert registry.get_cheaper_alternative("gpt-srcb-1") == ("gpt-eligibleb-1", 0.5)
+        assert registry.resolve("gpt-candidate-1").input_per_mtok == 6
+        assert "gpt-candidate-1" not in registry.get_all_tiers()
+
+    @pytest.mark.parametrize("tier", _VALID_TIERS)
+    def test_valid_candidate_tier_competes_in_its_own_tier(self, tmp_path, monkeypatch, tier):
+        registry = _catalog_registry(
+            tmp_path, monkeypatch, self._candidate_rows(), "gpt-candidate-1", tier
+        )
+        expected_a = "gpt-candidate-1" if tier == 1 else "gpt-eligiblea-1"
+        expected_b = "gpt-candidate-1" if tier == 2 else "gpt-eligibleb-1"
+        assert registry.get_cheaper_alternative("gpt-srca-1")[0] == expected_a
+        assert registry.get_cheaper_alternative("gpt-srcb-1")[0] == expected_b
+        assert registry.get_all_tiers()["gpt-candidate-1"] == tier
+
+    def test_bundled_catalog_tiers_are_carried_forward(self):
+        rows = json.loads(_registry._SEED_CATALOG_PATH.read_text(encoding="utf-8"))["models"]
+        registry = _registry.ModelRegistry()
+        tiers = registry.get_all_tiers()
+        assert len(tiers) == len({*rows, *(f"{row['provider']}/{m}" for m, row in rows.items())})
+        for model, row in rows.items():
+            assert _is_catalog_tier(row["tier"])
+            assert tiers[model] == tiers[f"{row['provider']}/{model}"] == row["tier"]
+            assert registry.resolve(model).tier == row["tier"]
+
+    @pytest.mark.parametrize(
+        "model", ["dall-e-3-unlisted", "my-finetune-x", "claude-sonnet-unlisted"]
+    )
+    def test_registered_fallback_tier_is_not_a_catalog_tier(self, tmp_path, monkeypatch, model):
+        registry = _catalog_registry(
+            tmp_path, monkeypatch, {"gpt-source-1": {"tier": 3, "input": 10, "output": 20}}
+        )
+        # Discovery registers what resolve() infers for a model the catalog does not list.
+        info = registry.resolve(model)
+        registry.register(info)
+        family = info.tier if model.startswith("claude-sonnet") else None
+        assert registry.get_all_tiers().get(model) == family
+        assert registry.get_all_tiers()["gpt-source-1"] == 3
+        assert registry.get_cheaper_alternative(model) is None
+
+
+class _EndpointHandler:
+    def __init__(self):
+        self.status = None
+        self.wfile = io.BytesIO()
+        self.headers = {}
+
+    def send_response(self, status):
+        self.status = status
+
+    def send_header(self, *_args):
+        pass
+
+    def end_headers(self):
+        pass
+
+
+def _models_endpoint():
+    from tokenpak.proxy.app_endpoints import _handle_models_list
+
+    handler = _EndpointHandler()
+    _handle_models_list(handler, {"include_observed": ["0"]})
+    assert handler.status == 200
+
+    def refuse(constant):
+        raise AssertionError(f"non-finite JSON value {constant}")
+
+    body = json.loads(handler.wfile.getvalue(), parse_constant=refuse)
+    return {model["id"]: model for model in body["models"]}
+
+
+class TestModelsEndpointCatalog:
+    @pytest.mark.parametrize(
+        "tier",
+        [_NO_TIER, *_INVALID_TIERS, *_VALID_TIERS],
+        ids=["missing", *_INVALID_TIER_IDS, *(f"valid-{t}" for t in _VALID_TIERS)],
+    )
+    def test_models_endpoint_reports_only_supported_tiers(self, tmp_path, monkeypatch, tier):
+        _catalog_registry(
+            tmp_path,
+            monkeypatch,
+            {
+                "gpt-tested-1": {
+                    "input": 8,
+                    "output": 16,
+                    "aliases": ["gpt-tested-alias", float("nan"), ["nested"], 7],
+                },
+                "gpt-neighbour-1": {
+                    "tier": 4,
+                    "input": 9,
+                    "output": 18,
+                    "aliases": ["gpt-neighbour"],
+                },
+            },
+            "gpt-tested-1",
+            tier,
+        )
+        models = _models_endpoint()
+        assert {type(model["tier"]) for model in models.values()} == {int}
+        assert {model["tier"] for model in models.values()} <= set(_VALID_TIERS)
+        assert models["gpt-tested-1"]["tier"] == (tier if _is_catalog_tier(tier) else 2)
+        assert models["gpt-tested-1"]["aliases"] == ["gpt-tested-alias"]
+        assert models["gpt-tested-1"]["input_per_mtok"] == 8
+        assert models["gpt-neighbour-1"]["tier"] == 4
+        assert models["gpt-neighbour-1"]["aliases"] == ["gpt-neighbour"]
+
+    @pytest.mark.parametrize(
+        "payload",
+        [None, [], "catalog", 5, {"models": None}, {"models": []}, {"models": "x"}, {"models": 5}],
+    )
+    def test_models_endpoint_survives_malformed_containers(self, tmp_path, monkeypatch, payload):
+        catalog = tmp_path / "catalog.json"
+        catalog.write_text(json.dumps(payload), encoding="utf-8")
+        monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+        monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+        assert _models_endpoint() == {}
+
+    @pytest.mark.parametrize("row", [None, 5, 1.5, True, "gpt-neighbour-1", [], [{"tier": 2}]])
+    def test_models_endpoint_skips_rows_that_are_not_objects(self, tmp_path, monkeypatch, row):
+        models = {"gpt-neighbour-1": {"provider": "openai", "tier": 4, "input": 9, "output": 18}}
+        catalog = tmp_path / "catalog.json"
+        catalog.write_text(json.dumps({"models": {**models, "gpt-bad-1": row}}), encoding="utf-8")
+        monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+        monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+        assert set(_models_endpoint()) == {"gpt-neighbour-1"}

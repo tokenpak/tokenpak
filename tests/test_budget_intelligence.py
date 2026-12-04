@@ -258,9 +258,12 @@ def test_intelligence_json_output(capsys):
     assert data["trend_7d_pct"] == 5.0
 
 
-def _run_budget_with_catalog(tmp_path, monkeypatch, capsys, models):
+def _run_budget_with_catalog(
+    tmp_path, monkeypatch, capsys, models, requested=(("gpt-source-1", 7.0),)
+):
     for row in models.values():
-        row["provider"] = "openai"
+        if isinstance(row, dict):
+            row["provider"] = "openai"
     catalog = tmp_path / "catalog.json"
     catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
     monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
@@ -271,9 +274,9 @@ def _run_budget_with_catalog(tmp_path, monkeypatch, capsys, models):
         monkeypatch.setenv("TOKENPAK_DB", str(db))
         with sqlite3.connect(db) as conn:
             conn.execute("CREATE TABLE requests (model TEXT, timestamp TEXT, estimated_cost REAL)")
-            conn.execute(
+            conn.executemany(
                 "INSERT INTO requests VALUES (?, ?, ?)",
-                ("gpt-source-1", date.today().isoformat(), 7.0),
+                [(model, date.today().isoformat(), cost) for model, cost in requested],
             )
         conn.close()
 
@@ -354,3 +357,127 @@ def test_budget_intelligence_suggests_an_eligible_model(tmp_path, monkeypatch, c
     assert suggestions == [
         "Switch gpt-source-1 → gpt-eligible-1 on low-priority queries (-$0.50/day)"
     ]
+
+
+_NO_TIER = object()
+# A catalog tier is a whole number from 1 (budget) to 4 (frontier).
+_TIER_SHAPES = [
+    _NO_TIER,
+    None,
+    "2",
+    "",
+    [],
+    {},
+    1.0,
+    2.0,
+    2.5,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    True,
+    False,
+    0,
+    -1,
+    5,
+    10**18,
+    10**400,
+    1,
+    2,
+    3,
+    4,
+]
+_TIER_IDS = [
+    "missing",
+    "null",
+    "text",
+    "empty-text",
+    "list",
+    "object",
+    "float-1",
+    "float-2",
+    "fraction",
+    "nan",
+    "inf",
+    "-inf",
+    "true",
+    "false",
+    "zero",
+    "negative",
+    "above-frontier",
+    "oversized",
+    "oversized-float-overflow",
+    "valid-1",
+    "valid-2",
+    "valid-3",
+    "valid-4",
+]
+
+
+def _with_tier(row, tier):
+    if tier is not _NO_TIER:
+        row["tier"] = tier
+    return row
+
+
+def _is_tier(value, *tiers):
+    return type(value) is int and value in tiers
+
+
+@pytest.mark.parametrize("tier", _TIER_SHAPES, ids=_TIER_IDS)
+def test_budget_source_tier(tmp_path, monkeypatch, capsys, tier):
+    models = {
+        "gpt-source-1": _with_tier({"input": 10, "output": 20}, tier),
+        "gpt-valid-source-1": {"tier": 3, "input": 10, "output": 20},
+        "gpt-eligible-1": {"tier": 1, "input": 5, "output": 10},
+    }
+    requested = (("gpt-source-1", 7.0), ("gpt-valid-source-1", 3.5))
+    suggestions = _run_budget_with_catalog(tmp_path, monkeypatch, capsys, models, requested)
+    neighbour = "Switch gpt-valid-source-1 → gpt-eligible-1 on low-priority queries (-$0.25/day)"
+    tested = "Switch gpt-source-1 → gpt-eligible-1 on low-priority queries (-$0.50/day)"
+    switches = [suggestion for suggestion in suggestions if suggestion.startswith("Switch ")]
+    assert switches == ([tested, neighbour] if _is_tier(tier, 2, 3, 4) else [neighbour])
+
+
+@pytest.mark.parametrize("tier", _TIER_SHAPES, ids=_TIER_IDS)
+def test_budget_candidate_tier(tmp_path, monkeypatch, capsys, tier):
+    models = {
+        "gpt-source-1": {"tier": 3, "input": 10, "output": 20},
+        # Priced above the eligible row, so it wins tier 2 when its tier is 2.
+        "gpt-tested-1": _with_tier({"input": 8, "output": 16}, tier),
+        "gpt-eligible-1": {"tier": 2, "input": 5, "output": 10},
+    }
+    suggestions = _run_budget_with_catalog(tmp_path, monkeypatch, capsys, models)
+    if _is_tier(tier, 2):
+        expected = "Switch gpt-source-1 → gpt-tested-1 on low-priority queries (-$0.20/day)"
+    else:
+        expected = "Switch gpt-source-1 → gpt-eligible-1 on low-priority queries (-$0.50/day)"
+    assert [s for s in suggestions if s.startswith("Switch ")] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        *(("row", v) for v in (None, 5, 1.5, True, "gpt-eligible-1", [], [{"tier": 2}])),
+        *(("aliases", v) for v in (None, 5, 1.5, True, "abc", {}, {"a": 1})),
+        *(("alias", v) for v in (None, 5, 1.5, float("nan"), True, "", [], ["x"], {"a": 1})),
+    ],
+)
+def test_budget_suggestion_survives_malformed_catalog_parts(
+    tmp_path, monkeypatch, capsys, field, value
+):
+    models = {
+        "gpt-source-1": {"tier": 3, "input": 10, "output": 20},
+        "gpt-tested-1": {"tier": 2, "input": 4, "output": 8, "aliases": ["gpt-tested-alias"]},
+        "gpt-eligible-1": {"tier": 2, "input": 5, "output": 10, "aliases": ["gpt-eligible-alias"]},
+    }
+    if field == "row":
+        models["gpt-tested-1"] = value
+    elif field == "aliases":
+        models["gpt-tested-1"]["aliases"] = value
+    else:
+        models["gpt-tested-1"]["aliases"].append(value)
+    suggestions = _run_budget_with_catalog(tmp_path, monkeypatch, capsys, models)
+    assert [s for s in suggestions if s.startswith("Switch ")] == [
+        "Switch gpt-source-1 → gpt-eligible-1 on low-priority queries (-$0.50/day)"
+    ]
+    assert _registry.get_registry().resolve("gpt-eligible-alias").model_id == "gpt-eligible-1"
