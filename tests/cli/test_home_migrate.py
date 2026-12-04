@@ -255,6 +255,47 @@ def test_idempotent_rerun_and_legacy_byte_identical(homes, capsys):
     assert tree_hash(legacy) == before
 
 
+@pytest.mark.parametrize(
+    ("original", "separator", "newline"),
+    [
+        pytest.param(b'{"i":1}\n{"i":3}\n', b"", b"\n", id="lf"),
+        pytest.param(b'{"i":1}\n{"i":3}', b"\n", b"\n", id="lf-unterminated"),
+        pytest.param(b'{"i":1}\r\n{"i":3}\r\n', b"", b"\r\n", id="crlf"),
+        pytest.param(b'{"i":1}\r\n{"i":3}', b"\r\n", b"\r\n", id="crlf-unterminated"),
+        pytest.param(b'{"i":1}\r{"i":3}\r', b"", b"\r", id="cr"),
+        pytest.param(b'{"i":1}\r{"i":3}', b"\r", b"\r", id="cr-unterminated"),
+        pytest.param(b'{"i":1}\r\n{"i":3}\n', b"", b"\r\n", id="mixed-crlf-first"),
+        pytest.param(b'{"i":1}\n{"i":3}\r\n', b"", b"\n", id="mixed-lf-first"),
+        pytest.param(b'{"i":1}', b"\n", b"\n", id="no-separator"),
+        pytest.param(b"", b"", b"\n", id="empty"),
+    ],
+)
+def test_jsonl_merge_preserves_line_endings(homes, original, separator, newline):
+    legacy, canonical = homes
+    canonical.mkdir()
+    target = canonical / "requests.jsonl"
+    source = legacy / target.name
+    target.write_bytes(original)
+    legacy_bytes = original + separator + b'{"i":2}\n{"i":4}\n'
+    source.write_bytes(legacy_bytes)
+
+    assert run() == 0
+    assert target.read_bytes() == original
+    assert not (canonical / "backups").exists()
+
+    assert run(apply=True) == 0
+    backups = list(canonical.glob("backups/home-migrate-*/requests.jsonl"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == original
+    expected = original + separator + newline.join((b'{"i":2}', b'{"i":4}', b""))
+    assert target.read_bytes() == expected
+    assert run(apply=True) == 0
+    assert target.read_bytes() == expected
+    assert list(canonical.glob("backups/home-migrate-*/requests.jsonl")) == backups
+    assert backups[0].read_bytes() == original
+    assert source.read_bytes() == legacy_bytes
+
+
 def test_wal_db_with_uncheckpointed_rows_is_merged(homes):
     legacy, canonical = homes
     path = legacy / "companion" / "journal.db"
