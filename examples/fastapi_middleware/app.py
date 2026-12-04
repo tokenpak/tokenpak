@@ -7,7 +7,8 @@ Problem: LLM-facing FastAPI apps receive verbose user inputs that inflate token 
 Solution: Middleware intercepts requests and compresses prompt fields transparently.
 
 Expected savings: varies by input; measure in your own workflow.
-Setup: pip install tokenpak fastapi uvicorn
+Setup (verified with Python 3.11.14 on Windows 11 build 26300):
+    python -m pip install tokenpak fastapi uvicorn "opentelemetry-api<1.46"
 """
 
 import sys
