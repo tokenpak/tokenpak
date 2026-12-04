@@ -10,12 +10,23 @@ import pytest
 from tests.cli.test_home_migrate import _boundary_row, _doctor_row, _old_receipt, _split_fixture
 from tests.cli.test_home_migrate import homes as homes
 from tokenpak import _paths
-from tokenpak.core.config_loader import load_config
+from tokenpak.core import config_loader
+
+
+@pytest.fixture
+def config_homes(homes, monkeypatch):
+    """Resolve the sandbox config even if another test already loaded one."""
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(config_loader, "_load_error", None)
+    return homes
 
 
 @pytest.mark.parametrize("count", [4, 5, 6, 999, 1000, 1001])
-def test_doctor_checks_config_independently_of_legacy_scan_limit(homes, capsys, monkeypatch, count):
-    legacy, canonical = homes
+def test_doctor_checks_config_independently_of_legacy_scan_limit(
+    config_homes, capsys, monkeypatch, count
+):
+    legacy, canonical = config_homes
     _split_fixture(legacy, canonical)
     (legacy / "config.yaml").write_text("a: 9\nb: 2\n", encoding="utf-8")
     artifacts = legacy / "artifacts"
@@ -27,7 +38,7 @@ def test_doctor_checks_config_independently_of_legacy_scan_limit(homes, capsys, 
     expected = [f"artifacts/{number:04}.json" for number in range(count)] + ["config.yaml"]
     assert _paths.legacy_written_since_migration() == expected[:5]
     assert _paths.legacy_written_since_migration(limit=1000) == expected[:1000]
-    assert load_config() == {"a": 1}
+    assert config_loader.load_config() == {"a": 1}
     iterdir = Path.iterdir
     scans = 0
 
@@ -56,9 +67,9 @@ def test_doctor_checks_config_independently_of_legacy_scan_limit(homes, capsys, 
     ],
 )
 def test_doctor_preserves_legacy_settings_warning_conditions(
-    homes, capsys, legacy_yaml, receipt, warn
+    config_homes, capsys, legacy_yaml, receipt, warn
 ):
-    legacy, canonical = homes
+    legacy, canonical = config_homes
     _split_fixture(legacy, canonical)
     config = legacy / "config.yaml"
     if legacy_yaml is None:
@@ -69,7 +80,7 @@ def test_doctor_preserves_legacy_settings_warning_conditions(
     if receipt is not None:
         _paths.migration_receipt_path().write_text(receipt, encoding="utf-8")
 
-    assert load_config() == {"a": 1}
+    assert config_loader.load_config() == {"a": 1}
     assert (_doctor_row(capsys, "home_config") is not None) == warn
 
 
