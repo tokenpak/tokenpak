@@ -9,7 +9,9 @@ wasting tokens on verbose or repetitive content.
 Solution: Add a TokenPak compression layer as middleware or a service class.
 This template shows both Django middleware and a reusable service pattern.
 
-Setup: pip install tokenpak django  (or fastapi)
+Setup (FastAPI option verified with Python 3.11.14 on Windows 11 build 26300):
+    python -m pip install tokenpak django
+    python -m pip install tokenpak fastapi "opentelemetry-api<1.46"  # FastAPI option
 """
 
 import sys
