@@ -27,13 +27,17 @@ import copy
 import io
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import List
 
 import pytest
 
+import tokenpak
 import tokenpak.proxy.circuit_breaker as _cb_mod
 from tokenpak.models import _registry
 from tokenpak.proxy.circuit_breaker import (
@@ -1335,14 +1339,56 @@ def _catalog_registry(tmp_path, monkeypatch, models, tested=None, tier=_NO_TIER)
     return registry
 
 
-def _within(seconds, fn):
-    """Run *fn* in a daemon thread and fail if it does not return in time."""
-    result = {}
-    worker = threading.Thread(target=lambda: result.update(value=fn()), daemon=True)
-    worker.start()
-    worker.join(seconds)
-    assert not worker.is_alive(), f"call did not return within {seconds}s"
-    return result["value"]
+# Loads the catalog at argv[1] as the seed catalog, times one
+# get_cheaper_alternative(argv[2]) call and prints the result and its seconds.
+_CHEAPER_ALTERNATIVE_CHILD = """
+import json, sys, time
+from pathlib import Path
+from tokenpak.models import _registry
+
+_registry._SEED_CATALOG_PATH = Path(sys.argv[1])
+registry = _registry.ModelRegistry()
+registry._ensure_loaded()
+start = time.perf_counter()
+result = registry.get_cheaper_alternative(sys.argv[2])
+print(json.dumps({"result": result, "seconds": time.perf_counter() - start}))
+"""
+# Time the child may take to start Python and load the catalog before the call.
+_CHILD_START_SECONDS = 15
+
+
+def _cheaper_alternative_within(seconds, catalog, model):
+    """Return ``get_cheaper_alternative(model)`` for *catalog*, called in a child process.
+
+    The call must return within *seconds*. A call that does not return cannot
+    be stopped in a thread, so the child process is killed and reaped instead,
+    and nothing keeps running after the test.
+    """
+    root = Path(tokenpak.__file__).resolve().parents[1]
+    path = os.pathsep.join(filter(None, (str(root), os.environ.get("PYTHONPATH"))))
+    child = subprocess.Popen(
+        [sys.executable, "-c", _CHEAPER_ALTERNATIVE_CHILD, str(catalog), model],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": path},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    limit = _CHILD_START_SECONDS + seconds
+    try:
+        out, err = child.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        out, err = None, None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+    assert child.poll() is not None
+    assert out is not None, f"call did not return within {limit}s; the child was killed"
+    assert child.returncode == 0, err
+    reply = json.loads(out.splitlines()[-1])
+    assert reply["seconds"] < seconds, f"call took {reply['seconds']:.2f}s"
+    return reply["result"]
 
 
 class TestCatalogTiers:
@@ -1363,7 +1409,8 @@ class TestCatalogTiers:
             "gpt-source-1",
             tier,
         )
-        assert _within(2, lambda: registry.get_cheaper_alternative("gpt-source-1")) is None
+        catalog = tmp_path / "catalog.json"
+        assert _cheaper_alternative_within(2, catalog, "gpt-source-1") is None
         # Readers of ModelInfo.tier keep the legacy default, and the row keeps its prices.
         info = registry.resolve("gpt-source-1")
         assert (info.tier, info.input_per_mtok, info.output_per_mtok) == (2, 10, 20)

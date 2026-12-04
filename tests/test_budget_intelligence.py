@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 from datetime import date, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+import tokenpak
 from tokenpak._cli_core import main
 from tokenpak.cli.commands.budget import (
     _calc_burn_rate,
@@ -258,16 +262,30 @@ def test_intelligence_json_output(capsys):
     assert data["trend_7d_pct"] == 5.0
 
 
+_BUDGET_CHILD = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from tokenpak.cli.commands.budget import run_budget_cmd
+from tokenpak.models import _registry
+
+_registry._SEED_CATALOG_PATH = Path(sys.argv[1])
+_registry._instance = _registry.ModelRegistry()
+run_budget_cmd(SimpleNamespace(budget_cmd="intelligence", raw=True))
+"""
+
+
 def _run_budget_with_catalog(
-    tmp_path, monkeypatch, capsys, models, requested=(("gpt-source-1", 7.0),)
+    tmp_path, monkeypatch, capsys, models, requested=(("gpt-source-1", 7.0),), in_child=False
 ):
     for row in models.values():
         if isinstance(row, dict):
             row["provider"] = "openai"
     catalog = tmp_path / "catalog.json"
     catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
-    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
-    monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+    if not in_child:
+        monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+        monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
 
     db = tmp_path / "monitor.db"
     if not db.exists():
@@ -280,6 +298,8 @@ def _run_budget_with_catalog(
             )
         conn.close()
 
+    if in_child:
+        return json.loads(_run_child(_BUDGET_CHILD, [catalog]))["suggestions"]
     run_budget_cmd(SimpleNamespace(budget_cmd="intelligence", raw=True))
     return json.loads(capsys.readouterr().out)["suggestions"]
 
@@ -423,6 +443,48 @@ def _is_tier(value, *tiers):
     return type(value) is int and value in tiers
 
 
+# A source tier this large made the suggestion search count down from it one
+# tier at a time and never return, so these cases run in a child process.
+_OVERSIZED_TIERS = (10**18, 10**400)
+# Time a child process may take to start Python and run the command.
+_CHILD_SECONDS = 15
+
+
+def _is_oversized(tier):
+    return type(tier) is int and tier in _OVERSIZED_TIERS
+
+
+def _run_child(script, args, seconds=_CHILD_SECONDS):
+    """Run *script* in a child Python process and return what it prints.
+
+    A call that never returns cannot be stopped in a thread, and a pytest
+    timeout on Windows ends the whole run, so a child that runs longer than
+    *seconds* is killed and reaped and the test fails.
+    """
+    root = Path(tokenpak.__file__).resolve().parents[1]
+    path = os.pathsep.join(filter(None, (str(root), os.environ.get("PYTHONPATH"))))
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, *map(str, args)],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": path, "PYTHONIOENCODING": "utf-8"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+    )
+    try:
+        out, err = child.communicate(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        out, err = None, None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+    assert child.poll() is not None
+    assert out is not None, f"the command did not finish within {seconds}s; the child was killed"
+    assert child.returncode == 0, err
+    return out
+
+
 @pytest.mark.parametrize("tier", _TIER_SHAPES, ids=_TIER_IDS)
 def test_budget_source_tier(tmp_path, monkeypatch, capsys, tier):
     models = {
@@ -431,7 +493,9 @@ def test_budget_source_tier(tmp_path, monkeypatch, capsys, tier):
         "gpt-eligible-1": {"tier": 1, "input": 5, "output": 10},
     }
     requested = (("gpt-source-1", 7.0), ("gpt-valid-source-1", 3.5))
-    suggestions = _run_budget_with_catalog(tmp_path, monkeypatch, capsys, models, requested)
+    suggestions = _run_budget_with_catalog(
+        tmp_path, monkeypatch, capsys, models, requested, in_child=_is_oversized(tier)
+    )
     neighbour = "Switch gpt-valid-source-1 → gpt-eligible-1 on low-priority queries (-$0.25/day)"
     tested = "Switch gpt-source-1 → gpt-eligible-1 on low-priority queries (-$0.50/day)"
     switches = [suggestion for suggestion in suggestions if suggestion.startswith("Switch ")]
