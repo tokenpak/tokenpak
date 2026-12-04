@@ -4962,12 +4962,12 @@ from tokenpak.proxy.stats import CompressionStats
 log_path = CompressionStats().log_path
 records = []
 if log_path.exists():
-    with log_path.open(encoding="utf-8") as log:
+    with log_path.open(encoding="utf-8", errors="replace") as log:
         for line in log:
             try:
                 records.append(json.loads(line))
             except ValueError:
-                continue  # skip a partial or malformed line
+                continue  # skip a partial, malformed or undecodable line
 shutdowns = [r for r in records if isinstance(r, dict) and r.get("event") == "shutdown"]
 ```
 
