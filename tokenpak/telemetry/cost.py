@@ -38,6 +38,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, cast
 
 from tokenpak.models import PricingContext, RateBand
 from tokenpak.models._pricing import select_rate_band
+from tokenpak.models._registry import _catalog_aliases, _is_catalog_rate
 
 logger = logging.getLogger(__name__)
 
@@ -94,11 +95,52 @@ PROVENANCE_FALLBACK = "FALLBACK"
 SEED_PRICING_UNIT_BASIS = UNIT_BASIS_USD_PER_1M
 
 
-def _bundled_models_by_name() -> dict[str, dict[str, Any]]:
-    """Load bundled canonical models and exact aliases for versioned SQLite rows."""
-    path = Path(__file__).parents[1] / "models" / "data" / "seed_catalog.json"
-    models = json.loads(path.read_text(encoding="utf-8"))["models"]
-    aliases = {alias: data for data in models.values() for alias in data.get("aliases", [])}
+def _bundled_models_by_name(path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Load bundled canonical models and exact aliases for versioned SQLite rows.
+
+    Rows and aliases are read as the model registry's seed loader reads them:
+    a row that is not an object is skipped, and only non-empty string entries
+    of an ``aliases`` list are used. Seed pricing records only published rates,
+    so a row also needs a ``provider`` string and finite, non-negative
+    ``input`` and ``output`` rates (cache rates may be ``null``).
+    """
+    path = path or Path(__file__).parents[1] / "models" / "data" / "seed_catalog.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        logger.warning("Seed catalog %s is not a JSON object", path)
+        return {}
+    models_raw = raw.get("models", {})
+    if not isinstance(models_raw, dict):
+        logger.warning("Seed catalog %s: models is not an object", path)
+        return {}
+    models: dict[str, dict[str, Any]] = {}
+    aliases: dict[str, dict[str, Any]] = {}
+    for model, data in models_raw.items():
+        if not isinstance(data, dict):
+            logger.warning("Model %s: catalog row is not an object", model)
+            continue
+        if not (
+            type(data.get("provider")) is str
+            and data["provider"]
+            and _is_catalog_rate(data.get("input"))
+            and _is_catalog_rate(data.get("output"))
+            and all(
+                data.get(field) is None or _is_catalog_rate(data[field])
+                for field in ("cache_read", "cache_write")
+            )
+        ):
+            logger.warning("Model %s: catalog row has no valid provider and rates", model)
+            continue
+        models[model] = data
+        raw_aliases = data.get("aliases", [])
+        row_aliases = _catalog_aliases(raw_aliases)
+        if row_aliases is None:
+            logger.warning("Model %s: aliases is not a list", model)
+            continue
+        if len(row_aliases) != len(raw_aliases):
+            logger.warning("Model %s: invalid alias", model)
+        for alias in row_aliases:
+            aliases[alias] = data
     return {**aliases, **models}
 
 

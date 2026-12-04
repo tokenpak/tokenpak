@@ -34,6 +34,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from tokenpak.models._registry import _catalog_aliases, _is_catalog_rate
 from tokenpak.telemetry.models import Cost
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,57 @@ _STALENESS_DAYS = 90  # warn if catalog is older than this
 def _per_token(per_million: float) -> float:
     """Convert a per-1M price to a per-token price."""
     return per_million / 1_000_000.0
+
+
+def _catalog_meta(meta: object, source: object) -> dict[str, Any]:
+    """Return the ``_meta`` object, or an empty one when it is not an object."""
+    if isinstance(meta, dict):
+        return meta
+    logger.warning("Pricing catalog at %s: _meta is not an object", source)
+    return {}
+
+
+def _parse_models(
+    models_raw: object, source: object
+) -> tuple[dict[str, "ModelPricing"], dict[str, str], set[str]]:
+    """Parse the catalog ``models`` object into pricing records and aliases.
+
+    A row that is not an object is skipped, and only non-empty string entries
+    of an ``aliases`` list are used, as in the model registry's seed loader.
+    A row whose ``input``, ``output``, ``cache_read`` or ``cache_write`` value
+    is present but is not a finite, non-negative number (``null`` for the cache
+    rates) is skipped too, so the other rows keep their prices. The ids of
+    skipped rows are returned, so that lookups do not price them as a neighbour.
+    """
+    if not isinstance(models_raw, dict):
+        raise ValueError(f"Pricing catalog at {source}: 'models' is not an object.")
+    models: dict[str, ModelPricing] = {}
+    aliases: dict[str, str] = {}
+    skipped: set[str] = set()
+    for model_id, entry in models_raw.items():
+        if not isinstance(entry, dict):
+            logger.warning("Model %s: catalog row is not an object", model_id)
+            skipped.add(model_id)
+            continue
+        if not all(
+            _is_catalog_rate(entry[field]) or (field.startswith("cache_") and entry[field] is None)
+            for field in ("input", "output", "cache_read", "cache_write")
+            if field in entry
+        ):
+            logger.warning("Model %s: invalid rate", model_id)
+            skipped.add(model_id)
+            continue
+        models[model_id] = ModelPricing.from_dict(model_id, entry)
+        raw_aliases = entry.get("aliases", [])
+        row_aliases = _catalog_aliases(raw_aliases)
+        if row_aliases is None:
+            logger.warning("Model %s: aliases is not a list", model_id)
+            continue
+        if len(row_aliases) != len(raw_aliases):
+            logger.warning("Model %s: invalid alias", model_id)
+        for alias in row_aliases:
+            aliases[alias] = model_id
+    return models, aliases, skipped
 
 
 class ModelPricing:
@@ -158,6 +210,8 @@ class PricingCatalog:
         self.models: dict[str, ModelPricing] = models
         self.updated = updated  # ISO date string from _meta.updated
         self.aliases = aliases or {}
+        # Ids of catalog rows that could not be read; they have no price.
+        self._skipped: set[str] = set()
 
     # ------------------------------------------------------------------
     # Constructors
@@ -183,37 +237,34 @@ class PricingCatalog:
         with catalog_path.open("r", encoding="utf-8") as fh:
             raw: dict[str, Any] = json.load(fh)
 
+        if not isinstance(raw, dict):
+            raise ValueError(f"Pricing catalog at {catalog_path} is not a JSON object.")
         if "models" not in raw:
             raise ValueError(f"Pricing catalog at {catalog_path} is missing a 'models' key.")
 
-        meta: dict[str, Any] = raw.get("_meta", {})
+        meta: dict[str, Any] = _catalog_meta(raw.get("_meta", {}), catalog_path)
         version: str = meta.get("version", "v1")
         updated: Optional[str] = meta.get("updated")
 
-        models: dict[str, ModelPricing] = {}
-        aliases: dict[str, str] = {}
-        for model_id, entry in raw["models"].items():
-            models[model_id] = ModelPricing.from_dict(model_id, entry)
-            for alias in entry.get("aliases", []):
-                aliases[str(alias)] = model_id
+        models, aliases, skipped = _parse_models(raw["models"], catalog_path)
 
         catalog = cls(version=version, models=models, updated=updated, aliases=aliases)
+        catalog._skipped = skipped
         catalog.check_staleness()
         return catalog
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PricingCatalog":
         """Construct a catalog from an already-parsed dict (useful in tests)."""
-        meta = data.get("_meta", {})
+        if not isinstance(data, dict):
+            raise ValueError("Pricing catalog data is not an object.")
+        meta = _catalog_meta(data.get("_meta", {}), "<dict>")
         version = meta.get("version", "v1")
         updated = meta.get("updated")
-        models: dict[str, ModelPricing] = {}
-        aliases: dict[str, str] = {}
-        for model_id, entry in data.get("models", {}).items():
-            models[model_id] = ModelPricing.from_dict(model_id, entry)
-            for alias in entry.get("aliases", []):
-                aliases[str(alias)] = model_id
-        return cls(version=version, models=models, updated=updated, aliases=aliases)
+        models, aliases, skipped = _parse_models(data.get("models", {}), "<dict>")
+        catalog = cls(version=version, models=models, updated=updated, aliases=aliases)
+        catalog._skipped = skipped
+        return catalog
 
     def check_staleness(self) -> None:
         """Warn if catalog pricing data is older than _STALENESS_DAYS UTC calendar days."""
@@ -261,6 +312,9 @@ class PricingCatalog:
         2. Strip date suffix (e.g. ``-20250514``) and retry
         3. Longest prefix match from catalog keys
 
+        A match on a row that could not be read (see :func:`_parse_models`)
+        resolves to ``None``: that model has no price, not a neighbour's.
+
         Parameters
         ----------
         model:
@@ -276,6 +330,8 @@ class PricingCatalog:
             return model
         if model in self.aliases:
             return self.aliases[model]
+        if model in self._skipped:
+            return self._unpriced(model)
 
         # 2. Strip date suffix (e.g. claude-opus-4-6-20250514 -> claude-opus-4-6)
         base = re.sub(r"-\d{8}$", "", model)
@@ -286,13 +342,15 @@ class PricingCatalog:
             resolved = self.aliases[base]
             logger.debug("Alias match: %s -> %s", model, resolved)
             return resolved
+        if base in self._skipped:
+            return self._unpriced(model)
 
         # 3. Longest prefix match
         # Try models where either model starts with catalog key
         # or catalog key starts with model's base prefix
         matches: list[str] = []
         model_parts = model.split("-")
-        for key in self.models:
+        for key in (*self.models, *self._skipped):
             # catalog key is prefix of model
             if model.startswith(key):
                 matches.append(key)
@@ -304,10 +362,17 @@ class PricingCatalog:
 
         if matches:
             resolved = max(matches, key=len)
+            if resolved in self._skipped:
+                return self._unpriced(model)
             logger.debug("Fuzzy match: %s -> %s (prefix match)", model, resolved)
             return resolved
 
         logger.warning("Unknown model: %s (no pricing available)", model)
+        return None
+
+    @staticmethod
+    def _unpriced(model: str) -> None:
+        logger.warning("Model %s matches an invalid catalog row (no pricing available)", model)
         return None
 
     # ------------------------------------------------------------------
