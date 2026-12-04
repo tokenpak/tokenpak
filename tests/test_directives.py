@@ -693,34 +693,66 @@ def test_absent_directive_caps_preserve_behavior(cap_params, action, params, cha
 
 
 @pytest.mark.parametrize("action", BUDGET_ACTIONS)
-@pytest.mark.parametrize(
-    "other_server_action", [None, "compression", "model_route", "context_plan", "agent_dedup"]
-)
-def test_local_recipe_fallback_when_no_eligible_server_directives(action, other_server_action):
+@pytest.mark.parametrize("cap", [math.nan, math.nextafter(1, 2)], ids=["nan", "fractional"])
+@pytest.mark.parametrize("mixed", [False, True], ids=["skipped-only", "mixed"])
+def test_skipped_directive_preserves_server_result(action, cap, mixed):
     blocks = [{"id": 1}]
-    fallback = DirectiveResult(segments=[{"content": "local", "tokens": 1}])
-    raw = {"compression": [budget_directive(action, max_tokens=math.nextafter(1, 2))]}
-    if other_server_action == "compression":
-        raw["compression"].append(budget_directive("budget_adjustment", max_tokens=2))
-    elif other_server_action == "model_route":
-        raw["model_route"] = {"recommended": "local"}
-    elif other_server_action == "context_plan":
-        raw["context_plan"] = {"drop_blocks": [1]}
-    elif other_server_action == "agent_dedup":
-        raw["agent_dedup"] = {"skip_blocks": [1]}
+    directives = [budget_directive(action, max_tokens=cap, reduction_pct=0.5)]
+    if mixed:
+        directives.append(budget_directive("budget_adjustment", max_tokens=2))
+
+    calls = []
 
     def local_recipe(segments, vault_blocks):
-        assert segments == [BUDGET_SEGMENT]
-        assert vault_blocks == blocks
+        calls.append((segments, vault_blocks))
+        return DirectiveResult(segments=[{"content": "local", "tokens": 1}])
+
+    result = apply_directives(
+        [BUDGET_SEGMENT], blocks, {"compression": directives}, local_recipe_fn=local_recipe
+    )
+    assert calls == []
+    assert result.vault_blocks == blocks
+    assert result.skipped == [f"{action}(segment_0)"]
+    if mixed:
+        assert result.applied == ["budget_adjustment(segment_0)"]
+        assert result.segments == [
+            {
+                "content": "one\ntwo",
+                "tokens": 2,
+                "_budget_cap": 2,
+                "_compressed": "budget_adjustment",
+            }
+        ]
+        assert result.tokens_saved == 2
+    else:
+        assert result.applied == []
+        assert result.segments == [BUDGET_SEGMENT]
+        assert result.tokens_saved == 0
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [{}, {"compression": []}, {"compression": [budget_directive("unknown", max_tokens=1)]}],
+    ids=["missing", "empty", "unknown-action"],
+)
+def test_local_recipe_runs_when_no_server_directives_are_eligible(raw):
+    blocks = [{"id": 1}]
+    calls = []
+    fallback = DirectiveResult(
+        segments=[{"content": "local", "tokens": 1}], applied=["local"], tokens_saved=3
+    )
+
+    def local_recipe(segments, vault_blocks):
+        calls.append((segments, vault_blocks))
         return fallback
 
     result = apply_directives([BUDGET_SEGMENT], blocks, raw, local_recipe_fn=local_recipe)
-    if other_server_action is None:
-        assert result is fallback
-    else:
-        assert result is not fallback
-        assert len(result.applied) == 1
-        assert result.skipped == [f"{action}(segment_0)"]
+    assert calls == [([BUDGET_SEGMENT], blocks)]
+    assert result is fallback
+    assert result.segments == [{"content": "local", "tokens": 1}]
+    assert result.applied == ["local"]
+    assert result.skipped == []
+    assert result.tokens_saved == 3
 
 
 class TestDirectiveCache:

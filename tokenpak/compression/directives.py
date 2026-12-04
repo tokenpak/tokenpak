@@ -555,7 +555,7 @@ def apply_directives(
     Apply all server directives to segments and vault blocks.
 
     Server directives take priority over local recipe when present.
-    Falls back to local_recipe_fn if no server directives can be applied.
+    Falls back to local_recipe_fn if no server directives are available.
 
     Parameters
     ----------
@@ -577,14 +577,14 @@ def apply_directives(
     else:
         directives = {}
 
-    compression_list = cast(list[CompressionDirective], directives.get("compression", []))
-    updated_segments, applied, skipped = apply_compression_directives(segments, compression_list)
-    if local_recipe_fn is not None and not (
-        applied
+    has_server_directives = bool(
+        directives.get("compression")
         or directives.get("context_plan")
         or directives.get("model_route")
         or directives.get("agent_dedup")
-    ):
+    )
+
+    if not has_server_directives and local_recipe_fn is not None:
         logger.debug("directives: no server directives — falling back to local recipe")
         return local_recipe_fn(segments, vault_blocks)
 
@@ -592,7 +592,9 @@ def apply_directives(
     result.estimated_savings = cast(dict[str, object], directives.get("estimated_savings", {}))
 
     # 1. Compression directives on segments
+    compression_list = cast(list[CompressionDirective], directives.get("compression", []))
     tokens_before = sum(cast(int, s.get("tokens", 0)) for s in segments)
+    updated_segments, applied, skipped = apply_compression_directives(segments, compression_list)
     tokens_after = sum(cast(int, s.get("tokens", 0)) for s in updated_segments)
     result.segments = updated_segments
     result.applied.extend(applied)
