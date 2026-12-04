@@ -27,6 +27,7 @@ jobs:
     outputs:
       base: ${{ steps.range.outputs.base }}
       head: ${{ steps.range.outputs.head }}
+      uv_lock_changed: ${{ steps.lock.outputs.changed }}
       classifier_ok: ${{ steps.classify.outputs.classifier_ok }}
       python_proxy: ${{ steps.classify.outputs.python_proxy }}
       packaging_dependencies: ${{ steps.classify.outputs.packaging_dependencies }}
@@ -104,6 +105,20 @@ jobs:
           fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "head=$head" >> "$GITHUB_OUTPUT"
+
+      - name: Detect uv.lock changes
+        id: lock
+        shell: bash
+        env:
+          BASE: ${{ steps.range.outputs.base }}
+          HEAD: ${{ steps.range.outputs.head }}
+        run: |
+          changed_paths=$(git diff --name-only --no-renames "$BASE" "$HEAD" -- uv.lock)
+          if [[ -n "$changed_paths" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Classify changed surfaces
         id: classify
@@ -413,6 +428,74 @@ jobs:
           path: dist/*
           retention-days: 30
 
+  frozen_root_dependencies:
+    name: Frozen root dependencies (${{ matrix.python-version }})
+    needs: changes
+    if: ${{ needs.changes.outputs.uv_lock_changed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.changes.outputs.head }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install root dependencies from uv.lock
+        run: |
+          python -m pip install "uv==0.9.30"
+          uv --version
+          uv sync --frozen --python "${{ matrix.python-version }}" --extra dev
+          uv pip check
+          uv pip list
+      - name: Exercise the locked CLI and proxy runtime
+        run: |
+          uv run --no-sync python -m tokenpak --version
+          uv run --no-sync python -m pytest -q --tb=short \
+            tests/test_cli_serve_smoke.py \
+            tests/test_core_runtime_proxy_compat.py
+
+  frozen_optional_integrations:
+    name: Frozen optional integrations (${{ matrix.python-version }})
+    needs: changes
+    if: ${{ needs.changes.outputs.uv_lock_changed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Exercise the minimum and maximum versions from full_python.
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.changes.outputs.head }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install optional integrations from uv.lock
+        run: |
+          python -m pip install "uv==0.9.30"
+          uv sync --frozen --python "${{ matrix.python-version }}" --extra dev --extra otel --extra integrations-litellm
+      - name: Import installed integrations and run focused checks
+        env:
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+        run: |
+          uv run --no-sync python - <<'PY'
+          from litellm import Router
+          from opentelemetry.exporter.otlp.proto.grpc import trace_exporter as grpc_exporter
+          from opentelemetry.exporter.otlp.proto.http import trace_exporter as http_exporter
+          from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+          from tokenpak.telemetry import otel_exporter
+          PY
+          uv run --no-sync python -m pytest -q --tb=short \
+            tests/test_otel_export.py \
+            tokenpak/tests/test_integrations_litellm.py
+
   migration_storage:
     name: Migration and storage integrity
     needs: changes
@@ -530,8 +613,8 @@ jobs:
         run: npm run build
       - name: Run SDK tests
         run: npm test -- --runInBand
-      - name: Audit production dependencies
-        run: npm audit --omit=dev --audit-level=high
+      - name: Audit production and development dependencies
+        run: npm audit --include=dev --audit-level=high
 
   workflow_release:
     name: Workflow and release self-tests
@@ -598,6 +681,8 @@ jobs:
       - integration_chaos
       - determinism_benchmarks
       - packaging_dependencies
+      - frozen_root_dependencies
+      - frozen_optional_integrations
       - migration_storage
       - pricing_billing
       - docs_claims
@@ -611,7 +696,33 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.changes.outputs.head || github.sha }}
+      - name: Verify frozen root dependencies result
+        env:
+          LOCK_CHANGED: ${{ needs.changes.outputs.uv_lock_changed }}
+          RESULT: ${{ needs.frozen_root_dependencies.result }}
+        run: |
+          case "$LOCK_CHANGED:$RESULT" in
+            true:success|false:skipped) ;;
+            *)
+              echo "::error::Frozen root dependencies result '$RESULT' for uv.lock changed '$LOCK_CHANGED'"
+              exit 1
+              ;;
+          esac
+      - name: Verify frozen optional integrations result
+        if: ${{ always() }}
+        env:
+          LOCK_CHANGED: ${{ needs.changes.outputs.uv_lock_changed }}
+          RESULT: ${{ needs.frozen_optional_integrations.result }}
+        run: |
+          case "$LOCK_CHANGED:$RESULT" in
+            true:success|false:skipped) ;;
+            *)
+              echo "::error::Frozen optional integrations result '$RESULT' for uv.lock changed '$LOCK_CHANGED'"
+              exit 1
+              ;;
+          esac
       - name: Verify every selected job
+        if: ${{ always() }}
         env:
           CLASSIFIER_OK: ${{ needs.changes.outputs.classifier_ok }}
           FULL_CONSERVATIVE: ${{ needs.changes.outputs.full_conservative }}

@@ -16,30 +16,15 @@ from datetime import datetime
 
 import pytest
 
-# Schema-drift skip reason (grep-able)
-# ─────────────────────────────────────────────
-# Commit a36d799018 (2026-04-10) introduced this test alongside a
-# 7-column `mutation_audit` schema:
-#     id, timestamp, session_id, request_id, mutation_type, file_path, diff_summary
-# The schema was later replaced by the 10-column shape now in
-# tokenpak/proxy/db.py (MUTATION_AUDIT_COLUMNS):
-#     id, request_id, session_id, timestamp, pre_hash, post_hash,
-#     rules_applied, cache_risk, rollback_possible, mode
-# The fields `mutation_type`, `file_path`, `diff_summary` were dropped, and
-# `insert_mutation_audit()` no longer accepts those kwargs. The 5 tests below
-# encode the old contract and now fail with `OperationalError: no such column:
-# mutation_type` and `TypeError: unexpected keyword argument 'mutation_type'`.
-# Rewriting the assertions to the new shape is deferred schema-drift
-# work, not a real test bug. The other
-# 11 tests in this file exercise idempotency, indexes, session_id migration,
-# and Monitor integration against the real current schema and remain live.
-SKIP_CCG02_SCHEMA_REPLACED_BY_CCG06 = (
-    "Test encodes the original 7-column mutation_audit schema "
-    "(mutation_type/file_path/diff_summary), which was replaced by the "
-    "current 10-column schema (pre_hash/post_hash/rules_applied/cache_risk/"
-    "rollback_possible/mode) in tokenpak/proxy/db.py. Rewriting these "
-    "assertions to the new shape is deferred schema-drift work."
-)
+
+@pytest.fixture(autouse=True)
+def isolated_profile(tmp_path, monkeypatch):
+    """Keep runtime profile state in a disposable directory on every platform."""
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    monkeypatch.setenv("HOME", str(profile))
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.setenv("TOKENPAK_HOME", str(profile / ".tokenpak"))
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +69,6 @@ def _create_legacy_requests(conn):
 
 
 class TestEnsureSchemaFreshDB:
-    @pytest.mark.skip(reason=SKIP_CCG02_SCHEMA_REPLACED_BY_CCG06)
     def test_mutation_audit_table_created(self, tmp_path):
         from tokenpak.proxy.db import ensure_schema
 
@@ -104,13 +88,32 @@ class TestEnsureSchemaFreshDB:
 
         pragma = conn.execute("PRAGMA table_info(mutation_audit)").fetchall()
         col_names = [row[1] for row in pragma]
-        assert "id" in col_names
-        assert "timestamp" in col_names
-        assert "session_id" in col_names
-        assert "request_id" in col_names
-        assert "mutation_type" in col_names
-        assert "file_path" in col_names
-        assert "diff_summary" in col_names
+        assert col_names == [
+            "id",
+            "request_id",
+            "session_id",
+            "timestamp",
+            "pre_hash",
+            "post_hash",
+            "rules_applied",
+            "cache_risk",
+            "rollback_possible",
+            "mode",
+        ]
+        assert [row[2] for row in pragma] == [
+            "INTEGER",
+            "INTEGER",
+            "TEXT",
+            "TEXT",
+            "TEXT",
+            "TEXT",
+            "TEXT",
+            "TEXT",
+            "INTEGER",
+            "TEXT",
+        ]
+        assert [row[1] for row in pragma if row[3]] == ["timestamp"]
+        assert [row[1] for row in pragma if row[5]] == ["id"]
         conn.close()
 
     def test_session_id_added_to_requests(self, tmp_path):
@@ -230,7 +233,6 @@ class TestEnsureSchemaMigrationFromLegacy:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_CCG02_SCHEMA_REPLACED_BY_CCG06)
 class TestMutationAuditInsert:
     def _setup(self, tmp_path):
         from tokenpak.proxy.db import ensure_schema
@@ -250,14 +252,20 @@ class TestMutationAuditInsert:
             conn,
             timestamp=datetime.now().isoformat(),
             session_id="sess-abc",
-            request_id="req-001",
-            mutation_type="write",
-            file_path="/repo/foo.py",
-            diff_summary="+1 line",
+            request_id=1,
+            pre_hash="before",
+            post_hash="after",
+            rules_applied='["deduplicate"]',
+            cache_risk="low",
+            rollback_possible=1,
+            mode="safe",
         )
         conn.commit()
         assert isinstance(rowid, int)
         assert rowid >= 1
+        assert conn.execute(
+            "SELECT id, request_id FROM mutation_audit WHERE id = ?", (rowid,)
+        ).fetchone() == (rowid, 1)
         conn.close()
 
     def test_inserted_row_queryable(self, tmp_path):
@@ -265,26 +273,36 @@ class TestMutationAuditInsert:
 
         conn = self._setup(tmp_path)
         ts = datetime.now().isoformat()
-        insert_mutation_audit(
+        rowid = insert_mutation_audit(
             conn,
             timestamp=ts,
             session_id="sess-xyz",
-            request_id="req-002",
-            mutation_type="edit",
-            file_path="/repo/bar.py",
-            diff_summary="-2 lines",
+            request_id=2,
+            pre_hash="original-hash",
+            post_hash="compressed-hash",
+            rules_applied='["deduplicate", "trim_whitespace"]',
+            cache_risk="high",
+            rollback_possible=0,
+            mode="aggressive",
         )
         conn.commit()
-
+        conn.close()
+        conn = _fresh_conn(tmp_path)  # Verify the committed row survives reopening.
         conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM mutation_audit WHERE request_id = ?", ("req-002",)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM mutation_audit WHERE request_id = ?", (2,)).fetchone()
         assert row is not None
-        assert row["session_id"] == "sess-xyz"
-        assert row["mutation_type"] == "edit"
-        assert row["file_path"] == "/repo/bar.py"
-        assert row["diff_summary"] == "-2 lines"
+        assert dict(row) == {
+            "id": rowid,
+            "request_id": 2,
+            "session_id": "sess-xyz",
+            "timestamp": ts,
+            "pre_hash": "original-hash",
+            "post_hash": "compressed-hash",
+            "rules_applied": '["deduplicate", "trim_whitespace"]',
+            "cache_risk": "high",
+            "rollback_possible": 0,
+            "mode": "aggressive",
+        }
         conn.close()
 
     def test_nullable_fields_accept_none(self, tmp_path):
@@ -297,11 +315,12 @@ class TestMutationAuditInsert:
         )
         conn.commit()
         row = conn.execute(
-            "SELECT session_id, request_id, mutation_type, file_path, diff_summary "
+            "SELECT session_id, request_id, pre_hash, post_hash, rules_applied, "
+            "cache_risk, rollback_possible, mode "
             "FROM mutation_audit WHERE id = ?",
             (rowid,),
         ).fetchone()
-        assert row == (None, None, None, None, None)
+        assert row == (None,) * 8
         conn.close()
 
     def test_multiple_rows_for_same_session(self, tmp_path):
@@ -309,21 +328,27 @@ class TestMutationAuditInsert:
 
         conn = self._setup(tmp_path)
         ts = datetime.now().isoformat()
+        rowids = []
         for i in range(3):
-            insert_mutation_audit(
+            rowid = insert_mutation_audit(
                 conn,
                 timestamp=ts,
                 session_id="sess-multi",
-                request_id=f"req-{i}",
-                mutation_type="write",
-                file_path=f"/repo/file{i}.py",
+                request_id=i,
+                pre_hash=f"before-{i}",
+                post_hash=f"after-{i}",
+                rollback_possible=1,
             )
+            rowids.append(rowid)
         conn.commit()
 
-        count = conn.execute(
-            "SELECT COUNT(*) FROM mutation_audit WHERE session_id = ?", ("sess-multi",)
-        ).fetchone()[0]
-        assert count == 3
+        rows = conn.execute(
+            "SELECT id, request_id, pre_hash, post_hash, rollback_possible "
+            "FROM mutation_audit WHERE session_id = ? ORDER BY id",
+            ("sess-multi",),
+        ).fetchall()
+        assert len(set(rowids)) == 3
+        assert rows == [(rowids[i], i, f"before-{i}", f"after-{i}", 1) for i in range(3)]
         conn.close()
 
 

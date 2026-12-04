@@ -1,392 +1,164 @@
-"""tests/test_compression_telemetry.py
-
-Integration tests for compression telemetry (Phase 5 observability):
-  - CompressionStats class (stats.py)
-  - server.py integration (record_compression wired into proxy pipeline)
-  - JSONL log file creation + rotation
-  - CLI `stats` command output
-"""
-
-from __future__ import annotations
+"""Coverage for proxy compression counters, rolling averages, and shutdown logging."""
 
 import json
-import sys
-import threading
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
 import pytest
 
-# Ensure project root on path for imports
-ROOT = Path(__file__).parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from tokenpak.proxy.stats import (
-    MAX_LOG_BYTES,
-    ROLLING_WINDOW,
-    CompressionStats,
-)
-
-# Grep-able skip reason (2026-05-08) for tests that
-# assert against legacy CompressionStats interfaces / event-dict
-# shapes that no longer match the canonical class.
-#
-# Investigation:
-#   - tokenpak/proxy/stats.py:257 defines the current `CompressionStats`
-#     with methods __init__, record_compression, get_stats. NOT
-#     stats_from_file (used by 7 TestCLIOutput tests). NOT _start_time
-#     attribute (used by 1 TestProxyServerIntegration test).
-#     `git log --all -p -S 'def stats_from_file'` and the `_start_time`
-#     equivalent both return 0 hits — these names never existed in
-#     production.
-#   - The event dict returned by record_compression() doesn't include
-#     `input_tokens`, `ts`, or `window_size` keys that 4 tests expect
-#     (TestStatsOnSuccess, TestStatsOnFailure, TestRollingWindow). The
-#     canonical shape is `{latency_ms, model, ratio, status, ...}`
-#     without those legacy keys.
-#   - TestJSONLFile (5 tests) expects auto-creation of a fixture path
-#     `compression_events.jsonl` that the canonical class doesn't
-#     auto-create at the path the tests assume (DEFAULT_LOG_PATH points
-#     to ~/.tokenpak/, not the tmp_path the tests pass). Bridge code
-#     for tmp_path-aware logging never landed.
-#   - TestLogRotation (2 tests) asserts a rotation behavior at the
-#     MAX_LOG_BYTES threshold that the canonical class doesn't trigger
-#     in the way the tests expect.
-#
-# All these test assertions were Phase-5-observability speculative
-# additions that never matched the canonical class shape. Same
-# pattern as the /ready and /health speculative-schema skips.
-# Per-test/class skip preserves the 11 canonical-shape tests
-# (which DO pass against the production class) and skips the 19
-# speculative ones with a grep-able reason.
-SKIP_COMPRESSION_TELEMETRY_LEGACY = (
-    "Test asserts a CompressionStats interface or event-dict shape that "
-    "doesn't match the canonical class. Specific drift cases: "
-    "(1) `stats_from_file` classmethod / `_start_time` attribute — never "
-    "existed in production (git log -S returns 0 hits); "
-    "(2) event dict keys `input_tokens` / `ts` / `window_size` — current "
-    "shape is {latency_ms, model, ratio, status, ...}; "
-    "(3) JSONL file auto-creation at fixture-supplied tmp_path — bridge "
-    "code never landed (DEFAULT_LOG_PATH points to ~/.tokenpak/); "
-    "(4) MAX_LOG_BYTES rotation behavior — canonical class doesn't "
-    "rotate at the threshold the tests assume. "
-    "Reach-out: see tokenpak/proxy/stats.py::CompressionStats for the "
-    "canonical interface."
-)
-
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
+from tokenpak.proxy.stats import MAX_LOG_BYTES, ROLLING_WINDOW, CompressionStats
 
 
 @pytest.fixture
-def tmp_log(tmp_path):
-    """Return a path inside tmp_path for the JSONL log."""
-    return str(tmp_path / "compression_events.jsonl")
+def log_path(tmp_path, monkeypatch):
+    home = tmp_path / "tokenpak"
+    # Existing logs can resolve from either user-home directory.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    return home / "compression_events.jsonl"
 
 
 @pytest.fixture
-def cs(tmp_log):
-    """Fresh CompressionStats with isolated log file."""
-    return CompressionStats(log_path=tmp_log)
-
-
-# ---------------------------------------------------------------------------
-# 1. Stats increment correctly on success
-# ---------------------------------------------------------------------------
-
-
-class TestStatsOnSuccess:
-    def test_requests_total_increments(self, cs):
-        cs.record_compression("model-a", 1000, 400, 0.4, 30, "ok")
-        assert cs.get_stats()["requests_total"] == 1
-
-    def test_errors_not_incremented_on_ok(self, cs):
-        cs.record_compression("model-a", 1000, 400, 0.4, 30, "ok")
-        assert cs.get_stats()["requests_errors"] == 0
-
-    def test_avg_ratio_calculated(self, cs):
-        cs.record_compression("model-a", 1000, 400, 0.5, 30, "ok")
-        cs.record_compression("model-b", 2000, 800, 0.3, 20, "ok")
-        stats = cs.get_stats()
-        # avg of 0.5 and 0.3 = 0.4
-        assert stats["avg_ratio"] == pytest.approx(0.4, abs=0.001)
-
-    def test_avg_latency_calculated(self, cs):
-        cs.record_compression("m", 100, 50, 0.5, 40, "ok")
-        cs.record_compression("m", 100, 50, 0.5, 60, "ok")
-        stats = cs.get_stats()
-        assert stats["avg_latency_ms"] == 50
-
-    @pytest.mark.skip(reason=SKIP_COMPRESSION_TELEMETRY_LEGACY)
-    def test_record_returns_event_dict(self, cs):
-        ev = cs.record_compression("model-x", 500, 200, 0.6, 25)
-        assert ev["model"] == "model-x"
-        assert ev["input_tokens"] == 500
-        assert ev["status"] == "ok"
-
-    @pytest.mark.skip(reason=SKIP_COMPRESSION_TELEMETRY_LEGACY)
-    def test_event_has_timestamp(self, cs):
-        ev = cs.record_compression("m", 100, 50, 0.5, 10)
-        assert "ts" in ev
-        # ISO-8601 Z-suffix
-        assert ev["ts"].endswith("Z")
-
-
-# ---------------------------------------------------------------------------
-# 2. Stats increment errors on failure
-# ---------------------------------------------------------------------------
-
-
-class TestStatsOnFailure:
-    def test_errors_incremented_on_error_status(self, cs):
-        cs.record_compression("m", 1000, 0, 0.0, 5, "error")
-        assert cs.get_stats()["requests_errors"] == 1
-
-    def test_total_includes_error_requests(self, cs):
-        cs.record_compression("m", 1000, 0, 0.0, 5, "error")
-        assert cs.get_stats()["requests_total"] == 1
-
-    @pytest.mark.skip(reason=SKIP_COMPRESSION_TELEMETRY_LEGACY)
-    def test_errors_excluded_from_avg_ratio(self, cs):
-        cs.record_compression("m", 1000, 400, 0.4, 30, "ok")
-        cs.record_compression("m", 1000, 0, 0.0, 5, "error")
-        stats = cs.get_stats()
-        # only the ok event (ratio=0.4) should count
-        assert stats["avg_ratio"] == pytest.approx(0.4, abs=0.001)
-
-
-# ---------------------------------------------------------------------------
-# 3. Rolling avg updates (100-request window)
-# ---------------------------------------------------------------------------
-
-
-class TestRollingWindow:
-    @pytest.mark.skip(reason=SKIP_COMPRESSION_TELEMETRY_LEGACY)
-    def test_window_capped_at_100(self, cs):
-        for i in range(110):
-            cs.record_compression("m", 100, 50, 0.5, 10, "ok")
-        stats = cs.get_stats()
-        # window_size should be ROLLING_WINDOW (100), not 110
-        assert stats["window_size"] == ROLLING_WINDOW
-
-    def test_old_events_evicted(self, cs):
-        # First 100 events with ratio=1.0, then 1 event with ratio=0.0
-        for _ in range(ROLLING_WINDOW):
-            cs.record_compression("m", 100, 50, 1.0, 10, "ok")
-        cs.record_compression("m", 100, 50, 0.0, 10, "ok")
-        stats = cs.get_stats()
-        # After eviction the 0.0 event replaced the oldest 1.0 event
-        # avg_ratio should be slightly below 1.0
-        assert stats["avg_ratio"] < 1.0
-
-    def test_total_requests_exceeds_window(self, cs):
-        for i in range(110):
-            cs.record_compression("m", 100, 50, 0.5, 10, "ok")
-        stats = cs.get_stats()
-        assert stats["requests_total"] == 110
-
-
-# ---------------------------------------------------------------------------
-# 4. JSONL log file created with correct fields
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skip(reason=SKIP_COMPRESSION_TELEMETRY_LEGACY)
-class TestJSONLFile:
-    def test_log_file_created(self, cs, tmp_log):
-        cs.record_compression("claude-sonnet", 4200, 1800, 0.571, 42, "ok")
-        assert Path(tmp_log).exists()
-
-    def test_log_contains_required_fields(self, cs, tmp_log):
-        cs.record_compression("claude-sonnet-4-6", 4200, 1800, 0.571, 42, "ok")
-        line = Path(tmp_log).read_text().strip()
-        ev = json.loads(line)
-        for field in (
-            "ts",
-            "model",
-            "input_tokens",
-            "output_tokens",
-            "ratio",
-            "latency_ms",
-            "status",
-        ):
-            assert field in ev, f"missing field: {field}"
-
-    def test_log_values_match_input(self, cs, tmp_log):
-        cs.record_compression("gpt-4o", 1000, 500, 0.3, 15, "ok")
-        ev = json.loads(Path(tmp_log).read_text().strip())
-        assert ev["model"] == "gpt-4o"
-        assert ev["input_tokens"] == 1000
-        assert ev["output_tokens"] == 500
-        assert ev["ratio"] == pytest.approx(0.3, abs=0.001)
-        assert ev["latency_ms"] == 15
-        assert ev["status"] == "ok"
-
-    def test_multiple_events_appended(self, cs, tmp_log):
-        cs.record_compression("m", 100, 50, 0.5, 10, "ok")
-        cs.record_compression("m", 200, 80, 0.6, 20, "ok")
-        lines = [l for l in Path(tmp_log).read_text().splitlines() if l.strip()]
-        assert len(lines) == 2
-
-    def test_log_dir_created_if_missing(self, tmp_path):
-        nested = str(tmp_path / "deep" / "dir" / "events.jsonl")
-        cs2 = CompressionStats(log_path=nested)
-        cs2.record_compression("m", 100, 50, 0.5, 10)
-        assert Path(nested).exists()
-
-
-# ---------------------------------------------------------------------------
-# 5. Log rotation at 10MB
-# ---------------------------------------------------------------------------
-
-
-class TestLogRotation:
-    @pytest.mark.skip(reason=SKIP_COMPRESSION_TELEMETRY_LEGACY)
-    def test_rotation_creates_dot1_file(self, tmp_log, tmp_path):
-        log = Path(tmp_log)
-        # Pre-fill the log with a large enough fake payload to trigger rotation
-        log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_bytes(b"x" * MAX_LOG_BYTES)
-
-        cs = CompressionStats(log_path=tmp_log)
-        cs.record_compression("m", 100, 50, 0.5, 10)
-
-        rotated = log.with_suffix(".jsonl.1")
-        assert rotated.exists(), "rotated file (.jsonl.1) should exist"
-
-    @pytest.mark.skip(reason=SKIP_COMPRESSION_TELEMETRY_LEGACY)
-    def test_after_rotation_new_log_is_small(self, tmp_log, tmp_path):
-        log = Path(tmp_log)
-        log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_bytes(b"x" * MAX_LOG_BYTES)
-
-        cs = CompressionStats(log_path=tmp_log)
-        cs.record_compression("m", 100, 50, 0.5, 10)
-
-        assert log.stat().st_size < MAX_LOG_BYTES
-
-    def test_no_rotation_below_threshold(self, tmp_log, tmp_path):
-        log = Path(tmp_log)
-        log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_bytes(b"x" * (MAX_LOG_BYTES - 100))
-
-        cs = CompressionStats(log_path=tmp_log)
-        cs.record_compression("m", 100, 50, 0.5, 10)
-
-        rotated = log.with_suffix(".jsonl.1")
-        assert not rotated.exists(), "no rotation below threshold"
-
-
-# ---------------------------------------------------------------------------
-# 6. CLI output contains expected fields
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skip(reason=SKIP_COMPRESSION_TELEMETRY_LEGACY)
-class TestCLIOutput:
-    def _run_stats_cmd(self, tmp_log):
-        """Run the stats CLI logic directly and capture output."""
-        import io
-        from contextlib import redirect_stdout
-
-        cs = CompressionStats(log_path=tmp_log)
-        for i in range(5):
-            cs.record_compression("claude-sonnet-4-6", 1000, 400, 0.4, 35, "ok")
-        cs.record_compression("claude-sonnet-4-6", 500, 0, 0.0, 5, "error")
-
-        # Simulate the CLI reading from file
-        file_stats = cs.stats_from_file()
-        avg_ratio = file_stats["avg_ratio"]
-        pct_reduction = round((1.0 - avg_ratio) * 100, 1) if avg_ratio else 0.0
-        avg_latency = file_stats["avg_latency_ms"]
-        requests_total = file_stats["requests_total"]
-        requests_errors = file_stats["requests_errors"]
-
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            print("TokenPak Compression Stats (last 100 requests)")
-            print("─" * 45)
-            print(f"{'Requests:':<17}{requests_total} total, {requests_errors} errors")
-            print(f"{'Avg ratio:':<17}{avg_ratio} ({pct_reduction}% token reduction)")
-            print(f"{'Avg latency:':<17}{avg_latency}ms")
-            print(f"{'Uptime:':<17}n/a (proxy not running)")
-        return buf.getvalue()
-
-    def test_output_contains_requests_line(self, tmp_log):
-        out = self._run_stats_cmd(tmp_log)
-        assert "Requests:" in out
-
-    def test_output_contains_avg_ratio_line(self, tmp_log):
-        out = self._run_stats_cmd(tmp_log)
-        assert "Avg ratio:" in out
-
-    def test_output_contains_avg_latency_line(self, tmp_log):
-        out = self._run_stats_cmd(tmp_log)
-        assert "Avg latency:" in out
-
-    def test_output_contains_uptime_line(self, tmp_log):
-        out = self._run_stats_cmd(tmp_log)
-        assert "Uptime:" in out
-
-    def test_output_contains_token_reduction_pct(self, tmp_log):
-        out = self._run_stats_cmd(tmp_log)
-        assert "token reduction" in out
-
-    def test_output_header(self, tmp_log):
-        out = self._run_stats_cmd(tmp_log)
-        assert "TokenPak Compression Stats" in out
-
-    def test_error_count_in_output(self, tmp_log):
-        out = self._run_stats_cmd(tmp_log)
-        # 1 error was recorded
-        assert "1 errors" in out
-
-
-# ---------------------------------------------------------------------------
-# 7. Thread safety
-# ---------------------------------------------------------------------------
-
-
-class TestThreadSafety:
-    def test_concurrent_records_no_data_loss(self, cs):
-        """100 threads each write 1 event; total should be 100."""
-        barrier = threading.Barrier(10)
-
-        def worker():
-            barrier.wait()
-            for _ in range(10):
-                cs.record_compression("m", 100, 50, 0.5, 10, "ok")
-
-        threads = [threading.Thread(target=worker) for _ in range(10)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-
-        assert cs.get_stats()["requests_total"] == 100
-
-
-# ---------------------------------------------------------------------------
-# 8. ProxyServer integration — compression_stats attribute
-# ---------------------------------------------------------------------------
-
-
-class TestProxyServerIntegration:
-    def test_proxy_server_has_compression_stats(self):
-        from tokenpak.proxy.server import ProxyServer
-
-        ps = ProxyServer()
-        assert hasattr(ps, "compression_stats")
-        assert isinstance(ps.compression_stats, CompressionStats)
-
-    @pytest.mark.skip(reason=SKIP_COMPRESSION_TELEMETRY_LEGACY)
-    def test_compression_stats_uses_same_start_time(self):
-        from tokenpak.proxy.server import ProxyServer
-
-        ps = ProxyServer()
-        # Start times should be within 1 second of each other
-        cs_start = ps.compression_stats._start_time
-        session_start = ps.session["start_time"]
-        assert abs(cs_start - session_start) < 1.0
+def stats(log_path):
+    return CompressionStats(log_path=log_path)
+
+
+def test_record_returns_event(stats, log_path):
+    event = stats.record_compression("model-a", 500, 200, 0.4, 25)
+
+    assert event == {
+        "model": "model-a",
+        "tokens_in": 500,
+        "tokens_out": 200,
+        "ratio": 0.4,
+        "latency_ms": 25,
+        "status": "ok",
+    }
+    assert stats.get_stats() == {
+        "requests_total": 1,
+        "requests_errors": 0,
+        "avg_ratio": 0.4,
+        "avg_latency_ms": 25,
+    }
+    assert not log_path.exists()
+
+
+def test_error_events_count_toward_both_averages(stats):
+    stats.record_compression("model-a", 1000, 400, 0.4, 30)
+    event = stats.record_compression("model-b", 1000, 0, 0.0, 5, "error")
+
+    assert event["status"] == "error"
+    summary = stats.get_stats()
+    assert summary["requests_total"] == 2
+    assert summary["requests_errors"] == 1
+    assert summary["avg_ratio"] == pytest.approx(0.2)
+    assert summary["avg_latency_ms"] == 17
+
+
+def test_rolling_averages_evict_oldest_sample_and_keep_lifetime_counts(stats):
+    stats.record_compression("model-a", 100, 0, 0.0, 0, "error")
+    for _ in range(ROLLING_WINDOW - 1):
+        stats.record_compression("model-a", 100, 100, 1.0, 10)
+
+    before = stats.get_stats()
+    assert before["avg_ratio"] == pytest.approx((ROLLING_WINDOW - 1) / ROLLING_WINDOW)
+    assert before["avg_latency_ms"] == 10 * (ROLLING_WINDOW - 1) // ROLLING_WINDOW
+
+    stats.record_compression("model-a", 100, 100, 1.0, 10)
+
+    assert stats.get_stats() == {
+        "requests_total": ROLLING_WINDOW + 1,
+        "requests_errors": 1,
+        "avg_ratio": 1.0,
+        "avg_latency_ms": 10,
+    }
+
+
+def test_shutdown_creates_log_and_appends_records(stats, log_path):
+    stats.record_compression("model-a", 100, 50, 0.5, 10)
+    first = {"type": "shutdown", **stats.get_stats()}
+    assert not log_path.parent.exists()
+    assert stats.flush_shutdown_record(first) is True
+    assert log_path.read_text(encoding="utf-8").endswith("\n")
+
+    next_session = CompressionStats(log_path=log_path)
+    next_session.record_compression("model-b", 100, 0, 0.0, 5, "error")
+    second = {"type": "shutdown", **next_session.get_stats()}
+    assert next_session.flush_shutdown_record(second) is True
+
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line) for line in lines] == [first, second]
+
+
+def test_shutdown_reports_log_write_failure(stats, log_path, capsys):
+    log_path.parent.write_text("blocks directory creation", encoding="utf-8")
+
+    assert stats.flush_shutdown_record({"type": "shutdown"}) is False
+    assert "telemetry write dropped (shutdown_record)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bytes_below_limit", [0, 1], ids=["at-limit", "cross-limit"])
+def test_proxy_shutdown_rotates_compression_log(log_path, bytes_below_limit):
+    from tokenpak.proxy.server import ProxyServer
+
+    def stop_session(requests):
+        proxy = ProxyServer()
+        proxy._server = Mock()
+        proxy.session["requests"] = requests
+        proxy.stop()
+
+    log_path.parent.mkdir(parents=True)
+    legacy_event = {"model": "legacy", "input_tokens": 100, "output_tokens": 50}
+    legacy_line = json.dumps(legacy_event).encode("utf-8")
+    initial_size = MAX_LOG_BYTES - bytes_below_limit
+    previous_log = legacy_line + b" " * (initial_size - len(legacy_line) - 2) + b"\r\n"
+    log_path.write_bytes(previous_log)
+    backup = log_path.with_suffix(".jsonl.1")
+    previous_backup = b'{"event": "shutdown", "session_requests": 0}\r\n'
+    backup.write_bytes(previous_backup)
+
+    stop_session(1)
+    if bytes_below_limit:
+        assert log_path.stat().st_size > MAX_LOG_BYTES
+        assert backup.read_bytes() == previous_backup
+        previous_log = log_path.read_bytes()
+        stop_session(2)
+
+    assert log_path.stat().st_size < MAX_LOG_BYTES
+    active_lines = log_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    assert len(active_lines) == 1
+    assert active_lines[0].endswith("\n")
+    active = json.loads(active_lines[0])
+    assert active["event"] == "shutdown"
+    assert active["session_requests"] == (2 if bytes_below_limit else 1)
+    assert backup.read_bytes() == previous_log
+    assert previous_log.endswith(b"\n")
+    assert set(log_path.parent.glob(f"{log_path.name}*")) == {log_path, backup}
+    archived = [json.loads(line) for line in backup.read_text(encoding="utf-8").splitlines()]
+    assert archived[0] == legacy_event
+    if bytes_below_limit:
+        assert len(archived) == 2
+        assert archived[1]["event"] == "shutdown"
+        assert archived[1]["session_requests"] == 1
+    else:
+        assert archived == [legacy_event]
+
+
+def test_concurrent_records_keep_all_requests(stats):
+    def record(_):
+        stats.record_compression("model-a", 100, 50, 0.5, 10)
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        list(pool.map(record, range(100)))
+
+    assert stats.get_stats()["requests_total"] == 100
+
+
+def test_proxy_server_uses_compression_stats(log_path):
+    from tokenpak.proxy.server import ProxyServer
+
+    proxy = ProxyServer()
+
+    assert isinstance(proxy.compression_stats, CompressionStats)
+    assert proxy.compression_stats.log_path == log_path

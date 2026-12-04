@@ -194,6 +194,18 @@ class TestAnthropicErrorNormalization:
         assert data["error"]["type"] == "upstream_error"
         assert data["error"]["upstream_status"] == 500
 
+    def test_529_overloaded_error_preserves_upstream_status_and_message(self):
+        body = self._make_body("overloaded_error", "API is overloaded.")
+        data = _parse(normalize_upstream_error(529, body, self.PROVIDER))
+        assert data == {
+            "error": {
+                "type": "upstream_error",
+                "message": "API is overloaded.",
+                "provider": "anthropic",
+                "upstream_status": 529,
+            }
+        }
+
     def test_provider_is_preserved(self):
         body = self._make_body("authentication_error", "Bad key.")
         data = _parse(normalize_upstream_error(401, body, self.PROVIDER))

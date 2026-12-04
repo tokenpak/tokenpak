@@ -109,7 +109,7 @@ def inject_retrieved_context(
         results: List of (block_dict, score) tuples.
         max_tokens: Hard token cap for the entire injection (header + content).
         count_tokens_fn: Optional callable(text) -> int for token counting.
-                         Falls back to ``tokenpak.telemetry.tokens.count_tokens`` if not
+                         Falls back to ``tokenpak.core.tokens.count_tokens`` if not
                          provided.
 
     Returns:
@@ -118,7 +118,7 @@ def inject_retrieved_context(
     """
     if count_tokens_fn is None:
         try:
-            from tokenpak.telemetry.tokens import count_tokens
+            from tokenpak.core.tokens import count_tokens
 
             count_tokens_fn = count_tokens
         except ImportError:
@@ -600,7 +600,7 @@ def _compile_from_results(
 
     count_token_fn: Callable[[str], int]
     try:
-        from tokenpak.telemetry.tokens import count_tokens as _cached_count_tokens
+        from tokenpak.core.tokens import count_tokens as _cached_count_tokens
 
         count_token_fn = _cached_count_tokens
     except ImportError:
