@@ -371,12 +371,14 @@ class RequestLogger:
         """
         Generate a new request UUID (v4).
 
-        Honours ``X-Request-ID`` header if present, otherwise generates one.
+        Honours an ``X-Request-ID`` header in any casing if present,
+        otherwise generates one. HTTP header names are case-insensitive
+        (RFC 9110, section 5.1), so ``X-request-id`` and ``X-REQUEST-ID`` count.
         """
         if headers:
-            xrid = headers.get("X-Request-ID") or headers.get("x-request-id")
-            if xrid:
-                return xrid
+            for name, value in headers.items():
+                if value and name.lower() == "x-request-id":
+                    return value
         return str(uuid.uuid4())
 
     def build_record(

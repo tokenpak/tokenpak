@@ -663,26 +663,39 @@ def test_main_does_not_report_inherited_routing_when_it_selects_the_proxy(tmp_pa
     assert "not selected by TokenPak" not in err
 
 
-@pytest.mark.skip(reason=SKIP_LAUNCHER_BANNER_TEXT_DRIFT)
-def test_main_banner_written_to_stderr(tmp_path, capsys):
+def test_main_banner_written_to_stderr(tmp_path, capsys, monkeypatch):
     """launcher.main() prints a startup banner to stderr."""
+    import re
+
     run_dir = tmp_path / "run"
     journal_dir = tmp_path / "journal"
+    proxy_url = "http://127.0.0.1:9876"
+    monkeypatch.setattr(launcher, "_resolve_proxy", lambda **kwargs: (proxy_url, None))
 
     with patch.dict(
         os.environ,
         {
             "TOKENPAK_COMPANION_JOURNAL_DIR": str(journal_dir),
             "TOKENPAK_COMPANION_PROFILE": "balanced",
+            "TOKENPAK_COMPANION_BUDGET": "0",
+            "TOKENPAK_COMPANION_PROXY_URL": "",
+            "TOKENPAK_COMPANION_ENABLED": "1",
+            "TOKENPAK_COMPANION_BARE": "0",
         },
     ):
         with patch.object(
             CompanionConfig, "run_dir", new_callable=lambda: property(lambda self: run_dir)
         ):
             run_dir.mkdir(parents=True, exist_ok=True)
-            with patch("tokenpak.companion.launcher.os.execvpe"):
-                launcher.main([])
+            with (
+                patch.object(launcher.os, "execvpe"),
+                patch.object(launcher.subprocess, "call", return_value=0),
+            ):
+                launcher.main(["--status-surface=off"])
 
     captured = capsys.readouterr()
-    assert "tokenpak" in captured.err
-    assert "companion ready" in captured.err
+    stderr = re.sub(r"\x1b\[[0-9;]*m", "", captured.err)
+    assert "TokenPak Claude Companion" in stderr
+    assert "Ready • Mode: Balanced • Budget: Unlimited" in stderr
+    assert f"Proxy active → {proxy_url}" in stderr
+    assert captured.out == ""

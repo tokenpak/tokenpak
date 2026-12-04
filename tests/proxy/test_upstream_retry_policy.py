@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import threading
 import time
 
 import httpx
+import pytest
 
+from tokenpak.proxy import upstream_retry
 from tokenpak.proxy.handlers.rate_limit import RateLimitBackoff
 from tokenpak.proxy.upstream_retry import (
     UpstreamRetryPolicy,
@@ -153,11 +157,139 @@ def test_extract_tip_plan_id_prefers_headers_then_body() -> None:
     assert extract_tip_plan_id({}, b"{}", "req") == "tip-plan-req"
 
 
-def test_failed_request_metadata_persists_redacted_recovery_record(tmp_path, monkeypatch) -> None:
+_INVALID_RECOVERY_IDS = (
+    "",
+    ".",
+    "..",
+    "../outside",
+    r"..\outside",
+    "/outside",
+    "nested/record",
+    "record:extra",
+    "record with spaces",
+    "récord",
+    "record\n",
+    "a" * 129,
+    "NUL.record",
+)
+_VALID_RECOVERY_IDS = ("abc123", "550e8400-e29b-41d4-a716-446655440000", "Req_1.2", "a" * 128)
+
+
+@pytest.mark.parametrize("request_id", _INVALID_RECOVERY_IDS)
+def test_recovery_request_id_rejects_invalid_names(request_id) -> None:
+    assert not upstream_retry._valid_recovery_request_id(request_id)
+
+
+@pytest.mark.parametrize("request_id", _VALID_RECOVERY_IDS)
+def test_recovery_request_id_accepts_valid_names(request_id) -> None:
+    assert upstream_retry._valid_recovery_request_id(request_id)
+
+
+@pytest.mark.parametrize("request_id", _INVALID_RECOVERY_IDS)
+def test_invalid_recovery_request_id_does_not_access_recovery_directory(
+    tmp_path, monkeypatch, request_id
+) -> None:
+    recovery_dir = tmp_path / "recovery"
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(recovery_dir))
+
+    def unexpected_directory_lookup():
+        pytest.fail("Invalid request IDs must be rejected before looking up the directory")
+
+    monkeypatch.setattr(upstream_retry, "_recovery_dir", unexpected_directory_lookup)
+    assert (
+        persist_failed_request_metadata(
+            request_id=request_id,
+            tip_plan_id="tip-1",
+            target_url="https://example.test",
+            method="POST",
+            headers=None,
+            body=None,
+            stream_started=False,
+            recovery_status="terminally_failed",
+            error_type="ReadError",
+            error_message="connection closed",
+        )
+        is None
+    )
+    assert not list(tmp_path.iterdir())
+
+
+def test_recovery_record_must_resolve_inside_recovery_directory(tmp_path, monkeypatch) -> None:
+    recovery_dir = tmp_path / "recovery"
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(recovery_dir))
+    outside_path = tmp_path / "outside.json"
+    path_type = type(tmp_path)
+    resolve = path_type.resolve
+
+    def resolve_record(path, *args, **kwargs):
+        if path == recovery_dir / "abc123.json":
+            return outside_path
+        return resolve(path, *args, **kwargs)
+
+    def unexpected_directory_preparation(path):
+        pytest.fail("The record path must be checked before preparing the recovery directory")
+
+    monkeypatch.setattr(path_type, "resolve", resolve_record)
+    monkeypatch.setattr(upstream_retry, "_prepare_recovery_dir", unexpected_directory_preparation)
+    assert (
+        persist_failed_request_metadata(
+            request_id="abc123",
+            tip_plan_id="tip-1",
+            target_url="https://example.test",
+            method="POST",
+            headers=None,
+            body=None,
+            stream_started=False,
+            recovery_status="terminally_failed",
+            error_type="ReadError",
+            error_message="connection closed",
+        )
+        is None
+    )
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX recovery record replacement")
+def test_recovery_record_replacement_preserves_existing_file(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(tmp_path))
+    existing = tmp_path / "existing.json"
+    existing.write_text("{}")
+    record = tmp_path / "abc123.json"
+    record.symlink_to(existing)
+
+    def unexpected_direct_write(*args, **kwargs):
+        pytest.fail("Recovery records must be written through a staging file")
+
+    monkeypatch.setattr(type(record), "write_text", unexpected_direct_write)
+    assert (
+        persist_failed_request_metadata(
+            request_id="abc123",
+            tip_plan_id="tip-1",
+            target_url="https://example.test",
+            method="POST",
+            headers=None,
+            body=None,
+            stream_started=False,
+            recovery_status="terminally_failed",
+            error_type="ReadError",
+            error_message="connection closed",
+        )
+        == record
+    )
+    assert not record.is_symlink()
+    assert json.loads(record.read_text())["request_id"] == "abc123"
+    assert existing.read_text() == "{}"
+
+
+@pytest.mark.parametrize("request_id", _VALID_RECOVERY_IDS)
+def test_failed_request_metadata_persists_redacted_recovery_record(
+    tmp_path, monkeypatch, request_id
+) -> None:
+    recovery_dir = tmp_path / "recovery"
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(recovery_dir))
 
     path = persist_failed_request_metadata(
-        request_id="req-1",
+        request_id=request_id,
         tip_plan_id="tip-1",
         target_url="https://api.example.test/v1/messages",
         method="POST",
@@ -170,6 +302,9 @@ def test_failed_request_metadata_persists_redacted_recovery_record(tmp_path, mon
     )
 
     assert path is not None
+    assert recovery_dir.is_dir()
+    assert path == recovery_dir / f"{request_id}.json"
+    assert path.is_file()
     data = json.loads(path.read_text())
     assert "Authorization" not in data["headers"]
     assert data["headers"]["Content-Type"] == "application/json"
@@ -177,8 +312,9 @@ def test_failed_request_metadata_persists_redacted_recovery_record(tmp_path, mon
     assert data["supports_hidden_replay"] is False
     assert "body_utf8" not in data
     assert data["body_sha256"]
-    assert oct(tmp_path.stat().st_mode & 0o777) == "0o700"
-    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    if os.name == "posix":
+        assert recovery_dir.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
 
 
 def test_failed_request_metadata_persists_full_body_only_when_enabled(
@@ -203,6 +339,102 @@ def test_failed_request_metadata_persists_full_body_only_when_enabled(
     assert path is not None
     data = json.loads(path.read_text())
     assert data["body_utf8"] == '{"messages":[{"role":"user","content":"continue"}]}'
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows filesystem ACLs")
+@pytest.mark.parametrize("configured", [False, True])
+def test_windows_recovery_discards_broad_read_grants(tmp_path, monkeypatch, configured) -> None:
+    def powershell(script: str) -> None:
+        subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; " + script,
+            ],
+            check=True,
+            cwd=tmp_path,
+        )
+
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", raising=False)
+    relative_dir = ".tpk/recovery/upstream"
+    if configured:
+        relative_dir = "configured"
+        monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(tmp_path / relative_dir))
+
+    powershell("""
+        $world = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+            $world, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $acl = [System.IO.Directory]::GetAccessControl([Environment]::CurrentDirectory)
+        $acl.SetAccessRuleProtection($true, $true)
+        $acl.AddAccessRule($rule)
+        [System.IO.Directory]::SetAccessControl([Environment]::CurrentDirectory, $acl)
+    """)
+    recovery_dir = tmp_path / relative_dir
+    recovery_dir.mkdir(parents=True)
+    path = recovery_dir / "req-acl.json"
+    path.write_text("synthetic old record")
+    powershell(f"""
+        foreach ($path in @('{relative_dir}', '{relative_dir}/req-acl.json')) {{
+            $acl = [System.IO.File]::GetAccessControl([System.IO.Path]::GetFullPath($path))
+            $rules = $acl.GetAccessRules($false, $true,
+                [System.Security.Principal.SecurityIdentifier])
+            if (-not ($rules | Where-Object {{ $_.IdentityReference.Value -eq 'S-1-1-0' }})) {{
+                throw 'Missing inherited Everyone access'
+            }}
+        }}
+        $path = '{relative_dir}/req-acl.json'
+        $world = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($world, 'Read', 'Allow')
+        $acl = [System.IO.File]::GetAccessControl([System.IO.Path]::GetFullPath($path))
+        $acl.AddAccessRule($rule)
+        [System.IO.File]::SetAccessControl([System.IO.Path]::GetFullPath($path), $acl)
+    """)
+    request = dict(
+        request_id="req-acl",
+        tip_plan_id="tip-acl",
+        target_url="https://api.example.test",
+        method="POST",
+        headers=None,
+        body=None,
+        stream_started=False,
+        recovery_status="terminally_failed",
+        error_type="ReadError",
+        error_message="dropped",
+    )
+    assert persist_failed_request_metadata(**request) == path
+    assert json.loads(path.read_text())["request_id"] == "req-acl"
+    powershell(f"""
+        $writer = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        foreach ($path in @('{relative_dir}', '{relative_dir}/req-acl.json')) {{
+            $acl = [System.IO.File]::GetAccessControl([System.IO.Path]::GetFullPath($path))
+            $rules = $acl.GetAccessRules($true, $true,
+                [System.Security.Principal.SecurityIdentifier])
+            if (-not $acl.AreAccessRulesProtected -or ($rules | Where-Object {{
+                $_.IsInherited -or $_.IdentityReference.Value -notin @($writer, 'S-1-5-18', 'S-1-5-32-544')
+            }})) {{
+                throw 'Recovery path still permits broad access'
+            }}
+        }}
+    """)
+    original = path.read_bytes()
+    set_acl = upstream_retry._set_windows_recovery_acl
+
+    def deny_staging_acl(target, sddl):
+        if target == recovery_dir:
+            set_acl(target, sddl)
+            return
+        assert target.stat().st_size == 0
+        raise PermissionError("synthetic ACL failure")
+
+    monkeypatch.setattr(upstream_retry, "_set_windows_recovery_acl", deny_staging_acl)
+    assert persist_failed_request_metadata(**request) is None
+    assert path.read_bytes() == original
+    assert list(recovery_dir.iterdir()) == [path]
 
 
 def test_high_concurrency_sends_queue_and_bound_correctly(monkeypatch) -> None:

@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -108,7 +109,8 @@ SAMPLE_CODEX = (
     ],
 )
 def test_set_tier_claude_mapping(tmp_home, tier, mode):
-    _write_claude_settings(tmp_home, SAMPLE_CLAUDE)
+    p = _write_claude_settings(tmp_home, SAMPLE_CLAUDE)
+    original = p.read_bytes()
     result = perms.apply_claude_tier(tier)
     assert result.ok, result.error
     data = json.loads((tmp_home / ".claude" / "settings.json").read_text())
@@ -120,7 +122,9 @@ def test_set_tier_claude_mapping(tmp_home, tier, mode):
     assert data["env"] == {"EXAMPLE": "1"}
     assert data["mcpServers"] == {"example": {"command": "example-server"}}
     # Backup created before write
-    assert (tmp_home / ".claude" / "settings.json.bak").exists()
+    (bak,) = p.parent.glob("settings.json.bak.*")
+    assert bak.suffix[1:].isdigit()
+    assert bak.read_bytes() == original
 
 
 @pytest.mark.parametrize(
@@ -233,7 +237,12 @@ def test_state_file_user_owned_and_0644(tmp_home):
     p = tmp_home / ".config" / "tokenpak" / "permissions.toml"
     assert p.exists()
     assert str(p).startswith(str(tmp_home))  # user-owned dir, never a system path
-    assert (p.stat().st_mode & 0o777) == 0o644
+    file_stat = p.stat()
+    if os.name == "nt":
+        # Windows exposes the read-only attribute in place of POSIX mode bits.
+        assert not (file_stat.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+    else:
+        assert stat.S_IMODE(file_stat.st_mode) == 0o644
 
 
 def test_fleet_mode_enabled_never_raises_on_corrupt_state(tmp_home):
@@ -578,9 +587,11 @@ def test_reset_when_nothing_managed_is_noop_success(tmp_home):
 def test_backup_restore_roundtrip(tmp_home):
     p = _write_claude_settings(tmp_home, SAMPLE_CLAUDE)
     original = p.read_text()
+    original_bytes = p.read_bytes()
     assert perms.apply_claude_tier("auto").ok
-    bak = tmp_home / ".claude" / "settings.json.bak"
-    assert bak.exists()
+    (bak,) = p.parent.glob("settings.json.bak.*")
+    assert bak.suffix[1:].isdigit()
+    assert bak.read_bytes() == original_bytes
     assert json.loads(bak.read_text()) == json.loads(original)
     # Full restore path (user-driven) round-trips
     p.write_text(bak.read_text())

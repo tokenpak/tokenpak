@@ -1,45 +1,44 @@
 # TokenPak × LiteLLM Integration
 
 LiteLLM is a de-facto LLM gateway used by thousands of teams to route model
-calls across providers. This integration lets any LiteLLM user adopt TokenPak
-with **a one-line change**.
+calls across providers. TokenPak compiles context packs into messages for
+LiteLLM completion requests.
 
 ## Installation
 
 ```bash
-pip install tokenpak   # LiteLLM is an optional dependency
-pip install litellm    # install separately if not already present
+pip install "tokenpak[integrations-litellm]"
 ```
 
 ## Quick Start
 
-### Option 1 — `TokenPakMiddleware` (Recommended)
+### Option 1 — LiteLLM Router
 
-Drop the middleware into your existing `Router`:
+Configure the provider credentials for your deployment, such as
+`OPENAI_API_KEY` for the OpenAI model below. Call `wrap_kwargs()` before
+passing the request to `Router.completion()` or `Router.acompletion()`.
 
 ```python
 from litellm import Router
-from tokenpak.integrations.litellm import TokenPakMiddleware
-from tokenpak import BlockRegistry
+from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
 
 router = Router(
     model_list=[
-        {"model_name": "gpt-4", "litellm_params": {"api_key": "..."}},
-        {"model_name": "claude-3", "litellm_params": {"api_key": "..."}},
+        {"model_name": "gpt-4", "litellm_params": {"model": "openai/gpt-4"}},
     ],
-    middleware=[TokenPakMiddleware(compaction="balanced", budget=8000)],
 )
+mw = TokenPakMiddleware()
 
-# Populate a pack
-pack = BlockRegistry()
-# ... add blocks ...
-
-# One-line change: pass tokenpak= instead of messages=
-response = await router.acompletion(model="gpt-4", tokenpak=pack)
-
-# Response includes stats
-print(response.tokenpak_stats)
-# {"compile_ms": 3.2, "budget": 8000, "compaction": "balanced", "system_tokens": 620}
+pack = {
+    "blocks": [{"ref": "docs/intro", "content": "TokenPak compiles context packs."}],
+}
+response = router.completion(
+    **mw.wrap_kwargs(
+        model="gpt-4",
+        tokenpak=pack,
+        messages=[{"role": "user", "content": "Summarize the docs."}],
+    )
+)
 ```
 
 ### Option 2 — Standalone Wrapper
@@ -48,7 +47,7 @@ Works with plain `litellm.completion()` (no Router needed):
 
 ```python
 import litellm
-from tokenpak.integrations.litellm import TokenPakMiddleware
+from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
 
 mw = TokenPakMiddleware(compaction="balanced")
 
@@ -65,18 +64,20 @@ response = litellm.completion(
 
 ```python
 import litellm
+from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
 
+mw = TokenPakMiddleware()
 response = litellm.completion(
-    model="gpt-4",
-    messages=[
-        {
-            "role": "user",
-            "content": {
-                "type": "tokenpak",   # <-- auto-detected
-                "pack": pack_dict,
+    **mw.wrap_kwargs(
+        model="gpt-4",
+        messages=[
+            {
+                "role": "user",
+                "content": {"type": "tokenpak", "pack": pack},
             },
-        }
-    ],
+            {"role": "user", "content": "Summarize the docs."},
+        ],
+    )
 )
 ```
 
@@ -87,7 +88,7 @@ Add a dedicated endpoint to your Starlette/FastAPI app:
 ```python
 from starlette.applications import Starlette
 from starlette.routing import Route
-from tokenpak.integrations.litellm import ProxyHandler
+from tokenpak.sdk.integrations.litellm import ProxyHandler
 
 handler = ProxyHandler(default_model="gpt-4", budget=8000)
 
@@ -138,17 +139,17 @@ mw.wrap_kwargs(model="gpt-4", tokenpak=pack, tokenpak_compaction="aggressive", t
 |--------------|--------|--------------|------------------------------------------|
 | `compaction` | str    | `"balanced"` | Default compaction strategy              |
 | `budget`     | int    | `8000`       | Default token budget                     |
-| `telemetry`  | bool   | `True`       | Attach `tokenpak_stats` to responses     |
+| `telemetry`  | bool   | `True`       | Enable stats when using the pre- and post-call hooks directly |
 
 ### `TokenPakMiddleware.wrap_kwargs(**kwargs)`
 
-Pre-processes kwargs for `litellm.completion()`. Compiles `tokenpak=` into
-`messages=`. Strips internal keys so LiteLLM never sees them.
+Prepares completion keyword arguments for LiteLLM or a Router. It compiles
+`tokenpak=` into `messages=` and removes TokenPak-specific arguments.
 
 ## Low-Level API
 
 ```python
-from tokenpak.integrations.litellm import compile_pack, blocks_to_messages
+from tokenpak.sdk.integrations.litellm import compile_pack, blocks_to_messages
 
 # Convert a BlockRegistry or list of Blocks to messages
 messages = compile_pack(pack, budget=8000, compaction="balanced")
@@ -165,8 +166,6 @@ messages = blocks_to_messages(blocks, budget=4000)
    format, applying the chosen compaction strategy if the pack exceeds budget.
 3. **Injection** — The compiled wire format becomes the `system` message; any
    existing messages follow (existing system messages are replaced).
-4. **Stats** — Middleware attaches `tokenpak_stats` to the response with
-   compile time, budget, compaction strategy, and token counts.
 
 ## Contributing to LiteLLM Core
 

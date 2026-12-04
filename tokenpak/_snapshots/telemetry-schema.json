@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-11-03T23:50:45Z",
+  "generated_at": "2026-12-03T16:16:08Z",
   "stores": [
     {
       "path": "~/.tpk/telemetry.db",
@@ -223,6 +223,16 @@
           },
           {
             "type": "index",
+            "name": "idx_cie_session",
+            "sql": "CREATE INDEX idx_cie_session ON cache_invalidator_events(session_id)"
+          },
+          {
+            "type": "index",
+            "name": "idx_cie_ts",
+            "sql": "CREATE INDEX idx_cie_ts ON cache_invalidator_events(timestamp)"
+          },
+          {
+            "type": "index",
             "name": "idx_guard_reservation_row",
             "sql": "CREATE UNIQUE INDEX idx_guard_reservation_row ON requests(guard_ledger_key, guard_reservation_id) WHERE guard_reservation_id != ''"
           },
@@ -250,6 +260,11 @@
             "type": "table",
             "name": "budget_alerts",
             "sql": "CREATE TABLE budget_alerts (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n                timestamp TEXT NOT NULL,\n                agent_id TEXT DEFAULT \"\",\n                period TEXT DEFAULT \"daily\",\n                budget_usd REAL,\n                spent_usd REAL,\n                pct_used REAL,\n                triggered INTEGER DEFAULT 1\n            )"
+          },
+          {
+            "type": "table",
+            "name": "cache_invalidator_events",
+            "sql": "CREATE TABLE cache_invalidator_events (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n                request_id INTEGER,\n                session_id TEXT,\n                timestamp TEXT NOT NULL,\n                event_type TEXT,\n                before_value TEXT,\n                after_value TEXT\n            )"
           },
           {
             "type": "table",

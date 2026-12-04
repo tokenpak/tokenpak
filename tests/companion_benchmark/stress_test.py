@@ -170,10 +170,12 @@ def bench_token_counter(transcript_path: str, label: str) -> dict:
     }
 
 
-def bench_hook_pipeline(transcript_path: str, label: str) -> dict:
+def bench_hook_pipeline(transcript_path: str, label: str, implementation: str = "bash") -> dict:
     """Benchmark the hook pre-send pipeline end-to-end.
 
-    Uses the bash hook (pre_send.sh) for production-realistic timing.
+    Report Bash and Python timings without asserting their relative speed.
+    Each call uses a fresh local home and journal. Keep the fixture directory
+    for inspection and for Bash's detached journal writer to finish safely.
     """
     hook_input = json.dumps(
         {
@@ -189,21 +191,48 @@ def bench_hook_pipeline(transcript_path: str, label: str) -> dict:
     hook_script = (
         Path(__file__).parent.parent.parent / "tokenpak" / "companion" / "hooks" / "pre_send.sh"
     )
+    commands = {
+        "bash": ["bash", str(hook_script)],
+        "python": [sys.executable, "-m", "tokenpak.companion.hooks.pre_send"],
+    }
+    command = commands[implementation]
+    fixture_dir = Path(tempfile.mkdtemp(prefix="tokenpak-hook-bench-"))
+    env = {key: value for key, value in os.environ.items() if not key.startswith("TOKENPAK_")}
+    env.update(
+        {
+            "HOME": str(fixture_dir),
+            "USERPROFILE": str(fixture_dir),
+            "TOKENPAK_HOME": str(fixture_dir / ".tokenpak"),
+            "TOKENPAK_COMPANION_JOURNAL_DIR": str(fixture_dir / "companion"),
+            "TOKENPAK_COMPANION_ENABLED": "1",
+            "TOKENPAK_COMPANION_BUDGET": "0",
+            "TOKENPAK_COMPANION_SHOW_COST": "1",
+            "TOKENPAK_COMPANION_ASYNC_FLUSH": "0",
+            "TOKENPAK_COMPANION_PYTHON": sys.executable,
+            "TOKENPAK_NO_THREADS": "1",
+        }
+    )
 
     t0 = time.perf_counter()
     result = subprocess.run(
-        ["bash", str(hook_script)],
+        command,
         input=hook_input,
         capture_output=True,
         text=True,
         timeout=30,
         cwd=str(Path(__file__).parent.parent.parent),
+        env=env,
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "", result.stdout
+    assert "tokenpak: ~" in result.stderr and "tokens  est $" in result.stderr, result.stderr
 
     return {
         "test": "hook_pipeline",
         "label": label,
+        "implementation": implementation,
+        "fixture_dir": str(fixture_dir),
         "elapsed_ms": round(elapsed_ms, 1),
         "exit_code": result.returncode,
         "stderr": result.stderr.strip()[:200],
@@ -306,11 +335,13 @@ def main():
         )
         results.append(r2)
 
-        r3 = bench_hook_pipeline(transcript_path, label)
-        print(
-            f"    hook e2e:   {r3['elapsed_ms']:>8.1f}ms  (exit={r3['exit_code']}, stderr={r3['stderr'][:80]})"
-        )
-        results.append(r3)
+        for implementation in ("bash", "python"):
+            r3 = bench_hook_pipeline(transcript_path, label, implementation)
+            print(
+                f"    hook {implementation:<6} {r3['elapsed_ms']:>8.1f}ms  "
+                f"(exit={r3['exit_code']}, stderr={r3['stderr'][:80]})"
+            )
+            results.append(r3)
 
         r4 = bench_mcp_tool_call(transcript_path, label)
         print(f"    mcp tool:   {r4['elapsed_ms']:>8.1f}ms")
@@ -322,8 +353,10 @@ def main():
     print(f"\n{'=' * 70}")
     print("SUMMARY")
     print(f"{'=' * 70}")
-    print(f"\n{'Size':<8} {'Parser':>10} {'Tiktoken':>10} {'Hook E2E':>10} {'MCP Tool':>10}")
-    print(f"{'─' * 8} {'─' * 10} {'─' * 10} {'─' * 10} {'─' * 10}")
+    print(
+        f"\n{'Size':<8} {'Parser':>10} {'Tiktoken':>10} {'Hook Bash':>10} {'Hook Python':>12} {'MCP Tool':>10}"
+    )
+    print(f"{'─' * 8} {'─' * 10} {'─' * 10} {'─' * 10} {'─' * 12} {'─' * 10}")
     for label, _ in SIZES:
         parser = next(
             (r for r in results if r["test"] == "transcript_parser" and r["label"] == label), {}
@@ -331,14 +364,16 @@ def main():
         tiktoken = next(
             (r for r in results if r["test"] == "token_counter" and r["label"] == label), {}
         )
-        hook = next(
-            (r for r in results if r["test"] == "hook_pipeline" and r["label"] == label), {}
-        )
+        hooks = {
+            r["implementation"]: r["elapsed_ms"]
+            for r in results
+            if r["test"] == "hook_pipeline" and r["label"] == label
+        }
         mcp = next(
             (r for r in results if r["test"] == "mcp_estimate_tokens" and r["label"] == label), {}
         )
         print(
-            f"{label:<8} {parser.get('elapsed_ms', -1):>8.1f}ms {tiktoken.get('tiktoken_ms', -1):>8.1f}ms {hook.get('elapsed_ms', -1):>8.1f}ms {mcp.get('elapsed_ms', -1):>8.1f}ms"
+            f"{label:<8} {parser.get('elapsed_ms', -1):>8.1f}ms {tiktoken.get('tiktoken_ms', -1):>8.1f}ms {hooks['bash']:>8.1f}ms {hooks['python']:>10.1f}ms {mcp.get('elapsed_ms', -1):>8.1f}ms"
         )
 
     # Write results JSON
@@ -351,7 +386,14 @@ def main():
     print("VERDICT")
     print(f"{'=' * 70}")
     hook_200k = next(
-        (r for r in results if r["test"] == "hook_pipeline" and r["label"] == "200k"), {}
+        (
+            r
+            for r in results
+            if r["test"] == "hook_pipeline"
+            and r["label"] == "200k"
+            and r["implementation"] == "bash"
+        ),
+        {},
     )
     hook_ms = hook_200k.get("elapsed_ms", 0)
     if hook_ms > 1000:

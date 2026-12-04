@@ -1,7 +1,7 @@
 version: 2
 updates:
   # Python dependencies
-  - package-ecosystem: "pip"
+  - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"
@@ -29,6 +29,19 @@ updates:
   # JavaScript SDK (committed npm package with lockfile)
   - package-ecosystem: "npm"
     directory: "/sdk"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "javascript"
+    commit-message:
+      prefix: "deps"
+
+  # TokenPak JavaScript package (committed npm package with lockfile)
+  - package-ecosystem: "npm"
+    directory: "/packages/tokenpak-js"
     schedule:
       interval: "weekly"
       day: "monday"
