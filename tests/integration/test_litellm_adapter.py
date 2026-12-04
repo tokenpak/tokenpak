@@ -7,7 +7,13 @@ Tests verify LiteLLM integration with TokenPak proxy works end-to-end:
 - Response format preservation
 """
 
+import asyncio
+import copy
+import json
 import os
+import socket
+import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -191,3 +197,590 @@ class TestLiteLLMConcurrency:
         # This would need threading test if cache is accessed concurrently
         # For now, just verify thread-safety attributes exist
         assert True
+
+
+# ---------------------------------------------------------------------------
+# /tokenpak request validation (ProxyHandler)
+# ---------------------------------------------------------------------------
+#
+# Requests go through ProxyHandler.handle() on a Starlette route, as the
+# LiteLLM integration docs mount it, and reach the real LiteLLM package.
+# LiteLLM's ``mock_response`` stands in for the provider and a spy counts
+# calls to ``litellm.acompletion``. Sockets are refused during each test.
+
+MOCK_REPLY = "synthetic mocked reply"
+SENTINEL = "synthetic-sentinel-value"
+NAN = float("nan")
+INF = float("inf")
+HANDLER_MODEL = "gpt-4o-mini"
+HANDLER_BUDGET = 1234
+HANDLER_COMPACTION = "none"
+DELETE = object()
+
+
+def _request(*overrides):
+    """A valid documented request with ``(dotted.path, value)`` overrides."""
+    body = {
+        "model": "gpt-4",
+        "tokenpak": {
+            "version": "1.0",
+            "blocks": [
+                {
+                    "ref": "docs/intro",
+                    "type": "text",
+                    "content": "Synthetic context for the test.",
+                    "tokens": 8,
+                    "quality": 0.9,
+                },
+                {"ref": "docs/usage", "type": "text", "content": "More synthetic context."},
+            ],
+            "policies": {"compaction": "balanced", "budget": 8000},
+        },
+        "messages": [{"role": "user", "content": "Summarize the docs."}],
+    }
+    for path, value in overrides:
+        *parents, last = [int(p) if p.isdigit() else p for p in path.split(".")]
+        target = body
+        for key in parents:
+            target = target[key]
+        if value is DELETE:
+            del target[last]
+        else:
+            target[last] = copy.deepcopy(value)
+    return body
+
+
+def _handler(**kwargs):
+    from tokenpak.sdk.integrations.litellm import ProxyHandler
+
+    options = {
+        "default_model": HANDLER_MODEL,
+        "budget": HANDLER_BUDGET,
+        "compaction": HANDLER_COMPACTION,
+        "mock_response": MOCK_REPLY,
+    }
+    options.update(kwargs)
+    return ProxyHandler(**options)
+
+
+def _post(handler, body=None, raw=None):
+    """POST to a Starlette app that serves ``handler`` at ``/tokenpak``."""
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    async def endpoint(request):
+        result = await handler.handle(request)
+        if isinstance(result, dict) and "error" in result:
+            return JSONResponse(result, status_code=result["error"]["status"])
+        return JSONResponse(
+            {
+                "reply": result.choices[0].message.content,
+                "tokenpak_stats": result.tokenpak_stats,
+            }
+        )
+
+    app = Starlette(routes=[Route("/tokenpak", endpoint, methods=["POST"])])
+    content = raw if raw is not None else json.dumps(body)  # NaN/Infinity stay literals
+    with TestClient(app) as client:
+        response = client.post(
+            "/tokenpak", content=content, headers={"content-type": "application/json"}
+        )
+    return response.status_code, response.json()
+
+
+@pytest.fixture
+def provider_calls(monkeypatch):
+    """Real LiteLLM with a mocked provider; returns the list of calls made."""
+    attempts = []
+
+    def refuse(sock, address, *args):
+        attempts.append(address)
+        raise OSError("network access is disabled in this test")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket.socket, "connect_ex", refuse)
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    litellm = pytest.importorskip("litellm")
+    # Earlier tests in this module set these module-level values.
+    monkeypatch.setattr(litellm, "cache", None)
+    monkeypatch.setattr(litellm, "api_base", None)
+    real_acompletion = litellm.acompletion
+    calls = []
+
+    async def spy(**kwargs):
+        calls.append(copy.deepcopy(kwargs))
+        return await real_acompletion(**kwargs)
+
+    monkeypatch.setattr(litellm, "acompletion", spy)
+    yield calls
+    assert attempts == [], "the test tried to open a network connection"
+
+
+def _case(case_id, field, *overrides):
+    return pytest.param(overrides, field, id=case_id)
+
+
+INVALID_FIELD_CASES = [
+    # policies
+    _case("policies-null", "tokenpak.policies", ("tokenpak.policies", None)),
+    _case("policies-string", "tokenpak.policies", ("tokenpak.policies", SENTINEL)),
+    _case("policies-list", "tokenpak.policies", ("tokenpak.policies", [])),
+    # tokenpak_budget
+    _case("budget-text", "tokenpak_budget", ("tokenpak_budget", SENTINEL)),
+    _case("budget-fraction-text", "tokenpak_budget", ("tokenpak_budget", "4000.5")),
+    _case("budget-negative-text", "tokenpak_budget", ("tokenpak_budget", "-1")),
+    _case("budget-nan", "tokenpak_budget", ("tokenpak_budget", NAN)),
+    _case("budget-infinity", "tokenpak_budget", ("tokenpak_budget", INF)),
+    _case("budget-neg-infinity", "tokenpak_budget", ("tokenpak_budget", -INF)),
+    _case("budget-list", "tokenpak_budget", ("tokenpak_budget", [4000])),
+    _case("budget-empty-list", "tokenpak_budget", ("tokenpak_budget", [])),
+    _case("budget-object", "tokenpak_budget", ("tokenpak_budget", {"total": 4000})),
+    _case("budget-negative", "tokenpak_budget", ("tokenpak_budget", -1)),
+    _case("budget-true", "tokenpak_budget", ("tokenpak_budget", True)),
+    _case("budget-false", "tokenpak_budget", ("tokenpak_budget", False)),
+    _case("budget-fraction", "tokenpak_budget", ("tokenpak_budget", 4000.5)),
+    _case("budget-small-fraction", "tokenpak_budget", ("tokenpak_budget", 0.5)),
+    # tokenpak.policies.budget
+    _case("policy-budget-text", "tokenpak.policies.budget", ("tokenpak.policies.budget", SENTINEL)),
+    _case("policy-budget-nan", "tokenpak.policies.budget", ("tokenpak.policies.budget", NAN)),
+    _case("policy-budget-infinity", "tokenpak.policies.budget", ("tokenpak.policies.budget", INF)),
+    _case("policy-budget-negative", "tokenpak.policies.budget", ("tokenpak.policies.budget", -5)),
+    _case("policy-budget-true", "tokenpak.policies.budget", ("tokenpak.policies.budget", True)),
+    _case("policy-budget-false", "tokenpak.policies.budget", ("tokenpak.policies.budget", False)),
+    _case(
+        "policy-budget-fraction", "tokenpak.policies.budget", ("tokenpak.policies.budget", 8000.25)
+    ),
+    _case("policy-budget-list", "tokenpak.policies.budget", ("tokenpak.policies.budget", [8000])),
+    _case(
+        "policy-budget-object",
+        "tokenpak.policies.budget",
+        ("tokenpak.policies.budget", {"total": 8000}),
+    ),
+    # An invalid lower-precedence budget is reported even when a valid
+    # tokenpak_budget would win.
+    _case(
+        "policy-budget-nan-shadowed",
+        "tokenpak.policies.budget",
+        ("tokenpak_budget", 4000),
+        ("tokenpak.policies.budget", NAN),
+    ),
+    # blocks collection
+    _case("blocks-null", "tokenpak.blocks", ("tokenpak.blocks", None)),
+    _case("blocks-number", "tokenpak.blocks", ("tokenpak.blocks", 5)),
+    _case("blocks-string", "tokenpak.blocks", ("tokenpak.blocks", SENTINEL)),
+    _case("blocks-object", "tokenpak.blocks", ("tokenpak.blocks", {"content": SENTINEL})),
+    # block entries
+    _case("block-null", "tokenpak.blocks[0]", ("tokenpak.blocks.0", None)),
+    _case("block-number", "tokenpak.blocks[0]", ("tokenpak.blocks.0", 5)),
+    _case("block-string", "tokenpak.blocks[0]", ("tokenpak.blocks.0", SENTINEL)),
+    _case("block-list", "tokenpak.blocks[0]", ("tokenpak.blocks.0", [SENTINEL])),
+    _case("second-block-string", "tokenpak.blocks[1]", ("tokenpak.blocks.1", SENTINEL)),
+    # block quality
+    _case("quality-text", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", SENTINEL)),
+    _case(
+        "quality-number-text", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", "0.9")
+    ),
+    _case("quality-null", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", None)),
+    _case("quality-true", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", True)),
+    _case("quality-nan", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", NAN)),
+    _case("quality-infinity", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", INF)),
+    _case("quality-list", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", [0.9])),
+    # block content
+    _case("content-null", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", None)),
+    _case("content-number", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", 5)),
+    _case("content-fraction", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", 1.5)),
+    _case("content-true", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", True)),
+    _case("content-false", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", False)),
+    _case("content-list", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", [SENTINEL])),
+    _case(
+        "content-object",
+        "tokenpak.blocks[0].content",
+        ("tokenpak.blocks.0.content", {"text": SENTINEL}),
+    ),
+    _case("second-content-null", "tokenpak.blocks[1].content", ("tokenpak.blocks.1.content", None)),
+    # block tokens
+    _case("tokens-text", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", SENTINEL)),
+    _case("tokens-number-text", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", "8")),
+    _case("tokens-list", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", [8])),
+    _case("tokens-nan", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", NAN)),
+    _case("tokens-infinity", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", INF)),
+    _case("tokens-negative", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", -1)),
+    _case("tokens-true", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", True)),
+    _case("tokens-object", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", {"n": 8})),
+    # messages collection
+    _case("messages-number", "messages", ("messages", 5)),
+    _case("messages-string", "messages", ("messages", SENTINEL)),
+    _case("messages-true", "messages", ("messages", True)),
+    _case("messages-object", "messages", ("messages", {"role": "user", "content": SENTINEL})),
+    # message entries
+    _case("message-string", "messages[0]", ("messages.0", SENTINEL)),
+    _case("message-number", "messages[0]", ("messages.0", 5)),
+    _case("message-null", "messages[0]", ("messages.0", None)),
+    _case("message-list", "messages[0]", ("messages.0", ["user", SENTINEL])),
+    _case("message-content-number", "messages[0].content", ("messages.0.content", 5)),
+    _case("message-content-fraction", "messages[0].content", ("messages.0.content", 1.5)),
+    _case("message-content-true", "messages[0].content", ("messages.0.content", True)),
+    _case(
+        "message-content-object",
+        "messages[0].content",
+        ("messages.0.content", {"type": "text", "text": SENTINEL}),
+    ),
+    _case(
+        "message-content-string-parts", "messages[0].content", ("messages.0.content", [SENTINEL])
+    ),
+    _case(
+        "second-message-content-number",
+        "messages[1].content",
+        ("messages", [{"role": "user", "content": "ok"}, {"role": "user", "content": 7}]),
+    ),
+    _case("message-role-number", "messages[0].role", ("messages.0.role", 5)),
+    # model
+    _case("model-number", "model", ("model", 5)),
+    _case("model-zero", "model", ("model", 0)),
+    _case("model-fraction", "model", ("model", 1.5)),
+    _case("model-true", "model", ("model", True)),
+    _case("model-false", "model", ("model", False)),
+    _case("model-list", "model", ("model", ["gpt-4"])),
+    _case("model-object", "model", ("model", {"name": SENTINEL})),
+    # tokenpak
+    _case("tokenpak-string", "tokenpak", ("tokenpak", SENTINEL)),
+    _case("tokenpak-number", "tokenpak", ("tokenpak", 5)),
+    _case("tokenpak-negative", "tokenpak", ("tokenpak", -5)),
+    _case("tokenpak-fraction", "tokenpak", ("tokenpak", 1.5)),
+    _case("tokenpak-zero", "tokenpak", ("tokenpak", 0)),
+    _case("tokenpak-true", "tokenpak", ("tokenpak", True)),
+    _case("tokenpak-false", "tokenpak", ("tokenpak", False)),
+    _case("tokenpak-json-list", "tokenpak[0]", ("tokenpak", [{"content": SENTINEL}])),
+    _case("tokenpak-string-list", "tokenpak[0]", ("tokenpak", [SENTINEL])),
+    # compaction
+    _case("compaction-unknown", "tokenpak_compaction", ("tokenpak_compaction", SENTINEL)),
+    _case("compaction-wrong-case", "tokenpak_compaction", ("tokenpak_compaction", "Balanced")),
+    _case("compaction-number", "tokenpak_compaction", ("tokenpak_compaction", 1)),
+    _case("compaction-zero", "tokenpak_compaction", ("tokenpak_compaction", 0)),
+    _case("compaction-true", "tokenpak_compaction", ("tokenpak_compaction", True)),
+    _case("compaction-false", "tokenpak_compaction", ("tokenpak_compaction", False)),
+    _case("compaction-list", "tokenpak_compaction", ("tokenpak_compaction", ["balanced"])),
+    _case(
+        "policy-compaction-unknown",
+        "tokenpak.policies.compaction",
+        ("tokenpak.policies.compaction", SENTINEL),
+    ),
+    _case(
+        "policy-compaction-number",
+        "tokenpak.policies.compaction",
+        ("tokenpak.policies.compaction", 2),
+    ),
+    _case(
+        "policy-compaction-true",
+        "tokenpak.policies.compaction",
+        ("tokenpak.policies.compaction", True),
+    ),
+    _case(
+        "policy-compaction-object",
+        "tokenpak.policies.compaction",
+        ("tokenpak.policies.compaction", {"mode": "balanced"}),
+    ),
+    _case(
+        "policy-compaction-shadowed",
+        "tokenpak.policies.compaction",
+        ("tokenpak_compaction", "none"),
+        ("tokenpak.policies.compaction", SENTINEL),
+    ),
+]
+
+
+def _valid(case_id, expected, *overrides):
+    return pytest.param(overrides, expected, id=case_id)
+
+
+DOCUMENTED = {"model": "gpt-4", "budget": 8000, "compaction": "balanced"}
+
+VALID_REQUEST_CASES = [
+    _valid("documented-request", DOCUMENTED),
+    # budget sources and precedence
+    _valid("budget-int", {**DOCUMENTED, "budget": 4000}, ("tokenpak_budget", 4000)),
+    _valid("budget-number-text", {**DOCUMENTED, "budget": "4000"}, ("tokenpak_budget", "4000")),
+    _valid("budget-whole-float", {**DOCUMENTED, "budget": 4000.0}, ("tokenpak_budget", 4000.0)),
+    _valid("budget-zero-falls-back", DOCUMENTED, ("tokenpak_budget", 0)),
+    _valid("budget-zero-float-falls-back", DOCUMENTED, ("tokenpak_budget", 0.0)),
+    _valid("budget-zero-text-falls-back", DOCUMENTED, ("tokenpak_budget", "0")),
+    _valid("budget-null-falls-back", DOCUMENTED, ("tokenpak_budget", None)),
+    _valid("budget-empty-text-falls-back", DOCUMENTED, ("tokenpak_budget", "")),
+    _valid(
+        "budget-overrides-policy",
+        {**DOCUMENTED, "budget": 3000},
+        ("tokenpak_budget", 3000),
+        ("tokenpak.policies.budget", 6000),
+    ),
+    _valid(
+        "policy-budget-number-text",
+        {**DOCUMENTED, "budget": "6000"},
+        ("tokenpak.policies.budget", "6000"),
+    ),
+    _valid(
+        "policy-budget-zero-uses-default",
+        {**DOCUMENTED, "budget": HANDLER_BUDGET},
+        ("tokenpak.policies.budget", 0),
+    ),
+    _valid(
+        "policy-budget-null-uses-default",
+        {**DOCUMENTED, "budget": HANDLER_BUDGET},
+        ("tokenpak.policies.budget", None),
+    ),
+    _valid(
+        "policy-budget-missing-uses-default",
+        {**DOCUMENTED, "budget": HANDLER_BUDGET},
+        ("tokenpak.policies.budget", DELETE),
+    ),
+    # compaction sources and precedence
+    _valid(
+        "compaction-none", {**DOCUMENTED, "compaction": "none"}, ("tokenpak_compaction", "none")
+    ),
+    _valid(
+        "compaction-aggressive",
+        {**DOCUMENTED, "compaction": "aggressive"},
+        ("tokenpak_compaction", "aggressive"),
+    ),
+    _valid(
+        "compaction-null-falls-back",
+        {**DOCUMENTED, "compaction": "aggressive"},
+        ("tokenpak_compaction", None),
+        ("tokenpak.policies.compaction", "aggressive"),
+    ),
+    _valid(
+        "compaction-empty-falls-back",
+        {**DOCUMENTED, "compaction": "aggressive"},
+        ("tokenpak_compaction", ""),
+        ("tokenpak.policies.compaction", "aggressive"),
+    ),
+    _valid(
+        "policy-compaction-null-uses-default",
+        {**DOCUMENTED, "compaction": HANDLER_COMPACTION},
+        ("tokenpak.policies.compaction", None),
+    ),
+    # policies
+    _valid(
+        "policies-missing",
+        {**DOCUMENTED, "budget": HANDLER_BUDGET, "compaction": HANDLER_COMPACTION},
+        ("tokenpak.policies", DELETE),
+    ),
+    _valid(
+        "policies-empty",
+        {**DOCUMENTED, "budget": HANDLER_BUDGET, "compaction": HANDLER_COMPACTION},
+        ("tokenpak.policies", {}),
+    ),
+    # blocks
+    _valid("blocks-missing", DOCUMENTED, ("tokenpak.blocks", DELETE)),
+    _valid("blocks-empty", DOCUMENTED, ("tokenpak.blocks", [])),
+    _valid("tokens-missing", DOCUMENTED, ("tokenpak.blocks.0.tokens", DELETE)),
+    _valid("tokens-null", DOCUMENTED, ("tokenpak.blocks.0.tokens", None)),
+    _valid("tokens-zero", DOCUMENTED, ("tokenpak.blocks.0.tokens", 0)),
+    _valid("tokens-fraction", DOCUMENTED, ("tokenpak.blocks.0.tokens", 2.5)),
+    _valid("quality-missing", DOCUMENTED, ("tokenpak.blocks.0.quality", DELETE)),
+    _valid("quality-int", DOCUMENTED, ("tokenpak.blocks.0.quality", 1)),
+    _valid("quality-zero", DOCUMENTED, ("tokenpak.blocks.0.quality", 0)),
+    _valid("quality-negative", DOCUMENTED, ("tokenpak.blocks.0.quality", -0.5)),
+    _valid("content-empty", DOCUMENTED, ("tokenpak.blocks.0.content", "")),
+    _valid("content-missing", DOCUMENTED, ("tokenpak.blocks.0.content", DELETE)),
+    _valid(
+        "block-extra-keys",
+        DOCUMENTED,
+        (
+            "tokenpak.blocks.0",
+            {
+                "type": "knowledge",
+                "id": "design_doc",
+                "content": "Synthetic design note.",
+                "tokens": 6,
+                "priority": "high",
+                "quality": 0.95,
+                "compacted": False,
+                "provenance": {"source_type": "file", "source_id": "synthetic.md"},
+            },
+        ),
+    ),
+    # model
+    _valid("model-missing", {**DOCUMENTED, "model": HANDLER_MODEL}, ("model", DELETE)),
+    _valid("model-null", {**DOCUMENTED, "model": HANDLER_MODEL}, ("model", None)),
+    _valid("model-empty", {**DOCUMENTED, "model": HANDLER_MODEL}, ("model", "")),
+    _valid("model-other", {**DOCUMENTED, "model": "gpt-4o"}, ("model", "gpt-4o")),
+    # messages
+    _valid("messages-missing", DOCUMENTED, ("messages", DELETE)),
+    _valid("messages-null", DOCUMENTED, ("messages", None)),
+    _valid("messages-empty", DOCUMENTED, ("messages", [])),
+    _valid(
+        "messages-content-parts",
+        DOCUMENTED,
+        (
+            "messages",
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe the image."},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="},
+                        },
+                    ],
+                }
+            ],
+        ),
+    ),
+    _valid(
+        "messages-null-assistant-content",
+        DOCUMENTED,
+        (
+            "messages",
+            [
+                {"role": "user", "content": "Hi."},
+                {"role": "assistant", "content": None},
+                {"role": "user", "content": "Continue."},
+            ],
+        ),
+    ),
+    _valid(
+        "messages-null-role",
+        DOCUMENTED,
+        ("messages", [{"role": None, "content": "Hi."}, {"role": "user", "content": "Go."}]),
+    ),
+]
+
+
+class TestProxyRequestValidation:
+    """Malformed /tokenpak requests get a 400 before LiteLLM is called."""
+
+    @pytest.mark.parametrize(("overrides", "field"), INVALID_FIELD_CASES)
+    def test_invalid_field_returns_400_without_provider_call(
+        self, provider_calls, overrides, field
+    ):
+        status, payload = _post(_handler(), _request(*overrides))
+
+        assert status == 400
+        message = payload["error"]["message"]
+        assert payload == {"error": {"status": 400, "message": message}}
+        assert message.startswith(f"Invalid field '{field}': expected ")
+        assert SENTINEL not in message
+        assert provider_calls == []
+
+    @pytest.mark.parametrize(
+        ("raw", "message_start"),
+        [
+            pytest.param("[]", "Invalid request body: expected a JSON object", id="body-list"),
+            pytest.param('"text"', "Invalid request body: expected a JSON object", id="body-text"),
+            pytest.param("5", "Invalid request body: expected a JSON object", id="body-number"),
+            pytest.param("null", "Invalid request body: expected a JSON object", id="body-null"),
+            pytest.param("{", "Invalid JSON: ", id="body-truncated"),
+            pytest.param(b'{"model": "\xff"}', "Invalid JSON: ", id="body-bad-bytes"),
+            pytest.param('{"model": "gpt-4"}', "Missing required field: 'tokenpak'", id="no-pack"),
+            pytest.param(
+                '{"tokenpak": null}', "Missing required field: 'tokenpak'", id="null-pack"
+            ),
+        ],
+    )
+    def test_invalid_body_returns_400_without_provider_call(
+        self, provider_calls, raw, message_start
+    ):
+        status, payload = _post(_handler(), raw=raw)
+
+        assert status == 400
+        assert payload["error"]["status"] == 400
+        assert payload["error"]["message"].startswith(message_start)
+        assert "\\xff" not in payload["error"]["message"]
+        assert "0xff" not in payload["error"]["message"]
+        assert provider_calls == []
+
+    @pytest.mark.parametrize(("overrides", "expected"), VALID_REQUEST_CASES)
+    def test_valid_request_reaches_provider(self, provider_calls, overrides, expected):
+        body = _request(*overrides)
+        status, payload = _post(_handler(), body)
+
+        assert status == 200, payload
+        assert payload["reply"] == MOCK_REPLY
+        assert len(provider_calls) == 1
+        sent = provider_calls[0]
+        assert sent["model"] == expected["model"]
+        assert sent["messages"][0]["role"] == "system"
+        assert sent["messages"][0]["content"].startswith("TOKPAK:1")
+        sent_extra = [m for m in sent["messages"][1:]]
+        extra = [m for m in (body.get("messages") or []) if m.get("role") != "system"]
+        assert sent_extra == extra
+        stats = payload["tokenpak_stats"]
+        assert stats["budget"] == expected["budget"]
+        assert stats["compaction"] == expected["compaction"]
+
+    def test_compiled_budget_follows_precedence(self, provider_calls):
+        _post(_handler(), _request(("tokenpak_budget", "4000")))
+        _post(_handler(), _request(("tokenpak_budget", 0)))
+        _post(_handler(), _request(("tokenpak.policies", DELETE)))
+
+        headers = [call["messages"][0]["content"].splitlines()[1] for call in provider_calls]
+        assert headers[0].startswith("BUDGET: {max:4000,")
+        assert headers[1].startswith("BUDGET: {max:8000,")
+        assert headers[2].startswith(f"BUDGET: {{max:{HANDLER_BUDGET},")
+
+    def test_existing_system_message_is_still_replaced(self, provider_calls):
+        body = _request(
+            (
+                "messages",
+                [{"role": "system", "content": "Old."}, {"role": "user", "content": "Hi."}],
+            )
+        )
+        status, _ = _post(_handler(), body)
+
+        assert status == 200
+        roles = [m["role"] for m in provider_calls[0]["messages"]]
+        assert roles == ["system", "user"]
+        assert "Old." not in provider_calls[0]["messages"][0]["content"]
+
+    def test_block_objects_from_in_process_callers_still_compile(self, provider_calls):
+        from tokenpak.core.registry import Block
+
+        block = Block(
+            path="docs/intro",
+            content_hash="synthetic",
+            version=1,
+            file_type="text",
+            raw_tokens=5,
+            compressed_tokens=5,
+            compressed_content="Synthetic block object content.",
+        )
+        handler = _handler()
+        registry = SimpleNamespace(all_blocks=lambda: [block])
+
+        async def run_both():
+            as_list = await handler.handle({"model": "gpt-4", "tokenpak": [block]})
+            as_registry = await handler.handle({"model": "gpt-4", "tokenpak": registry})
+            await asyncio.sleep(0.05)  # let LiteLLM's logging worker finish
+            return as_list, as_registry
+
+        as_list, as_registry = asyncio.run(run_both())
+
+        assert as_list.choices[0].message.content == MOCK_REPLY
+        assert as_registry.choices[0].message.content == MOCK_REPLY
+        assert len(provider_calls) == 2
+        for call in provider_calls:
+            assert "Synthetic block object content." in call["messages"][0]["content"]
+
+    def test_upstream_failure_still_maps_to_502(self, provider_calls):
+        handler = _handler(mock_response="litellm.RateLimitError")
+        status, payload = _post(handler, _request())
+
+        assert status == 502
+        assert payload["error"]["message"].startswith("LiteLLM error: ")
+        assert "mock rate limit error" in payload["error"]["message"]
+        assert len(provider_calls) == 1
+
+    def test_invalid_request_is_rejected_before_litellm_import(self, monkeypatch):
+        from tokenpak.sdk.integrations.litellm import ProxyHandler
+
+        monkeypatch.setitem(sys.modules, "litellm", None)
+        handler = ProxyHandler()
+        invalid = asyncio.run(handler.handle(_request(("tokenpak_budget", NAN))))
+        valid = asyncio.run(handler.handle(_request()))
+
+        assert invalid["error"]["status"] == 400
+        assert invalid["error"]["message"].startswith("Invalid field 'tokenpak_budget'")
+        assert valid["error"]["status"] == 500

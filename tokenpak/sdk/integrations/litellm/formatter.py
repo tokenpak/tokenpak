@@ -9,9 +9,75 @@ TOKPAK wire format, followed by any existing user messages.
 
 from __future__ import annotations
 
+import math
+from numbers import Real
 from typing import Any, Dict, List, Optional
 
 # Lazy-import to avoid hard dependency on tokenpak internals at module load time.
+
+# Compaction strategies that ``blocks_to_messages`` implements.
+_COMPACTION_STRATEGIES = ("none", "balanced", "aggressive")
+
+
+class _InvalidField(ValueError):
+    """A request field has the wrong type or value.
+
+    The message names the field and the expected shape. It never includes
+    the value that was sent.
+    """
+
+    def __init__(self, field: str, expected: str) -> None:
+        self.field = field
+        self.expected = expected
+        super().__init__(f"Invalid field '{field}': expected {expected}.")
+
+
+def _is_finite_number(value: Any) -> bool:
+    """True for a real number that converts to a finite float.
+
+    Booleans are not numbers here. Integers too large for a float are
+    rejected because the formatter converts these values with ``float()``.
+    """
+    kind = type(value)
+    # Plain int and float skip the slower abstract ``Real`` check.
+    if kind is not int and kind is not float:
+        if isinstance(value, bool) or not isinstance(value, Real):
+            return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _validate_pack_blocks(pack_dict: Dict[str, Any], field: str = "tokenpak") -> None:
+    """Check the ``blocks`` of a raw wire-format pack before compiling it.
+
+    Checks the fields that ``_dict_to_blocks`` and the wire format read:
+    ``content`` must be a string, ``tokens`` a non-negative number (missing,
+    null or 0 means "estimate it") and ``quality`` a finite number. Other
+    block keys are passed through as before.
+
+    Raises:
+        _InvalidField: naming the first invalid field.
+    """
+    if "blocks" not in pack_dict:
+        return
+    blocks = pack_dict["blocks"]
+    if not isinstance(blocks, (list, tuple)):
+        raise _InvalidField(f"{field}.blocks", "a list of block objects")
+    for index, block in enumerate(blocks):
+        if not isinstance(block, dict):
+            raise _InvalidField(f"{field}.blocks[{index}]", "an object with a 'content' string")
+        if "content" in block and not isinstance(block["content"], str):
+            raise _InvalidField(f"{field}.blocks[{index}].content", "a string")
+        tokens = block.get("tokens")
+        if tokens is not None and not (_is_finite_number(tokens) and tokens >= 0):
+            raise _InvalidField(
+                f"{field}.blocks[{index}].tokens",
+                "a non-negative number of tokens, or null to estimate it",
+            )
+        if "quality" in block and not _is_finite_number(block["quality"]):
+            raise _InvalidField(f"{field}.blocks[{index}].quality", "a finite number such as 0.9")
 
 
 def _estimate_tokens(text: str) -> int:
