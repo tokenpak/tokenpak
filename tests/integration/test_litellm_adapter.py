@@ -206,7 +206,9 @@ class TestLiteLLMConcurrency:
 # Requests go through ProxyHandler.handle() on a Starlette route, as the
 # LiteLLM integration docs mount it, and reach the real LiteLLM package.
 # LiteLLM's ``mock_response`` stands in for the provider and a spy counts
-# calls to ``litellm.acompletion``. Sockets are refused during each test.
+# calls to ``litellm.acompletion``. In-process callers call handle() with a
+# dict. A second spy counts calls to the compile step. Sockets are refused
+# during each test.
 
 MOCK_REPLY = "synthetic mocked reply"
 SENTINEL = "synthetic-sentinel-value"
@@ -291,8 +293,8 @@ def _post(handler, body=None, raw=None):
 
 
 @pytest.fixture
-def provider_calls(monkeypatch):
-    """Real LiteLLM with a mocked provider; returns the list of calls made."""
+def no_network(monkeypatch):
+    """Refuse socket connections; fail the test if one was attempted."""
     attempts = []
 
     def refuse(sock, address, *args):
@@ -301,11 +303,23 @@ def provider_calls(monkeypatch):
 
     monkeypatch.setattr(socket.socket, "connect", refuse)
     monkeypatch.setattr(socket.socket, "connect_ex", refuse)
+    yield
+    assert attempts == [], "the test tried to open a network connection"
+
+
+def _litellm(monkeypatch):
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     litellm = pytest.importorskip("litellm")
     # Earlier tests in this module set these module-level values.
     monkeypatch.setattr(litellm, "cache", None)
     monkeypatch.setattr(litellm, "api_base", None)
+    return litellm
+
+
+@pytest.fixture
+def provider_calls(monkeypatch, no_network):
+    """Real LiteLLM with a mocked provider; returns the list of calls made."""
+    litellm = _litellm(monkeypatch)
     real_acompletion = litellm.acompletion
     calls = []
 
@@ -314,8 +328,43 @@ def provider_calls(monkeypatch):
         return await real_acompletion(**kwargs)
 
     monkeypatch.setattr(litellm, "acompletion", spy)
-    yield calls
-    assert attempts == [], "the test tried to open a network connection"
+    return calls
+
+
+@pytest.fixture
+def stub_provider_calls(monkeypatch, no_network):
+    """A fixed stand-in for ``litellm.acompletion``; returns the calls made.
+
+    For forms whose outcome depends on the installed LiteLLM release rather
+    than on this adapter. The stub accepts what the adapter forwards, so a
+    test can check exactly what was forwarded.
+    """
+    litellm = _litellm(monkeypatch)
+    calls = []
+
+    async def stub(**kwargs):
+        calls.append(copy.deepcopy(kwargs))
+        message = SimpleNamespace(role="assistant", content=MOCK_REPLY)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+
+    monkeypatch.setattr(litellm, "acompletion", stub)
+    return calls
+
+
+@pytest.fixture
+def compile_calls(monkeypatch):
+    """Spy on the compile step the handler runs before calling LiteLLM."""
+    from tokenpak.sdk.integrations.litellm import proxy
+
+    real_compile = proxy.compile_pack
+    calls = []
+
+    def spy(pack, **kwargs):
+        calls.append({"pack": pack, **kwargs})
+        return real_compile(pack, **kwargs)
+
+    monkeypatch.setattr(proxy, "compile_pack", spy)
+    return calls
 
 
 def _case(case_id, field, *overrides):
@@ -365,6 +414,18 @@ INVALID_FIELD_CASES = [
         "tokenpak.policies.budget",
         ("tokenpak_budget", 4000),
         ("tokenpak.policies.budget", NAN),
+    ),
+    _case(
+        "policy-budget-nan-shadowed-by-zero-text",
+        "tokenpak.policies.budget",
+        ("tokenpak_budget", "0"),
+        ("tokenpak.policies.budget", NAN),
+    ),
+    _case(
+        "policy-budget-object-shadowed",
+        "tokenpak.policies.budget",
+        ("tokenpak_budget", "4000"),
+        ("tokenpak.policies.budget", {"total": 8000}),
     ),
     # blocks collection
     _case("blocks-null", "tokenpak.blocks", ("tokenpak.blocks", None)),
@@ -452,8 +513,12 @@ INVALID_FIELD_CASES = [
     _case("tokenpak-zero", "tokenpak", ("tokenpak", 0)),
     _case("tokenpak-true", "tokenpak", ("tokenpak", True)),
     _case("tokenpak-false", "tokenpak", ("tokenpak", False)),
-    _case("tokenpak-json-list", "tokenpak[0]", ("tokenpak", [{"content": SENTINEL}])),
-    _case("tokenpak-string-list", "tokenpak[0]", ("tokenpak", [SENTINEL])),
+    # An HTTP body can only carry JSON lists, which never hold Block objects.
+    _case("tokenpak-empty-list", "tokenpak", ("tokenpak", [])),
+    _case("tokenpak-json-list", "tokenpak", ("tokenpak", [{"content": SENTINEL}])),
+    _case("tokenpak-string-list", "tokenpak", ("tokenpak", [SENTINEL])),
+    _case("tokenpak-null-list", "tokenpak", ("tokenpak", [None])),
+    _case("tokenpak-nested-list", "tokenpak", ("tokenpak", [[]])),
     # compaction
     _case("compaction-unknown", "tokenpak_compaction", ("tokenpak_compaction", SENTINEL)),
     _case("compaction-wrong-case", "tokenpak_compaction", ("tokenpak_compaction", "Balanced")),
@@ -505,7 +570,7 @@ VALID_REQUEST_CASES = [
     _valid("budget-whole-float", {**DOCUMENTED, "budget": 4000.0}, ("tokenpak_budget", 4000.0)),
     _valid("budget-zero-falls-back", DOCUMENTED, ("tokenpak_budget", 0)),
     _valid("budget-zero-float-falls-back", DOCUMENTED, ("tokenpak_budget", 0.0)),
-    _valid("budget-zero-text-falls-back", DOCUMENTED, ("tokenpak_budget", "0")),
+    _valid("budget-zero-text-sets-zero", {**DOCUMENTED, "budget": "0"}, ("tokenpak_budget", "0")),
     _valid("budget-null-falls-back", DOCUMENTED, ("tokenpak_budget", None)),
     _valid("budget-empty-text-falls-back", DOCUMENTED, ("tokenpak_budget", "")),
     _valid(
@@ -641,12 +706,27 @@ VALID_REQUEST_CASES = [
             ],
         ),
     ),
-    _valid(
-        "messages-null-role",
-        DOCUMENTED,
-        ("messages", [{"role": None, "content": "Hi."}, {"role": "user", "content": "Go."}]),
-    ),
+    # A null role is forwarded unchanged; see test_null_role_is_forwarded.
 ]
+
+NULL_ROLE_MESSAGES = [{"role": None, "content": "Hi."}, {"role": "user", "content": "Go."}]
+
+
+def _assert_forwarded(status, payload, calls, body, expected):
+    """The request reached the provider once with the expected values."""
+    assert status == 200, payload
+    assert payload["reply"] == MOCK_REPLY
+    assert len(calls) == 1
+    sent = calls[0]
+    assert sent["model"] == expected["model"]
+    assert sent["messages"][0]["role"] == "system"
+    assert sent["messages"][0]["content"].startswith("TOKPAK:1")
+    extra = [m for m in (body.get("messages") or []) if m.get("role") != "system"]
+    assert sent["messages"][1:] == extra
+    stats = payload["tokenpak_stats"]
+    assert stats["budget"] == expected["budget"]
+    assert type(stats["budget"]) is type(expected["budget"])
+    assert stats["compaction"] == expected["compaction"]
 
 
 class TestProxyRequestValidation:
@@ -654,7 +734,7 @@ class TestProxyRequestValidation:
 
     @pytest.mark.parametrize(("overrides", "field"), INVALID_FIELD_CASES)
     def test_invalid_field_returns_400_without_provider_call(
-        self, provider_calls, overrides, field
+        self, provider_calls, compile_calls, overrides, field
     ):
         status, payload = _post(_handler(), _request(*overrides))
 
@@ -663,6 +743,7 @@ class TestProxyRequestValidation:
         assert payload == {"error": {"status": 400, "message": message}}
         assert message.startswith(f"Invalid field '{field}': expected ")
         assert SENTINEL not in message
+        assert compile_calls == []
         assert provider_calls == []
 
     @pytest.mark.parametrize(
@@ -697,19 +778,31 @@ class TestProxyRequestValidation:
         body = _request(*overrides)
         status, payload = _post(_handler(), body)
 
-        assert status == 200, payload
-        assert payload["reply"] == MOCK_REPLY
+        _assert_forwarded(status, payload, provider_calls, body, expected)
+
+    def test_null_role_is_forwarded(self, stub_provider_calls):
+        # The adapter accepts a null role and forwards it unchanged. Whether
+        # the provider call then succeeds depends on the LiteLLM release:
+        # newer releases reject it themselves, which the next test covers.
+        body = _request(("messages", NULL_ROLE_MESSAGES))
+        status, payload = _post(_handler(), body)
+
+        _assert_forwarded(status, payload, stub_provider_calls, body, DOCUMENTED)
+        assert stub_provider_calls[0]["messages"][1] == {"role": None, "content": "Hi."}
+
+    def test_null_role_reaches_real_litellm(self, provider_calls):
+        body = _request(("messages", NULL_ROLE_MESSAGES))
+        status, payload = _post(_handler(), body)
+
+        # The adapter does not reject the request itself: LiteLLM is called
+        # once with the message as sent. Its own answer maps to 200 or 502.
         assert len(provider_calls) == 1
-        sent = provider_calls[0]
-        assert sent["model"] == expected["model"]
-        assert sent["messages"][0]["role"] == "system"
-        assert sent["messages"][0]["content"].startswith("TOKPAK:1")
-        sent_extra = [m for m in sent["messages"][1:]]
-        extra = [m for m in (body.get("messages") or []) if m.get("role") != "system"]
-        assert sent_extra == extra
-        stats = payload["tokenpak_stats"]
-        assert stats["budget"] == expected["budget"]
-        assert stats["compaction"] == expected["compaction"]
+        assert provider_calls[0]["messages"][1:] == NULL_ROLE_MESSAGES
+        if status == 200:
+            assert payload["reply"] == MOCK_REPLY
+        else:
+            assert status == 502, payload
+            assert payload["error"]["message"].startswith("LiteLLM error: ")
 
     def test_compiled_budget_follows_precedence(self, provider_calls):
         _post(_handler(), _request(("tokenpak_budget", "4000")))
@@ -784,3 +877,553 @@ class TestProxyRequestValidation:
         assert invalid["error"]["status"] == 400
         assert invalid["error"]["message"].startswith("Invalid field 'tokenpak_budget'")
         assert valid["error"]["status"] == 500
+
+
+# ---------------------------------------------------------------------------
+# Budget compatibility with earlier releases
+# ---------------------------------------------------------------------------
+#
+# Earlier releases chained the sources with ``or`` and applied ``int()``:
+# a numeric zero fell through to the next source, while any non-empty text,
+# including text that holds zero, set the budget. These cases run unchanged
+# against the earlier handler.
+
+
+def _budget(case_id, stats_budget, effective, *overrides, **handler_options):
+    return pytest.param(overrides, stats_budget, effective, handler_options, id=case_id)
+
+
+BUDGET_COMPATIBILITY_CASES = [
+    # Text that holds zero sets a zero budget, whatever comes later.
+    _budget("text-zero", "0", 0, ("tokenpak_budget", "0")),
+    _budget(
+        "text-zero-over-policy-default",
+        "0",
+        0,
+        ("tokenpak_budget", "0"),
+        ("tokenpak.policies.budget", DELETE),
+    ),
+    _budget(
+        "text-zero-without-policies",
+        "0",
+        0,
+        ("tokenpak_budget", "0"),
+        ("tokenpak.policies", DELETE),
+    ),
+    _budget("text-double-zero", "00", 0, ("tokenpak_budget", "00")),
+    _budget("text-negative-zero", "-0", 0, ("tokenpak_budget", "-0")),
+    _budget("text-plus-zero", "+0", 0, ("tokenpak_budget", "+0")),
+    _budget("text-spaced-zero", " 0 ", 0, ("tokenpak_budget", " 0 ")),
+    _budget(
+        "text-zero-aggressive",
+        "0",
+        0,
+        ("tokenpak_budget", "0"),
+        ("tokenpak_compaction", "aggressive"),
+    ),
+    _budget(
+        "text-zero-no-compaction", "0", 0, ("tokenpak_budget", "0"), ("tokenpak_compaction", "none")
+    ),
+    _budget("policy-text-zero", "0", 0, ("tokenpak.policies.budget", "0")),
+    _budget(
+        "policy-text-zero-after-null",
+        "0",
+        0,
+        ("tokenpak_budget", None),
+        ("tokenpak.policies.budget", "0"),
+    ),
+    _budget(
+        "policy-text-zero-after-empty-text",
+        "0",
+        0,
+        ("tokenpak_budget", ""),
+        ("tokenpak.policies.budget", "0"),
+    ),
+    _budget(
+        "policy-text-zero-after-numeric-zero",
+        "0",
+        0,
+        ("tokenpak_budget", 0),
+        ("tokenpak.policies.budget", "0"),
+    ),
+    _budget(
+        "policy-text-zero-after-float-zero",
+        "0",
+        0,
+        ("tokenpak_budget", 0.0),
+        ("tokenpak.policies.budget", "0"),
+    ),
+    _budget(
+        "policy-text-zero-under-budget",
+        4000,
+        4000,
+        ("tokenpak_budget", 4000),
+        ("tokenpak.policies.budget", "0"),
+    ),
+    _budget(
+        "policy-text-zero-under-budget-text",
+        "4000",
+        4000,
+        ("tokenpak_budget", "4000"),
+        ("tokenpak.policies.budget", "0"),
+    ),
+    # A numeric zero falls through to the next source.
+    _budget("zero", 8000, 8000, ("tokenpak_budget", 0)),
+    _budget("float-zero", 8000, 8000, ("tokenpak_budget", 0.0)),
+    _budget("negative-float-zero", 8000, 8000, ("tokenpak_budget", -0.0)),
+    _budget(
+        "zero-then-policy-text",
+        "6000",
+        6000,
+        ("tokenpak_budget", 0),
+        ("tokenpak.policies.budget", "6000"),
+    ),
+    _budget("policy-zero", HANDLER_BUDGET, HANDLER_BUDGET, ("tokenpak.policies.budget", 0)),
+    _budget("policy-float-zero", HANDLER_BUDGET, HANDLER_BUDGET, ("tokenpak.policies.budget", 0.0)),
+    _budget(
+        "zero-and-policy-zero",
+        HANDLER_BUDGET,
+        HANDLER_BUDGET,
+        ("tokenpak_budget", 0),
+        ("tokenpak.policies.budget", 0),
+    ),
+    _budget(
+        "handler-zero-default",
+        0,
+        0,
+        ("tokenpak.policies.budget", DELETE),
+        budget=0,
+    ),
+    # Other whole-number forms and precedence.
+    _budget("int", 4000, 4000, ("tokenpak_budget", 4000)),
+    _budget("whole-float", 4000.0, 4000, ("tokenpak_budget", 4000.0)),
+    _budget("text", "4000", 4000, ("tokenpak_budget", "4000")),
+    _budget("spaced-text", " 4000 ", 4000, ("tokenpak_budget", " 4000 ")),
+    _budget("plus-text", "+4000", 4000, ("tokenpak_budget", "+4000")),
+    _budget("underscore-text", "4_000", 4000, ("tokenpak_budget", "4_000")),
+    _budget("large-int", 10**12, 10**12, ("tokenpak_budget", 10**12)),
+    _budget("policy-int", 8000, 8000),
+    _budget("policy-text", "6000", 6000, ("tokenpak.policies.budget", "6000")),
+    _budget("policy-whole-float", 6000.0, 6000, ("tokenpak.policies.budget", 6000.0)),
+    _budget(
+        "budget-over-policy",
+        3000,
+        3000,
+        ("tokenpak_budget", 3000),
+        ("tokenpak.policies.budget", 6000),
+    ),
+    _budget(
+        "text-over-policy-text",
+        "3000",
+        3000,
+        ("tokenpak_budget", "3000"),
+        ("tokenpak.policies.budget", "6000"),
+    ),
+    _budget("null-then-policy", 8000, 8000, ("tokenpak_budget", None)),
+    _budget("empty-text-then-policy", 8000, 8000, ("tokenpak_budget", "")),
+    _budget(
+        "empty-text-then-default",
+        HANDLER_BUDGET,
+        HANDLER_BUDGET,
+        ("tokenpak_budget", ""),
+        ("tokenpak.policies.budget", ""),
+    ),
+    _budget(
+        "policies-missing-uses-default",
+        HANDLER_BUDGET,
+        HANDLER_BUDGET,
+        ("tokenpak.policies", DELETE),
+    ),
+]
+
+
+class TestBudgetCompatibility:
+    """Accepted budget forms resolve as they did in earlier releases."""
+
+    @pytest.mark.parametrize(
+        ("overrides", "stats_budget", "effective", "handler_options"), BUDGET_COMPATIBILITY_CASES
+    )
+    def test_budget_resolves_as_before(
+        self, provider_calls, compile_calls, overrides, stats_budget, effective, handler_options
+    ):
+        body = _request(*overrides)
+        status, payload = _post(_handler(**handler_options), body)
+
+        policies = body["tokenpak"].get("policies", {})
+        compaction = (
+            body.get("tokenpak_compaction") or policies.get("compaction") or HANDLER_COMPACTION
+        )
+        expected = {**DOCUMENTED, "budget": stats_budget, "compaction": compaction}
+        _assert_forwarded(status, payload, provider_calls, body, expected)
+        assert [call["budget"] for call in compile_calls] == [effective]
+        header = provider_calls[0]["messages"][0]["content"].splitlines()[1]
+        assert header.startswith(f"BUDGET: {{max:{effective},")
+
+
+# ---------------------------------------------------------------------------
+# Pack shapes from in-process callers
+# ---------------------------------------------------------------------------
+
+
+def _block(content="Synthetic block object content.", path="docs/intro", block_type=None):
+    from tokenpak.core.registry import Block
+
+    return (block_type or Block)(
+        path=path,
+        content_hash="synthetic",
+        version=1,
+        file_type="text",
+        raw_tokens=5,
+        compressed_tokens=5,
+        compressed_content=content,
+    )
+
+
+def _block_subclass_instance():
+    from tokenpak.core.registry import Block
+
+    class LabeledBlock(Block):
+        pass
+
+    return _block("Synthetic subclass block content.", block_type=LabeledBlock)
+
+
+class _Registry:
+    """A synthetic registry with the ``all_blocks()`` method the pack reader calls."""
+
+    def __init__(self, blocks):
+        self._blocks = blocks
+
+    def all_blocks(self):
+        return list(self._blocks)
+
+
+class _ListOnlyRegistry:
+    """A synthetic object that lists blocks under another method name."""
+
+    def list_blocks(self):
+        return [_block()]
+
+
+def _pseudo_block():
+    return SimpleNamespace(
+        path="docs/intro",
+        compressed_content="Synthetic look-alike block.",
+        compressed_tokens=5,
+        file_type="text",
+        quality_score=1.0,
+        slice_id="",
+    )
+
+
+IN_PROCESS_VALID_PACKS = [
+    pytest.param(lambda: [_block()], ["Synthetic block object content."], id="block-list"),
+    pytest.param(
+        lambda: [_block("First synthetic block."), _block("Second synthetic block.", "b")],
+        ["First synthetic block.", "Second synthetic block."],
+        id="two-block-list",
+    ),
+    pytest.param(
+        lambda: [_block_subclass_instance()],
+        ["Synthetic subclass block content."],
+        id="block-subclass-list",
+    ),
+    pytest.param(lambda: [], [], id="empty-list"),
+    pytest.param(
+        lambda: _Registry([_block()]), ["Synthetic block object content."], id="registry-object"
+    ),
+    pytest.param(
+        lambda: SimpleNamespace(all_blocks=lambda: [_block()]),
+        ["Synthetic block object content."],
+        id="registry-namespace",
+    ),
+    pytest.param(lambda: _Registry([]), [], id="empty-registry"),
+    pytest.param(
+        lambda: {"blocks": [{"ref": "docs/intro", "content": "Synthetic JSON block."}]},
+        ["Synthetic JSON block."],
+        id="json-object",
+    ),
+]
+
+IN_PROCESS_INVALID_PACKS = [
+    pytest.param(lambda: [_pseudo_block()], "tokenpak[0]", id="look-alike-list"),
+    pytest.param(lambda: [{"content": SENTINEL}], "tokenpak[0]", id="json-object-list"),
+    pytest.param(lambda: [SENTINEL], "tokenpak[0]", id="string-list"),
+    pytest.param(lambda: [None], "tokenpak[0]", id="null-list"),
+    pytest.param(lambda: [[_block()]], "tokenpak[0]", id="nested-block-list"),
+    pytest.param(lambda: [_block(), object()], "tokenpak[1]", id="block-then-object"),
+    pytest.param(lambda: [_block(), {"content": SENTINEL}], "tokenpak[1]", id="block-then-dict"),
+    pytest.param(lambda: [_block(), SENTINEL], "tokenpak[1]", id="block-then-string"),
+    pytest.param(
+        lambda: [_block(), _Registry([_block()])], "tokenpak[1]", id="block-then-registry"
+    ),
+    pytest.param(lambda: (_block(),), "tokenpak", id="block-tuple"),
+    pytest.param(lambda: object(), "tokenpak", id="plain-object"),
+    pytest.param(lambda: _ListOnlyRegistry(), "tokenpak", id="list-blocks-only"),
+    pytest.param(
+        lambda: SimpleNamespace(all_blocks=[_block()]), "tokenpak", id="all-blocks-not-callable"
+    ),
+    pytest.param(lambda: SimpleNamespace(all_blocks=None), "tokenpak", id="all-blocks-null"),
+    pytest.param(lambda: _block(), "tokenpak", id="single-block"),
+    pytest.param(lambda: SENTINEL, "tokenpak", id="string"),
+    pytest.param(lambda: SENTINEL.encode(), "tokenpak", id="bytes"),
+    pytest.param(lambda: 5, "tokenpak", id="number"),
+    pytest.param(lambda: 0, "tokenpak", id="zero"),
+    pytest.param(lambda: True, "tokenpak", id="true"),
+    pytest.param(lambda: False, "tokenpak", id="false"),
+]
+
+
+def _call_in_process(handler, body):
+    async def run():
+        result = await handler.handle(body)
+        await asyncio.sleep(0.05)  # let LiteLLM's logging worker finish
+        return result
+
+    return asyncio.run(run())
+
+
+class TestInProcessPackShapes:
+    """Packs passed to handle() as Python objects, without an HTTP body."""
+
+    @pytest.mark.parametrize(("make_pack", "contents"), IN_PROCESS_VALID_PACKS)
+    def test_supported_pack_compiles_and_reaches_provider(
+        self, provider_calls, compile_calls, make_pack, contents
+    ):
+        pack = make_pack()
+        result = _call_in_process(_handler(), {"model": "gpt-4", "tokenpak": pack})
+
+        assert not isinstance(result, dict), result
+        assert result.choices[0].message.content == MOCK_REPLY
+        assert len(compile_calls) == 1
+        assert compile_calls[0]["pack"] is pack
+        assert len(provider_calls) == 1
+        system = provider_calls[0]["messages"][0]["content"]
+        assert system.splitlines()[2] == f"BLOCKS: {len(contents)}"
+        for content in contents:
+            assert content in system
+
+    @pytest.mark.parametrize(("make_pack", "field"), IN_PROCESS_INVALID_PACKS)
+    def test_unsupported_pack_returns_400_without_compiling(
+        self, provider_calls, compile_calls, make_pack, field
+    ):
+        result = _call_in_process(_handler(), {"model": "gpt-4", "tokenpak": make_pack()})
+
+        message = result["error"]["message"]
+        assert result == {"error": {"status": 400, "message": message}}
+        assert message.startswith(f"Invalid field '{field}': expected ")
+        assert "Block" in message
+        assert SENTINEL not in message
+        assert compile_calls == []
+        assert provider_calls == []
+
+    def test_http_body_list_is_rejected_where_in_process_list_is_accepted(
+        self, provider_calls, compile_calls
+    ):
+        status, payload = _post(_handler(), _request(("tokenpak", [])))
+        in_process = _call_in_process(_handler(), _request(("tokenpak", [])))
+
+        assert status == 400
+        assert payload["error"]["message"] == (
+            "Invalid field 'tokenpak': expected an object with a 'blocks' list."
+        )
+        assert in_process.choices[0].message.content == MOCK_REPLY
+        assert [call["pack"] for call in compile_calls] == [[]]
+        assert len(provider_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Fractional token counts and truncation
+# ---------------------------------------------------------------------------
+#
+# A block's ``tokens`` may be fractional. When an earlier block leaves a
+# fractional budget and a later block must be truncated, the truncation
+# rounds the budget down to whole tokens (4 characters each).
+
+LONG_CONTENT = " ".join(f"word{index:04d}" for index in range(400))
+# Headings survive the heuristic engine's text pass, so it must cut them.
+HEADING_CONTENT = "\n".join(f"## Section {index:03d} synthetic heading" for index in range(150))
+TRUNCATION_BUDGET = 300
+AGGRESSIVE_MARK = "\n…[truncated]"
+FALLBACK_MARK = "\n…"
+
+
+def _truncation_pack(first_tokens, long_content=LONG_CONTENT):
+    return {
+        "version": "1.0",
+        "blocks": [
+            {
+                "ref": "first",
+                "type": "text",
+                "content": "Synthetic lead block.",
+                "tokens": first_tokens,
+            },
+            {"ref": "long", "type": "text", "content": long_content},
+        ],
+    }
+
+
+def _block_contents(system_content):
+    """Map each block ref to its content in a compiled TOKPAK system message."""
+    contents = {}
+    for chunk in system_content.split("\n---\n")[1:]:
+        header, _, content = chunk.partition("\n")
+        ref = header.split("] ", 1)[0].removeprefix("[REF: ")
+        contents[ref] = content.removesuffix("\n---")
+    return contents
+
+
+def _failing_engine(name):
+    raise RuntimeError("synthetic engine failure")
+
+
+# (first block tokens, characters of the long block that fit)
+TRUNCATION_CASES = [
+    pytest.param(100, 800, id="whole"),
+    pytest.param(100.5, 796, id="half"),
+    pytest.param(0.25, 1196, id="quarter"),
+    pytest.param(99.999, 800, id="just-under-whole"),
+    pytest.param(250, 200, id="whole-at-floor"),
+    pytest.param(250.5, None, id="fraction-under-floor"),
+]
+
+
+def _check_truncation(system_content, first_tokens, kept_chars, mark):
+    contents = _block_contents(system_content)
+    if kept_chars is None:
+        # Under 50 tokens left: the long block is dropped, as for whole counts.
+        assert list(contents) == ["first"]
+        return
+    remaining = TRUNCATION_BUDGET - first_tokens
+    long_block = contents["long"]
+    assert long_block.endswith(mark.strip())
+    kept = long_block[: -len(mark.strip())].rstrip("\n")
+    assert kept == LONG_CONTENT[:kept_chars].strip()
+    assert kept_chars <= remaining * 4
+    assert kept_chars == int(remaining) * 4
+
+
+class TestFractionalTokenCounts:
+    """Truncation after a fractional token count completes within the budget."""
+
+    @pytest.mark.parametrize(("first_tokens", "kept_chars"), TRUNCATION_CASES)
+    def test_aggressive_truncation(self, provider_calls, first_tokens, kept_chars):
+        body = _request(
+            ("tokenpak", _truncation_pack(first_tokens)),
+            ("tokenpak_budget", TRUNCATION_BUDGET),
+            ("tokenpak_compaction", "aggressive"),
+        )
+        status, payload = _post(_handler(), body)
+
+        assert status == 200, payload
+        assert len(provider_calls) == 1
+        system = provider_calls[0]["messages"][0]["content"]
+        _check_truncation(system, first_tokens, kept_chars, AGGRESSIVE_MARK)
+
+    @pytest.mark.parametrize(("first_tokens", "kept_chars"), TRUNCATION_CASES)
+    def test_balanced_plain_truncation_fallback(
+        self, monkeypatch, provider_calls, first_tokens, kept_chars
+    ):
+        from tokenpak.compression import engines
+
+        monkeypatch.setattr(engines, "get_engine", _failing_engine)
+        body = _request(
+            ("tokenpak", _truncation_pack(first_tokens)),
+            ("tokenpak_budget", TRUNCATION_BUDGET),
+            ("tokenpak_compaction", "balanced"),
+        )
+        status, payload = _post(_handler(), body)
+
+        assert status == 200, payload
+        assert len(provider_calls) == 1
+        system = provider_calls[0]["messages"][0]["content"]
+        _check_truncation(system, first_tokens, kept_chars, FALLBACK_MARK)
+
+    @pytest.mark.parametrize(
+        ("first_tokens", "target"),
+        [
+            pytest.param(100, 200, id="whole"),
+            pytest.param(100.5, 199, id="half"),
+            pytest.param(260.5, 50, id="fraction-under-floor"),
+        ],
+    )
+    def test_balanced_engine_gets_whole_token_target(
+        self, monkeypatch, provider_calls, first_tokens, target
+    ):
+        from tokenpak.compression import engines
+        from tokenpak.compression.engines.base import CompactionHints
+
+        real_get_engine = engines.get_engine
+        targets = []
+
+        class RecordingEngine:
+            def __init__(self, engine):
+                self._engine = engine
+
+            def compact(self, text, hints):
+                targets.append(hints.target_tokens)
+                return self._engine.compact(text, hints)
+
+        monkeypatch.setattr(
+            engines, "get_engine", lambda name: RecordingEngine(real_get_engine(name))
+        )
+        body = _request(
+            ("tokenpak", _truncation_pack(first_tokens, HEADING_CONTENT)),
+            ("tokenpak_budget", TRUNCATION_BUDGET),
+            ("tokenpak_compaction", "balanced"),
+        )
+        status, payload = _post(_handler(), body)
+
+        assert status == 200, payload
+        assert targets == [target]
+        assert all(type(value) is int for value in targets)
+        system = provider_calls[0]["messages"][0]["content"]
+        long_block = _block_contents(system)["long"]
+        # The engine's own cut is used, not the plain-truncation fallback.
+        engine_cut = real_get_engine("heuristic").compact(
+            HEADING_CONTENT, CompactionHints(target_tokens=target)
+        )
+        assert long_block == engine_cut.strip()
+        assert len(long_block) <= target * 4 + len(FALLBACK_MARK)
+
+    @pytest.mark.parametrize("compaction", ["aggressive", "balanced-fallback"])
+    @pytest.mark.parametrize(("first_tokens", "kept_chars"), TRUNCATION_CASES[:3])
+    def test_middleware_entry_points(
+        self, monkeypatch, provider_calls, compaction, first_tokens, kept_chars
+    ):
+        import litellm
+
+        from tokenpak.compression import engines
+        from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+
+        if compaction == "balanced-fallback":
+            monkeypatch.setattr(engines, "get_engine", _failing_engine)
+        mark = AGGRESSIVE_MARK if compaction == "aggressive" else FALLBACK_MARK
+        options = {
+            "tokenpak_budget": TRUNCATION_BUDGET,
+            "tokenpak_compaction": compaction.split("-")[0],
+        }
+        middleware = TokenPakMiddleware()
+        wrapped = middleware.wrap_kwargs(
+            model="gpt-4", tokenpak=_truncation_pack(first_tokens), **options
+        )
+        hooked = middleware.pre_call_hook(
+            None,
+            None,
+            {"model": "gpt-4", "tokenpak": _truncation_pack(first_tokens), **options},
+            "completion",
+        )
+        hooked.pop("_tokenpak_meta")
+        for key in options:
+            hooked.pop(key)
+
+        async def run():
+            for kwargs in (wrapped, hooked):
+                await litellm.acompletion(**kwargs, mock_response=MOCK_REPLY)
+            await asyncio.sleep(0.05)  # let LiteLLM's logging worker finish
+
+        asyncio.run(run())
+
+        assert len(provider_calls) == 2
+        for call in provider_calls:
+            _check_truncation(call["messages"][0]["content"], first_tokens, kept_chars, mark)

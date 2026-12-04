@@ -85,6 +85,17 @@ def _estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
+def _whole_tokens(tokens: Any) -> int:
+    """Round a remaining token budget down to a whole number of tokens.
+
+    Block token counts may be fractional, so the budget left after earlier
+    blocks may be too. Slices and engine targets need an integer, and
+    rounding down keeps the truncated block inside the budget. A whole
+    count is returned unchanged.
+    """
+    return math.floor(tokens)
+
+
 def blocks_to_messages(
     blocks: List[Any],
     budget: int = 8000,
@@ -120,7 +131,7 @@ def blocks_to_messages(
                 remaining = max(0, budget - total_tokens)
                 if remaining < 50:
                     break
-                approx_chars = remaining * 4
+                approx_chars = _whole_tokens(remaining) * 4
                 raw = (raw or "")[:approx_chars] + "\n…[truncated]"
                 tokens = _estimate_tokens(raw)
             elif compaction == "balanced":
@@ -131,7 +142,9 @@ def blocks_to_messages(
 
                     engine = get_engine("heuristic")
                     remaining = max(50, budget - total_tokens)
-                    hints = CompactionHints(target_tokens=remaining, aggressive=False)
+                    hints = CompactionHints(
+                        target_tokens=_whole_tokens(remaining), aggressive=False
+                    )
                     raw = engine.compact(raw, hints)  # type: ignore[arg-type]  # raw may be Any | None from the getattr fallback above; compact() expects str
                     tokens = _estimate_tokens(raw)
                 except Exception:
@@ -139,7 +152,7 @@ def blocks_to_messages(
                     remaining = max(0, budget - total_tokens)
                     if remaining < 50:
                         break
-                    raw = (raw or "")[: remaining * 4] + "\n…"
+                    raw = (raw or "")[: _whole_tokens(remaining) * 4] + "\n…"
                     tokens = _estimate_tokens(raw)
 
         wire_blocks.append(

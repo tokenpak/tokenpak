@@ -34,16 +34,20 @@ field (for example ``tokenpak.blocks[0].tokens``) and the expected shape:
 - ``tokenpak``: an object. ``tokenpak.blocks`` is a list of objects whose
   ``content`` is a string, ``tokens`` a non-negative number and
   ``quality`` a finite number. ``tokenpak.policies`` is an object.
-- ``tokenpak_budget`` and ``tokenpak.policies.budget``: a positive whole
-  number, or text holding one. Missing, null, ``0`` or ``""`` falls back to
-  the next source: ``tokenpak_budget``, then ``tokenpak.policies.budget``,
-  then the handler's ``budget``.
+- ``tokenpak_budget`` and ``tokenpak.policies.budget``: a non-negative whole
+  number, or text holding one. Missing, null, ``""`` or a numeric ``0``
+  falls back to the next source: ``tokenpak_budget``, then
+  ``tokenpak.policies.budget``, then the handler's ``budget``. Text that
+  holds zero, such as ``"0"``, sets a zero budget, as it did before.
 - ``tokenpak_compaction`` and ``tokenpak.policies.compaction``: ``"none"``,
   ``"balanced"`` or ``"aggressive"``, with the same fallback for missing,
   null or ``""``.
 
-In-process callers that pass a plain dict may still give ``tokenpak`` as a
-list of ``Block`` objects or as an object with ``all_blocks()``.
+An HTTP request body must give ``tokenpak`` as an object; a JSON list, even
+an empty one, gets a 400. In-process callers that pass a plain dict to
+``handle()`` may also give ``tokenpak`` as a list of
+``tokenpak.core.registry.Block`` objects or as an object with a callable
+``all_blocks()``. Other objects, and lists with any other entry, get a 400.
 
 Usage with Starlette::
 
@@ -76,10 +80,17 @@ from .formatter import (
 
 logger = logging.getLogger(__name__)
 
-_BUDGET_SHAPE = "a positive whole number of tokens, or 0 or null to use the next budget source"
+_BUDGET_SHAPE = (
+    "a non-negative whole number of tokens or text holding one;"
+    " a numeric 0, null or '' uses the next budget source"
+)
 _COMPACTION_SHAPE = "one of " + ", ".join(f"'{name}'" for name in _COMPACTION_STRATEGIES)
-# JSON values that cannot be a pack, or an entry of a list-form pack.
-_JSON_VALUE_TYPES = (dict, list, tuple, str, bytes, Real, type(None))
+_JSON_PACK_SHAPE = "an object with a 'blocks' list"
+_IN_PROCESS_PACK_SHAPE = (
+    "an object with a 'blocks' list, a list of Block objects,"
+    " or an object with an all_blocks() method"
+)
+_PACK_ENTRY_SHAPE = "a Block object; send JSON packs as an object with a 'blocks' list"
 
 
 class ProxyHandler:
@@ -113,30 +124,34 @@ class ProxyHandler:
         """
         # Support both Starlette Request and plain dict (for testing)
         if isinstance(request, dict):
-            body = request
-        else:
-            raw = await request.body()
-            try:
-                body = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                return _json_error(400, f"Invalid JSON: {exc}")
-            except UnicodeDecodeError:
-                # The decoder's message quotes the offending byte; leave it out.
-                return _json_error(
-                    400, "Invalid JSON: the body is not UTF-8, UTF-16 or UTF-32 text."
-                )
+            return await self._process(request)
 
-        return await self._process(body)
+        raw = await request.body()
+        try:
+            body = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            return _json_error(400, f"Invalid JSON: {exc}")
+        except UnicodeDecodeError:
+            # The decoder's message quotes the offending byte; leave it out.
+            return _json_error(400, "Invalid JSON: the body is not UTF-8, UTF-16 or UTF-32 text.")
 
-    async def _process(self, body: Dict[str, Any]) -> Any:
-        """Core processing logic."""
+        return await self._process(body, json_body=True)
+
+    async def _process(self, body: Dict[str, Any], *, json_body: bool = False) -> Any:
+        """Core processing logic.
+
+        ``json_body`` is true when ``body`` was parsed from an HTTP request.
+        Such a body can only hold JSON values, so its pack must be an object.
+        """
         # Validate the whole request before importing litellm or compiling.
         if not isinstance(body, dict):
             return _json_error(400, "Invalid request body: expected a JSON object.")
         if body.get("tokenpak") is None:
             return _json_error(400, "Missing required field: 'tokenpak'")
         try:
-            pack_data, model, extra_messages, budget, compaction = self._read_request(body)
+            pack_data, model, extra_messages, budget, compaction = self._read_request(
+                body, json_body=json_body
+            )
         except _InvalidField as exc:
             return _json_error(400, str(exc))
 
@@ -190,7 +205,9 @@ class ProxyHandler:
 
         return response
 
-    def _read_request(self, body: Dict[str, Any]) -> Tuple[Any, Any, List[Any], Any, Any]:
+    def _read_request(
+        self, body: Dict[str, Any], *, json_body: bool = False
+    ) -> Tuple[Any, Any, List[Any], Any, Any]:
         """Check the request fields and resolve defaults.
 
         Returns ``(pack, model, messages, budget, compaction)``. Budget and
@@ -210,15 +227,12 @@ class ProxyHandler:
                     "tokenpak.policies",
                     'an object such as {"budget": 8000, "compaction": "balanced"}',
                 )
-        elif isinstance(pack_data, list):
-            for index, block in enumerate(pack_data):
-                if isinstance(block, _JSON_VALUE_TYPES):
-                    raise _InvalidField(
-                        f"tokenpak[{index}]",
-                        "a Block object; send JSON packs as an object with a 'blocks' list",
-                    )
-        elif isinstance(pack_data, _JSON_VALUE_TYPES):
-            raise _InvalidField("tokenpak", "an object with a 'blocks' list")
+        elif json_body:
+            # A JSON body holds only JSON values, so a list here can never
+            # hold Block objects. An empty list is rejected too.
+            raise _InvalidField("tokenpak", _JSON_PACK_SHAPE)
+        else:
+            _validate_in_process_pack(pack_data)
 
         model = body.get("model")
         if model is None or model == "":
@@ -241,9 +255,32 @@ class ProxyHandler:
         policy_compaction = _read_compaction(
             policies.get("compaction"), "tokenpak.policies.compaction"
         )
-        budget = request_budget or policy_budget or self.budget
+        # _read_budget returns None for each value that falls back, including
+        # a numeric 0, so the first value it keeps wins, including "0".
+        budget = next(
+            (value for value in (request_budget, policy_budget) if value is not None), self.budget
+        )
         compaction = request_compaction or policy_compaction or self.compaction
         return pack_data, model, messages, budget, compaction
+
+
+def _validate_in_process_pack(pack: Any) -> None:
+    """Check a pack that an in-process caller passed instead of a JSON object.
+
+    ``compile_pack`` reads a list as ``Block`` objects and calls
+    ``all_blocks()`` on any other object. A list may hold only ``Block``
+    objects (an empty list compiles an empty pack, as before). Any other
+    object needs a callable ``all_blocks``.
+    """
+    if isinstance(pack, list):
+        from tokenpak.core.registry import Block
+
+        for index, block in enumerate(pack):
+            if not isinstance(block, Block):
+                raise _InvalidField(f"tokenpak[{index}]", _PACK_ENTRY_SHAPE)
+        return
+    if not callable(getattr(pack, "all_blocks", None)):
+        raise _InvalidField("tokenpak", _IN_PROCESS_PACK_SHAPE)
 
 
 def _validate_messages(messages: Any) -> None:
@@ -270,11 +307,14 @@ def _validate_messages(messages: Any) -> None:
 
 
 def _read_budget(value: Any, field: str) -> Optional[Any]:
-    """Return ``value`` if it is a usable budget, or ``None`` to fall back.
+    """Return ``value`` if it sets the budget, or ``None`` to fall back.
 
-    Missing, null, ``""`` and zero fall back to the next budget source, as
-    they did before. Whole-number text is accepted because the handler has
-    always converted the budget with ``int()``.
+    Missing, null, ``""`` and a numeric zero fall back to the next budget
+    source, as they did before. Whole-number text is accepted because the
+    handler has always converted the budget with ``int()``. Text is never
+    empty here, so text that holds zero (``"0"``, ``"-0"``, ``" 0 "``) is
+    kept and sets a zero budget, as it did when the sources were chained
+    with ``or``.
     """
     if value is None or value == "":
         return None
@@ -299,7 +339,9 @@ def _read_budget(value: Any, field: str) -> Optional[Any]:
         raise _InvalidField(field, _BUDGET_SHAPE)
     if number < 0:
         raise _InvalidField(field, _BUDGET_SHAPE)
-    return value if number else None
+    if number == 0 and not isinstance(value, str):
+        return None
+    return value
 
 
 def _read_compaction(value: Any, field: str) -> Optional[str]:
