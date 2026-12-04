@@ -8,7 +8,7 @@ windows and a comparison report in the triggering terminal.
 Auto-detection:
   - Platforms:  checks binaries (claude, codex) + proxy health
   - Providers:  checks env vars (ANTHROPIC_API_KEY, etc.)
-  - Models:     lists from detected provider's pricing table
+  - Models:     lists configured models with prove run prices
 
 Only options the user actually has set up are shown.
 """
@@ -251,12 +251,13 @@ def _detect_proxy_running() -> bool:
 
 def _get_models(provider: str) -> list[tuple[str, str]]:
     """Get available models for a provider with pricing info."""
-    from tokenpak.prove.adapter import _get_provider
+    from tokenpak.prove.adapter import _get_model_rates, _get_provider
 
     reg = _get_provider(provider)
     models = reg.get("models", {})
     result = []
-    for name, rates in models.items():
+    for name in models:
+        rates = _get_model_rates(provider, name)
         price = f"${rates['input']}/{rates['output']} per 1M tokens"
         result.append((name, f"{name}  ({price})"))
     return result
