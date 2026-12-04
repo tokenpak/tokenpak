@@ -80,3 +80,56 @@ def test_apply_reports_dangling_directory_link(tmp_path, monkeypatch, relative, 
         assert sentinel.read_bytes() == data
     elif child == "link":
         assert sentinel.readlink() == Path("legacy-only")
+
+
+def test_apply_writes_through_working_directory_link(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+        "TOKENPAK_PORT": "0",
+    }
+    legacy = tmp_path / ".tokenpak"
+    canonical = tmp_path / ".tpk"
+    source = legacy / "data"
+    source.mkdir(parents=True)
+    canonical.mkdir()
+    target = tmp_path / "existing-directory"
+    target.mkdir()
+    destination = canonical / "data"
+    destination.symlink_to(target, target_is_directory=True)
+    data = b"legacy-only\x00\xff"
+    (source / "sentinel").write_bytes(data)
+    target_sentinel = b"existing target data"
+    (target / "existing").write_bytes(target_sentinel)
+    canonical_sentinel = b'{"canonical": "keep"}\n'
+    (canonical / "config.json").write_bytes(canonical_sentinel)
+    (legacy / "config.json").write_bytes(canonical_sentinel)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "tokenpak.cli", "home", "migrate", "--apply", "--json"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.stderr == ""
+    report = json.loads(result.stdout)
+    assert report["outcome"] == "complete"
+    assert report["receipt"] == "written"
+    assert report["unresolved"] == []
+    receipt = _paths.read_migration_receipt()
+    assert receipt["status"] == "complete"
+    assert receipt["unresolved"] == []
+    assert destination.is_symlink()
+    assert destination.readlink() == target
+    assert (target / "sentinel").read_bytes() == data
+    assert (target / "existing").read_bytes() == target_sentinel
+    assert (source / "sentinel").read_bytes() == data
+    assert (canonical / "config.json").read_bytes() == canonical_sentinel
+    assert (legacy / "config.json").read_bytes() == canonical_sentinel
