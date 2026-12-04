@@ -195,15 +195,16 @@ def _sizes(src: Path) -> tuple[int, int]:
 # --------------------------------------------------------------------------
 
 
-def _backup(dest: Path, ctx: _Ctx) -> None:
+def _backup(dest: Path, ctx: _Ctx, *, target_path: Optional[Path] = None) -> None:
     """Back up *dest* (once) before it is modified. Apply mode only."""
-    if not ctx.apply or dest in ctx.backed_up or not dest.exists():
+    source = target_path if target_path is not None else dest
+    if not ctx.apply or dest in ctx.backed_up or not source.exists():
         return
     rel = dest.relative_to(ctx.canonical)
     target = ctx.backup_root / rel
     _mkdirs(target.parent, ctx.canonical)
-    if _is_sqlite(dest):
-        src = sqlite3.connect(str(dest), timeout=1.0)
+    if target_path is None and _is_sqlite(source):
+        src = sqlite3.connect(str(source), timeout=1.0)
         try:
             out = sqlite3.connect(str(target))
             try:
@@ -213,8 +214,8 @@ def _backup(dest: Path, ctx: _Ctx) -> None:
         finally:
             src.close()
     else:
-        shutil.copy2(dest, target)
-    os.chmod(target, _private_mode(dest) or 0o600)
+        shutil.copy2(source, target)
+    os.chmod(target, _private_mode(source) or 0o600)
     ctx.backed_up.add(dest)
 
 
@@ -516,14 +517,10 @@ _BROKEN_LINK = "canonical entry is a broken symbolic link"
 
 def _process_file(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     from tokenpak import _paths
-    from tokenpak.telemetry._proxy_stats import COMPRESSION_LOG_NAME
 
     name = src.name
     if name.endswith(".log"):
         return Item(rel, SKIP_LOG, "logs are not carried over")
-    if rel == COMPRESSION_LOG_NAME and dest.is_symlink():
-        # A link can point outside the two log families migration locks.
-        return _keep_beside(src, dest, rel, ctx, kept="canonical link kept")
     if dest.is_symlink() and not dest.exists():
         # A broken link is still the user's entry. Writing to its path would
         # replace it with a regular file and detach whatever it is meant to name.
@@ -568,9 +565,12 @@ def _keep_beside(
     return Item(rel, CONFLICT, detail, side=side.name)
 
 
-def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
+def _merge_lines(
+    src: Path, dest: Path, rel: str, ctx: _Ctx, *, target_path: Optional[Path] = None
+) -> Item:
     """Append legacy lines the canonical file lacks (append-only record files)."""
-    have = set(dest.read_text(encoding="utf-8", errors="replace").splitlines())
+    target = target_path if target_path is not None else dest
+    have = set(target.read_text(encoding="utf-8", errors="replace").splitlines())
     new = [
         line
         for line in src.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -579,9 +579,9 @@ def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     if not new:
         return Item(rel, SKIP_IDENTICAL, "0 new lines")
     if ctx.apply:
-        _backup(dest, ctx)
-        existing = dest.read_bytes()
-        with open(dest, "ab") as handle:
+        _backup(dest, ctx, target_path=target_path)
+        existing = target.read_bytes()
+        with open(target, "ab") as handle:
             if existing and not existing.endswith(b"\n"):
                 handle.write(b"\n")
             handle.write(("\n".join(new) + "\n").encode("utf-8"))
@@ -996,17 +996,31 @@ def _is_sidecar(name: str, state: frozenset[str]) -> bool:
 
 
 def _process_compression_log(src: Path, dest: Path, ctx: _Ctx) -> None:
-    from tokenpak.telemetry._proxy_stats import _locked_log_family, _log_family_paths
+    from tokenpak.telemetry._proxy_stats import _locked_log_family, _log_family_paths, _log_targets
 
-    _mkdirs(dest.parent, ctx.canonical)
-    # Order the two homes consistently and acquire only once if they alias.
+    if ctx.apply:
+        _mkdirs(dest.parent, ctx.canonical)
+    source_family = src.parent.resolve() / src.name
+    dest_family = dest.parent.resolve() / dest.name
+    families = _log_family_paths(source_family, dest_family)
     with ExitStack() as locks:
-        for path in _log_family_paths(src, dest):
-            locks.enter_context(_locked_log_family(path))
+        if ctx.apply:
+            for path in families:
+                locks.enter_context(_locked_log_family(path))
         # Recheck the active file after any in-flight source rotation.
         if not os.path.lexists(src):
             return
-        _process(src, dest, src.name, ctx)
+        targets = _log_targets(*families)
+        source, target = targets[source_family], targets[dest_family]
+        if not source.exists():
+            ctx.items.append(Item(src.name, CONFLICT, "legacy compression log target is missing"))
+        elif not target.exists():
+            _copy_file(source, target, ctx)
+            ctx.items.append(Item(src.name, COPY))
+        elif source == target or filecmp.cmp(source, target, shallow=False):
+            ctx.items.append(Item(src.name, SKIP_IDENTICAL))
+        else:
+            ctx.items.append(_merge_lines(source, dest, src.name, ctx, target_path=target))
 
 
 def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Optional[Path]]:
@@ -1029,7 +1043,7 @@ def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Op
             names.add(log.name)
         for name in sorted(names):
             entry = legacy / name
-            if apply and name == log.name:
+            if name == log.name:
                 _process_compression_log(entry, canonical / name, ctx)
             elif name in state:
                 _process(entry, canonical / name, name, ctx)

@@ -88,6 +88,7 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
 
     total_events = demo_events = 0
     with _proxy_stats._locked_demo_log(create=count > 0) as log_path, ExitStack() as append:
+        targets = _proxy_stats._log_targets(log_path) if log_path is not None else {}
         stream = None
         for _ in range(count):
             # Spread requests across the time window, favoring business hours (9-17)
@@ -151,20 +152,26 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
 
             line = json.dumps(event_dict).encode("utf-8") + b"\n"
             if stream is None:
-                stream = append.enter_context(_proxy_stats._open_log_append(log_path))
+                backup = log_path.with_suffix(".jsonl.1")
+                active_target, backup_target = targets[log_path], targets[backup]
+                stream = append.enter_context(
+                    _proxy_stats._open_log_append(
+                        active_target,
+                        backup_target,
+                        linked=active_target != log_path or backup_target != backup,
+                    )
+                )
             stream.write(line)
 
         append.close()
-        if log_path is not None:
-            _proxy_stats._reject_linked_log_family(log_path)
-            for path in (log_path, log_path.with_suffix(".jsonl.1")):
-                try:
-                    with path.open("rb") as fh:
-                        for line in fh:
-                            total_events += bool(line.strip())
-                            demo_events += _is_demo_record(line)
-                except FileNotFoundError:
-                    continue
+        for path in targets.values():
+            try:
+                with path.open("rb") as fh:
+                    for line in fh:
+                        total_events += bool(line.strip())
+                        demo_events += _is_demo_record(line)
+            except FileNotFoundError:
+                continue
 
     cache_hit_rate = cache_hits / count if count > 0 else 0
     return {
@@ -242,8 +249,7 @@ def clear_demo_data() -> dict[str, Any]:
     deleted = remaining = 0
     with _proxy_stats._locked_demo_log(create=False) as log_path:
         if log_path is not None:
-            _proxy_stats._reject_linked_log_family(log_path)
-            for path in (log_path, log_path.with_suffix(".jsonl.1")):
+            for path in _proxy_stats._log_targets(log_path).values():
                 file_deleted, file_remaining = _clear_demo_log(path)
                 deleted += file_deleted
                 remaining += file_remaining
