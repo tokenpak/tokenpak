@@ -268,6 +268,20 @@ def _insert_step(workflow: dict) -> None:
     steps.insert(4, {"run": 'echo "PYTEST_ADDOPTS=-k none" >> "$GITHUB_ENV"'})
 
 
+def _insert_action(workflow: dict) -> None:
+    steps = workflow["jobs"]["docs_claims"]["steps"]
+    steps.insert(
+        2, {"uses": f"example/configure-pytest@{'0' * 40}", "with": {"addopts": "-k none"}}
+    )
+
+
+def _add_input(index: int, name: str, value: str):
+    def change(workflow: dict) -> None:
+        workflow["jobs"]["docs_claims"]["steps"][index]["with"][name] = value
+
+    return change
+
+
 def _remove_trigger(workflow: dict) -> None:
     del workflow["on"]["pull_request"]
 
@@ -308,6 +322,11 @@ WORKFLOW_DEFEATS = {
     ),
     "earlier-step-writes-github-path": _earlier_step_appends('echo "$PWD/bin" >> "$GITHUB_PATH"'),
     "added-step": _insert_step,
+    "added-action": _insert_action,
+    "checkout-input": _add_input(0, "path", "other"),
+    "checkout-ref": _add_input(0, "ref", "main"),
+    "setup-input": _add_input(1, "python-version", "3.8"),
+    "setup-extra-input": _add_input(1, "allow-prereleases", "true"),
     "action-by-tag": _set(*_JOB, "steps", 0, "uses", value="actions/checkout@v4"),
     "selection-rewired": _set(
         "jobs",
@@ -390,6 +409,8 @@ CONFIG_DEFEATS = {
         {},
     ),
     "pytest-ini-addopts": ({"pytest.ini": "[pytest]\naddopts = -k 'not changelog'\n"}, {}),
+    "hidden-pytest-ini-addopts": ({".pytest.ini": "[pytest]\naddopts = -k 'not changelog'\n"}, {}),
+    "root-conftest-deselects": ({"conftest.py": _DESELECT_HOOK}, {}),
     "pyproject-addopts": (
         {"pyproject.toml": f'[tool.pytest.ini_options]\naddopts = "--deselect {LINK_TEST}"\n'},
         {},
