@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import sys
 from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from tokenpak._cli_core import main
 from tokenpak.cli.commands.budget import (
     _calc_burn_rate,
     _calc_depletion_eta,
     _generate_suggestions,
     print_budget_intelligence,
+    run_budget_cmd,
 )
+from tokenpak.models import _registry
 
 
 @pytest.fixture(autouse=True)
@@ -23,6 +29,20 @@ def isolated_oss_home(tmp_path, monkeypatch):
         monkeypatch.setenv(key, str(tmp_path))
     for key in ("TOKENPAK_DB", "TOKENPAK_MONITOR_DB", "TOKENPAK_LICENSE_FILE"):
         monkeypatch.delenv(key, raising=False)
+
+
+def test_budget_intelligence_cli_raw(tmp_path, monkeypatch, capsys):
+    (tmp_path / "budget_config.yaml").write_text("monthly_limit_usd: 42\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["tokenpak", "budget", "intelligence", "--raw"])
+
+    main()
+
+    captured = capsys.readouterr()
+    assert not captured.err
+    result = json.loads(captured.out)
+    assert result["monthly_budget_usd"] == 42
+    assert result["spent_mtd_usd"] == 0
+    assert result["remaining_usd"] == 42
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +170,7 @@ def test_suggestions_generated_for_expensive_model():
     """Expensive model in breakdown should trigger a switch suggestion."""
     burn = {"daily_avg_7d": 0.50, "trend_7d_pct": 5.0}
     model_breakdown = [
-        {"model": "claude-sonnet-4", "requests": 100, "total_cost": 3.50, "daily_avg": 0.50}
+        {"model": "claude-sonnet-4-6", "requests": 100, "total_cost": 3.50, "daily_avg": 0.50}
     ]
     suggestions = _generate_suggestions(burn, model_breakdown)
     assert len(suggestions) >= 1
@@ -236,3 +256,101 @@ def test_intelligence_json_output(capsys):
     }
     assert data["suggestions"] == ["test suggestion"]
     assert data["trend_7d_pct"] == 5.0
+
+
+def _run_budget_with_catalog(tmp_path, monkeypatch, capsys, models):
+    for row in models.values():
+        row["provider"] = "openai"
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
+    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+    monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+
+    db = tmp_path / "monitor.db"
+    if not db.exists():
+        monkeypatch.setenv("TOKENPAK_DB", str(db))
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE requests (model TEXT, timestamp TEXT, estimated_cost REAL)")
+            conn.execute(
+                "INSERT INTO requests VALUES (?, ?, ?)",
+                ("gpt-source-1", date.today().isoformat(), 7.0),
+            )
+        conn.close()
+
+    run_budget_cmd(SimpleNamespace(budget_cmd="intelligence", raw=True))
+    return json.loads(capsys.readouterr().out)["suggestions"]
+
+
+@pytest.mark.parametrize(
+    ("status_fields", "eligible"),
+    [
+        ({}, True),
+        ({"price_status": None}, True),
+        ({"price_status": "official"}, True),
+        ({"price_status": "historical"}, True),
+        ({"price_status": "estimate"}, False),
+        ({"price_status": "Official"}, False),
+        ({"price_status": "HISTORICAL"}, False),
+        ({"price_status": "Estimate"}, False),
+        ({"price_status": "estimated"}, False),
+        ({"price_status": "historic"}, False),
+        ({"price_status": "official_estimate"}, False),
+        ({"price_status": " official"}, False),
+        ({"price_status": "historical "}, False),
+        ({"price_status": ""}, False),
+        ({"price_status": True}, False),
+        ({"price_status": False}, False),
+        ({"price_status": 0}, False),
+        ({"price_status": 1}, False),
+        ({"price_status": 1.5}, False),
+        ({"price_status": []}, False),
+        ({"price_status": ["official"]}, False),
+        ({"price_status": {}}, False),
+    ],
+)
+def test_budget_candidate_price_status(tmp_path, monkeypatch, capsys, status_fields, eligible):
+    models = {
+        "gpt-source-1": {"tier": 3, "input": 10, "output": 20, "price_status": "estimate"},
+        "gpt-tested-1": {"tier": 2, "input": 8, "output": 18, **status_fields},
+    }
+    suggestions = _run_budget_with_catalog(tmp_path, monkeypatch, capsys, models)
+    if eligible:
+        assert len(suggestions) == 1 and "→ gpt-tested-1 " in suggestions[0]
+        return
+
+    models["gpt-eligible-1"] = {"tier": 2, "input": 5, "output": 10}
+    with_fallback = _run_budget_with_catalog(tmp_path, monkeypatch, capsys, models)
+    assert not any(suggestion.startswith("Switch ") for suggestion in suggestions)
+    assert with_fallback == [
+        "Switch gpt-source-1 → gpt-eligible-1 on low-priority queries (-$0.50/day)"
+    ]
+
+
+@pytest.mark.parametrize(
+    "case", ["retired", "negative-savings", "missing-rate", "bad-retirement", "oversized-source"]
+)
+def test_budget_intelligence_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, case):
+    models = {
+        "gpt-source-1": {"tier": 3, "input": 10, "output": 20},
+        "gpt-rejected-1": {"tier": 2, "input": 8, "output": 18},
+        "gpt-eligible-1": {"tier": 2, "input": 5, "output": 10},
+    }
+    if case == "retired":
+        models["gpt-rejected-1"]["retired_on"] = "2000-01-01"
+    elif case == "negative-savings":
+        models["gpt-rejected-1"]["input"] = 12
+    elif case == "missing-rate":
+        del models["gpt-rejected-1"]["output"]
+    elif case == "bad-retirement":
+        models["gpt-rejected-1"]["retired_on"] = "2027-02-29"
+    elif case == "oversized-source":
+        models["gpt-source-1"]["input"] = 10**310
+        models["gpt-rejected-1"].update(input=10**309, output=21)
+        models["gpt-eligible-1"]["input"] = 0.5
+    suggestions = _run_budget_with_catalog(tmp_path, monkeypatch, capsys, models)
+    if case == "oversized-source":
+        assert not any("Switch" in suggestion for suggestion in suggestions)
+        return
+    assert suggestions == [
+        "Switch gpt-source-1 → gpt-eligible-1 on low-priority queries (-$0.50/day)"
+    ]

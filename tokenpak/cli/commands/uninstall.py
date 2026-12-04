@@ -35,6 +35,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from ._loopback_url import matches_any, same_endpoint
+from .install import _DEFAULT_CLAUDE_PROXY_URL
+
 # ANSI markers, gated on a TTY so piped/JSON output stays clean.
 _GREEN = "\033[92m"
 _YELLOW = "\033[93m"
@@ -119,40 +122,62 @@ class Receipt:
 # ---------------------------------------------------------------------------
 
 
+def _owns_base_url(env: "dict[str, Any]") -> bool:
+    """Whether TokenPak set ``ANTHROPIC_BASE_URL`` in this one settings entry.
+
+    Only the entry's own evidence counts, never another snapshot's record or
+    the uninstalling process's ``TOKENPAK_PROXY_URL``. A string record from
+    install or integrate decides on its own. The default loopback endpoint
+    matches in any supported spelling. Custom URLs require an exact match.
+    Without a usable record (settings from before the record, or written by
+    setup), only a conventional loopback proxy URL counts. Any other value may
+    be the user's gateway, so it is kept. Uninstall leaves the record next to a
+    loopback default it keeps, so a repeat run still sees the later edit.
+    """
+    from . import install
+
+    url = env.get("ANTHROPIC_BASE_URL")
+    if not isinstance(url, str):
+        return False
+    recorded = env.get(install._INSTALLED_BASE_URL_KEY)
+    if isinstance(recorded, str) and not same_endpoint(recorded, _DEFAULT_CLAUDE_PROXY_URL):
+        return url == recorded
+    return same_endpoint(url, _DEFAULT_CLAUDE_PROXY_URL)
+
+
 def _routing_keys(env: Any) -> list[str]:
-    """Identify settings written by TokenPak's Claude routing entry points."""
+    """Identify settings written by TokenPak's Claude routing entry points.
+
+    The profile alone does not make ``ANTHROPIC_BASE_URL`` TokenPak's: the user
+    may have pointed Claude Code at their own gateway since. See
+    ``_owns_base_url``.
+    """
     from . import install, setup
 
     if not isinstance(env, dict):
         return []
-    loopback_proxy_urls = ("http://127.0.0.1:8766", "http://localhost:8766")
     keys = []
-    # Install and integrate pair the profile with the Anthropic URL, including
-    # when the caller supplies a custom proxy URL.
-    has_profile = env.get("TOKENPAK_PROFILE") in install.MODE_PROFILE_MAP.values()
-    if has_profile:
+    if env.get("TOKENPAK_PROFILE") in install.MODE_PROFILE_MAP.values():
         keys.append("TOKENPAK_PROFILE")
-    if "ANTHROPIC_BASE_URL" in env and (
-        has_profile
-        or env["ANTHROPIC_BASE_URL"] in (install.PROXY_URL, setup.PROXY_URL, *loopback_proxy_urls)
-    ):
+    if install._INSTALLED_BASE_URL_KEY in env:
+        keys.append(install._INSTALLED_BASE_URL_KEY)
+    if _owns_base_url(env):
         keys.append("ANTHROPIC_BASE_URL")
-    if env.get("OPENAI_BASE_URL") in (
-        setup.OPENAI_PROXY_URL,
-        "http://127.0.0.1:8767",
-        *loopback_proxy_urls,
-        *(f"{url}/v1" for url in loopback_proxy_urls),
+    openai_url = env.get("OPENAI_BASE_URL")
+    if openai_url == setup.OPENAI_PROXY_URL or matches_any(
+        openai_url,
+        ("http://127.0.0.1:8767", _DEFAULT_CLAUDE_PROXY_URL, f"{_DEFAULT_CLAUDE_PROXY_URL}/v1"),
     ):
         keys.append("OPENAI_BASE_URL")
     return keys
 
 
-def _unrouted_backup_values(settings_path: Path, keys: list[str]) -> dict[str, Any]:
-    """Find each key's value in the newest readable snapshot that does not route it.
+def _backup_envs(settings_path: Path) -> "list[dict[str, Any]]":
+    """Return the ``env`` of each readable settings snapshot, newest first.
 
-    A snapshot can hold a user's own value for one key and a TokenPak route for
-    another, so each key is looked up on its own. A snapshot without the key
-    ends that key's search: the key was not set before routing.
+    Timestamped backups come first by numeric suffix, then the legacy fixed
+    name. Unreadable backups and backups whose ``env`` is not an object are
+    skipped.
     """
     from . import install
 
@@ -166,25 +191,89 @@ def _unrouted_backup_values(settings_path: Path, keys: list[str]) -> dict[str, A
         key=lambda path: int(path.suffix[1:]),
         reverse=True,
     )
-    pending = list(keys)
-    values: dict[str, Any] = {}
+    envs = []
     for path in [*backups, legacy]:
-        if not pending:
-            break
         if not path.is_file():
             continue
         try:
             env = install._load_settings_for_update(path).get("env", {})
         except install.ClaudeSettingsError:
             continue
-        if not isinstance(env, dict):
-            continue
+        if isinstance(env, dict):
+            envs.append(env)
+    return envs
+
+
+def _unrouted_backup_values(
+    backups: "list[dict[str, Any]]", keys: list[str]
+) -> "dict[str, tuple[Any, dict[str, Any]]]":
+    """Find each key's value in the newest snapshot that does not route it.
+
+    Returns each found value with the snapshot it comes from. A snapshot can
+    hold a user's own value for one key and a TokenPak route for another, so
+    each key is looked up on its own. A snapshot without the key ends that
+    key's search: the key was not set before routing. Each snapshot is judged
+    by its own contents only.
+    """
+    pending = list(keys)
+    values: dict[str, tuple[Any, dict[str, Any]]] = {}
+    for env in backups:
+        if not pending:
+            break
         routed = _routing_keys(env)
         for key in [key for key in pending if key not in routed]:
             pending.remove(key)
             if key in env:
-                values[key] = env[key]
+                values[key] = (env[key], env)
     return values
+
+
+# Marks a routed key that has no prior value to restore.
+_DELETE = object()
+_KEPT_ENDPOINT = "ANTHROPIC_BASE_URL stays: TokenPak has no record of setting its current value"
+_SAME_ENDPOINT = "ANTHROPIC_BASE_URL stays: an earlier settings backup has the same value"
+_KEPT_RECORD = (
+    "TOKENPAK_INSTALLED_BASE_URL is kept so that a later uninstall also keeps ANTHROPIC_BASE_URL"
+)
+
+
+def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], str]":
+    """Compute the un-route once, for both the plan and the run.
+
+    Returns each TokenPak key with its prior value, or ``_DELETE``, and a note
+    when the Anthropic endpoint or its record stays. A key whose prior value
+    equals its current one is left out, so a repeat run reports nothing it does
+    not change.
+
+    The record usually goes with the profile. It stays when the endpoint left
+    behind is a loopback default that its own settings entry shows TokenPak did
+    not set: without that record, a later uninstall would take the value for a
+    route from before the record and remove it.
+    """
+    from . import install
+
+    keys = _routing_keys(env)
+    if not keys:
+        return {}, ""
+    previous = _unrouted_backup_values(_backup_envs(settings_path), keys)
+    targets = {key: previous[key][0] if key in previous else _DELETE for key in keys}
+    # The endpoint left after un-routing, and the entry that decided it stays.
+    if "ANTHROPIC_BASE_URL" in keys:
+        endpoint, source = previous.get("ANTHROPIC_BASE_URL", (_DELETE, env))
+    else:
+        endpoint, source = env.get("ANTHROPIC_BASE_URL", _DELETE), env
+    # A loopback default that is not TokenPak's always has a string record in
+    # its entry that names another URL (see ``_owns_base_url``).
+    keep_record = same_endpoint(endpoint, _DEFAULT_CLAUDE_PROXY_URL)
+    if keep_record:
+        targets[install._INSTALLED_BASE_URL_KEY] = source[install._INSTALLED_BASE_URL_KEY]
+    changes = {key: value for key, value in targets.items() if key not in env or value != env[key]}
+    notes = []
+    if "ANTHROPIC_BASE_URL" in env and "ANTHROPIC_BASE_URL" not in changes:
+        notes.append(_KEPT_ENDPOINT if "ANTHROPIC_BASE_URL" not in keys else _SAME_ENDPOINT)
+    if keep_record:
+        notes.append(_KEPT_RECORD)
+    return changes, "; ".join(notes)
 
 
 def _unroute_settings() -> "tuple[str, str]":
@@ -200,21 +289,21 @@ def _unroute_settings() -> "tuple[str, str]":
         return _OUTCOME_FAIL, str(exc)
 
     env = data.get("env")
-    keys = _routing_keys(env)
-    if not keys:
+    changes, note = _unroute_changes(env, settings_path)
+    if not changes:
         return _OUTCOME_NOOP, f"already un-routed ({settings_path})"
 
-    previous = _unrouted_backup_values(settings_path, keys)
-    for key in keys:
-        if key in previous:
-            env[key] = previous[key]
-        else:
+    for key, value in changes.items():
+        if value is _DELETE:
             del env[key]
+        else:
+            env[key] = value
     try:
         install._atomic_write_settings(data)
     except OSError as exc:
         return _OUTCOME_FAIL, f"could not write {settings_path}: {exc}"
-    return _OUTCOME_DONE, f"removed TokenPak routing ({settings_path})"
+    detail = f"removed TokenPak routing ({settings_path})"
+    return _OUTCOME_DONE, f"{detail}; {note}" if note else detail
 
 
 def _routing_status() -> "tuple[str, str]":
@@ -230,8 +319,9 @@ def _routing_status() -> "tuple[str, str]":
         env = _install._load_settings_for_update().get("env")
     except _install.ClaudeSettingsError as exc:
         return "unreadable → left unchanged", str(exc)
-    if _routing_keys(env):
-        return "active → un-route", ""
+    changes, note = _unroute_changes(env, _install._settings_path())
+    if changes:
+        return "active → un-route", note
     return "not routed (idempotent)", ""
 
 

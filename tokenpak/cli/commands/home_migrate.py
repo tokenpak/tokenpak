@@ -34,6 +34,7 @@ import filecmp
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -758,14 +759,17 @@ def _merged_text(
     except ValueError:
         return None, False
     top = [k for k in legacy if k not in canonical]
+    # Preserve existing bytes on append; new lines follow the first line ending.
+    ending = re.search(r"\r\n|\r|\n", text)
+    newline = ending.group() if ending else "\n"
     tries: list[tuple[str, bool]] = []
     try:
         if len(top) == len(missing):
-            head = text if not text or text.endswith("\n") else text + "\n"
-            chunk = yaml.safe_dump({k: legacy[k] for k in top}, sort_keys=False)
+            head = text if not text or text.endswith(("\r", "\n")) else text + newline
+            chunk = yaml.safe_dump({k: legacy[k] for k in top}, sort_keys=False, line_break=newline)
             tries.append((head + chunk, False))
         if not _uses_references(text):
-            tries.append((yaml.safe_dump(expected, sort_keys=False), True))
+            tries.append((yaml.safe_dump(expected, sort_keys=False, line_break=newline), True))
     except yaml.YAMLError:
         pass  # a value safe_dump cannot write: nothing written is tried
     for candidate, rewrite in tries:
@@ -814,7 +818,7 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     """
     old = _load_mapping(src)
     try:
-        text = dest.read_text(encoding="utf-8")
+        text = dest.read_bytes().decode("utf-8")
     except (OSError, ValueError):
         return None
     new = _parse_mapping(text)
@@ -856,7 +860,7 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     if ctx.apply:
         _backup(dest, ctx)
         tmp = dest.with_name(f".{dest.name}.migrate-tmp")
-        tmp.write_text(merged, encoding="utf-8")
+        tmp.write_bytes(merged.encode("utf-8"))
         os.chmod(tmp, _private_mode(dest))
         os.replace(tmp, dest)
     return Item(rel, MERGE, detail, len(missing), side=side_name, unresolved=bool(differ))
