@@ -145,7 +145,11 @@ class ModelRegistry:
                 else:
                     # Keep the catalog's YYYY-MM-DD format consistent across Python versions.
                     valid_retirement = retired_on.isoformat() == raw_retirement
+            if not valid_retirement:
+                log.warning("Model %s: invalid retired_on", model_id)
             raw_price_status = data.get("price_status")
+            if raw_price_status not in (None, "official", "historical", "estimate"):
+                log.warning("Model %s: unsupported price_status", model_id)
             info = ModelInfo(
                 model_id=model_id,
                 provider=data.get("provider", "unknown"),
