@@ -17,7 +17,8 @@ comments where GitHub does not. The tests do not reproduce those steps, so they
 accept only what they can confirm without them:
 
 - A changelog guidance link counts only as a Markdown link (inline, reference
-  or ``<autolink>``) to the file on main whose link text has a letter or digit.
+  or ``<autolink>``) to the file on main whose link text has an ASCII letter or
+  digit and no raw HTML other than comments.
   No raw HTML other than comments may come before it in the template, and its
   block may not hold "[^" or, before the link, a "<" or the start of a bare URL
   ("://" or "www.") that markdown-it reads as text. Bare URLs, images and raw
@@ -131,14 +132,20 @@ def _names_repository(text: str) -> bool:
 
 
 def _has_link_text(children: list, start: int) -> bool:
-    """Whether the link opened at ``children[start]`` shows a letter or digit."""
+    """Whether the link opened at ``children[start]`` shows an ASCII letter or digit.
+
+    Raw HTML in the link text, such as another <a>, may take the text out of the
+    link, and some letters outside ASCII are blank, so neither counts.
+    """
     text = ""
     for child in children[start + 1 :]:
         if child.type == "link_close":
             break
+        if child.type == "html_inline" and not _is_comment(child.content):
+            return False
         if child.type in {"text", "text_special", "code_inline"}:
             text += child.content
-    return any(char.isalnum() for char in text)
+    return any(char.isascii() and char.isalnum() for char in text)
 
 
 def _read_template(markdown: str) -> tuple[list[tuple[int, str, bool]], list[tuple[int, str]]]:
@@ -398,7 +405,7 @@ def guidance_problems(
         return [
             f"{source}: no Markdown link to https://github.com/{REPOSITORY}/blob/"
             f"{DEFAULT_BRANCH}/{path}#{fragment} that this test can confirm GitHub shows. "
-            "The changelog guidance needs one with link text, with no raw HTML other than "
+            "The changelog guidance needs one with ASCII link text, with no raw HTML other than "
             "comments before it, no footnote in its block and no bare URL before it in its "
             "block, and a pull request description resolves relative links against the "
             "pull request URL."
@@ -723,6 +730,7 @@ def _repo(tmp_path: Path) -> Path:
         f"See a@b.co[AGENTS.md]({_GOOD}) here.",
         f"See [https://x.y/](https://example.com)[AGENTS.md]({_GOOD}).",
         f"See `https://x.y/`[AGENTS.md]({_GOOD}).",
+        f"See [AGENTS<!-- x -->.md]({_GOOD}).",
     ],
     ids=[
         "inline",
@@ -744,6 +752,7 @@ def _repo(tmp_path: Path) -> Path:
         "after-email-address",
         "after-url-in-link-text",
         "after-url-in-code",
+        "comment-in-link-text",
     ],
 )
 def test_markdown_guidance_link_is_accepted(tmp_path, template):
@@ -780,6 +789,9 @@ _REFUSED = "no Markdown link to https://github.com/tokenpak/tokenpak/blob/main/A
         f"See https://example.com/ [AGENTS.md]({_GOOD}) here.",
         f"See https://x.y/\n[AGENTS.md]({_GOOD}) here.",
         f"See WWW.example.com/[AGENTS.md]({_GOOD}) here.",
+        f"See [<span>AGENTS</span>.md]({_GOOD}).",
+        f"See [日本]({_GOOD}).",
+        f"See [\u3164]({_GOOD}).",
     ],
     ids=[
         "bare",
@@ -804,6 +816,9 @@ _REFUSED = "no Markdown link to https://github.com/tokenpak/tokenpak/blob/main/A
         "after-bare-url-and-space",
         "after-bare-url-on-the-line-before",
         "after-uppercase-www",
+        "html-in-link-text",
+        "link-text-outside-ascii",
+        "hangul-filler-link-text",
     ],
 )
 def test_guidance_link_the_test_cannot_confirm_is_refused(tmp_path, template):
@@ -838,6 +853,8 @@ def test_guidance_link_the_test_cannot_confirm_is_refused(tmp_path, template):
         f"See [](<{_GOOD}>).",
         f"See [ ]({_GOOD}).",
         f"See [&#8203;]({_GOOD}).",
+        f'See [<a href="https://example.com">AGENTS.md</a>]({_GOOD}).',
+        f'See [<sub><a href="https://example.com">AGENTS.md</a></sub>]({_GOOD}).',
         f"<!-- See [AGENTS.md]({_GOOD}). -->",
         f"<!--\nSee [AGENTS.md]({_GOOD}).\n-->",
         f'<!-- <a href="{_GOOD}">AGENTS.md</a> -->',
@@ -888,6 +905,8 @@ def test_guidance_link_the_test_cannot_confirm_is_refused(tmp_path, template):
         "empty-link-text",
         "blank-link-text",
         "zero-width-link-text",
+        "html-link-in-link-text",
+        "nested-html-link-in-link-text",
         "inline-comment",
         "comment-block",
         "html-link-in-comment",
@@ -1073,6 +1092,53 @@ def test_line_numbers_and_headings_survive_each_newline_style(newline):
         (5, "changelog-entries"),
     ]
     assert unsure_line == 3
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+def test_front_matter_is_found_with_each_newline_style(newline):
+    target = newline.join(["---", "title: x", "---", "", "## Changelog entries", ""])
+    headings, unsure_line = read_headings(target)
+    assert unsure_line == 1
+    assert (headings[-1].line, headings[-1].anchor) == (5, "changelog-entries")
+
+
+def pull_request_templates(root: Path) -> list[str]:
+    """Each file or folder that GitHub may read as the pull request template."""
+    found = []
+    for folder in ("", ".github", "docs"):
+        try:
+            names = os.listdir(root / folder)
+        except OSError:
+            continue
+        for name in names:
+            if name.lower().partition(".")[0] == "pull_request_template":
+                found.append(f"{folder}/{name}".lstrip("/"))
+    return sorted(found)
+
+
+def test_the_template_is_the_only_pull_request_template():
+    # GitHub reads a template named in any case and with any extension from the
+    # root, docs/ or .github/, and a PULL_REQUEST_TEMPLATE/ folder of several.
+    assert pull_request_templates(REPO_ROOT) == [TEMPLATE_PATH]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "pull_request_template.md",
+        "docs/Pull_Request_Template.txt",
+        ".github/pull_request_template",
+        ".github/PULL_REQUEST_TEMPLATE/feature.md",
+    ],
+)
+def test_another_pull_request_template_is_found(tmp_path, extra):
+    (tmp_path / ".github").mkdir()
+    (tmp_path / "docs").mkdir()
+    (tmp_path / TEMPLATE_PATH).write_text("x", encoding="utf-8")
+    (tmp_path / extra).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / extra).write_text("x", encoding="utf-8")
+    found = pull_request_templates(tmp_path)
+    assert TEMPLATE_PATH in found and len(found) == 2
 
 
 def test_links_that_resolve_are_not_reported(tmp_path):
