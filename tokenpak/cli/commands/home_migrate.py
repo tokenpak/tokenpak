@@ -905,6 +905,9 @@ def _process(src: Path, dest: Path, rel: str, ctx: _Ctx) -> None:
         ctx.items.append(_process_link(src, dest, rel, ctx))
         return
     if src.is_dir():
+        if dest.is_symlink() and not dest.exists():
+            ctx.items.append(Item(rel, CONFLICT, f"{_BROKEN_LINK}; nothing copied"))
+            return
         if dest.exists() and not dest.is_dir():
             ctx.items.append(Item(rel, CONFLICT, "canonical entry is a file; nothing copied"))
             return
