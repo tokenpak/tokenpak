@@ -472,18 +472,9 @@ COMPRESSION_LOG_NAME = "compression_events.jsonl"
 
 
 def default_log_path() -> "_pathlib.Path":
-    """Compression event log, resolved at call time.
-
-    Bound to the legacy home at import, so the proxy appended events to a
-    different tree than the one the CLI reads under TOKENPAK_HOME.
-    """
+    """Return the installation's compression log, honoring its home override."""
     from tokenpak import _paths
 
-    for home in _paths.read_candidates():
-        candidate = home / COMPRESSION_LOG_NAME
-        # The active file is briefly absent between rotation and append.
-        if candidate.exists() or candidate.with_suffix(".jsonl.1").exists():
-            return candidate
     return _paths.write_home() / COMPRESSION_LOG_NAME
 
 
@@ -498,6 +489,11 @@ def _log_lock_path(path: _pathlib.Path) -> _pathlib.Path:
     return path.with_suffix(".jsonl.1.lock")
 
 
+def _log_family_paths(*paths: _pathlib.Path) -> list[_pathlib.Path]:
+    """Normalize directory aliases and lock families in a consistent order."""
+    return sorted({path.parent.resolve() / path.name for path in paths})
+
+
 @_contextlib.contextmanager
 def _locked_log_family(path: _pathlib.Path, *, create: bool = True):
     """Lock the active log and backup, yielding False if creation is disabled and home is absent."""
@@ -508,7 +504,7 @@ def _locked_log_family(path: _pathlib.Path, *, create: bool = True):
     try:
         stream = _log_lock_path(path).open("a+b")
     except FileNotFoundError:
-        if create:
+        if create or path.parent.is_dir():
             raise
         yield False
         return
@@ -522,8 +518,55 @@ def _locked_log_family(path: _pathlib.Path, *, create: bool = True):
             release()
 
 
-def _append_log_record(path: _pathlib.Path, line: bytes, *, durable: bool = False) -> None:
-    """Rotate and append while the caller holds the log family lock."""
+@_contextlib.contextmanager
+def _locked_demo_log(*, create: bool):
+    """Resolve demo's home while holding the same locks as home migration."""
+    from tokenpak import _paths
+
+    override = bool(_os.environ.get(_paths.ENV_VAR, "").strip())
+    legacy = _paths.legacy_home() / COMPRESSION_LOG_NAME
+    canonical = _paths.canonical_home() / COMPRESSION_LOG_NAME
+    # Keep both default families stable while checking which installation owns
+    # the log. This also hides the brief absence of an active file on rotation.
+    while True:
+        candidates = (default_log_path(),) if override else (legacy, canonical)
+        with _contextlib.ExitStack() as locks:
+            held = {
+                path
+                for path in _log_family_paths(*candidates)
+                if locks.enter_context(_locked_log_family(path, create=False))
+            }
+            path = default_log_path()
+            if (
+                not create
+                and not override
+                and not _paths._holds_state(canonical.parent)
+                and legacy.with_suffix(".jsonl.1").exists()
+            ):
+                path = legacy
+            path = _log_family_paths(path)[0]
+            if path in held:
+                yield path
+                return
+            if not path.parent.is_dir():
+                if not create:
+                    yield None
+                    return
+                path.parent.mkdir(parents=True, exist_ok=True)
+            # A home can appear while we wait for the other lock. Retry in
+            # shared order rather than acquiring a second lock out of order.
+
+
+def _reject_linked_log_family(path: _pathlib.Path) -> None:
+    for member in (path, path.with_suffix(".jsonl.1")):
+        if member.is_symlink():
+            raise OSError(f"Compression log is a symbolic link: {member}")
+
+
+@_contextlib.contextmanager
+def _open_log_append(path: _pathlib.Path):
+    """Rotate once and stream a batch while the caller holds the family lock."""
+    _reject_linked_log_family(path)
     try:
         size = path.stat().st_size
     except FileNotFoundError:
@@ -535,11 +578,8 @@ def _append_log_record(path: _pathlib.Path, line: bytes, *, durable: bool = Fals
         if stream.seek(0, _os.SEEK_END):
             stream.seek(-1, _os.SEEK_END)
             if stream.read(1) != b"\n":
-                line = b"\n" + line
-        stream.write(line)
-        if durable:
-            stream.flush()
-            _os.fsync(stream.fileno())
+                stream.write(b"\n")
+        yield stream
 
 
 class CompressionStats:
@@ -601,9 +641,10 @@ class CompressionStats:
         line = _json.dumps(record, default=str)
         try:
             with _locked_log_family(self.log_path):
-                _append_log_record(
-                    self.log_path, (line + _os.linesep).encode("utf-8"), durable=True
-                )
+                with _open_log_append(self.log_path) as stream:
+                    stream.write((line + _os.linesep).encode("utf-8"))
+                    stream.flush()
+                    _os.fsync(stream.fileno())
             return True
         except OSError as exc:
             print(

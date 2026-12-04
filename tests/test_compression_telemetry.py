@@ -532,10 +532,11 @@ def test_log_family_lock_releases_after_replace_error(log_path, stats, monkeypat
     assert log_path.with_suffix(".jsonl.1").read_bytes() == original
 
 
-def test_demo_finds_legacy_backup_without_active_log(log_path, tmp_path):
+def test_demo_finds_legacy_backup_without_active_log(log_path, tmp_path, monkeypatch):
     from tokenpak import _paths
     from tokenpak.telemetry import demo
 
+    monkeypatch.delenv("TOKENPAK_HOME")
     legacy = tmp_path / _paths.LEGACY_DIRNAME
     legacy.mkdir()
     backup = legacy / log_path.with_suffix(".jsonl.1").name
@@ -545,3 +546,198 @@ def test_demo_finds_legacy_backup_without_active_log(log_path, tmp_path):
     assert demo.clear_demo_data() == {"deleted_events": 1, "remaining_events": 1}
     assert backup.read_bytes() == b'{"model":"historical"}\n'
     assert not log_path.parent.exists()
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_repair_archive_only_legacy_does_not_redirect_writers(log_path, monkeypatch, override):
+    from tokenpak import _paths
+    from tokenpak.telemetry import demo
+
+    legacy = _paths.legacy_home() / log_path.name
+    legacy.parent.mkdir()
+    archive = legacy.with_suffix(".jsonl.1")
+    archive.write_bytes(b'{"model":"historical"}\n')
+    if not override:
+        monkeypatch.delenv("TOKENPAK_HOME")
+        log_path = _paths.canonical_home() / log_path.name
+        log_path.parent.mkdir()
+        (log_path.parent / "config.yaml").write_text("{}", encoding="utf-8")
+
+    assert demo.seed_demo_data(count=1)["events"] == 1
+    proxy = CompressionStats()
+    assert proxy.log_path == log_path
+    assert proxy.flush_shutdown_record({"event": "shutdown"})
+    assert len(log_path.read_bytes().splitlines()) == 2
+    assert demo.clear_demo_data() == {"deleted_events": 1, "remaining_events": 1}
+    assert not legacy.exists()
+    assert archive.read_bytes() == b'{"model":"historical"}\n'
+
+
+def test_repair_seed_rotates_at_most_once(log_path, monkeypatch):
+    from tokenpak.telemetry import _proxy_stats, demo
+
+    log_path.parent.mkdir()
+    real = b'{"model":"historical","input_tokens":100,"output_tokens":50}\n' * 40
+    log_path.write_bytes(real)
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", 2000)
+
+    assert demo.seed_demo_data(count=20)["total_events"] == 60
+    backup = log_path.with_suffix(".jsonl.1")
+    retained = (backup.read_bytes() if backup.exists() else b"") + log_path.read_bytes()
+    assert retained.count(b'"model":"historical"') == 40
+    assert sum(json.loads(line).get("is_demo") is True for line in retained.splitlines()) == 20
+    assert demo.clear_demo_data() == {"deleted_events": 20, "remaining_events": 40}
+
+
+@pytest.mark.parametrize("operation", ["seed", "cleanup"])
+def test_repair_demo_resolves_home_after_migration(log_path, monkeypatch, operation):
+    from tokenpak import _paths
+    from tokenpak.cli.commands import home_migrate
+    from tokenpak.telemetry import _proxy_stats, demo
+
+    monkeypatch.delenv("TOKENPAK_HOME")
+    legacy = _paths.legacy_home() / log_path.name
+    canonical = _paths.canonical_home() / log_path.name
+    legacy.parent.mkdir()
+    original = b'{"model":"historical"}\n{"is_demo":true}\n'
+    legacy.write_bytes(original)
+    lock = getattr(_proxy_stats, "_locked_log_family", None)
+    if lock is None:
+        # The comparison base has no lock. Pause at its first log open.
+        open_path = Path.open
+
+        def migrate_before_open(path, *args, **kwargs):
+            if path == legacy:
+                monkeypatch.setattr(Path, "open", open_path)
+                home_migrate.build(legacy.parent, canonical.parent, apply=True)
+            return open_path(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", migrate_before_open)
+    else:
+
+        def migrate_before_lock(path, **kwargs):
+            monkeypatch.setattr(_proxy_stats, "_locked_log_family", lock)
+            home_migrate.build(legacy.parent, canonical.parent, apply=True)
+            return lock(path, **kwargs)
+
+        monkeypatch.setattr(_proxy_stats, "_locked_log_family", migrate_before_lock)
+    if operation == "seed":
+        assert demo.seed_demo_data(count=1)["events"] == 1
+        assert canonical.read_bytes().startswith(original)
+        assert len(canonical.read_bytes().splitlines()) == 3
+    else:
+        assert demo.clear_demo_data() == {"deleted_events": 1, "remaining_events": 1}
+        assert canonical.read_bytes() == b'{"model":"historical"}\n'
+    assert legacy.read_bytes() == original
+
+
+def _install_test_symlink(link, target, monkeypatch):
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Windows without symlink privileges: model the same link predicates
+        # and through-link I/O, leaving replace() pointed at the link entry.
+        link.touch()
+        is_symlink = Path.is_symlink
+        open_path = Path.open
+        monkeypatch.setattr(Path, "is_symlink", lambda path: path == link or is_symlink(path))
+        monkeypatch.setattr(
+            Path,
+            "open",
+            lambda path, *a, **kw: open_path(target if path == link else path, *a, **kw),
+        )
+
+
+@pytest.mark.parametrize("member", ["active", "backup"])
+def test_repair_cleanup_reports_link_without_modifying_either_member(
+    log_path, tmp_path, monkeypatch, member
+):
+    from tokenpak.telemetry import demo
+
+    log_path.parent.mkdir()
+    backup = log_path.with_suffix(".jsonl.1")
+    link, other = (log_path, backup) if member == "active" else (backup, log_path)
+    target = tmp_path / "linked.jsonl"
+    original = b'{"model":"historical"}\n{"is_demo":true}\n'
+    target.write_bytes(original)
+    other.write_bytes(original)
+    _install_test_symlink(link, target, monkeypatch)
+
+    with pytest.raises(OSError, match="symbolic link"):
+        demo.clear_demo_data()
+    assert link.is_symlink()
+    assert target.read_bytes() == other.read_bytes() == original
+
+
+def test_repair_migration_rechecks_source_after_lock(tmp_path, monkeypatch):
+    from tokenpak.cli.commands import home_migrate
+    from tokenpak.telemetry import _proxy_stats
+
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    active = legacy / "compression_events.jsonl"
+    active.write_bytes(b'{"model":"historical"}\n')
+    lock = _proxy_stats._locked_log_family
+
+    def remove_before_lock(path, **kwargs):
+        active.unlink(missing_ok=True)
+        return lock(path, **kwargs)
+
+    monkeypatch.setattr(_proxy_stats, "_locked_log_family", remove_before_lock)
+    canonical = tmp_path / "canonical"
+    items, _ = home_migrate.build(legacy, canonical, apply=True)
+    assert items == []
+    assert not (canonical / active.name).exists()
+
+
+def test_repair_migration_locks_aliased_homes_once(tmp_path, monkeypatch):
+    from tokenpak.cli.commands import home_migrate
+    from tokenpak.telemetry import _proxy_stats
+
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = real / ".." / real.name
+    active = real / "compression_events.jsonl"
+    original = b'{"model":"historical"}\n'
+    active.write_bytes(original)
+    lock = _proxy_stats._locked_log_family
+    calls = []
+
+    def lock_once(path, **kwargs):
+        assert not calls, "duplicate family acquisition would deadlock"
+        calls.append(path)
+        return lock(path, **kwargs)
+
+    monkeypatch.setattr(_proxy_stats, "_locked_log_family", lock_once)
+    items, _ = home_migrate.build(real, alias, apply=True)
+    assert calls == [active]
+    assert [item.action for item in items] == [home_migrate.SKIP_IDENTICAL]
+    assert active.read_bytes() == original
+
+
+def test_repair_migration_keeps_canonical_symlink(tmp_path, monkeypatch):
+    from tokenpak.cli.commands import home_migrate
+
+    legacy = tmp_path / "legacy"
+    canonical = tmp_path / "canonical"
+    for home in (legacy, canonical):
+        home.mkdir()
+    source = legacy / "compression_events.jsonl"
+    source.write_bytes(b'{"model":"legacy"}\n')
+    target = tmp_path / "user-owned.jsonl"
+    original = b'{"model":"canonical"}\n'
+    target.write_bytes(original)
+    link = canonical / source.name
+    _install_test_symlink(link, target, monkeypatch)
+
+    plan, _ = home_migrate.build(legacy, canonical, apply=False)
+    assert not (canonical / (source.name + ".legacy")).exists()
+    items, _ = home_migrate.build(legacy, canonical, apply=True)
+    assert (
+        [item.action for item in plan] == [item.action for item in items] == [home_migrate.CONFLICT]
+    )
+    assert link.is_symlink()
+    assert target.read_bytes() == original
+    assert (canonical / (source.name + ".legacy")).read_bytes() == source.read_bytes()
