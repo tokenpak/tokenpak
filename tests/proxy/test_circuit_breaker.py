@@ -1426,6 +1426,27 @@ class TestCatalogTiers:
         assert warnings == ([] if tier is _NO_TIER else ["Model gpt-source-1: invalid tier"])
 
     @pytest.mark.parametrize(
+        "tier", [_NO_TIER, *_INVALID_TIERS], ids=["missing", *_INVALID_TIER_IDS]
+    )
+    def test_ranking_map_lists_aliases_of_an_unranked_row_only(self, tmp_path, monkeypatch, tier):
+        registry = _catalog_registry(
+            tmp_path,
+            monkeypatch,
+            {
+                # An alias that is also another row's id keeps that row's tier.
+                "gpt-source-1": {"input": 10, "output": 20, "aliases": ["gpt-a", "gpt-valid-1"]},
+                "gpt-valid-1": {"tier": 2, "input": 5, "output": 10, "aliases": ["gpt-b"]},
+            },
+            "gpt-source-1",
+            tier,
+        )
+        ranking = registry.get_ranking_tiers()
+        assert ranking["gpt-a"] is None
+        assert ranking["gpt-valid-1"] == ranking["openai/gpt-valid-1"] == 2
+        assert "gpt-b" not in ranking
+        assert set(ranking) == set(registry.get_all_tiers()) | {"gpt-a"}
+
+    @pytest.mark.parametrize(
         ("tier", "expected"),
         [
             (1, None),
