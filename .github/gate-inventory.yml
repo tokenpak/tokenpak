@@ -16,13 +16,14 @@ files:
   gate-inventory-check.yml: d228cec1c1fc7dddf5e6992e81509fe89a0b11397bf246e5d2ac4200b6330ca6
   identity-language-check.yml: c9d49a997619b707344431e099221b18fd18144de8bb69115ca1422d978757d1
   integration.yml: b4bc89d7486b05fc23ef4ff525f33276c863a90a28daefb6e032d865945ab8ee
+  javascript-dependency-audit.yml: 84250cf97a6cbab07f8e5712cd1a8e5b334e97ed558089c21e7b09bcc8a063b3
   license-check.yml: 005e014738b9aaba93ac6621c352051eb2fe17f9eb927e2e2b4078a8a86a993e
   public-baseline-scan.yml: 4e8cd3f24ebd2b7289053dcbb3250cf5365764eb5cc557893e0dc06a272d27e5
   public-layout-check.yml: 1423f30b12a78b46d7da8763f9a2f04052e95955754a94f3fc75fe151cabe965
   release-rehearsal.yml: b7e43487ba374d0b1197007cae6daa99d2dc48a550563d16b1ee624383141adc
   release.yml: d495e6c751e49fe6d7d24b9d87ede12c03890b241416d92455bb4ff6d76b3807
   repo-hygiene.yml: 2a4bae4a40c2ba946446c4046076061f0c2ee7c343bc30dd93fc77c0ffcdf6fe
-  risk-selected-ci.yml: 842f40c8c87a0a70ee87e3fec5fd6465effede9563e2df704faeb801c7a9d73f
+  risk-selected-ci.yml: f0c19e4f3492566f36a05afc15cdeece3a1f17f43407fe7f5ed1adb94626bb9c
   secret-scan.yml: 27e18d447e55e645f75c990034c3a5d4385249000bf2225112eb49e0755158f8
   trust-conformance.yml: 020200c06172ff51a7bcc42eb3e3b373d2cfecc6c8a7d8ceaaddb1c3ba7489f7
-  windows-launcher-smoke.yml: 0f6f7338112951072da8d402f04c6c7085313403e60f9dd50070b6c36e17091f
+  windows-launcher-smoke.yml: 5622b079efc0707189dff87f205fcd5b5b1d45131789b5ae0c51f60081996c85

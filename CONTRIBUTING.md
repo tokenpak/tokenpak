@@ -66,6 +66,7 @@ tokenpak --version
 | `make test-cov` | Run tests with HTML coverage report |
 | `make lint` | Run ruff linter |
 | `make format` | Auto-fix formatting with ruff |
+| `python scripts/ci_ruff.py` | Run CI’s pinned Ruff formatting and lint checks before pushing. |
 | `make check` | Lint + format check + tests (CI gate) |
 | `make build` | Build wheel and sdist into `dist/` |
 | `make docs` | Build MkDocs site |

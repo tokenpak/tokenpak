@@ -142,7 +142,7 @@ class TestStartup:
 
     def test_startup_preflight_exits_on_bound_port(self, proxy_port):
         """_startup_preflight should call sys.exit(1) if port is already listening."""
-        # Must listen (not just bind) so connect() detects it
+        # Exercise preflight against an active listener with address reuse enabled.
         blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         blocker.bind(("127.0.0.1", proxy_port))
@@ -351,5 +351,4 @@ class TestFailureModes:
         finally:
             blocker.close()
         out = capsys.readouterr().out
-        # Should mention lsof or ss as a diagnostic command
-        assert "lsof" in out or "ss" in out or "stop" in out.lower()
+        assert "set TOKENPAK_PORT to a different port" in out

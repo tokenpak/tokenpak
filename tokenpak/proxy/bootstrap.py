@@ -130,23 +130,6 @@ class Monitor(_BaseMonitor):
             "CREATE INDEX IF NOT EXISTS idx_mutation_audit_ts ON mutation_audit(timestamp)"
         )
         conn.commit()
-        # cache_invalidator_events table (log-only, Phase 2)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS cache_invalidator_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                request_id INTEGER,
-                session_id TEXT,
-                timestamp TEXT NOT NULL,
-                event_type TEXT,
-                before_value TEXT,
-                after_value TEXT
-            )
-        """)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_cie_session ON cache_invalidator_events(session_id)"
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_cie_ts ON cache_invalidator_events(timestamp)")
-        conn.commit()
         conn.close()
 
     # This compatibility shim intentionally preserves the legacy positional ABI.

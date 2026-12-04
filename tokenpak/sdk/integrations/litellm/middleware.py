@@ -1,8 +1,7 @@
 """TokenPakMiddleware for LiteLLM Router.
 
-Drop-in middleware that intercepts LiteLLM ``Router.completion`` and
-``Router.acompletion`` calls, detects TokenPak inputs, compiles them to
-wire-format messages, and then forwards the enriched request to the model.
+Use ``wrap_kwargs()`` to compile TokenPak inputs into messages before calling
+LiteLLM's ``Router.completion`` or ``Router.acompletion``.
 
 Usage::
 
@@ -10,22 +9,32 @@ Usage::
     from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
 
     router = Router(
-        model_list=[{"model_name": "gpt-4", "litellm_params": {...}}],
-        middleware=[TokenPakMiddleware(compaction="balanced", budget=8000)],
+        model_list=[
+            {"model_name": "gpt-4", "litellm_params": {"model": "openai/gpt-4"}},
+        ],
     )
-
-    pack = BlockRegistry(...)
-    response = await router.acompletion(model="gpt-4", tokenpak=pack)
-    print(response.tokenpak_stats)
+    mw = TokenPakMiddleware()
+    pack = {"blocks": [{"ref": "intro", "content": "TokenPak compiles context packs."}]}
+    response = router.completion(
+        **mw.wrap_kwargs(
+            model="gpt-4",
+            tokenpak=pack,
+            messages=[{"role": "user", "content": "Summarize the context."}],
+        )
+    )
 
 Also works as a standalone call wrapper via ``TokenPakMiddleware.wrap_kwargs()``
 for use with plain ``litellm.completion()``::
 
-    from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+    import litellm
 
-    mw = TokenPakMiddleware()
-    patched_kwargs = mw.wrap_kwargs(tokenpak=pack, model="gpt-4")
-    response = litellm.completion(**patched_kwargs)
+    response = litellm.completion(
+        **mw.wrap_kwargs(
+            model="gpt-4",
+            tokenpak=pack,
+            messages=[{"role": "user", "content": "Summarize the context."}],
+        )
+    )
 """
 
 from __future__ import annotations
@@ -42,7 +51,7 @@ from .parser import (
 
 
 class TokenPakMiddleware:
-    """LiteLLM Router middleware that compiles TokenPak packs before sending.
+    """Compile TokenPak packs before sending LiteLLM requests.
 
     Args:
         compaction: Default compaction strategy for all calls.
@@ -50,7 +59,7 @@ class TokenPakMiddleware:
             ``"balanced"`` — heuristic compaction (default)
             ``"aggressive"`` — hard-truncate to fit budget
         budget: Default token budget.  Per-call ``tokenpak_budget=`` overrides this.
-        telemetry: Whether to attach ``tokenpak_stats`` to responses.
+        telemetry: Enable stats when calling the pre- and post-call hooks directly.
     """
 
     def __init__(
@@ -76,11 +85,7 @@ class TokenPakMiddleware:
         data: Dict[str, Any],
         call_type: str,
     ) -> Dict[str, Any]:
-        """Called by LiteLLM Router before forwarding to provider.
-
-        Detects and compiles any TokenPak in ``data``, replacing it with a
-        compiled ``messages`` list.
-        """
+        """Compile any TokenPak in ``data`` and prepare metadata for the success hook."""
         pack, cleaned = parse_tokenpak_request(data)
         if pack is None:
             return cleaned
@@ -147,7 +152,7 @@ class TokenPakMiddleware:
     # ------------------------------------------------------------------
 
     def wrap_kwargs(self, **kwargs: Any) -> Dict[str, Any]:
-        """Pre-process kwargs for ``litellm.completion(**wrapped)``.
+        """Pre-process completion kwargs for LiteLLM or a Router.
 
         Compiles any ``tokenpak=`` kwarg into ``messages``.  Drops
         middleware-internal keys so litellm never sees them.

@@ -527,7 +527,18 @@ class TestProxyHandlerInit:
 
 class TestProxyHandlerHandle:
     def _run(self, coro):
-        return asyncio.get_event_loop().run_until_complete(coro)
+        # Own a private loop. asyncio.get_event_loop() reads the thread's
+        # current loop, which asyncio.run() in an earlier module clears, so
+        # the result depended on module order. The private loop is never set
+        # as current, so the thread's loop state is left as it was found.
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            try:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            finally:
+                loop.close()
 
     def test_missing_tokenpak_returns_400(self):
         handler = ProxyHandler()
