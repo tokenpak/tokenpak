@@ -478,6 +478,7 @@ INVALID_FIELD_CASES = [
     _case("block-number", "tokenpak.blocks[0]", ("tokenpak.blocks.0", 5)),
     _case("block-string", "tokenpak.blocks[0]", ("tokenpak.blocks.0", SENTINEL)),
     _case("block-list", "tokenpak.blocks[0]", ("tokenpak.blocks.0", [SENTINEL])),
+    _case("block-empty-list", "tokenpak.blocks[0]", ("tokenpak.blocks.0", [])),
     _case("second-block-string", "tokenpak.blocks[1]", ("tokenpak.blocks.1", SENTINEL)),
     # block quality
     _case("quality-text", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", SENTINEL)),
@@ -815,6 +816,7 @@ VALID_REQUEST_CASES = [
     _valid("messages-missing", DOCUMENTED, ("messages", DELETE)),
     _valid("messages-null", DOCUMENTED, ("messages", None)),
     _valid("messages-empty", DOCUMENTED, ("messages", [])),
+    _valid("messages-content-empty-parts", DOCUMENTED, ("messages.0.content", [])),
     # Unknown top-level keys are not read. These decode within the JSON
     # decoder's limits: the most digits int() accepts by default, and a
     # nesting depth well inside the depth limit of each supported Python.
