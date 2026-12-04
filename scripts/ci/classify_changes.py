@@ -145,6 +145,7 @@ def _is_docs_claims_surface(path: str) -> bool:
     name = PurePosixPath(lower).name
     return (
         lower.startswith(("docs/", ".changeset/"))
+        or lower == "agents.md"
         or name.startswith(("readme", "changelog", "security", "contributing"))
         or name in {"mkdocs.yml", "license", "notice", "code_of_conduct.md"}
         or lower.startswith("tests/benchmarks/")
