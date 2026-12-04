@@ -51,6 +51,7 @@ def test_official_anthropic_cache_tiers_are_complete_and_distinct(ttl, write):
     [
         (272000, 5, 30, 0.5, 6.25),
         (272001, 10, 45, 1, 12.5),
+        (922000, 10, 45, 1, 12.5),
     ],
 )
 def test_official_openai_threshold_prices_full_tuple(tokens, inp, out, read, write):
@@ -63,6 +64,16 @@ def test_official_openai_threshold_prices_full_tuple(tokens, inp, out, read, wri
         result.band.cache_read_per_mtok,
         result.band.cache_write_per_mtok,
     ) == (inp, out, read, write)
+
+
+def test_openai_quote_rejects_input_above_model_limit():
+    with pytest.raises(PricingQuoteUnavailable, match="no price band matches"):
+        quote(
+            provider="openai",
+            model="gpt-5.6-sol",
+            input_tokens=922001,
+            cache_ttl_seconds=1800,
+        )
 
 
 @pytest.mark.parametrize(
