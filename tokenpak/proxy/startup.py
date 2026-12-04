@@ -46,10 +46,15 @@ def run_startup_checks(port: int) -> Tuple[bool, List[str]]:
     # 1. Port availability                                                 #
     # ------------------------------------------------------------------ #
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", port))
-        sock.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            # Winsock's SO_REUSEADDR can bind over an active reusable listener.
+            option = (
+                socket.SO_EXCLUSIVEADDRUSE
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE")
+                else socket.SO_REUSEADDR
+            )
+            sock.setsockopt(socket.SOL_SOCKET, option, 1)
+            sock.bind(("127.0.0.1", port))
     except OSError as exc:
         msg = (
             f"Port {port} is already in use ({exc}). "

@@ -801,8 +801,30 @@ def run_doctor(
     # === Check 0: home-directory boundary ==========================================
     # Reports the resolved TokenPak home + flags legacy paths that should
     # be migrated. Cheap, side-effect-free, runs before everything else
-    # so the operator sees the boundary state up front.
-    if _paths.is_legacy_active():
+    # so the operator sees the boundary state up front. A recorded incomplete
+    # migration comes first: it is a fact about unresolved data, whichever home
+    # reads currently resolve to.
+    if _paths.is_migration_incomplete():
+        receipt = _paths.read_migration_receipt() or {}
+        when = str(receipt.get("migrated_at_utc", "an earlier run"))
+        left = _paths.migration_unresolved(receipt)
+        listed = receipt.get("unresolved")
+        entries = listed if isinstance(listed, list) else []
+        names = [str(e["path"]) for e in entries if isinstance(e, dict) and e.get("path")]
+        example = f" (for example {', '.join(names[:3])})" if names else ""
+        count = f"{left} unresolved" if left else "items unresolved"
+        _record(
+            "home_boundary",
+            "warn",
+            f"~/{_paths.CANONICAL_DIRNAME}/ boundary    migration incomplete: {count}",
+            detail=(
+                f"The migration on {when} left items unresolved{example}, so "
+                f"{_paths.legacy_home()} may still hold the only copy of some data. Keep it. "
+                "Run `tokenpak home migrate` to see what needs review, resolve each item, then "
+                "run `tokenpak home migrate --apply` again."
+            ),
+        )
+    elif _paths.is_legacy_active():
         _record(
             "home_boundary",
             "warn",
@@ -847,8 +869,7 @@ def run_doctor(
             detail=(
                 f"Both {_paths.canonical_home()} and {_paths.legacy_home()} "
                 "hold TokenPak state, so some processes read one and some the "
-                "other. Run `tokenpak home migrate` to see the merge plan "
-                "(dry run), then `tokenpak home migrate --apply`."
+                "other. Run `tokenpak home migrate` to review the dry-run plan before applying it."
             ),
         )
     elif _paths.has_legacy() and _paths.has_canonical():
@@ -858,9 +879,10 @@ def run_doctor(
             "~/.tpk/ boundary    canonical + legacy both present",
             detail=(
                 f"Both {_paths.canonical_home()} and "
-                f"{_paths.legacy_home()} exist. Canonical wins. "
-                f"Once you've confirmed ~/.tpk/ is working, you can "
-                f"remove the legacy directory manually."
+                f"{_paths.legacy_home()} exist. "
+                "Run `tokenpak home migrate` to see whether the legacy directory "
+                f"holds anything ~/{_paths.CANONICAL_DIRNAME}/ lacks, and keep it until "
+                "a migration has finished with nothing unresolved."
             ),
         )
     else:
@@ -869,6 +891,63 @@ def run_doctor(
             "pass",
             f"~/.tpk/ boundary    {tokenpak_dir}",
         )
+
+    # Name legacy-only settings unless migration already ran and the legacy
+    # file has not changed since (the user may have removed a setting on purpose).
+    if not _paths.is_legacy_active() and not os.environ.get(_paths.ENV_VAR, "").strip():
+        import tempfile
+
+        from tokenpak.cli.commands.home_migrate import MERGE, _Ctx, _process, shadowed_settings
+        from tokenpak.core.config_loader import config_read_path
+
+        legacy = _paths.legacy_home()
+        canonical = _paths.canonical_home()
+        shadowed = shadowed_settings(legacy, canonical)
+        config_name = _paths.CONFIG_CANONICAL
+        if shadowed and (
+            not _paths.is_migrated_home()
+            or config_name in _paths.legacy_written_since_migration(limit=1000)
+        ):
+            names = ", ".join(shadowed[:5]) + (
+                f" and {len(shadowed) - 5} more" if len(shadowed) > 5 else ""
+            )
+            legacy_config = legacy / config_name
+            canonical_config = _paths.config_write_path()
+            effective = config_read_path()
+            if effective == legacy_config:
+                label = "Active legacy settings"
+                detail = f"Settings from {effective} are in effect: {names}."
+            else:
+                label = "Ignored settings" if effective == canonical_config else "Legacy settings"
+                detail = f"Settings are read from {effective}. Legacy-only settings: {names}."
+
+            # Plan only the YAML entry. The full migration may inspect databases
+            # and other unrelated state.
+            advice = "Run `tokenpak home migrate` to review the dry-run plan."
+            try:
+                with tempfile.TemporaryDirectory(prefix="tokenpak-doctor-") as scratch:
+                    ctx = _Ctx(legacy, canonical, False, Path(scratch), "")
+                    _process(legacy_config, canonical_config, config_name, ctx)
+            except OSError as error:
+                advice = f"Could not plan the YAML merge ({error}). {advice}"
+            else:
+                item = next((item for item in ctx.items if item.path == config_name), None)
+                if item and item.action == MERGE:
+                    advice += (
+                        " If the plan confirms the merge, run `tokenpak home migrate --apply`."
+                    )
+                elif item:
+                    advice = (
+                        f"Migration reports: {item.detail}. "
+                        f"Review {legacy_config} and manually carry the settings you want into "
+                        f"{canonical_config}."
+                    )
+            _record(
+                "home_config",
+                "warn",
+                f"{label}    {len(shadowed)} only in {legacy_config}",
+                detail=f"{detail} {advice}",
+            )
 
     # === Check 0b: custom-provider registration truth ===========================
     custom_configured, custom_registered, custom_provider_error = _custom_provider_counts()

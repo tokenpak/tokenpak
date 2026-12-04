@@ -201,6 +201,29 @@ def test_read_history_supports_every_optional_effort_provenance_schema(
         assert out[0].effort == expected_effort
 
 
+def test_read_history_excludes_homogeneous_unsupported_explicit_effort(tmp_path):
+    db = tmp_path / "monitor.db"
+    costs = (5000.0,) * cal.MIN_TURNS
+    control = cal.HistorySession("model-a", "", _HISTORY_END, costs)
+    unsupported = cal.HistorySession("model-b", "", _HISTORY_END, costs)
+    _seed_history_db(db, [control, unsupported])
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute("ALTER TABLE requests ADD COLUMN reasoning_effort_source TEXT")
+        conn.execute("ALTER TABLE requests ADD COLUMN reasoning_effort_raw TEXT")
+        conn.execute(
+            "UPDATE requests SET reasoning_effort_source = 'request_body_unrecognized', "
+            "reasoning_effort_raw = 'future-effort' WHERE session_id = 'hist-1'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    out = cal.read_history(str(db), now=NOW)
+
+    assert [(s.model, s.effort) for s in out] == [("model-a", "unknown")]
+
+
 def test_read_history_excludes_mixed_model_and_effort_sessions_from_every_cell(tmp_path):
     db = tmp_path / "monitor.db"
     _seed_history_db(db, _corpus(4))

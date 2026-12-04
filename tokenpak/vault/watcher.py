@@ -263,7 +263,7 @@ class VaultWatcher:
 
             from tokenpak.compression.processors import get_processor
             from tokenpak.core.registry import BlockRegistry
-            from tokenpak.telemetry.tokens import count_tokens
+            from tokenpak.core.tokens import count_tokens
             from tokenpak.vault.walker import FILE_TYPES
 
             db = self.config.db_path

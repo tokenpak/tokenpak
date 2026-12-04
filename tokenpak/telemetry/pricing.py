@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import re
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -215,14 +216,12 @@ class PricingCatalog:
         return cls(version=version, models=models, updated=updated, aliases=aliases)
 
     def check_staleness(self) -> None:
-        """Log a warning if catalog pricing data is older than _STALENESS_DAYS."""
+        """Warn if catalog pricing data is older than _STALENESS_DAYS UTC calendar days."""
         if not self.updated:
             return
         try:
-            from datetime import date as _date
-
-            updated_date = _date.fromisoformat(self.updated)
-            age_days = (_date.today() - updated_date).days
+            updated_date = date.fromisoformat(self.updated)
+            age_days = (datetime.now(timezone.utc).date() - updated_date).days
             if age_days > _STALENESS_DAYS:
                 logger.warning(
                     "Pricing catalog last updated %s (%d days ago). "

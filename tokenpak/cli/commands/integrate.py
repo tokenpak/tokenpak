@@ -1403,9 +1403,9 @@ def run_integrate(args: argparse.Namespace) -> int:
         if not result.ok:
             return 1
         if tier_engaged and tier is not None:
-            # The base applier already backed up the pre-apply file state;
-            # a second backup here would overwrite that .bak with a
-            # post-apply copy, so the tier write reuses the existing one.
+            # Claude Code backups use unique numeric timestamp suffixes.
+            # Skip a post-apply backup for the tier write so --revert still
+            # selects the original pre-apply snapshot.
             return _apply_tier_and_render(integration.key, tier, backup=False)
         return 0
 

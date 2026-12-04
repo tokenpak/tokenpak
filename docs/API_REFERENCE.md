@@ -4929,77 +4929,85 @@ async def dispatch(self, request: Request, call_next) -> Any
 
 - **Returns:** `Any`
 
-### `tokenpak.agent.proxy.stats.CompressionStats`
+### `tokenpak.proxy.stats.CompressionStats`
 
 **Bases:** object
 
-Thread-safe compression telemetry recorder.
+Thread-safe compression telemetry collector.
 
-Usage::
+```python
+from tokenpak.proxy.stats import CompressionStats
 
- stats = CompressionStats()
- stats.record_compression(
- model="claude-sonnet-4-6",
- input_tokens=4200,
- output_tokens=1800,
- ratio=0.57,
- latency_ms=42,
- status="ok",
- )
- summary = stats.get_stats()
+stats = CompressionStats()
+stats.record_compression(
+    model="claude-sonnet-4-6",
+    tokens_in=4200,
+    tokens_out=1800,
+    ratio=0.57,
+    latency_ms=42,
+    status="ok",
+)
+summary = stats.get_stats()
+```
+
+`record_compression()` and `get_stats()` work in memory only, so a new collector starts with zero counts. The collector writes to disk only through `flush_shutdown_record()`, which the proxy calls once on graceful shutdown with a record whose `event` is `"shutdown"`.
+
+**Reading the log from disk.** `CompressionStats` has no method that reads the log back; `read_events()` and `stats_from_file()` no longer exist. Read the JSONL file at `log_path` instead, one JSON object per line:
+
+```python
+import json
+
+from tokenpak.proxy.stats import CompressionStats
+
+log_path = CompressionStats().log_path
+records = []
+if log_path.exists():
+    with log_path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                continue  # skip a partial, malformed or undecodable line
+shutdowns = [r for r in records if isinstance(r, dict) and r.get("event") == "shutdown"]
+```
+
+Other records, such as demo data, share the file, so check a record's fields before using it. Each rotation keeps one `.jsonl.1` backup and replaces the previous one; see `flush_shutdown_record()`.
 
 #### `__init__`
 
 ```python
-def __init__(self, log_path: Optional[str] = None, start_time: Optional[float] = None) -> Any
+def __init__(self, log_path: str | Path | None = None) -> None
 ```
 
-- **Returns:** `Any`
+- **Returns:** `None`
+- **Description:** Create a collector. `log_path`, also available as the `log_path` attribute (a `Path`), is the JSONL file that `flush_shutdown_record()` appends to. When it is omitted, the collector resolves the path when it is created: the first existing `compression_events.jsonl` in `TOKENPAK_HOME`, `~/.tpk` or `~/.tokenpak`, checked in that order, or else a new file in the home where TokenPak writes new state.
 
 #### `record_compression`
 
 ```python
-def record_compression(self, model: str, input_tokens: int, output_tokens: int, ratio: float, latency_ms: int, status: str = 'ok') -> Dict[str, Any]
+def record_compression(self, model: str, tokens_in: int, tokens_out: int, ratio: float, latency_ms: int, status: str = 'ok') -> dict[str, object]
 ```
 
-- **Returns:** `Dict[str, Any]`
-- **Description:** Record one compression event.
+- **Returns:** `dict[str, object]`
+- **Description:** Record one compression event in memory and return it as a dict keyed by the argument names. A `status` other than `"ok"` counts as an error.
 
 #### `get_stats`
 
 ```python
-def get_stats(self) -> Dict[str, Any]
+def get_stats(self) -> dict[str, object]
 ```
 
-- **Returns:** `Dict[str, Any]`
-- **Description:** Return aggregated stats over the rolling window (last 100 requests).
-
-#### `read_events`
-
-```python
-def read_events(self, limit: int = ROLLING_WINDOW) -> List[Dict[str, Any]]
-```
-
-- **Returns:** `List[Dict[str, Any]]`
-- **Description:** Read the last *limit* events from the JSONL log file on disk.
-
-#### `stats_from_file`
-
-```python
-def stats_from_file(self, limit: int = ROLLING_WINDOW) -> Dict[str, Any]
-```
-
-- **Returns:** `Dict[str, Any]`
-- **Description:** Compute stats entirely from the on-disk JSONL (no in-memory state).
+- **Returns:** `dict[str, object]`
+- **Description:** Return `requests_total` and `requests_errors` for every event this collector has recorded, and `avg_ratio` and `avg_latency_ms` over the last 1,000 events (`ROLLING_WINDOW`).
 
 #### `flush_shutdown_record`
 
 ```python
-def flush_shutdown_record(self, record: Dict[str, Any]) -> None
+def flush_shutdown_record(self, record: Mapping[str, object]) -> bool
 ```
 
-- **Returns:** `None`
-- **Description:** Append a ``event: shutdown`` record to the telemetry JSONL file.
+- **Returns:** `bool`
+- **Description:** Append `record` to `log_path` as one JSON line, then flush and sync it to disk. If the file is already 10 MB (`MAX_LOG_BYTES`) or larger, it is first renamed to a single backup whose last suffix is replaced by `.jsonl.1` (`compression_events.jsonl.1` for the default log), replacing any earlier backup. Values that are not JSON types are written with `str()`. Returns `True` when the record is written. If the write fails, it prints a warning to stderr and returns `False` instead of raising.
 
 ### `tokenpak.agent.proxy.stats_api.StatsAPI`
 
@@ -8605,19 +8613,100 @@ def wait_time(self, attempt: int, *, retry_after: float | None = None) -> float
 - **Returns:** `float`
 - **Description:** Return the number of seconds to wait before the next attempt.
 
-### `tokenpak.integrations.litellm.middleware.TokenPakMiddleware`
+### `tokenpak.sdk.integrations.litellm.middleware.TokenPakMiddleware`
 
 **Bases:** object
 
-LiteLLM Router middleware that compiles TokenPak packs before sending.
+Compile TokenPak packs before sending LiteLLM requests.
+
+Import it from the package:
+
+```python
+from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+```
 
 Args:
- compaction: Default compaction strategy for all calls.
+ compaction: Compaction strategy, checked when the middleware is created.
  ``"none"`` — no compaction (raw blocks concatenated)
  ``"balanced"`` — heuristic compaction (default)
  ``"aggressive"`` — hard-truncate to fit budget
- budget: Default token budget. Per-call ``tokenpak_budget=`` overrides this.
- telemetry: Whether to attach ``tokenpak_stats`` to responses.
+ budget: Token budget stored on the middleware.
+ telemetry: Enable stats when calling the pre- and post-call hooks directly.
+
+`wrap_kwargs()` and `pre_call_hook()` take the strategy from the per-call
+`tokenpak_compaction=` argument and use `"balanced"` when it is missing or
+invalid. They take the budget from `tokenpak_budget=`, then `max_tokens=`, then
+8000. The constructor's `compaction` and `budget` values are not applied to
+calls, so pass the per-call arguments to change them.
+
+**Preparing LiteLLM Router requests.** `Router` has no middleware argument, so
+it does not run these hooks. Prepare each request with `wrap_kwargs()` and pass
+the result to `Router.completion()` or `Router.acompletion()`:
+
+```python
+from litellm import Router
+from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+
+router = Router(
+    model_list=[
+        {"model_name": "gpt-4", "litellm_params": {"model": "openai/gpt-4"}},
+    ],
+)
+mw = TokenPakMiddleware()
+pack = {"blocks": [{"ref": "intro", "content": "TokenPak compiles context packs."}]}
+response = router.completion(
+    **mw.wrap_kwargs(
+        model="gpt-4",
+        tokenpak=pack,
+        messages=[{"role": "user", "content": "Summarize the context."}],
+    )
+)
+```
+
+When the request contains a pack, the compiled pack becomes the first `system`
+message and replaces any existing `system` message, and `wrap_kwargs()` removes
+`tokenpak_budget`, `tokenpak_compaction` and other TokenPak-only keys.
+`wrap_kwargs()` does not attach `tokenpak_stats` to the response.
+
+**Calling the hooks directly.** Use `pre_call_hook()` and
+`post_call_success_hook()` when your own code runs the request. The hooks do
+not use `user_api_key_dict`, `cache` or `call_type`. When `telemetry=True` and
+the request contains a pack, `pre_call_hook()` adds a `_tokenpak_meta` entry to
+the dict it returns, with `compile_ms`, `budget`, `compaction` and
+`system_tokens`. Pass that same dict to `post_call_success_hook()` as `data`.
+The hook removes `_tokenpak_meta` from `data` and sets `response.tokenpak_stats`
+to those values plus `prompt_tokens` from `response.usage`. It adds
+`savings_pct` when both token counts are non-zero, then returns the same
+response. If the response does not accept new attributes, it is returned
+without stats. With `telemetry=False`, or when the request has no pack, no
+metadata is added and the response is returned unchanged.
+
+`pre_call_hook()` leaves `_tokenpak_meta`, `tokenpak_budget` and
+`tokenpak_compaction` in its result, so remove them from the arguments you send
+to LiteLLM:
+
+```python
+import litellm
+from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+
+mw = TokenPakMiddleware()
+pack = {"blocks": [{"ref": "intro", "content": "TokenPak compiles context packs."}]}
+data = mw.pre_call_hook(
+    None,
+    None,
+    {
+        "model": "gpt-4",
+        "tokenpak": pack,
+        "messages": [{"role": "user", "content": "Summarize the context."}],
+    },
+    "completion",
+)
+internal_keys = ("_tokenpak_meta", "tokenpak_budget", "tokenpak_compaction")
+request = {key: value for key, value in data.items() if key not in internal_keys}
+response = litellm.completion(**request)
+response = mw.post_call_success_hook(data, None, response)
+print(response.tokenpak_stats)
+```
 
 #### `__init__`
 
@@ -8626,6 +8715,7 @@ def __init__(self, compaction: str = 'balanced', budget: int = 8000, telemetry: 
 ```
 
 - **Returns:** `None`
+- **Raises:** `ValueError` if `compaction` is not `"none"`, `"balanced"` or `"aggressive"`.
 
 #### `pre_call_hook`
 
@@ -8634,7 +8724,7 @@ def pre_call_hook(self, user_api_key_dict: Any, cache: Any, data: Dict[str, Any]
 ```
 
 - **Returns:** `Dict[str, Any]`
-- **Description:** Called by LiteLLM Router before forwarding to provider.
+- **Description:** Compile any TokenPak in ``data`` and prepare metadata for the success hook.
 
 #### `post_call_success_hook`
 
@@ -8652,19 +8742,25 @@ def wrap_kwargs(self, **kwargs: Any) -> Dict[str, Any]
 ```
 
 - **Returns:** `Dict[str, Any]`
-- **Description:** Pre-process kwargs for ``litellm.completion(**wrapped)``.
+- **Description:** Pre-process completion kwargs for LiteLLM or a Router.
 
-### `tokenpak.integrations.litellm.proxy.ProxyHandler`
+### `tokenpak.sdk.integrations.litellm.proxy.ProxyHandler`
 
 **Bases:** object
 
-ASGI-compatible handler for the ``/tokenpak`` proxy endpoint.
+Request handler for a ``/tokenpak`` proxy endpoint.
+
+Import it from the package:
+
+```python
+from tokenpak.sdk.integrations.litellm import ProxyHandler
+```
 
 Args:
  default_model: Fallback model if request doesn't specify one.
  budget: Default token budget.
  compaction: Default compaction strategy.
- litellm_kwargs: Extra kwargs forwarded to every ``litellm.completion`` call.
+ litellm_kwargs: Extra kwargs forwarded to every ``litellm.acompletion`` call.
 
 #### `__init__`
 
@@ -8681,7 +8777,7 @@ async def handle(self, request: Any) -> Any
 ```
 
 - **Returns:** `Any`
-- **Description:** Starlette-compatible request handler.
+- **Description:** Accepts a Starlette request or a plain dict body, compiles its `tokenpak` field and calls `litellm.acompletion()`. Returns the LiteLLM response with `tokenpak_stats` attached, or an error dict of the form `{"error": {"status": ..., "message": ...}}`. It does not return a Starlette `Response`, so wrap the result before returning it from a route.
 
 ### `tokenpak.intelligence.ab_optimizer.ABOptimizerStore`
 

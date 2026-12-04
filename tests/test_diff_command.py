@@ -3,28 +3,9 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock, patch
+from argparse import Namespace
 
 import pytest
-
-# Pro-tier speculative-contract skip reason (grep-able)
-# ─────────────────────────────────────────────
-# Tests below patch `tokenpak.infrastructure.license_activation.is_pro`
-# — that path never existed in OSS:
-#   - `git log -S 'def is_pro' -- tokenpak/`         → 0 hits
-#   - `find tokenpak -path '*/infrastructure/*'`     → 0 results
-# Pro-tier license activation lives in the closed-source `tokenpak-paid`
-# daemon; OSS doesn't carry an `is_pro` symbol. Speculative
-# contract — same pattern as the skips in #134 (same patch
-# path), #131 (`CacheManager.get_stats`), and #116 (the
-# `/ready` endpoint).
-SKIP_PRO_TIER_INFRASTRUCTURE_NOT_IN_OSS = (
-    "Test patches `tokenpak.infrastructure.license_activation.is_pro` "
-    "— that path never existed in OSS (Pro-tier license activation "
-    "lives in the closed-source Pro daemon). Speculative "
-    "contract; same pattern as the other never-existed-surface skips."
-)
-
 
 from tokenpak.cli.commands.diff import (
     ContextDiff,
@@ -36,6 +17,16 @@ from tokenpak.cli.commands.diff import (
     print_diff,
     run_diff_cmd,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolated_oss_home(tmp_path, monkeypatch):
+    """Keep command state and license discovery inside a disposable home."""
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TOKENPAK_HOME"):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key in ("TOKENPAK_DB", "TOKENPAK_MONITOR_DB", "TOKENPAK_LICENSE_FILE"):
+        monkeypatch.delenv(key, raising=False)
+
 
 # ---------------------------------------------------------------------------
 # DiffBlock
@@ -280,39 +271,26 @@ def test_print_diff_json_output(capsys):
 
 
 # ---------------------------------------------------------------------------
-# Pro gating
+# OSS trace availability
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_PRO_TIER_INFRASTRUCTURE_NOT_IN_OSS)
-def test_diff_gated_non_pro(capsys):
-    """Non-Pro license should print an upgrade prompt and exit."""
-    import pytest
-
-    with patch("tokenpak.infrastructure.license_activation.is_pro", return_value=False):
-        args = MagicMock()
-        args.verbose = False
-        args.raw = False
-        args.since = None
-        with pytest.raises(SystemExit) as exc_info:
-            run_diff_cmd(args)
-        assert exc_info.value.code == 1
-    captured = capsys.readouterr()
-    assert "Pro" in captured.out or "license" in captured.out.lower()
+def test_diff_without_license_reports_unavailable(capsys):
+    status = run_diff_cmd(Namespace(verbose=False, raw=False, json=False, since=None))
+    out = capsys.readouterr().out
+    assert status == 1
+    assert "Unavailable" in out
+    assert "per-request context traces are not recorded in this build" in out
+    assert "No context changes" not in out
 
 
-@pytest.mark.skip(reason=SKIP_PRO_TIER_INFRASTRUCTURE_NOT_IN_OSS)
-def test_diff_empty_when_no_trace(capsys):
-    """No trace in DB → clean empty diff output."""
-    with (
-        patch("tokenpak.infrastructure.license_activation.is_pro", return_value=True),
-        patch("tokenpak.cli.commands.diff._get_recent_trace", return_value=None),
-    ):
-        args = MagicMock()
-        args.verbose = False
-        args.raw = False
-        args.json = False
-        args.since = None
-        run_diff_cmd(args)
-    captured = capsys.readouterr()
-    assert "No context changes" in captured.out
+@pytest.mark.parametrize("flag", ["json", "raw"])
+def test_diff_without_trace_json_is_unavailable(capsys, flag):
+    status = run_diff_cmd(Namespace(**{flag: True, "since": "2026-01-01"}))
+    data = json.loads(capsys.readouterr().out)
+    assert status == 1
+    assert data == {
+        "state": "unavailable",
+        "reason": "per-request context traces are not recorded in this build",
+        "diff": None,
+    }

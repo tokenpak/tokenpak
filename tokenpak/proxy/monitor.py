@@ -831,6 +831,21 @@ class Monitor:
         # unexpected programming or schema error to a warning would commit a
         # partially initialized database and defer the failure to later writes.
         _ccg02_ensure_schema(conn)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS cache_invalidator_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id INTEGER,
+                session_id TEXT,
+                timestamp TEXT NOT NULL,
+                event_type TEXT,
+                before_value TEXT,
+                after_value TEXT
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cie_session ON cache_invalidator_events(session_id)"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_cie_ts ON cache_invalidator_events(timestamp)")
         conn.commit()
 
         # Run migrations to bring DB schema up to current version
