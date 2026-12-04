@@ -14,6 +14,7 @@ import math
 import os
 import socket
 import sys
+from fractions import Fraction
 from importlib import import_module
 from importlib.util import find_spec
 from types import SimpleNamespace
@@ -230,8 +231,14 @@ def _post(handler, body=None, raw=None):
 def no_network(monkeypatch):
     """Refuse socket connections; fail the test if one was attempted."""
     attempts = []
+    connect = socket.socket.connect
 
     def refuse(sock, address, *args):
+        # Windows implements asyncio's internal wake-up socketpair in Python.
+        if sys.platform == "win32" and sys._getframe(1).f_code is getattr(
+            socket.socketpair, "__code__", None
+        ):
+            return connect(sock, address)
         attempts.append(address)
         raise OSError("network access is disabled in this test")
 
@@ -470,7 +477,7 @@ INVALID_FIELD_CASES = [
         ("tokenpak_compaction", "none"),
         ("tokenpak.blocks", _blocks(10**308, 10**308, 0.5)),
     ),
-    # Blocks without a count add nothing, on either side of the total.
+    # Estimated counts contribute to the cumulative limit.
     _case(
         "tokens-total-around-missing",
         "tokenpak.blocks[3].tokens",
@@ -686,8 +693,8 @@ VALID_REQUEST_CASES = [
     _valid("tokens-null", DOCUMENTED, ("tokenpak.blocks.0.tokens", None)),
     _valid("tokens-zero", DOCUMENTED, ("tokenpak.blocks.0.tokens", 0)),
     _valid("tokens-fraction", DOCUMENTED, ("tokenpak.blocks.0.tokens", 2.5)),
-    _valid("tokens-largest-whole", DOCUMENTED, ("tokenpak.blocks.0.tokens", LARGEST_INT)),
-    _valid("tokens-largest-float", DOCUMENTED, ("tokenpak.blocks.0.tokens", LARGEST_FLOAT)),
+    _valid("tokens-largest-whole", DOCUMENTED, ("tokenpak.blocks", _blocks(LARGEST_INT))),
+    _valid("tokens-largest-float", DOCUMENTED, ("tokenpak.blocks", _blocks(LARGEST_FLOAT))),
     _valid(
         "tokens-total-at-largest-float",
         DOCUMENTED,
@@ -695,15 +702,15 @@ VALID_REQUEST_CASES = [
         ("tokenpak.blocks.1.tokens", LARGEST_FLOAT / 2),
     ),
     _valid(
-        "tokens-whole-total-at-largest-then-fraction",
+        "tokens-fraction-total-at-largest",
         {**DOCUMENTED, "compaction": "none"},
         ("tokenpak_compaction", "none"),
-        ("tokenpak.blocks", _blocks(10**308, LARGEST_INT - 10**308, 0.5)),
+        ("tokenpak.blocks", _blocks(10**308, LARGEST_INT - 10**308 - 1, 0.5, 0.5)),
     ),
     _valid(
         "tokens-total-at-largest-around-missing",
         DOCUMENTED,
-        ("tokenpak.blocks", _blocks(DELETE, 10**308, None, LARGEST_INT - 10**308, 0, DELETE)),
+        ("tokenpak.blocks", _blocks(DELETE, 10**308, None, LARGEST_INT - 10**308 - 16, 0, DELETE)),
     ),
     _valid("quality-missing", DOCUMENTED, ("tokenpak.blocks.0.quality", DELETE)),
     _valid("quality-int", DOCUMENTED, ("tokenpak.blocks.0.quality", 1)),
@@ -1358,7 +1365,7 @@ class TestBudgetArithmeticNearLimits:
         body = _request(
             ("tokenpak_budget", LARGEST_INT),
             ("tokenpak_compaction", "aggressive"),
-            ("tokenpak.blocks", _blocks(LARGEST_FLOAT / 2, DELETE, LARGEST_FLOAT / 2)),
+            ("tokenpak.blocks", _blocks(LARGEST_FLOAT / 2, DELETE, LARGEST_INT // 2 - 4)),
         )
         status, payload = _post(_handler(), body)
 
@@ -1403,6 +1410,294 @@ def _block_subclass_instance():
         pass
 
     return _block("Synthetic subclass block content.", block_type=LabeledBlock)
+
+
+@pytest.fixture
+def fake_provider_calls(monkeypatch):
+    calls = []
+
+    async def completion(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace()
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(acompletion=completion))
+    return calls
+
+
+@pytest.mark.parametrize("field", ["tokenpak_budget", "tokenpak.policies.budget"])
+def test_repro_exact_fraction_budget(field, fake_provider_calls):
+    budget = Fraction(2**60 + 1, 2**60)
+    assert float(budget) == 1
+    result = _call_in_process(_handler(), _request((field, budget)))
+
+    assert fake_provider_calls == []
+    assert result["error"]["status"] == 400
+    assert f"Invalid field '{field}': expected " in result["error"]["message"]
+
+
+@pytest.mark.filterwarnings("error:overflow encountered:RuntimeWarning")
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("field", ["tokenpak_budget", "tokenpak.policies.budget", "budget"])
+@pytest.mark.parametrize("value", [80, 1.5, -1, math.inf, -math.inf, math.nan])
+def test_numpy_proxy_budget(dtype, field, value, fake_provider_calls):
+    numpy = pytest.importorskip("numpy", minversion="2.0")
+    budget = getattr(numpy, dtype)(value)
+    if field == "budget":
+        handler = _handler(budget=budget)
+        body = _request(("tokenpak.policies.budget", DELETE))
+    else:
+        handler = _handler()
+        body = _request((field, budget))
+
+    result = _call_in_process(handler, body)
+
+    if value == 80:
+        assert len(fake_provider_calls) == 1
+        assert fake_provider_calls[0]["messages"][0]["content"].splitlines()[1] == (
+            "BUDGET: {max:80, used:13}"
+        )
+    else:
+        assert result["error"]["status"] == 400
+        assert f"Invalid field '{field}': expected " in result["error"]["message"]
+        assert fake_provider_calls == []
+
+
+@pytest.mark.filterwarnings("error:overflow encountered:RuntimeWarning")
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("source", ["list", "registry", "raw"])
+@pytest.mark.parametrize("value", [60000.0, 8.5, math.inf, math.nan, -1])
+def test_numpy_proxy_block_token_count(dtype, source, value, fake_provider_calls):
+    numpy = pytest.importorskip("numpy", minversion="2.0")
+    count = getattr(numpy, dtype)(value)
+    if source == "raw":
+        body = _request(("tokenpak.blocks", _blocks(count, count)))
+        field = "tokenpak.blocks[0].tokens"
+    else:
+        block = _block()
+        block.compressed_tokens = count
+        blocks = [block, block]
+        pack = blocks if source == "list" else _Registry(blocks)
+        body = _request(("tokenpak", pack))
+        field = "tokenpak[0].compressed_tokens"
+    body["tokenpak_budget"] = LARGEST_INT
+
+    result = _call_in_process(_handler(), body)
+
+    if value in (60000.0, 8.5):
+        assert len(fake_provider_calls) == 1
+        wire = fake_provider_calls[0]["messages"][0]["content"]
+        assert wire.splitlines()[1] == f"BUDGET: {{max:{LARGEST_INT}, used:{2 * int(value)}}}"
+        assert wire.count(f"[TOKENS: {int(value)}]") == 2
+    else:
+        assert result["error"]["status"] == 400
+        assert f"Invalid field '{field}': expected " in result["error"]["message"]
+        assert fake_provider_calls == []
+
+
+def test_repro_malformed_block(fake_provider_calls):
+    block = _block()
+    block.compressed_tokens = "five"
+    result = _call_in_process(_handler(), _request(("tokenpak", [block])))
+
+    assert fake_provider_calls == []
+    assert result["error"]["status"] == 400
+    assert "Invalid field 'tokenpak[0].compressed_tokens': expected " in result["error"]["message"]
+
+
+@pytest.mark.parametrize("mode", ["generated", "explicit", "dropped"])
+@pytest.mark.parametrize("field", ["content", "ref", "path", "type", "slice_id"])
+@pytest.mark.parametrize("value", ["\ud800", [], {}, object(), False, 1.5, math.inf])
+def test_raw_block_text_is_validated_before_compaction(field, value, mode, fake_provider_calls):
+    block = {"content": "Synthetic", "tokens": 1}
+    if mode == "explicit":
+        block["slice_id"] = "given"
+    block[field] = value
+    body = _request(("tokenpak", {"blocks": [block]}))
+    body["tokenpak_budget"] = "0" if mode == "dropped" else "100"
+    body["tokenpak_compaction"] = "aggressive" if mode == "dropped" else "none"
+    result = _call_in_process(_handler(), body)
+    assert result["error"]["status"] == 400
+    assert f"Invalid field 'tokenpak.blocks[0].{field}': expected " in result["error"]["message"]
+    assert fake_provider_calls == []
+
+
+@pytest.mark.parametrize("slice_id", [None, "", "provided"])
+@pytest.mark.parametrize("use_legacy_path", [False, True])
+def test_raw_effective_ref_is_preserved(slice_id, use_legacy_path, fake_provider_calls):
+    reference = {"path": "有效"} if use_legacy_path else {"ref": "有效", "path": "\ud800"}
+    block = {**reference, "type": "custom", "slice_id": slice_id}
+    _call_in_process(_handler(), _request(("tokenpak", {"blocks": [block]})))
+    wire = fake_provider_calls[0]["messages"][0]["content"]
+    assert "[REF: 有效] [TYPE: custom]" in wire
+    assert f"[SLICE: {slice_id or 's_'}" in wire
+
+
+def test_raw_tokens_metadata_is_unused(fake_provider_calls):
+    class UnusedMetadata:
+        def __bool__(self):
+            raise AssertionError("raw_tokens is not the effective count")
+
+    block = {"content": "abcd", "raw_tokens": UnusedMetadata()}
+    _call_in_process(_handler(), _request(("tokenpak", {"blocks": [block]})))
+    wire = fake_provider_calls[0]["messages"][0]["content"]
+    assert "[TOKENS: 1]" in wire
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other", [1, 0.5, Fraction(1, 3), DELETE, None, 0])
+@pytest.mark.parametrize("largest", [LARGEST_FLOAT, LARGEST_INT])
+def test_raw_effective_total_is_exact(largest, other, reverse, fake_provider_calls):
+    counts = [largest, other]
+    if reverse:
+        counts.reverse()
+    blocks = [{"content": "", **({"tokens": n} if n is not DELETE else {})} for n in counts]
+    body = _request(("tokenpak", {"blocks": blocks}), ("tokenpak_compaction", "none"))
+    result = _call_in_process(_handler(), body)
+    assert result["error"]["status"] == 400
+    assert "Invalid field 'tokenpak.blocks[1].tokens': expected " in result["error"]["message"]
+    assert "add up to at most" in result["error"]["message"]
+    assert fake_provider_calls == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other", [1, DELETE, None, 0])
+def test_raw_effective_total_accepts_inclusive_endpoint(other, reverse, fake_provider_calls):
+    counts = [LARGEST_INT - 1, other]
+    if reverse:
+        counts.reverse()
+    blocks = [{"content": "", **({"tokens": n} if n is not DELETE else {})} for n in counts]
+    body = _request(("tokenpak", {"blocks": blocks}), ("tokenpak_compaction", "none"))
+    _call_in_process(_handler(), body)
+    wire = fake_provider_calls[0]["messages"][0]["content"]
+    assert f"used:{LARGEST_INT}}}" in wire
+
+
+@pytest.mark.parametrize(
+    "budget",
+    [
+        False,
+        True,
+        None,
+        "",
+        -1,
+        1.5,
+        Fraction(2**60 + 1, 2**60),
+        math.nan,
+        math.inf,
+        -math.inf,
+        LARGEST_INT + 1,
+        str(LARGEST_INT + 1),
+        10**400,
+        [],
+        {},
+        object(),
+        "1.0",
+    ],
+)
+def test_invalid_configured_budget_returns_400(budget, fake_provider_calls):
+    handler = _handler(budget=budget)
+    body = _request(("tokenpak.policies.budget", DELETE))
+    result = _call_in_process(handler, body)
+    assert result["error"]["status"] == 400
+    assert "Invalid field 'budget': expected " in result["error"]["message"]
+    assert fake_provider_calls == []
+
+
+@pytest.mark.parametrize(
+    ("explicit", "policy", "configured", "effective"),
+    [
+        (0, "0", 50, 0),
+        ("0", LARGEST_INT, 50, 0),
+        (None, "", 0, 0),
+        ("", None, LARGEST_INT, LARGEST_INT),
+        (Fraction(LARGEST_INT), 0, 50, LARGEST_INT),
+        (0, Fraction(LARGEST_INT), 50, LARGEST_INT),
+        (Fraction(2**53 + 1), 0, 50, 2**53 + 1),
+        (0, 0, Fraction(2**53 + 1), 2**53 + 1),
+        (25, 0, None, 25),
+    ],
+)
+def test_exact_budget_endpoints_and_fallback(
+    explicit, policy, configured, effective, fake_provider_calls
+):
+    body = _request(("tokenpak_budget", explicit), ("tokenpak.policies.budget", policy))
+    _call_in_process(_handler(budget=configured), body)
+    assert len(fake_provider_calls) == 1
+    assert (
+        fake_provider_calls[0]["messages"][0]["content"]
+        .splitlines()[1]
+        .startswith(f"BUDGET: {{max:{effective},")
+    )
+
+
+@pytest.mark.parametrize("source", [list, lambda blocks: _Registry(blocks)])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("compressed_content", []),
+        ("compressed_content", False),
+        ("compressed_content", object()),
+        ("compressed_content", "\ud800"),
+        ("content", None),
+        ("content", []),
+        ("content", 0),
+        ("content", "\ud800"),
+        ("compressed_tokens", []),
+        ("compressed_tokens", object()),
+        ("compressed_tokens", "5"),
+        ("compressed_tokens", False),
+        ("compressed_tokens", -1),
+        ("compressed_tokens", math.nan),
+        ("compressed_tokens", math.inf),
+        ("compressed_tokens", 10**400),
+        ("quality_score", []),
+        ("quality_score", None),
+        ("quality_score", object()),
+        ("quality_score", True),
+        ("quality_score", "0.9"),
+        ("quality_score", math.nan),
+        ("quality_score", math.inf),
+        ("quality_score", 10**400),
+        ("path", []),
+        ("path", None),
+        ("path", object()),
+        ("path", "\ud800"),
+        ("file_type", []),
+        ("file_type", None),
+        ("file_type", object()),
+        ("file_type", "\ud800"),
+        ("slice_id", []),
+        ("slice_id", False),
+        ("slice_id", object()),
+        ("slice_id", "\ud800"),
+    ],
+)
+def test_malformed_block_fields_stop_forwarding(source, field, value, fake_provider_calls):
+    block = _block()
+    setattr(block, field, value)
+    # Aggressive compaction would stop at the first block with this budget.
+    body = _request(
+        ("tokenpak", source([_block(), block])),
+        ("tokenpak_budget", "0"),
+        ("tokenpak_compaction", "aggressive"),
+    )
+    result = _call_in_process(_handler(), body)
+    assert result["error"]["status"] == 400
+    assert f"Invalid field 'tokenpak[1].{field}': expected " in result["error"]["message"]
+    assert fake_provider_calls == []
+
+
+@pytest.mark.parametrize("entries", [None, 1, "", b"", bytearray(), {}, [], [object()]])
+def test_registry_results_are_validated(entries, fake_provider_calls):
+    registry = SimpleNamespace(list_blocks=lambda: entries)
+    result = _call_in_process(_handler(), _request(("tokenpak", registry)))
+    if isinstance(entries, list) and not entries:
+        assert len(fake_provider_calls) == 1
+        return
+    assert result["error"]["status"] == 400
+    field = "tokenpak[0]" if isinstance(entries, list) else "tokenpak"
+    assert f"Invalid field '{field}': expected " in result["error"]["message"]
+    assert fake_provider_calls == []
 
 
 class _Registry:
@@ -1635,8 +1930,7 @@ class TestBlockRegistryPacks:
                 "messages": [{"role": "user", "content": "Go."}],
             },
         )
-        # The middleware reads its budget from the call (its parser falls
-        # back to 8000, not to the middleware's own budget).
+        # An explicit middleware budget matches the proxy configuration.
         middleware = TokenPakMiddleware(compaction=HANDLER_COMPACTION)
         options = {"tokenpak_budget": HANDLER_BUDGET, "tokenpak_compaction": HANDLER_COMPACTION}
         wrapped = middleware.wrap_kwargs(

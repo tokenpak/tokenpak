@@ -44,6 +44,7 @@ from typing import Any, Dict
 
 from .formatter import compile_pack
 from .parser import (
+    _exact_budget,
     extract_budget_from_kwargs,
     extract_compaction_from_kwargs,
     parse_tokenpak_request,
@@ -58,7 +59,10 @@ class TokenPakMiddleware:
             ``"none"`` — no compaction (raw blocks concatenated)
             ``"balanced"`` — heuristic compaction (default)
             ``"aggressive"`` — hard-truncate to fit budget
-        budget: Default token budget.  Per-call ``tokenpak_budget=`` overrides this.
+        budget: Configured token budget used when the parser returns zero
+            from integer text. The parser otherwise checks ``tokenpak_budget``,
+            then ``max_tokens``, then 8000. Budgets use the exact range and
+            types documented by the LiteLLM proxy.
         telemetry: Enable stats when calling the pre- and post-call hooks directly.
     """
 
@@ -90,7 +94,7 @@ class TokenPakMiddleware:
         if pack is None:
             return cleaned
 
-        budget = extract_budget_from_kwargs(cleaned) or self.budget
+        budget = self._resolve_budget(cleaned)
         compaction = extract_compaction_from_kwargs(cleaned) or self.compaction
 
         existing = cleaned.get("messages", [])
@@ -169,7 +173,7 @@ class TokenPakMiddleware:
         if pack is None:
             return cleaned
 
-        budget = extract_budget_from_kwargs(cleaned) or self.budget
+        budget = self._resolve_budget(cleaned)
         compaction = extract_compaction_from_kwargs(cleaned) or self.compaction
         existing = cleaned.pop("messages", [])
 
@@ -185,3 +189,7 @@ class TokenPakMiddleware:
             cleaned.pop(key, None)
 
         return cleaned
+
+    def _resolve_budget(self, kwargs: Dict[str, Any]) -> int:
+        budget = extract_budget_from_kwargs(kwargs)
+        return budget or _exact_budget(self.budget, "budget")
