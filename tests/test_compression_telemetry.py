@@ -3,6 +3,7 @@
 import json
 import multiprocessing
 import os
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -331,7 +332,9 @@ def _migrate_compression_log_in_child(started, finished):
     finished.set()
 
 
-@pytest.mark.parametrize("case", ["copy-vs-shutdown", "append-vs-cleanup", "source-rotation"])
+@pytest.mark.parametrize(
+    "case", ["copy-vs-shutdown", "append-vs-cleanup", "linked-append-vs-cleanup", "source-rotation"]
+)
 def test_migration_serializes_log_mutations(tmp_path, monkeypatch, case):
     from tokenpak import _paths
     from tokenpak.cli.commands import home_migrate
@@ -348,7 +351,22 @@ def test_migration_serializes_log_mutations(tmp_path, monkeypatch, case):
     migrated = b'{"model":"legacy","input_tokens":100,"output_tokens":50}'
     historical = b'{"model":"canonical","input_tokens":100,"output_tokens":50}\r\n'
     backup = active.with_suffix(".jsonl.1")
-    legacy.write_bytes(migrated)
+    legacy_target, active_target, backup_target = legacy, active, backup
+    links = {}
+    if case == "linked-append-vs-cleanup":
+        for link, name in ((legacy, "legacy"), (active, "active"), (backup, "backup")):
+            target = tmp_path / f"{name}.jsonl"
+            try:
+                link.symlink_to(target)
+            except OSError as error:
+                if getattr(error, "winerror", None) == 1314:
+                    pytest.skip("spawned subprocess requires native symlink support")
+                raise
+            links[link] = (target, link.lstat().st_ino)
+        legacy_target, active_target, backup_target = (
+            links[p][0] for p in (legacy, active, backup)
+        )
+    legacy_target.write_bytes(migrated)
 
     ctx = multiprocessing.get_context("spawn")
     started, finished = ctx.Event(), ctx.Event()
@@ -372,14 +390,14 @@ def test_migration_serializes_log_mutations(tmp_path, monkeypatch, case):
             return replace(source, destination)
 
         monkeypatch.setattr(os, "replace", pause_migration)
-    elif case == "append-vs-cleanup":
-        active.write_bytes(b'{"is_demo":true}\n' + historical)
-        backup.write_bytes(b"null\n" + historical)
+    elif case.endswith("append-vs-cleanup"):
+        active_target.write_bytes(b'{"is_demo":true}\n' + historical)
+        backup_target.write_bytes(b"null\n" + historical)
         child = ctx.Process(target=_migrate_compression_log_in_child, args=(started, finished))
         replace_path = Path.replace
 
         def pause_cleanup(source, destination):
-            if destination == active:
+            if destination == active_target:
                 start_contender()
             return replace_path(source, destination)
 
@@ -400,7 +418,7 @@ def test_migration_serializes_log_mutations(tmp_path, monkeypatch, case):
     try:
         if case == "copy-vs-shutdown":
             assert home_migrate.run(SimpleNamespace(apply=True)) == 0
-        elif case == "append-vs-cleanup":
+        elif case.endswith("append-vs-cleanup"):
             assert demo.clear_demo_data() == {"deleted_events": 1, "remaining_events": 3}
         else:
             assert CompressionStats(log_path=legacy).flush_shutdown_record(
@@ -417,10 +435,14 @@ def test_migration_serializes_log_mutations(tmp_path, monkeypatch, case):
         assert legacy.read_bytes() == migrated
         assert backup.read_bytes() == migrated
         assert json.loads(active.read_bytes()) == {"event": "shutdown", "session_requests": 79}
-    elif case == "append-vs-cleanup":
-        assert legacy.read_bytes() == migrated
-        assert backup.read_bytes() == b"null\n" + historical
-        assert active.read_bytes() == historical + migrated + b"\n"
+    elif case.endswith("append-vs-cleanup"):
+        assert legacy_target.read_bytes() == migrated
+        assert backup_target.read_bytes() == b"null\n" + historical
+        assert active_target.read_bytes() == historical + migrated + b"\n"
+        assert all(
+            link.readlink() == target and link.lstat().st_ino == inode
+            for link, (target, inode) in links.items()
+        )
     else:
         assert legacy.with_suffix(".jsonl.1").read_bytes() == migrated
         assert active.read_bytes() == legacy.read_bytes()
@@ -647,7 +669,11 @@ def _install_test_symlink(link, target, monkeypatch):
         link.touch()
         is_symlink = Path.is_symlink
         open_path = Path.open
+        resolve = Path.resolve
         monkeypatch.setattr(Path, "is_symlink", lambda path: path == link or is_symlink(path))
+        monkeypatch.setattr(
+            Path, "resolve", lambda path, **kw: resolve(target if path == link else path, **kw)
+        )
         monkeypatch.setattr(
             Path,
             "open",
@@ -655,25 +681,150 @@ def _install_test_symlink(link, target, monkeypatch):
         )
 
 
-@pytest.mark.parametrize("member", ["active", "backup"])
-def test_repair_cleanup_reports_link_without_modifying_either_member(
-    log_path, tmp_path, monkeypatch, member
-):
+@pytest.mark.parametrize("links", ["active", "backup", "both"])
+def test_linked_seed_rotation_shutdown_and_cleanup(log_path, tmp_path, monkeypatch, links):
+    from tokenpak.telemetry import _proxy_stats, demo
+
+    log_path.parent.mkdir()
+    backup = log_path.with_suffix(".jsonl.1")
+    targets = []
+    identities = {}
+    for name, path in (("active", log_path), ("backup", backup)):
+        target = path
+        if links in (name, "both"):
+            target = tmp_path / f"{name}.jsonl"
+            _install_test_symlink(path, target, monkeypatch)
+            identities[path] = path.lstat().st_ino
+        targets.append(target)
+    active_target, backup_target = targets
+    real = b'null\r\n  {"model":"historical","input_tokens":100,"output_tokens":50} \r\n'
+    active_target.write_bytes(real + b'{"is_demo":true}\n')
+    backup_target.write_bytes(b'{"model":"expired"}\n')
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", 1)
+
+    assert demo.seed_demo_data(count=20)["total_events"] == 23
+    assert backup_target.read_bytes() == real + b'{"is_demo":true}\n'
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", 100_000)
+    assert CompressionStats(log_path).flush_shutdown_record({"event": "shutdown"})
+    assert demo.clear_demo_data() == {"deleted_events": 21, "remaining_events": 3}
+    assert backup_target.read_bytes() == real
+    assert active_target.read_bytes() == b'{"event": "shutdown"}' + os.linesep.encode()
+    assert all(path.is_symlink() and path.lstat().st_ino == ino for path, ino in identities.items())
+
+
+def test_linked_alias_refused_without_changes(log_path, tmp_path, monkeypatch):
     from tokenpak.telemetry import demo
 
     log_path.parent.mkdir()
     backup = log_path.with_suffix(".jsonl.1")
-    link, other = (log_path, backup) if member == "active" else (backup, log_path)
-    target = tmp_path / "linked.jsonl"
+    target = tmp_path / "shared.jsonl"
     original = b'{"model":"historical"}\n{"is_demo":true}\n'
     target.write_bytes(original)
-    other.write_bytes(original)
-    _install_test_symlink(link, target, monkeypatch)
-
-    with pytest.raises(OSError, match="symbolic link"):
+    for path in (log_path, backup):
+        _install_test_symlink(path, target, monkeypatch)
+    identities = [path.lstat().st_ino for path in (log_path, backup)]
+    with pytest.raises(OSError, match="alias"):
         demo.clear_demo_data()
-    assert link.is_symlink()
-    assert target.read_bytes() == other.read_bytes() == original
+    assert not CompressionStats(log_path).flush_shutdown_record({"event": "shutdown"})
+    assert target.read_bytes() == original
+    assert [path.lstat().st_ino for path in (log_path, backup)] == identities
+
+
+def test_linked_dangling_target_created_without_replacing_link(log_path, tmp_path, monkeypatch):
+    from tokenpak.telemetry import demo
+
+    log_path.parent.mkdir()
+    target = tmp_path / "new.jsonl"
+    _install_test_symlink(log_path, target, monkeypatch)
+    identity = log_path.lstat().st_ino
+    assert demo.clear_demo_data() == {"deleted_events": 0, "remaining_events": 0}
+    assert demo.seed_demo_data(count=1)["demo_events"] == 1
+    assert json.loads(target.read_bytes())["is_demo"] is True
+    assert log_path.is_symlink() and log_path.lstat().st_ino == identity
+
+
+def test_linked_cleanup_resolves_target_inside_family_lock(log_path, tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from tokenpak.telemetry import _proxy_stats, demo
+
+    log_path.parent.mkdir()
+    target = tmp_path / "linked.jsonl"
+    target.write_bytes(b'{"is_demo":true}\n')
+    _install_test_symlink(log_path, target, monkeypatch)
+    resolve = Path.resolve
+    lock = _proxy_stats._locked_log_family
+    held = False
+
+    @contextmanager
+    def observe_lock(path, **kwargs):
+        nonlocal held
+        with lock(path, **kwargs) as acquired:
+            held = acquired
+            try:
+                yield acquired
+            finally:
+                held = False
+
+    def checked_resolve(path, **kwargs):
+        if path == log_path:
+            assert held
+        return resolve(path, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", checked_resolve)
+    monkeypatch.setattr(_proxy_stats, "_locked_log_family", observe_lock)
+    assert demo.clear_demo_data() == {"deleted_events": 1, "remaining_events": 0}
+    assert target.read_bytes() == b""
+
+
+def test_linked_rotation_staging_failure_preserves_targets(log_path, tmp_path, monkeypatch, capsys):
+    from tokenpak.telemetry import _proxy_stats, demo
+
+    log_path.parent.mkdir()
+    backup = log_path.with_suffix(".jsonl.1")
+    target = tmp_path / "archive.jsonl"
+    _install_test_symlink(backup, target, monkeypatch)
+    identity = backup.lstat().st_ino
+    historical = b'{"model":"historical"}\r\n'
+    archived = b'{"model":"archive"}\n'
+    log_path.write_bytes(historical)
+    target.write_bytes(archived)
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", 1)
+    with monkeypatch.context() as patch:
+
+        def deny_temp(*args, **kwargs):
+            raise PermissionError("denied backup staging")
+
+        patch.setattr(tempfile, "NamedTemporaryFile", deny_temp)
+        with pytest.raises(PermissionError, match="denied backup staging"):
+            demo.seed_demo_data(count=20)
+        assert not CompressionStats(log_path).flush_shutdown_record({"event": "shutdown"})
+        assert "denied backup staging" in capsys.readouterr().err
+    assert log_path.read_bytes() == historical
+    assert target.read_bytes() == archived
+    assert backup.is_symlink() and backup.lstat().st_ino == identity
+    assert CompressionStats(log_path).flush_shutdown_record({"event": "shutdown"})
+    assert target.read_bytes() == historical
+
+
+def test_linked_cleanup_cli_follows_selected_target(log_path, tmp_path, monkeypatch, capsys):
+    from tokenpak import _cli_core
+
+    log_path.parent.mkdir()
+    target = tmp_path / "selected.jsonl"
+    real = b'null\r\n{"model":"historical"}\r\n'
+    target.write_bytes(real + b'{"is_demo":true}\n')
+    _install_test_symlink(log_path, target, monkeypatch)
+    identity = log_path.lstat().st_ino
+
+    _cli_core.cmd_demo(SimpleNamespace(seed=True, seed_count=1, seed_hours=24))
+    _cli_core.cmd_demo(SimpleNamespace(seed=False, clear=True))
+
+    assert target.read_bytes() == real
+    assert log_path.is_symlink() and log_path.lstat().st_ino == identity
+    out = capsys.readouterr().out
+    assert "Seeded 1 demo events" in out
+    assert "Cleared 2 demo events" in out
 
 
 def test_repair_migration_rechecks_source_after_lock(tmp_path, monkeypatch):
@@ -722,7 +873,8 @@ def test_repair_migration_locks_aliased_homes_once(tmp_path, monkeypatch):
     assert active.read_bytes() == original
 
 
-def test_repair_migration_keeps_canonical_symlink(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["copy", "merge"])
+def test_linked_migration_preserves_canonical_symlink(tmp_path, monkeypatch, action):
     from tokenpak.cli.commands import home_migrate
 
     legacy = tmp_path / "legacy"
@@ -730,19 +882,33 @@ def test_repair_migration_keeps_canonical_symlink(tmp_path, monkeypatch):
     for home in (legacy, canonical):
         home.mkdir()
     source = legacy / "compression_events.jsonl"
-    source.write_bytes(b'{"model":"legacy"}\n')
+    source_target = tmp_path / "source.jsonl"
+    _install_test_symlink(source, source_target, monkeypatch)
+    incoming = b'{"model":"legacy"}\n{"is_demo":true}\n'
+    source_target.write_bytes(incoming)
     target = tmp_path / "user-owned.jsonl"
-    original = b'{"model":"canonical"}\n'
-    target.write_bytes(original)
+    original = b'{"model":"canonical"}\r\n'
+    if action == "merge":
+        target.write_bytes(original)
     link = canonical / source.name
     _install_test_symlink(link, target, monkeypatch)
+    retained = link.with_suffix(".jsonl.1")
+    retained_target = tmp_path / "retained.jsonl"
+    _install_test_symlink(retained, retained_target, monkeypatch)
+    retained_target.write_bytes(b'null\n{"is_demo":true}\n')
+    identities = [path.lstat().st_ino for path in (source, link, retained)]
 
     plan, _ = home_migrate.build(legacy, canonical, apply=False)
-    assert not (canonical / (source.name + ".legacy")).exists()
-    items, _ = home_migrate.build(legacy, canonical, apply=True)
-    assert (
-        [item.action for item in plan] == [item.action for item in items] == [home_migrate.CONFLICT]
-    )
-    assert link.is_symlink()
-    assert target.read_bytes() == original
-    assert (canonical / (source.name + ".legacy")).read_bytes() == source.read_bytes()
+    assert target.exists() == (action == "merge")
+    items, backup = home_migrate.build(legacy, canonical, apply=True)
+    expected = home_migrate.MERGE if action == "merge" else home_migrate.COPY
+    assert [item.action for item in plan] == [item.action for item in items] == [expected]
+    assert [path.lstat().st_ino for path in (source, link, retained)] == identities
+    assert source_target.read_bytes() == incoming
+    assert retained_target.read_bytes() == b'null\n{"is_demo":true}\n'
+    if action == "merge":
+        assert target.read_bytes() == original + incoming
+        assert (backup / source.name).read_bytes() == original
+    else:
+        assert target.read_bytes() == incoming
+        assert backup is None
