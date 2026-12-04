@@ -24,7 +24,7 @@ The `release: prepare X.Y.Z` pull request collects entries with the commands bel
 ```bash
 (
 set -euo pipefail
-RE='^[^[:alnum:]]*(\[[ xX]\][^[:alnum:]]*)?change[ _-]?log(?!\.md).*[:：]'
+RE='^[^[:alnum:]]*(([0-9]+|[a-z])[.)][^[:alnum:]]*)?(\[[ x]\][^[:alnum:]]*)?([a-z]+[ \t]+)?change[ _-]?logs?(?!\.md)([ \t]+[a-z]+)?[ \t]*([^[:alpha:][:space:]]|$|(none|added|fixed|changed|compatibility|known|security|removed|deprecated)\b)'
 git fetch origin --tags
 TAG=$(git describe --tags --abbrev=0 origin/main)
 MAIN=$(git rev-parse origin/main)
@@ -58,10 +58,11 @@ comm -23 "$D/merged.txt" "$D/range.txt" | while read -r c; do
   git merge-base --is-ancestor "$c" "$TAG" 2>/dev/null ||
     jq -r --arg c "$c" '.[] | select(.mergeCommit.oid == $c) | "#\(.number)\t\(.title)"' "$D/prs.json"
 done
-echo "== (4) candidate lines; + marks the next line when it is not blank"
+echo "== (4) candidate lines: pull request, line number (+ for the line after a candidate), text"
 jq -r --arg re "$RE" '.[] | .number as $n | ((.body // "") | split("\n")) as $l | range($l | length) as $i
   | select($l[$i] | test($re; "i")) | ($l[$i + 1] // "") as $x
-  | "#\($n)\t\($l[$i])" + (if ($x | test("^\\s*$")) or ($x | test($re; "i")) then "" else "\n#\($n)\t+ \($x)" end)' \
+  | "#\($n)\tL\($i + 1)\t\($l[$i])"
+    + (if ($x | test("^\\s*$")) or ($x | test($re; "i")) then "" else "\n#\($n)\tL\($i + 2)+\t\($x)" end)' \
   "$D/release.json"
 echo "== (5) pull requests with no Changelog: line"
 jq -r '.[] | select((.body // "") | split("\n") | any(startswith("Changelog:")) | not)
@@ -70,28 +71,28 @@ echo "== (6) pull requests that edited CHANGELOG.md"
 git log --first-parent --format='%h %s' "$TAG..$MAIN" -- CHANGELOG.md
 echo "== (7) changeset files changed in the release"
 git log --first-parent --format='%h %s' --name-status "$TAG..$MAIN" -- .changeset
-echo "== (8) reverts"
-git log --first-parent --format='%h %s' -i --grep='^revert' "$TAG..$MAIN"
+echo "== (8) commits whose message mentions a revert"
+git log --format='%h %s' -i --grep='revert' --grep='back out' "$TAG..$MAIN"
 )
 ```
 
 1. Record the tag, its commit and the `main` commit from the first line of output in the release pull request. If the list reaches `--limit`, raise the limit in both places and run the commands again. Run them again just before the release pull request merges, and update it if `main` has moved. GitHub reads the date in `merged:>=` as a UTC day, so the list also holds pull requests merged earlier that day, which the tag already contains. `release.json` keeps only the pull requests whose merge commit is on `main` after the tag, and output (1) gives the counts.
-2. Classify each line of output (4) by the line format as an entry, a `none` or a reported issue. Their counts add up to the number of lines in output (4), not counting the lines marked `+`. Each entry becomes `- <entry> ([#123](https://github.com/tokenpak/tokenpak/pull/123))` under its section, with the number of its pull request.
-3. Keep every entry under `## [Unreleased]`, including entries added through `CONTRIBUTING.md`, and move them with their sections into the new `## [X.Y.Z] — YYYY-MM-DD` section. When a line has the same section and text as an entry already there, list the entry once, with the pull request link. Leave out the entries of a pull request that a later pull request in output (8) reverts, and list both pull requests.
+2. Classify each line of output (4) by the line format as an entry, a `none` or a reported issue. Their counts add up to the number of lines in output (4), not counting the lines whose number ends in `+`. Each entry becomes `- <entry> ([#123](https://github.com/tokenpak/tokenpak/pull/123))` under its section, with the number of its pull request.
+3. Keep every entry under `## [Unreleased]`, including entries added through `CONTRIBUTING.md`, and move them with their sections into the new `## [X.Y.Z] — YYYY-MM-DD` section. When a line has the same section and text as an entry already there, list the entry once, with the pull request link. Leave out the entries of a pull request that a later pull request reverts, and list both pull requests. Output (8) lists the commits whose message mentions a revert; check each one, and note that a revert whose message does not say so is not listed.
 4. List each pull request in output (5) in the release pull request. The task for the release names them as well. Mark the ones that output (6) or a link in `## [Unreleased]` shows already have an entry. A `.changeset/` file in output (7) explains a public API change for the snapshot check and is not an entry; when it describes a user-visible change, compare it with the entries of its pull request, and list that pull request here if it has none.
 5. List each reported issue in the release pull request with its pull request number, the line and how it was resolved. An author can fix a line after merge by editing the pull request description, because the commands read its current text. Reported issues are:
    - each commit in output (2) that is not part of a pull request merged by rebase, such as a direct push or a pull request number that GitHub does not resolve;
    - each pull request in output (3);
    - a line in neither form, such as one with no section or no entry, `Changelog: None`, or text after `none` other than a reason in parentheses and a final period;
    - a section that is not accepted, including another capitalization such as `fixed` or an older heading such as `Removed`;
-   - a candidate line that does not start with `Changelog:`, such as one that is indented, follows a list marker or a task-list box, is in bold or lowercase, or has no colon after `Changelog`;
+   - a candidate line that does not start with `Changelog:`, such as one that is indented, follows a list marker, a number or a task-list box, has a word before `Changelog`, is in bold or lowercase, or has no colon after `Changelog`;
    - a `Changelog:` line inside a fenced code block or an HTML comment, which does not count as an entry;
-   - a line followed by a line marked `+` that continues the entry;
+   - a line followed by a line whose number ends in `+` and that continues the entry;
    - a pull request with both `Changelog: none` and entry lines, whose entries wait until it is resolved;
    - a line whose pull request an entry under `## [Unreleased]` already links with a different section or text, so that only one is kept;
    - an entry under `## [Unreleased]` with no pull request link or under a heading that is not accepted. `git log -S'<words of the entry>' --format='%h %s' -- CHANGELOG.md` finds the pull request that added it.
 
-The commands find the release range, the pull requests outside it, release commits without a pull request, the candidate lines and the lines that follow them, the pull requests without a line, those that edited `CHANGELOG.md`, the changeset files and the reverts. Classifying each candidate line, finding lines inside fenced code blocks and HTML comments (in `release.json`), and comparing entries with `## [Unreleased]` and with changeset files are done by hand. Delete the printed directory when the release pull request is ready.
+The commands find the release range, the pull requests outside it, release commits without a pull request, the candidate lines with their line numbers and the lines that follow them, the pull requests without a line, those that edited `CHANGELOG.md`, the changeset files and the commits that mention a revert. Classifying each candidate line, finding lines inside fenced code blocks and HTML comments (in `release.json`), and comparing entries with `## [Unreleased]` and with changeset files are done by hand. Delete the printed directory when the release pull request is ready, or when the commands stop after printing it.
 
 ## How a fix is tested
 
