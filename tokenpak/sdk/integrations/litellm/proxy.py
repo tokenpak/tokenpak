@@ -23,6 +23,44 @@ Wire format accepted::
 Response is the raw LiteLLM response JSON, with an additional
 ``tokenpak_stats`` field.
 
+The handler checks the request before it compiles the pack or calls
+LiteLLM. An invalid field returns a 400 error dict whose message names the
+field (for example ``tokenpak.blocks[0].tokens``) and the expected shape:
+
+- ``model``: a model name string. Missing, null or ``""`` uses the
+  handler's ``default_model``.
+- ``messages``: a list of message objects, which may be empty. Each
+  ``content`` is a string, a list of content-part objects (the list may be
+  empty; part types are left to LiteLLM) or null; each ``role`` is a string
+  or null.
+- ``tokenpak``: an object. ``tokenpak.blocks`` is a list of objects, which
+  may be empty, whose ``content`` is a string, ``tokens`` a non-negative
+  number and ``quality`` a finite number. The ``tokens`` of all blocks add
+  up to at most the largest float, 1.7976931348623157e+308.
+  ``tokenpak.policies`` is an object.
+- ``tokenpak_budget`` and ``tokenpak.policies.budget``: a non-negative whole
+  number up to 1.7976931348623157e+308, or text holding one. Missing, null,
+  ``""`` or a numeric ``0`` falls back to the next source:
+  ``tokenpak_budget``, then ``tokenpak.policies.budget``, then the
+  handler's ``budget``. Text that holds zero, such as ``"0"``, sets a zero
+  budget, as it did before.
+- ``tokenpak_compaction`` and ``tokenpak.policies.compaction``: ``"none"``,
+  ``"balanced"`` or ``"aggressive"``, with the same fallback for missing,
+  null or ``""``.
+
+A body that the JSON decoder cannot read because an integer has more digits
+than Python's integer limit (4300 by default) or because arrays and objects
+nest past the decoder's depth limit also gets a 400. Its message names the
+field that holds the number or the deep value when the body is an object.
+
+An HTTP request body must give ``tokenpak`` as an object; a JSON list, even
+an empty one, gets a 400. In-process callers that pass a plain dict to
+``handle()`` may also give ``tokenpak`` as a list of
+``tokenpak.core.registry.Block`` objects (an empty list compiles an empty
+pack) or as an object with a callable ``all_blocks()`` or ``list_blocks()``,
+such as ``tokenpak.core.registry.BlockRegistry``. Other objects, and lists
+with any other entry, get a 400.
+
 Usage with Starlette::
 
     from starlette.applications import Starlette
@@ -40,12 +78,37 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
+import sys
 import time
-from typing import Any, Dict
+from numbers import Integral, Real
+from typing import Any, Dict, List, Optional, Tuple
 
-from .formatter import compile_pack
+from .formatter import (
+    _COMPACTION_STRATEGIES,
+    _MAX_TOKEN_COUNT,
+    _InvalidField,
+    _validate_pack_blocks,
+    compile_pack,
+)
 
 logger = logging.getLogger(__name__)
+
+_BUDGET_SHAPE = (
+    f"a non-negative whole number of tokens up to {_MAX_TOKEN_COUNT!r}, or text holding one;"
+    " a numeric 0, null or '' uses the next budget source"
+)
+_COMPACTION_SHAPE = "one of " + ", ".join(f"'{name}'" for name in _COMPACTION_STRATEGIES)
+_JSON_PACK_SHAPE = "an object with a 'blocks' list"
+_IN_PROCESS_PACK_SHAPE = (
+    "an object with a 'blocks' list, a list of Block objects,"
+    " or an object with an all_blocks() or list_blocks() method"
+)
+_NESTING_SHAPE = "fewer nested arrays and objects; the JSON decoder stopped at its depth limit"
+# JSON whitespace, as the standard decoder skips it.
+_JSON_SPACE = re.compile(r"[ \t\n\r]*")
+_PACK_ENTRY_SHAPE = "a Block object; send JSON packs as an object with a 'blocks' list"
 
 
 class ProxyHandler:
@@ -79,22 +142,41 @@ class ProxyHandler:
         """
         # Support both Starlette Request and plain dict (for testing)
         if isinstance(request, dict):
-            body = request
-        else:
-            raw = await request.body()
-            try:
-                body = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                return _json_error(400, f"Invalid JSON: {exc}")
+            return await self._process(request)
 
-        return await self._process(body)
+        raw = await request.body()
+        try:
+            body = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            return _json_error(400, f"Invalid JSON: {exc}")
+        except UnicodeDecodeError:
+            # The decoder's message quotes the offending byte; leave it out.
+            return _json_error(400, "Invalid JSON: the body is not UTF-8, UTF-16 or UTF-32 text.")
+        except (ValueError, RecursionError) as exc:
+            # The decoder raises ValueError for an integer with more digits
+            # than int() accepts, and RecursionError for arrays and objects
+            # nested past its depth limit. Neither names a position.
+            return _json_error(400, _decode_limit_message(raw, exc))
 
-    async def _process(self, body: Dict[str, Any]) -> Any:
-        """Core processing logic."""
-        # Extract TokenPak first (validate before importing litellm)
-        pack_data = body.get("tokenpak")
-        if pack_data is None:
+        return await self._process(body, json_body=True)
+
+    async def _process(self, body: Dict[str, Any], *, json_body: bool = False) -> Any:
+        """Core processing logic.
+
+        ``json_body`` is true when ``body`` was parsed from an HTTP request.
+        Such a body can only hold JSON values, so its pack must be an object.
+        """
+        # Validate the whole request before importing litellm or compiling.
+        if not isinstance(body, dict):
+            return _json_error(400, "Invalid request body: expected a JSON object.")
+        if body.get("tokenpak") is None:
             return _json_error(400, "Missing required field: 'tokenpak'")
+        try:
+            pack_data, model, extra_messages, budget, compaction = self._read_request(
+                body, json_body=json_body
+            )
+        except _InvalidField as exc:
+            return _json_error(400, str(exc))
 
         try:
             import litellm
@@ -106,16 +188,6 @@ class ProxyHandler:
                 )
             logger.warning("LiteLLM import failed (%s)", type(exc).__name__)
             return _json_error(500, "LiteLLM is installed but failed to import.")
-
-        model = body.get("model") or self.default_model
-        extra_messages = body.get("messages", [])
-
-        # Parse budget/compaction from pack policies or top-level keys
-        policies = pack_data.get("policies", {}) if isinstance(pack_data, dict) else {}
-        budget = body.get("tokenpak_budget") or policies.get("budget") or self.budget
-        compaction = (
-            body.get("tokenpak_compaction") or policies.get("compaction") or self.compaction
-        )
 
         # Compile pack → messages
         t0 = time.perf_counter()
@@ -155,6 +227,270 @@ class ProxyHandler:
             pass
 
         return response
+
+    def _read_request(
+        self, body: Dict[str, Any], *, json_body: bool = False
+    ) -> Tuple[Any, Any, List[Any], Any, Any]:
+        """Check the request fields and resolve defaults.
+
+        Returns ``(pack, model, messages, budget, compaction)``. Budget and
+        compaction keep the earlier precedence: ``tokenpak_*`` first, then
+        ``tokenpak.policies``, then the handler default.
+
+        Raises:
+            _InvalidField: naming the first invalid field.
+        """
+        pack_data = body["tokenpak"]
+        policies: Dict[str, Any] = {}
+        if isinstance(pack_data, dict):
+            _validate_pack_blocks(pack_data)
+            policies = pack_data.get("policies", {})
+            if not isinstance(policies, dict):
+                raise _InvalidField(
+                    "tokenpak.policies",
+                    'an object such as {"budget": 8000, "compaction": "balanced"}',
+                )
+        elif json_body:
+            # A JSON body holds only JSON values, so a list here can never
+            # hold Block objects. An empty list is rejected too.
+            raise _InvalidField("tokenpak", _JSON_PACK_SHAPE)
+        else:
+            _validate_in_process_pack(pack_data)
+
+        model = body.get("model")
+        if model is None or model == "":
+            model = self.default_model
+        elif not isinstance(model, str):
+            raise _InvalidField("model", "a model name string")
+
+        messages = body.get("messages")
+        if messages is None:
+            messages = []
+        _validate_messages(messages)
+
+        # Read every source first so an invalid one is reported even when an
+        # earlier source would win.
+        request_budget = _read_budget(body.get("tokenpak_budget"), "tokenpak_budget")
+        policy_budget = _read_budget(policies.get("budget"), "tokenpak.policies.budget")
+        request_compaction = _read_compaction(
+            body.get("tokenpak_compaction"), "tokenpak_compaction"
+        )
+        policy_compaction = _read_compaction(
+            policies.get("compaction"), "tokenpak.policies.compaction"
+        )
+        # _read_budget returns None for each value that falls back, including
+        # a numeric 0, so the first value it keeps wins, including "0".
+        budget = next(
+            (value for value in (request_budget, policy_budget) if value is not None), self.budget
+        )
+        compaction = request_compaction or policy_compaction or self.compaction
+        return pack_data, model, messages, budget, compaction
+
+
+def _validate_in_process_pack(pack: Any) -> None:
+    """Check a pack that an in-process caller passed instead of a JSON object.
+
+    ``compile_pack`` reads a list as ``Block`` objects and reads any other
+    object through ``all_blocks()``, or ``list_blocks()`` when
+    ``all_blocks`` is not callable. A list may hold only ``Block`` objects
+    (an empty list compiles an empty pack, as before). Any other object
+    needs a callable ``all_blocks`` or ``list_blocks``, as
+    ``tokenpak.core.registry.BlockRegistry`` has.
+    """
+    if isinstance(pack, list):
+        from tokenpak.core.registry import Block
+
+        for index, block in enumerate(pack):
+            if not isinstance(block, Block):
+                raise _InvalidField(f"tokenpak[{index}]", _PACK_ENTRY_SHAPE)
+        return
+    if not (
+        callable(getattr(pack, "all_blocks", None)) or callable(getattr(pack, "list_blocks", None))
+    ):
+        raise _InvalidField("tokenpak", _IN_PROCESS_PACK_SHAPE)
+
+
+def _validate_messages(messages: Any) -> None:
+    """Check the shape of the extra ``messages`` sent with the pack.
+
+    Content parts inside a list are left to LiteLLM, which owns the list of
+    content types each version supports.
+    """
+    if not isinstance(messages, (list, tuple)):
+        raise _InvalidField("messages", "a list of message objects")
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise _InvalidField(f"messages[{index}]", "an object with 'role' and 'content'")
+        role = message.get("role")
+        if role is not None and not isinstance(role, str):
+            raise _InvalidField(f"messages[{index}].role", "a string")
+        content = message.get("content")
+        if content is None or isinstance(content, str):
+            continue
+        if not isinstance(content, list) or not all(isinstance(p, dict) for p in content):
+            raise _InvalidField(
+                f"messages[{index}].content", "a string, a list of content-part objects, or null"
+            )
+
+
+def _read_budget(value: Any, field: str) -> Optional[Any]:
+    """Return ``value`` if it sets the budget, or ``None`` to fall back.
+
+    Missing, null, ``""`` and a numeric zero fall back to the next budget
+    source, as they did before. Whole-number text is accepted because the
+    handler has always converted the budget with ``int()``. Text is never
+    empty here, so text that holds zero (``"0"``, ``"-0"``, ``" 0 "``) is
+    kept and sets a zero budget, as it did when the sources were chained
+    with ``or``. A budget above ``_MAX_TOKEN_COUNT`` is refused: the
+    compiler subtracts fractional token counts from it in float arithmetic.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise _InvalidField(field, _BUDGET_SHAPE)
+    if isinstance(value, Integral):
+        number = int(value)
+    elif isinstance(value, Real):
+        try:
+            as_float = float(value)
+        except OverflowError:
+            raise _InvalidField(field, _BUDGET_SHAPE) from None
+        if not (math.isfinite(as_float) and as_float.is_integer()):
+            raise _InvalidField(field, _BUDGET_SHAPE)
+        number = int(as_float)
+    elif isinstance(value, str):
+        try:
+            number = int(value)
+        except ValueError:
+            raise _InvalidField(field, _BUDGET_SHAPE) from None
+    else:
+        raise _InvalidField(field, _BUDGET_SHAPE)
+    if number < 0 or number > _MAX_TOKEN_COUNT:
+        raise _InvalidField(field, _BUDGET_SHAPE)
+    if number == 0 and not isinstance(value, str):
+        return None
+    return value
+
+
+def _read_compaction(value: Any, field: str) -> Optional[str]:
+    """Return a supported strategy, or ``None`` for missing, null or ``""``."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and value in _COMPACTION_STRATEGIES:
+        return value
+    raise _InvalidField(field, _COMPACTION_SHAPE)
+
+
+class _TooManyDigits:
+    """Stands in for an integer that has more digits than ``int()`` accepts."""
+
+
+_TOO_MANY_DIGITS = _TooManyDigits()
+
+
+def _parse_int_or_mark(text: str) -> Any:
+    try:
+        return int(text)
+    except ValueError:
+        return _TOO_MANY_DIGITS
+
+
+def _decode_limit_message(raw: Any, exc: BaseException) -> str:
+    """Describe a decoder range or depth error, naming the field if possible."""
+    nesting = isinstance(exc, RecursionError)
+    get_limit = getattr(sys, "get_int_max_str_digits", None)
+    limit = get_limit() if get_limit is not None else 0
+    digits = f"a number with at most {limit} digits" if limit else "a number with fewer digits"
+    field = _decode_limit_field(raw, nesting)
+    if field is not None:
+        return str(_InvalidField(field, _NESTING_SHAPE if nesting else digits))
+    if nesting:
+        return (
+            "Invalid JSON: arrays and objects are nested past the JSON decoder's depth limit;"
+            " send fewer nested levels."
+        )
+    return f"Invalid JSON: expected {digits}."
+
+
+def _decode_limit_field(raw: Any, nesting: bool) -> Optional[str]:
+    """Return the field the decoder failed on, or ``None`` if it is unclear.
+
+    Decodes each member of the top-level object in turn with the same
+    decoder, so the first member that fails is the one that stopped
+    ``json.loads``. For a number with too many digits, the member is decoded
+    again with such numbers marked, and the path to the first mark is
+    returned. Runs only after ``json.loads`` has failed.
+    """
+    # The same text json.loads() decoded before it failed.
+    if isinstance(raw, str):
+        text = raw
+    else:
+        text = bytes(raw).decode(json.detect_encoding(raw), "surrogatepass")
+    decoder = json.JSONDecoder()
+    index = _skip_space(text, 0)
+    if not text.startswith("{", index):
+        return None
+    index = _skip_space(text, index + 1)
+    while True:
+        try:
+            key, index = decoder.raw_decode(text, index)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(key, str):
+            return None
+        index = _skip_space(text, index)
+        if not text.startswith(":", index):
+            return None
+        start = _skip_space(text, index + 1)
+        try:
+            _, index = decoder.raw_decode(text, start)
+        except RecursionError:
+            return key if nesting else None
+        except json.JSONDecodeError:
+            return None
+        except ValueError:
+            if nesting:
+                return None
+            return _marked_number_path(text, start, key)
+        index = _skip_space(text, index)
+        if not text.startswith(",", index):
+            return None
+        index = _skip_space(text, index + 1)
+
+
+def _skip_space(text: str, index: int) -> int:
+    """Return the index of the first non-whitespace character from ``index``."""
+    match = _JSON_SPACE.match(text, index)
+    return match.end() if match else index
+
+
+def _marked_number_path(text: str, start: int, key: str) -> str:
+    """Return the path to the first over-long integer in the value at ``start``."""
+    marking = json.JSONDecoder(parse_int=_parse_int_or_mark)
+    try:
+        value, _ = marking.raw_decode(text, start)
+    except (ValueError, RecursionError):
+        return key
+    # Depth-first in document order, with an explicit stack: the value may
+    # nest close to the decoder's depth limit. Each entry links to its
+    # parent, so only the path that is returned is built.
+    stack: List[Tuple[Any, Any]] = [(value, (None, key))]
+    while stack:
+        item, node = stack.pop()
+        if item is _TOO_MANY_DIGITS:
+            parts = []
+            while node is not None:
+                node, part = node
+                parts.append(part)
+            return "".join(reversed(parts))
+        if isinstance(item, dict):
+            stack.extend((child, (node, f".{name}")) for name, child in reversed(item.items()))
+        elif isinstance(item, list):
+            stack.extend(
+                (child, (node, f"[{position}]"))
+                for position, child in reversed(list(enumerate(item)))
+            )
+    return key
 
 
 def _json_error(status: int, message: str) -> Dict:

@@ -54,6 +54,10 @@ KEY_PROMOTED_PAK_ID = "promoted_pak_id"
 # vault adapter's "tokenpak-vault" so recall ranking can distinguish.
 _PAK_PLATFORM = "tokenpak-companion-journal"
 
+# PakSource requires an ISO-8601 string. The title identifies this fallback
+# as unknown so a damaged row is distinguishable from a real epoch entry.
+_UNKNOWN_CREATED_AT = "1970-01-01T00:00:00+00:00"
+
 # Journal entry_type → PakAuthority. Per the ranking model:
 # user_approved > file_source > tool_result > llm_generated. Journal
 # entries don't yet carry user-approval signal so we route generously to
@@ -249,7 +253,8 @@ def journal_entry_to_pak_stub(entry: JournalEntryRow) -> Pak:
     Interaction Paks default to 180-day retention.
     """
     pak_id = f"journal:{entry.session_id}:{entry.entry_id}"
-    title = f"Journal entry [{entry.entry_type}] @ {_iso_from_ts(entry.timestamp)}"
+    created_at = _iso_from_ts(entry.timestamp)
+    title = f"Journal entry [{entry.entry_type}] @ {created_at or 'unknown time'}"
     summary = (
         entry.content[:240] + "…" if len(entry.content) > 240 else entry.content
     ) or f"Empty journal entry (entry_type={entry.entry_type})"
@@ -257,7 +262,7 @@ def journal_entry_to_pak_stub(entry: JournalEntryRow) -> Pak:
     source = PakSource(
         platform=_PAK_PLATFORM,
         source_type=PakSourceType.LLM_RESPONSE,
-        created_at=_iso_from_ts(entry.timestamp),
+        created_at=created_at or _UNKNOWN_CREATED_AT,
         # No content hash for journal entries — recall ranking uses
         # session_id + entry_id as the stable identifier. Empty string
         # is the documented "absent" value per the schema (validators
@@ -279,9 +284,14 @@ def journal_entry_to_pak_stub(entry: JournalEntryRow) -> Pak:
     )
 
 
-def _iso_from_ts(ts: float) -> str:
-    """Format a unix timestamp as an ISO-8601 UTC string."""
-    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+def _iso_from_ts(ts: object) -> Optional[str]:
+    """Format SQLite numeric Unix seconds when the platform can render them."""
+    if type(ts) not in (int, float):
+        return None
+    try:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 __all__ = [
