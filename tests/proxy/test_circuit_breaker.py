@@ -24,6 +24,7 @@ Sections:
 from __future__ import annotations
 
 import copy
+import json
 import os
 import threading
 import time
@@ -33,6 +34,7 @@ from typing import List
 import pytest
 
 import tokenpak.proxy.circuit_breaker as _cb_mod
+from tokenpak.models import _registry
 from tokenpak.proxy.circuit_breaker import (
     CircuitBreaker,
     CircuitBreakerConfig,
@@ -806,6 +808,42 @@ class TestEnrichUpstreamError:
         normalized = self._wrap("model_not_found")
         result = _enrich_upstream_error(normalized, 404)
         assert "hint" in result["error"]
+
+    @pytest.mark.parametrize("active_model", ["gpt-active-1", None])
+    def test_404_model_suggestion_skips_retired_models(self, tmp_path, monkeypatch, active_model):
+        models = {"gpt-retired-1": {"provider": "openai", "retired_on": "2000-01-01"}}
+        if active_model:
+            models[active_model] = {"provider": "openai"}
+        catalog = tmp_path / "catalog.json"
+        catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
+        monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+        monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+
+        normalized = self._wrap("model_not_found", "Model 'gpt-retired-1-typo' is unavailable")
+        result = _enrich_upstream_error(normalized, 404)
+        suggestion = result["error"]["suggestion"]
+        assert "gpt-retired-1" not in suggestion
+        if active_model:
+            assert f"Did you mean: '{active_model}'?" in suggestion
+        else:
+            assert "Did you mean" not in suggestion
+
+    @pytest.mark.parametrize(
+        "value", ["", " ", "invalid", "2027-02-29", 20270101, 1.5, True, [], {}]
+    )
+    def test_404_suggestion_survives_malformed_retirement(self, tmp_path, monkeypatch, value):
+        models = {
+            "gpt-malformed-1": {"retired_on": value},
+            "gpt-active-1": {"retired_on": None},
+        }
+        catalog = tmp_path / "catalog.json"
+        catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
+        monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+        monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+        normalized = self._wrap("model_not_found", "Model 'gpt-malformed-1-typo' is unavailable")
+        suggestion = _enrich_upstream_error(normalized, 404)["error"]["suggestion"]
+        assert "Did you mean: 'gpt-active-1'?" in suggestion
+        assert "gpt-malformed-1" not in suggestion
 
     def test_429_rate_limit_with_retry_after_header(self):
         normalized = self._wrap("rate_limit_error")
