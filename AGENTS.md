@@ -2,6 +2,12 @@
 
 Before every push, run `python scripts/ci_ruff.py` from the repository root and resolve any failures. This command runs CI’s Ruff formatting and lint checks with the version pinned by CI. Use `python3` if that is how Python is installed. On systems with Make, `make pre-push-ruff` runs the same checks.
 
+## Changelog entries
+
+These instructions apply to pull requests prepared under `AGENTS.md`. A pull request edits `CHANGELOG.md` only when its task names that file. Otherwise, write each entry on a `Changelog:` line in the pull request description using a section heading from `CHANGELOG.md`. For example, `Changelog: Fixed: The status command shows the active profile.` Write `Changelog: none` when the change has no user-visible effect. The `release: prepare X.Y.Z` pull request moves these entries from merged pull requests into `CHANGELOG.md`.
+
+Other contributors follow step 5 of "Submitting Changes" in `CONTRIBUTING.md`, which calls for adding an entry directly under `## [Unreleased]` in `CHANGELOG.md` with a link to the pull request.
+
 ## How a fix is tested
 
 1. Cover the full class of a finding. Search for other instances of the same function, parse call or field name. Test each supported input shape, including records from older versions, summaries without lists, null, NaN, infinity, negative numbers, fractional numbers, booleans and missing values. List any instance left out of scope, with its file and line, in the Verification section of the pull request.
