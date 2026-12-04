@@ -34,9 +34,12 @@ field (for example ``tokenpak.blocks[0].tokens``) and the expected shape:
   empty; part types are left to LiteLLM) or null; each ``role`` is a string
   or null.
 - ``tokenpak``: an object. ``tokenpak.blocks`` is a list of objects, which
-  may be empty, whose ``content`` is a string, ``tokens`` a non-negative
-  number and ``quality`` a finite number. The ``tokens`` of all blocks add
-  up to at most the largest float, 1.7976931348623157e+308.
+  may be empty. Content, effective reference (``ref`` or legacy ``path``),
+  type and slice ID are UTF-8 text. Missing, null or empty slice IDs request
+  generation. Quality is a finite number. Token counts are finite
+  non-negative numbers. Missing, null or zero counts are estimated from
+  content. The exact sum of effective counts may be at most the largest
+  float, 1.7976931348623157e+308.
   ``tokenpak.policies`` is an object.
 - ``tokenpak_budget`` and ``tokenpak.policies.budget``: a non-negative whole
   Python real number (excluding booleans) or integer text accepted by
