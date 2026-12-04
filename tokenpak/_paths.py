@@ -44,10 +44,10 @@ Callsites that need a directory must call ``ensure_home()`` (creates
 
 from __future__ import annotations
 
-import math
 import os
 import sqlite3
 import stat
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional
 
@@ -278,12 +278,15 @@ def migration_receipt_path() -> Path:
     return canonical_home() / MIGRATION_RECEIPT
 
 
-def read_migration_receipt() -> Optional[dict[str, Any]]:
-    """The migration receipt, or ``None`` when absent or unreadable."""
+def read_migration_receipt(*, preserve_decimal_text: bool = False) -> Optional[dict[str, Any]]:
+    """Read the receipt, optionally retaining JSON decimal numbers as source text."""
     import json
 
     try:
-        data = json.loads(migration_receipt_path().read_text(encoding="utf-8"))
+        data = json.loads(
+            migration_receipt_path().read_text(encoding="utf-8"),
+            parse_float=str if preserve_decimal_text else None,
+        )
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -370,17 +373,21 @@ def is_migration_incomplete() -> bool:
 
 def legacy_written_since_migration(limit: int = 5) -> Optional[list[str]]:
     """Return newer legacy files, or None when the receipt epoch is unavailable."""
-    receipt = read_migration_receipt()
+    receipt = read_migration_receipt(preserve_decimal_text=True)
     if receipt is None:
         return None
     epoch = receipt.get("epoch")
-    if isinstance(epoch, bool):
+    if isinstance(epoch, bool) or not isinstance(epoch, (int, str)):
         return None
     try:
-        since = float(epoch)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(since) or since < 0:
+        since = Decimal(epoch)
+        # UTC dates represented by receipts end just before the start of year 10000.
+        if not since.is_finite() or not 0 <= since < 253402300800:
+            return None
+        if isinstance(epoch, str):
+            # Enforce the existing numeric text syntax, including underscore placement.
+            float(epoch)
+    except (InvalidOperation, ValueError):
         return None
     legacy = legacy_home()
     newer: list[str] = []
@@ -392,8 +399,9 @@ def legacy_written_since_migration(limit: int = 5) -> Optional[list[str]]:
             if path.is_dir():
                 for child in sorted(path.iterdir()):
                     visit(child, f"{rel}/{child.name}")
-            elif not path.name.endswith(".log") and path.stat().st_mtime > since:
-                newer.append(rel)
+            elif not path.name.endswith(".log"):
+                if Decimal(str(path.stat().st_mtime)) > since:
+                    newer.append(rel)
         except OSError:
             return
 
