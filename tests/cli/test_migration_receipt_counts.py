@@ -341,22 +341,38 @@ def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_json
         pytest.param(
             {"migrated_at_utc": "2026-10-01T00:00:00Z"}, "2026-10-01T00:00:00Z", id="valid"
         ),
+        pytest.param(
+            {"migrated_at_utc": "2024-02-29T12:34:56Z"}, "2024-02-29T12:34:56Z", id="leap-day"
+        ),
         *[
-            pytest.param({"migrated_at_utc": value}, str(value), id=case)
+            pytest.param({"migrated_at_utc": value}, "an earlier run", id=case)
             for case, value in [
                 ("empty-text", ""),
+                ("whitespace", " \t"),
                 ("numeric-text", "0"),
                 ("other-text", "legacy display date"),
                 ("zero", 0),
                 ("negative", -1),
                 ("fractional", 0.5),
-                ("boolean", False),
+                ("false", False),
+                ("true", True),
                 ("empty-list", []),
-                ("object", {}),
+                ("nonempty-list", ["2026-10-01T00:00:00Z"]),
+                ("empty-object", {}),
+                ("object", {"date": "2026-10-01T00:00:00Z"}),
                 ("nan", float("nan")),
                 ("infinity", float("inf")),
                 ("negative-infinity", float("-inf")),
                 ("large-integer", 10**400),
+                ("invalid-day", "2026-02-29T12:34:56Z"),
+                ("invalid-time", "2026-10-01T24:00:00Z"),
+                ("date-only", "2026-10-01"),
+                ("offset", "2026-10-01T00:00:00+00:00"),
+                ("fractional-seconds", "2026-10-01T00:00:00.123Z"),
+                ("unpadded", "2026-1-01T00:00:00Z"),
+                ("space-separator", "2026-10-01 00:00:00Z"),
+                ("lowercase", "2026-10-01t00:00:00z"),
+                ("trailing-newline", "2026-10-01T00:00:00Z\n"),
             ]
         ],
     ],

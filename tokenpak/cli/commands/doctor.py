@@ -20,12 +20,14 @@ __all__ = (
 import importlib.util
 import json
 import os
+import re
 import socket
 import sqlite3
 import sys
 import time
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from os import PathLike
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
@@ -696,7 +698,16 @@ def _custom_provider_counts() -> tuple[int | None, int | None, str]:
 
 def _migration_receipt_date(receipt: dict[str, Any]) -> str:
     date = receipt.get("migrated_at_utc")
-    return "an earlier run" if date is None else str(date)
+    # Migration receipts have used this UTC format since they were introduced.
+    if not isinstance(date, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", date
+    ):
+        return "an earlier run"
+    try:
+        datetime.strptime(date, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return "an earlier run"
+    return date
 
 
 def run_doctor(
