@@ -118,6 +118,45 @@ def test_inferred_source_has_no_explicit_catalog_rates(cheaper_catalog):
     assert registry.get_cheaper_alternative("claude-sonnet-unlisted") is None
 
 
+@pytest.mark.parametrize(
+    ("source_rates", "candidate_rates"),
+    [
+        ({"input": 10**310}, {"input": 0.5}),
+        ({"input": 10**310}, {"input": 0.0}),
+        ({"input": 10**311}, {"input": 10**310}),
+        ({"output": 10**311}, {"output": 10**310}),
+    ],
+    ids=[
+        "fractional-input",
+        "zero-input",
+        "oversized-candidate-input",
+        "oversized-candidate-output",
+    ],
+)
+def test_oversized_rates_are_ineligible(cheaper_catalog, source_rates, candidate_rates):
+    registry, _ = cheaper_catalog(
+        {
+            "gpt-source-1": {"tier": 3, **source_rates},
+            "gpt-pricier-output-1": {
+                "input": 10**309,
+                "output": source_rates.get("output", 16) + 1,
+            },
+            "gpt-candidate-1": {"input": 2, "output": 6, **candidate_rates},
+            "gpt-normal-source-1": {"tier": 3, "input": 10, "output": 10},
+            "gpt-normal-candidate-1": {"tier": 1, "input": 3, "output": 7},
+        }
+    )
+    assert registry.get_cheaper_alternative("gpt-source-1") is None
+    assert registry.resolve("gpt-source-1").input_per_mtok == source_rates.get("input", 8)
+    assert registry.resolve("gpt-candidate-1").output_per_mtok == candidate_rates.get("output", 6)
+    assert registry.get_cheaper_alternative("gpt-normal-source-1") is not None
+
+
+def test_zero_rate_candidate_qualifies(cheaper_catalog):
+    registry, _ = cheaper_catalog({"gpt-free-1": {"input": 0.0, "output": 0.0}})
+    assert registry.get_cheaper_alternative("gpt-source-1") == ("gpt-free-1", 1.0)
+
+
 @pytest.mark.parametrize("value", ["", " ", "invalid", "2027-02-29", 20270101, 1.5, True, [], {}])
 def test_malformed_retirement_does_not_hide_eligible_catalog_rows(cheaper_catalog, value):
     registry, path = cheaper_catalog(
