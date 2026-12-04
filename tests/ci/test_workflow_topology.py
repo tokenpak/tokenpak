@@ -200,38 +200,230 @@ def test_lockfile_requires_frozen_root_tests_on_every_supported_python() -> None
     assert "exit 1" in result_check["run"]
 
 
-def test_javascript_and_workflow_jobs_carry_the_required_commands() -> None:
-    jobs = _workflow()["jobs"]
-    javascript_job = jobs["javascript_sdk"]
-    javascript = _commands(javascript_job)
-    workflow = _commands(jobs["workflow_release"])
+AUDIT_COMMAND = "npm audit --include=dev --audit-level=high"
+AUDIT_DIRECTORIES = ("sdk", "packages/tokenpak-js")
 
-    for command in ("npm ci", "npm run build", "npm test"):
-        assert command in javascript
-    audit_steps = [
-        step
-        for step in javascript_job["steps"]
-        if step.get("run", "").strip() == "npm audit --include=dev --audit-level=high"
-    ]
-    assert len(audit_steps) == 1, "javascript_sdk must run npm audit as a standalone step"
-    audit_step = audit_steps[0]
 
-    # Keep failure handling static and use the default success() step condition.
-    assert javascript_job.get("continue-on-error", "false") == "false", (
-        "javascript_sdk must fail when npm audit fails"
-    )
-    assert audit_step.get("continue-on-error", "false") == "false", (
-        "npm audit step must propagate failure"
-    )
-    assert "if" not in audit_step, "npm audit step must run whenever prior steps succeed"
-    matrix = javascript_job["strategy"]["matrix"]["include"]
-    assert {entry["package-directory"] for entry in matrix} == {
-        "sdk",
-        "packages/tokenpak-js",
+def _assert_pr_audit_topology(workflow: dict) -> None:
+    assert {key: value for key, value in workflow.items() if key != "jobs"} == {
+        "name": "Risk-selected CI",
+        "on": {
+            "pull_request": {"branches": ["main", "develop"]},
+            "push": {"branches": ["main", "develop"]},
+            "workflow_dispatch": {
+                "inputs": {
+                    "base_sha": {
+                        "description": "Exact ancestor commit for delta trust and secret scans",
+                        "required": "true",
+                        "type": "string",
+                    }
+                }
+            },
+        },
+        "concurrency": {
+            "group": "risk-selected-${{ github.workflow }}-${{ github.ref }}",
+            "cancel-in-progress": "true",
+        },
+        "permissions": {"contents": "read"},
+    }, "PR audit workflow context changed"
+
+    job = workflow["jobs"]["javascript_sdk"]
+    checkout, setup_node = (step.get("uses", "") for step in job["steps"][:2])
+    assert re.fullmatch(r"actions/checkout@[0-9a-fA-F]{40}", checkout)
+    assert re.fullmatch(r"actions/setup-node@[0-9a-fA-F]{40}", setup_node)
+    assert job == {
+        "name": "JavaScript SDK frozen install and audit (${{ matrix.package-name }})",
+        "needs": "changes",
+        "if": "${{ always() && needs.changes.outputs.run_javascript_sdk == 'true' }}",
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": "30",
+        "strategy": {
+            "fail-fast": "false",
+            "matrix": {
+                "include": [
+                    {
+                        "package-name": directory.rsplit("/", 1)[-1],
+                        "package-directory": directory,
+                        "lockfile": f"{directory}/package-lock.json",
+                    }
+                    for directory in AUDIT_DIRECTORIES
+                ],
+            },
+        },
+        "defaults": {"run": {"working-directory": "${{ matrix.package-directory }}"}},
+        "steps": [
+            {"uses": checkout, "with": {"ref": "${{ needs.changes.outputs.head }}"}},
+            {
+                "uses": setup_node,
+                "with": {
+                    "node-version": "22.18.0",
+                    "cache": "npm",
+                    "cache-dependency-path": "${{ matrix.lockfile }}",
+                },
+            },
+            {
+                "name": "Verify manifest and lock exist",
+                "run": "test -f package.json && test -f package-lock.json",
+            },
+            {"name": "Frozen dependency install", "run": "npm ci"},
+            {"name": "Build and typecheck", "run": "npm run build"},
+            {"name": "Run SDK tests", "run": "npm test -- --runInBand"},
+            {"name": "Audit production and development dependencies", "run": AUDIT_COMMAND},
+        ],
+    }, "javascript_sdk audit job context changed"
+
+
+def _assert_pr_audit_inputs(root: Path) -> None:
+    for directory in AUDIT_DIRECTORIES:
+        package = root / directory
+        lockfile = package / "package-lock.json"
+        assert lockfile.is_file(), lockfile
+        for filename in (".npmrc", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"):
+            path = package / filename
+            assert not path.exists() and not path.is_symlink(), path
+
+
+def test_pr_audit_topology() -> None:
+    _assert_pr_audit_topology(_workflow())
+    _assert_pr_audit_inputs(ROOT)
+
+
+@pytest.mark.parametrize(
+    ("level", "key", "value"),
+    [
+        ("workflow", "env", {"NPM_CONFIG_REGISTRY": "https://example.invalid"}),
+        ("workflow", "defaults", {"run": {"shell": "bash {0}", "working-directory": "sdk"}}),
+        ("workflow", "on", {"push": {"branches": ["main"]}}),
+        ("job", "env", {"NPM_CONFIG_REGISTRY": "https://example.invalid"}),
+        ("job", "continue-on-error", "true"),
+        ("job", "if", "false"),
+        ("job", "runs-on", "windows-latest"),
+        ("job", "container", {"image": "node:22"}),
+        ("job", "concurrency", {"group": "audit", "cancel-in-progress": "true"}),
+        ("job-defaults", "shell", "bash {0}"),
+        ("job-defaults", "working-directory", "sdk"),
+        ("matrix", "include", [{"package-directory": "sdk"}]),
+        ("audit", "env", {"NPM_CONFIG_REGISTRY": "https://example.invalid"}),
+        ("audit", "shell", "bash {0}"),
+        ("audit", "working-directory", "sdk"),
+        ("audit", "continue-on-error", "true"),
+        ("audit", "if", "false"),
+        ("audit", "run", AUDIT_COMMAND + " || true"),
+        ("audit", "run", AUDIT_COMMAND + "; exit 0"),
+        ("audit", "run", AUDIT_COMMAND + " --registry=https://example.invalid"),
+        ("audit", "run", AUDIT_COMMAND + " --omit=dev"),
+        ("audit", "run", AUDIT_COMMAND + " --audit-level=none"),
+        ("audit", "run", AUDIT_COMMAND.replace(" --include=dev", "")),
+        ("checkout-inputs", "ref", "other-branch"),
+        ("checkout-inputs", "path", "other-directory"),
+        ("setup-inputs", "registry-url", "https://example.invalid"),
+        ("install", "run", 'echo "NPM_CONFIG_OMIT=dev" >> "$GITHUB_ENV"'),
+        ("build", "run", 'echo "/tmp/bin" >> "$GITHUB_PATH"'),
+    ],
+    ids=[
+        "workflow-env",
+        "workflow-defaults",
+        "missing-pr-trigger",
+        "job-env",
+        "job-mask",
+        "job-condition",
+        "runner",
+        "container",
+        "concurrency",
+        "job-shell",
+        "job-directory",
+        "matrix-drop",
+        "audit-registry",
+        "audit-shell",
+        "audit-directory",
+        "audit-mask",
+        "audit-condition",
+        "or-true",
+        "exit-zero",
+        "registry-flag",
+        "omit-dev",
+        "audit-level",
+        "missing-flag",
+        "checkout-ref",
+        "checkout-path",
+        "setup-registry",
+        "github-env",
+        "github-path",
+    ],
+)
+def test_pr_audit_rejects_context_overrides(level: str, key: str, value: object) -> None:
+    workflow = _workflow()
+    job = workflow["jobs"]["javascript_sdk"]
+    steps = job["steps"]
+    context = {
+        "workflow": workflow,
+        "job": job,
+        "job-defaults": job["defaults"]["run"],
+        "matrix": job["strategy"]["matrix"],
+        "audit": steps[-1],
+        "checkout-inputs": steps[0]["with"],
+        "setup-inputs": steps[1]["with"],
+        "install": steps[3],
+        "build": steps[4],
     }
-    assert javascript_job["defaults"]["run"]["working-directory"] == (
-        "${{ matrix.package-directory }}"
-    )
+    context[level][key] = value
+
+    with pytest.raises(AssertionError, match="audit .*context changed"):
+        _assert_pr_audit_topology(workflow)
+
+
+def test_pr_audit_rejects_added_action() -> None:
+    workflow = _workflow()
+    workflow["jobs"]["javascript_sdk"]["steps"].insert(2, {"uses": "example/action@" + "a" * 40})
+    with pytest.raises(AssertionError, match="audit job context changed"):
+        _assert_pr_audit_topology(workflow)
+
+
+@pytest.mark.parametrize("step_index", [0, 1])
+@pytest.mark.parametrize("action,ref", [("example/action", "a" * 40), ("", "v7"), ("", "a" * 39)])
+def test_pr_audit_requires_expected_sha_pinned_actions(
+    step_index: int, action: str, ref: str
+) -> None:
+    workflow = _workflow()
+    step = workflow["jobs"]["javascript_sdk"]["steps"][step_index]
+    action = action or step["uses"].split("@")[0]
+    step["uses"] = f"{action}@{ref}"
+    with pytest.raises(AssertionError, match="fullmatch"):
+        _assert_pr_audit_topology(workflow)
+
+
+def test_pr_audit_accepts_action_sha_updates() -> None:
+    workflow = _workflow()
+    for step in workflow["jobs"]["javascript_sdk"]["steps"][:2]:
+        step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
+    _assert_pr_audit_topology(workflow)
+
+
+@pytest.mark.parametrize("directory", AUDIT_DIRECTORIES)
+@pytest.mark.parametrize(
+    "filename",
+    [".npmrc", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "package-lock.json"],
+)
+def test_pr_audit_requires_unambiguous_lockfile(
+    tmp_path: Path, directory: str, filename: str
+) -> None:
+    for package in AUDIT_DIRECTORIES:
+        (tmp_path / package).mkdir(parents=True)
+        (tmp_path / package / "package-lock.json").touch()
+
+    path = tmp_path / directory / filename
+    if filename == "package-lock.json":
+        path.unlink()
+    else:
+        path.touch()
+
+    with pytest.raises(AssertionError, match=re.escape(filename)):
+        _assert_pr_audit_inputs(tmp_path)
+
+
+def test_workflow_release_job_carries_the_required_commands() -> None:
+    jobs = _workflow()["jobs"]
+    workflow = _commands(jobs["workflow_release"])
     assert any(
         step.get("uses", "").startswith("actions/setup-go@")
         for step in jobs["workflow_release"]["steps"]
