@@ -218,11 +218,13 @@ def _sanitize_headers(raw_headers: Mapping[str, str]) -> dict[str, str]:
 def _suggest_model(requested: str) -> Optional[str]:
     """Return the closest known model name for a given (possibly wrong) model string."""
 
-    from tokenpak.models import known_models
+    from tokenpak.models import get_registry
+    from tokenpak.models._registry import _utc_today
 
-    _known = known_models()
-    if not _known or not requested:
+    if not requested:
         return None
+    today = _utc_today()
+    _known = [info.model_id for info in get_registry().all_models() if info._is_active_on(today)]
     req_l = requested.lower()
     # Exact partial match first
     for m in _known:
