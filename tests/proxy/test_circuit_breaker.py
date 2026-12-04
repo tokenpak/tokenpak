@@ -1367,9 +1367,13 @@ class TestCatalogTiers:
         # Readers of ModelInfo.tier keep the legacy default, and the row keeps its prices.
         info = registry.resolve("gpt-source-1")
         assert (info.tier, info.input_per_mtok, info.output_per_mtok) == (2, 10, 20)
+        # get_all_tiers shows the same default; the ranking map marks the row unranked.
         tiers = registry.get_all_tiers()
-        assert "gpt-source-1" not in tiers and "openai/gpt-source-1" not in tiers
+        assert tiers["gpt-source-1"] == tiers["openai/gpt-source-1"] == 2
+        ranking = registry.get_ranking_tiers()
+        assert ranking["gpt-source-1"] is None and ranking["openai/gpt-source-1"] is None
         assert tiers["gpt-valid-source-1"] == tiers["openai/gpt-valid-source-1"] == 3
+        assert ranking["gpt-valid-source-1"] == ranking["openai/gpt-valid-source-1"] == 3
         assert registry.get_cheaper_alternative("gpt-valid-source-1") == ("gpt-eligible-1", 0.5)
         warnings = [r.getMessage() for r in caplog.records if r.getMessage().endswith(" tier")]
         assert warnings == ([] if tier is _NO_TIER else ["Model gpt-source-1: invalid tier"])
@@ -1397,6 +1401,7 @@ class TestCatalogTiers:
         assert registry.get_cheaper_alternative("gpt-source-1") == expected
         assert registry.resolve("gpt-source-1").tier == tier
         assert registry.get_all_tiers()["gpt-source-1"] == tier
+        assert registry.get_ranking_tiers()["gpt-source-1"] == tier
 
     def test_valid_source_tier_skips_tiers_without_candidates(self, tmp_path, monkeypatch):
         registry = _catalog_registry(
@@ -1431,7 +1436,8 @@ class TestCatalogTiers:
         assert registry.get_cheaper_alternative("gpt-srca-1") == ("gpt-eligiblea-1", 0.5)
         assert registry.get_cheaper_alternative("gpt-srcb-1") == ("gpt-eligibleb-1", 0.5)
         assert registry.resolve("gpt-candidate-1").input_per_mtok == 6
-        assert "gpt-candidate-1" not in registry.get_all_tiers()
+        assert registry.get_all_tiers()["gpt-candidate-1"] == 2
+        assert registry.get_ranking_tiers()["gpt-candidate-1"] is None
 
     @pytest.mark.parametrize("tier", _VALID_TIERS)
     def test_valid_candidate_tier_competes_in_its_own_tier(self, tmp_path, monkeypatch, tier):
@@ -1443,6 +1449,7 @@ class TestCatalogTiers:
         assert registry.get_cheaper_alternative("gpt-srca-1")[0] == expected_a
         assert registry.get_cheaper_alternative("gpt-srcb-1")[0] == expected_b
         assert registry.get_all_tiers()["gpt-candidate-1"] == tier
+        assert registry.get_ranking_tiers()["gpt-candidate-1"] == tier
 
     def test_bundled_catalog_tiers_are_carried_forward(self):
         rows = json.loads(_registry._SEED_CATALOG_PATH.read_text(encoding="utf-8"))["models"]
@@ -1453,21 +1460,25 @@ class TestCatalogTiers:
             assert _is_catalog_tier(row["tier"])
             assert tiers[model] == tiers[f"{row['provider']}/{model}"] == row["tier"]
             assert registry.resolve(model).tier == row["tier"]
+        assert registry.get_ranking_tiers() == tiers
 
     @pytest.mark.parametrize(
         "model", ["dall-e-3-unlisted", "my-finetune-x", "claude-sonnet-unlisted"]
     )
-    def test_registered_fallback_tier_is_not_a_catalog_tier(self, tmp_path, monkeypatch, model):
+    def test_registered_fallback_tier_is_kept_as_before(self, tmp_path, monkeypatch, model):
         registry = _catalog_registry(
             tmp_path, monkeypatch, {"gpt-source-1": {"tier": 3, "input": 10, "output": 20}}
         )
         # Discovery registers what resolve() infers for a model the catalog does not list.
         info = registry.resolve(model)
         registry.register(info)
-        family = info.tier if model.startswith("claude-sonnet") else None
-        assert registry.get_all_tiers().get(model) == family
+        # As before this change, the inferred tier is listed for the broker to rank.
+        assert (info.source, info.tier) == ("inferred", 2)
+        assert registry.get_all_tiers()[model] == registry.get_ranking_tiers()[model] == 2
         assert registry.get_all_tiers()["gpt-source-1"] == 3
+        # Suggestions take only catalog rows, so an inferred model is never suggested.
         assert registry.get_cheaper_alternative(model) is None
+        assert registry.get_cheaper_alternative("gpt-source-1") is None
 
 
 class _EndpointHandler:

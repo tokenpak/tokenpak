@@ -99,6 +99,8 @@ class ModelInfo:
     price_status: object = "official"
     _has_explicit_rates: bool = True
     _valid_retirement: bool = True
+    # False for a catalog row whose tier is missing or invalid: ``tier`` then
+    # holds the display default, which tier rankings never use.
     _has_explicit_tier: bool = True
 
     def _is_active_on(self, day: date) -> bool:
@@ -313,10 +315,7 @@ class ModelRegistry:
         return self._provider_aware_default(model)
 
     def _provider_aware_default(self, model: str) -> ModelInfo:
-        """Last-resort default based on provider prefix detection.
-
-        Its tier is a default, not a catalog tier, so tier rankings never use it.
-        """
+        """Last-resort default based on provider prefix detection."""
         provider = self.detect_provider(model)
         if provider == "openai":
             return ModelInfo(
@@ -326,7 +325,6 @@ class ModelRegistry:
                 input_per_mtok=2.50,
                 output_per_mtok=10.0,
                 source="inferred",
-                _has_explicit_tier=False,
             )
         # Default to sonnet-class pricing
         return ModelInfo(
@@ -338,7 +336,6 @@ class ModelRegistry:
             cache_read_per_mtok=0.30,
             cache_write_per_mtok=3.75,
             source="inferred",
-            _has_explicit_tier=False,
         )
 
     def _lookup_context_window(self, model: str) -> int | None:
@@ -504,23 +501,35 @@ class ModelRegistry:
         return (best.model_id, round(savings, 2))
 
     def get_all_tiers(self) -> dict[str, int]:
-        """Return model_id → tier mapping for known models with a stated tier.
+        """Return model_id → tier mapping for all known models.
 
-        Rows whose catalog tier is missing or invalid are left out, so tier
-        rankings never use the default that the loader filled in.
+        A catalog row whose tier is missing or invalid shows the display
+        default 2; tier rankings read :meth:`get_ranking_tiers` instead.
         """
         self._ensure_loaded()
         with self._lock:
-            ranked = [
-                (mid, info, tier)
-                for mid, info in self._models.items()
-                if (tier := info._ranking_tier()) is not None
-            ]
-            result = {mid: tier for mid, _info, tier in ranked}
+            result = {mid: info.tier for mid, info in self._models.items()}
             # Also add provider-prefixed versions for backward compat
-            for mid, info, tier in ranked:
+            for mid, info in self._models.items():
                 prefixed = f"{info.provider}/{mid}"
-                result[prefixed] = tier
+                result[prefixed] = info.tier
+        return result
+
+    def get_ranking_tiers(self) -> dict[str, int | None]:
+        """Return model_id → tier mapping for tier rankings, such as the broker's.
+
+        It has the names of :meth:`get_all_tiers`. A catalog row whose tier is
+        missing or invalid, and the id of a row that could not be read, map to
+        ``None``: such a model is listed, so a ranking can tell it from a name
+        that is not listed, and it is never ranked.
+        """
+        self._ensure_loaded()
+        with self._lock:
+            result = {mid: info._ranking_tier() for mid, info in self._models.items()}
+            for mid, info in self._models.items():
+                result[f"{info.provider}/{mid}"] = info._ranking_tier()
+            for mid in self._skipped:
+                result[mid] = None
         return result
 
     def get_default_routes(self) -> dict[str, str]:
