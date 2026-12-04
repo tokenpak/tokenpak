@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from tokenpak.models import get_registry
@@ -46,7 +46,7 @@ class TestCatalogFreshness:
         updated = raw.get("_meta", {}).get("updated")
         assert updated, "_meta.updated is missing from the seed catalog"
         updated_date = date.fromisoformat(updated)
-        age_days = (date.today() - updated_date).days
+        age_days = (datetime.now(timezone.utc).date() - updated_date).days
         assert 0 <= age_days <= _STALENESS_DAYS, (
             f"_meta.updated ({updated}) is {age_days} days old — refresh the "
             f"catalog and bump _meta.updated (staleness window is "

@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, Iterator, Optional, cast
 
 PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", "http://127.0.0.1:8766")
 
@@ -83,27 +86,80 @@ def _load_settings_for_update(path: Optional[Path] = None) -> Dict[str, Any]:
     return cast(Dict[str, Any], data)
 
 
-def _atomic_write_settings(data: Dict[str, Any]) -> None:
-    p = _settings_path()
+@contextmanager
+def _atomic_replacement(path: Path) -> Iterator[Path]:
+    """Stage a replacement beside its destination and clean up on failure."""
+    fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    tmp = Path(name)
+    try:
+        os.close(fd)
+        yield tmp
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _atomic_write_settings(data: Dict[str, Any], path: Optional[Path] = None) -> None:
+    p = path if path is not None else _settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=p.parent, delete=False, suffix=".tmp") as f:
+    with _atomic_replacement(p) as tmp, tmp.open("w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-        tmp = f.name
-    os.replace(tmp, p)
 
 
-def _backup_settings() -> Optional[Path]:
-    p = _settings_path()
-    if not p.exists():
+def _backup_settings(
+    path: Optional[Path] = None, *, record_missing: bool = False
+) -> Optional[Path]:
+    p = path if path is not None else _settings_path()
+    exists = p.exists()
+    if not exists and not record_missing:
         return None
-    bak = p.with_suffix(".json.bak")
-    shutil.copy2(p, bak)
+    latest = _latest_settings_backup(p)
+    if not exists and latest is None:
+        return None
+    timestamp = time.time_ns()
+    # Restore orders snapshots by their numeric suffix, even if the clock moves back.
+    if latest is not None and latest.suffix != ".bak":
+        timestamp = max(timestamp, int(latest.suffix[1:]) + 1)
+    while True:
+        bak = p.with_name(f"{p.name}.bak.{timestamp}")
+        try:
+            fd = os.open(bak, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            timestamp += 1
+        else:
+            break
+    try:
+        with os.fdopen(fd, "wb") as backup:
+            if exists:
+                with p.open("rb") as source:
+                    shutil.copyfileobj(source, backup)
+            else:
+                backup.write(b"{}")
+    except BaseException:
+        bak.unlink()
+        raise
     return bak
+
+
+def _latest_settings_backup(path: Optional[Path] = None) -> Optional[Path]:
+    p = path if path is not None else _settings_path()
+    legacy = p.with_suffix(".json.bak")
+    backups = (
+        candidate
+        for candidate in p.parent.glob(f"{legacy.name}.*")
+        if candidate.suffix[1:].isascii() and candidate.suffix[1:].isdigit() and candidate.is_file()
+    )
+    return max(
+        backups,
+        key=lambda candidate: int(candidate.suffix[1:]),
+        default=legacy if legacy.is_file() else None,
+    )
 
 
 def restore_backup(bak: Optional[Path]) -> bool:
     if bak and bak.exists():
-        shutil.copy2(bak, _settings_path())
+        with _atomic_replacement(_settings_path()) as tmp:
+            shutil.copyfile(bak, tmp)
         return True
     return False
 
@@ -114,7 +170,7 @@ def detect_claude_binary() -> Optional[str]:
 
 def detect_claude_dir() -> Optional[Path]:
     p = Path.home() / ".claude"
-    return p if p.exists() else None
+    return p if p.is_dir() else None
 
 
 def auto_detect_mode() -> str:
@@ -130,7 +186,12 @@ def auto_detect_mode() -> str:
 
 
 def select_mode(mode: Optional[str] = None) -> str:
-    return mode or auto_detect_mode()
+    selected = auto_detect_mode() if mode is None else mode
+    if selected not in MODE_PROFILE_MAP:
+        raise ValueError(
+            f"Invalid Claude Code mode {selected!r}. Choose one of: {', '.join(MODE_PROFILE_MAP)}"
+        )
+    return selected
 
 
 def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[str, Any]:
@@ -139,11 +200,21 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
     Raises ``ClaudeSettingsError`` before writing anything when an existing
     ``settings.json`` cannot be parsed; the file is left byte-for-byte intact.
     """
+    mode = select_mode(mode)
     settings = _load_settings_for_update()
     env = settings.setdefault("env", {})
     env["ANTHROPIC_BASE_URL"] = proxy_url
-    env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP.get(mode, "balanced")
-    _atomic_write_settings(settings)
+    env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP[mode]
+    # An empty snapshot stops uninstall from walking into an older cycle
+    # when there was no settings file to back up for this install.
+    record_missing = not _settings_path().exists()
+    backup = _backup_settings(record_missing=record_missing)
+    try:
+        _atomic_write_settings(settings)
+    except BaseException:
+        if record_missing and backup is not None:
+            backup.unlink(missing_ok=True)
+        raise
     return settings
 
 
@@ -182,7 +253,14 @@ def run_install_cmd(args: Any) -> None:
     first step, so nothing else is installed around a file we refused to
     touch and no caller can mistake the run for a completed install.
     """
-    mode = getattr(args, "mode", None) or auto_detect_mode()
+    mode = select_mode(getattr(args, "mode", None))
+    if not detect_claude_binary() and not detect_claude_dir():
+        print(
+            "Claude Code was not found: no 'claude' binary on PATH or ~/.claude directory. "
+            "Install Claude Code before configuring TokenPak.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
     proxy_url = getattr(args, "proxy_url", PROXY_URL) or PROXY_URL
     configure_settings(mode=mode, proxy_url=proxy_url)
     if getattr(args, "systemd", False):

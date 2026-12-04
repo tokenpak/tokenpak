@@ -12,8 +12,8 @@
       <div class="stat-value {{ 'warn' if error_count > 0 else '' }}">{{ error_count if error_count is defined else "—" }}</div>
     </div>
     <div class="stat-card">
-      <div class="stat-label">OTLP export</div>
-      <div class="stat-value">{{ otlp_status if otlp_status is defined else "not configured" }}</div>
+      <div class="stat-label">OTLP endpoint</div>
+      <div class="stat-value">{{ "configured" if otlp_status == "active" else "not configured" }}</div>
     </div>
   </div>
 
@@ -39,13 +39,11 @@
   </div>
 
   <div class="panel-section">
-    <h3>OTLP Export Status</h3>
+    <h3>OTLP Endpoint Configuration</h3>
     {% if otlp_status == "active" %}
-      <p class="ok">OTLP exporter is active and sending traces.</p>
-    {% elif otlp_status == "disabled" %}
-      <p class="mute">OTLP export is disabled. Set <code>TOKENPAK_OTLP_ENDPOINT</code> to enable.</p>
+      <p><code>TOKENPAK_OTEL_ENDPOINT</code> is set. The dashboard does not verify delivery.</p>
     {% else %}
-      <p class="empty-state">OTLP export not configured. Set <code>TOKENPAK_OTLP_ENDPOINT</code> to enable trace export.</p>
+      <p class="empty-state">Set <code>TOKENPAK_OTEL_ENDPOINT</code> to an OTLP/HTTP collector base URL to configure the exporter.</p>
     {% endif %}
   </div>
 

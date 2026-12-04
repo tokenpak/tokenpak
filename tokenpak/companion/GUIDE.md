@@ -115,7 +115,8 @@ tokenpak integrate claude-code --apply --tier auto   # tier at integrate time
 Notes:
 
 - Every **client-config tier write** is additive with a backup first
-  (`settings.json.bak` / `config.toml.bak`). `permissions.allow` / `deny` /
+  (`settings.json.bak.<timestamp>` for Claude Code, `config.toml.bak` for Codex).
+  `permissions.allow` / `deny` /
   `ask` arrays, env blocks, profiles, MCP config and comments are preserved.
   Launcher defaults use a separate atomic TokenPak state file and do not edit
   either client config.

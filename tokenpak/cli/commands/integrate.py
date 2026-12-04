@@ -246,9 +246,8 @@ def _instr_codex(proxy_url: str) -> str:
 def _apply_claude_code(proxy_url: str) -> ApplyResult:
     """Write ANTHROPIC_BASE_URL + TOKENPAK_PROFILE into Claude Code settings.json.
 
-    Cribs from tokenpak/cli/commands/install.py which already has atomic-write
-    + backup logic. Always backs up the existing settings.json first so users
-    can revert with `cp ~/.claude/settings.json.bak ~/.claude/settings.json`.
+    Saves a timestamped backup of existing settings before writing so users
+    can restore it with `tokenpak integrate claude-code --revert`.
 
     An existing settings.json that cannot be parsed is a failure, reported
     before anything is written: neither the file nor an earlier ``.bak`` is
@@ -282,7 +281,6 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
 
     bak: Optional[Path] = None
     try:
-        bak = _backup_settings()
         env = settings.setdefault("env", {})
         prev_base = env.get("ANTHROPIC_BASE_URL")
         prev_profile = env.get("TOKENPAK_PROFILE")
@@ -292,6 +290,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
 
         env["ANTHROPIC_BASE_URL"] = proxy_url
         env["TOKENPAK_PROFILE"] = profile
+        bak = _backup_settings()
         _atomic_write_settings(settings)
 
         changes: list[str] = []
@@ -319,17 +318,9 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             rollback_cmd=rollback,
         )
     except Exception as exc:
-        # Best-effort rollback if we have a backup
-        try:
-            if bak is not None:
-                from tokenpak.cli.commands.install import restore_backup
-
-                restore_backup(bak)
-        except Exception:
-            pass
         return ApplyResult(
             ok=False,
-            summary="Claude Code apply failed (rollback attempted).",
+            summary="Claude Code apply failed.",
             error=str(exc),
             backup_path=str(bak) if bak else None,
         )
@@ -693,16 +684,15 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
 
 # ---------------------------------------------------------------------------
 # Backup locators — return existing .bak path for --revert, or None.
-# Convention: all appliers write <original_path>.bak (e.g. settings.json.bak).
+# Claude Code uses timestamped backups. Other appliers use <original_path>.bak.
 # ---------------------------------------------------------------------------
 
 
 def _bak_claude_code() -> Optional[Path]:
     try:
-        from tokenpak.cli.commands.install import _settings_path
+        from tokenpak.cli.commands.install import _latest_settings_backup
 
-        bak = _settings_path().with_suffix(".json.bak")
-        return bak if bak.exists() else None
+        return _latest_settings_backup()
     except Exception:
         return None
 
@@ -878,13 +868,15 @@ def _revert_integration(integration: Integration) -> ApplyResult:
             ok=True,
             summary=f"Nothing to revert — no backup found for {integration.label}.",
         )
-    # Target: strip trailing .bak from the backup filename
-    # e.g. settings.json.bak → settings.json  (.stem of a path whose suffix is .bak)
-    target = bak.parent / bak.stem
+    from tokenpak.cli.commands.install import _atomic_replacement
+
+    target_name = bak.stem
+    if integration.key == "claude-code" and target_name == "settings.json.bak":
+        target_name = "settings.json"
+    target = bak.with_name(target_name)
     try:
-        tmp = target.with_name(target.name + ".revert_tmp")
-        shutil.copy2(bak, tmp)
-        os.replace(tmp, target)
+        with _atomic_replacement(target) as tmp:
+            shutil.copy2(bak, tmp)
         return ApplyResult(
             ok=True,
             summary=f"Reverted {target} from {bak.name}.",
@@ -1411,9 +1403,9 @@ def run_integrate(args: argparse.Namespace) -> int:
         if not result.ok:
             return 1
         if tier_engaged and tier is not None:
-            # The base applier already backed up the pre-apply file state;
-            # a second backup here would overwrite that .bak with a
-            # post-apply copy, so the tier write reuses the existing one.
+            # Claude Code backups use unique numeric timestamp suffixes.
+            # Skip a post-apply backup for the tier write so --revert still
+            # selects the original pre-apply snapshot.
             return _apply_tier_and_render(integration.key, tier, backup=False)
         return 0
 

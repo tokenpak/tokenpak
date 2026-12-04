@@ -12,6 +12,7 @@ Verifies that:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -57,7 +58,8 @@ def _get_health(port: int, host: str = "127.0.0.1") -> dict:
 class TestCliServeSmoke:
     """Smoke test for `tokenpak serve` CLI command."""
 
-    def test_cli_serve_zero_config(self, tmp_path):
+    @pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+    def test_cli_serve_zero_config(self, tmp_path, encoding):
         """
         AC1: `tokenpak serve` works with zero config (no flags).
 
@@ -75,32 +77,41 @@ class TestCliServeSmoke:
         sock.close()
 
         # Spawn `tokenpak serve --port <port>`
+        home = str(tmp_path)
+        env = dict(
+            os.environ,
+            HOME=home,
+            USERPROFILE=home,
+            APPDATA=home,
+            LOCALAPPDATA=home,
+            TOKENPAK_HOME=home,
+            PYTHONIOENCODING=encoding,
+            PYTHONUNBUFFERED="1",
+        )
         proc = subprocess.Popen(
             [sys.executable, "-m", "tokenpak", "serve", "--port", str(port)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            env=env,
+            encoding=encoding,
         )
 
         try:
-            # Wait for health endpoint
-            assert _wait_health(port, timeout=10), (
-                f"Server did not respond on port {port} within 10s"
-            )
-
-            # Verify /health returns 200 + JSON
-            health = _get_health(port)
-            assert isinstance(health, dict), f"Expected JSON dict, got {type(health)}"
-            assert health.get("status") in ("ok", "healthy"), f"Unexpected health status: {health}"
-
+            health = _get_health(port) if _wait_health(port, timeout=10) else None
         finally:
-            # Kill process cleanly
             proc.terminate()
             try:
-                proc.wait(timeout=5)
+                stdout, stderr = proc.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait()
+                stdout, stderr = proc.communicate()
+
+        assert isinstance(health, dict), (
+            f"Server did not return health JSON on port {port} (exit {proc.returncode}):\n"
+            f"{stdout}\n{stderr}"
+        )
+        assert health.get("status") in ("ok", "healthy"), f"Unexpected health status: {health}"
+        assert "Welcome to TokenPak!" in stdout
 
     def test_cli_serve_with_port_flag(self, tmp_path):
         """
