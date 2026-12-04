@@ -9,23 +9,26 @@ against the pull request URL and returns 404. Nothing else checks an absolute
 link, so renaming or removing either heading would quietly leave the link
 opening the top of the file instead of the guidance.
 
-These tests read every same-repository GitHub file link in the template,
-resolve its path against this checkout and its fragment against the anchors
-GitHub generates for that file's headings, and require both changelog guidance
-links to be present, so deleting a link cannot make them pass. They read local
-files only.
+These tests parse the template and the linked files as CommonMark with
+markdown-it-py, as GitHub's renderer does, plus GitHub's table, strikethrough
+and bare-URL autolink extensions. They take the destination of every link that
+GitHub renders to a file of this repository, resolve its path against this
+checkout and its fragment against the anchors GitHub generates for the
+target's Markdown headings, and require both changelog guidance links to be
+present, so deleting a link cannot make them pass. They read local files only.
 """
 
 from __future__ import annotations
 
-import html
 import os
 import re
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote
 
 import pytest
+from markdown_it import MarkdownIt
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
@@ -38,35 +41,19 @@ CHANGELOG_GUIDANCE = (
     ("AGENTS.md", "changelog-entries"),
 )
 
+_MARKDOWN = MarkdownIt("commonmark").enable(["table", "strikethrough"])
 _MARKDOWN_SUFFIXES = {".md", ".markdown"}
 
 # Host, owner and repository are case-insensitive on GitHub; the rest is not.
 _REPO_LINK = re.compile(
     r"(?i:https?://(?:www\.)?github\.com/" + re.escape(REPOSITORY) + r")"
-    r"/(?P<kind>blob|tree)/(?P<rest>[^\s<>()\[\]\"'`]*)"
+    r"/(?P<kind>blob|tree)/(?P<rest>.*)",
+    re.DOTALL,
 )
-_HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
-_FENCE_OPEN = re.compile(r"^\s*(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
-_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
-_ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
-_ATX_CLOSING = re.compile(r"(?:^|[ \t]+)#+$")
-_SETEXT_UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-_NOT_PARAGRAPH = re.compile(
-    r"^\s*(?:[-+*](?:\s|$)|\d{1,9}[.)](?:\s|$)|>|\||<)"
-    r"|^ {0,3}(?:(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|(?:-[ \t]*){3,})$"
-)
-_EXPLICIT_ANCHOR = re.compile(r"<a\s[^>]*?\b(?:name|id)\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
-# One character of link text or a reference label: anything but a bracket, or an escape.
-_LABEL_CHAR = r"(?:[^\[\]\\]|\\.)"
-# The bracketed text of an inline or full reference link. It renders as text, not a link.
-_LINK_TEXT = re.compile(r"!?\[(?:" + _LABEL_CHAR + r"|\[[^\[\]]*\])*\](?=[(\[])")
-_REFERENCE_DEFINITION = re.compile(r"^ {0,3}\[(" + _LABEL_CHAR + r"+)\]:[ \t]*<?(?P<dest>[^\s>]+)")
-_REFERENCE_USE = re.compile(r"\[(" + _LABEL_CHAR + r"*)\](?:\[(" + _LABEL_CHAR + r"*)\]|(?![(:]))")
-_IMAGE = re.compile(r"!\[[^\]]*\](?:\([^)]*\)|\[[^\]]*\])")
-_LINK = re.compile(r"\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])")
-_HTML_TAG = re.compile(r"<[^>]+>")
-_EMPHASIS_UNDERSCORES = re.compile(r"(?<![\w\\])_+(?=\w)|(?<=\w)_+(?!\w)")
-_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
+# GitHub autolinks a bare URL whose scheme does not follow a letter, and a bare
+# "www." after whitespace, "*", "_", "~" or "(". The URL runs to whitespace or "<".
+_BARE_URL = re.compile(r"(?<![A-Za-z])(?i:https?)://[^\s<]+|(?<![^\s*_~(])www\.[^\s<]+")
+_TRAILING_ENTITY = re.compile(r"&[A-Za-z]+;$")
 
 
 @dataclass(frozen=True)
@@ -76,106 +63,110 @@ class RepoLink:
     kind: str
     ref: str
     path: str
-    query: str
+    has_query: bool
     fragment: str | None
 
 
-def _visible_lines(text: str) -> list[str]:
-    """Return the document's lines with HTML comments and fenced code blanked.
+def _trim_bare_url(url: str) -> str:
+    """Drop the trailing characters GitHub leaves out of a bare URL's link."""
+    while url:
+        if url[-1] in "?!.,:*_~'\"":
+            url = url[:-1]
+        elif url[-1] == ";":
+            entity = _TRAILING_ENTITY.search(url)
+            url = url[: entity.start()] if entity else url[:-1]
+        elif url[-1] == ")" and url.count(")") > url.count("("):
+            url = url[:-1]
+        else:
+            break
+    return url
 
-    Neither renders as Markdown on GitHub, so a heading or link inside one does
-    not exist on the page. Line numbers are kept. An unclosed comment or fence
-    runs to the end of the document.
-    """
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = _HTML_COMMENT.sub(lambda match: "\n" * match.group().count("\n"), text)
-    visible: list[str] = []
-    fence: str | None = None
-    for line in text.split("\n"):
-        if fence is None:
-            opening = _FENCE_OPEN.match(line)
-            if opening and not (opening["fence"][0] == "`" and "`" in opening["info"]):
-                fence = opening["fence"]
-                visible.append("")
-                continue
-            visible.append(line)
+
+class _HtmlLinks(HTMLParser):
+    """Collect the href of each <a> tag GitHub renders from raw HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.hrefs: list[tuple[int, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        href = dict(attrs).get("href")
+        if tag == "a" and href:
+            self.hrefs.append((self.getpos()[0] - 1, href))
+
+
+def _html_hrefs(html: str, line: int) -> list[tuple[int, str]]:
+    parser = _HtmlLinks()
+    parser.feed(html)
+    parser.close()
+    return [(line + offset, href) for offset, href in parser.hrefs]
+
+
+def _bare_urls(text: str, line: int, link_depth: int) -> list[tuple[int, str]]:
+    """Links GitHub makes from bare URLs in plain text, which never happens inside a link."""
+    if link_depth:
+        return []
+    urls = [_trim_bare_url(match.group()) for match in _BARE_URL.finditer(text)]
+    return [(line, f"http://{url}" if url.startswith("www.") else url) for url in urls]
+
+
+def _destinations(markdown: str) -> list[tuple[int, str]]:
+    """The (line, href) of every link GitHub renders from *markdown*."""
+    found: list[tuple[int, str]] = []
+    line = 1
+    for token in _MARKDOWN.parse(markdown):
+        if token.map:
+            line = token.map[0] + 1
+        if token.type == "html_block":
+            found += _html_hrefs(token.content, line)
+        if token.type != "inline":
             continue
-        stripped = line.strip()
-        if stripped and set(stripped) == {fence[0]} and len(stripped) >= len(fence):
-            fence = None
-        visible.append("")
-    return visible
+        inline_line, link_depth, text = line, 0, ""
+        for child in token.children or []:
+            if child.type in {"text", "text_special"}:
+                text += child.content
+                continue
+            found += _bare_urls(text, inline_line, link_depth)
+            text = ""
+            if child.type in {"softbreak", "hardbreak"}:
+                inline_line += 1
+            elif child.type == "link_open":
+                link_depth += 1
+                found.append((inline_line, child.attrGet("href") or ""))
+            elif child.type == "link_close":
+                link_depth -= 1
+            elif child.type == "image" and link_depth == 0:
+                # GitHub wraps an image that is not inside a link in a link to its source.
+                found.append((inline_line, child.attrGet("src") or ""))
+            elif child.type == "html_inline":
+                found += _html_hrefs(child.content, inline_line)
+                inline_line += child.content.count("\n")
+        found += _bare_urls(text, inline_line, link_depth)
+    return found
 
 
-def _label(text: str) -> str:
-    return " ".join(text.split()).casefold()
-
-
-def _parse_link(line: int, match: re.Match[str]) -> RepoLink:
-    url = match.group().rstrip(".,;:!?*_~")
-    rest = url[match.start("rest") - match.start() :]
-    rest, hash_mark, fragment = rest.partition("#")
-    rest, _, query = rest.partition("?")
+def _parse_link(line: int, href: str) -> RepoLink | None:
+    match = _REPO_LINK.fullmatch(href)
+    if not match:
+        return None
+    rest, hash_mark, fragment = match["rest"].partition("#")
+    rest, question_mark, _ = rest.partition("?")
     ref, _, path = rest.partition("/")
     return RepoLink(
         line=line,
-        url=url,
+        url=href,
         kind=match["kind"],
         ref=unquote(ref),
         path=unquote(path),
-        query=query,
+        has_query=bool(question_mark),
         fragment=unquote(fragment) if hash_mark else None,
     )
 
 
 def repository_links(markdown: str) -> list[RepoLink]:
-    """Every link to a file or folder of this repository that GitHub renders.
-
-    That is the destination of an inline link, an autolink, a bare URL, an HTML
-    link, or a reference definition that some link uses. Link text, code, HTML
-    comments and unused reference definitions do not count.
-    """
-    rendered: list[tuple[int, str]] = []
-    definitions: list[tuple[int, str, str]] = []
-    used_labels: set[str] = set()
-    for number, line in enumerate(_visible_lines(markdown), start=1):
-        line = _CODE_SPAN.sub("", line)
-        definition = _REFERENCE_DEFINITION.match(line)
-        if definition:
-            definitions.append((number, _label(definition.group(1)), definition["dest"]))
-            continue
-        for use in _REFERENCE_USE.finditer(line):
-            used_labels.add(_label(use.group(2) or use.group(1)))
-        rendered.append((number, _LINK_TEXT.sub("", line)))
-    rendered += [(number, dest) for number, label, dest in definitions if label in used_labels]
-    return [
-        _parse_link(number, match)
-        for number, text in sorted(rendered)
-        for match in _REPO_LINK.finditer(text)
-    ]
-
-
-def _plain_heading_text(raw: str) -> str:
-    """The text GitHub shows for a heading's inline Markdown."""
-
-    def inline(segment: str) -> str:
-        segment = _IMAGE.sub("", segment)
-        segment = _LINK.sub(r"\1", segment)
-        segment = _HTML_TAG.sub("", segment)
-        segment = _EMPHASIS_UNDERSCORES.sub("", segment)
-        return html.unescape(_ESCAPE.sub(r"\1", segment))
-
-    parts: list[str] = []
-    position = 0
-    for span in _CODE_SPAN.finditer(raw):
-        parts.append(inline(raw[position : span.start()]))
-        code = span.group(2)
-        if len(code) > 2 and code[0] == code[-1] == " " and code.strip():
-            code = code[1:-1]
-        parts.append(code)
-        position = span.end()
-    parts.append(inline(raw[position:]))
-    return "".join(parts).strip()
+    """Every link GitHub renders from *markdown* to a file or folder of this repository."""
+    parsed = (_parse_link(line, href) for line, href in _destinations(markdown))
+    return [link for link in parsed if link is not None]
 
 
 def github_slug(heading: str) -> str:
@@ -184,34 +175,26 @@ def github_slug(heading: str) -> str:
 
 
 def heading_anchors(markdown: str) -> dict[str, str]:
-    """Map each fragment GitHub renders for this Markdown to its source heading."""
+    """Map the anchor GitHub gives each Markdown heading to the heading's text."""
     anchors: dict[str, str] = {}
     occurrences: dict[str, int] = {}
-
-    def add(heading: str) -> None:
-        text = _plain_heading_text(heading)
+    tokens = _MARKDOWN.parse(markdown)
+    for heading, inline in zip(tokens, tokens[1:]):
+        if heading.type != "heading_open":
+            continue
+        # The heading's rendered text: images and HTML tags add nothing, and
+        # GitHub keeps a line break as a newline, which the anchor drops.
+        text = "".join(
+            "\n" if child.type in {"softbreak", "hardbreak"} else child.content
+            for child in inline.children or []
+            if child.type in {"text", "text_special", "code_inline", "softbreak", "hardbreak"}
+        )
         base = slug = github_slug(text)
         while slug in occurrences:
             occurrences[base] += 1
             slug = f"{base}-{occurrences[base]}"
         occurrences[slug] = 0
         anchors[slug] = text
-
-    paragraph: list[str] = []
-    for line in _visible_lines(markdown):
-        atx = _ATX_HEADING.match(line)
-        if atx:
-            add(_ATX_CLOSING.sub("", (atx.group(2) or "").strip()))
-            paragraph = []
-        elif paragraph and _SETEXT_UNDERLINE.match(line):
-            add(" ".join(part.strip() for part in paragraph))
-            paragraph = []
-        elif not line.strip() or _NOT_PARAGRAPH.match(line):
-            paragraph = []
-        elif paragraph or not line.startswith("    "):
-            paragraph.append(line)
-        for explicit in _EXPLICIT_ANCHOR.finditer(_CODE_SPAN.sub("", line)):
-            anchors.setdefault(explicit.group(1), f'<a id="{explicit.group(1)}">')
     return anchors
 
 
@@ -248,7 +231,7 @@ def link_problems(link: RepoLink, root: Path, source: str = TEMPLATE_PATH) -> li
             f"{where}: points at {link.ref!r}; link to {DEFAULT_BRANCH} so this checkout "
             "shows what the link opens"
         ]
-    if link.query:
+    if link.has_query:
         return [f"{where}: has a query string, so GitHub may not render the file's headings"]
     target, problem = _resolve(root, link.path, link.kind)
     if problem:
@@ -306,77 +289,61 @@ def test_every_same_repository_link_in_the_template_resolves():
     assert not problems, "\n".join(problems)
 
 
-# The checks above are only as strong as the parsing behind them. Each case
-# below is one way a broken link could otherwise pass.
+# The checks above are only as strong as the parsing behind them. The expected
+# results below match what GitHub's renderer produced for the same Markdown:
+# pull request description rendering for links, repository file rendering for
+# heading anchors.
 
-
-def _anchors(markdown: str) -> list[str]:
-    return list(heading_anchors(markdown))
-
-
-@pytest.mark.parametrize(
-    ("heading", "anchor"),
-    [
-        ("## Submitting Changes", "submitting-changes"),
-        ("## Changelog entries", "changelog-entries"),
-        ("## Repo Map: Canonical vs Legacy Paths", "repo-map-canonical-vs-legacy-paths"),
-        ("### The `proxy.py` situation", "the-proxypy-situation"),
-        ("## [1.29.0] — 2026-09-21", "1290--2026-09-21"),
-        ("## Legacy paths — do not add code here", "legacy-paths--do-not-add-code-here"),
-        ("## Changelog entries ##", "changelog-entries"),
-        ("   ## Changelog entries", "changelog-entries"),
-        ("## [Changelog](https://example.com) entries", "changelog-entries"),
-        ("## **Changelog** _entries_", "changelog-entries"),
-        ("## `__init__` and __init__", "__init__-and-init"),
-        ("## Fish &amp; chips", "fish--chips"),
-    ],
-)
-def test_heading_anchor_matches_github(heading, anchor):
-    assert _anchors(heading) == [anchor]
-
-
-def test_setext_heading_has_an_anchor_but_a_rule_after_a_blank_line_does_not():
-    assert _anchors("Changelog entries\n-----------------\n") == ["changelog-entries"]
-    assert _anchors("Changelog entries\n\n---\n") == []
-    assert _anchors("- Changelog entries\n---\n") == []
-
-
-def test_repeated_heading_anchors_are_numbered_like_github():
-    markdown = "## Notes\n\n## Notes\n\n## Notes-1\n"
-    assert _anchors(markdown) == ["notes", "notes-1", "notes-1-1"]
+_GOOD = "https://github.com/tokenpak/tokenpak/blob/main/AGENTS.md#changelog-entries"
 
 
 @pytest.mark.parametrize(
-    "markdown",
+    ("markdown", "anchors"),
     [
-        "```\n## Changelog entries\n```\n",
-        "~~~markdown\n## Changelog entries\n~~~\n",
-        "````\n```\n## Changelog entries\n````\n",
-        "```\n## Changelog entries\n",
-        "<!--\n## Changelog entries\n-->\n",
-        "<!-- ## Changelog entries -->\n",
-        "    ## Changelog entries\n",
-        "    Changelog entries\n    ---\n",
-        '`<a id="changelog-entries"></a>`\n',
-    ],
-    ids=[
-        "backtick-fence",
-        "tilde-fence",
-        "longer-fence",
-        "unclosed-fence",
-        "comment-block",
-        "inline-comment",
-        "indented-code",
-        "indented-code-setext",
-        "code-span-anchor",
+        ("## Submitting Changes", ["submitting-changes"]),
+        ("## Changelog entries", ["changelog-entries"]),
+        ("## Repo Map: Canonical vs Legacy Paths", ["repo-map-canonical-vs-legacy-paths"]),
+        ("### The `proxy.py` situation", ["the-proxypy-situation"]),
+        ("## [1.29.0] — 2026-09-21", ["1290--2026-09-21"]),
+        ("## Changelog entries ##", ["changelog-entries"]),
+        ("   ## Changelog entries", ["changelog-entries"]),
+        ("## Changelog entries   ", ["changelog-entries"]),
+        ("## [Changelog](https://example.com) entries", ["changelog-entries"]),
+        ("## **Changelog** _entries_", ["changelog-entries"]),
+        ("## <em>Changelog</em> entries", ["changelog-entries"]),
+        ("## ~~Old~~ Changelog entries", ["old-changelog-entries"]),
+        ("## `__init__` and __init__", ["__init__-and-init"]),
+        ("## Changelog entries_", ["changelog-entries_"]),
+        ("## ![x](x.png) Changelog entries", ["-changelog-entries"]),
+        ("## Changelog&nbsp;entries", ["changelogentries"]),
+        ("## Changelog :tada: entries", ["changelog-tada-entries"]),
+        ("## Café entries", ["café-entries"]),
+        ("Changelog entries\n---", ["changelog-entries"]),
+        ("Changelog\nentries\n---", ["changelogentries"]),
+        ("Changelog\\\nentries\n---", ["changelogentries"]),
+        ("## Notes\n\n## Notes\n\n## Notes-1", ["notes", "notes-1", "notes-1-1"]),
+        ("Changelog entries\n\n---", []),
+        ("- Changelog entries\n---", []),
+        ("    ## Changelog entries", []),
+        ("Text\n\n    Changelog entries\n    ---", []),
+        ("```\n## Changelog entries\n```", []),
+        ("~~~markdown\n## Changelog entries\n~~~", []),
+        ("````\n```\n## Changelog entries\n````", []),
+        ("```\n## Changelog entries", []),
+        ("<!--\n## Changelog entries\n-->", []),
+        ("<div>\n## Changelog entries\n</div>", []),
+        ('Text\n\n    <a id="changelog-entries"></a>', []),
+        ('`<a id="changelog-entries"></a>`', []),
     ],
 )
-def test_text_that_github_does_not_render_as_a_heading_has_no_anchor(markdown):
-    assert "changelog-entries" not in heading_anchors(markdown)
+def test_heading_anchors_match_github(markdown, anchors):
+    assert list(heading_anchors(markdown)) == anchors
 
 
-def test_explicit_html_anchor_counts():
-    assert "changelog-entries" in heading_anchors('<a id="changelog-entries"></a>\n\nText\n')
+def test_html_anchor_does_not_count_as_a_heading():
+    # GitHub keeps an HTML anchor's id, but the guidance links point at
+    # headings, so only Markdown headings count as link targets.
+    assert heading_anchors('<a id="changelog-entries"></a>\n\n## Notes') == {"notes": "Notes"}
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -387,23 +354,64 @@ def _repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-_GOOD = "https://github.com/tokenpak/tokenpak/blob/main/AGENTS.md#changelog-entries"
-
-
 @pytest.mark.parametrize(
     "template",
     [
         f"See [AGENTS.md]({_GOOD}).",
+        f'See [AGENTS.md]({_GOOD} "title").',
+        f"See [AGENTS.md](<{_GOOD}>).",
         f"See <{_GOOD}>.",
         f"See {_GOOD}.",
+        f"See {_GOOD}_",
+        f"See {_GOOD};",
+        f"See ({_GOOD}).",
+        f'See "{_GOOD}"',
+        f"See *{_GOOD}*",
+        f"See:{_GOOD}",
+        f"See a={_GOOD}",
+        "See www.github.com/tokenpak/tokenpak/blob/main/AGENTS.md#changelog-entries",
+        "See HTTPS://GitHub.com/TokenPak/TokenPak/blob/main/AGENTS.md#changelog-entries",
         f"See [AGENTS.md][guide].\n\n[guide]: {_GOOD}",
         f'See [Guide].\n\n[guide]: <{_GOOD}> "AGENTS.md"',
         f'See <a href="{_GOOD}">AGENTS.md</a>.',
-        "See [AGENTS.md](HTTPS://GitHub.com/TokenPak/TokenPak/blob/main/AGENTS.md#changelog-entries).",
+        f'<a href="https://example.com">{_GOOD}</a>',
+        f"![AGENTS.md]({_GOOD})",
+        f"\\[AGENTS.md\\]({_GOOD})",
+        f"[AGENTS.md]({_GOOD}",
+        f"| a |\n|---|\n| [AGENTS.md]({_GOOD}) |",
+        f"- a\n  - [AGENTS.md]({_GOOD})",
+        f"> [AGENTS.md]({_GOOD})",
+        f"## [AGENTS.md]({_GOOD})",
     ],
-    ids=["inline", "autolink", "bare", "reference", "shortcut-reference", "html", "host-case"],
+    ids=[
+        "inline",
+        "inline-title",
+        "angle-destination",
+        "autolink",
+        "bare",
+        "bare-trailing-underscore",
+        "bare-trailing-semicolon",
+        "bare-in-parentheses",
+        "bare-in-quotes",
+        "bare-in-emphasis",
+        "bare-after-colon",
+        "bare-after-equals",
+        "bare-www",
+        "uppercase-scheme-and-host",
+        "reference",
+        "shortcut-reference",
+        "html-link",
+        "bare-inside-html-link-text",
+        "image",
+        "escaped-inline-link",
+        "unclosed-inline-link",
+        "table-cell",
+        "nested-list",
+        "blockquote",
+        "heading",
+    ],
 )
-def test_guidance_link_forms_that_render_are_accepted(tmp_path, template):
+def test_guidance_link_that_github_renders_is_accepted(tmp_path, template):
     assert guidance_problems(template, _repo(tmp_path), "AGENTS.md", "changelog-entries") == []
 
 
@@ -414,36 +422,60 @@ def test_guidance_link_forms_that_render_are_accepted(tmp_path, template):
         "See [AGENTS.md](../AGENTS.md#changelog-entries).",
         "See [AGENTS.md](https://github.com/tokenpak/tokenpak/blob/main/AGENTS.md).",
         "See [AGENTS.md](https://github.com/tokenpak/tokenpak/blob/main/AGENTS.md#changelog).",
+        f"See [AGENTS.md]({_GOOD}_).",
         "See [AGENTS.md](https://github.com/other/tokenpak/blob/main/AGENTS.md#changelog-entries).",
         "See [AGENTS.md](https://github.com/tokenpak/tokenpak/tree/main/AGENTS.md#changelog-entries).",
         "See [AGENTS.md](https://github.com/tokenpak/tokenpak/edit/main/AGENTS.md#changelog-entries).",
         "See [AGENTS.md](https://github.com/tokenpak/tokenpak/raw/main/AGENTS.md#changelog-entries).",
         "See [AGENTS.md](https://github.com/tokenpak/tokenpak/blame/main/AGENTS.md#changelog-entries).",
         "See [AGENTS.md](https://github.com/tokenpak/tokenpak/BLOB/main/AGENTS.md#changelog-entries).",
+        f"See [AGENTS.md](https://example.com/?next={_GOOD}).",
+        f'See <a href="https://example.com" title="{_GOOD}">AGENTS.md</a>.',
+        f"See [AGENTS.md][guide].\n\n[guide]: https://example.com\n[guide]: {_GOOD}",
+        f"See AGENTS.md.\n\n[guide]: {_GOOD}",
+        f"See [{_GOOD}](https://example.com).",
+        f"[![AGENTS.md]({_GOOD})](https://example.com)",
+        f"See x{_GOOD}",
         f"<!-- See [AGENTS.md]({_GOOD}). -->",
         f"<!--\nSee [AGENTS.md]({_GOOD}).\n-->",
+        f'<!-- <a href="{_GOOD}">AGENTS.md</a> -->',
         f"```\nSee [AGENTS.md]({_GOOD}).\n```",
         f"See `[AGENTS.md]({_GOOD})`.",
-        f"See [{_GOOD}](https://example.com).",
-        f"See AGENTS.md.\n\n[guide]: {_GOOD}",
+        f"See `x\n[AGENTS.md]({_GOOD})` here.",
+        f"See below.\n\n    [AGENTS.md]({_GOOD})",
+        f'See below.\n\n    <a href="{_GOOD}">AGENTS.md</a>',
+        f"<div>\n[AGENTS.md]({_GOOD})\n</div>",
+        f"<div>\n{_GOOD}\n</div>",
     ],
     ids=[
         "missing",
         "relative",
         "no-fragment",
         "other-fragment",
+        "trailing-underscore-in-destination",
         "other-repository",
         "tree-link",
         "edit-link",
         "raw-link",
         "blame-link",
         "uppercase-kind",
+        "inside-another-links-query",
+        "html-title-attribute",
+        "duplicate-definition-first-wins",
+        "unused-reference",
+        "only-in-link-text",
+        "image-inside-a-link",
+        "bare-after-letter",
         "inline-comment",
         "comment-block",
+        "html-link-in-comment",
         "fenced",
         "code-span",
-        "only-in-link-text",
-        "unused-reference",
+        "multiline-code-span",
+        "indented-code",
+        "html-link-in-indented-code",
+        "link-in-html-block",
+        "bare-in-html-block",
     ],
 )
 def test_template_without_a_rendered_guidance_link_fails(tmp_path, template):
@@ -456,10 +488,15 @@ def test_template_without_a_rendered_guidance_link_fails(tmp_path, template):
     ("url", "reason"),
     [
         ("blob/main/AGENTS.md#changelog", "has no heading with anchor #changelog"),
+        (
+            "blob/main/AGENTS.md#changelog-entries_",
+            "has no heading with anchor #changelog-entries_",
+        ),
         ("blob/main/AGENTS.md#Changelog-entries", "has no heading with anchor"),
         ("blob/main/AGENTS.md#", "empty fragment"),
         ("blob/v1.0.0/AGENTS.md#changelog-entries", "points at 'v1.0.0'"),
         ("blob/main/AGENTS.md?plain=1#changelog-entries", "query string"),
+        ("blob/main/AGENTS.md?#changelog-entries", "query string"),
         ("blob/main/agents.md#changelog-entries", "does not exist"),
         ("blob/main/MISSING.md#changelog-entries", "does not exist"),
         ("blob/main/docs/../AGENTS.md#changelog-entries", "not a plain repository path"),
@@ -495,8 +532,10 @@ def test_link_through_a_symlink_is_reported(tmp_path, link_path, target):
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
 def test_line_numbers_and_headings_survive_each_newline_style(newline):
-    template = newline.join(["Intro", "<!--", "hidden", "-->", f"See {_GOOD}.", ""])
-    assert [link.line for link in repository_links(template)] == [5]
+    template = newline.join(
+        ["Intro", "<!--", "hidden", "-->", "", f"See {_GOOD}", f"and [it]({_GOOD}).", ""]
+    )
+    assert [link.line for link in repository_links(template)] == [6, 7]
     target = newline.join(["# Title", "", "## Changelog entries", ""])
     assert "changelog-entries" in heading_anchors(target)
 
@@ -504,12 +543,12 @@ def test_line_numbers_and_headings_survive_each_newline_style(newline):
 def test_links_that_resolve_are_not_reported(tmp_path):
     root = _repo(tmp_path)
     template = (
-        f"{_GOOD}\n"
-        "https://github.com/tokenpak/tokenpak/blob/main/docs/guide.md#setup\n"
-        "https://github.com/tokenpak/tokenpak/tree/main/docs/\n"
-        "https://github.com/tokenpak/tokenpak/blob/main/script.py\n"
+        f"{_GOOD}\n\n"
+        "https://github.com/tokenpak/tokenpak/blob/main/docs/guide.md#setup\n\n"
+        "https://github.com/tokenpak/tokenpak/tree/main/docs/\n\n"
+        "https://github.com/tokenpak/tokenpak/blob/main/script.py\n\n"
         "https://github.com/tokenpak/tokenpak/pull/545\n"
     )
     links = repository_links(template)
-    assert [link.line for link in links] == [1, 2, 3, 4]
+    assert [link.line for link in links] == [1, 3, 5, 7]
     assert [problem for link in links for problem in link_problems(link, root)] == []
