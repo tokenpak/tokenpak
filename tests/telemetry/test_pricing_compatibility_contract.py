@@ -729,13 +729,18 @@ def test_rows_and_aliases_are_read_alike_by_every_reader(
     assert [m for m in messages if m.startswith("Model ") and m != warning] == []
 
 
+# Bad rates that the cost ledger's seeding converts with float() and stores, as
+# before this change; the ledger refuses the infinite and negative ones on lookup.
+_SEEDED_BAD_RATE_IDS = {"text", "true", "false", "negative", "negative-fraction", "inf"}
+
+
 @pytest.mark.parametrize(
-    ("field", "value"),
+    ("field", "value", "seeded"),
     [
-        (field, value)
+        (field, value, value_id in _SEEDED_BAD_RATE_IDS)
         for field in ("input", "output", "cache_read", "cache_write")
         # null is a valid cache rate: the provider does not cache.
-        for value in _BAD_RATES
+        for value, value_id in zip(_BAD_RATES, _BAD_RATE_IDS)
         if not (field.startswith("cache_") and value is None)
     ],
     ids=[
@@ -751,6 +756,7 @@ def test_invalid_rate_skips_only_its_row_in_the_telemetry_readers(
     caplog: pytest.LogCaptureFixture,
     field: str,
     value: object,
+    seeded: bool,
 ) -> None:
     models = _catalog_models()
     models["gpt-tested-1"][field] = value
@@ -761,8 +767,13 @@ def test_invalid_rate_skips_only_its_row_in_the_telemetry_readers(
             rows
         )
         assert "gpt-tested-alias" not in catalog.aliases
+        # The row and its alias have no price, not a neighbour's.
+        for request in ("gpt-tested-1", "gpt-tested-alias", "gpt-tested-alias-20250101"):
+            assert catalog.get_model(request) is None
         assert catalog.get_model("gpt-eligible-alias") is catalog.models["gpt-eligible-1"]
-    assert set(bundled) == set(rows) | {"gpt-eligible-alias"}
+    # The cost seed leaves out only a row that its seeding cannot store.
+    tested = {"gpt-tested-1", "gpt-tested-alias"} if seeded else set()
+    assert set(bundled) == set(rows) | {"gpt-eligible-alias"} | tested
     # The registry keeps the row as written; its suggestions compare only input and
     # output rates, and refuse invalid ones.
     assert registry.resolve("gpt-tested-1").model_id == "gpt-tested-1"
@@ -770,46 +781,62 @@ def test_invalid_rate_skips_only_its_row_in_the_telemetry_readers(
     assert registry.get_cheaper_alternative("gpt-source-1") == suggestion
     messages = [record.getMessage() for record in caplog.records]
     assert messages.count("Model gpt-tested-1: invalid rate") == 2
-    assert messages.count("Model gpt-tested-1: catalog row has no valid provider and rates") == 1
+    assert messages.count("Model gpt-tested-1: catalog row cannot be seeded") == (
+        0 if seeded else 1
+    )
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("input", None),
-        ("output", None),
-        ("provider", None),
-        *(("provider", v) for v in (None, "", 5, True, [], {"name": "openai"})),
-    ],
-    ids=[
-        "missing-input",
-        "missing-output",
-        "missing-provider",
-        "null-provider",
-        "empty-provider",
-        "int-provider",
-        "true-provider",
-        "list-provider",
-        "object-provider",
-    ],
-)
-def test_seed_rows_need_a_provider_and_published_rates(
+@pytest.mark.parametrize("value", _BAD_RATES, ids=_BAD_RATE_IDS)
+def test_alias_of_a_row_with_an_invalid_rate_is_not_priced_as_a_neighbour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: object
+) -> None:
+    models: dict[str, object] = {
+        "gpt-5.6-sol": {
+            "provider": "openai",
+            "input": value,
+            "output": 16,
+            "aliases": ["gpt-5.6", "gpt-sol-latest"],
+        },
+        "gpt-5.6-terra": {"provider": "openai", "input": 2, "output": 8, "aliases": ["terra"]},
+    }
+    _registry_obj, path, catalog_type, _bundled = _readers(
+        tmp_path, monkeypatch, {"models": models}
+    )
+    for catalog in (catalog_type.load(path), catalog_type.from_dict({"models": models})):
+        # "gpt-5.6" would otherwise match the longer gpt-5.6-terra by its first two parts.
+        for request in ("gpt-5.6", "gpt-5.6-20250101", "gpt-sol-latest", "gpt-5.6-sol"):
+            assert catalog.get_model(request) is None, request
+            assert catalog.compute_cost(request, 1000, 1000, 0).pricing_version == "unknown"
+        assert catalog.get_model("terra") is catalog.models["gpt-5.6-terra"]
+        assert catalog.get_model("gpt-5.6-terra-20250101") is catalog.models["gpt-5.6-terra"]
+
+
+def test_zero_rates_are_valid_prices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    models = _catalog_models()
+    models["gpt-tested-1"].update({"input": 0, "output": 0.0, "cache_read": 0, "cache_write": 0})
+    _registry_obj, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, {"models": models})
+    for catalog in (catalog_type.load(path), catalog_type.from_dict({"models": models})):
+        tested = catalog.get_model("gpt-tested-alias")
+        assert tested is catalog.models["gpt-tested-1"]
+        assert (tested.input_per_token, tested.cache_read_per_token) == (0.0, 0.0)
+        assert catalog.compute_cost("gpt-tested-1", 1000, 1000, 1000).actual_cost == 0.0
+    assert bundled["gpt-tested-1"]["input"] == 0
+
+
+@pytest.mark.parametrize("field", ["input", "output", "provider"])
+def test_seed_rows_without_a_provider_or_rate_are_left_out(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     field: str,
-    value: object,
 ) -> None:
     models = _catalog_models()
-    if value is None and field != "provider" or (field == "provider" and value is None):
-        del models["gpt-tested-1"][field]
-    else:
-        models["gpt-tested-1"][field] = value
+    del models["gpt-tested-1"][field]
     registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, {"models": models})
-    # The seed store records only published rates, so the row is left out there ...
+    # Seeding such a row stopped the cost import, so the row is left out there ...
     assert set(bundled) == set(_VALID_ROWS) - {"gpt-tested-1"} | {"gpt-eligible-alias"}
     assert [r.getMessage() for r in caplog.records].count(
-        "Model gpt-tested-1: catalog row has no valid provider and rates"
+        "Model gpt-tested-1: catalog row cannot be seeded"
     ) == 1
     # ... while the registry and the pricing catalog keep their existing defaults.
     assert registry.resolve("gpt-tested-1").model_id == "gpt-tested-1"
@@ -817,6 +844,22 @@ def test_seed_rows_need_a_provider_and_published_rates(
     assert set(catalog.models) == set(_VALID_ROWS)
     if field == "input":
         assert catalog.models["gpt-tested-1"].input_per_token == 0.0
+
+
+@pytest.mark.parametrize("provider", [None, "", 5, True, [], {"name": "openai"}])
+def test_seed_rows_keep_a_provider_of_another_type_as_before(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    provider: object,
+) -> None:
+    models = _catalog_models()
+    models["gpt-tested-1"]["provider"] = provider
+    _registry_obj, _path, _catalog, bundled = _readers(tmp_path, monkeypatch, {"models": models})
+    # Seeding stores the provider as text, as before this change.
+    assert set(bundled) == set(_VALID_ROWS) | set(_VALID_ALIASES)
+    assert bundled["gpt-tested-1"]["provider"] == provider
+    assert not [r for r in caplog.records if "cannot be seeded" in r.getMessage()]
 
 
 @pytest.mark.parametrize(
@@ -827,7 +870,7 @@ def test_seed_rows_need_a_provider_and_published_rates(
         "gpt-tested-1",
         5,
         *(
-            {"gpt-tested-1": v, "gpt-eligible-1": 128000}
+            {"gpt-tested": 64000, "gpt-tested-1": v, "gpt-eligible-1": 128000}
             for v in (None, "200000", "", 1.5, 200000.0, 0, -1, True, 2**63, 10**400, [], {})
         ),
     ],
@@ -844,10 +887,22 @@ def test_invalid_context_windows_stay_unknown(
     payload = {"context_windows": windows, "models": _catalog_models()}
     registry, _path, _catalog, _bundled = _readers(tmp_path, monkeypatch, payload)
     monkeypatch.setattr(_registry, "_instance", registry)
-    assert get_model_max_context("gpt-tested-1") is None
+    # Not the window of the shorter neighbouring key "gpt-tested" either.
+    for request in (
+        "gpt-tested-1",
+        "openai/gpt-tested-1",
+        "gpt-tested-1-20250101",
+        "gpt-tested-1-high",
+        "gpt-tested-1[1m]",
+    ):
+        assert get_model_max_context(request) is None, request
     assert registry.resolve("gpt-tested-1").max_input_tokens is None
     expected = 128000 if isinstance(windows, dict) else None
     assert get_model_max_context("gpt-eligible-1") == expected
+    # A name whose longest key is valid keeps that key's window, as before.
+    neighbour = 64000 if isinstance(windows, dict) else None
+    assert get_model_max_context("gpt-tested-2") == neighbour
+    assert get_model_max_context("gpt-tested") == neighbour
     assert registry.get_cheaper_alternative("gpt-source-1") == ("gpt-tested-1", 0.2)
     messages = [r.getMessage() for r in caplog.records if "context window" in r.getMessage()]
     if isinstance(windows, dict):
@@ -881,6 +936,32 @@ def test_meta_that_is_not_an_object_keeps_the_prices(
         assert (catalog.version, catalog.updated) == ("v1", None)
         assert set(catalog.models) == set(_VALID_ROWS)
     assert sum(r.getMessage().endswith("_meta is not an object") for r in caplog.records) == 2
+
+
+@pytest.mark.parametrize("field", ["version", "updated"])
+@pytest.mark.parametrize("value", [None, 5, 1.5, True, [], {}, ["v9"]])
+def test_meta_fields_of_another_type_take_their_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    field: str,
+    value: object,
+) -> None:
+    meta = {"version": "v9", "updated": "2026-12-01", field: value}
+    payload = {"_meta": meta, "models": _catalog_models()}
+    _registry_obj, path, catalog_type, _bundled = _readers(tmp_path, monkeypatch, payload)
+    # Each field takes its default; a null update date is valid and means none.
+    expected = {"version": "v9", "updated": "2026-12-01"}
+    expected[field] = "v1" if field == "version" else None
+    for catalog in (catalog_type.load(path), catalog_type.from_dict(payload)):
+        assert (catalog.version, catalog.updated) == (expected["version"], expected["updated"])
+        assert (
+            catalog.compute_cost("gpt-eligible-1", 10, 10, 0).pricing_version
+            == (expected["version"])
+        )
+        assert set(catalog.models) == set(_VALID_ROWS)
+    warned = sum(r.getMessage().endswith(f"_meta.{field} is not a string") for r in caplog.records)
+    assert warned == (0 if field == "updated" and value is None else 2)
 
 
 _BAD_CONTAINERS = [None, [], [{"gpt-eligible-1": {"tier": 2}}], "models", 5, 1.5, True]
@@ -1018,7 +1099,9 @@ def test_dated_request_for_a_skipped_row_is_not_priced_as_a_longer_neighbour(
     assert set(bundled) == {"gpt-4o-mini"}
 
 
-def _mixed_pricing_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _mixed_pricing_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, meta: object = None
+) -> None:
     """Point the bundled pricing catalog at one with malformed and valid rows."""
     from tokenpak.telemetry import pricing as pricing_module
 
@@ -1027,7 +1110,7 @@ def _mixed_pricing_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     models["gpt-bad-rate-1"] = {"provider": "openai", "input": "8", "output": 16}
     models["gpt-bad-alias-1"] = {"provider": "openai", "input": 7, "output": 14, "aliases": 5}
     path = tmp_path / "pricing_catalog.json"
-    meta = {"version": "v9", "updated": "2026-12-01"}
+    meta = {"version": "v9", "updated": "2026-12-01"} if meta is None else meta
     path.write_text(json.dumps({"_meta": meta, "models": models}), encoding="utf-8")
     monkeypatch.setattr(pricing_module, "_CATALOG_PATH", path)
     monkeypatch.setattr(pricing_module, "_default_catalog", None)
@@ -1059,6 +1142,36 @@ def test_pricing_endpoint_lists_valid_rows_of_a_mixed_catalog(
     assert response.status_code == 200
     body = response.json()
     assert body["version"] == "v9"
+    assert body["models"] == sorted([*_VALID_ROWS, "gpt-bad-alias-1"])
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"version": 5, "updated": "2026-12-01"},
+        {"version": None},
+        {"version": ["v9"], "updated": {}},
+        {"version": "v9", "updated": 20261201},
+        {"version": True, "updated": True},
+        5,
+    ],
+)
+def test_pricing_endpoint_serves_a_catalog_whose_meta_fields_have_another_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, meta: object
+) -> None:
+    testclient = pytest.importorskip("fastapi.testclient", reason="requires the serve extra")
+    from tokenpak.telemetry.server import create_app
+    from tokenpak.telemetry.storage import TelemetryDB
+
+    _mixed_pricing_catalog(tmp_path, monkeypatch, meta)
+    db = tmp_path / "http.db"
+    CostEngine(str(db))
+    with testclient.TestClient(create_app(db_path=str(db), storage=TelemetryDB(db))) as client:
+        response = client.get("/v1/pricing")
+    assert response.status_code == 200
+    body = response.json()
+    expected = meta.get("version") if isinstance(meta, dict) else None
+    assert body["version"] == (expected if isinstance(expected, str) else "v1")
     assert body["models"] == sorted([*_VALID_ROWS, "gpt-bad-alias-1"])
 
 
@@ -1110,9 +1223,10 @@ logging.getLogger("tokenpak.telemetry.cost").addHandler(handler)
 
 from tokenpak.telemetry import cost
 
+engine = cost.CostEngine(str(fresh_db))
 fresh = {
     row["model"]: [row["input_rate"], row["rate_bands_json"]]
-    for row in cost.CostEngine(str(fresh_db)).list_pricing()
+    for row in engine.list_pricing()
     if str(row["model"]).startswith("gpt-")
 }
 keys = [f"openai/{model}" for model in sys.argv[4:]]
@@ -1120,7 +1234,16 @@ plan = cost.CostEngine(str(legacy_db)).plan_seed_refresh(
     selected_models=keys, overrides={key: True for key in keys}
 )
 planned = {row["target"]["model"]: row["target"]["input_rate"] for row in plan["selected_rows"]}
-print(json.dumps({"fresh": fresh, "planned": planned, "warnings": warnings}))
+seed_warnings = list(warnings)
+lookups = {}
+for model in ("gpt-tested-1", "gpt-tested-alias"):
+    try:
+        found = engine.get_pricing(model)
+    except ValueError:
+        lookups[model] = "refused"
+    else:
+        lookups[model] = [found.input_rate, found.provenance]
+print(json.dumps({"fresh": fresh, "planned": planned, "warnings": seed_warnings, "lookups": lookups}))
 """
 
 
@@ -1151,38 +1274,56 @@ def _import_cost_with_catalog(tmp_path: Path, payload: object, planned: list[str
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
-_SEED_ROWS_WARNING = "Model gpt-tested-1: catalog row has no valid provider and rates"
+_SEED_ROWS_WARNING = "Model gpt-tested-1: catalog row cannot be seeded"
+_ROW_WARNING = "Model gpt-tested-1: catalog row is not an object"
+# The ledger prices a model that has no stored row with its fallback rate.
+_FALLBACK = [0.003, "FALLBACK"]
+_SEEDED = [0.008, "SEED_REFRESH_V1"]
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "warning"),
+    ("field", "value", "warning", "rate", "lookup"),
     [
-        ("row", [{"tier": 2}], "Model gpt-tested-1: catalog row is not an object"),
-        ("row", None, "Model gpt-tested-1: catalog row is not an object"),
-        ("aliases", 5, "Model gpt-tested-1: aliases is not a list"),
-        ("aliases", "abc", "Model gpt-tested-1: aliases is not a list"),
-        ("alias", ["x"], "Model gpt-tested-1: invalid alias"),
-        ("alias", float("nan"), "Model gpt-tested-1: invalid alias"),
-        ("input", "8", _SEED_ROWS_WARNING),
-        ("input", 10**400, _SEED_ROWS_WARNING),
-        ("output", float("inf"), _SEED_ROWS_WARNING),
-        ("output", -1, _SEED_ROWS_WARNING),
-        ("cache_read", "x", _SEED_ROWS_WARNING),
-        ("cache_write", True, _SEED_ROWS_WARNING),
-        ("provider", 5, _SEED_ROWS_WARNING),
-        ("missing", "provider", _SEED_ROWS_WARNING),
-        ("missing", "input", _SEED_ROWS_WARNING),
-        ("missing", "output", _SEED_ROWS_WARNING),
+        ("row", [{"tier": 2}], _ROW_WARNING, None, _FALLBACK),
+        ("row", None, _ROW_WARNING, None, _FALLBACK),
+        ("aliases", 5, "Model gpt-tested-1: aliases is not a list", 0.008, _SEEDED),
+        ("aliases", "abc", "Model gpt-tested-1: aliases is not a list", 0.008, _SEEDED),
+        ("alias", ["x"], "Model gpt-tested-1: invalid alias", 0.008, _SEEDED),
+        ("alias", float("nan"), "Model gpt-tested-1: invalid alias", 0.008, _SEEDED),
+        # Rates that seeding stores, as before this change.
+        ("input", "8", None, 0.008, _SEEDED),
+        ("input", "0.15", None, 0.00015, [0.00015, "SEED_REFRESH_V1"]),
+        ("input", True, None, 0.001, [0.001, "SEED_REFRESH_V1"]),
+        ("input", 0, None, 0.0, [0.0, "SEED_REFRESH_V1"]),
+        ("cache_write", True, None, 0.008, _SEEDED),
+        ("provider", 5, None, 0.008, _SEEDED),
+        # The ledger keeps refusing an infinite or negative stored rate on lookup.
+        ("input", -1, None, -0.001, "refused"),
+        ("output", float("inf"), None, 0.008, "refused"),
+        ("output", -1, None, 0.008, "refused"),
+        ("cache_read", -1, None, 0.008, "refused"),
+        # Values that stopped the seed for every row leave out only this row.
+        ("input", 10**400, _SEED_ROWS_WARNING, None, _FALLBACK),
+        ("input", float("nan"), _SEED_ROWS_WARNING, None, _FALLBACK),
+        ("input", "nan", _SEED_ROWS_WARNING, None, _FALLBACK),
+        ("input", None, _SEED_ROWS_WARNING, None, _FALLBACK),
+        ("input", "abc", _SEED_ROWS_WARNING, None, _FALLBACK),
+        ("output", [], _SEED_ROWS_WARNING, None, _FALLBACK),
+        ("cache_read", "x", _SEED_ROWS_WARNING, None, _FALLBACK),
+        ("cache_write", float("nan"), _SEED_ROWS_WARNING, None, _FALLBACK),
+        ("missing", "provider", _SEED_ROWS_WARNING, None, _FALLBACK),
+        ("missing", "input", _SEED_ROWS_WARNING, None, _FALLBACK),
+        ("missing", "output", _SEED_ROWS_WARNING, None, _FALLBACK),
     ],
 )
 def test_seed_import_keeps_valid_catalog_rows(
-    tmp_path: Path, field: str, value: object, warning: str
+    tmp_path: Path, field: str, value: object, warning: str | None, rate: float | None, lookup
 ) -> None:
     models: dict[str, object] = dict(_catalog_models())
     tested = models["gpt-tested-1"]
     assert isinstance(tested, dict)
     expected = {"gpt-eligible-1": 0.005, "gpt-eligible-alias": 0.005, "gpt-banded-1": 0.009}
-    expected.update({"gpt-source-1": 0.01, "gpt-tested-1": 0.008, "gpt-tested-alias": 0.008})
+    expected["gpt-source-1"] = 0.01
     if field == "row":
         models["gpt-tested-1"] = value
     elif field == "aliases":
@@ -1193,11 +1334,10 @@ def test_seed_import_keeps_valid_catalog_rows(
         del tested[str(value)]
     else:
         tested[field] = value
-    kept = field in ("aliases", "alias")
-    if not kept:
-        del expected["gpt-tested-1"], expected["gpt-tested-alias"]
-    elif field == "aliases":
-        del expected["gpt-tested-alias"]
+    if rate is not None:
+        expected["gpt-tested-1"] = rate
+        if field != "aliases":
+            expected["gpt-tested-alias"] = rate
     planned = ["gpt-eligible-1", "gpt-eligible-alias", "gpt-banded-1"]
     result = _import_cost_with_catalog(tmp_path, {"models": models}, planned)
     assert {m: rate for m, (rate, _bands) in result["fresh"].items()} == pytest.approx(expected)
@@ -1205,7 +1345,12 @@ def test_seed_import_keeps_valid_catalog_rows(
     assert result["planned"] == pytest.approx(
         {"gpt-eligible-1": 0.005, "gpt-eligible-alias": 0.005, "gpt-banded-1": 0.009}
     )
-    assert result["warnings"] == [warning]
+    assert result["warnings"] == ([] if warning is None else [warning])
+    found = result["lookups"]["gpt-tested-1"]
+    if lookup == "refused":
+        assert found == "refused"
+    else:
+        assert (found[0], found[1]) == (pytest.approx(lookup[0]), lookup[1])
 
 
 @pytest.mark.parametrize(

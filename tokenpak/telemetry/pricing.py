@@ -56,12 +56,25 @@ def _per_token(per_million: float) -> float:
     return per_million / 1_000_000.0
 
 
-def _catalog_meta(meta: object, source: object) -> dict[str, Any]:
-    """Return the ``_meta`` object, or an empty one when it is not an object."""
-    if isinstance(meta, dict):
-        return meta
-    logger.warning("Pricing catalog at %s: _meta is not an object", source)
-    return {}
+def _catalog_meta(meta: object, source: object) -> tuple[str, Optional[str]]:
+    """Return the catalog version and update date from ``_meta``.
+
+    The version is a string (default ``"v1"``) and the update date a string or
+    ``None``. A ``_meta`` that is not an object, or a field of another type, is
+    reported and takes its default.
+    """
+    if not isinstance(meta, dict):
+        logger.warning("Pricing catalog at %s: _meta is not an object", source)
+        meta = {}
+    version = meta.get("version", "v1")
+    if not isinstance(version, str):
+        logger.warning("Pricing catalog at %s: _meta.version is not a string", source)
+        version = "v1"
+    updated = meta.get("updated")
+    if updated is not None and not isinstance(updated, str):
+        logger.warning("Pricing catalog at %s: _meta.updated is not a string", source)
+        updated = None
+    return version, updated
 
 
 def _parse_models(
@@ -73,8 +86,9 @@ def _parse_models(
     of an ``aliases`` list are used, as in the model registry's seed loader.
     A row whose ``input``, ``output``, ``cache_read`` or ``cache_write`` value
     is present but is not a finite, non-negative number (``null`` for the cache
-    rates) is skipped too, so the other rows keep their prices. The ids of
-    skipped rows are returned, so that lookups do not price them as a neighbour.
+    rates) is skipped too, so the other rows keep their prices. The ids and
+    aliases of skipped rows are returned, so that lookups do not price them as
+    a neighbour.
     """
     if not isinstance(models_raw, dict):
         raise ValueError(f"Pricing catalog at {source}: 'models' is not an object.")
@@ -93,6 +107,8 @@ def _parse_models(
         ):
             logger.warning("Model %s: invalid rate", model_id)
             skipped.add(model_id)
+            # Its aliases name the same model, so they get no price either.
+            skipped.update(_catalog_aliases(entry.get("aliases", [])) or ())
             continue
         models[model_id] = ModelPricing.from_dict(model_id, entry)
         raw_aliases = entry.get("aliases", [])
@@ -210,7 +226,7 @@ class PricingCatalog:
         self.models: dict[str, ModelPricing] = models
         self.updated = updated  # ISO date string from _meta.updated
         self.aliases = aliases or {}
-        # Ids of catalog rows that could not be read; they have no price.
+        # Ids and aliases of catalog rows that could not be read; they have no price.
         self._skipped: set[str] = set()
 
     # ------------------------------------------------------------------
@@ -242,9 +258,7 @@ class PricingCatalog:
         if "models" not in raw:
             raise ValueError(f"Pricing catalog at {catalog_path} is missing a 'models' key.")
 
-        meta: dict[str, Any] = _catalog_meta(raw.get("_meta", {}), catalog_path)
-        version: str = meta.get("version", "v1")
-        updated: Optional[str] = meta.get("updated")
+        version, updated = _catalog_meta(raw.get("_meta", {}), catalog_path)
 
         models, aliases, skipped = _parse_models(raw["models"], catalog_path)
 
@@ -258,9 +272,7 @@ class PricingCatalog:
         """Construct a catalog from an already-parsed dict (useful in tests)."""
         if not isinstance(data, dict):
             raise ValueError("Pricing catalog data is not an object.")
-        meta = _catalog_meta(data.get("_meta", {}), "<dict>")
-        version = meta.get("version", "v1")
-        updated = meta.get("updated")
+        version, updated = _catalog_meta(data.get("_meta", {}), "<dict>")
         models, aliases, skipped = _parse_models(data.get("models", {}), "<dict>")
         catalog = cls(version=version, models=models, updated=updated, aliases=aliases)
         catalog._skipped = skipped

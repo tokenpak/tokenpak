@@ -806,11 +806,14 @@ def test_broker_routes_with_registry_tiers(tmp_path, monkeypatch, tier):
     registry = _registry_catalog(tmp_path, monkeypatch, sonnet)
     broker = _new_broker(tmp_path)
     ranked = type(tier) is int and tier == 2
-    # The row stays listed, so it is told apart from an unlisted name.
+    # The row stays listed, so it is told apart from an unlisted name. Its alias
+    # names the same row, so it is listed as unranked too; other aliases are not listed.
     assert broker._tiers["claude-sonnet-4-5"] == (2 if ranked else None)
     assert broker._tiers["anthropic/claude-sonnet-4-5"] == (2 if ranked else None)
     assert broker._tiers["claude-opus-4-5"] == broker._tiers["anthropic/claude-opus-4-5"] == 3
-    assert set(broker._tiers) == set(registry.get_all_tiers())
+    unranked_aliases = set() if ranked else {"sonnet-alias"}
+    assert set(broker._tiers) == set(registry.get_all_tiers()) | unranked_aliases
+    assert "opus-alias" not in broker._tiers
     # Readers that show a tier keep the default 2.
     assert registry.get_all_tiers()["claude-sonnet-4-5"] == 2
     assert routing_broker.get_tier("claude-sonnet-4-5", broker._tiers) == 2
@@ -819,8 +822,14 @@ def test_broker_routes_with_registry_tiers(tmp_path, monkeypatch, tier):
         assert _routes(broker, tested) == expected
         expected = ("upgrade", "claude-opus-4-5") if ranked else ("passthrough", tested)
         assert _upgrades(broker, tested) == expected
-    # The broker map has no aliases or dated names: those rank as tier 2, as before.
-    for tested in (*_UNLISTED_NAMES, "sonnet-alias", "opus-alias", "anthropic/sonnet-alias"):
+    # An alias of the row ranks only when the row does.
+    for tested in ("sonnet-alias", "anthropic/sonnet-alias"):
+        expected = ("downgrade", "claude-haiku-3-5") if ranked else ("passthrough", tested)
+        assert _routes(broker, tested) == expected
+        expected = ("upgrade", "claude-opus-4-5") if ranked else ("passthrough", tested)
+        assert _upgrades(broker, tested) == expected
+    # Dated names and other aliases are not listed: they rank as tier 2, as before.
+    for tested in (*_UNLISTED_NAMES, "opus-alias", "anthropic/opus-alias"):
         assert _routes(broker, tested) == ("downgrade", "claude-haiku-3-5")
         assert _upgrades(broker, tested) == ("upgrade", "claude-opus-4-5")
 
@@ -830,13 +839,20 @@ def test_broker_routes_with_registry_tiers(tmp_path, monkeypatch, tier):
     [None, 5, "row", [], [{"tier": 2}], True, 1.5],
     ids=["null", "number", "text", "empty-list", "list", "true", "float"],
 )
-def test_broker_never_ranks_an_unreadable_registry_row(tmp_path, monkeypatch, row):
-    _registry_catalog(tmp_path, monkeypatch, row)
+@pytest.mark.parametrize("registered", [False, True], ids=["catalog", "discovered-later"])
+def test_broker_never_ranks_an_unreadable_registry_row(tmp_path, monkeypatch, row, registered):
+    registry = _registry_catalog(tmp_path, monkeypatch, row)
+    if registered:
+        # Discovery registers what resolve() infers for an id without a readable row.
+        registry.register(registry.resolve("claude-sonnet-4-5"))
+        assert registry.get_all_tiers()["anthropic/claude-sonnet-4-5"] == 2
     broker = _new_broker(tmp_path)
     assert broker._tiers["claude-sonnet-4-5"] is None
+    assert broker._tiers.get("anthropic/claude-sonnet-4-5") is None
     for tested in ("claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"):
         assert _routes(broker, tested) == ("passthrough", tested)
         assert _upgrades(broker, tested) == ("passthrough", tested)
+        assert tested not in routing_broker.cheaper_models("claude-opus-4-5", broker._tiers)
     assert routing_broker.cheaper_models("claude-opus-4-5", broker._tiers) == [
         "claude-haiku-3-5",
         "anthropic/claude-haiku-3-5",

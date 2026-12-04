@@ -137,6 +137,8 @@ class ModelRegistry:
         self._families: list[FamilyRule] = get_sorted_families()
         self._shadow_targets: dict[str, dict[str, str]] = {}
         self._context_windows: dict[str, int] = {}
+        # Context-window keys whose value could not be used: their window is unknown.
+        self._invalid_windows: set[str] = set()
         self._provider_cache_multipliers: dict[str, dict[str, float]] = {}
         # Ids of catalog rows that could not be read.
         self._skipped: set[str] = set()
@@ -181,6 +183,7 @@ class ModelRegistry:
                 self._context_windows[str(mid).lower()] = tokens
             else:
                 log.warning("Model %s: invalid context window", mid)
+                self._invalid_windows.add(str(mid).lower())
 
         # Models
         models_raw = raw.get("models", {})
@@ -340,34 +343,45 @@ class ModelRegistry:
 
     def _lookup_context_window(self, model: str) -> int | None:
         """Match a normalized (lowercase, trimmed) model id against the
-        context-window table. Returns None when unknown."""
+        context-window table. Returns None when unknown.
+
+        A match on a key whose value could not be used is unknown too, so the
+        model never takes a shorter neighbouring key's window.
+        """
         windows = self._context_windows
+        invalid = self._invalid_windows
 
         # 1. Exact match.
         if model in windows:
             return windows[model]
+        if model in invalid:
+            return None
 
         # 2. Strip provider prefix ("anthropic/claude-…") and retry.
         if "/" in model:
             suffix = model.split("/", 1)[1]
             if suffix in windows:
                 return windows[suffix]
+            if suffix in invalid:
+                return None
             model = suffix
 
         # 3. Strip trailing 8-digit date suffix and retry.
         stripped = _DATE_SUFFIX_RE.sub("", model)
         if stripped != model and stripped in windows:
             return windows[stripped]
+        if stripped != model and stripped in invalid:
+            return None
 
         # 4. Longest-prefix match.
         best_key: str | None = None
         best_len = 0
-        for key in windows:
+        for key in (*windows, *invalid):
             if (model.startswith(key) or stripped.startswith(key)) and len(key) > best_len:
                 best_key = key
                 best_len = len(key)
         if best_key is not None:
-            return windows[best_key]
+            return windows.get(best_key)
 
         return None
 
@@ -518,18 +532,27 @@ class ModelRegistry:
     def get_ranking_tiers(self) -> dict[str, int | None]:
         """Return model_id → tier mapping for tier rankings, such as the broker's.
 
-        It has the names of :meth:`get_all_tiers`. A catalog row whose tier is
-        missing or invalid, and the id of a row that could not be read, map to
-        ``None``: such a model is listed, so a ranking can tell it from a name
-        that is not listed, and it is never ranked.
+        It has the names of :meth:`get_all_tiers`. A model whose catalog tier is
+        missing or invalid maps to ``None``, under its id, its provider-prefixed
+        id and its aliases; so does the id of a catalog row that could not be
+        read. Such a model is listed, so a ranking can tell it from a name that
+        is not listed, and it is never ranked. Other aliases stay unlisted.
         """
         self._ensure_loaded()
         with self._lock:
             result = {mid: info._ranking_tier() for mid, info in self._models.items()}
             for mid, info in self._models.items():
                 result[f"{info.provider}/{mid}"] = info._ranking_tier()
+            for alias, mid in self._aliases.items():
+                named = self._models.get(mid)
+                if named is not None and named._ranking_tier() is None:
+                    result.setdefault(alias, None)
             for mid in self._skipped:
                 result[mid] = None
+                # Discovery may register the id later; it still never ranks.
+                registered = self._models.get(mid)
+                if registered is not None:
+                    result[f"{registered.provider}/{mid}"] = None
         return result
 
     def get_default_routes(self) -> dict[str, str]:
@@ -558,6 +581,7 @@ class ModelRegistry:
             self._aliases.clear()
             self._shadow_targets.clear()
             self._context_windows.clear()
+            self._invalid_windows.clear()
             self._provider_cache_multipliers.clear()
             self._skipped.clear()
             self._load_seed_catalog(path)
