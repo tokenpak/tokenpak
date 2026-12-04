@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Optional
 
 from tokenpak import _paths
+from tokenpak.cli.commands.install import _INSTALLED_BASE_URL_KEY
 from tokenpak.config import load_order
 
 # ---------------------------------------------------------------------------
@@ -264,7 +265,9 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
     # D4 — env vars set (validate names against discovered known set).
     known = known_env_keys()
     present = environ_tokenpak_keys(env)
-    unknown = [k for k in present if k.startswith("TOKENPAK_") and k not in known]
+    # The installer records ownership in Claude Code's inherited environment.
+    configurable = [k for k in present if k != _INSTALLED_BASE_URL_KEY]
+    unknown = [k for k in configurable if k.startswith("TOKENPAK_") and k not in known]
     if present:
         checks.append(
             Check(
@@ -357,14 +360,13 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
         )
 
     # D8 — schema coverage (info only).
-    documented_present = [k for k in present if k in known]
-    undocumented_present = [k for k in present if k.startswith("TOKENPAK_") and k not in known]
+    documented_present = [k for k in configurable if k in known]
     checks.append(
         Check(
             "D8",
             "schema_coverage",
             "info",
-            f"{len(documented_present)} documented / {len(undocumented_present)} undocumented env var(s) set",
+            f"{len(documented_present)} documented / {len(unknown)} undocumented env var(s) set",
             "",
         )
     )
