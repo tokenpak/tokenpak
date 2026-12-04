@@ -75,6 +75,8 @@ def extract_budget_from_kwargs(kwargs: Dict[str, Any]) -> int:
 
     Missing, null, empty text and numeric zero select the next source.
     Integer text, including zero, follows Python's int() string syntax.
+    Real values must be exactly whole and booleans are excluded. The
+    inclusive range is 0 through int(1.7976931348623157e+308).
     """
     budget = _read_budget(kwargs.get("tokenpak_budget"), "tokenpak_budget")
     if budget is None:
@@ -93,19 +95,17 @@ def _read_budget(value: Any, field: str) -> Optional[int]:
 
 
 def _exact_budget(value: Any, field: str) -> int:
-    if isinstance(value, str):
-        try:
-            number = int(value)
-        except ValueError:
-            raise _InvalidField(field, _BUDGET_SHAPE) from None
-        if 0 <= number <= _MAX_BUDGET:
-            return number
-    elif isinstance(value, Real) and not isinstance(value, bool):
-        if 0 <= value <= _MAX_BUDGET:
-            number = int(value)
-            if value == number:
-                return number
-    raise _InvalidField(field, _BUDGET_SHAPE)
+    if isinstance(value, bool) or not isinstance(value, (str, Real)):
+        raise _InvalidField(field, _BUDGET_SHAPE)
+    try:
+        number = int(value)
+    except (ValueError, OverflowError):
+        raise _InvalidField(field, _BUDGET_SHAPE) from None
+    # Use Python integers for the range check. A narrow real scalar can
+    # overflow while casting the bound for a comparison in its own type.
+    if not 0 <= number <= _MAX_BUDGET or (isinstance(value, Real) and value % 1 != 0):
+        raise _InvalidField(field, _BUDGET_SHAPE)
+    return number
 
 
 def extract_compaction_from_kwargs(kwargs: Dict[str, Any]) -> str:

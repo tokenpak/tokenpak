@@ -12,7 +12,8 @@ from __future__ import annotations
 import math
 import sys
 from collections.abc import Mapping
-from numbers import Real
+from fractions import Fraction
+from numbers import Integral, Rational, Real
 from typing import Any, Dict, List, Optional
 
 # Lazy-import to avoid hard dependency on tokenpak internals at module load time.
@@ -95,11 +96,23 @@ def _validate_pack_blocks(pack_dict: Dict[str, Any], field: str = "tokenpak") ->
         if tokens is not None and not (_is_finite_number(tokens) and tokens >= 0):
             raise _InvalidField(f"{field}.blocks[{index}].tokens", _TOKENS_SHAPE)
         if tokens:
-            total += tokens
+            total += _python_token_count(tokens)
             if total > _MAX_TOKEN_COUNT:
                 raise _InvalidField(f"{field}.blocks[{index}].tokens", _TOKEN_TOTAL_SHAPE)
         if "quality" in block and not _is_finite_number(block["quality"]):
             raise _InvalidField(f"{field}.blocks[{index}].quality", "a finite number such as 0.9")
+
+
+def _python_token_count(value: Real) -> Real:
+    """Keep scalar arithmetic in Python without rounding fractional counts."""
+    if type(value) in (int, float, Fraction):
+        return value
+    if isinstance(value, Integral):
+        return int(value)
+    ratio = getattr(value, "as_integer_ratio", None)
+    if callable(ratio):
+        return Fraction(*ratio())
+    return Fraction(value) if isinstance(value, Rational) else float(value)
 
 
 def _estimate_tokens(text: str) -> int:
@@ -135,43 +148,43 @@ def _read_object_blocks(blocks: List[Any], *, raw_pack: bool = False) -> List[Di
         if not (hasattr(block, "compressed_content") or hasattr(block, "content")):
             raise _InvalidField(field, "a Block object with compressed_content or content")
         compressed = getattr(block, "compressed_content", None)
-        if compressed is not None and not isinstance(compressed, str):
-            raise _InvalidField(f"{field}.compressed_content", "a string or null")
+        if compressed is None:
+            compressed = ""
         content = getattr(block, "content", "")
-        if not isinstance(content, str):
-            raise _InvalidField(f"{field}.content", "a string")
+        ref = getattr(block, "path", "unknown")
+        file_type = getattr(block, "file_type", "text")
+        slice_id = getattr(block, "slice_id", None)
+        if slice_id is None:
+            slice_id = ""
+
+        text_fields = (("compressed_content", compressed), ("content", content))
+        if not raw_pack:
+            text_fields += (("path", ref), ("file_type", file_type), ("slice_id", slice_id))
+        for name, value in text_fields:
+            if not isinstance(value, str):
+                expected = "a string or null" if name == "compressed_content" else "a string"
+                raise _InvalidField(f"{field}.{name}", expected)
+            if not raw_pack:
+                try:
+                    value.encode("utf-8")
+                except UnicodeEncodeError:
+                    raise _InvalidField(f"{field}.{name}", "a UTF-8 encodable string") from None
         raw = compressed or content
 
         tokens = getattr(block, "compressed_tokens", None)
         if not raw_pack and tokens is not None and not (_is_finite_number(tokens) and tokens >= 0):
             raise _InvalidField(f"{field}.compressed_tokens", _TOKENS_SHAPE)
         tokens = tokens or _estimate_tokens(raw)
+        if isinstance(tokens, Real):
+            tokens = _python_token_count(tokens)
 
         quality = getattr(block, "quality_score", 1.0)
-        ref = getattr(block, "path", "unknown")
-        file_type = getattr(block, "file_type", "text")
-        slice_id = getattr(block, "slice_id", None)
-        if slice_id is None:
-            slice_id = ""
         if not raw_pack:
-            total += tokens
+            total += Fraction(tokens) if isinstance(tokens, float) else tokens
             if total > _MAX_TOKEN_COUNT:
                 raise _InvalidField(f"{field}.compressed_tokens", _TOKEN_TOTAL_SHAPE)
             if not _is_finite_number(quality):
                 raise _InvalidField(f"{field}.quality_score", "a finite number such as 0.9")
-            raw_field = "compressed_content" if compressed else "content"
-            for name, value in (
-                ("path", ref),
-                ("file_type", file_type),
-                ("slice_id", slice_id),
-                (raw_field, raw),
-            ):
-                if not isinstance(value, str):
-                    raise _InvalidField(f"{field}.{name}", "a string")
-                try:
-                    value.encode("utf-8")
-                except UnicodeEncodeError:
-                    raise _InvalidField(f"{field}.{name}", "a UTF-8 encodable string") from None
 
         result.append(
             {

@@ -1435,6 +1435,65 @@ def test_repro_exact_fraction_budget(field, fake_provider_calls):
     assert f"Invalid field '{field}': expected " in result["error"]["message"]
 
 
+@pytest.mark.filterwarnings("error:overflow encountered:RuntimeWarning")
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("field", ["tokenpak_budget", "tokenpak.policies.budget", "budget"])
+@pytest.mark.parametrize("value", [80, 1.5, -1, math.inf, -math.inf, math.nan])
+def test_numpy_proxy_budget(dtype, field, value, fake_provider_calls):
+    numpy = pytest.importorskip("numpy", minversion="2.0")
+    budget = getattr(numpy, dtype)(value)
+    if field == "budget":
+        handler = _handler(budget=budget)
+        body = _request(("tokenpak.policies.budget", DELETE))
+    else:
+        handler = _handler()
+        body = _request((field, budget))
+
+    result = _call_in_process(handler, body)
+
+    if value == 80:
+        assert len(fake_provider_calls) == 1
+        assert fake_provider_calls[0]["messages"][0]["content"].splitlines()[1] == (
+            "BUDGET: {max:80, used:13}"
+        )
+    else:
+        assert result["error"]["status"] == 400
+        assert f"Invalid field '{field}': expected " in result["error"]["message"]
+        assert fake_provider_calls == []
+
+
+@pytest.mark.filterwarnings("error:overflow encountered:RuntimeWarning")
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("source", ["list", "registry", "raw"])
+@pytest.mark.parametrize("value", [60000.0, 8.5, math.inf, math.nan, -1])
+def test_numpy_proxy_block_token_count(dtype, source, value, fake_provider_calls):
+    numpy = pytest.importorskip("numpy", minversion="2.0")
+    count = getattr(numpy, dtype)(value)
+    if source == "raw":
+        body = _request(("tokenpak.blocks", _blocks(count, count)))
+        field = "tokenpak.blocks[0].tokens"
+    else:
+        block = _block()
+        block.compressed_tokens = count
+        blocks = [block, block]
+        pack = blocks if source == "list" else _Registry(blocks)
+        body = _request(("tokenpak", pack))
+        field = "tokenpak[0].compressed_tokens"
+    body["tokenpak_budget"] = LARGEST_INT
+
+    result = _call_in_process(_handler(), body)
+
+    if value in (60000.0, 8.5):
+        assert len(fake_provider_calls) == 1
+        wire = fake_provider_calls[0]["messages"][0]["content"]
+        assert wire.splitlines()[1] == f"BUDGET: {{max:{LARGEST_INT}, used:{2 * int(value)}}}"
+        assert wire.count(f"[TOKENS: {int(value)}]") == 2
+    else:
+        assert result["error"]["status"] == 400
+        assert f"Invalid field '{field}': expected " in result["error"]["message"]
+        assert fake_provider_calls == []
+
+
 def test_repro_malformed_block(fake_provider_calls):
     block = _block()
     block.compressed_tokens = "five"
@@ -1514,6 +1573,7 @@ def test_exact_budget_endpoints_and_fallback(
         ("content", None),
         ("content", []),
         ("content", 0),
+        ("content", "\ud800"),
         ("compressed_tokens", []),
         ("compressed_tokens", object()),
         ("compressed_tokens", "5"),
