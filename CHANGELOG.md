@@ -6,6 +6,12 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Refreshed verified provider pricing, including both GPT-5.6 Sol context
+  bands, and applied published cached-input rates to GPT-4o and other supported
+  OpenAI models.
+
 ## [1.31.1] — 2026-12-02
 
 ### Fixed
