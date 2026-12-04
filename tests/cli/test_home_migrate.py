@@ -535,6 +535,69 @@ def test_config_merge_adds_legacy_only_sections_and_keeps_comments(homes, capsys
     assert _items(capsys)["config.yaml"]["action"] == "CONFLICT"  # only the differing value left
 
 
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize("terminated", [True, False], ids=["terminated", "unterminated"])
+@pytest.mark.parametrize("nested", [False, True], ids=["append", "rewrite"])
+def test_config_merge_preserves_line_endings(homes, newline, terminated, nested):
+    """Regression: merging legacy YAML must not translate canonical line endings."""
+    import yaml
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    lines = [b"# caf\xc3\xa9", b"base: 1"]
+    old = b"base: 1\nadded: |\n  first\n  second\n"
+    expected = {"base": 1, "added": "first\nsecond\n"}
+    if nested:
+        lines = [b"# caf\xc3\xa9", b"section:", b"  base: 1"]
+        old = b"section:\n  base: 1\n  added: |\n    first\n    second\n"
+        expected = {"section": expected}
+    original = newline.join(lines) + (newline if terminated else b"")
+    dest = canonical / "config.yaml"
+    dest.write_bytes(original)
+    (legacy / "config.yaml").write_bytes(old)
+    before = tree_hash(legacy), tree_hash(canonical)
+    assert run() == 0
+    assert (tree_hash(legacy), tree_hash(canonical)) == before
+    assert run(apply=True) == 0
+    backups = list((canonical / "backups").rglob("config.yaml"))
+    assert [p.read_bytes() for p in backups] == [original]
+    assert (legacy / "config.yaml").read_bytes() == old
+    merged = dest.read_bytes()
+    assert yaml.safe_load(merged) == expected
+    remainder = merged.replace(newline, b"")
+    assert b"\n" not in remainder and b"\r" not in remainder
+    assert merged.endswith(newline)
+    if not nested:
+        assert merged.startswith(original + (b"" if terminated else newline))
+    assert run(apply=True) == 0
+    assert dest.read_bytes() == merged
+    assert [p.read_bytes() for p in backups] == [original]
+
+
+@pytest.mark.parametrize(
+    ("original", "newline"),
+    [
+        (b"base: 1", b"\n"),
+        (b"", b"\n"),
+        (b"# first\r\n# second\nbase: 1\r\n", b"\r\n"),
+        (b"# first\n# second\r\nbase: 1\n", b"\n"),
+    ],
+    ids=["no-line-break", "empty", "mixed-crlf-first", "mixed-lf-first"],
+)
+def test_config_merge_append_preserves_original_bytes(homes, original, newline):
+    """Keep mixed endings intact and use the first ending, or LF, for new lines."""
+    legacy, canonical = homes
+    canonical.mkdir()
+    dest = canonical / "config.yaml"
+    dest.write_bytes(original)
+    (legacy / "config.yaml").write_bytes(b"added: 2\n")
+    assert run(apply=True) == 0
+    separator = b"" if not original or original.endswith((b"\r", b"\n")) else newline
+    assert dest.read_bytes() == original + separator + b"added: 2" + newline
+    backups = list((canonical / "backups").rglob("config.yaml"))
+    assert [p.read_bytes() for p in backups] == [original]
+
+
 def test_config_merge_nested_keeps_canonical_values(homes, capsys):
     import yaml
 
