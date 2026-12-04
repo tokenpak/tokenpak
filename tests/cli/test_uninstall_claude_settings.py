@@ -16,6 +16,7 @@ DEFAULT_PROXY = "http://127.0.0.1:8766"
 
 @pytest.fixture
 def settings_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup, "detect_openai", lambda: False)
     monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr(doctor, "CANONICAL_PROXY_URL", DEFAULT_PROXY)
@@ -333,8 +334,10 @@ def _uninstall(capsys, *, hard=False, dry_run=False):
 def _plan_then_uninstall(settings_path, capsys, *, hard=False):
     """Return the dry-run and real settings steps, checking the dry run wrote nothing."""
     before = settings_path.read_bytes()
+    snapshots = {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")}
     plan = _uninstall(capsys, hard=hard, dry_run=True)
     assert settings_path.read_bytes() == before
+    assert {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")} == snapshots
     step = _uninstall(capsys, hard=hard)
     assert step["op"] == plan["op"]
     return plan, step
@@ -386,7 +389,7 @@ def test_soft_uninstall_keeps_gateway_set_after_routing(
         pytest.param(MISSING, id="no-record"),
         pytest.param(None, id="null-record"),
         pytest.param(8766, id="number-record"),
-        pytest.param("not-a-url", id="invalid-url-record"),
+        pytest.param({"url": DEFAULT_PROXY}, id="object-record"),
     ],
 )
 @pytest.mark.parametrize("backup_name", [None, "settings.json.bak", "settings.json.bak.1"])
@@ -942,19 +945,57 @@ def test_uninstall_validates_default_loopback_fallback(
 
     plan, step = _plan_then_uninstall(settings_path, capsys)
     expected = {"USER_SETTING": "keep"}
-    if not valid or record == CUSTOM_PROXY:
+    protected = valid and isinstance(record, str)
+    if not valid or protected:
         expected["ANTHROPIC_BASE_URL"] = endpoint
-    if valid and record == CUSTOM_PROXY:
+    if protected:
         expected[RECORD] = record
 
     assert plan["outcome"] == "skip"
     expected_outcome = "done"
-    if source == "live" and (
-        (valid and record == CUSTOM_PROXY) or (not valid and record is MISSING)
-    ):
+    if source == "live" and (protected or (not valid and record is MISSING)):
         expected_outcome = "noop"
+    if protected:
+        assert plan["detail"] == (KEPT_RECORD if source == "backup" else "")
+        assert (KEPT_RECORD in step["detail"]) == (source == "backup")
     assert step["outcome"] == expected_outcome
     assert install._load_settings_for_update() == {"env": expected}
     assert _repeat_uninstall(capsys) == "noop"
     assert install._load_settings_for_update() == {"env": expected}
     assert {path: path.read_bytes() for path in settings_path.parent.glob("*.bak.*")} == snapshots
+
+
+@pytest.mark.parametrize("router", ["install", "integrate"])
+@pytest.mark.parametrize("edit", LOOPBACK_URLS)
+@pytest.mark.parametrize("record", ["not-a-url", "https://route.invalid/a%zz"])
+@pytest.mark.parametrize("history", ["live-without-gateway", "live-with-gateway", "snapshot"])
+def test_soft_uninstall_preserves_default_edit_with_malformed_record(
+    settings_path, capsys, router, edit, record, history
+):
+    initial = {"theme": "dark", "env": {"USER_SETTING": "keep"}}
+    if history != "live-without-gateway":
+        initial["env"]["ANTHROPIC_BASE_URL"] = PRIOR_GATEWAY
+        initial["env"]["OPENAI_BASE_URL"] = LATER_GATEWAY
+    install._atomic_write_settings(initial)
+    _route(router, record)
+    assert install._load_settings_for_update()["env"][RECORD] == record
+    _set_endpoint(edit)
+    live = install._load_settings_for_update()
+    live["env"]["OPENAI_BASE_URL"] = setup.OPENAI_PROXY_URL
+    install._atomic_write_settings(live)
+    if history == "snapshot":
+        _route(router, OTHER_PROXY)
+        assert install._load_settings_for_update()["env"][RECORD] == OTHER_PROXY
+
+    snapshots = {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")}
+    plan, step = _plan_then_uninstall(settings_path, capsys)
+    note = KEPT_RECORD if history == "snapshot" else f"{KEPT}; {KEPT_RECORD}"
+    _assert_reported(plan, step, settings_path, kept=True, note=note)
+    expected = {**initial, "env": {**initial["env"], "ANTHROPIC_BASE_URL": edit, RECORD: record}}
+    assert install._load_settings_for_update() == expected
+    after = settings_path.read_bytes()
+    setup.configure_claude_code(proxy_url=edit)
+    assert settings_path.read_bytes() == after
+    assert _repeat_uninstall(capsys) == "noop"
+    assert settings_path.read_bytes() == after
+    assert {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")} == snapshots

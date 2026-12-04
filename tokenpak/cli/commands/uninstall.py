@@ -135,9 +135,9 @@ def _owns_base_url(env: "dict[str, Any]") -> bool:
     Only the entry's own evidence counts, never another snapshot's record or
     the uninstalling process's ``TOKENPAK_PROXY_URL``. An HTTP(S) URL record
     from setup, install or integrate decides on its own. Custom URLs require
-    an exact match. Without a usable record, only a well-formed default
-    loopback endpoint in any supported spelling counts. An older setup may have
-    written a custom URL, so uninstall keeps it when ownership is unknown.
+    an exact match. A malformed string record cannot establish ownership and
+    prevents falling back to the default loopback endpoint. With an absent or
+    non-string record, only a well-formed default loopback endpoint counts.
     A retained loopback edit keeps its record for later uninstall runs.
     """
     from . import install, setup
@@ -146,8 +146,11 @@ def _owns_base_url(env: "dict[str, Any]") -> bool:
     if not isinstance(url, str):
         return False
     recorded = env.get(install._INSTALLED_BASE_URL_KEY)
-    if setup._is_http_url(recorded) and not same_endpoint(recorded, _DEFAULT_CLAUDE_PROXY_URL):
-        return url == recorded
+    if isinstance(recorded, str):
+        if not setup._is_http_url(recorded):
+            return False
+        if not same_endpoint(recorded, _DEFAULT_CLAUDE_PROXY_URL):
+            return url == recorded
     return _is_default_claude_endpoint(url)
 
 
@@ -269,8 +272,8 @@ def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], st
         endpoint, source = previous.get("ANTHROPIC_BASE_URL", (_DELETE, env))
     else:
         endpoint, source = env.get("ANTHROPIC_BASE_URL", _DELETE), env
-    # A loopback default that is not TokenPak's always has a valid URL record in
-    # its entry that names another URL (see ``_owns_base_url``).
+    # A retained default endpoint always has a string record in its own entry.
+    # The record is malformed or names a different endpoint (see _owns_base_url).
     keep_record = _is_default_claude_endpoint(endpoint)
     if keep_record:
         targets[install._INSTALLED_BASE_URL_KEY] = source[install._INSTALLED_BASE_URL_KEY]
