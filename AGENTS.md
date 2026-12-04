@@ -19,7 +19,7 @@ The accepted section headings are `Added`, `Fixed`, `Changed`, `Compatibility`, 
 
 ### Release preparation
 
-The `release: prepare X.Y.Z` pull request collects entries with the commands below. Run them in bash. They read Git and GitHub only; they do not tag or publish. They stop with an error when a command fails or cannot write its file, when the nearest tag on `main` is not the latest release, when the local `main` differs from `main` on GitHub, or when the list reaches `--limit`, so an empty section of output means that nothing was found. They were run in bash 5.2 with git 2.43.0, gh 2.45.0, jq 1.7 and GNU coreutils 9.4 on Ubuntu 24.04.
+The `release: prepare X.Y.Z` pull request collects entries with the commands below. Run them in bash. They read Git and GitHub only; they do not tag or publish. They stop with an error when a command fails or cannot write its file, when the nearest tag on `main` is not the latest release, when the local `main` differs from `main` on GitHub, when the list reaches `--limit`, or when a listed pull request lacks a whole number of 1 or more, a text title, a description that is text or null, or a merge commit with a full commit ID, so an empty section of output means that nothing was found. They were checked in bash 5.2.21 with git 2.43.0, gh 2.45.0, jq 1.7.1 (`jq --version` prints `jq-1.7`) and GNU coreutils 9.4 on Ubuntu 24.04. Other versions have not been checked.
 
 ```bash
 (
@@ -40,6 +40,11 @@ gh pr list -R tokenpak/tokenpak --state merged --base main --search "merged:>=$S
   --limit 300 --json number,title,body,mergeCommit > "$D/prs.json"
 N=$(jq length "$D/prs.json")
 [ "$N" -lt 300 ] || { echo "$N pull requests reached --limit 300; raise it" >&2; exit 1; }
+BAD=$(jq -r '.[] | select(((.number | type) == "number" and .number >= 1 and .number == (.number | floor)
+  and (.title | type) == "string" and has("body") and ((.body | type) == "string" or .body == null)
+  and (.mergeCommit | type) == "object" and (.mergeCommit.oid | type) == "string"
+  and (.mergeCommit.oid | test("^[0-9a-f]{40}$"))) | not) | "#\(.number)"' "$D/prs.json")
+[ -z "$BAD" ] || { echo "listed pull requests that cannot be read: $BAD" >&2; exit 1; }
 git rev-list --first-parent "$TAG..$MAIN" | sort > "$D/range.txt"
 jq -r '.[].mergeCommit.oid' "$D/prs.json" | sort > "$D/merged.txt"
 jq --rawfile r "$D/range.txt" '($r | split("\n")) as $s | [.[] | select(.mergeCommit.oid | IN($s[]))]' \
@@ -73,11 +78,16 @@ echo "== (7) changeset files changed in the release"
 git log --first-parent --format='%h %s' --name-status "$TAG..$MAIN" -- .changeset
 echo "== (8) commits whose message mentions a revert"
 git log --format='%h %s' -i --grep='revert' --grep='back out' "$TAG..$MAIN"
+echo "== (9) other lines that mention a change log, in pull requests that have a Changelog: line"
+jq -r --arg re "$RE" '.[] | .number as $n | ((.body // "") | gsub("\r\n?"; "\n") | split("\n")) as $l
+  | select(any($l[]; startswith("Changelog:"))) | range($l | length) as $i
+  | select(($l[$i] | test("change[^[:alnum:]]*log"; "i")) and ($l[$i] | test($re; "i") | not))
+  | "#\($n)\tL\($i + 1)\t\($l[$i])"' "$D/release.json"
 )
 ```
 
 1. Record the tag, its commit and the `main` commit from the first line of output in the release pull request. If the list reaches `--limit`, raise the limit in both places and run the commands again. Run them again just before the release pull request merges, and update it if `main` has moved. GitHub reads the date in `merged:>=` as a UTC day, so the list also holds pull requests merged earlier that day, which the tag already contains. `release.json` keeps only the pull requests whose merge commit is on `main` after the tag, and output (1) gives the counts.
-2. Classify each line of output (4) by the line format as an entry, a `none` or a reported issue. Their counts add up to the number of lines in output (4), not counting the lines whose number ends in `+`. Each entry becomes `- <entry> ([#123](https://github.com/tokenpak/tokenpak/pull/123))` under its section, with the number of its pull request.
+2. Classify each line of output (4) by the line format as an entry, a `none` or a reported issue. Their counts add up to the number of lines in output (4), not counting the lines whose number ends in `+`. Classify each line of output (9) as a reported issue when it is meant as a changelog line, or as not a changelog line, such as prose, a link, a line of the pull request template or a mention of `CHANGELOG.md`; these counts add up to the number of lines in output (9). Each entry becomes `- <entry> ([#123](https://github.com/tokenpak/tokenpak/pull/123))` under its section, with the number of its pull request.
 3. Keep every entry under `## [Unreleased]`, including entries added through `CONTRIBUTING.md`, and move them with their sections into the new `## [X.Y.Z] — YYYY-MM-DD` section. When a line has the same section and text as an entry already there, list the entry once, with the pull request link. Leave out the entries of a pull request that a later pull request reverts, and list both pull requests. Output (8) lists the commits whose message mentions a revert; check each one, and note that a revert whose message does not say so is not listed.
 4. List each pull request in output (5) in the release pull request. The task for the release names them as well. Mark the ones that output (6) or a link in `## [Unreleased]` shows already have an entry. A `.changeset/` file in output (7) explains a public API change for the snapshot check and is not an entry; when it describes a user-visible change, compare it with the entries of its pull request, and list that pull request here if it has none.
 5. List each reported issue in the release pull request with its pull request number, the line and how it was resolved. An author can fix a line after merge by editing the pull request description, because the commands read its current text. Reported issues are:
@@ -85,14 +95,14 @@ git log --format='%h %s' -i --grep='revert' --grep='back out' "$TAG..$MAIN"
    - each pull request in output (3);
    - a line in neither form, such as one with no section or no entry, `Changelog: None`, or text after `none` other than a reason in parentheses and a final period;
    - a section that is not accepted, including another capitalization such as `fixed` or an older heading such as `Removed`;
-   - a candidate line that does not start with `Changelog:`, such as one that is indented, follows a list marker, a number or a task-list box, has a word before `Changelog`, is in bold or lowercase, or has no colon after `Changelog`;
+   - a line of output (4) or (9) that is meant as a changelog line and does not start with `Changelog:`, such as one that is indented, follows a list marker, a number or a task-list box, has a word before `Changelog`, is in bold or lowercase, or has no colon after `Changelog`;
    - a `Changelog:` line inside a fenced code block or an HTML comment, which does not count as an entry;
    - a line followed by a line whose number ends in `+` and that continues the entry;
    - a pull request with both `Changelog: none` and entry lines, whose entries wait until it is resolved;
    - a line whose pull request an entry under `## [Unreleased]` already links with a different section or text, so that only one is kept;
    - an entry under `## [Unreleased]` with no pull request link or under a heading that is not accepted. `git log -S'<words of the entry>' --format='%h %s' -- CHANGELOG.md` finds the pull request that added it.
 
-The commands find the release range, the pull requests outside it, release commits without a pull request, the candidate lines with their line numbers and the lines that follow them, the pull requests without a line, those that edited `CHANGELOG.md`, the changeset files and the commits that mention a revert. They read each of `\r\n`, `\r` and `\n` as a line break, as Markdown does, because many pull request descriptions end their lines with `\r\n`. Classifying each candidate line, finding lines inside fenced code blocks and HTML comments (in `release.json`), and comparing entries with `## [Unreleased]` and with changeset files are done by hand. Delete the printed directory when the release pull request is ready, or when the commands stop after printing it.
+The commands find the release range, the pull requests outside it, release commits without a pull request, the candidate lines with their line numbers and the lines that follow them, the pull requests without a line, those that edited `CHANGELOG.md`, the changeset files, the commits that mention a revert and, in pull requests that have a `Changelog:` line, every other line that mentions a change log. A pull request with no `Changelog:` line is listed in output (5) whatever its other lines say, and a line that does not mention a change log is not a changelog line. They read each of `\r\n`, `\r` and `\n` as a line break, as Markdown does, because many pull request descriptions end their lines with `\r\n`. Classifying each line of outputs (4) and (9), finding lines inside fenced code blocks and HTML comments (in `release.json`), and comparing entries with `## [Unreleased]` and with changeset files are done by hand. Delete the printed directory when the release pull request is ready, or when the commands stop after printing it.
 
 ## How a fix is tested
 
