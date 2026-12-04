@@ -10,6 +10,7 @@ TOKPAK wire format, followed by any existing user messages.
 from __future__ import annotations
 
 import math
+import sys
 from numbers import Real
 from typing import Any, Dict, List, Optional
 
@@ -17,6 +18,16 @@ from typing import Any, Dict, List, Optional
 
 # Compaction strategies that ``blocks_to_messages`` implements.
 _COMPACTION_STRATEGIES = ("none", "balanced", "aggressive")
+
+# The largest budget, and the largest total of block token counts, that a
+# request may give. ``blocks_to_messages`` mixes these counts with fractional
+# ones in float arithmetic, which raises OverflowError for an integer above
+# the largest float.
+_MAX_TOKEN_COUNT = sys.float_info.max
+_TOKENS_SHAPE = "a non-negative number of tokens, or null to estimate it"
+_TOKEN_TOTAL_SHAPE = (
+    f"{_TOKENS_SHAPE}; the counts of all blocks must add up to at most {_MAX_TOKEN_COUNT!r}"
+)
 
 
 class _InvalidField(ValueError):
@@ -53,9 +64,11 @@ def _validate_pack_blocks(pack_dict: Dict[str, Any], field: str = "tokenpak") ->
     """Check the ``blocks`` of a raw wire-format pack before compiling it.
 
     Checks the fields that ``_dict_to_blocks`` and the wire format read:
-    ``content`` must be a string, ``tokens`` a non-negative number (missing,
-    null or 0 means "estimate it") and ``quality`` a finite number. Other
-    block keys are passed through as before.
+    ``blocks`` must be a list of objects (it may be empty), ``content`` a
+    string, ``tokens`` a non-negative number (missing, null or 0 means
+    "estimate it") and ``quality`` a finite number. The ``tokens`` of all
+    blocks must add up to at most ``_MAX_TOKEN_COUNT``; the block whose count
+    passes it is reported. Other block keys are passed through as before.
 
     Raises:
         _InvalidField: naming the first invalid field.
@@ -65,6 +78,9 @@ def _validate_pack_blocks(pack_dict: Dict[str, Any], field: str = "tokenpak") ->
     blocks = pack_dict["blocks"]
     if not isinstance(blocks, (list, tuple)):
         raise _InvalidField(f"{field}.blocks", "a list of block objects")
+    # The total stays at or below _MAX_TOKEN_COUNT, and each count converts
+    # to a finite float, so adding the next count never raises.
+    total: Any = 0
     for index, block in enumerate(blocks):
         if not isinstance(block, dict):
             raise _InvalidField(f"{field}.blocks[{index}]", "an object with a 'content' string")
@@ -72,10 +88,11 @@ def _validate_pack_blocks(pack_dict: Dict[str, Any], field: str = "tokenpak") ->
             raise _InvalidField(f"{field}.blocks[{index}].content", "a string")
         tokens = block.get("tokens")
         if tokens is not None and not (_is_finite_number(tokens) and tokens >= 0):
-            raise _InvalidField(
-                f"{field}.blocks[{index}].tokens",
-                "a non-negative number of tokens, or null to estimate it",
-            )
+            raise _InvalidField(f"{field}.blocks[{index}].tokens", _TOKENS_SHAPE)
+        if tokens:
+            total += tokens
+            if total > _MAX_TOKEN_COUNT:
+                raise _InvalidField(f"{field}.blocks[{index}].tokens", _TOKEN_TOTAL_SHAPE)
         if "quality" in block and not _is_finite_number(block["quality"]):
             raise _InvalidField(f"{field}.blocks[{index}].quality", "a finite number such as 0.9")
 
@@ -188,7 +205,10 @@ def compile_pack(
     """Compile a TokenPak (BlockRegistry, list of Blocks, or dict) → messages.
 
     Accepts:
-    - ``tokenpak.registry.BlockRegistry`` instance
+    - ``tokenpak.core.registry.BlockRegistry`` instance, or another object
+      with an ``all_blocks()`` or ``list_blocks()`` method. ``all_blocks()``
+      is read when it is callable, otherwise ``list_blocks()``. An object
+      with neither compiles as an empty pack.
     - ``list`` of ``tokenpak.registry.Block`` objects
     - Raw ``dict`` in the form ``{"version": "1.0", "blocks": [...]}``
 
@@ -203,7 +223,8 @@ def compile_pack(
     else:
         # Assume BlockRegistry — iterate its blocks
         try:
-            blocks = list(pack.all_blocks()) if hasattr(pack, "all_blocks") else []
+            read_blocks = _registry_reader(pack)
+            blocks = list(read_blocks()) if read_blocks is not None else []
         except Exception as exc:
             raise TypeError(f"Cannot compile TokenPak from {type(pack).__name__}: {exc}") from exc
 
@@ -213,6 +234,23 @@ def compile_pack(
         compaction=compaction,
         existing_messages=existing_messages,
     )
+
+
+def _registry_reader(pack: Any) -> Any:
+    """Return the method that lists a registry's blocks, or ``None``.
+
+    ``all_blocks()`` is preferred. ``tokenpak.core.registry.BlockRegistry``
+    has ``list_blocks()`` instead. An ``all_blocks`` that is not callable is
+    returned when there is no callable ``list_blocks``, so calling it raises
+    ``TypeError`` as it did before.
+    """
+    if callable(getattr(pack, "all_blocks", None)):
+        return pack.all_blocks
+    if callable(getattr(pack, "list_blocks", None)):
+        return pack.list_blocks
+    if hasattr(pack, "all_blocks"):
+        return pack.all_blocks
+    return None
 
 
 def _dict_to_blocks(pack_dict: Dict) -> List[Any]:
