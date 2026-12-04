@@ -66,9 +66,11 @@ class ModelInfo:
     rate_bands: tuple[RateBand, ...] = ()
     retired_on: date | None = None
     price_status: str = "official"
+    _has_explicit_rates: bool = True
+    _valid_retirement: bool = True
 
     def _is_active_on(self, day: date) -> bool:
-        return self.retired_on is None or self.retired_on > day
+        return self._valid_retirement and (self.retired_on is None or self.retired_on > day)
 
     def rate_band_for(self, context: PricingContext | None) -> RateBand | None:
         """Return the context-specific rate band, or ``None`` for scalar rates."""
@@ -131,7 +133,17 @@ class ModelRegistry:
         # Models
         models_raw = raw.get("models", {})
         for model_id, data in models_raw.items():
-            retired_on = data.get("retired_on")
+            raw_retirement = data.get("retired_on")
+            retired_on = None
+            valid_retirement = True
+            if raw_retirement is not None:
+                try:
+                    retired_on = date.fromisoformat(raw_retirement)
+                except (TypeError, ValueError):
+                    valid_retirement = False
+                else:
+                    # Keep the catalog's YYYY-MM-DD format consistent across Python versions.
+                    valid_retirement = retired_on.isoformat() == raw_retirement
             info = ModelInfo(
                 model_id=model_id,
                 provider=data.get("provider", "unknown"),
@@ -147,8 +159,10 @@ class ModelRegistry:
                 rate_bands=tuple(
                     RateBand.from_mapping(band) for band in data.get("pricing_bands", [])
                 ),
-                retired_on=date.fromisoformat(retired_on) if retired_on is not None else None,
+                retired_on=retired_on,
                 price_status=data.get("price_status") or "official",
+                _has_explicit_rates="input" in data and "output" in data,
+                _valid_retirement=valid_retirement,
             )
             self._models[model_id] = info
             for alias in info.aliases:
@@ -356,7 +370,12 @@ class ModelRegistry:
         Returns None if no cheaper alternative is known.
         """
         info = self.resolve(model)
-        if info.tier <= 1:
+        if (
+            info.tier <= 1
+            or info.source == "inferred"
+            or not info._has_explicit_rates
+            or not info._valid_retirement
+        ):
             return None
 
         self._ensure_loaded()
@@ -371,7 +390,7 @@ class ModelRegistry:
                         continue
                     if candidate.tier != search_tier:
                         continue
-                    if candidate.source != "seed":
+                    if candidate.source != "seed" or not candidate._has_explicit_rates:
                         continue
                     # Skip alias-style entries (e.g. "claude-opus" without version)
                     if not any(c.isdigit() for c in mid) and mid not in ("codex", "o3", "o1"):
