@@ -81,8 +81,10 @@ class ValidationGate:
             return ValidationResult(valid=True)
 
         try:
-            budget_used = _usage_count(getattr(capsule, "token_count", None), "token_count")
-            if budget_used == 0:
+            primary_count = getattr(capsule, "token_count", None)
+            budget_used = _usage_count(primary_count, "token_count")
+            # Explicit integer text takes precedence even when it represents zero.
+            if budget_used == 0 and not isinstance(primary_count, str):
                 budget_used = _usage_count(getattr(capsule, "tokens", None), "tokens")
         except ValueError as exc:
             return ValidationResult(
