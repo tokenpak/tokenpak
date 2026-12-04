@@ -536,7 +536,9 @@ class CompressionStats:
         """Append a shutdown summary record to the events JSONL file.
 
         Called by the proxy's graceful-shutdown path so session totals
-        survive across restarts. Synchronous and durable before return
+        survive across restarts. Before appending, rotate an active file
+        at or above MAX_LOG_BYTES into a single .jsonl.1 backup.
+        Synchronous and durable before return
         (flush + fsync). Write failures are tolerated: they are counted
         as a dropped write on stderr and ``False`` is returned instead of
         raising, so a bad telemetry path can never break shutdown.
@@ -545,6 +547,12 @@ class CompressionStats:
         try:
             with self._lock:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    size = self.log_path.stat().st_size
+                except FileNotFoundError:
+                    size = 0
+                if size >= MAX_LOG_BYTES:
+                    self.log_path.replace(self.log_path.with_suffix(".jsonl.1"))
                 with self.log_path.open("a", encoding="utf-8") as fh:
                     fh.write(line + "\n")
                     fh.flush()

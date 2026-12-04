@@ -35,13 +35,17 @@ TokenPak versions fail closed for client-specific modes. No display
 surface may ever label a persistent tier as "fleet".
 
 Write discipline (additive-only):
-    - Backup before any client-config write (``*.bak`` next to the file).
+    - Backup before any client-config write, beside the file. Claude Code
+      gets a new ``settings.json.bak.<timestamp>`` (unique numeric
+      suffix) on each write. Codex keeps one ``config.toml.bak`` that
+      each write replaces, so it holds only the state before the latest
+      write. A caller that already backed up the same file may skip it.
     - Only the managed keys above are ever touched. ``permissions.allow``
       / ``deny`` / ``ask`` arrays, env blocks, MCP config, profiles and
       every other key are preserved verbatim.
     - ``reset`` is scoped: it removes only the managed keys (and resets
       launcher defaults). Full-file restore stays available via the printed
-      ``.bak`` rollback path, but reset itself never restores from
+      backup path, but reset itself never restores from
       backup (that would clobber unrelated user edits made since apply).
 """
 
@@ -512,7 +516,7 @@ def reset_claude_tier() -> TierApplyResult:
     """Scoped reset: remove ONLY permissions.defaultMode from settings.json.
 
     Never touches allow/deny/ask arrays, env, mcpServers, hooks or any
-    other key, and never restores from a full ``.bak``.
+    other key, and never restores from a full-file backup.
     """
     try:
         from tokenpak.cli.commands.install import (
@@ -576,8 +580,13 @@ def _codex_config_path() -> Path:
 
 
 def _backup_codex_config() -> Optional[Path]:
-    """Backup ~/.codex/config.toml → config.toml.bak (mirrors the Claude
-    settings backup helper in install.py). Returns None when absent."""
+    """Copy ~/.codex/config.toml to config.toml.bak beside it.
+
+    Each call replaces the previous ``config.toml.bak``. This differs from
+    the Claude Code helper in install.py, which writes a new
+    ``settings.json.bak.<timestamp>`` each time. Returns None when
+    config.toml is absent.
+    """
     p = _codex_config_path()
     if not p.exists():
         return None

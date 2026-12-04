@@ -35,6 +35,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from ._loopback_url import matches_any, same_endpoint
+from .install import _DEFAULT_CLAUDE_PROXY_URL
+
 # ANSI markers, gated on a TTY so piped/JSON output stays clean.
 _GREEN = "\033[92m"
 _YELLOW = "\033[93m"
@@ -119,15 +122,13 @@ class Receipt:
 # ---------------------------------------------------------------------------
 
 
-_LOOPBACK_PROXY_URLS = ("http://127.0.0.1:8766", "http://localhost:8766")
-
-
 def _owns_base_url(env: "dict[str, Any]") -> bool:
     """Whether TokenPak set ``ANTHROPIC_BASE_URL`` in this one settings entry.
 
     Only the entry's own evidence counts, never another snapshot's record or
     the uninstalling process's ``TOKENPAK_PROXY_URL``. A string record from
-    install or integrate decides on its own: a different value is a later edit.
+    install or integrate decides on its own. The default loopback endpoint
+    matches in any supported spelling. Custom URLs require an exact match.
     Without a usable record (settings from before the record, or written by
     setup), only a conventional loopback proxy URL counts. Any other value may
     be the user's gateway, so it is kept. Uninstall leaves the record next to a
@@ -139,9 +140,9 @@ def _owns_base_url(env: "dict[str, Any]") -> bool:
     if not isinstance(url, str):
         return False
     recorded = env.get(install._INSTALLED_BASE_URL_KEY)
-    if isinstance(recorded, str):
+    if isinstance(recorded, str) and not same_endpoint(recorded, _DEFAULT_CLAUDE_PROXY_URL):
         return url == recorded
-    return url in _LOOPBACK_PROXY_URLS
+    return same_endpoint(url, _DEFAULT_CLAUDE_PROXY_URL)
 
 
 def _routing_keys(env: Any) -> list[str]:
@@ -162,11 +163,10 @@ def _routing_keys(env: Any) -> list[str]:
         keys.append(install._INSTALLED_BASE_URL_KEY)
     if _owns_base_url(env):
         keys.append("ANTHROPIC_BASE_URL")
-    if env.get("OPENAI_BASE_URL") in (
-        setup.OPENAI_PROXY_URL,
-        "http://127.0.0.1:8767",
-        *_LOOPBACK_PROXY_URLS,
-        *(f"{url}/v1" for url in _LOOPBACK_PROXY_URLS),
+    openai_url = env.get("OPENAI_BASE_URL")
+    if openai_url == setup.OPENAI_PROXY_URL or matches_any(
+        openai_url,
+        ("http://127.0.0.1:8767", _DEFAULT_CLAUDE_PROXY_URL, f"{_DEFAULT_CLAUDE_PROXY_URL}/v1"),
     ):
         keys.append("OPENAI_BASE_URL")
     return keys
@@ -264,7 +264,7 @@ def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], st
         endpoint, source = env.get("ANTHROPIC_BASE_URL", _DELETE), env
     # A loopback default that is not TokenPak's always has a string record in
     # its entry that names another URL (see ``_owns_base_url``).
-    keep_record = isinstance(endpoint, str) and endpoint in _LOOPBACK_PROXY_URLS
+    keep_record = same_endpoint(endpoint, _DEFAULT_CLAUDE_PROXY_URL)
     if keep_record:
         targets[install._INSTALLED_BASE_URL_KEY] = source[install._INSTALLED_BASE_URL_KEY]
     changes = {key: value for key, value in targets.items() if key not in env or value != env[key]}

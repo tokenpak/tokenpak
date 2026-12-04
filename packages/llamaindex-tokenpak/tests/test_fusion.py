@@ -167,7 +167,7 @@ class TestFusionAsync:
         async def _run():
             return await fusion.aquery("async test")
 
-        result = asyncio.get_event_loop().run_until_complete(_run())
+        result = asyncio.run(_run())
         assert result["query"] == "async test"
         assert len(result["blocks"]) > 0
 
@@ -178,7 +178,7 @@ class TestFusionAsync:
         async def _run():
             return await fusion.aquery_as_tokenpak("test")
 
-        pack = asyncio.get_event_loop().run_until_complete(_run())
+        pack = asyncio.run(_run())
         assert "metadata" in pack
 
 

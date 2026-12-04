@@ -2,7 +2,7 @@
   "_meta": {
     "version": "v5",
     "description": "Unified model registry seed data — costs are USD per 1,000,000 tokens",
-    "updated": "2026-09-04",
+    "updated": "2026-12-04",
     "sources": [
       {
         "url": "https://platform.claude.com/docs/en/about-claude/pricing",
@@ -23,6 +23,126 @@
       {
         "url": "https://developers.openai.com/api/docs/guides/prompt-caching",
         "fetched_at": "2026-09-05T20:31:58Z"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "fetched_at": "2026-12-04T00:48:31Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/pricing",
+        "fetched_at": "2026-12-04T00:48:31Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+        "fetched_at": "2026-12-04T00:48:31Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-5.2-codex",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-5.3-chat-latest",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/codex-mini-latest",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-4.1-nano",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/o3-mini",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/o4-mini",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/o1",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/o1-mini",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/deprecations",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://www-cdn.anthropic.com/files/4zrzovbb/website/3684c2faafb97418665782cea0001f439f74b1d2.pdf",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/about-claude/model-deprecations",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://www.anthropic.com/news/claude-3-haiku",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-4-5.md",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.googleblog.com/en/gemini-2-family-expands/",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://storage.googleapis.com/gweb-developer-goog-blog-assets/images/Gemini-family-pricing-comparison-2.0-flash-lite.original_ndNIfQR.png",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://blog.google/innovation-and-ai/technology/developers-tools/gemini-3-developers/",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://ai.google.dev/gemini-api/docs/changelog",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.googleblog.com/en/updated-gemini-models-reduced-15-pro-pricing-increased-rate-limits-and-more/",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://storage.googleapis.com/gweb-developer-goog-blog-assets/images/Gemini_Pro_Price_Chart_GRHV7Tk.original.png",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.googleblog.com/en/gemini-15-flash-updates-google-ai-studio-gemini-api/",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/deprecations/partner-models",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed",
+        "fetched_at": "2026-12-04T07:41:07Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-4-turbo",
+        "fetched_at": "2026-12-04T07:42:25Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-3.5-turbo",
+        "fetched_at": "2026-12-04T07:42:25Z"
+      },
+      {
+        "url": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/sonnet-4-5",
+        "fetched_at": "2026-12-04T07:42:25Z"
+      },
+      {
+        "url": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/use-claude?hl=en",
+        "fetched_at": "2026-12-04T07:42:25Z"
       }
     ],
     "notes": [
@@ -34,9 +154,11 @@
       "cache_write is the standard (short-lived) cache-write multiplier only; providers offering a longer-lived cache-write tier at a different multiplier are not represented by this single field",
       "2026-08-17 refresh: current-generation Anthropic rows (sonnet-5, opus-5, fable-5) and the haiku-4-5 correction were verified against the official Anthropic pricing/model docs on that date; see the refresh PR body for the exact source URLs",
       "2026-09-04 refresh: current Anthropic and OpenAI rows were verified against the official pricing pages recorded in _meta.sources",
-      "OpenAI entries use standard rates below the provider's long-context threshold; long-context price tiers are not represented by this schema",
+      "Scalar OpenAI entries use standard short-context rates. Explicit pricing bands cover supported long-context workloads.",
       "The gpt-5.6 alias resolves to gpt-5.6-sol per the official model page",
-      "2026-09-05 provenance check: the official pricing table and prompt-caching guide confirm GPT-5.6 cache writes cost 1.25x uncached input; the model page confirms the gpt-5.6 alias. These sources supplement the earlier pricing fetch without changing catalog rates or refreshing unrelated rows."
+      "2026-09-05 provenance check: the official pricing table and prompt-caching guide confirm GPT-5.6 cache writes cost 1.25x uncached input; the model page confirms the gpt-5.6 alias. These sources supplement the earlier pricing fetch without changing catalog rates or refreshing unrelated rows.",
+      "2026-12-04 refresh: verified direct provider rates and existing workload bands. The catalog update date does not represent verification of every scalar row.",
+      "2026-12-04 retained pricing review: historical marks documented tariffs, while estimate marks rows with an unverified rate or cache component. Retirement dates refer to the provider API. Gemini 1.5 rates are for prompts up to 128K and original Gemini 3 Pro rates are for prompts up to 200K."
     ]
   },
   "provider_cache_multipliers": {
@@ -135,7 +257,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -166,7 +288,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -209,7 +331,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -240,7 +362,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -303,7 +425,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -334,7 +456,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -377,7 +499,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -408,7 +530,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -454,7 +576,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -485,7 +607,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -531,7 +653,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -562,7 +684,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -608,7 +730,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -639,7 +761,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -695,7 +817,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -726,7 +848,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -739,10 +861,12 @@
       "cache_read": 0.30,
       "cache_write": 3.75,
       "translations": {
-        "bedrock": "anthropic.claude-sonnet-4-5-20251101-v1:0",
-        "vertex": "claude-sonnet-4-5@20251101"
+        "bedrock": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "vertex": "claude-sonnet-4-5"
       },
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2026-11-30"
     },
     "claude-haiku-4-5": {
       "provider": "anthropic",
@@ -782,7 +906,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -813,7 +937,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -826,7 +950,9 @@
       "cache_read": 0.08,
       "cache_write": 1.00,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2026-02-19"
     },
     "claude-3-5-sonnet-20241022": {
       "provider": "anthropic",
@@ -839,7 +965,9 @@
         "bedrock": "anthropic.claude-3-5-sonnet-20241022-v2:0",
         "vertex": "claude-3-5-sonnet@20241022"
       },
-      "aliases": ["claude-3-5-sonnet-latest"]
+      "aliases": ["claude-3-5-sonnet-latest"],
+      "price_status": "historical",
+      "retired_on": "2025-10-28"
     },
     "claude-3-5-haiku-20241022": {
       "provider": "anthropic",
@@ -852,7 +980,9 @@
         "bedrock": "anthropic.claude-3-5-haiku-20241022-v1:0",
         "vertex": "claude-3-5-haiku@20241022"
       },
-      "aliases": ["claude-3-5-haiku-latest"]
+      "aliases": ["claude-3-5-haiku-latest"],
+      "price_status": "historical",
+      "retired_on": "2026-02-19"
     },
     "claude-3-opus-20240229": {
       "provider": "anthropic",
@@ -865,20 +995,24 @@
         "bedrock": "anthropic.claude-3-opus-20240229-v1:0",
         "vertex": "claude-3-opus@20240229"
       },
-      "aliases": ["claude-3-opus-latest"]
+      "aliases": ["claude-3-opus-latest"],
+      "price_status": "historical",
+      "retired_on": "2026-01-05"
     },
     "claude-3-sonnet-20240229": {
       "provider": "anthropic",
       "tier": 2,
       "input": 3.00,
       "output": 15.00,
-      "cache_read": 0.30,
-      "cache_write": 3.75,
+      "cache_read": null,
+      "cache_write": null,
       "translations": {
         "bedrock": "anthropic.claude-3-sonnet-20240229-v1:0",
         "vertex": "claude-3-sonnet@20240229"
       },
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2025-07-21"
     },
     "claude-3-haiku-20240307": {
       "provider": "anthropic",
@@ -891,14 +1025,16 @@
         "bedrock": "anthropic.claude-3-haiku-20240307-v1:0",
         "vertex": "claude-3-haiku@20240307"
       },
-      "aliases": []
+      "aliases": [],
+      "price_status": "estimate",
+      "retired_on": "2026-04-20"
     },
     "gpt-4o": {
       "provider": "openai",
       "tier": 2,
       "input": 2.50,
       "output": 10.00,
-      "cache_read": null,
+      "cache_read": 1.25,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -908,7 +1044,7 @@
       "tier": 1,
       "input": 0.15,
       "output": 0.60,
-      "cache_read": null,
+      "cache_read": 0.075,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -921,14 +1057,16 @@
       "cache_read": null,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2026-10-23"
     },
     "gpt-4.1": {
       "provider": "openai",
       "tier": 2,
       "input": 2.00,
       "output": 8.00,
-      "cache_read": null,
+      "cache_read": 0.50,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -938,7 +1076,7 @@
       "tier": 1,
       "input": 0.40,
       "output": 1.60,
-      "cache_read": null,
+      "cache_read": 0.10,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -948,17 +1086,19 @@
       "tier": 1,
       "input": 0.10,
       "output": 0.40,
-      "cache_read": null,
+      "cache_read": 0.025,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2026-10-23"
     },
     "o3": {
       "provider": "openai",
       "tier": 3,
-      "input": 10.00,
-      "output": 40.00,
-      "cache_read": null,
+      "input": 2.00,
+      "output": 8.00,
+      "cache_read": 0.50,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -968,48 +1108,56 @@
       "tier": 1,
       "input": 1.10,
       "output": 4.40,
-      "cache_read": null,
+      "cache_read": 0.55,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2026-10-23"
     },
     "o4-mini": {
       "provider": "openai",
       "tier": 1,
       "input": 1.10,
       "output": 4.40,
-      "cache_read": null,
+      "cache_read": 0.275,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2026-10-23"
     },
     "o1": {
       "provider": "openai",
       "tier": 3,
       "input": 15.00,
       "output": 60.00,
-      "cache_read": null,
+      "cache_read": 7.5,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2026-10-23"
     },
     "o1-mini": {
       "provider": "openai",
       "tier": 1,
       "input": 1.10,
       "output": 4.40,
-      "cache_read": null,
+      "cache_read": 0.55,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2025-10-27"
     },
     "gpt-5.6-sol": {
       "provider": "openai",
       "tier": 4,
-      "input": 4.00,
-      "output": 20.00,
-      "cache_read": 0.40,
-      "cache_write": 5.00,
+      "input": 5.00,
+      "output": 30.00,
+      "cache_read": 0.50,
+      "cache_write": 6.25,
       "translations": {},
       "aliases": ["gpt-5.6"],
       "pricing_bands": [
@@ -1033,23 +1181,22 @@
             "cache_ttl_seconds": 1800
           },
           "rates": {
-            "input": 4,
-            "output": 20,
-            "cache_read": 0.4,
-            "cache_write": 5
+            "input": 5,
+            "output": 30,
+            "cache_read": 0.5,
+            "cache_write": 6.25
           },
           "provenance": {
             "source": "official",
             "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00",
-            "expires_at": "2026-11-21T00:00:00Z"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
           "id": "standard-global-text-1800s-long",
           "selectors": {
             "min_input_tokens": 272001,
-            "max_input_tokens": 1050001,
+            "max_input_tokens": 922001,
             "input_modalities": [
               "text"
             ],
@@ -1065,16 +1212,15 @@
             "cache_ttl_seconds": 1800
           },
           "rates": {
-            "input": 8,
-            "output": 30,
-            "cache_read": 0.8,
-            "cache_write": 10
+            "input": 10,
+            "output": 45,
+            "cache_read": 1,
+            "cache_write": 12.5
           },
           "provenance": {
             "source": "official",
             "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00",
-            "expires_at": "2026-11-21T00:00:00Z"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -1192,22 +1338,26 @@
     "gpt-5.3": {
       "provider": "openai",
       "tier": 4,
-      "input": 10.00,
-      "output": 40.00,
-      "cache_read": null,
+      "input": 1.75,
+      "output": 14,
+      "cache_read": 0.175,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": ["gpt-5.3-chat-latest"],
+      "price_status": "historical",
+      "retired_on": "2026-08-10"
     },
     "gpt-5.2-codex": {
       "provider": "openai",
       "tier": 2,
-      "input": 3.00,
-      "output": 12.00,
-      "cache_read": null,
+      "input": 1.75,
+      "output": 14,
+      "cache_read": 0.175,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2026-07-23"
     },
     "gpt-5.3-codex": {
       "provider": "openai",
@@ -1227,37 +1377,44 @@
       "cache_read": null,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "estimate"
     },
     "codex": {
       "provider": "openai",
       "tier": 2,
       "input": 1.50,
       "output": 6.00,
-      "cache_read": null,
+      "cache_read": 0.375,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": ["codex-mini-latest"],
+      "price_status": "historical",
+      "retired_on": "2026-02-12"
     },
     "gemini-2-flash": {
       "provider": "google",
       "tier": 1,
-      "input": 0.075,
-      "output": 0.30,
+      "input": 0.1,
+      "output": 0.4,
       "cache_read": null,
       "cache_write": null,
       "translations": {},
-      "aliases": ["gemini-2.0-flash"]
+      "aliases": ["gemini-2.0-flash"],
+      "price_status": "historical",
+      "retired_on": "2026-06-01"
     },
     "gemini-3-pro": {
       "provider": "google",
       "tier": 2,
-      "input": 1.25,
-      "output": 5.00,
+      "input": 2,
+      "output": 12,
       "cache_read": null,
       "cache_write": null,
       "translations": {},
-      "aliases": ["gemini-3-pro-preview"]
+      "aliases": ["gemini-3-pro-preview"],
+      "price_status": "historical",
+      "retired_on": "2026-03-09"
     },
     "gemini-1.5-pro": {
       "provider": "google",
@@ -1267,7 +1424,9 @@
       "cache_read": null,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2025-09-29"
     },
     "gemini-1.5-flash": {
       "provider": "google",
@@ -1277,7 +1436,9 @@
       "cache_read": null,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2025-09-29"
     },
     "gpt-3.5-turbo": {
       "provider": "openai",
@@ -1287,7 +1448,9 @@
       "cache_read": null,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2026-10-23"
     }
   }
 }
