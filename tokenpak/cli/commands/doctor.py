@@ -694,6 +694,11 @@ def _custom_provider_counts() -> tuple[int | None, int | None, str]:
         return None, None, f"custom-provider registration inspection failed: {exc}"
 
 
+def _migration_receipt_date(receipt: dict[str, Any]) -> str:
+    date = receipt.get("migrated_at_utc")
+    return "an earlier run" if date is None else str(date)
+
+
 def run_doctor(
     fix: bool = False,
     output_json: bool = False,
@@ -807,7 +812,7 @@ def run_doctor(
     # reads currently resolve to.
     if _paths.is_migration_incomplete():
         receipt = _paths.read_migration_receipt() or {}
-        when = str(receipt.get("migrated_at_utc", "an earlier run"))
+        when = _migration_receipt_date(receipt)
         left = _paths.migration_unresolved(receipt)
         listed = receipt.get("unresolved")
         entries = listed if isinstance(listed, list) else []
@@ -838,7 +843,7 @@ def run_doctor(
         )
     elif _paths.is_migrated_home():
         receipt = _paths.read_migration_receipt() or {}
-        when = str(receipt.get("migrated_at_utc", "an earlier run"))
+        when = _migration_receipt_date(receipt)
         newer = _paths.legacy_written_since_migration()
         if newer is None:
             _record(

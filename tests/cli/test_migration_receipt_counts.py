@@ -330,3 +330,57 @@ def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_json
         else:
             assert "legacy home written after migration" in boundary["message"]
             assert "config.yaml" in boundary["detail"]
+
+
+@pytest.mark.parametrize("state", ["complete", "legacy-written", "incomplete"])
+@pytest.mark.parametrize(
+    ("date_fields", "expected"),
+    [
+        pytest.param({}, "an earlier run", id="missing"),
+        pytest.param({"migrated_at_utc": None}, "an earlier run", id="null"),
+        pytest.param(
+            {"migrated_at_utc": "2026-10-01T00:00:00Z"}, "2026-10-01T00:00:00Z", id="valid"
+        ),
+        *[
+            pytest.param({"migrated_at_utc": value}, str(value), id=case)
+            for case, value in [
+                ("empty-text", ""),
+                ("numeric-text", "0"),
+                ("other-text", "legacy display date"),
+                ("zero", 0),
+                ("negative", -1),
+                ("fractional", 0.5),
+                ("boolean", False),
+                ("empty-list", []),
+                ("object", {}),
+                ("nan", float("nan")),
+                ("infinity", float("inf")),
+                ("negative-infinity", float("-inf")),
+                ("large-integer", 10**400),
+            ]
+        ],
+    ],
+)
+def test_doctor_displays_migration_receipt_date(homes, capsys, state, date_fields, expected):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    body = {"summary": {}, "epoch": 4102444800, **date_fields}
+    if state == "legacy-written":
+        body["epoch"] = 0
+    elif state == "incomplete":
+        body["summary"] = {"CONFLICT": 1}
+    _paths.migration_receipt_path().write_text(json.dumps(body), encoding="utf-8")
+
+    row = _boundary_row(capsys)
+
+    if state == "complete":
+        assert row["status"] == "pass"
+        assert row["message"] == f"~/.tpk/ boundary    migrated on {expected}"
+    elif state == "legacy-written":
+        assert row["status"] == "warn"
+        assert "legacy home written after migration" in row["message"]
+        assert f"after the migration on {expected} (for example" in row["detail"]
+    else:
+        assert row["status"] == "warn"
+        assert "migration incomplete: 1 unresolved" in row["message"]
+        assert row["detail"].startswith(f"The migration on {expected} left items unresolved")
