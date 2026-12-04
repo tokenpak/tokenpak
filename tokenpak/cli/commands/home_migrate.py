@@ -576,10 +576,13 @@ def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     if ctx.apply:
         _backup(dest, ctx)
         existing = dest.read_bytes()
+        # Match the YAML migration convention for mixed or missing line endings.
+        ending = re.search(rb"\r\n|\r|\n", existing)
+        newline = ending.group() if ending else b"\n"
         with open(dest, "ab") as handle:
-            if existing and not existing.endswith(b"\n"):
-                handle.write(b"\n")
-            handle.write(("\n".join(new) + "\n").encode("utf-8"))
+            if existing and not existing.endswith((b"\r", b"\n")):
+                handle.write(newline)
+            handle.write(newline.join(line.encode("utf-8") for line in new) + newline)
     return Item(rel, MERGE, f"{len(new)} new {_plural(len(new), 'line')}", len(new))
 
 
