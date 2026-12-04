@@ -9,16 +9,19 @@ through its full-conservative fallback for unclassified paths.
 
 These tests pin that path:
 
-- The classifier selects docs_claims for each guidance source, and the changes
-  job passes that selection on.
-- The workflow's top-level keys and the docs_claims job have exactly the shape
+- The classifier selects docs_claims for each guidance source.
+- The workflow's top-level keys, the changes job that resolves the commit
+  range and runs the classifier, and the docs_claims job have exactly the shape
   below, apart from the commit that each action is pinned to. An added env,
-  shell, working directory, default, container, condition, step or masked exit
-  code, or a narrower pytest command, fails here.
+  shell, working directory, default, container, condition, step, action input
+  or masked exit code, a narrower pytest command, or a changed selection or
+  head commit fails here.
 - The job's pytest command, run with the repository's pytest settings and
   environment, collects the link tests, and they pass when run by node id. A
   conftest.py, pytest.ini, addopts, PYTEST_ADDOPTS or collection setting that
-  deselects, skips or stops collecting them fails here.
+  deselects, skips or stops collecting them fails here, as long as it leaves
+  this module running. A setting that also drops this module, or a pull
+  request that only adds one, is beyond what a test can catch.
 
 The workflow is read with PyYAML's BaseLoader, as tests/ci/test_workflow_topology.py
 reads it, except that a key repeated in one mapping is refused.
@@ -113,7 +116,6 @@ EXPECTED_DOCS_JOB = {
         },
     ],
 }
-SELECTION_OUTPUT = "${{ steps.classify.outputs.run_docs_claims }}"
 _ACTION_PIN = re.compile(r"(?P<action>[^@\s]+)@[0-9a-f]{40}")
 
 
@@ -136,6 +138,148 @@ _UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
 
 def load_workflow(text: str) -> dict:
     return yaml.load(text, Loader=_UniqueKeyLoader)
+
+
+# The changes job, as it stands in the workflow, with each action's commit
+# replaced by the placeholder.
+EXPECTED_CHANGES_JOB = load_workflow(
+    r"""name: Changed-surface classifier
+runs-on: ubuntu-latest
+timeout-minutes: 10
+outputs:
+  base: ${{ steps.range.outputs.base }}
+  head: ${{ steps.range.outputs.head }}
+  uv_lock_changed: ${{ steps.lock.outputs.changed }}
+  classifier_ok: ${{ steps.classify.outputs.classifier_ok }}
+  python_proxy: ${{ steps.classify.outputs.python_proxy }}
+  packaging_dependencies: ${{ steps.classify.outputs.packaging_dependencies }}
+  migration_storage: ${{ steps.classify.outputs.migration_storage }}
+  pricing_billing: ${{ steps.classify.outputs.pricing_billing }}
+  docs_claims: ${{ steps.classify.outputs.docs_claims }}
+  javascript_sdk: ${{ steps.classify.outputs.javascript_sdk }}
+  workflow_release: ${{ steps.classify.outputs.workflow_release }}
+  unknown: ${{ steps.classify.outputs.unknown }}
+  shared_core: ${{ steps.classify.outputs.shared_core }}
+  large_diff: ${{ steps.classify.outputs.large_diff }}
+  multi_surface: ${{ steps.classify.outputs.multi_surface }}
+  full_conservative: ${{ steps.classify.outputs.full_conservative }}
+  run_python_proxy: ${{ steps.classify.outputs.run_python_proxy }}
+  run_full_python: ${{ steps.classify.outputs.run_full_python }}
+  run_integration_chaos: ${{ steps.classify.outputs.run_integration_chaos }}
+  run_determinism_benchmarks: ${{ steps.classify.outputs.run_determinism_benchmarks }}
+  run_packaging_dependencies: ${{ steps.classify.outputs.run_packaging_dependencies }}
+  run_migration_storage: ${{ steps.classify.outputs.run_migration_storage }}
+  run_pricing_billing: ${{ steps.classify.outputs.run_pricing_billing }}
+  run_docs_claims: ${{ steps.classify.outputs.run_docs_claims }}
+  run_javascript_sdk: ${{ steps.classify.outputs.run_javascript_sdk }}
+  run_workflow_release: ${{ steps.classify.outputs.run_workflow_release }}
+steps:
+  - name: Checkout exact change head
+    uses: actions/checkout@<commit>
+    with:
+      fetch-depth: 0
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+  - name: Set up Python
+    uses: actions/setup-python@<commit>
+    with:
+      python-version: "3.11"
+
+  - name: Resolve exact comparison range
+    id: range
+    shell: bash
+    run: |
+      set -euo pipefail
+      event="${{ github.event_name }}"
+      head="${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
+      if [[ "$event" == "pull_request" ]]; then
+        # A PR base tip can advance without being present in the feature
+        # head.  The merge base is the exact ancestor that owns the PR
+        # delta; comparing the two tips would also pull unrelated base-side
+        # commits into classification and trust scans.
+        base_tip="${{ github.event.pull_request.base.sha }}"
+        base="$(git merge-base "$base_tip" "$head")"
+      elif [[ "$event" == "push" ]]; then
+        base="${{ github.event.before }}"
+        if [[ -z "$base" || "$base" == "0000000000000000000000000000000000000000" ]]; then
+          base="$(git rev-parse "${head}^")"
+        fi
+      else
+        # Manual dispatches must name their exact audit range.  Guessing a
+        # base (or using base == head) would make the enforcing delta
+        # public-safety, license, and secret scans silently inspect zero
+        # incoming commits.
+        base="${{ inputs.base_sha }}"
+        if [[ -z "$base" || "$base" == "$head" ]]; then
+          echo "manual dispatch requires base_sha to name a distinct ancestor of $head" >&2
+          exit 1
+        fi
+        if [[ ! "$base" =~ ^[0-9a-fA-F]{40}$ ]]; then
+          echo "manual dispatch base_sha must be one full commit SHA" >&2
+          exit 1
+        fi
+      fi
+      git cat-file -e "${base}^{commit}"
+      git cat-file -e "${head}^{commit}"
+      if ! git merge-base --is-ancestor "$base" "$head"; then
+        echo "comparison base $base is not an ancestor of head $head" >&2
+        exit 1
+      fi
+      echo "base=$base" >> "$GITHUB_OUTPUT"
+      echo "head=$head" >> "$GITHUB_OUTPUT"
+
+  - name: Detect uv.lock changes
+    id: lock
+    shell: bash
+    env:
+      BASE: ${{ steps.range.outputs.base }}
+      HEAD: ${{ steps.range.outputs.head }}
+    run: |
+      changed_paths=$(git diff --name-only --no-renames "$BASE" "$HEAD" -- uv.lock)
+      if [[ -n "$changed_paths" ]]; then
+        echo 'changed=true' >> "$GITHUB_OUTPUT"
+      else
+        echo 'changed=false' >> "$GITHUB_OUTPUT"
+      fi
+
+  - name: Classify changed surfaces
+    id: classify
+    shell: bash
+    run: |
+      set +e
+      classifier_args=()
+      if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+        classifier_args+=(--force-full-conservative)
+      fi
+      python3 scripts/ci/classify_changes.py \
+        --base "${{ steps.range.outputs.base }}" \
+        --head "${{ steps.range.outputs.head }}" \
+        --output-json ci-selection.json \
+        --github-output "$GITHUB_OUTPUT" \
+        "${classifier_args[@]}"
+      rc=$?
+      if [[ $rc -ne 0 ]]; then
+        python3 scripts/ci/classify_changes.py \
+          --base "${{ steps.range.outputs.base }}" \
+          --head "${{ steps.range.outputs.head }}" \
+          --output-json ci-selection.json \
+          --github-output "$GITHUB_OUTPUT" \
+          --fallback-error "classifier exited with status $rc"
+      fi
+      exit 0
+
+  - name: Display selection summary
+    run: python3 -m json.tool ci-selection.json
+
+  - name: Upload selection contract
+    if: always()
+    uses: actions/upload-artifact@<commit>
+    with:
+      name: risk-selected-ci-contract
+      path: ci-selection.json
+      retention-days: 30
+"""
+)
 
 
 def _without_pins(value):
@@ -166,11 +310,9 @@ def workflow_problems(workflow: object) -> list[str]:
     job = _without_pins(jobs.get("docs_claims"))
     if job != EXPECTED_DOCS_JOB:
         problems.append(f"the docs_claims job changed: {job!r}")
-    changes = jobs.get("changes")
-    outputs = changes.get("outputs") if isinstance(changes, dict) else None
-    output = outputs.get("run_docs_claims") if isinstance(outputs, dict) else None
-    if output != SELECTION_OUTPUT:
-        problems.append(f"the changes job passes run_docs_claims as {output!r}")
+    changes = _without_pins(jobs.get("changes"))
+    if changes != EXPECTED_CHANGES_JOB:
+        problems.append(f"the changes job changed: {changes!r}")
     return problems
 
 
@@ -210,8 +352,9 @@ def test_workflow_runs_the_docs_tests_unchanged():
 @pytest.mark.parametrize("path", GUIDANCE_SOURCES)
 def test_a_change_to_a_guidance_source_selects_the_docs_job(path, status):
     classifier = _classifier()
+    # The new path of a rename selects no docs job by itself.
     old_path = path if status == "R" else None
-    new_path = "docs/moved.md" if status == "R" else path
+    new_path = "tokenpak/agents_notes.py" if status == "R" else path
     change = classifier.ChangedPath(status, new_path, old_path)
     assert classifier.classify_changes([change])["selections"]["docs_claims"] is True
 
@@ -282,6 +425,17 @@ def _add_input(index: int, name: str, value: str):
     return change
 
 
+def _change_classifier_step(workflow: dict) -> None:
+    step = workflow["jobs"]["changes"]["steps"][4]
+    rewrite = "sed -i 's/^run_docs_claims=true$/run_docs_claims=false/' \"$GITHUB_OUTPUT\""
+    step["run"] = step["run"].replace("exit 0\n", f"{rewrite}\nexit 0\n")
+
+
+def _report_base_as_head(workflow: dict) -> None:
+    step = workflow["jobs"]["changes"]["steps"][2]
+    step["run"] = step["run"].replace('echo "head=$head"', 'echo "head=$base"')
+
+
 def _remove_trigger(workflow: dict) -> None:
     del workflow["on"]["pull_request"]
 
@@ -336,6 +490,15 @@ WORKFLOW_DEFEATS = {
         value="${{ steps.classify.outputs.run_javascript_sdk }}",
     ),
     "selection-forced-off": _set("jobs", "changes", "outputs", "run_docs_claims", value="false"),
+    "classifier-output-rewritten": _change_classifier_step,
+    "base-reported-as-head": _report_base_as_head,
+    "head-output-is-base": _set(
+        "jobs", "changes", "outputs", "head", value="${{ steps.range.outputs.base }}"
+    ),
+    "changes-job-env": _set("jobs", "changes", "env", value={"X": "1"}),
+    "changes-checkout-input": _set(
+        "jobs", "changes", "steps", 0, "with", "ref", value="${{ github.sha }}"
+    ),
     "job-removed": _remove_job,
     "jobs-not-a-mapping": _set("jobs", value="docs_claims"),
 }
