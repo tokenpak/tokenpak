@@ -123,7 +123,7 @@ composition. Closing tracker: `BURN-A4-G4`.
 | IMP-036 | `tokenpak.compression.pipeline -> tokenpak.proxy.shadow_reader` | upward-import | ⬜ pending | BURN-A4-G4 | 26fa650 |
 | IMP-037 | `tokenpak.compression.pipeline -> tokenpak.proxy.request_pipeline` | upward-import | ⬜ pending | BURN-A4-G4 | 26fa650 |
 
-## Group 5 — vault upward imports (10 edges)
+## Group 5 — vault upward imports (5 edges)
 
 Rationale: token counting is a primitive that belongs in `core/`
 (`telemetry.tokens` re-export); `proxy.config` repeats Group 4's shared-config
@@ -137,11 +137,6 @@ Closing tracker: `BURN-A4-G5`.
 | IMP-040 | `tokenpak.vault.indexer -> tokenpak.proxy.vault_bridge` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
 | IMP-041 | `tokenpak.vault.chunk_shaping -> tokenpak.proxy.config` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
 | IMP-042 | `tokenpak.vault.ingest.api -> tokenpak.telemetry.query.api` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
-| IMP-043 | `tokenpak.vault.sqlite_backend -> tokenpak.telemetry.tokens` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
-| IMP-044 | `tokenpak.vault.watcher -> tokenpak.telemetry.tokens` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
-| IMP-045 | `tokenpak.vault.indexer -> tokenpak.telemetry.tokens` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
-| IMP-046 | `tokenpak.vault.search -> tokenpak.telemetry.tokens` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
-| IMP-047 | `tokenpak.vault.retrieval.vault_index -> tokenpak.telemetry.tokens` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
 
 ## Group 6 — telemetry upward imports (3 edges)
 
