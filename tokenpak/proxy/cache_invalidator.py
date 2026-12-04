@@ -27,6 +27,7 @@ import collections
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from typing import Any, List, NamedTuple, Optional
 
 # ---------------------------------------------------------------------------
@@ -232,21 +233,20 @@ def _write_cache_invalidator_events(
     if not events:
         return
     try:
-        conn = sqlite3.connect(str(db_path))
-        for event in events:
-            conn.execute(
-                "INSERT INTO cache_invalidator_events "
-                "(request_id, session_id, timestamp, event_type, before_value, after_value) "
-                "VALUES (?, ?, datetime('now'), ?, ?, ?)",
-                (
-                    request_id,
-                    session_id,
-                    event.event_type,
-                    event.before_value,
-                    event.after_value,
-                ),
-            )
-        conn.commit()
-        conn.close()
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            for event in events:
+                conn.execute(
+                    "INSERT INTO cache_invalidator_events "
+                    "(request_id, session_id, timestamp, event_type, before_value, after_value) "
+                    "VALUES (?, ?, datetime('now'), ?, ?, ?)",
+                    (
+                        request_id,
+                        session_id,
+                        event.event_type,
+                        event.before_value,
+                        event.after_value,
+                    ),
+                )
+            conn.commit()
     except Exception:
         pass  # fail-open: never break a request over telemetry writes
