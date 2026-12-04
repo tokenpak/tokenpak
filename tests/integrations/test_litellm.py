@@ -144,6 +144,35 @@ def test_formatter_checks_estimated_and_explicit_token_total(first, second):
         compile_pack(blocks, compaction="none")
 
 
+@pytest.mark.parametrize("entry_point", ["compile", "hook", "wrap"])
+@pytest.mark.parametrize(
+    ("blocks", "field"),
+    [
+        ([{"content": "\ud800", "slice_id": "given"}], "blocks[0].content"),
+        ([{"path": object()}], "blocks[0].path"),
+        ([{"type": None}], "blocks[0].type"),
+        ([{"ref": None}], "blocks[0].ref"),
+        ([{"slice_id": []}], "blocks[0].slice_id"),
+        ([{"tokens": True}], "blocks[0].tokens"),
+        ([{"tokens": sys.float_info.max}, {"tokens": None}], "blocks[1].tokens"),
+        ([{"tokens": 0}, {"tokens": sys.float_info.max}], "blocks[1].tokens"),
+    ],
+)
+def test_raw_pack_callers_report_original_field_names(entry_point, blocks, field):
+    from tokenpak.sdk.integrations.litellm import TokenPakMiddleware, compile_pack
+
+    pack = {"blocks": blocks}
+    middleware = TokenPakMiddleware()
+    with pytest.raises(ValueError) as exc:
+        if entry_point == "compile":
+            compile_pack(pack)
+        elif entry_point == "hook":
+            middleware.pre_call_hook(None, None, {"tokenpak": pack}, "completion")
+        else:
+            middleware.wrap_kwargs(tokenpak=pack)
+    assert f"Invalid field 'tokenpak.{field}': expected " in str(exc.value)
+
+
 @pytest.mark.filterwarnings("error:overflow encountered:RuntimeWarning")
 @pytest.mark.parametrize("dtype", ["float16", "float32"])
 @pytest.mark.parametrize("entry_point", ["hook", "wrap"])

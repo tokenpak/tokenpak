@@ -71,10 +71,10 @@ def _validate_pack_blocks(pack_dict: Dict[str, Any], field: str = "tokenpak") ->
 
     Checks the fields that ``_dict_to_blocks`` and the wire format read:
     ``blocks`` must be a list of objects (it may be empty), ``content`` a
-    string, ``tokens`` a non-negative number (missing, null or 0 means
-    "estimate it") and ``quality`` a finite number. The ``tokens`` of all
-    blocks must add up to at most ``_MAX_TOKEN_COUNT``; the block whose count
-    passes it is reported. Other block keys are passed through as before.
+    UTF-8 string like the effective reference, type and optional slice ID.
+    Tokens are non-negative finite reals, with missing, null or zero asking
+    for an estimate. The exact sum of effective counts must fit the ceiling.
+    Quality is a finite real number.
 
     Raises:
         _InvalidField: naming the first invalid field.
@@ -84,23 +84,43 @@ def _validate_pack_blocks(pack_dict: Dict[str, Any], field: str = "tokenpak") ->
     blocks = pack_dict["blocks"]
     if not isinstance(blocks, (list, tuple)):
         raise _InvalidField(f"{field}.blocks", "a list of block objects")
-    # The total stays at or below _MAX_TOKEN_COUNT, and each count converts
-    # to a finite float, so adding the next count never raises.
-    total: Any = 0
+    total = 0
     for index, block in enumerate(blocks):
+        block_field = f"{field}.blocks[{index}]"
         if not isinstance(block, dict):
-            raise _InvalidField(f"{field}.blocks[{index}]", "an object with a 'content' string")
-        if "content" in block and not isinstance(block["content"], str):
-            raise _InvalidField(f"{field}.blocks[{index}].content", "a string")
+            raise _InvalidField(block_field, "an object with a 'content' string")
+        content = block.get("content", "")
+        ref_key = "ref" if "ref" in block else "path"
+        _validate_text(f"{block_field}.content", content)
+        _validate_text(f"{block_field}.{ref_key}", block.get(ref_key, "unknown"))
+        _validate_text(f"{block_field}.type", block.get("type", "text"))
+        _validate_text(f"{block_field}.slice_id", block.get("slice_id"), nullable=True)
         tokens = block.get("tokens")
         if tokens is not None and not (_is_finite_number(tokens) and tokens >= 0):
-            raise _InvalidField(f"{field}.blocks[{index}].tokens", _TOKENS_SHAPE)
-        if tokens:
-            total += _python_token_count(tokens)
-            if total > _MAX_TOKEN_COUNT:
-                raise _InvalidField(f"{field}.blocks[{index}].tokens", _TOKEN_TOTAL_SHAPE)
+            raise _InvalidField(f"{block_field}.tokens", _TOKENS_SHAPE)
+        count = _python_token_count(tokens) if tokens else _estimate_tokens(content)
+        total = _add_token_count(total, count, f"{block_field}.tokens")
         if "quality" in block and not _is_finite_number(block["quality"]):
-            raise _InvalidField(f"{field}.blocks[{index}].quality", "a finite number such as 0.9")
+            raise _InvalidField(f"{block_field}.quality", "a finite number such as 0.9")
+
+
+def _validate_text(field: str, value: Any, *, nullable: bool = False) -> None:
+    if nullable and value is None:
+        return
+    if not isinstance(value, str):
+        raise _InvalidField(field, "a string or null" if nullable else "a string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _InvalidField(field, "a UTF-8 encodable string") from None
+
+
+def _add_token_count(total: int | Fraction, count: Any, field: str) -> int | Fraction:
+    # Python floats contribute their exact binary value to the cumulative limit.
+    total += Fraction(count) if isinstance(count, float) else count
+    if total > _MAX_TOKEN_COUNT:
+        raise _InvalidField(field, _TOKEN_TOTAL_SHAPE)
+    return total
 
 
 def _python_token_count(value: Real) -> Real:
@@ -157,18 +177,15 @@ def _read_object_blocks(blocks: List[Any], *, raw_pack: bool = False) -> List[Di
         if slice_id is None:
             slice_id = ""
 
-        text_fields = (("compressed_content", compressed), ("content", content))
         if not raw_pack:
-            text_fields += (("path", ref), ("file_type", file_type), ("slice_id", slice_id))
-        for name, value in text_fields:
-            if not isinstance(value, str):
-                expected = "a string or null" if name == "compressed_content" else "a string"
-                raise _InvalidField(f"{field}.{name}", expected)
-            if not raw_pack:
-                try:
-                    value.encode("utf-8")
-                except UnicodeEncodeError:
-                    raise _InvalidField(f"{field}.{name}", "a UTF-8 encodable string") from None
+            for name, value in (
+                ("compressed_content", compressed),
+                ("content", content),
+                ("path", ref),
+                ("file_type", file_type),
+                ("slice_id", slice_id),
+            ):
+                _validate_text(f"{field}.{name}", value, nullable=name == "compressed_content")
         raw = compressed or content
 
         tokens = getattr(block, "compressed_tokens", None)
@@ -180,9 +197,7 @@ def _read_object_blocks(blocks: List[Any], *, raw_pack: bool = False) -> List[Di
 
         quality = getattr(block, "quality_score", 1.0)
         if not raw_pack:
-            total += Fraction(tokens) if isinstance(tokens, float) else tokens
-            if total > _MAX_TOKEN_COUNT:
-                raise _InvalidField(f"{field}.compressed_tokens", _TOKEN_TOTAL_SHAPE)
+            total = _add_token_count(total, tokens, f"{field}.compressed_tokens")
             if not _is_finite_number(quality):
                 raise _InvalidField(f"{field}.quality_score", "a finite number such as 0.9")
 
@@ -305,6 +320,7 @@ def compile_pack(
     if isinstance(pack, list):
         blocks = pack
     elif isinstance(pack, dict):
+        _validate_pack_blocks(pack)
         blocks = _read_object_blocks(_dict_to_blocks(pack), raw_pack=True)
         return _wire_to_messages(blocks, budget, compaction, existing_messages)
     else:
@@ -362,7 +378,6 @@ def _dict_to_blocks(pack_dict: Dict) -> List[Any]:
             file_type=b.get("type", "text"),
             quality_score=float(b.get("quality", 1.0)),
             compressed_tokens=b.get("tokens") or _estimate_tokens(content),
-            raw_tokens=b.get("raw_tokens") or _estimate_tokens(content),
             slice_id=b.get("slice_id", ""),
         )
         result.append(ns)

@@ -477,7 +477,7 @@ INVALID_FIELD_CASES = [
         ("tokenpak_compaction", "none"),
         ("tokenpak.blocks", _blocks(10**308, 10**308, 0.5)),
     ),
-    # Blocks without a count add nothing, on either side of the total.
+    # Estimated counts contribute to the cumulative limit.
     _case(
         "tokens-total-around-missing",
         "tokenpak.blocks[3].tokens",
@@ -693,8 +693,8 @@ VALID_REQUEST_CASES = [
     _valid("tokens-null", DOCUMENTED, ("tokenpak.blocks.0.tokens", None)),
     _valid("tokens-zero", DOCUMENTED, ("tokenpak.blocks.0.tokens", 0)),
     _valid("tokens-fraction", DOCUMENTED, ("tokenpak.blocks.0.tokens", 2.5)),
-    _valid("tokens-largest-whole", DOCUMENTED, ("tokenpak.blocks.0.tokens", LARGEST_INT)),
-    _valid("tokens-largest-float", DOCUMENTED, ("tokenpak.blocks.0.tokens", LARGEST_FLOAT)),
+    _valid("tokens-largest-whole", DOCUMENTED, ("tokenpak.blocks", _blocks(LARGEST_INT))),
+    _valid("tokens-largest-float", DOCUMENTED, ("tokenpak.blocks", _blocks(LARGEST_FLOAT))),
     _valid(
         "tokens-total-at-largest-float",
         DOCUMENTED,
@@ -702,15 +702,15 @@ VALID_REQUEST_CASES = [
         ("tokenpak.blocks.1.tokens", LARGEST_FLOAT / 2),
     ),
     _valid(
-        "tokens-whole-total-at-largest-then-fraction",
+        "tokens-fraction-total-at-largest",
         {**DOCUMENTED, "compaction": "none"},
         ("tokenpak_compaction", "none"),
-        ("tokenpak.blocks", _blocks(10**308, LARGEST_INT - 10**308, 0.5)),
+        ("tokenpak.blocks", _blocks(10**308, LARGEST_INT - 10**308 - 1, 0.5, 0.5)),
     ),
     _valid(
         "tokens-total-at-largest-around-missing",
         DOCUMENTED,
-        ("tokenpak.blocks", _blocks(DELETE, 10**308, None, LARGEST_INT - 10**308, 0, DELETE)),
+        ("tokenpak.blocks", _blocks(DELETE, 10**308, None, LARGEST_INT - 10**308 - 16, 0, DELETE)),
     ),
     _valid("quality-missing", DOCUMENTED, ("tokenpak.blocks.0.quality", DELETE)),
     _valid("quality-int", DOCUMENTED, ("tokenpak.blocks.0.quality", 1)),
@@ -1365,7 +1365,7 @@ class TestBudgetArithmeticNearLimits:
         body = _request(
             ("tokenpak_budget", LARGEST_INT),
             ("tokenpak_compaction", "aggressive"),
-            ("tokenpak.blocks", _blocks(LARGEST_FLOAT / 2, DELETE, LARGEST_FLOAT / 2)),
+            ("tokenpak.blocks", _blocks(LARGEST_FLOAT / 2, DELETE, LARGEST_INT // 2 - 4)),
         )
         status, payload = _post(_handler(), body)
 
@@ -1502,6 +1502,74 @@ def test_repro_malformed_block(fake_provider_calls):
     assert fake_provider_calls == []
     assert result["error"]["status"] == 400
     assert "Invalid field 'tokenpak[0].compressed_tokens': expected " in result["error"]["message"]
+
+
+@pytest.mark.parametrize("mode", ["generated", "explicit", "dropped"])
+@pytest.mark.parametrize("field", ["content", "ref", "path", "type", "slice_id"])
+@pytest.mark.parametrize("value", ["\ud800", [], {}, object(), False, 1.5, math.inf])
+def test_raw_block_text_is_validated_before_compaction(field, value, mode, fake_provider_calls):
+    block = {"content": "Synthetic", "tokens": 1}
+    if mode == "explicit":
+        block["slice_id"] = "given"
+    block[field] = value
+    body = _request(("tokenpak", {"blocks": [block]}))
+    body["tokenpak_budget"] = "0" if mode == "dropped" else "100"
+    body["tokenpak_compaction"] = "aggressive" if mode == "dropped" else "none"
+    result = _call_in_process(_handler(), body)
+    assert result["error"]["status"] == 400
+    assert f"Invalid field 'tokenpak.blocks[0].{field}': expected " in result["error"]["message"]
+    assert fake_provider_calls == []
+
+
+@pytest.mark.parametrize("slice_id", [None, "", "provided"])
+@pytest.mark.parametrize("use_legacy_path", [False, True])
+def test_raw_effective_ref_is_preserved(slice_id, use_legacy_path, fake_provider_calls):
+    reference = {"path": "有效"} if use_legacy_path else {"ref": "有效", "path": "\ud800"}
+    block = {**reference, "type": "custom", "slice_id": slice_id}
+    _call_in_process(_handler(), _request(("tokenpak", {"blocks": [block]})))
+    wire = fake_provider_calls[0]["messages"][0]["content"]
+    assert "[REF: 有效] [TYPE: custom]" in wire
+    assert f"[SLICE: {slice_id or 's_'}" in wire
+
+
+def test_raw_tokens_metadata_is_unused(fake_provider_calls):
+    class UnusedMetadata:
+        def __bool__(self):
+            raise AssertionError("raw_tokens is not the effective count")
+
+    block = {"content": "abcd", "raw_tokens": UnusedMetadata()}
+    _call_in_process(_handler(), _request(("tokenpak", {"blocks": [block]})))
+    wire = fake_provider_calls[0]["messages"][0]["content"]
+    assert "[TOKENS: 1]" in wire
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other", [1, 0.5, Fraction(1, 3), DELETE, None, 0])
+@pytest.mark.parametrize("largest", [LARGEST_FLOAT, LARGEST_INT])
+def test_raw_effective_total_is_exact(largest, other, reverse, fake_provider_calls):
+    counts = [largest, other]
+    if reverse:
+        counts.reverse()
+    blocks = [{"content": "", **({"tokens": n} if n is not DELETE else {})} for n in counts]
+    body = _request(("tokenpak", {"blocks": blocks}), ("tokenpak_compaction", "none"))
+    result = _call_in_process(_handler(), body)
+    assert result["error"]["status"] == 400
+    assert "Invalid field 'tokenpak.blocks[1].tokens': expected " in result["error"]["message"]
+    assert "add up to at most" in result["error"]["message"]
+    assert fake_provider_calls == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other", [1, DELETE, None, 0])
+def test_raw_effective_total_accepts_inclusive_endpoint(other, reverse, fake_provider_calls):
+    counts = [LARGEST_INT - 1, other]
+    if reverse:
+        counts.reverse()
+    blocks = [{"content": "", **({"tokens": n} if n is not DELETE else {})} for n in counts]
+    body = _request(("tokenpak", {"blocks": blocks}), ("tokenpak_compaction", "none"))
+    _call_in_process(_handler(), body)
+    wire = fake_provider_calls[0]["messages"][0]["content"]
+    assert f"used:{LARGEST_INT}}}" in wire
 
 
 @pytest.mark.parametrize(
