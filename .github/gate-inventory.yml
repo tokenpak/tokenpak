@@ -20,10 +20,10 @@ files:
   license-check.yml: 005e014738b9aaba93ac6621c352051eb2fe17f9eb927e2e2b4078a8a86a993e
   public-baseline-scan.yml: 4e8cd3f24ebd2b7289053dcbb3250cf5365764eb5cc557893e0dc06a272d27e5
   public-layout-check.yml: 1423f30b12a78b46d7da8763f9a2f04052e95955754a94f3fc75fe151cabe965
-  release-rehearsal.yml: bfdd171489a88b6e52f6fe25202561ec20a2e27802753cfda6436729a4658bee
-  release.yml: a46078cb927ced375d74405a6b9486189c26e6676bdd4d44d5ace8beca0df08e
+  release-rehearsal.yml: 5aa6b91e1cfb19ee94d716af1431624a13bcb1e7687c1413378fa88f45045332
+  release.yml: d82fd910f4189797d31c37f447f1d9c8feaa391e9f1dc25df61e56af74dd9bf2
   repo-hygiene.yml: 2a4bae4a40c2ba946446c4046076061f0c2ee7c343bc30dd93fc77c0ffcdf6fe
   risk-selected-ci.yml: 1b48f4e692aef665ab12b3f4f89289f468df6104de480eb0bf1642243d1caf53
   secret-scan.yml: bba5dbc96b88734320631c4d45617d1173e7b916ba379b15f4c0abd6d6aa0de2
   trust-conformance.yml: f2d3866ed8914d2f781bb51b693fa136f78a15c0ffcb50f5f5350d935f284fef
-  windows-launcher-smoke.yml: 8f72faa91a86907bc69f6a936ea38e550494ac344d4f2f6af9aa10eafd45c736
+  windows-launcher-smoke.yml: c5fae52bcd5acbbe65dd7fb13a050e4fc3438c64f65ead957ee312bb6e8b7ad1
