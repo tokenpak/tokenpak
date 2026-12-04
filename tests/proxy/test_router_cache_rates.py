@@ -12,7 +12,12 @@ from tokenpak.proxy.router import estimate_cost
     "model,reads,writes,expected",
     [
         ("claude-fable-5-1", 1_000_000, 0, 0.25),
-        ("gpt-5.6", 0, 1_000_000, 5.0),  # Registered alias for the catalog entry.
+        ("gpt-5.6", 0, 1_000_000, 6.25),  # Registered alias for the catalog entry.
+        ("gpt-4o", 1_000_000, 0, 1.25),
+        ("gpt-4o-mini", 1_000_000, 0, 0.075),
+        ("gpt-4.1", 1_000_000, 0, 0.50),
+        ("gpt-4.1-mini", 1_000_000, 0, 0.10),
+        ("o3", 1_000_000, 0, 0.50),
         ("claude-mythos-5-1", 1_000_000, 0, 0.25),
         ("claude-3-haiku-20240307", 1_000_000, 0, 0.03),
         ("claude-3-haiku-20240307", 0, 1_000_000, 0.30),
@@ -38,6 +43,8 @@ def test_explicit_cache_rates_preserve_uncached_input_and_output_costs():
     assert estimate_cost("claude-3-haiku-20240307", 1_000_000, 1_000_000) == 1.50
 
 
-@pytest.mark.parametrize("model,expected", [("", 0.30), ("gpt-4o", 0.25)])
-def test_absent_explicit_cache_rate_preserves_legacy_estimate(model, expected):
+@pytest.mark.parametrize("model,expected", [("", 0.30), ("test-missing-cache", 0.25)])
+def test_absent_explicit_cache_rate_preserves_legacy_estimate(model, expected, monkeypatch):
+    pricing = models.ModelInfo("test-missing-cache", "openai", 2, 2.5, 10.0)
+    monkeypatch.setattr(models, "get_pricing", lambda _model: pricing)
     assert estimate_cost(model, 1_000_000, 0, 1_000_000, 0) == pytest.approx(expected)
