@@ -575,27 +575,82 @@ def test_config_merge_preserves_line_endings(homes, newline, terminated, nested)
 
 
 @pytest.mark.parametrize(
-    ("original", "newline"),
+    ("original", "appended", "existing"),
     [
-        (b"base: 1", b"\n"),
-        (b"", b"\n"),
-        (b"# first\r\n# second\nbase: 1\r\n", b"\r\n"),
-        (b"# first\n# second\r\nbase: 1\n", b"\n"),
+        pytest.param(b"base: 1", b"\nadded: 2\n", {"base": 1}, id="no-line-break"),
+        pytest.param(b"", b"added: 2\n", {}, id="empty"),
+        pytest.param(b"# first\r\nbase: 1\n", b"added: 2\r\n", {"base": 1}, id="first-not-last"),
+        pytest.param(
+            b"# first\n# second\r\n# third\r\n# fourth\r\nbase: 1\n",
+            b"added: 2\n",
+            {"base": 1},
+            id="first-not-majority",
+        ),
+        pytest.param(b"# first\nbase: 1\r", b"added: 2\n", {"base": 1}, id="mixed-ending-in-cr"),
+        pytest.param(b"# first\rbase: 1\r", b"added: 2\r", {"base": 1}, id="all-cr"),
+        pytest.param(
+            b"# first\r\n# second\nbase: 1",
+            b"\r\nadded: 2\r\n",
+            {"base": 1},
+            id="unterminated-mixed",
+        ),
     ],
-    ids=["no-line-break", "empty", "mixed-crlf-first", "mixed-lf-first"],
 )
-def test_config_merge_append_preserves_original_bytes(homes, original, newline):
+def test_config_merge_append_preserves_original_bytes(
+    homes, monkeypatch, capsys, original, appended, existing
+):
     """Keep mixed endings intact and use the first ending, or LF, for new lines."""
+    from tokenpak.core import config_loader
+
     legacy, canonical = homes
     canonical.mkdir()
     dest = canonical / "config.yaml"
     dest.write_bytes(original)
     (legacy / "config.yaml").write_bytes(b"added: 2\n")
-    assert run(apply=True) == 0
-    separator = b"" if not original or original.endswith((b"\r", b"\n")) else newline
-    assert dest.read_bytes() == original + separator + b"added: 2" + newline
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(config_loader, "_load_error", None)
+
+    # Give default text writes Windows newline translation on every host.
+    # Binary opens and all reads still go through the real filesystem.
+    real_open = Path.open
+
+    def open_with_windows_newlines(
+        path, mode="r", buffering=-1, encoding=None, errors=None, newline=None
+    ):
+        if path.is_relative_to(canonical) and "b" not in mode and "w" in mode and newline is None:
+            newline = "\r\n"
+        return real_open(path, mode, buffering, encoding, errors, newline)
+
+    monkeypatch.setattr(Path, "open", open_with_windows_newlines)
+
+    before = tree_hash(legacy), tree_hash(canonical)
+    assert run(as_json=True) == 0
+    [plan] = json.loads(capsys.readouterr().out)["items"]
+    assert plan == {
+        "path": "config.yaml",
+        "action": "MERGE",
+        "detail": "1 setting added: added",
+        "rows": 1,
+    }
+    assert (tree_hash(legacy), tree_hash(canonical)) == before
+
+    row = _doctor_row(capsys, "home_config")
+    assert row and row["status"] == "warn"
+    assert "added." in row["detail"]
+    assert "If the plan confirms the merge, run `tokenpak home migrate --apply`." in row["detail"]
+    assert (tree_hash(legacy), tree_hash(canonical)) == before
+
+    assert run(apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["items"] == [plan]
+    assert dest.read_bytes() == original + appended
+    assert config_loader.config_read_path() == dest
+    # Doctor can populate the process cache. Read as a fresh runtime would.
+    monkeypatch.setattr(config_loader, "_config", None)
+    assert config_loader.load_config() == {**existing, "added": 2}
     backups = list((canonical / "backups").rglob("config.yaml"))
     assert [p.read_bytes() for p in backups] == [original]
+    assert tree_hash(legacy) == before[0]
 
 
 def test_config_merge_nested_keeps_canonical_values(homes, capsys):
