@@ -6,6 +6,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from threading import Thread
@@ -301,13 +302,6 @@ def _mutation(name, old, new, check, message):
             assert_triggers,
             "path filter",
         ),
-        _mutation(
-            "matrix-drops-committed-lockfile",
-            "[sdk, packages/tokenpak-js]",
-            "[sdk]",
-            _assert_repository_lockfiles_covered,
-            r"missing from the audit matrix: \['packages/tokenpak-js/package-lock.json'\]",
-        ),
     ],
 )
 def test_contracts_reject_weakened_workflow(old, new, check, message):
@@ -316,6 +310,23 @@ def test_contracts_reject_weakened_workflow(old, new, check, message):
     check(_load(source))
     with pytest.raises(AssertionError, match=message):
         check(_load(source.replace(old, new)))
+
+
+def _assert_matrix_drop_rejected(workflow, root, directory):
+    tracked = _tracked_files(root)
+    audited = assert_lockfiles_covered(workflow, tracked)
+    dropped_lockfile = str(audited[PurePosixPath(directory)])
+    weakened = deepcopy(workflow)
+    weakened["jobs"]["audit"]["strategy"]["matrix"]["package-directory"].remove(directory)
+    message = f"Committed JavaScript lockfiles missing from the audit matrix: {[dropped_lockfile]}"
+    with pytest.raises(AssertionError, match=f"^{re.escape(message)}$"):
+        assert_lockfiles_covered(weakened, tracked)
+
+
+@pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
+def test_matrix_drop_reports_active_lockfile(workflow, directory):
+    """Regression: matrix-drop diagnostics must follow the active npm lockfile."""
+    _assert_matrix_drop_rejected(workflow, ROOT, directory)
 
 
 @pytest.fixture
@@ -399,16 +410,16 @@ def test_matrix_directory_needs_a_committed_lockfile(workflow, repository):
 @pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
 @pytest.mark.parametrize("lockfile", ["pnpm-lock.yaml", "yarn.lock", "npm-shrinkwrap.json"])
 def test_extra_lockfile_in_matrix_directory_is_not_covered(
-    workflow, repository, directory, lockfile
+    workflow, repository, directory, lockfile, tmp_path
 ):
     root, commit = repository
     commit(f"{directory}/{lockfile}")
     unread = "package-lock.json" if lockfile == "npm-shrinkwrap.json" else lockfile
-    with pytest.raises(
-        AssertionError,
-        match=f"not read by npm audit.*{re.escape(directory + '/' + unread)}",
-    ):
+    message = f"not read by npm audit.*{re.escape(directory + '/' + unread)}"
+    with pytest.raises(AssertionError, match=message):
         assert_lockfiles_covered(workflow, _tracked_files(root))
+    with pytest.raises(AssertionError, match=message):
+        _assert_npm_audit_severity(workflow, root, directory, "high", 1, tmp_path / "audit")
 
 
 @pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
@@ -431,6 +442,7 @@ def test_single_npm_lockfile_is_selected(workflow, repository, directory, lockfi
         commit(f"{directory}/{lockfile}")
     audited = assert_lockfiles_covered(workflow, _tracked_files(root))
     assert audited[PurePosixPath(directory)] == PurePosixPath(directory) / lockfile
+    _assert_matrix_drop_rejected(workflow, root, directory)
 
 
 @pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
@@ -442,11 +454,12 @@ def test_npm_audit_severity(workflow, directory, severity, status, tmp_path):
 
 
 @pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
+@pytest.mark.parametrize("lockfile", sorted(NPM_LOCKFILES))
 @pytest.mark.parametrize(
     ("severity", "status"), [(None, 0), ("moderate", 0), ("high", 1), ("critical", 1)]
 )
-def test_shrinkwrap_only_audit_severity(
-    workflow, repository, directory, severity, status, tmp_path
+def test_single_npm_lockfile_audit_severity(
+    workflow, repository, directory, lockfile, severity, status, tmp_path
 ):
     root, commit = repository
     package = root / directory
@@ -455,13 +468,14 @@ def test_shrinkwrap_only_audit_severity(
     lock = json.loads((ROOT / source_lock).read_text(encoding="utf-8"))
     # Make the active lock distinguishable from the repository lockfile.
     lock["packages"]["node_modules/typescript"]["version"] = "5.0.0"
-    (package / "npm-shrinkwrap.json").write_text(json.dumps(lock), encoding="utf-8")
-    subprocess.run(
-        ["git", "-C", str(root), "rm", "--quiet", f"{directory}/package-lock.json"],
-        check=True,
-        capture_output=True,
-    )
-    commit(f"{directory}/package.json", f"{directory}/npm-shrinkwrap.json")
+    (package / lockfile).write_text(json.dumps(lock), encoding="utf-8")
+    if lockfile == "npm-shrinkwrap.json":
+        subprocess.run(
+            ["git", "-C", str(root), "rm", "--quiet", f"{directory}/package-lock.json"],
+            check=True,
+            capture_output=True,
+        )
+    commit(f"{directory}/package.json", f"{directory}/{lockfile}")
     _assert_npm_audit_severity(workflow, root, directory, severity, status, tmp_path / "audit")
 
 
