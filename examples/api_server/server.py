@@ -8,7 +8,8 @@ Problem: Every token sent to the LLM API costs money. Verbose inputs waste budge
 Solution: Intercept requests, compress content with TokenPak, forward to LLM.
 
 Expected savings: varies by input; measure in your own workflow.
-Setup: pip install tokenpak fastapi uvicorn httpx
+Setup (verified with Python 3.11.14 on Windows 11 build 26300):
+    python -m pip install tokenpak fastapi uvicorn httpx "opentelemetry-api<1.46"
 """
 
 import sys
