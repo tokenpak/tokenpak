@@ -147,6 +147,10 @@ def _bundled_models_by_name(path: Path | None = None) -> dict[str, dict[str, Any
             )
         ):
             logger.warning("Model %s: catalog row cannot be seeded", model)
+            # As in the registry, a later row takes an alias from an earlier one,
+            # so the alias of a row left out is not seeded with another row's price.
+            for alias in _catalog_aliases(data.get("aliases", [])) or ():
+                aliases.pop(alias, None)
             continue
         models[model] = data
         raw_aliases = data.get("aliases", [])

@@ -88,7 +88,8 @@ def _parse_models(
     is present but is not a finite, non-negative number (``null`` for the cache
     rates) is skipped too, so the other rows keep their prices. The ids and
     aliases of skipped rows are returned, so that lookups do not price them as
-    a neighbour.
+    a neighbour. As in the registry, a later row takes an alias from an earlier
+    one, also when the later row is skipped.
     """
     if not isinstance(models_raw, dict):
         raise ValueError(f"Pricing catalog at {source}: 'models' is not an object.")
@@ -108,7 +109,9 @@ def _parse_models(
             logger.warning("Model %s: invalid rate", model_id)
             skipped.add(model_id)
             # Its aliases name the same model, so they get no price either.
-            skipped.update(_catalog_aliases(entry.get("aliases", [])) or ())
+            for alias in _catalog_aliases(entry.get("aliases", [])) or ():
+                aliases.pop(alias, None)
+                skipped.add(alias)
             continue
         models[model_id] = ModelPricing.from_dict(model_id, entry)
         raw_aliases = entry.get("aliases", [])
@@ -324,8 +327,10 @@ class PricingCatalog:
         2. Strip date suffix (e.g. ``-20250514``) and retry
         3. Longest prefix match from catalog keys
 
-        A match on a row that could not be read (see :func:`_parse_models`)
-        resolves to ``None``: that model has no price, not a neighbour's.
+        When the match that decides (the exact name, the name without its date
+        suffix, or the longest of the prefix matches) is a row that could not be
+        read, or one of its aliases (see :func:`_parse_models`), the model has
+        no price, not a neighbour's.
 
         Parameters
         ----------

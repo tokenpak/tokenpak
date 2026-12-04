@@ -811,6 +811,41 @@ def test_alias_of_a_row_with_an_invalid_rate_is_not_priced_as_a_neighbour(
         assert catalog.get_model("gpt-5.6-terra-20250101") is catalog.models["gpt-5.6-terra"]
 
 
+@pytest.mark.parametrize(
+    ("later_input", "priced", "seeded"),
+    [(2, True, True), (-1, False, True), (True, False, True), (None, False, False)],
+    ids=["valid", "negative", "true", "null"],
+)
+def test_a_later_row_takes_a_shared_alias_in_every_reader(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    later_input: object,
+    priced: bool,
+    seeded: bool,
+) -> None:
+    models: dict[str, object] = {
+        "gpt-a-1": {"provider": "openai", "input": 1, "output": 2, "aliases": ["shared-x"]},
+        "gpt-b-1": {
+            "provider": "openai",
+            "input": later_input,
+            "output": 4,
+            "aliases": ["shared-x", "b-only"],
+        },
+    }
+    registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, {"models": models})
+    assert registry.resolve("shared-x").model_id == "gpt-b-1"
+    for catalog in (catalog_type.load(path), catalog_type.from_dict({"models": models})):
+        expected = catalog.models["gpt-b-1"] if priced else None
+        for request in ("shared-x", "shared-x-20250101", "b-only"):
+            assert catalog.get_model(request) is expected, request
+        assert catalog.get_model("gpt-a-1") is catalog.models["gpt-a-1"]
+    if seeded:
+        assert bundled["shared-x"] is bundled["gpt-b-1"]
+    else:
+        assert "shared-x" not in bundled and "b-only" not in bundled
+    assert bundled["gpt-a-1"]["input"] == 1
+
+
 def test_zero_rates_are_valid_prices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     models = _catalog_models()
     models["gpt-tested-1"].update({"input": 0, "output": 0.0, "cache_read": 0, "cache_write": 0})
