@@ -80,16 +80,16 @@ evidence is available.
 ### Accelerate sharded checkpoint paths
 
 The optional `compression` and `full` extras also select Accelerate through
-LLMLingua. The locked Accelerate 1.14.0 dependency is covered by
-[CVE-2026-69112 / GHSA-4j2p-28q2-5m79](https://github.com/advisories/GHSA-4j2p-28q2-5m79),
-whose CVSS v3.1 score of 7.1 is High under this policy. The advisory separately
-lists Moderate severity with a CVSS v4 score of 6.9. No verified published fix
-is available as of October 9, 2026 (reconfirmed at the 1.31.0 release cut).
-Accelerate 1.15.0, published September 9 and still the newest version on
-October 9, retains unchecked checkpoint shard paths (re-checked in the published
-wheel on October 7); its newer version alone does not establish a fix. Crafted shard
-paths in a checkpoint index can cause reads outside the checkpoint directory or
-block loading on a named pipe.
+LLMLingua. The lockfile pins Accelerate 1.15.0.
+[CVE-2026-69112 / GHSA-4j2p-28q2-5m79](https://github.com/advisories/GHSA-4j2p-28q2-5m79)
+lists Accelerate versions through 1.14.0 as affected and lists no patched
+version. Its CVSS v3.1 score of 7.1 is High under this policy. The advisory
+also lists Moderate severity with a CVSS v4 score of 6.9.
+
+The published 1.15.0 wheel, checked on October 7, 2026, still accepts unchecked
+checkpoint shard paths. The finding therefore remains open for the locked
+version. Crafted shard paths in a checkpoint index can cause reads outside
+the checkpoint directory or block loading on a named pipe.
 
 Only load model repositories and checkpoint files from sources you trust.
 LLMLingua0.2.2 enables repository-provided model code by default; TokenPak's
