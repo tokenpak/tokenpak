@@ -10,6 +10,7 @@ on:
       - 'pyproject.toml'
       - 'docs/cli-reference.md'
       - 'scripts/generate-cli-docs.py'
+      - 'scripts/ci_ruff.py'
       - 'scripts/slim-install-smoke.sh'
       - '.importlinter'
       - 'docs/import-debt-ledger.md'
@@ -22,6 +23,7 @@ on:
       - 'pyproject.toml'
       - 'docs/cli-reference.md'
       - 'scripts/generate-cli-docs.py'
+      - 'scripts/ci_ruff.py'
       - 'scripts/slim-install-smoke.sh'
       - '.importlinter'
       - 'docs/import-debt-ledger.md'
@@ -95,6 +97,46 @@ jobs:
         run: |
           ruff check tokenpak/ tests/ --select=E,F,W,I --ignore=E501,E701,E702,E402,E741,F841
           ruff format --check tokenpak/ tests/
+
+  ruff-wrapper:
+    name: Ruff wrapper (${{ matrix.os }}, ${{ matrix.mode }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        mode: [uvx, venv]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Install uv for the fresh wrapper run
+        if: matrix.mode == 'uvx'
+        run: python -m pip install "uv==0.9.30"
+
+      - name: Run the Ruff wrapper and verify the selected mode
+        shell: pwsh
+        env:
+          RUFF_WRAPPER_MODE: ${{ matrix.mode }}
+        run: |
+          $python = (Get-Command python -CommandType Application).Source
+          if ($env:RUFF_WRAPPER_MODE -eq 'venv') {
+            # Keep runner-installed copies of uvx out of the wrapper's PATH.
+            $env:PATH = Split-Path -Parent $python
+          }
+          $output = & $python scripts/ci_ruff.py
+          $status = $LASTEXITCODE
+          $output | Write-Output
+          Write-Output "Ruff wrapper exit code: $status"
+          if ($status -ne 0) { exit $status }
+          if ($output -cnotcontains "Ruff runner: $env:RUFF_WRAPPER_MODE") {
+            throw "Expected Ruff runner: $env:RUFF_WRAPPER_MODE"
+          }
 
   lint-imports:
     name: Import-Linter Architecture Gate
