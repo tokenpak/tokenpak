@@ -840,7 +840,18 @@ def run_doctor(
         receipt = _paths.read_migration_receipt() or {}
         when = str(receipt.get("migrated_at_utc", "an earlier run"))
         newer = _paths.legacy_written_since_migration()
-        if newer:
+        if newer is None:
+            _record(
+                "home_boundary",
+                "warn",
+                "~/.tpk/ boundary    could not check for later legacy writes",
+                detail=(
+                    "The migration receipt needs a valid timestamp to check for later writes. "
+                    f"{_paths.legacy_home()} may still hold newer data. Keep it. "
+                    "Run `tokenpak home migrate` to review the dry-run plan."
+                ),
+            )
+        elif newer:
             _record(
                 "home_boundary",
                 "warn",
@@ -907,7 +918,8 @@ def run_doctor(
         config_name = _paths.CONFIG_CANONICAL
         if shadowed and (
             not _paths.is_migrated_home()
-            or config_name in _paths.legacy_written_since_migration(limit=1000)
+            or (config_writes := _paths.legacy_written_since_migration(limit=1000)) is None
+            or config_name in config_writes
         ):
             names = ", ".join(shadowed[:5]) + (
                 f" and {len(shadowed) - 5} more" if len(shadowed) > 5 else ""
