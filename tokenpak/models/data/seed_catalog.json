@@ -1061,7 +1061,7 @@
           "id": "standard-global-text-1800s-long",
           "selectors": {
             "min_input_tokens": 272001,
-            "max_input_tokens": 1050001,
+            "max_input_tokens": 922001,
             "input_modalities": [
               "text"
             ],
