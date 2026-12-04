@@ -76,6 +76,8 @@ def assert_triggers(workflow):
 
 def assert_audit_job_always_runs(workflow):
     job = workflow["jobs"]["audit"]
+    assert "env" not in workflow, "The audit workflow must not set env"
+    assert "env" not in job, "The audit job must not set env"
     for key in ("if", "needs"):
         assert key not in job, f"The audit job must not set {key}, which can skip the audit"
     assert "continue-on-error" not in job, (
@@ -107,6 +109,22 @@ def assert_audit_step(workflow):
     assert set(step) == {"name", "run"}, (
         f"The audit step must not change how it runs: {sorted(set(step) - {'name', 'run'})}"
     )
+    steps = workflow["jobs"]["audit"]["steps"]
+    assert len(steps) == 3, "Expected ordered steps: checkout, setup-node, npm audit"
+    for setup, (action, inputs) in zip(
+        steps[:2],
+        (
+            ("actions/checkout", {"persist-credentials": "false"}),
+            ("actions/setup-node", {"node-version": "22.18.0", "package-manager-cache": "false"}),
+        ),
+    ):
+        assert re.fullmatch(rf"{action}@[0-9a-fA-F]{{40}}", setup.get("uses", "")), (
+            f"Expected {action} pinned to a 40-hex commit SHA: {setup}"
+        )
+        assert setup == {"uses": setup["uses"], "with": inputs}, (
+            f"Expected {action} with exact inputs {inputs} and no step overrides: {setup}"
+        )
+    assert steps[-1] == step, "Expected npm audit as the final step"
 
 
 def assert_lockfiles_covered(workflow, tracked):
@@ -124,6 +142,10 @@ def assert_lockfiles_covered(workflow, tracked):
     assert not unaudited, (
         f"Audit matrix directories without a committed package.json and npm lockfile: {unaudited}"
     )
+    npm_configs = sorted(
+        str(directory / ".npmrc") for directory in directories if directory / ".npmrc" in tracked
+    )
+    assert not npm_configs, f"Audit directories contain committed npm configuration: {npm_configs}"
     # npm-shrinkwrap.json takes precedence; npm ignores package-lock.json when
     # both exist. Directory membership alone does not prove a lockfile is audited.
     audited = {
@@ -246,6 +268,13 @@ def _mutation(name, old, new, check, message):
             "must not change how it runs",
         ),
         _mutation(
+            "audit-step-env",
+            AUDIT_RUN,
+            AUDIT_RUN + "        env:\n          NPM_CONFIG_OFFLINE: true\n",
+            assert_audit_step,
+            "must not change how it runs",
+        ),
+        _mutation(
             "job-continue-on-error",
             JOB_TIMEOUT,
             JOB_TIMEOUT + "    continue-on-error: true\n",
@@ -312,6 +341,148 @@ def test_contracts_reject_weakened_workflow(old, new, check, message):
         check(_load(source.replace(old, new)))
 
 
+@pytest.mark.parametrize("scope", ["workflow", "job"])
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("NPM_CONFIG_OFFLINE", "true"),
+        ("NPM_CONFIG_REGISTRY", "https://registry.example.invalid"),
+        ("NPM_CONFIG_USERCONFIG", "/example/npmrc"),
+        ("BASH_ENV", "/example/bash-env"),
+        ("NODE_OPTIONS", "--require=/example/node-options.cjs"),
+    ],
+    ids=["npm-offline", "npm-registry", "npm-userconfig", "bash-env", "node-options"],
+)
+def test_inherited_environment_is_rejected(workflow, scope, key, value):
+    assert_audit_job_always_runs(workflow)
+    target = workflow if scope == "workflow" else workflow["jobs"]["audit"]
+    target["env"] = {key: value}
+    with pytest.raises(AssertionError, match=f"{scope}.*env"):
+        assert_audit_job_always_runs(workflow)
+
+
+@pytest.mark.parametrize(
+    ("scope", "key", "value", "message"),
+    [
+        pytest.param(
+            "workflow",
+            "defaults",
+            {"run": {"shell": "bash {0}"}},
+            "Workflow defaults",
+            id="workflow-defaults",
+        ),
+        pytest.param("job", "needs", ["other-job"], "must not set needs", id="job-needs"),
+    ],
+)
+def test_inherited_job_controls_are_rejected(workflow, scope, key, value, message):
+    assert_audit_job_always_runs(workflow)
+    target = workflow if scope == "workflow" else workflow["jobs"]["audit"]
+    target[key] = value
+    with pytest.raises(AssertionError, match=message):
+        assert_audit_job_always_runs(workflow)
+
+
+@pytest.mark.parametrize(
+    "extra_step",
+    [
+        pytest.param({"uses": "example-org/example-action@" + "a" * 40}, id="remote-action"),
+        pytest.param({"uses": "./.github/actions/example"}, id="local-action"),
+        pytest.param(
+            {
+                "uses": "example-org/example-action@" + "a" * 40,
+                "with": {"export-environment": "true"},
+            },
+            id="environment-export-action",
+        ),
+    ],
+)
+def test_extra_action_is_rejected(workflow, extra_step):
+    assert_audit_step(workflow)
+    workflow["jobs"]["audit"]["steps"].insert(2, extra_step)
+    with pytest.raises(AssertionError, match="ordered steps"):
+        assert_audit_step(workflow)
+
+
+@pytest.mark.parametrize(
+    ("index", "key", "value"),
+    [
+        pytest.param(0, "ref", "example", id="checkout-ref"),
+        pytest.param(0, "repository", "example-org/example", id="checkout-repository"),
+        pytest.param(0, "persist-credentials", "true", id="checkout-credentials"),
+        pytest.param(1, "registry-url", "https://registry.example.invalid", id="setup-registry"),
+        pytest.param(1, "node-version", "20.0.0", id="setup-node-version"),
+        pytest.param(1, "package-manager-cache", "true", id="setup-cache"),
+    ],
+)
+def test_setup_input_change_is_rejected(workflow, index, key, value):
+    assert_audit_step(workflow)
+    workflow["jobs"]["audit"]["steps"][index]["with"][key] = value
+    with pytest.raises(AssertionError, match="exact inputs"):
+        assert_audit_step(workflow)
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["checkout", "setup-node"])
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        pytest.param("if", "${{ false }}", id="condition"),
+        pytest.param("continue-on-error", "true", id="continue-on-error"),
+        pytest.param("env", {"NPM_CONFIG_OFFLINE": "true"}, id="env"),
+    ],
+)
+def test_setup_step_override_is_rejected(workflow, index, key, value):
+    assert_audit_step(workflow)
+    workflow["jobs"]["audit"]["steps"][index][key] = value
+    with pytest.raises(AssertionError, match="no step overrides"):
+        assert_audit_step(workflow)
+
+
+def test_setup_actions_accept_updated_shas(workflow):
+    for step in workflow["jobs"]["audit"]["steps"][:2]:
+        action = step["uses"].split("@")[0]
+        step["uses"] = f"{action}@{'0123456789abcdef' * 2}01234567"
+    assert_audit_step(workflow)
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["checkout", "setup-node"])
+@pytest.mark.parametrize("ref", ["v7", "a" * 39, "g" * 40], ids=["tag", "short-sha", "non-hex-sha"])
+def test_setup_action_requires_full_sha(workflow, index, ref):
+    assert_audit_step(workflow)
+    step = workflow["jobs"]["audit"]["steps"][index]
+    action = step["uses"].split("@")[0]
+    step["uses"] = f"{action}@{ref}"
+    with pytest.raises(AssertionError, match="40-hex commit SHA"):
+        assert_audit_step(workflow)
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["checkout", "setup-node"])
+def test_setup_action_identity_is_required(workflow, index):
+    assert_audit_step(workflow)
+    step = workflow["jobs"]["audit"]["steps"][index]
+    step["uses"] = "example-org/example-action@" + "a" * 40
+    with pytest.raises(AssertionError, match="40-hex commit SHA"):
+        assert_audit_step(workflow)
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["checkout", "setup-node"])
+def test_required_setup_action_cannot_be_removed(workflow, index):
+    assert_audit_step(workflow)
+    del workflow["jobs"]["audit"]["steps"][index]
+    with pytest.raises(AssertionError, match="ordered steps"):
+        assert_audit_step(workflow)
+
+
+@pytest.mark.parametrize(
+    "order", [(1, 0, 2), (0, 2, 1)], ids=["setup-before-checkout", "audit-before-setup"]
+)
+def test_audit_step_order_is_required(workflow, order):
+    assert_audit_step(workflow)
+    steps = workflow["jobs"]["audit"]["steps"]
+    steps[:] = [steps[index] for index in order]
+    with pytest.raises(AssertionError, match="40-hex commit SHA"):
+        assert_audit_step(workflow)
+
+
 def _assert_matrix_drop_rejected(workflow, root, directory):
     tracked = _tracked_files(root)
     audited = assert_lockfiles_covered(workflow, tracked)
@@ -374,6 +545,40 @@ def repository(tmp_path):
 def test_fixture_with_only_audited_lockfiles_is_covered(workflow, repository):
     root, _commit = repository
     assert_lockfiles_covered(workflow, _tracked_files(root))
+
+
+@pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
+@pytest.mark.parametrize(
+    "config",
+    ["offline=true\n", "registry=https://registry.example.invalid\n"],
+    ids=["offline", "registry"],
+)
+def test_tracked_project_npmrc_is_rejected(workflow, repository, directory, config):
+    root, commit = repository
+    npmrc = f"{directory}/.npmrc"
+    (root / npmrc).write_text(config, encoding="utf-8")
+    assert_lockfiles_covered(workflow, _tracked_files(root))
+    commit(npmrc)
+    with pytest.raises(AssertionError, match=f"committed npm configuration.*{re.escape(npmrc)}"):
+        assert_lockfiles_covered(workflow, _tracked_files(root))
+
+
+@pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)
+def test_matrix_directory_needs_a_tracked_package_manifest(workflow, repository, directory):
+    root, _commit = repository
+    manifest = f"{directory}/package.json"
+    subprocess.run(
+        ["git", "-C", str(root), "rm", "--cached", "--quiet", manifest],
+        check=True,
+        capture_output=True,
+    )
+    assert (root / manifest).is_file()
+    tracked = _tracked_files(root)
+    assert PurePosixPath(directory) / "package-lock.json" in tracked
+    with pytest.raises(
+        AssertionError, match=rf"without a committed .*\['{re.escape(directory)}'\]"
+    ):
+        assert_lockfiles_covered(workflow, tracked)
 
 
 @pytest.mark.parametrize("lockfile", sorted(JAVASCRIPT_LOCKFILES))
