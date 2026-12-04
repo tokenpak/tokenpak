@@ -4,7 +4,7 @@
 Unifies the fragmented teardown primitives into one truthful,
 reversible-by-default command.
 
-  --soft  un-route only: restores Claude Code settings, tears down the
+  --soft  un-route only: removes Claude Code routing, tears down the
           Codex companion install, stops a running proxy. Leaves
           config/state/dbs and the package intact. Reversible — ``tokenpak
           setup`` re-routes Claude Code; ``tokenpak codex --install-only``
@@ -79,6 +79,9 @@ class Op:
     run: Callable[[], "tuple[str, str]"]
     # Cosmetic grouping label for the receipt ("soft" / "hard" / "package").
     phase: str = "soft"
+    # Shown under the op line in --dry-run when the plan already knows why the
+    # step cannot do its job (e.g. the parse error of an unreadable file).
+    plan_detail: str = ""
 
 
 @dataclass
@@ -116,81 +119,120 @@ class Receipt:
 # ---------------------------------------------------------------------------
 
 
-def _unroute_settings() -> "tuple[str, str]":
-    """Restore Claude Code settings.json (strip tokenpak routing keys).
+def _routing_keys(env: Any) -> list[str]:
+    """Identify settings written by TokenPak's Claude routing entry points."""
+    from . import install, setup
 
-    Prefers restoring the ``.json.bak`` written at install time; falls back to
-    stripping the keys directly so it is idempotent even with no backup.
-    Strips ``env.ANTHROPIC_BASE_URL`` / ``env.OPENAI_BASE_URL`` /
-    ``env.TOKENPAK_PROFILE``.
+    if not isinstance(env, dict):
+        return []
+    loopback_proxy_urls = ("http://127.0.0.1:8766", "http://localhost:8766")
+    keys = []
+    # Install and integrate pair the profile with the Anthropic URL, including
+    # when the caller supplies a custom proxy URL.
+    has_profile = env.get("TOKENPAK_PROFILE") in install.MODE_PROFILE_MAP.values()
+    if has_profile:
+        keys.append("TOKENPAK_PROFILE")
+    if "ANTHROPIC_BASE_URL" in env and (
+        has_profile
+        or env["ANTHROPIC_BASE_URL"] in (install.PROXY_URL, setup.PROXY_URL, *loopback_proxy_urls)
+    ):
+        keys.append("ANTHROPIC_BASE_URL")
+    if env.get("OPENAI_BASE_URL") in (
+        setup.OPENAI_PROXY_URL,
+        "http://127.0.0.1:8767",
+        *loopback_proxy_urls,
+        *(f"{url}/v1" for url in loopback_proxy_urls),
+    ):
+        keys.append("OPENAI_BASE_URL")
+    return keys
+
+
+def _unrouted_backup_values(settings_path: Path, keys: list[str]) -> dict[str, Any]:
+    """Find each key's value in the newest readable snapshot that does not route it.
+
+    A snapshot can hold a user's own value for one key and a TokenPak route for
+    another, so each key is looked up on its own. A snapshot without the key
+    ends that key's search: the key was not set before routing.
     """
-    from . import install as _install
+    from . import install
 
-    settings_path = _install._settings_path()
-    bak = settings_path.with_suffix(".json.bak")
-
-    if bak.exists():
+    legacy = settings_path.with_suffix(".json.bak")
+    backups = sorted(
+        (
+            path
+            for path in legacy.parent.glob(f"{legacy.name}.*")
+            if path.suffix[1:].isascii() and path.suffix[1:].isdigit() and path.is_file()
+        ),
+        key=lambda path: int(path.suffix[1:]),
+        reverse=True,
+    )
+    pending = list(keys)
+    values: dict[str, Any] = {}
+    for path in [*backups, legacy]:
+        if not pending:
+            break
+        if not path.is_file():
+            continue
         try:
-            # restore_backup copies the backup over the live settings.
-            _install.restore_backup(bak)
-        except Exception as exc:  # pragma: no cover - defensive
-            return _OUTCOME_FAIL, f"restore from backup failed: {exc}"
-        # The backup itself may pre-date tokenpak (clean) or have been taken
-        # after routing was written; strip the keys to guarantee un-routing.
-        stripped = _strip_routing_keys(settings_path)
-        bak_note = "restored backup"
-        if stripped:
-            return _OUTCOME_DONE, f"{bak_note} + stripped routing keys ({settings_path})"
-        return _OUTCOME_DONE, f"{bak_note} ({settings_path})"
+            env = install._load_settings_for_update(path).get("env", {})
+        except install.ClaudeSettingsError:
+            continue
+        if not isinstance(env, dict):
+            continue
+        routed = _routing_keys(env)
+        for key in [key for key in pending if key not in routed]:
+            pending.remove(key)
+            if key in env:
+                values[key] = env[key]
+    return values
 
-    # No backup: strip directly.
+
+def _unroute_settings() -> "tuple[str, str]":
+    """Update only live routing values, using backups for prior values."""
+    from . import install
+
+    settings_path = install._settings_path()
     if not settings_path.exists():
         return _OUTCOME_NOOP, f"no Claude Code settings to un-route ({settings_path})"
-    stripped = _strip_routing_keys(settings_path)
-    if stripped:
-        return _OUTCOME_DONE, f"stripped routing keys ({settings_path})"
-    return _OUTCOME_NOOP, f"already un-routed ({settings_path})"
-
-
-_ROUTING_KEYS = ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "TOKENPAK_PROFILE")
-
-
-def _strip_routing_keys(settings_path: Path) -> bool:
-    """Remove tokenpak routing keys from settings.json env. Returns True if any
-    key was removed. Idempotent; tolerates absent / unreadable files."""
-    from . import install as _install
-
-    if not settings_path.exists():
-        return False
     try:
-        data = _install._read_settings()
-    except Exception:
-        return False
+        data = install._load_settings_for_update()
+    except install.ClaudeSettingsError as exc:
+        return _OUTCOME_FAIL, str(exc)
+
     env = data.get("env")
-    if not isinstance(env, dict):
-        return False
-    removed = False
-    for key in _ROUTING_KEYS:
-        if key in env:
+    keys = _routing_keys(env)
+    if not keys:
+        return _OUTCOME_NOOP, f"already un-routed ({settings_path})"
+
+    previous = _unrouted_backup_values(settings_path, keys)
+    for key in keys:
+        if key in previous:
+            env[key] = previous[key]
+        else:
             del env[key]
-            removed = True
-    if removed:
-        _install._atomic_write_settings(data)
-    return removed
+    try:
+        install._atomic_write_settings(data)
+    except OSError as exc:
+        return _OUTCOME_FAIL, f"could not write {settings_path}: {exc}"
+    return _OUTCOME_DONE, f"removed TokenPak routing ({settings_path})"
 
 
-def _is_routed() -> bool:
-    """True if Claude Code settings currently carry a tokenpak routing key.
+def _routing_status() -> "tuple[str, str]":
+    """Describe the planned un-route honestly: (note for the plan line, detail).
 
-    Used only to describe the planned action honestly in the receipt header.
+    Reads settings the same way ``_unroute_settings`` does. A file it cannot
+    read is named as unreadable, with the same error the real run reports, so
+    the plan never calls settings "not routed" that the run will fail on.
     """
     from . import install as _install
 
     try:
-        env = _install._read_settings().get("env", {})
-    except Exception:
-        return False
-    return isinstance(env, dict) and any(k in env for k in _ROUTING_KEYS)
+        env = _install._load_settings_for_update().get("env")
+    except _install.ClaudeSettingsError as exc:
+        return "unreadable → left unchanged", str(exc)
+    if _routing_keys(env):
+        return "active → un-route", ""
+    return "not routed (idempotent)", ""
 
 
 def _teardown_codex() -> "tuple[str, str]":
@@ -342,12 +384,13 @@ def _build_plan(*, hard: bool, keep_data: bool, home: Path) -> "tuple[list[Op], 
     """Assemble the ordered operation plan and the retained-path list."""
     ops: list[Op] = []
 
-    routed_note = "active → un-route" if _is_routed() else "not routed (idempotent)"
+    routed_note, routed_detail = _routing_status()
     ops.append(
         Op(
-            describe=f"Restore Claude Code settings.json [{routed_note}]",
+            describe=f"Un-route Claude Code settings.json [{routed_note}]",
             run=_unroute_settings,
             phase="soft",
+            plan_detail=routed_detail,
         )
     )
     ops.append(
@@ -621,9 +664,10 @@ def run_uninstall(
     # ── Dry-run: describe the exact plan, touch nothing ─────────────────────
     if dry_run:
         for op in ops:
-            # Detail is empty: the op line already carries the full description,
-            # so we avoid printing it twice in the receipt.
-            receipt.record(op, _OUTCOME_SKIP, "")
+            # Detail is empty unless the plan knows more than the op line says:
+            # the line already carries the full description, so we avoid
+            # printing it twice in the receipt.
+            receipt.record(op, _OUTCOME_SKIP, op.plan_detail)
         if run_pip:
             receipt.lines.append(
                 {

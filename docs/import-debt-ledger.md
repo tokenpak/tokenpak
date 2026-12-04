@@ -8,7 +8,8 @@ violations immediately**; these known edges burn down over time.
 - **Source commit (edge inventory):** `26fa65007b47bcf77fd9bca342f4f3ab0922bd36`
   (github-staging/main at ruling time; applies to every row unless noted)
 - **Policy:** declared-debt ratchet; known edges are explicit, never silent.
-- **Baseline row count:** **83**. This ledger is **monotonically shrinking**:
+- **Baseline row count:** **83**. **Current row count:** **68**.
+  This ledger is **monotonically shrinking**:
   rows may only be removed (with the matching `.importlinter` entry, in the same
   PR that removes the physical import). Adding a row requires an explicit
   release waiver recorded with the candidate evidence. Enforced by
@@ -122,7 +123,7 @@ composition. Closing tracker: `BURN-A4-G4`.
 | IMP-036 | `tokenpak.compression.pipeline -> tokenpak.proxy.shadow_reader` | upward-import | ⬜ pending | BURN-A4-G4 | 26fa650 |
 | IMP-037 | `tokenpak.compression.pipeline -> tokenpak.proxy.request_pipeline` | upward-import | ⬜ pending | BURN-A4-G4 | 26fa650 |
 
-## Group 5 — vault upward imports (10 edges)
+## Group 5 — vault upward imports (5 edges)
 
 Rationale: token counting is a primitive that belongs in `core/`
 (`telemetry.tokens` re-export); `proxy.config` repeats Group 4's shared-config
@@ -136,26 +137,19 @@ Closing tracker: `BURN-A4-G5`.
 | IMP-040 | `tokenpak.vault.indexer -> tokenpak.proxy.vault_bridge` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
 | IMP-041 | `tokenpak.vault.chunk_shaping -> tokenpak.proxy.config` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
 | IMP-042 | `tokenpak.vault.ingest.api -> tokenpak.telemetry.query.api` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
-| IMP-043 | `tokenpak.vault.sqlite_backend -> tokenpak.telemetry.tokens` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
-| IMP-044 | `tokenpak.vault.watcher -> tokenpak.telemetry.tokens` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
-| IMP-045 | `tokenpak.vault.indexer -> tokenpak.telemetry.tokens` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
-| IMP-046 | `tokenpak.vault.search -> tokenpak.telemetry.tokens` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
-| IMP-047 | `tokenpak.vault.retrieval.vault_index -> tokenpak.telemetry.tokens` | upward-import | ⬜ pending | BURN-A4-G5 | 26fa650 |
 
-## Group 6 — telemetry upward imports (6 edges)
+## Group 6 — telemetry upward imports (3 edges)
 
-Rationale: `proxy/stats.py` is measurement and belongs in `telemetry/` per Std
-canonical measurement ownership (moving it inverts 3 edges); shadow
-hook/reader interfaces belong at the `services/` boundary. Closing tracker:
-`BURN-A4-G6`.
+IMP-050 through IMP-052 closed when the proxy metrics implementation moved
+to `tokenpak.telemetry._proxy_stats`. The old module path aliases the
+implementation so both paths share the same collectors and singleton state.
+The shadow hook and reader interfaces belong at the `services/` boundary.
+Closing tracker: `BURN-A4-G6`.
 
 | ID | Edge | Class | Release waiver | Tracker | Src |
 |---|---|---|---|---|---|
 | IMP-048 | `tokenpak.telemetry.pipeline -> tokenpak.proxy.shadow_hook` | upward-import | ⬜ pending | BURN-A4-G6 | 26fa650 |
 | IMP-049 | `tokenpak.telemetry.pipeline -> tokenpak.proxy.shadow_reader` | upward-import | ⬜ pending | BURN-A4-G6 | 26fa650 |
-| IMP-050 | `tokenpak.telemetry.model_analytics -> tokenpak.proxy.stats` | upward-import | ⬜ pending | BURN-A4-G6 | 26fa650 |
-| IMP-051 | `tokenpak.telemetry.monitoring.health -> tokenpak.proxy.stats` | upward-import | ⬜ pending | BURN-A4-G6 | 26fa650 |
-| IMP-052 | `tokenpak.telemetry.demo -> tokenpak.proxy.stats` | upward-import | ⬜ pending | BURN-A4-G6 | 26fa650 |
 | IMP-053 | `tokenpak.telemetry.server -> tokenpak.companion.capsules` | upward-import | ⬜ pending | BURN-A4-G6 | 26fa650 |
 
 ## Group 7 — `routing.fallback → orchestration.retry` (0 edges — closed)

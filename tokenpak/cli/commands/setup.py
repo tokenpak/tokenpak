@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import os
-import tempfile
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+from tokenpak.cli.commands.install import (
+    _atomic_write_settings,
+    _backup_settings,
+    _load_settings_for_update,
+)
 
 PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", "http://127.0.0.1:8766")
 OPENAI_PROXY_URL = os.environ.get("TOKENPAK_OPENAI_PROXY_URL", "http://127.0.0.1:8767")
@@ -33,24 +38,26 @@ def configure_claude_code(
     openai_proxy_url: str = OPENAI_PROXY_URL,
     claude_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Write ANTHROPIC_BASE_URL into Claude Code settings.json."""
+    """Write ANTHROPIC_BASE_URL into Claude Code settings.json.
+
+    Raises ``ClaudeSettingsError`` before creating or writing anything when an
+    existing ``settings.json`` cannot be parsed; the file is left byte-for-byte
+    intact. Changed settings are backed up before atomic replacement; unchanged
+    settings are returned without writing or backing up. A missing file is created.
+    """
     base = claude_dir or detect_claude_code() or Path.home() / ".claude"
-    base.mkdir(parents=True, exist_ok=True)
     settings_path = base / "settings.json"
-    try:
-        settings = json.loads(settings_path.read_text()) if settings_path.exists() else {}
-    except Exception:
-        settings = {}
+    settings = _load_settings_for_update(settings_path)
+    original = deepcopy(settings)
 
     env = settings.setdefault("env", {})
     env["ANTHROPIC_BASE_URL"] = proxy_url
     if detect_openai():
         env["OPENAI_BASE_URL"] = openai_proxy_url
 
-    with tempfile.NamedTemporaryFile("w", dir=base, delete=False, suffix=".tmp") as f:
-        json.dump(settings, f, indent=2)
-        tmp = f.name
-    os.replace(tmp, settings_path)
+    if settings != original:
+        _backup_settings(settings_path)
+        _atomic_write_settings(settings, settings_path)
     return settings
 
 

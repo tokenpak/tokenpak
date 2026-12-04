@@ -2,7 +2,7 @@
   "_meta": {
     "version": "v5",
     "description": "Unified model registry seed data — costs are USD per 1,000,000 tokens",
-    "updated": "2026-09-04",
+    "updated": "2026-12-04",
     "sources": [
       {
         "url": "https://platform.claude.com/docs/en/about-claude/pricing",
@@ -23,6 +23,18 @@
       {
         "url": "https://developers.openai.com/api/docs/guides/prompt-caching",
         "fetched_at": "2026-09-05T20:31:58Z"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "fetched_at": "2026-12-04T00:48:31Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/pricing",
+        "fetched_at": "2026-12-04T00:48:31Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+        "fetched_at": "2026-12-04T00:48:31Z"
       }
     ],
     "notes": [
@@ -34,9 +46,10 @@
       "cache_write is the standard (short-lived) cache-write multiplier only; providers offering a longer-lived cache-write tier at a different multiplier are not represented by this single field",
       "2026-08-17 refresh: current-generation Anthropic rows (sonnet-5, opus-5, fable-5) and the haiku-4-5 correction were verified against the official Anthropic pricing/model docs on that date; see the refresh PR body for the exact source URLs",
       "2026-09-04 refresh: current Anthropic and OpenAI rows were verified against the official pricing pages recorded in _meta.sources",
-      "OpenAI entries use standard rates below the provider's long-context threshold; long-context price tiers are not represented by this schema",
+      "Scalar OpenAI entries use standard short-context rates. Explicit pricing bands cover supported long-context workloads.",
       "The gpt-5.6 alias resolves to gpt-5.6-sol per the official model page",
-      "2026-09-05 provenance check: the official pricing table and prompt-caching guide confirm GPT-5.6 cache writes cost 1.25x uncached input; the model page confirms the gpt-5.6 alias. These sources supplement the earlier pricing fetch without changing catalog rates or refreshing unrelated rows."
+      "2026-09-05 provenance check: the official pricing table and prompt-caching guide confirm GPT-5.6 cache writes cost 1.25x uncached input; the model page confirms the gpt-5.6 alias. These sources supplement the earlier pricing fetch without changing catalog rates or refreshing unrelated rows.",
+      "2026-12-04 refresh: verified direct provider rates and existing workload bands. The catalog update date does not represent verification of every scalar row."
     ]
   },
   "provider_cache_multipliers": {
@@ -135,7 +148,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -166,7 +179,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -209,7 +222,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -240,7 +253,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -303,7 +316,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -334,7 +347,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -377,7 +390,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -408,7 +421,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -454,7 +467,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -485,7 +498,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -531,7 +544,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -562,7 +575,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -608,7 +621,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -639,7 +652,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -695,7 +708,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -726,7 +739,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -782,7 +795,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -813,7 +826,7 @@
           "provenance": {
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]
@@ -898,7 +911,7 @@
       "tier": 2,
       "input": 2.50,
       "output": 10.00,
-      "cache_read": null,
+      "cache_read": 1.25,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -908,7 +921,7 @@
       "tier": 1,
       "input": 0.15,
       "output": 0.60,
-      "cache_read": null,
+      "cache_read": 0.075,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -928,7 +941,7 @@
       "tier": 2,
       "input": 2.00,
       "output": 8.00,
-      "cache_read": null,
+      "cache_read": 0.50,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -938,7 +951,7 @@
       "tier": 1,
       "input": 0.40,
       "output": 1.60,
-      "cache_read": null,
+      "cache_read": 0.10,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -956,9 +969,9 @@
     "o3": {
       "provider": "openai",
       "tier": 3,
-      "input": 10.00,
-      "output": 40.00,
-      "cache_read": null,
+      "input": 2.00,
+      "output": 8.00,
+      "cache_read": 0.50,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -1006,10 +1019,10 @@
     "gpt-5.6-sol": {
       "provider": "openai",
       "tier": 4,
-      "input": 4.00,
-      "output": 20.00,
-      "cache_read": 0.40,
-      "cache_write": 5.00,
+      "input": 5.00,
+      "output": 30.00,
+      "cache_read": 0.50,
+      "cache_write": 6.25,
       "translations": {},
       "aliases": ["gpt-5.6"],
       "pricing_bands": [
@@ -1033,16 +1046,15 @@
             "cache_ttl_seconds": 1800
           },
           "rates": {
-            "input": 4,
-            "output": 20,
-            "cache_read": 0.4,
-            "cache_write": 5
+            "input": 5,
+            "output": 30,
+            "cache_read": 0.5,
+            "cache_write": 6.25
           },
           "provenance": {
             "source": "official",
             "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00",
-            "expires_at": "2026-11-21T00:00:00Z"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         },
         {
@@ -1065,16 +1077,15 @@
             "cache_ttl_seconds": 1800
           },
           "rates": {
-            "input": 8,
-            "output": 30,
-            "cache_read": 0.8,
-            "cache_write": 10
+            "input": 10,
+            "output": 45,
+            "cache_read": 1,
+            "cache_write": 12.5
           },
           "provenance": {
             "source": "official",
             "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
-            "verified_at": "2026-09-08T07:53:46.855516+00:00",
-            "expires_at": "2026-11-21T00:00:00Z"
+            "verified_at": "2026-12-04T00:48:31Z"
           }
         }
       ]

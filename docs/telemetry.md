@@ -25,7 +25,7 @@ The proxy sits between your LLM client and your provider. It reads:
 
 **Nothing, by default.** All telemetry is stored in a local SQLite database (`~/.tokenpak/telemetry.db`). No data is sent to TokenPak servers.
 
-The only outbound connections TokenPak makes:
+In the default configuration, TokenPak makes these outbound connections:
 1. Your LLM request, forwarded to your provider (Anthropic, OpenAI, Google)
 2. License validation — sends your license key hash, not usage data
 
@@ -51,6 +51,10 @@ What anonymous metrics include:
 What they never include: prompts, responses, file names, API keys, user identifiers.
 
 To opt out (default): don't set `TOKENPAK_METRICS_ENABLED`, or set it to `0`.
+
+### Optional OpenTelemetry export
+
+Applications that explicitly call the [OpenTelemetry exporter](observability.md#opentelemetry-exporter) can send request spans and metrics to the collector configured by `TOKENPAK_OTEL_ENDPOINT`. The production proxy request path does not call the exporter.
 
 ---
 

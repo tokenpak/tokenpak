@@ -1,7 +1,7 @@
 {
   "version": "1.0",
-  "generated_at": "2026-10-09T04:53:21Z",
-  "package_version": "1.31.0",
+  "generated_at": "2026-12-02T16:06:05Z",
+  "package_version": "1.31.1",
   "symbols": [
     {
       "module": "tokenpak",
@@ -1026,6 +1026,22 @@
     {
       "module": "tokenpak.cli.commands.home_migrate",
       "name": "MERGE"
+    },
+    {
+      "module": "tokenpak.cli.commands.home_migrate",
+      "name": "OUTCOME_COMPLETE"
+    },
+    {
+      "module": "tokenpak.cli.commands.home_migrate",
+      "name": "OUTCOME_INCOMPLETE"
+    },
+    {
+      "module": "tokenpak.cli.commands.home_migrate",
+      "name": "OUTCOME_PLANNED"
+    },
+    {
+      "module": "tokenpak.cli.commands.home_migrate",
+      "name": "OUTCOME_UNRECORDED"
     },
     {
       "module": "tokenpak.cli.commands.home_migrate",

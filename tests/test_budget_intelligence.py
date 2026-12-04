@@ -1,4 +1,4 @@
-"""Tests for Budget Intelligence (Pro+ burn rate, ETA, trend, suggestions)."""
+"""Tests for OSS budget intelligence: burn rate, ETA, trend, suggestions."""
 
 from __future__ import annotations
 
@@ -8,33 +8,22 @@ from unittest.mock import patch
 
 import pytest
 
-# Pro-tier speculative-contract skip reason (grep-able)
-# ─────────────────────────────────────────────
-# 3rd recurrence of this pattern (see #134 and #135). Tests below patch
-# `tokenpak.infrastructure.license_activation.is_pro` — that path never
-# existed in OSS:
-#   - `git log -S 'def is_pro' -- tokenpak/`         → 0 hits
-#   - `find tokenpak -path '*/infrastructure/*'`     → 0 results
-# Pro-tier license activation lives in the closed-source `tokenpak-paid`
-# daemon; OSS doesn't carry an `is_pro` symbol.
-#
-# If a 4th recurrence appears, this should be promoted to a project-wide
-# pytest marker (e.g. `@pytest.mark.requires_tokenpak_paid`) registered
-# in conftest.py with auto-skip when the OSS-only flag is set.
-SKIP_PRO_TIER_INFRASTRUCTURE_NOT_IN_OSS = (
-    "Test patches `tokenpak.infrastructure.license_activation.is_pro` "
-    "— that path never existed in OSS (Pro-tier license activation "
-    "lives in the closed-source Pro daemon). Speculative "
-    "contract; same pattern as the other never-existed-surface skips."
-)
-
-
 from tokenpak.cli.commands.budget import (
     _calc_burn_rate,
     _calc_depletion_eta,
     _generate_suggestions,
     print_budget_intelligence,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolated_oss_home(tmp_path, monkeypatch):
+    """Keep command state and license discovery inside a disposable home."""
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TOKENPAK_HOME"):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key in ("TOKENPAK_DB", "TOKENPAK_MONITOR_DB", "TOKENPAK_LICENSE_FILE"):
+        monkeypatch.delenv(key, raising=False)
+
 
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
@@ -108,8 +97,9 @@ def test_burn_rate_trend_decreasing():
 # ---------------------------------------------------------------------------
 
 
-def test_eta_calculation_correct():
-    """ETA days should equal remaining / daily_avg."""
+@pytest.mark.parametrize("day", [9, 10])
+def test_eta_calculation_correct(day):
+    """ETA should reflect remaining spend and display the day without padding."""
     burn = {
         "daily_avg_7d": 2.0,
         "trend_7d_pct": 0.0,
@@ -120,12 +110,19 @@ def test_eta_calculation_correct():
         "today_usd": 2.0,
     }
     monthly_limit = 50.0
-    with patch("tokenpak.cli.commands.budget._get_spent", return_value=10.0):
+    with (
+        patch("tokenpak.cli.commands.budget._get_spent", return_value=10.0),
+        patch("tokenpak.cli.commands.budget.date") as budget_date,
+    ):
+        budget_date.today.return_value = date(2026, 2, day) - timedelta(days=20)
         eta = _calc_depletion_eta(monthly_limit, burn)
-    assert eta is not None
     # remaining = 40, daily = 2.0 → 20 days
-    assert abs(eta["days_remaining"] - 20.0) < 0.5
-    assert eta["eta_date"] is not None
+    assert eta == {
+        "days_remaining": 20.0,
+        "eta_date": f"{date(2026, 2, day):%b} {day}",
+        "eta_iso": f"2026-02-{day:02d}",
+        "remaining_usd": 40.0,
+    }
 
 
 def test_eta_returns_none_when_no_limit():
@@ -179,20 +176,29 @@ def test_suggestions_max_three():
 
 
 # ---------------------------------------------------------------------------
-# print_budget_intelligence — non-Pro gate
+# print_budget_intelligence — available without a license
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_PRO_TIER_INFRASTRUCTURE_NOT_IN_OSS)
-def test_intelligence_gated_non_pro(capsys):
-    """Non-Pro license should print an upgrade prompt and not show data."""
-    with patch("tokenpak.infrastructure.license_activation.is_pro", return_value=False):
-        print_budget_intelligence()
-    captured = capsys.readouterr()
-    assert "Pro" in captured.out or "license" in captured.out.lower()
+def test_intelligence_without_license_or_history(capsys):
+    print_budget_intelligence()
+    out = capsys.readouterr().out
+    assert "Budget Intelligence" in out
+    assert "not set" in out
+    assert "$0.0000/day" in out
+    assert "No suggestions" in out
+
+    print_budget_intelligence(raw=True)
+    data = json.loads(capsys.readouterr().out)
+    assert data["monthly_budget_usd"] is None
+    assert data["spent_mtd_usd"] == 0
+    assert data["remaining_usd"] is None
+    assert data["burn_rate"] == {"daily_avg_7d": 0.0, "weekly_avg": 0.0, "monthly_projection": 0.0}
+    assert data["depletion_eta"] is None
+    assert data["trend_7d_pct"] == 0
+    assert data["suggestions"] == []
 
 
-@pytest.mark.skip(reason=SKIP_PRO_TIER_INFRASTRUCTURE_NOT_IN_OSS)
 def test_intelligence_json_output(capsys):
     """--json mode should produce parseable JSON with required keys."""
     burn = {
@@ -205,19 +211,28 @@ def test_intelligence_json_output(capsys):
         "today_usd": 1.0,
     }
     with (
-        patch("tokenpak.infrastructure.license_activation.is_pro", return_value=True),
         patch("tokenpak.cli.commands.budget._load_config", return_value={"monthly_limit_usd": 50}),
         patch("tokenpak.cli.commands.budget._get_spent", return_value=10.0),
         patch("tokenpak.cli.commands.budget._calc_burn_rate", return_value=burn),
         patch("tokenpak.cli.commands.budget._get_model_daily_avg", return_value=[]),
+        patch("tokenpak.cli.commands.budget.date") as budget_date,
         patch(
             "tokenpak.cli.commands.budget._generate_suggestions", return_value=["test suggestion"]
         ),
     ):
+        budget_date.today.return_value = date(2026, 1, 1)
         print_budget_intelligence(raw=True)
     captured = capsys.readouterr()
     data = json.loads(captured.out)
-    assert "burn_rate" in data
-    assert "depletion_eta" in data
-    assert "suggestions" in data
-    assert "trend_7d_pct" in data
+    assert data["monthly_budget_usd"] == 50
+    assert data["spent_mtd_usd"] == 10
+    assert data["remaining_usd"] == 40
+    assert data["burn_rate"] == {"daily_avg_7d": 1.0, "weekly_avg": 7.0, "monthly_projection": 30.0}
+    assert data["depletion_eta"] == {
+        "days_remaining": 40.0,
+        "eta_date": f"{date(2026, 2, 10):%b} 10",
+        "eta_iso": "2026-02-10",
+        "remaining_usd": 40.0,
+    }
+    assert data["suggestions"] == ["test suggestion"]
+    assert data["trend_7d_pct"] == 5.0

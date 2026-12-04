@@ -15,81 +15,73 @@ When a client sends a request to the TokenPak proxy:
 
 1. The proxy reads the request body.
 2. Before forwarding upstream, the **estimator** projects total tokens and cost (using `tokenpak.models.get_rates(model)` as the single source of truth for pricing).
-3. The **policy engine** compares the projection against four thresholds (warn / block / hard-block) and, separately, against your **session-cumulative running cost** for the last hour.
+3. The **policy engine** checks projected input tokens against the model's context window. It also checks any applicable spend and rolling caps.
 4. If the request is in the block band, the proxy returns an HTTP **402 Payment Required** with a structured JSON body. **Zero outbound bytes hit the provider.**
 5. You release the held request by replying `yes` (or `no` to cancel), or by re-sending the request with a leading `[TIP: allow=once max=$X]` directive.
-6. Hard-block exceeds an immutable ceiling (default 1M tokens / $50) and **cannot** be bypassed.
+6. At the hard-stop threshold, the request **cannot** be released or bypassed.
 
 ---
 
 ## Defaults
 
 ```yaml
-# ~/.tokenpak/config.yaml
+# config.yaml in your TokenPak home
 spend_guard:
  enabled: true # global on/off
+ default_basis: context_window_percent
+ default_context_window_percent: 90 # hold at or above this point
+ hard_stop_context_window_percent: 100 # terminal block at or above this point
  warn_tokens: 100000 # advisory only — no UX surface yet
  warn_cost_usd: 2.0
- block_tokens: 500000 # FALLBACK only — see "Dynamic block-tokens band" below
- block_cost_usd: 10.0
- hard_block_tokens: 1000000 # immutable ceiling
- hard_block_cost_usd: 50.0
- session_block_cost_usd: 10.0 # death-by-1000-cuts defense
+ block_tokens: 500000 # hold when the context window is unavailable
+ hard_block_tokens: 1000000 # hard stop when the context window is unavailable
+ block_cost_usd: 0.0 # opt-in per-request hold
+ hard_block_cost_usd: 0.0 # opt-in per-request hard stop
+ session_block_cost_usd: 0.0 # opt-in session cap
  session_window_seconds: 3600 # 1h sliding window
  pending_ttl_seconds: 600 # held requests expire after 10 min
- audit_db_path: ~/.tokenpak/spend_guard.db
 ```
 
 Every key is overrideable via `TOKENPAK_SPEND_GUARD_*` environment variables (e.g. `TOKENPAK_SPEND_GUARD_BLOCK_COST_USD=5.0`).
 
 To disable entirely: `TOKENPAK_SPEND_GUARD_ENABLED=0` or `spend_guard.enabled: false`.
 
-### Dynamic block-tokens band
+The per-request and session dollar limits shown above are disabled at `0.0`.
+Set a positive limit to opt in. Rolling caps are configured separately and
+continue to apply to approved requests.
 
-The block-tokens threshold (the "hold the request, prompt user" band) **derives dynamically per request from the selected model's max context window**:
+### Context-window thresholds
 
-```
-effective_block_tokens = floor(model_max_context_tokens * 0.80)
-```
+When the selected model has a known context window, Spend Guard compares the
+**projected input token count** with the configured percentages of that window,
+rounded down to whole tokens. At **90%** by default, the proxy holds the request
+for approval. At **100%**, the hard stop takes precedence and no reply or TIP
+directive can release the request.
 
-Examples (with the 0.80 default ratio):
+| Model context window | Hold at 90% | Hard stop at 100% |
+|---|---|---|
+| 128,000 | 115,200 | 128,000 |
+| 200,000 | 180,000 | 200,000 |
+| 500,000 | 450,000 | 500,000 |
+| 1,000,000 | 900,000 | 1,000,000 |
+| 2,000,000 | 1,800,000 | 2,000,000 |
 
-| Model max context | Derived block_tokens |
-|---|---|
-| 200,000 (Claude Opus/Sonnet/Haiku 4.x) | 160,000 |
-| 1,000,000 (Gemini 1.5/2.0/2.5 Flash; gpt-4.1) | 800,000 |
-| 2,000,000 (Gemini 1.5/2.0/2.5 Pro) | 1,600,000 — capped by `hard_block_tokens` to 1,000,000 |
-| 500,000 (hypothetical) | 400,000 |
-| 128,000 (gpt-4o) | 102,400 |
+The audit field `threshold_hit` identifies the context check with
+`default_context_window_percent>=90` or `hard_stop_context_window_percent>=100`
+and includes the window size and projected input count.
 
-**`block_tokens: 500000` in config is the conservative *fallback* used only when the model's context window is unavailable from the registry.** It is not the universal default. The fallback is intentionally conservative so an unknown model does not silently inherit a wide band.
+### Legacy token fallback
 
-The hard `hard_block_tokens: 1000000` ceiling stays as an immutable safety cap on top of the derived band — even a 5M-context model never exceeds the 1M ceiling. The derived block value is bounded above by the hard ceiling; the hard-block check fires first if a request crosses 1M.
+When the model's context window is unavailable, the proxy uses the **sum of
+projected input and output tokens**. By default it holds at 500,000 tokens
+(`block_tokens_fallback>=500000`) and hard-stops at 1,000,000
+(`hard_block_tokens>=1000000`). The hard stop takes precedence. These fixed
+limits apply only to requests without a known context window.
 
-When the dynamic path is unavailable (unknown model, lookup error), the audit row's `threshold_hit` field reads `block_tokens_fallback>=<N> ...` so operators can see that dynamic derivation didn't apply for that request.
-
-#### Currently-known frontier models
-
-The registry ships with context-window data for current frontier-class models:
-
-- **Anthropic Claude:** all 3.x and 4.x lines (Opus, Sonnet, Haiku) at 200K.
-- **OpenAI:** gpt-4.1 family at ~1M; gpt-4o at 128K; o1/o3/o4-mini at 200K; gpt-3.5-turbo at 16K; gpt-4 at 8K.
-- **Google Gemini:** Pro lines at 2M; Flash lines at 1M.
-
-Local/open-source models (Llama, Mistral, Phi, Gemma, Qwen, DeepSeek, etc.) are not in this registry — local-model context handling lives in the SDK's separate budgeting helper. For local-model traffic that flows through the proxy, the configured `block_tokens` fallback applies.
-
-#### Advanced override
-
-If you need a non-default ratio, the public API exposes `derive_block_threshold(max_context, ratio=0.80, fallback_tokens=None)` for testing and custom integrations:
-
-```python
-from tokenpak.proxy.spend_guard import derive_block_threshold
-derive_block_threshold(200_000)            # → 160_000
-derive_block_threshold(1_000_000, ratio=0.5)  # → 500_000
-derive_block_threshold(None, fallback_tokens=200_000)  # → 200_000
-```
-
-The default ratio 0.80 is published as `tokenpak.proxy.spend_guard.DEFAULT_BLOCK_RATIO`.
+The legacy `derive_block_threshold()` helper still exposes the 0.80 ratio
+through `DEFAULT_BLOCK_RATIO` for custom integrations. The proxy uses the
+context percentages above for known windows and the configured fixed token
+bands when the window is unavailable.
 
 ---
 
@@ -102,9 +94,9 @@ The default ratio 0.80 is published as `tokenpak.proxy.spend_guard.DEFAULT_BLOCK
  "error": {
  "type": "tokenpak_spend_guard_blocked",
  "message": "TIP Spend Guard blocked this request before provider send. Reply 'yes' to proceed, 'no' to cancel, or prepend '[TIP: allow=once]' to bypass.",
- "reason": "session_cumulative_cost_exceeded",
- "threshold_hit": "session_block_cost_usd>=10.0 running=9.85",
- "projected_input_tokens": 78000,
+ "reason": "projected_exceeds_context_window_percent",
+ "threshold_hit": "default_context_window_percent>=90 max_context=200000 projected_input=184000",
+ "projected_input_tokens": 184000,
  "projected_output_tokens": 4000,
  "projected_cost_usd": 0.62,
  "model": "claude-opus-4-7",
@@ -117,7 +109,7 @@ The default ratio 0.80 is published as `tokenpak.proxy.spend_guard.DEFAULT_BLOCK
 }
 ```
 
-HTTP status: **402 Payment Required**. This is **not** a model failure — your client must surface the prompt to the operator (or pre-declare via `[TIP: ...]` if running headless) and **must not auto-retry** the same request body. The proxy enforces anti-loop dedup on the request hash for 30 seconds.
+HTTP status: **402 Payment Required**. Your client must surface the prompt to the operator (or pre-declare via `[TIP: ...]` if running headless) and **must not auto-retry** the same request body. The proxy enforces anti-loop dedup on the request hash for 30 seconds.
 
 ### Guard state unavailable (operator repair)
 
@@ -134,7 +126,13 @@ Continuum or another Pro automation path. Repair the local guard state, run
 
 ### Hard-block (terminal)
 
-Same shape but `error.type=tokenpak_spend_guard_hard_blocked`, `retryable: false`, `recovery_status: terminally_blocked`. Even `[TIP: bypass=on]` cannot release this — the hard-block ceiling is immutable.
+HTTP status: **402 Payment Required** with
+`error.type=tokenpak_spend_guard_hard_blocked`, `retryable: false`, and
+`recovery_status: terminally_blocked`. At 200,000 projected input tokens in
+the same 200,000-token window, the reason is
+`projected_exceeds_context_window_hard_stop` and `threshold_hit` starts with
+`hard_stop_context_window_percent>=100`. Even `[TIP: bypass=on]` cannot
+release this request.
 
 ---
 
@@ -269,19 +267,40 @@ To override locally without waiting for the next default-tuning rollout: set the
 ## Troubleshooting
 
 **"My request was hard-blocked but I really need to send it."**
-The hard-block ceiling (default 1M tokens / $50) is immutable on purpose — this is the failsafe against catastrophic accidents. If you legitimately need to send something this large, raise `hard_block_tokens` / `hard_block_cost_usd` in `~/.tokenpak/config.yaml`. There's no run-time bypass.
+Check `threshold_hit` to see which limit fired. For a context-window hard stop,
+reduce the input or select a model with a larger context window. For an
+unknown-window token stop or an opt-in dollar stop, check
+`hard_block_tokens` or `hard_block_cost_usd` in your TokenPak config. A hard
+stop cannot be bypassed at request time.
 
 **"I get re-prompts even when I reply 'yes'."**
 Your reply isn't matching the strict-whole-string vocab. Check `~/tokenpak/tokenpak/proxy/spend_guard/intent.py:_POSITIVE` for the exact accepted set. Anything with extra words around the keyword (e.g. `"yes please"`) is AMBIGUOUS by design.
 
 **"The guard isn't firing — I see big requests going through."**
-Check `tokenpak status` and `sqlite3 ~/.tokenpak/spend_guard.db "SELECT COUNT(*) FROM spend_guard_audit"`. If zero rows: confirm `spend_guard.enabled=true` (`TOKENPAK_SPEND_GUARD_ENABLED=0` in env disables it), and that you restarted the proxy after upgrading. The proxy holds modules in memory — only restarts pick up code changes.
+Check `tokenpak status`, then resolve the audit database using Python from the TokenPak installation and the same configuration, environment, and working directory as the proxy:
+
+```bash
+audit_db="$(python -c 'from pathlib import Path; from tokenpak.proxy.spend_guard.policy import load_config; print(Path(load_config().audit_db_path).expanduser().resolve())')" &&
+  sqlite3 -readonly "$audit_db" "SELECT COUNT(*) FROM spend_guard_audit"
+```
+
+This uses the configured `audit_db_path` if set. Otherwise, it uses `spend_guard.db` in TokenPak's write home, which honors `TOKENPAK_HOME` and keeps using an active legacy home.
+
+If zero rows: confirm `spend_guard.enabled=true` (`TOKENPAK_SPEND_GUARD_ENABLED=0` in env disables it), and that you restarted the proxy after upgrading. The proxy holds modules in memory — only restarts pick up code changes.
 
 **"How do I know what session_id the proxy assigned me?"**
 The proxy resolves session via the `X-Claude-Code-Session-Id` header (Claude Code), `X-TokenPak-Session` (configured clients), or falls back to the model name. To force a specific session id: send `X-TokenPak-Session: my-explicit-id` on every request.
 
 **"My request is blocked because of session-cumulative — but my session has been quiet."**
-The session window reads from `~/.tokenpak/monitor.db`, which is the proxy's wire-side cost log (every completed request). If you ran an expensive cycle in the last hour under the same session id, that counts toward the cumulative. Either wait out the window, set a different session id, or temporarily raise `session_block_cost_usd`.
+The session window reads the proxy's wire-side cost log (every completed request). To find the monitor database it reads, use Python from the TokenPak installation with the same environment and working directory as the proxy:
+
+```bash
+python -c 'from tokenpak._paths import monitor_db; print(monitor_db(mode="read") or "No valid monitor database found")'
+```
+
+This uses the monitor database's own resolution order, including a valid explicit database override and the configured `TOKENPAK_HOME` when set.
+
+If you ran an expensive cycle in the last hour under the same session id, that counts toward the cumulative. Either wait out the window, set a different session id, or temporarily raise `session_block_cost_usd`.
 
 ---
 

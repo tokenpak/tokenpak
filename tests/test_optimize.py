@@ -3,49 +3,10 @@
 from __future__ import annotations
 
 import json
-import sys
 import unittest
 from unittest.mock import patch
 
 import pytest
-
-# Skip reasons (grep-able)
-# ─────────────────────────────────────────────
-# Two unrelated failure modes; one skip-reason each:
-#
-# 1. `test_fallback_model` asserts that
-#    `_model_cost_per_request("unknown-model-xyz", …)` returns `0.0025`
-#    (i.e. assumes input=1.00 / output=3.00 per-mtok fallback rates).
-#    The model registry's fallback resolution has since changed — actual
-#    is `0.0105` (≈ input=3.00 / output=15.00). Updating the constant
-#    would just re-encode whatever the registry happens to return today;
-#    the right home is the registry's own contract test. Deferred
-#    API/behavior-drift work.
-#
-# 2. `test_json_output_is_valid` patches
-#    `tokenpak.infrastructure.license_activation.is_pro` — that path
-#    never existed in OSS (`git log -S 'def is_pro' -- tokenpak/` 0
-#    hits; no `tokenpak/infrastructure/`). Pro-tier license activation
-#    lives in the closed-source Pro daemon; OSS
-#    doesn't carry an `is_pro` symbol. Speculative contract — same
-#    shape as the `CacheManager.get_stats` and `/ready` skips.
-SKIP_FALLBACK_MODEL_RATE_DRIFT = (
-    "Test hard-codes pre-drift fallback per-token rates "
-    "(input=1.00, output=3.00); model registry now resolves unknown "
-    "models to different rates. Deferred API-drift work."
-)
-SKIP_PRO_TIER_INFRASTRUCTURE_NOT_IN_OSS = (
-    "Test patches `tokenpak.infrastructure.license_activation.is_pro` "
-    "— that path never existed in OSS (Pro-tier license activation "
-    "lives in the closed-source Pro daemon). Speculative "
-    "contract; same pattern as the other never-existed-surface skips."
-)
-
-
-pytestmark = pytest.mark.needs_cali_env
-
-# Ensure tokenpak is importable
-sys.path.insert(0, "/home/user/tokenpak")
 
 from tokenpak.cli.commands.optimize import (
     _analyze_compression,
@@ -53,6 +14,15 @@ from tokenpak.cli.commands.optimize import (
     _model_cost_per_request,
     run_optimize,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolated_oss_home(tmp_path, monkeypatch):
+    """Keep command state and license discovery inside a disposable home."""
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TOKENPAK_HOME"):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key in ("TOKENPAK_DB", "TOKENPAK_MONITOR_DB", "TOKENPAK_LICENSE_FILE"):
+        monkeypatch.delenv(key, raising=False)
 
 
 class TestCompressionAnalysis(unittest.TestCase):
@@ -93,11 +63,12 @@ class TestModelCostCalc(unittest.TestCase):
         # (1000 * 5.00 + 500 * 25.00) / 1_000_000 = 0.0175
         self.assertAlmostEqual(cost, 0.0175, places=4)
 
-    @pytest.mark.skip(reason=SKIP_FALLBACK_MODEL_RATE_DRIFT)
     def test_fallback_model(self):
-        cost = _model_cost_per_request("unknown-model-xyz", avg_input=1000, avg_output=500)
-        # (1000 * 1.00 + 500 * 3.00) / 1_000_000 = 0.0025
-        self.assertAlmostEqual(cost, 0.0025, places=5)
+        model = "unknown-model-xyz"
+        # Unknown models use $3 per million input tokens and $15 per million output tokens.
+        self.assertAlmostEqual(_model_cost_per_request(model, 1000, 0), 0.003, places=7)
+        self.assertAlmostEqual(_model_cost_per_request(model, 0, 500), 0.0075, places=7)
+        self.assertAlmostEqual(_model_cost_per_request(model, 1000, 500), 0.0105, places=7)
 
     def test_haiku_cheaper_than_opus(self):
         opus = _model_cost_per_request("claude-opus-4-6", 1000, 500)
@@ -194,46 +165,36 @@ class TestBuildRecommendations(unittest.TestCase):
         self.assertIn("prune", prune_rec["apply_cmd"])
 
 
-class TestRunOptimize(unittest.TestCase):
-    """Integration smoke test for run_optimize."""
-
-    @patch("tokenpak.cli.commands.optimize._proxy_get")
-    @patch("tokenpak.cli.commands.optimize._db_connect")
-    @patch("tokenpak.cli.commands.optimize.is_pro", create=True)
-    @pytest.mark.skip(reason=SKIP_PRO_TIER_INFRASTRUCTURE_NOT_IN_OSS)
-    def test_json_output_is_valid(self, mock_pro, mock_db, mock_proxy):
-        # Bypass pro gate by patching is_pro at module level
-        import tokenpak.cli.commands.optimize as opt_mod
-
-        opt_mod_is_pro = getattr(opt_mod, "is_pro", None)
-
-        mock_proxy.return_value = {
+@pytest.mark.parametrize(
+    "session",
+    [
+        None,
+        {
             "tokens_raw": 10000,
             "tokens_saved": 3500,
             "avg_savings_pct": 35.0,
             "session_requests": 5,
             "total_cost": 0.25,
-        }
-        mock_db.return_value = None  # no DB, uses fallback
-
-        captured = []
-        original_print = __builtins__["print"] if isinstance(__builtins__, dict) else print
-
-        import contextlib
-        import io
-
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            try:
-                with patch("tokenpak.infrastructure.license_activation.is_pro", return_value=True):
-                    run_optimize(as_json=True)
-            except SystemExit:
-                pass
-        out = buf.getvalue()
-        if out.strip():
-            data = json.loads(out)
-            self.assertIn("compression", data)
-            self.assertIn("recommendations", data)
+        },
+    ],
+)
+def test_optimize_json_without_license_or_database(session, capsys):
+    # Only the proxy boundary is substituted; analysis and DB discovery are real.
+    with patch("tokenpak.cli.commands.optimize._proxy_get", return_value=session) as proxy:
+        run_optimize(as_json=True)
+    proxy.assert_called_once_with("/stats/session")
+    data = json.loads(capsys.readouterr().out)
+    assert set(data) == {"compression", "model", "redundancy", "recommendations"}
+    assert data["compression"]["tokens_raw"] == (10000 if session else 0)
+    assert data["compression"]["tokens_saved"] == (3500 if session else 0)
+    assert data["compression"]["current_pct"] == (35.0 if session else 0.0)
+    assert data["model"]["current_model"] is None
+    assert data["model"]["best_alternative"] is None
+    assert data["model"]["cost_per_request"] == (0.05 if session else 0.0)
+    assert data["redundancy"]["total_redundant_blocks"] == 0
+    assert data["redundancy"]["redundant_tokens"] == 0
+    assert len(data["recommendations"]) == 1
+    assert data["recommendations"][0]["apply_cmd"] == "tokenpak config set compression aggressive"
 
 
 if __name__ == "__main__":

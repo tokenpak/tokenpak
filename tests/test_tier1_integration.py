@@ -22,36 +22,6 @@ import tempfile
 import time
 from pathlib import Path
 
-import pytest
-
-# Schema-drift skip reason (grep-able)
-# ─────────────────────────────────────────────
-# A schema change altered the SemanticCache response contract: stored
-# responses must be `bytes` (the raw upstream wire response) rather than the
-# in-memory `dict` shape these tests use. Calling `cache.store(req,
-# response_dict)` now triggers eviction-on-read with an "evicting old-schema
-# entry … (response was dict, now requires bytes) — cache will rebuild"
-# warning, so the subsequent `lookup()` misses and `assert hit is True`
-# fails. Five tests below pass dict-shape responses to `store()` and assert a
-# subsequent hit; that is the dropped pre-change contract.
-#
-# Rewriting these to encode bytes responses (e.g. `json.dumps(resp).encode()`)
-# is deferred schema-drift work, not a real test bug.
-# Same pattern as #126: skip with a grep-able reason that
-# points at the drift.
-#
-# The 21 live tests in this file (TestSemanticCacheIntegration miss-on-empty
-# and toggle-disabled, full TestPrefixRegistryIntegration,
-# TestCompressionDictIntegration, TestToggleDisabled, and the rest of
-# TestIntegrationSuite) are unaffected — they don't exercise the dict→bytes
-# response contract.
-SKIP_CCG15_DICT_RESPONSE_DROPPED_BY_BYTES_CONTRACT = (
-    "Test calls `cache.store(req, dict)` and asserts a subsequent hit. "
-    "The SemanticCache response contract changed to require `bytes`; "
-    "dict-shape entries are evicted on read. Rewriting to bytes responses "
-    "is deferred schema-drift work."
-)
-
 # Direct module imports (per acceptance criteria #5)
 from tokenpak.cache.prefix_registry import (
     StablePrefixRegistry,
@@ -60,6 +30,15 @@ from tokenpak.cache.prefix_registry import (
 )
 from tokenpak.cache.semantic_cache import SemanticCache, SemanticCacheConfig
 from tokenpak.compression.dictionary import CompressionDictionary, DictionaryResult
+from tokenpak.proxy.adapters.openai_responses_adapter import OpenAIResponsesAdapter
+from tokenpak.services.optimization import (
+    OptimizationContext,
+    SemanticCacheStage,
+    get_cached_response,
+)
+from tokenpak.services.optimization.cache_stage import _get_cache_result
+from tokenpak.services.optimization.cache_trace import CacheMissReason
+from tokenpak.services.optimization.trace import OptimizationTrace
 
 # ---------------------------------------------------------------------------
 # Test Data: Realistic Anthropic API Messages
@@ -120,20 +99,21 @@ class TestSemanticCacheIntegration:
         lookup_result = cache.lookup(request_body)
         assert lookup_result.hit is False
 
-    @pytest.mark.skip(reason=SKIP_CCG15_DICT_RESPONSE_DROPPED_BY_BYTES_CONTRACT)
     def test_semantic_cache_store_and_hit(self):
         """store() persists query/response; subsequent lookup() hits."""
         cache = SemanticCache(SemanticCacheConfig(enabled=True))
         request_body = json.dumps(make_anthropic_request("Be helpful.", "What is Python?"))
-        response_body = {
-            "id": "msg-123",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "Python is a programming language."}],
-            "model": "claude-3-5-sonnet-20241022",
-            "stop_reason": "end_turn",
-            "usage": {"input_tokens": 10, "output_tokens": 15},
-        }
+        response_body = json.dumps(
+            {
+                "id": "msg-123",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Python is a programming language."}],
+                "model": "claude-3-5-sonnet-20241022",
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 15},
+            }
+        ).encode("utf-8")
 
         # Store the response
         cache.store(request_body, response_body)
@@ -141,24 +121,34 @@ class TestSemanticCacheIntegration:
         # Lookup should now hit
         lookup_result = cache.lookup(request_body)
         assert lookup_result.hit is True
+        assert lookup_result.match_strategy == "exact"
         assert lookup_result.entry is not None
         assert lookup_result.entry.response == response_body
 
-    @pytest.mark.skip(reason=SKIP_CCG15_DICT_RESPONSE_DROPPED_BY_BYTES_CONTRACT)
     def test_semantic_cache_near_duplicate_hit(self):
         """Near-duplicate queries above similarity threshold should hit."""
         cache = SemanticCache(SemanticCacheConfig(enabled=True, similarity_threshold=0.80))
 
         # Store original query
-        query1 = json.dumps(make_anthropic_request("Be helpful.", "What is Python?"))
-        response = {"content": [{"type": "text", "text": "Python is..."}]}
+        query1 = json.dumps(
+            make_anthropic_request("Be helpful.", "Describe how moss grows on garden stones.")
+        )
+        response = b'{"content":[{"type":"text","text":"Moss grows in damp shade."}]}'
         cache.store(query1, response)
 
         # Near-duplicate query (slight wording variation)
-        query2 = json.dumps(make_anthropic_request("Be helpful.", "What exactly is Python?"))
+        query2 = json.dumps(
+            make_anthropic_request(
+                "Be helpful.", "Describe how moss grows on shaded garden stones."
+            )
+        )
         result = cache.lookup(query2)
         # Should hit via Jaccard similarity
         assert result.hit is True
+        assert result.match_strategy == "jaccard"
+        assert 0.80 <= result.similarity < 1.0
+        assert result.entry is not None
+        assert result.entry.response == response
 
     def test_semantic_cache_toggle_disabled(self):
         """Cache disabled via config should always return miss."""
@@ -171,61 +161,71 @@ class TestSemanticCacheIntegration:
         assert result.hit is False
         assert result.match_strategy == "disabled"
 
-    @pytest.mark.skip(reason=SKIP_CCG15_DICT_RESPONSE_DROPPED_BY_BYTES_CONTRACT)
-    def test_semantic_cache_session_dict_entries(self):
-        """Verify SESSION dict would be populated correctly."""
-        # Simulate SESSION dict tracking
-        session = {
-            "semantic_cache_hit": False,
-            "phase_semantic_cache": "miss",
-        }
+    def test_semantic_cache_response_metadata(self):
+        """The cache stage reports a miss, then an exact hit with the stored response."""
+        stage = SemanticCacheStage(env={"TOKENPAK_SEMANTIC_CACHE_STAGE": "1"})
+        adapter = OpenAIResponsesAdapter()
+        body = b'{"model":"gpt-4o-mini","input":"What is the current status?","stream":false}'
+        upstream_response = {"id": "resp_test", "status": "completed", "output": []}
 
-        cache = SemanticCache(SemanticCacheConfig(enabled=True))
-        request_body = json.dumps(make_anthropic_request("test", "query"))
+        def lookup(request_id: str) -> OptimizationContext:
+            ctx = OptimizationContext(
+                request_id=request_id,
+                raw_body=body,
+                trace=OptimizationTrace(request_id=request_id, mode="observe"),
+                canonical=adapter.normalize(body),
+                adapter=adapter,
+                route="status_check",
+                headers={"x-session-id": "tier1-cache-test"},
+            )
+            assert stage.eligible(ctx).eligible
+            return stage.apply(ctx)
 
-        # Miss case
-        result = cache.lookup(request_body)
-        if result.hit:
-            session["semantic_cache_hit"] = True
-            session["phase_semantic_cache"] = "hit"
-        else:
-            session["phase_semantic_cache"] = "miss"
+        miss = lookup("cache-miss")
+        miss_trace = _get_cache_result(miss)
+        assert miss_trace is not None
+        miss_metadata = json.loads(miss_trace.to_detail_str())
+        assert miss_metadata["hit"] is False
+        assert miss_metadata["strategy"] == "none"
+        assert miss_metadata["miss_reason"] == CacheMissReason.BELOW_SIMILARITY_THRESHOLD
+        assert get_cached_response(miss) is None
 
-        assert session["phase_semantic_cache"] == "miss"
+        stage.record(miss, upstream_response)
+        assert miss_trace.recorded is True
 
-        # Store and hit case
-        cache.store(request_body, {"content": "response"})
-        result = cache.lookup(request_body)
-        if result.hit:
-            session["semantic_cache_hit"] = True
-            session["phase_semantic_cache"] = "hit"
+        hit = lookup("cache-hit")
+        hit_trace = _get_cache_result(hit)
+        assert hit_trace is not None
+        hit_metadata = json.loads(hit_trace.to_detail_str())
+        assert hit_metadata["hit"] is True
+        assert hit_metadata["strategy"] == "exact"
+        assert hit_metadata["miss_reason"] == ""
+        assert get_cached_response(hit) == upstream_response
 
-        assert session["semantic_cache_hit"] is True
-        assert session["phase_semantic_cache"] == "hit"
-
-    @pytest.mark.skip(reason=SKIP_CCG15_DICT_RESPONSE_DROPPED_BY_BYTES_CONTRACT)
     def test_semantic_cache_multiple_queries(self):
         """Cache should maintain separate entries for distinct queries."""
         cache = SemanticCache(SemanticCacheConfig(enabled=True, max_entries=10))
 
-        queries = [
-            ("What is Python?", "Python is..."),
-            ("What is JavaScript?", "JavaScript is..."),
-            ("What is Rust?", "Rust is..."),
+        entries = [
+            ("How do I grow basil?", b'{"content":"Plant it in a sunny spot."}'),
+            ("Why do leaves change color?", b'{"content":"Chlorophyll breaks down."}'),
+            ("Where do penguins live?", b'{"content":"Mostly in the Southern Hemisphere."}'),
         ]
 
         # Store all queries
-        for q_text, resp_text in queries:
+        for q_text, response in entries:
             req = json.dumps(make_anthropic_request("", q_text))
-            resp = {"content": resp_text}
-            cache.store(req, resp)
+            cache.store(req, response)
 
         # Verify all hit
-        for q_text, resp_text in queries:
+        assert cache.size() == len(entries)
+        for q_text, response in entries:
             req = json.dumps(make_anthropic_request("", q_text))
             result = cache.lookup(req)
             assert result.hit is True
-            assert result.entry.response["content"] == resp_text
+            assert result.match_strategy == "exact"
+            assert result.entry is not None
+            assert result.entry.response == response
 
 
 # ---------------------------------------------------------------------------
@@ -608,7 +608,6 @@ class TestToggleDisabled:
 class TestIntegrationSuite:
     """Tests that verify modules work together (realistic pipeline scenario)."""
 
-    @pytest.mark.skip(reason=SKIP_CCG15_DICT_RESPONSE_DROPPED_BY_BYTES_CONTRACT)
     def test_all_modules_with_realistic_anthropic_request(self):
         """End-to-end test: all modules process realistic Anthropic request."""
         # Setup all three modules
@@ -632,13 +631,13 @@ class TestIntegrationSuite:
                 "You are a helpful assistant.", "My authentication token expired. What should I do?"
             )
             request_json = json.dumps(request)
-            response = {
-                "id": "msg-123",
-                "content": [
-                    {"type": "text", "text": "Generate a new authentication token expired."}
-                ],
-                "model": "claude-3-5-sonnet-20241022",
-            }
+            response = json.dumps(
+                {
+                    "id": "msg-123",
+                    "content": [{"type": "text", "text": "Request a new token and retry."}],
+                    "model": "claude-3-5-sonnet-20241022",
+                }
+            ).encode("utf-8")
 
             # Phase 1: Semantic cache lookup (miss on first)
             cache_result = cache.lookup(request_json)
@@ -646,7 +645,7 @@ class TestIntegrationSuite:
 
             # Phase 2: Prefix registry
             system_block = request["system"][0]
-            registry_id, is_new = registry.get_or_create(system_block)
+            _, is_new = registry.get_or_create(system_block)
             assert is_new is True
 
             # Phase 3: Compression dictionary
@@ -671,6 +670,8 @@ class TestIntegrationSuite:
             cache.store(request_json, response)
             cache_result_2 = cache.lookup(request_json)
             assert cache_result_2.hit is True
+            assert cache_result_2.entry is not None
+            assert cache_result_2.entry.response == response
 
     def test_minimum_15_test_cases(self):
         """Verify we have at least 15 test cases across modules."""
@@ -681,7 +682,7 @@ class TestIntegrationSuite:
             TestSemanticCacheIntegration.test_semantic_cache_store_and_hit,
             TestSemanticCacheIntegration.test_semantic_cache_near_duplicate_hit,
             TestSemanticCacheIntegration.test_semantic_cache_toggle_disabled,
-            TestSemanticCacheIntegration.test_semantic_cache_session_dict_entries,
+            TestSemanticCacheIntegration.test_semantic_cache_response_metadata,
             # PrefixRegistryIntegration: 6
             TestPrefixRegistryIntegration.test_prefix_registry_get_or_create_returns_metadata,
             TestPrefixRegistryIntegration.test_prefix_registry_repeated_call_same_id,

@@ -6,7 +6,7 @@ Track costs, view savings, and understand your LLM usage — all locally.
 
 ## Overview
 
-TokenPak records every request locally in a SQLite database. No data leaves your machine. The telemetry system provides:
+TokenPak records request telemetry locally in a SQLite database by default. The telemetry system provides:
 
 - **Cost tracking** — per-model, per-session, per-agent breakdowns
 - **Token savings** — what compression saved you (tokens and $)
@@ -119,6 +119,8 @@ http://localhost:8766/dashboard
 **Compression Stats** — Token savings histogram, recipe hit rates, pipeline timing
 
 **Export** — Download any view as CSV or JSON
+
+**SDK Mode** — API usage, structured errors, and OTLP endpoint configuration. See [OpenTelemetry Exporter](../observability.md#opentelemetry-exporter) for what the setting enables and which requests it covers.
 
 ---
 

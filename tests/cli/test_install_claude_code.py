@@ -9,8 +9,8 @@ richer installer than current production carries — the spec asserted
 ``settings.json.bak.*`` backups, smoke-test-failure restore, ``SystemExit``
 codes 1/2 for missing-Claude / smoke-fail, ``ValueError`` on invalid mode,
 ``"claude-code-{mode}"`` profile names, atomic-write tmp-cleanup on
-``TypeError``, and ``VSCODE_PID``-based IDE detection. Current production
-in ``tokenpak/cli/commands/install.py`` (1.5.2) ships a thinner shim:
+``TypeError``, and ``VSCODE_PID``-based IDE detection. Production at the time
+in ``tokenpak/cli/commands/install.py`` (1.5.2) shipped a thinner shim:
 ``configure_settings(mode, proxy_url) -> Dict``, ``run_smoke_test(proxy_url)
 -> bool`` via ``urllib``, ``install_systemd_unit(proxy_url) -> Path``,
 ``detect_claude_dir() -> Optional[Path]``, ``select_mode(mode) -> str``
@@ -30,6 +30,9 @@ Per the test-suite alignment sweep (`#106` initiative, Phase 2), tests have been
     of these features is a separate feature ticket; opening that work
     is out of scope for the alignment sweep.
 
+Mode validation and the missing-Claude guard have since been restored;
+their regression tests below run without feature-gap skips.
+
 Coverage retained for current production:
   1. detect_claude_binary (found/not-found)
   2. detect_claude_dir (present/absent — Path-or-None)
@@ -38,10 +41,13 @@ Coverage retained for current production:
   5. configure_settings (writes URL, preserves other fields)
   6. run_smoke_test (200/non-200/exception)
   7. install_systemd_unit (writes unit at canonical path)
-  8. select_mode (explicit pass-through)
+  8. select_mode (valid modes and rejection before writes)
   9. auto_detect_mode (tmux / IDE via TERM_PROGRAM / cli fallback)
  10. MODE_PROFILE_MAP (asserted against current canonical values)
  11. restore_backup (round-trip)
+ 12. unparseable settings.json (refused before any write, bytes preserved;
+     missing-file and valid-file paths unchanged)
+ 13. missing Claude Code (exit 1 before any writes; binary or directory suffices)
 """
 
 from __future__ import annotations
@@ -53,10 +59,13 @@ from unittest import mock
 
 import pytest
 
+from tokenpak.cli.commands import install as install_mod
 from tokenpak.cli.commands.install import (
     MODE_PROFILE_MAP,
     PROXY_URL,
+    ClaudeSettingsError,
     _atomic_write_settings,
+    _load_settings_for_update,
     _read_settings,
     _settings_path,
     _systemd_unit_path,
@@ -83,28 +92,9 @@ SKIP_BACKUP_TUPLE = (
     "configure_settings returns Dict in v1.5.2; (changed, backup) tuple "
     "contract not implemented. Restoration tracked under #106 follow-up."
 )
-SKIP_BACKUP_TIMESTAMP = (
-    "_backup_settings creates `.json.bak` (single, no timestamp) in v1.5.2; "
-    "`settings.json.bak.<ts>` timestamped pattern not implemented. "
-    "Restoration tracked under #106 follow-up."
-)
 SKIP_SMOKE_RESTORE = (
     "run_install_cmd does not run smoke test or restore backup on failure "
     "in v1.5.2. Restoration tracked under #106 follow-up."
-)
-SKIP_MODE_VALIDATION = (
-    "select_mode accepts any string in v1.5.2 (no ValueError on invalid). "
-    "Restoration tracked under #106 follow-up."
-)
-SKIP_NO_CLAUDE_GUARD = (
-    "run_install_cmd does not gate on detect_claude_binary/detect_claude_dir "
-    "in v1.5.2 (no SystemExit on missing Claude). Restoration tracked under "
-    "#106 follow-up."
-)
-SKIP_TMP_CLEANUP = (
-    "_atomic_write_settings does not clean the tempfile on a json.dump "
-    "TypeError in v1.5.2 (the tempfile is left in place). Restoration of "
-    "tmp-cleanup-on-validation-failure tracked under #106 follow-up."
 )
 SKIP_SYSTEMD_IDEMPOTENT_BOOL = (
     "install_systemd_unit returns Path (always rewrites) in v1.5.2; "
@@ -219,6 +209,8 @@ def test_read_settings_missing(tmp_home):
 
 
 def test_read_settings_invalid_json(claude_dir):
+    """The inspect-only reader stays lenient; writers use
+    _load_settings_for_update (section 13) so this ``{}`` is never written back."""
     p = claude_dir / "settings.json"
     p.write_text("not json", encoding="utf-8")
     assert _read_settings() == {}
@@ -234,16 +226,27 @@ def test_atomic_write_settings_creates_file(claude_dir):
     assert leftover == []
 
 
-@pytest.mark.skip(reason=SKIP_TMP_CLEANUP)
-def test_atomic_write_settings_no_tmp_on_validation_failure(claude_dir):
-    """Spec: if json.dump raises TypeError mid-write, no .tmp file persists.
-    v1.5.2 production leaves the tempfile in place because os.replace never
-    runs. Restoration tracked under #106 follow-up."""
+def test_atomic_write_settings_no_tmp_on_validation_failure(claude_settings):
+    """A serialization failure leaves the existing bytes and removes the temp file."""
+    before = claude_settings.read_bytes()
     data = {"key": object()}
     with pytest.raises(TypeError):
         _atomic_write_settings(data)
-    leftover = [p for p in claude_dir.iterdir() if p.suffix == ".tmp"]
-    assert leftover == []
+    assert claude_settings.read_bytes() == before
+    assert list(claude_settings.parent.glob("*.tmp")) == []
+
+
+def test_atomic_write_settings_no_tmp_on_replace_failure(claude_settings, monkeypatch):
+    before = claude_settings.read_bytes()
+
+    def fail_replace(*args):
+        raise PermissionError("settings file is busy")
+
+    monkeypatch.setattr("tokenpak.cli.commands.install.os.replace", fail_replace)
+    with pytest.raises(PermissionError, match="settings file is busy"):
+        _atomic_write_settings({"theme": "dark"})
+    assert claude_settings.read_bytes() == before
+    assert list(claude_settings.parent.glob("*.tmp")) == []
 
 
 # ---------------------------------------------------------------------------
@@ -340,15 +343,45 @@ def test_smoke_fail_restores_backup(tmp_home, claude_settings):
 
 
 # ---------------------------------------------------------------------------
-# 8. idempotency / second-run — timestamped backups not implemented
+# 8. idempotency / second-run
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_BACKUP_TIMESTAMP)
-def test_idempotent_second_run(tmp_home, claude_settings):
-    """Spec: counts settings.json.bak.<ts> across two runs.
-    v1.5.2 _backup_settings creates `.json.bak` (no timestamp).
-    Restoration tracked under #106 follow-up."""
+@pytest.mark.parametrize("entrypoint", ["install", "integrate"])
+def test_idempotent_second_run(claude_settings, monkeypatch, entrypoint):
+    from tokenpak.cli.commands.integrate import _apply_claude_code, _find, _revert_integration
+
+    monkeypatch.setattr("tokenpak.cli.commands.install.time.time_ns", lambda: 123456789)
+
+    def run():
+        if entrypoint == "install":
+            run_install_cmd(_fake_args())
+        else:
+            assert _apply_claude_code("http://localhost:8766").ok
+
+    legacy = claude_settings.with_suffix(".json.bak")
+    legacy.write_bytes(b'{"theme": "dark"}\n')
+    integration = _find("claude-code")
+    assert integration is not None
+    assert integration.backup_locator() == legacy
+    original = claude_settings.read_bytes()
+    run()
+    first_run = claude_settings.read_bytes()
+    run()
+
+    backups = sorted(claude_settings.parent.glob("settings.json.bak.*"))
+    assert [backup.name for backup in backups] == [
+        "settings.json.bak.123456789",
+        "settings.json.bak.123456790",
+    ]
+    assert [backup.read_bytes() for backup in backups] == [original, first_run]
+    assert claude_settings.read_bytes() == first_run
+    claude_settings.write_bytes(b"{}")
+    restored = _revert_integration(integration)
+    assert restored.ok
+    assert restored.backup_path == str(backups[-1])
+    assert claude_settings.read_bytes() == first_run
+    assert legacy.read_bytes() == b'{"theme": "dark"}\n'
 
 
 # ---------------------------------------------------------------------------
@@ -362,10 +395,42 @@ def test_select_mode_explicit():
     assert select_mode("cron") == "cron"
 
 
-@pytest.mark.skip(reason=SKIP_MODE_VALIDATION)
-def test_select_mode_invalid():
-    """Spec: select_mode("invalid") raises ValueError.
-    v1.5.2 accepts any string. Restoration tracked under #106 follow-up."""
+@pytest.mark.parametrize("mode", ["invalid", "", "CLI", " cli "])
+def test_select_mode_invalid(mode):
+    with pytest.raises(ValueError, match="Invalid Claude Code mode") as excinfo:
+        select_mode(mode)
+    assert repr(mode) in str(excinfo.value)
+    assert all(valid in str(excinfo.value) for valid in MODE_PROFILE_MAP)
+
+
+@pytest.mark.parametrize("mode", MODE_PROFILE_MAP)
+def test_configure_settings_valid_modes(claude_settings, mode):
+    assert configure_settings(mode)["env"]["TOKENPAK_PROFILE"] == MODE_PROFILE_MAP[mode]
+
+
+@pytest.mark.parametrize("mode", ["invalid", ""])
+def test_invalid_mode_has_no_side_effects(claude_settings, no_openclaw, mode):
+    original = claude_settings.read_bytes()
+    with pytest.raises(ValueError, match="Invalid Claude Code mode"):
+        configure_settings(mode)
+    with pytest.raises(ValueError, match="Invalid Claude Code mode"):
+        run_install_cmd(_fake_args(mode=mode, systemd=True))
+    assert claude_settings.read_bytes() == original
+    assert list(claude_settings.parent.iterdir()) == [claude_settings]
+    assert not _systemd_unit_path().exists()
+    no_openclaw.assert_not_called()
+
+
+def test_select_mode_validates_auto_detection(monkeypatch):
+    monkeypatch.setattr(install_mod, "auto_detect_mode", lambda: "invalid")
+    with pytest.raises(ValueError, match="Invalid Claude Code mode"):
+        select_mode()
+
+
+def test_install_auto_detects_mode(claude_dir, monkeypatch, no_openclaw):
+    monkeypatch.setattr(install_mod, "auto_detect_mode", lambda: "ide")
+    run_install_cmd(_fake_args())
+    assert json.loads(_settings_path().read_text())["env"]["TOKENPAK_PROFILE"] == "safe"
 
 
 def test_auto_detect_mode_tmux(monkeypatch):
@@ -459,12 +524,161 @@ def test_restore_backup_none_is_noop(claude_dir):
 
 
 # ---------------------------------------------------------------------------
-# 12. no Claude Code → exit 1 — not enforced in v1.5.2
+# 12. no Claude Code → exit 1 before any writes
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason=SKIP_NO_CLAUDE_GUARD)
-def test_no_claude_code_exits(tmp_home):
-    """Spec: if neither binary nor ~/.claude/ exists, installer exits 1.
-    v1.5.2 run_install_cmd doesn't gate on these. Restoration tracked
-    under #106 follow-up."""
+def test_no_claude_code_exits(tmp_home, monkeypatch, no_openclaw, capsys):
+    monkeypatch.setattr(install_mod, "detect_claude_binary", lambda: None)
+    with pytest.raises(SystemExit) as excinfo:
+        run_install_cmd(_fake_args(mode="cli", systemd=True))
+    assert excinfo.value.code == 1
+    assert "Claude Code was not found" in capsys.readouterr().err
+    assert list(tmp_home.iterdir()) == []
+    no_openclaw.assert_not_called()
+
+
+def test_claude_directory_is_sufficient(claude_dir, monkeypatch, no_openclaw):
+    monkeypatch.setattr(install_mod, "detect_claude_binary", lambda: None)
+    run_install_cmd(_fake_args(mode="cli"))
+    assert _settings_path().is_file()
+
+
+def test_claude_file_is_not_a_directory(tmp_home, monkeypatch, no_openclaw):
+    marker = tmp_home / ".claude"
+    marker.write_text("not a directory")
+    monkeypatch.setattr(install_mod, "detect_claude_binary", lambda: None)
+    assert detect_claude_dir() is None
+    with pytest.raises(SystemExit) as excinfo:
+        run_install_cmd(_fake_args(mode="cli"))
+    assert excinfo.value.code == 1
+    assert marker.read_text() == "not a directory"
+    no_openclaw.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 13. unparseable settings.json — refused before any write, bytes intact
+#
+# The installer read settings through a helper that answers ``{}`` for a file
+# it cannot parse, the same as for a missing one, and wrote that dict back:
+# one stray comma in a hand-edited settings.json and the whole file was
+# replaced by two routing keys, with no backup.
+# ---------------------------------------------------------------------------
+
+# CRLF line endings, a comment and a trailing comma: what a hand edit on
+# Windows leaves behind. Compared byte-for-byte, never re-serialised.
+MALFORMED_SETTINGS = (
+    b'{\r\n  // hand-edited\r\n  "env": {"KEEP_ME": "yes",},\r\n'
+    b'  "permissions": {"allow": ["Bash(git status)"]}\r\n}\r\n'
+)
+
+
+def _json_error(raw: bytes) -> str:
+    """The parse error json itself reports for *raw* (stable across versions)."""
+    with pytest.raises(json.JSONDecodeError) as excinfo:
+        json.loads(raw)
+    return str(excinfo.value)
+
+
+@pytest.fixture()
+def malformed_settings(claude_dir):
+    f = claude_dir / "settings.json"
+    f.write_bytes(MALFORMED_SETTINGS)
+    return f
+
+
+@pytest.fixture()
+def no_openclaw(monkeypatch):
+    """Keep run_install_cmd off the OpenClaw detection path; report calls."""
+    stub = mock.MagicMock()
+    monkeypatch.setattr(install_mod, "_setup_openclaw_if_present", stub)
+    return stub
+
+
+def _assert_untouched(settings_file):
+    assert settings_file.read_bytes() == MALFORMED_SETTINGS
+    # No backup, no temp file, nothing else written next to it.
+    assert sorted(p.name for p in settings_file.parent.iterdir()) == ["settings.json"]
+
+
+def test_load_settings_for_update_missing_is_empty(tmp_home):
+    assert _load_settings_for_update() == {}
+
+
+def test_load_settings_for_update_names_file_and_parse_error(malformed_settings):
+    with pytest.raises(ClaudeSettingsError) as excinfo:
+        _load_settings_for_update()
+    assert excinfo.value.path == malformed_settings
+    message = str(excinfo.value)
+    assert str(malformed_settings) in message
+    assert _json_error(MALFORMED_SETTINGS) in message
+
+
+def test_load_settings_for_update_rejects_non_object(claude_dir):
+    p = claude_dir / "settings.json"
+    p.write_bytes(b'["not", "an", "object"]\n')
+    with pytest.raises(ClaudeSettingsError) as excinfo:
+        _load_settings_for_update()
+    assert str(p) in str(excinfo.value)
+    assert "JSON object" in str(excinfo.value)
+    assert p.read_bytes() == b'["not", "an", "object"]\n'
+
+
+def test_configure_settings_refuses_malformed_settings(malformed_settings):
+    with pytest.raises(ClaudeSettingsError) as excinfo:
+        configure_settings(mode="cli")
+    assert str(malformed_settings) in str(excinfo.value)
+    assert _json_error(MALFORMED_SETTINGS) in str(excinfo.value)
+    _assert_untouched(malformed_settings)
+
+
+def test_configure_settings_refuses_unreadable_settings(claude_dir):
+    """A settings.json we cannot read at all is not a missing one either."""
+    (claude_dir / "settings.json").mkdir()
+    with pytest.raises(ClaudeSettingsError):
+        configure_settings(mode="cli")
+    assert (claude_dir / "settings.json").is_dir()
+    assert sorted(p.name for p in claude_dir.iterdir()) == ["settings.json"]
+
+
+def test_run_install_cmd_refuses_malformed_settings(tmp_home, malformed_settings, no_openclaw):
+    """The failure comes first: no systemd unit, no OpenClaw setup, no write."""
+    args = _fake_args(systemd=True, mode="cli")
+    with pytest.raises(ClaudeSettingsError) as excinfo:
+        run_install_cmd(args)
+    assert str(malformed_settings) in str(excinfo.value)
+    _assert_untouched(malformed_settings)
+    assert not _systemd_unit_path().exists()
+    no_openclaw.assert_not_called()
+
+
+def test_setup_platform_does_not_report_configured_for_malformed_settings(
+    tmp_home, malformed_settings, no_openclaw
+):
+    """setup_platform returns status=configured whenever run_install_cmd
+    returns, so the refusal has to be an exception, not a return value."""
+    from tokenpak.sdk.registry import setup_platform
+
+    with pytest.raises(ClaudeSettingsError):
+        setup_platform("claude_cli")
+    _assert_untouched(malformed_settings)
+
+
+def test_run_install_cmd_still_creates_missing_settings(tmp_home, no_openclaw, monkeypatch):
+    """A binary on PATH is sufficient even without an existing directory."""
+    monkeypatch.setattr(install_mod, "detect_claude_binary", lambda: "/bin/claude")
+    run_install_cmd(_fake_args(mode="cli"))
+    data = json.loads(_settings_path().read_text())
+    assert data == {"env": {"ANTHROPIC_BASE_URL": PROXY_URL, "TOKENPAK_PROFILE": "balanced"}}
+    no_openclaw.assert_called_once_with(PROXY_URL)
+
+
+def test_configure_settings_reads_utf8_with_bom_as_valid(claude_dir):
+    """A valid file is not 'unparseable' because of its encoding: a UTF-8 BOM
+    (PowerShell's default) and non-ASCII values parse on every platform."""
+    p = claude_dir / "settings.json"
+    p.write_bytes(b"\xef\xbb\xbf" + '{"env": {"NOTE": "café"}}'.encode("utf-8"))
+    configure_settings(mode="cli")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    assert data["env"]["NOTE"] == "café"
+    assert data["env"]["ANTHROPIC_BASE_URL"] == PROXY_URL

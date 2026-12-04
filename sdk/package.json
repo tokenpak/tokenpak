@@ -37,16 +37,16 @@
     "url": "https://github.com/tokenpak/tokenpak/issues"
   },
   "dependencies": {
-    "axios": "^1.20.0"
+    "axios": "^1.21.1"
   },
   "overrides": {
     "follow-redirects": "1.16.2"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",
-    "@types/node": "^26.4.0",
-    "jest": "^30.5.0",
-    "ts-jest": "^29.4.12",
+    "@types/node": "^26.6.11",
+    "jest": "^30.5.2",
+    "ts-jest": "^29.4.15",
     "typescript": "^5.9.3"
   },
   "engines": {

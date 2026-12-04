@@ -10,7 +10,7 @@ Acceptance criteria coverage:
   ✅ Critical failure (port in use) = exit with clear error, never serve
   SHUTDOWN:
   ✅ Catch SIGTERM/SIGINT → graceful shutdown
-  ✅ Stop accepting new requests (_proxy_ready = False on signal)
+  ✅ Reject new proxied requests during shutdown
   ✅ Wait for in-flight requests (configurable TOKENPAK_SHUTDOWN_TIMEOUT)
   ✅ Persist usage stats (sync_to_vault called on shutdown)
   ✅ Exit 0 after drain
@@ -40,7 +40,7 @@ from tokenpak.proxy.bootstrap import SESSION
 # ---------------------------------------------------------------------------
 # Modular imports (migrated from proxy monolith)
 # ---------------------------------------------------------------------------
-from tokenpak.proxy.server import ForwardProxyHandler
+from tokenpak.proxy.server import ForwardProxyHandler, ProxyServer
 from tokenpak.proxy.startup import run_startup_checks
 
 # Compat shims — the old monolith exposed these as module-level globals.
@@ -48,37 +48,6 @@ from tokenpak.proxy.startup import run_startup_checks
 _proxy_ready: bool = False
 _shutdown_event = threading.Event()
 _active_request_count: int = 0
-
-# Grep-able skip reason (2026-05-08) for 3 lifecycle
-# tests that probe a legacy `/ready` endpoint. Investigation:
-#   1. The `live_proxy` fixture builds vanilla HTTPServer(addr,
-#      ForwardProxyHandler), which masks the deeper issue: it doesn't
-#      set `server.proxy_server` — the canonical attribute that
-#      `ProxyServer.start()` injects at tokenpak/proxy/server.py:2569.
-#      First-layer symptom: AttributeError in ForwardProxyHandler.do_GET.
-#   2. Even with the fixture corrected to set `server.proxy_server`,
-#      the tests still cannot pass: GET /ready returns 404. The
-#      production `do_GET` handles /health, /status, /metrics,
-#      /metrics/dashboard, /dashboard*, /degradation, /circuit-breakers,
-#      /stats, /stats/last, /stats/session, plus /tpk/v1/* via
-#      app_endpoints — but not /ready.
-#   3. Git history (`git log --all -p -G '== "/ready"|"/ready":|/ready"' --all`)
-#      shows /ready never existed as a handled endpoint in any
-#      production file. Only matches were in unrelated
-#      optimization-policy code and an archived proxy_v4 file deleted
-#      in the 2026-04-09 cleanup.
-# Conclusion: the 3 tests assert against an intended-but-never-built
-# contract. Adding /ready to production would be feature creep based
-# on speculative tests. Rewriting the tests to a new lifecycle API
-# would broaden this slice into API/test-contract redesign.
-# Cleanest scoped fix: permanent skip with documented reason. Lifecycle
-# readiness is canonically observable via ProxyServer.shutdown state +
-# the supported /health surface; the 3 covered scenarios remain
-# testable through that contract if/when a focused redesign happens.
-SKIP_READY_ENDPOINT = (
-    "/ready endpoint never existed in modular proxy; lifecycle readiness "
-    "is covered by ProxyServer shutdown state / supported health surfaces."
-)
 
 
 def _startup_preflight(port: int) -> None:
@@ -102,11 +71,12 @@ def _startup_preflight(port: int) -> None:
 
 def _get(path: str, port: int) -> Tuple[int, dict]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-    conn.request("GET", path)
-    r = conn.getresponse()
-    body = json.loads(r.read())
-    conn.close()
-    return r.status, body
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
 
 
 def _free_port() -> int:
@@ -127,7 +97,7 @@ def proxy_port():
 
 
 @pytest.fixture
-def live_proxy(proxy_port):
+def live_proxy():
     """Start a proxy server on a free port; mark ready; yield; stop."""
     # Python scope fix (2026-05-08). Without `global`,
     # `_proxy_ready = True` below shadows the module-level name with a
@@ -137,15 +107,22 @@ def live_proxy(proxy_port):
     # `_proxy_ready` or `_active_request_count`. `_shutdown_event` is
     # safe — only `.set()`/`.clear()` are called on it, not reassignment.
     global _proxy_ready
-    server = HTTPServer(("127.0.0.1", proxy_port), ForwardProxyHandler)
+    server = HTTPServer(("127.0.0.1", 0), ForwardProxyHandler)
+    port = server.server_address[1]
+    proxy = ProxyServer(host="127.0.0.1", port=port)
+    server.proxy_server = proxy
     _proxy_ready = True
     _shutdown_event.clear()
     t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     t.start()
-    time.sleep(0.05)
-    yield server, proxy_port
-    _proxy_ready = False
-    server.shutdown()
+    try:
+        yield server, port
+    finally:
+        _proxy_ready = False
+        server.shutdown()
+        server.server_close()
+        t.join()
+        proxy.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +142,7 @@ class TestStartup:
 
     def test_startup_preflight_exits_on_bound_port(self, proxy_port):
         """_startup_preflight should call sys.exit(1) if port is already listening."""
-        # Must listen (not just bind) so connect() detects it
+        # Exercise preflight against an active listener with address reuse enabled.
         blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         blocker.bind(("127.0.0.1", proxy_port))
@@ -207,15 +184,6 @@ class TestStartup:
         _, _ = live_proxy
         assert _proxy_ready is True
 
-    @pytest.mark.skip(reason=SKIP_READY_ENDPOINT)
-    @pytest.mark.needs_proxy
-    def test_ready_endpoint_200_after_start(self, live_proxy):
-        """GET /ready → 200 after startup."""
-        server, port = live_proxy
-        status, data = _get("/ready", port)
-        assert status == 200
-        assert data["ready"] is True
-
 
 # ---------------------------------------------------------------------------
 # Shutdown tests
@@ -225,40 +193,23 @@ class TestStartup:
 class TestShutdown:
     """Validate SIGTERM/SIGINT handling and in-flight drain."""
 
-    @pytest.mark.skip(reason=SKIP_READY_ENDPOINT)
-    @pytest.mark.needs_proxy
-    def test_shutdown_event_clears_ready_flag(self, live_proxy):
-        """Simulating shutdown: _proxy_ready → False, _shutdown_event set."""
-        # Python scope fix (see live_proxy fixture).
-        global _proxy_ready
-        server, port = live_proxy
-        # Simulate signal handler
-        _proxy_ready = False
-        _shutdown_event.set()
-        try:
-            status, data = _get("/ready", port)
-            assert status == 503
-            assert data["ready"] is False
-            assert data["status"] == "shutting_down"
-        finally:
-            _proxy_ready = True
-            _shutdown_event.clear()
+    def test_begin_sets_proxy_shutdown_state(self, live_proxy):
+        server, _ = live_proxy
+        shutdown = server.proxy_server.shutdown
+        assert shutdown.is_shutting_down is False
 
-    @pytest.mark.skip(reason=SKIP_READY_ENDPOINT)
-    @pytest.mark.needs_proxy
-    def test_ready_503_during_shutdown(self, live_proxy):
-        """GET /ready → 503 during shutdown."""
-        # Python scope fix (see live_proxy fixture).
-        global _proxy_ready
+        shutdown.begin()
+
+        assert shutdown.is_shutting_down is True
+
+    def test_proxied_get_returns_503_during_shutdown(self, live_proxy):
         server, port = live_proxy
-        _shutdown_event.set()
-        _proxy_ready = False
-        try:
-            status, _ = _get("/ready", port)
-            assert status == 503
-        finally:
-            _proxy_ready = True
-            _shutdown_event.clear()
+        server.proxy_server.shutdown.begin()
+
+        status, data = _get("http://example.invalid/", port)
+
+        assert status == 503
+        assert data["error"]["type"] == "service_unavailable"
 
     @pytest.mark.needs_proxy
     def test_active_request_counter_increments(self, live_proxy):
@@ -400,5 +351,4 @@ class TestFailureModes:
         finally:
             blocker.close()
         out = capsys.readouterr().out
-        # Should mention lsof or ss as a diagnostic command
-        assert "lsof" in out or "ss" in out or "stop" in out.lower()
+        assert "set TOKENPAK_PORT to a different port" in out
