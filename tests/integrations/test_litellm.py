@@ -132,12 +132,49 @@ def test_middleware_reports_actionable_validation_errors(entry_point, field, val
     assert calls == ([1] if field.startswith("tokenpak[") else [])
 
 
-def test_formatter_checks_estimated_and_explicit_token_total():
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(int(sys.float_info.max), 0), (sys.float_info.max, 0.5), (0.5, sys.float_info.max)],
+)
+def test_formatter_checks_estimated_and_explicit_token_total(first, second):
     from tokenpak.sdk.integrations.litellm.formatter import compile_pack
 
-    blocks = [_make_block(tokens=int(sys.float_info.max)), _make_block(tokens=0)]
+    blocks = [_make_block(tokens=first), _make_block(tokens=second)]
     with pytest.raises(ValueError, match=r"tokenpak\[1\]\.compressed_tokens.*add up"):
         compile_pack(blocks, compaction="none")
+
+
+@pytest.mark.filterwarnings("error:overflow encountered:RuntimeWarning")
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("entry_point", ["hook", "wrap"])
+@pytest.mark.parametrize("field", ["tokenpak_budget", "max_tokens", "budget"])
+@pytest.mark.parametrize("value", [80, 1.5, float("inf")])
+def test_numpy_middleware_budget(dtype, entry_point, field, value):
+    from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+
+    numpy = pytest.importorskip("numpy", minversion="2.0")
+    budget = getattr(numpy, dtype)(value)
+    blocks = [_make_block(tokens=getattr(numpy, dtype)(8.5))]
+    middleware = TokenPakMiddleware(budget=budget if field == "budget" else 50)
+    data = {"tokenpak": blocks}
+    if field == "budget":
+        data["tokenpak_budget"] = "0"
+    else:
+        data[field] = budget
+
+    def call_middleware():
+        if entry_point == "hook":
+            return middleware.pre_call_hook(None, None, data, "completion")
+        return middleware.wrap_kwargs(**data)
+
+    if value == 80:
+        result = call_middleware()
+        assert result["messages"][0]["content"].splitlines()[1] == "BUDGET: {max:80, used:8}"
+        if entry_point == "hook":
+            assert result["_tokenpak_meta"]["budget"] == 80
+    else:
+        with pytest.raises(ValueError, match=rf"Invalid field '{field}': expected "):
+            call_middleware()
 
 
 # ---------------------------------------------------------------------------
