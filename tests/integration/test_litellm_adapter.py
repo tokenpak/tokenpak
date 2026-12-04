@@ -10,6 +10,7 @@ Tests verify LiteLLM integration with TokenPak proxy works end-to-end:
 import asyncio
 import copy
 import json
+import math
 import os
 import socket
 import sys
@@ -203,12 +204,16 @@ class TestLiteLLMConcurrency:
 # /tokenpak request validation (ProxyHandler)
 # ---------------------------------------------------------------------------
 #
-# Requests go through ProxyHandler.handle() on a Starlette route, as the
-# LiteLLM integration docs mount it, and reach the real LiteLLM package.
-# LiteLLM's ``mock_response`` stands in for the provider and a spy counts
-# calls to ``litellm.acompletion``. In-process callers call handle() with a
-# dict. A second spy counts calls to the compile step. Sockets are refused
-# during each test.
+# HTTP requests go to a Starlette endpoint that awaits ProxyHandler.handle()
+# and wraps its result in a JSONResponse (see _post). This is not the mount
+# in docs/integrations/litellm.md, which passes handle itself as the route
+# endpoint: handle returns a dict or a LiteLLM response rather than a
+# Starlette response, so that mount fails on the base release too and is
+# outside these tests. Requests reach the real LiteLLM package. LiteLLM's
+# ``mock_response`` stands in for the provider and a spy counts calls to
+# ``litellm.acompletion``. In-process callers call handle() with a dict. A
+# second spy counts calls to the compile step. Sockets are refused during
+# each test.
 
 MOCK_REPLY = "synthetic mocked reply"
 SENTINEL = "synthetic-sentinel-value"
@@ -218,6 +223,9 @@ HANDLER_MODEL = "gpt-4o-mini"
 HANDLER_BUDGET = 1234
 HANDLER_COMPACTION = "none"
 DELETE = object()
+# The largest budget and block token total a request may give.
+LARGEST_FLOAT = sys.float_info.max
+LARGEST_INT = int(LARGEST_FLOAT)
 
 
 def _request(*overrides):
@@ -250,6 +258,17 @@ def _request(*overrides):
         else:
             target[last] = copy.deepcopy(value)
     return body
+
+
+def _blocks(*counts):
+    """Synthetic JSON blocks with these ``tokens`` (``DELETE`` leaves it out)."""
+    blocks = []
+    for index, count in enumerate(counts):
+        block = {"ref": f"docs/part-{index}", "content": f"Synthetic block {index}."}
+        if count is not DELETE:
+            block["tokens"] = count
+        blocks.append(block)
+    return blocks
 
 
 def _handler(**kwargs):
@@ -391,6 +410,11 @@ INVALID_FIELD_CASES = [
     _case("budget-false", "tokenpak_budget", ("tokenpak_budget", False)),
     _case("budget-fraction", "tokenpak_budget", ("tokenpak_budget", 4000.5)),
     _case("budget-small-fraction", "tokenpak_budget", ("tokenpak_budget", 0.5)),
+    # Above the largest float, which the compiler's float arithmetic needs.
+    _case("budget-too-large-for-float", "tokenpak_budget", ("tokenpak_budget", 10**400)),
+    _case("budget-above-largest", "tokenpak_budget", ("tokenpak_budget", LARGEST_INT + 1)),
+    _case("budget-too-large-text", "tokenpak_budget", ("tokenpak_budget", "1" + "0" * 400)),
+    _case("budget-too-large-spaced-text", "tokenpak_budget", ("tokenpak_budget", f" {10**309} ")),
     # tokenpak.policies.budget
     _case("policy-budget-text", "tokenpak.policies.budget", ("tokenpak.policies.budget", SENTINEL)),
     _case("policy-budget-nan", "tokenpak.policies.budget", ("tokenpak.policies.budget", NAN)),
@@ -402,6 +426,23 @@ INVALID_FIELD_CASES = [
         "policy-budget-fraction", "tokenpak.policies.budget", ("tokenpak.policies.budget", 8000.25)
     ),
     _case("policy-budget-list", "tokenpak.policies.budget", ("tokenpak.policies.budget", [8000])),
+    _case("policy-budget-empty-list", "tokenpak.policies.budget", ("tokenpak.policies.budget", [])),
+    _case(
+        "policy-budget-too-large-for-float",
+        "tokenpak.policies.budget",
+        ("tokenpak.policies.budget", 10**400),
+    ),
+    _case(
+        "policy-budget-too-large-text",
+        "tokenpak.policies.budget",
+        ("tokenpak.policies.budget", str(LARGEST_INT + 1)),
+    ),
+    _case(
+        "policy-budget-too-large-shadowed",
+        "tokenpak.policies.budget",
+        ("tokenpak_budget", 4000),
+        ("tokenpak.policies.budget", 10**400),
+    ),
     _case(
         "policy-budget-object",
         "tokenpak.policies.budget",
@@ -448,6 +489,13 @@ INVALID_FIELD_CASES = [
     _case("quality-nan", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", NAN)),
     _case("quality-infinity", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", INF)),
     _case("quality-list", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", [0.9])),
+    _case("quality-empty-list", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", [])),
+    _case("quality-object", "tokenpak.blocks[0].quality", ("tokenpak.blocks.0.quality", {"q": 1})),
+    _case(
+        "quality-too-large-for-float",
+        "tokenpak.blocks[0].quality",
+        ("tokenpak.blocks.0.quality", 10**400),
+    ),
     # block content
     _case("content-null", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", None)),
     _case("content-number", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", 5)),
@@ -455,6 +503,7 @@ INVALID_FIELD_CASES = [
     _case("content-true", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", True)),
     _case("content-false", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", False)),
     _case("content-list", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", [SENTINEL])),
+    _case("content-empty-list", "tokenpak.blocks[0].content", ("tokenpak.blocks.0.content", [])),
     _case(
         "content-object",
         "tokenpak.blocks[0].content",
@@ -470,6 +519,46 @@ INVALID_FIELD_CASES = [
     _case("tokens-negative", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", -1)),
     _case("tokens-true", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", True)),
     _case("tokens-object", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", {"n": 8})),
+    _case("tokens-empty-list", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", [])),
+    _case(
+        "tokens-too-large-for-float",
+        "tokenpak.blocks[0].tokens",
+        ("tokenpak.blocks.0.tokens", 10**400),
+    ),
+    # Converts to the largest float, but the whole number is above it.
+    _case(
+        "tokens-above-largest",
+        "tokenpak.blocks[0].tokens",
+        ("tokenpak.blocks.0.tokens", LARGEST_INT + 10**290),
+    ),
+    # The counts of all blocks add up past the largest float at block 1.
+    _case(
+        "tokens-total-whole",
+        "tokenpak.blocks[1].tokens",
+        ("tokenpak.blocks", _blocks(10**308, 10**308)),
+    ),
+    _case(
+        "tokens-total-float",
+        "tokenpak.blocks[1].tokens",
+        ("tokenpak.blocks", _blocks(1e308, 1e308)),
+    ),
+    _case(
+        "tokens-total-whole-then-fraction",
+        "tokenpak.blocks[1].tokens",
+        ("tokenpak_compaction", "none"),
+        ("tokenpak.blocks", _blocks(10**308, 10**308, 0.5)),
+    ),
+    # Blocks without a count add nothing, on either side of the total.
+    _case(
+        "tokens-total-around-missing",
+        "tokenpak.blocks[3].tokens",
+        ("tokenpak.blocks", _blocks(DELETE, 10**308, None, 10**308, DELETE)),
+    ),
+    _case(
+        "tokens-total-around-zero",
+        "tokenpak.blocks[2].tokens",
+        ("tokenpak.blocks", _blocks(0, 10**308, 10**308, 0)),
+    ),
     # messages collection
     _case("messages-number", "messages", ("messages", 5)),
     _case("messages-string", "messages", ("messages", SENTINEL)),
@@ -480,6 +569,7 @@ INVALID_FIELD_CASES = [
     _case("message-number", "messages[0]", ("messages.0", 5)),
     _case("message-null", "messages[0]", ("messages.0", None)),
     _case("message-list", "messages[0]", ("messages.0", ["user", SENTINEL])),
+    _case("message-empty-list", "messages[0]", ("messages.0", [])),
     _case("message-content-number", "messages[0].content", ("messages.0.content", 5)),
     _case("message-content-fraction", "messages[0].content", ("messages.0.content", 1.5)),
     _case("message-content-true", "messages[0].content", ("messages.0.content", True)),
@@ -491,12 +581,15 @@ INVALID_FIELD_CASES = [
     _case(
         "message-content-string-parts", "messages[0].content", ("messages.0.content", [SENTINEL])
     ),
+    _case("message-content-empty-list-part", "messages[0].content", ("messages.0.content", [[]])),
     _case(
         "second-message-content-number",
         "messages[1].content",
         ("messages", [{"role": "user", "content": "ok"}, {"role": "user", "content": 7}]),
     ),
     _case("message-role-number", "messages[0].role", ("messages.0.role", 5)),
+    _case("message-role-empty-list", "messages[0].role", ("messages.0.role", [])),
+    _case("message-role-object", "messages[0].role", ("messages.0.role", {"name": "user"})),
     # model
     _case("model-number", "model", ("model", 5)),
     _case("model-zero", "model", ("model", 0)),
@@ -504,6 +597,7 @@ INVALID_FIELD_CASES = [
     _case("model-true", "model", ("model", True)),
     _case("model-false", "model", ("model", False)),
     _case("model-list", "model", ("model", ["gpt-4"])),
+    _case("model-empty-list", "model", ("model", [])),
     _case("model-object", "model", ("model", {"name": SENTINEL})),
     # tokenpak
     _case("tokenpak-string", "tokenpak", ("tokenpak", SENTINEL)),
@@ -527,6 +621,8 @@ INVALID_FIELD_CASES = [
     _case("compaction-true", "tokenpak_compaction", ("tokenpak_compaction", True)),
     _case("compaction-false", "tokenpak_compaction", ("tokenpak_compaction", False)),
     _case("compaction-list", "tokenpak_compaction", ("tokenpak_compaction", ["balanced"])),
+    _case("compaction-empty-list", "tokenpak_compaction", ("tokenpak_compaction", [])),
+    _case("compaction-object", "tokenpak_compaction", ("tokenpak_compaction", {"mode": "none"})),
     _case(
         "policy-compaction-unknown",
         "tokenpak.policies.compaction",
@@ -546,6 +642,11 @@ INVALID_FIELD_CASES = [
         "policy-compaction-object",
         "tokenpak.policies.compaction",
         ("tokenpak.policies.compaction", {"mode": "balanced"}),
+    ),
+    _case(
+        "policy-compaction-empty-list",
+        "tokenpak.policies.compaction",
+        ("tokenpak.policies.compaction", []),
     ),
     _case(
         "policy-compaction-shadowed",
@@ -573,6 +674,26 @@ VALID_REQUEST_CASES = [
     _valid("budget-zero-text-sets-zero", {**DOCUMENTED, "budget": "0"}, ("tokenpak_budget", "0")),
     _valid("budget-null-falls-back", DOCUMENTED, ("tokenpak_budget", None)),
     _valid("budget-empty-text-falls-back", DOCUMENTED, ("tokenpak_budget", "")),
+    _valid(
+        "budget-largest-whole",
+        {**DOCUMENTED, "budget": LARGEST_INT},
+        ("tokenpak_budget", LARGEST_INT),
+    ),
+    _valid(
+        "budget-largest-text",
+        {**DOCUMENTED, "budget": str(LARGEST_INT)},
+        ("tokenpak_budget", str(LARGEST_INT)),
+    ),
+    _valid(
+        "budget-largest-float",
+        {**DOCUMENTED, "budget": LARGEST_FLOAT},
+        ("tokenpak_budget", LARGEST_FLOAT),
+    ),
+    _valid(
+        "policy-budget-largest-whole",
+        {**DOCUMENTED, "budget": LARGEST_INT},
+        ("tokenpak.policies.budget", LARGEST_INT),
+    ),
     _valid(
         "budget-overrides-policy",
         {**DOCUMENTED, "budget": 3000},
@@ -643,6 +764,25 @@ VALID_REQUEST_CASES = [
     _valid("tokens-null", DOCUMENTED, ("tokenpak.blocks.0.tokens", None)),
     _valid("tokens-zero", DOCUMENTED, ("tokenpak.blocks.0.tokens", 0)),
     _valid("tokens-fraction", DOCUMENTED, ("tokenpak.blocks.0.tokens", 2.5)),
+    _valid("tokens-largest-whole", DOCUMENTED, ("tokenpak.blocks.0.tokens", LARGEST_INT)),
+    _valid("tokens-largest-float", DOCUMENTED, ("tokenpak.blocks.0.tokens", LARGEST_FLOAT)),
+    _valid(
+        "tokens-total-at-largest-float",
+        DOCUMENTED,
+        ("tokenpak.blocks.0.tokens", LARGEST_FLOAT / 2),
+        ("tokenpak.blocks.1.tokens", LARGEST_FLOAT / 2),
+    ),
+    _valid(
+        "tokens-whole-total-at-largest-then-fraction",
+        {**DOCUMENTED, "compaction": "none"},
+        ("tokenpak_compaction", "none"),
+        ("tokenpak.blocks", _blocks(10**308, LARGEST_INT - 10**308, 0.5)),
+    ),
+    _valid(
+        "tokens-total-at-largest-around-missing",
+        DOCUMENTED,
+        ("tokenpak.blocks", _blocks(DELETE, 10**308, None, LARGEST_INT - 10**308, 0, DELETE)),
+    ),
     _valid("quality-missing", DOCUMENTED, ("tokenpak.blocks.0.quality", DELETE)),
     _valid("quality-int", DOCUMENTED, ("tokenpak.blocks.0.quality", 1)),
     _valid("quality-zero", DOCUMENTED, ("tokenpak.blocks.0.quality", 0)),
@@ -675,6 +815,11 @@ VALID_REQUEST_CASES = [
     _valid("messages-missing", DOCUMENTED, ("messages", DELETE)),
     _valid("messages-null", DOCUMENTED, ("messages", None)),
     _valid("messages-empty", DOCUMENTED, ("messages", [])),
+    # Unknown top-level keys are not read. These decode within the JSON
+    # decoder's limits: the most digits int() accepts by default, and a
+    # nesting depth well inside the depth limit of each supported Python.
+    _valid("unused-key-4300-digits", DOCUMENTED, ("unused", int("9" * 4300))),
+    _valid("unused-key-nested-200", DOCUMENTED, ("unused", json.loads("[" * 200 + "]" * 200))),
     _valid(
         "messages-content-parts",
         DOCUMENTED,
@@ -1061,6 +1206,255 @@ class TestBudgetCompatibility:
 
 
 # ---------------------------------------------------------------------------
+# JSON decoder limits
+# ---------------------------------------------------------------------------
+#
+# The standard decoder raises ValueError for an integer with more digits than
+# int() accepts (4300 by default) and RecursionError for arrays and objects
+# nested past its depth limit. Both get a 400 that names the field.
+
+RAW = "synthetic-raw-placeholder"
+TOO_MANY_DIGITS = "7" * 5000
+DEEP_LIST = "[" * 100_000 + "]" * 100_000
+DEEP_OBJECT = '{"a": ' * 100_000 + "1" + "}" * 100_000
+DIGITS_SHAPE = f"a number with at most {sys.get_int_max_str_digits()} digits."
+NESTING_SHAPE = "fewer nested arrays and objects; the JSON decoder stopped at its depth limit."
+
+
+def _raw_body(raw_value, *overrides, indent=None):
+    """A request as JSON text with ``RAW`` replaced by ``raw_value``."""
+    text = json.dumps(_request(*overrides), indent=indent)
+    assert text.count(f'"{RAW}"') == 1
+    return text.replace(f'"{RAW}"', raw_value)
+
+
+def _digits(case_id, field, *overrides, **options):
+    return pytest.param(_raw_body(TOO_MANY_DIGITS, *overrides, **options), field, id=case_id)
+
+
+def _nested(case_id, field, raw_value, *overrides):
+    return pytest.param(_raw_body(raw_value, *overrides), field, id=case_id)
+
+
+DIGIT_LIMIT_CASES = [
+    _digits("budget", "tokenpak_budget", ("tokenpak_budget", RAW)),
+    _digits("policy-budget", "tokenpak.policies.budget", ("tokenpak.policies.budget", RAW)),
+    _digits("tokens", "tokenpak.blocks[0].tokens", ("tokenpak.blocks.0.tokens", RAW)),
+    _digits("second-quality", "tokenpak.blocks[1].quality", ("tokenpak.blocks.1.quality", RAW)),
+    _digits("model", "model", ("model", RAW)),
+    _digits(
+        "content-part",
+        "messages[0].content[1].n",
+        ("messages.0.content", [{"type": "text", "text": "Hi."}, {"type": "x", "n": RAW}]),
+    ),
+    _digits("unused-key", "unused", ("unused", RAW)),
+    _digits("unused-list", "unused[2]", ("unused", [1, 2, RAW])),
+    _digits("indented", "tokenpak_budget", ("tokenpak_budget", RAW), indent=2),
+    pytest.param(
+        _raw_body("-" + TOO_MANY_DIGITS, ("tokenpak_budget", RAW)),
+        "tokenpak_budget",
+        id="negative",
+    ),
+    pytest.param(
+        _raw_body(TOO_MANY_DIGITS, ("tokenpak_budget", RAW)).replace(
+            '"tokenpak_budget"', '"\\u0074okenpak_budget"'
+        ),
+        "tokenpak_budget",
+        id="escaped-key",
+    ),
+    pytest.param(
+        _raw_body(TOO_MANY_DIGITS, ("tokenpak_budget", RAW)).encode("utf-16"),
+        "tokenpak_budget",
+        id="utf-16-body",
+    ),
+]
+
+NESTING_LIMIT_CASES = [
+    _nested("messages", "messages", DEEP_LIST, ("messages", RAW)),
+    _nested("blocks", "tokenpak", DEEP_LIST, ("tokenpak.blocks", RAW)),
+    _nested("objects", "tokenpak", DEEP_OBJECT, ("tokenpak.policies", RAW)),
+    _nested("unused-key", "unused", DEEP_LIST, ("unused", RAW)),
+    pytest.param(
+        '{"model": "gpt-4", "tokenpak": {"blocks": []}, "unused": ' + "[" * 100_000,
+        "unused",
+        id="unclosed",
+    ),
+]
+
+
+class TestDecoderLimits:
+    """Bodies past the JSON decoder's limits get a 400 naming the field."""
+
+    @pytest.mark.parametrize(("raw", "field"), DIGIT_LIMIT_CASES)
+    def test_too_many_digits_returns_400(self, provider_calls, compile_calls, raw, field):
+        status, payload = _post(_handler(), raw=raw)
+
+        assert status == 400, payload
+        assert payload == {
+            "error": {"status": 400, "message": f"Invalid field '{field}': expected {DIGITS_SHAPE}"}
+        }
+        assert compile_calls == []
+        assert provider_calls == []
+
+    @pytest.mark.parametrize(("raw", "field"), NESTING_LIMIT_CASES)
+    def test_deep_nesting_returns_400(self, provider_calls, compile_calls, raw, field):
+        status, payload = _post(_handler(), raw=raw)
+
+        assert status == 400, payload
+        assert payload == {
+            "error": {
+                "status": 400,
+                "message": f"Invalid field '{field}': expected {NESTING_SHAPE}",
+            }
+        }
+        assert compile_calls == []
+        assert provider_calls == []
+
+    @pytest.mark.parametrize(
+        ("raw", "message"),
+        [
+            pytest.param(
+                TOO_MANY_DIGITS, f"Invalid JSON: expected {DIGITS_SHAPE}", id="digits-body"
+            ),
+            pytest.param(
+                f"[{TOO_MANY_DIGITS}]", f"Invalid JSON: expected {DIGITS_SHAPE}", id="digits-list"
+            ),
+            pytest.param(
+                DEEP_LIST,
+                "Invalid JSON: arrays and objects are nested past the JSON decoder's depth"
+                " limit; send fewer nested levels.",
+                id="nested-body",
+            ),
+        ],
+    )
+    def test_body_that_is_not_an_object_gets_a_general_400(
+        self, provider_calls, compile_calls, raw, message
+    ):
+        status, payload = _post(_handler(), raw=raw)
+
+        assert status == 400, payload
+        assert payload == {"error": {"status": 400, "message": message}}
+        assert compile_calls == []
+        assert provider_calls == []
+
+    def test_message_does_not_echo_the_number(self, provider_calls):
+        status, payload = _post(_handler(), raw=_raw_body(TOO_MANY_DIGITS, ("unused", RAW)))
+
+        assert status == 400
+        assert "7777" not in payload["error"]["message"]
+
+
+# ---------------------------------------------------------------------------
+# Budget arithmetic near the largest float
+# ---------------------------------------------------------------------------
+#
+# A budget below the block total makes the compiler subtract the counts
+# already used from the budget and truncate the next block. These cases do
+# that with counts and budgets near the largest float, in each mode.
+
+LARGE_BUDGET = 10**308
+LARGE_CONTENT = " ".join(f"word{index:04d}" for index in range(100))
+
+
+def _large_pack(first_tokens):
+    return {
+        "version": "1.0",
+        "blocks": [
+            {"ref": "first", "content": "Synthetic lead block.", "tokens": first_tokens},
+            {"ref": "long", "content": LARGE_CONTENT, "tokens": 5 * 10**307},
+        ],
+    }
+
+
+class TestBudgetArithmeticNearLimits:
+    """Budgets and counts near the largest float compile and reach the provider."""
+
+    @pytest.mark.parametrize("compaction", ["aggressive", "balanced", "balanced-fallback", "none"])
+    @pytest.mark.parametrize(
+        ("budget_field", "budget"),
+        [
+            pytest.param("tokenpak_budget", LARGE_BUDGET, id="whole"),
+            pytest.param("tokenpak_budget", str(LARGE_BUDGET), id="text"),
+            pytest.param("tokenpak_budget", float(LARGE_BUDGET), id="float"),
+            pytest.param("tokenpak.policies.budget", LARGE_BUDGET, id="policy"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "first_tokens",
+        [pytest.param(9 * 10**307, id="whole-count"), pytest.param(9e307, id="float-count")],
+    )
+    def test_truncation_with_large_budget(
+        self,
+        monkeypatch,
+        provider_calls,
+        compile_calls,
+        compaction,
+        budget_field,
+        budget,
+        first_tokens,
+    ):
+        from tokenpak.compression import engines
+
+        mode = compaction.split("-")[0]
+        if compaction == "balanced-fallback":
+            monkeypatch.setattr(engines, "get_engine", _failing_engine)
+        targets = []
+        real_get_engine = engines.get_engine
+
+        class RecordingEngine:
+            def compact(self, text, hints):
+                targets.append(hints.target_tokens)
+                return real_get_engine("heuristic").compact(text, hints)
+
+        if compaction == "balanced":
+            monkeypatch.setattr(engines, "get_engine", lambda name: RecordingEngine())
+        pack = _large_pack(first_tokens)
+        pack["policies"] = {}
+        body = _request(("tokenpak", pack), ("tokenpak_compaction", mode), (budget_field, budget))
+        status, payload = _post(_handler(), body)
+
+        assert status == 200, payload
+        assert payload["tokenpak_stats"]["budget"] == budget
+        effective = int(budget)
+        assert [call["budget"] for call in compile_calls] == [effective]
+        system = provider_calls[0]["messages"][0]["content"]
+        assert system.splitlines()[1].startswith(f"BUDGET: {{max:{effective},")
+        long_block = _block_contents(system)["long"]
+        remaining = math.floor(effective - first_tokens)
+        if mode == "none":
+            assert long_block == LARGE_CONTENT
+        elif compaction == "balanced":
+            assert targets == [remaining]
+            assert type(targets[0]) is int
+        else:
+            # The budget left is far above the content, so it is kept whole.
+            mark = AGGRESSIVE_MARK if mode == "aggressive" else FALLBACK_MARK
+            assert long_block == LARGE_CONTENT + mark.rstrip()
+
+    def test_largest_budget_with_largest_total(self, provider_calls, compile_calls):
+        body = _request(
+            ("tokenpak_budget", LARGEST_INT),
+            ("tokenpak_compaction", "aggressive"),
+            ("tokenpak.blocks", _blocks(LARGEST_FLOAT / 2, DELETE, LARGEST_FLOAT / 2)),
+        )
+        status, payload = _post(_handler(), body)
+
+        assert status == 200, payload
+        assert [call["budget"] for call in compile_calls] == [LARGEST_INT]
+        system = provider_calls[0]["messages"][0]["content"]
+        assert system.splitlines()[2] == "BLOCKS: 3"
+
+    def test_in_process_budget_too_large_for_text(self, provider_calls, compile_calls):
+        # An in-process int may have more digits than the wire header can print.
+        result = _call_in_process(_handler(), _request(("tokenpak_budget", 10**5000)))
+
+        message = result["error"]["message"]
+        assert message.startswith("Invalid field 'tokenpak_budget': expected ")
+        assert compile_calls == []
+        assert provider_calls == []
+
+
+# ---------------------------------------------------------------------------
 # Pack shapes from in-process callers
 # ---------------------------------------------------------------------------
 
@@ -1099,10 +1493,20 @@ class _Registry:
 
 
 class _ListOnlyRegistry:
-    """A synthetic object that lists blocks under another method name."""
+    """A synthetic registry with ``list_blocks()``, as BlockRegistry has."""
 
     def list_blocks(self):
         return [_block()]
+
+
+class _BothMethodsRegistry:
+    """Has both methods; the pack reader uses ``all_blocks()``."""
+
+    def all_blocks(self):
+        return [_block("Synthetic all_blocks content.")]
+
+    def list_blocks(self):
+        raise AssertionError("list_blocks() is read only without a callable all_blocks()")
 
 
 def _pseudo_block():
@@ -1139,6 +1543,20 @@ IN_PROCESS_VALID_PACKS = [
     ),
     pytest.param(lambda: _Registry([]), [], id="empty-registry"),
     pytest.param(
+        lambda: _ListOnlyRegistry(), ["Synthetic block object content."], id="list-blocks-only"
+    ),
+    pytest.param(
+        lambda: SimpleNamespace(all_blocks=None, list_blocks=lambda: [_block()]),
+        ["Synthetic block object content."],
+        id="list-blocks-with-null-all-blocks",
+    ),
+    pytest.param(
+        lambda: _BothMethodsRegistry(),
+        ["Synthetic all_blocks content."],
+        id="all-blocks-preferred",
+    ),
+    pytest.param(lambda: SimpleNamespace(list_blocks=lambda: []), [], id="empty-list-blocks"),
+    pytest.param(
         lambda: {"blocks": [{"ref": "docs/intro", "content": "Synthetic JSON block."}]},
         ["Synthetic JSON block."],
         id="json-object",
@@ -1159,7 +1577,16 @@ IN_PROCESS_INVALID_PACKS = [
     ),
     pytest.param(lambda: (_block(),), "tokenpak", id="block-tuple"),
     pytest.param(lambda: object(), "tokenpak", id="plain-object"),
-    pytest.param(lambda: _ListOnlyRegistry(), "tokenpak", id="list-blocks-only"),
+    pytest.param(
+        lambda: SimpleNamespace(list_blocks=[_block()]), "tokenpak", id="list-blocks-not-callable"
+    ),
+    pytest.param(lambda: SimpleNamespace(list_blocks=[]), "tokenpak", id="list-blocks-empty-list"),
+    pytest.param(lambda: SimpleNamespace(list_blocks=None), "tokenpak", id="list-blocks-null"),
+    pytest.param(
+        lambda: SimpleNamespace(all_blocks=[], list_blocks=None),
+        "tokenpak",
+        id="neither-callable",
+    ),
     pytest.param(
         lambda: SimpleNamespace(all_blocks=[_block()]), "tokenpak", id="all-blocks-not-callable"
     ),
@@ -1230,6 +1657,119 @@ class TestInProcessPackShapes:
         assert in_process.choices[0].message.content == MOCK_REPLY
         assert [call["pack"] for call in compile_calls] == [[]]
         assert len(provider_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# A real BlockRegistry
+# ---------------------------------------------------------------------------
+#
+# tokenpak.core.registry.BlockRegistry lists its blocks with list_blocks().
+# The compiler, the handler and the middleware compile it the same way.
+
+REGISTRY_CONTENTS = ["Synthetic registry block A.", "Synthetic registry block B."]
+
+
+@pytest.fixture
+def registry(tmp_path):
+    from tokenpak.core.registry import BlockRegistry
+
+    store = BlockRegistry(str(tmp_path / "registry.db"))
+    for index, content in enumerate(REGISTRY_CONTENTS):
+        store.add_block(_block(content, path=f"docs/registry-{index}"))
+    yield store
+    store.close()
+
+
+class TestBlockRegistryPacks:
+    """A real BlockRegistry with blocks compiles through each entry point."""
+
+    def test_compile_pack_reads_list_blocks(self, registry):
+        from tokenpak.sdk.integrations.litellm import compile_pack
+
+        messages = compile_pack(registry, budget=HANDLER_BUDGET, compaction=HANDLER_COMPACTION)
+
+        system = messages[0]["content"]
+        assert system.splitlines()[2] == "BLOCKS: 2"
+        for content in REGISTRY_CONTENTS:
+            assert content in system
+
+    def test_handler_and_middleware_match_compile_pack(
+        self, registry, provider_calls, compile_calls
+    ):
+        from tokenpak.sdk.integrations.litellm import TokenPakMiddleware, compile_pack
+
+        expected = compile_pack(
+            registry,
+            budget=HANDLER_BUDGET,
+            compaction=HANDLER_COMPACTION,
+            existing_messages=[{"role": "user", "content": "Go."}],
+        )
+        result = _call_in_process(
+            _handler(),
+            {
+                "model": "gpt-4",
+                "tokenpak": registry,
+                "messages": [{"role": "user", "content": "Go."}],
+            },
+        )
+        # The middleware reads its budget from the call (its parser falls
+        # back to 8000, not to the middleware's own budget).
+        middleware = TokenPakMiddleware(compaction=HANDLER_COMPACTION)
+        options = {"tokenpak_budget": HANDLER_BUDGET, "tokenpak_compaction": HANDLER_COMPACTION}
+        wrapped = middleware.wrap_kwargs(
+            model="gpt-4",
+            tokenpak=registry,
+            messages=[{"role": "user", "content": "Go."}],
+            **options,
+        )
+        hooked = middleware.pre_call_hook(
+            None,
+            None,
+            {
+                "model": "gpt-4",
+                "tokenpak": registry,
+                "messages": [{"role": "user", "content": "Go."}],
+                **options,
+            },
+            "completion",
+        )
+
+        assert result.choices[0].message.content == MOCK_REPLY
+        assert [call["pack"] for call in compile_calls] == [registry]
+        assert len(provider_calls) == 1
+        assert provider_calls[0]["messages"] == expected
+        assert wrapped["messages"] == expected
+        assert hooked["messages"] == expected
+        for content in REGISTRY_CONTENTS:
+            assert content in expected[0]["content"]
+
+    def test_empty_registry_compiles_an_empty_pack(self, tmp_path, provider_calls):
+        from tokenpak.core.registry import BlockRegistry
+
+        store = BlockRegistry(str(tmp_path / "empty.db"))
+        try:
+            result = _call_in_process(_handler(), {"model": "gpt-4", "tokenpak": store})
+        finally:
+            store.close()
+
+        assert result.choices[0].message.content == MOCK_REPLY
+        assert provider_calls[0]["messages"][0]["content"].splitlines()[2] == "BLOCKS: 0"
+
+    def test_compile_pack_keeps_earlier_results_for_other_objects(self):
+        from tokenpak.sdk.integrations.litellm import compile_pack
+
+        # Neither method: an empty pack, as before.
+        assert compile_pack(object())[0]["content"].splitlines()[2] == "BLOCKS: 0"
+        # A non-callable all_blocks and no list_blocks still raises.
+        with pytest.raises(TypeError, match="Cannot compile TokenPak"):
+            compile_pack(SimpleNamespace(all_blocks=[_block()]))
+        # list_blocks() is read when all_blocks is not callable.
+        pack = SimpleNamespace(all_blocks=None, list_blocks=lambda: [_block()])
+        assert "Synthetic block object content." in compile_pack(pack)[0]["content"]
+        # A list_blocks() that fails is reported like a failing all_blocks().
+        failing = SimpleNamespace(list_blocks=lambda: 1 / 0)
+        with pytest.raises(TypeError, match="Cannot compile TokenPak"):
+            compile_pack(failing)
 
 
 # ---------------------------------------------------------------------------
