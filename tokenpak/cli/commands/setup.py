@@ -56,8 +56,15 @@ def configure_claude_code(
         env["OPENAI_BASE_URL"] = openai_proxy_url
 
     if settings != original:
-        _backup_settings(settings_path)
-        _atomic_write_settings(settings, settings_path)
+        # An empty snapshot keeps uninstall within this routing cycle.
+        record_missing = not settings_path.exists()
+        backup = _backup_settings(settings_path, record_missing=record_missing)
+        try:
+            _atomic_write_settings(settings, settings_path)
+        except BaseException:
+            if record_missing and backup is not None:
+                backup.unlink(missing_ok=True)
+            raise
     return settings
 
 
