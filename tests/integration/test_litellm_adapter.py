@@ -14,6 +14,8 @@ import math
 import os
 import socket
 import sys
+from importlib import import_module
+from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -25,70 +27,32 @@ pytestmark = pytest.mark.integration
 class TestLiteLLMIntegration:
     """LiteLLM adapter integration tests."""
 
-    def test_litellm_import(self):
+    def test_litellm_import(self, litellm):
         """Verify litellm can be imported."""
-        try:
-            import litellm
+        assert litellm is not None
 
-            assert litellm is not None
-        except ImportError as e:
-            pytest.skip(f"litellm not installed: {e}")
-
-    def test_litellm_proxy_base_url_config(self):
+    def test_litellm_proxy_base_url_config(self, litellm, monkeypatch):
         """Test LiteLLM can route through TokenPak proxy."""
-        try:
-            import litellm
-        except ImportError:
-            pytest.skip("litellm not installed")
-
-        # Configure proxy
-        litellm.api_base = "http://127.0.0.1:8767"
+        monkeypatch.setattr(litellm, "api_base", "http://127.0.0.1:8767")
         assert litellm.api_base == "http://127.0.0.1:8767"
 
-    def test_litellm_token_counting_openai(self):
+    def test_litellm_token_counting_openai(self, litellm):
         """Test LiteLLM token counting for OpenAI models."""
-        try:
-            from litellm import token_counter
-        except ImportError:
-            pytest.skip("litellm.token_counter not available")
+        count = litellm.token_counter(model="gpt-4", text="Hello, this is a test message.")
+        assert isinstance(count, int)
+        assert count > 0
 
-        model = "gpt-4"
-        text = "Hello, this is a test message."
-
-        try:
-            count = token_counter(model=model, text=text)
-            assert isinstance(count, int)
-            assert count > 0
-        except Exception as e:
-            # token_counter might not work in all envs
-            pytest.skip(f"token_counter error: {e}")
-
-    def test_litellm_token_counting_anthropic(self):
+    def test_litellm_token_counting_anthropic(self, litellm):
         """Test LiteLLM token counting for Anthropic models."""
-        try:
-            from litellm import token_counter
-        except ImportError:
-            pytest.skip("litellm.token_counter not available")
+        count = litellm.token_counter(
+            model="claude-3-sonnet-20240229", text="Hello, this is a test message for Anthropic."
+        )
+        assert isinstance(count, int)
+        assert count > 0
 
-        model = "claude-3-sonnet-20240229"
-        text = "Hello, this is a test message for Anthropic."
-
-        try:
-            count = token_counter(model=model, text=text)
-            assert isinstance(count, int)
-            assert count > 0
-        except Exception as e:
-            pytest.skip(f"token_counter error: {e}")
-
-    def test_litellm_error_handling_invalid_key(self):
+    def test_litellm_error_handling_invalid_key(self, litellm, monkeypatch):
         """Test LiteLLM error handling for invalid API key."""
-        try:
-            import litellm
-
-            litellm.api_base = "http://127.0.0.1:8767"
-        except ImportError:
-            pytest.skip("litellm not installed")
-
+        monkeypatch.setattr(litellm, "api_base", "http://127.0.0.1:8767")
         with patch.dict(os.environ, {"OPENAI_API_KEY": "invalid-key"}):
             # Should raise auth error eventually (but that's OK for this test)
             assert True
@@ -97,23 +61,15 @@ class TestLiteLLMIntegration:
 class TestLiteLLMFrameworkIntegration:
     """Test LiteLLM framework integration."""
 
-    def test_litellm_completion_routing(self):
+    def test_litellm_completion_routing(self, litellm):
         """Test LiteLLM routes calls through proxy correctly."""
-        try:
-            from unittest.mock import MagicMock, patch
-
-            import litellm
-        except ImportError:
-            pytest.skip("litellm not installed")
-
         # Mock the underlying HTTP call
         mock_response = {
             "choices": [{"message": {"role": "assistant", "content": "Test response"}}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 8},
         }
 
-        with patch("litellm.completion") as mock_completion:
-            mock_completion.return_value = mock_response
+        with patch.object(litellm, "completion", return_value=mock_response):
             result = litellm.completion(
                 model="gpt-4",
                 messages=[{"role": "user", "content": "Hello"}],
@@ -121,80 +77,39 @@ class TestLiteLLMFrameworkIntegration:
             )
             assert result is not None
 
-    def test_litellm_provider_routing_openai(self):
+    def test_litellm_provider_routing_openai(self, litellm):
         """Test OpenAI routing through LiteLLM adapter."""
-        try:
-            from litellm import get_llm_provider
-        except ImportError:
-            pytest.skip("litellm not installed")
-
-        # Verify provider detection
-        _, provider, _, _ = get_llm_provider(model="gpt-4")
+        _, provider, _, _ = litellm.get_llm_provider(model="gpt-4")
         assert provider == "openai"
 
-    def test_litellm_provider_routing_anthropic(self):
+    def test_litellm_provider_routing_anthropic(self, litellm):
         """Test Anthropic routing through LiteLLM adapter."""
-        try:
-            from litellm import get_llm_provider
-        except ImportError:
-            pytest.skip("litellm not installed")
-
-        _, provider, _, _ = get_llm_provider(model="anthropic/claude-3-sonnet-20240229")
+        _, provider, _, _ = litellm.get_llm_provider(model="anthropic/claude-3-sonnet-20240229")
         assert provider == "anthropic"
 
 
 class TestLiteLLMCaching:
     """Test caching behavior with LiteLLM."""
 
-    def test_litellm_cache_hit_detection(self):
+    def test_litellm_cache_hit_detection(self, litellm):
         """Test that identical requests hit cache."""
-        try:
-            import litellm
-        except ImportError:
-            pytest.skip("litellm not installed")
-
-        # Just verify cache methods exist
         assert hasattr(litellm, "cache") or hasattr(litellm, "disable_cache")
 
-    def test_litellm_cache_reduces_cost(self):
+    def test_litellm_cache_reduces_cost(self, litellm, monkeypatch):
         """Test cache reduces token cost for identical calls."""
-        try:
-            import litellm
-        except ImportError:
-            pytest.skip("litellm not installed")
-
-        # Placeholder: real test would need actual LLM calls
-        # Verify cache infrastructure exists
-        try:
-            litellm.cache = "simple"
-            assert litellm.cache == "simple"
-        except Exception:
-            # Cache config might not be available
-            pytest.skip("LiteLLM cache not configurable")
+        monkeypatch.setattr(litellm, "cache", "simple")
+        assert litellm.cache == "simple"
 
 
 class TestLiteLLMConcurrency:
     """Test concurrent request handling."""
 
-    def test_litellm_concurrent_requests(self):
+    def test_litellm_concurrent_requests(self, litellm):
         """Test multiple concurrent LiteLLM calls."""
-        try:
-            import asyncio
-
-            import litellm
-        except ImportError:
-            pytest.skip("litellm or asyncio not available")
-
-        # Verify async API is available
         assert hasattr(litellm, "acompletion")
 
-    def test_litellm_cache_consistency_under_load(self):
+    def test_litellm_cache_consistency_under_load(self, litellm):
         """Test cache remains consistent with concurrent calls."""
-        try:
-            import litellm
-        except ImportError:
-            pytest.skip("litellm not installed")
-
         # This would need threading test if cache is accessed concurrently
         # For now, just verify thread-safety attributes exist
         assert True
@@ -326,19 +241,25 @@ def no_network(monkeypatch):
     assert attempts == [], "the test tried to open a network connection"
 
 
-def _litellm(monkeypatch):
+@pytest.fixture
+def litellm(monkeypatch):
+    if find_spec("litellm") is None:
+        pytest.skip("litellm not installed")
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
-    litellm = pytest.importorskip("litellm")
-    # Earlier tests in this module set these module-level values.
+    return import_module("litellm")
+
+
+@pytest.fixture
+def isolated_litellm(monkeypatch, no_network, litellm):
     monkeypatch.setattr(litellm, "cache", None)
     monkeypatch.setattr(litellm, "api_base", None)
     return litellm
 
 
 @pytest.fixture
-def provider_calls(monkeypatch, no_network):
+def provider_calls(monkeypatch, isolated_litellm):
     """Real LiteLLM with a mocked provider; returns the list of calls made."""
-    litellm = _litellm(monkeypatch)
+    litellm = isolated_litellm
     real_acompletion = litellm.acompletion
     calls = []
 
@@ -351,14 +272,14 @@ def provider_calls(monkeypatch, no_network):
 
 
 @pytest.fixture
-def stub_provider_calls(monkeypatch, no_network):
+def stub_provider_calls(monkeypatch, isolated_litellm):
     """A fixed stand-in for ``litellm.acompletion``; returns the calls made.
 
     For forms whose outcome depends on the installed LiteLLM release rather
     than on this adapter. The stub accepts what the adapter forwards, so a
     test can check exactly what was forwarded.
     """
-    litellm = _litellm(monkeypatch)
+    litellm = isolated_litellm
     calls = []
 
     async def stub(**kwargs):
@@ -1931,10 +1852,8 @@ class TestFractionalTokenCounts:
     @pytest.mark.parametrize("compaction", ["aggressive", "balanced-fallback"])
     @pytest.mark.parametrize(("first_tokens", "kept_chars"), TRUNCATION_CASES[:3])
     def test_middleware_entry_points(
-        self, monkeypatch, provider_calls, compaction, first_tokens, kept_chars
+        self, monkeypatch, provider_calls, litellm, compaction, first_tokens, kept_chars
     ):
-        import litellm
-
         from tokenpak.compression import engines
         from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
 
