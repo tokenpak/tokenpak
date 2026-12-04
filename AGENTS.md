@@ -59,13 +59,13 @@ comm -23 "$D/merged.txt" "$D/range.txt" | while read -r c; do
     jq -r --arg c "$c" '.[] | select(.mergeCommit.oid == $c) | "#\(.number)\t\(.title)"' "$D/prs.json"
 done
 echo "== (4) candidate lines: pull request, line number (+ for the line after a candidate), text"
-jq -r --arg re "$RE" '.[] | .number as $n | ((.body // "") | split("\n")) as $l | range($l | length) as $i
+jq -r --arg re "$RE" '.[] | .number as $n | ((.body // "") | gsub("\r\n?"; "\n") | split("\n")) as $l | range($l | length) as $i
   | select($l[$i] | test($re; "i")) | ($l[$i + 1] // "") as $x
   | "#\($n)\tL\($i + 1)\t\($l[$i])"
     + (if ($x | test("^\\s*$")) or ($x | test($re; "i")) then "" else "\n#\($n)\tL\($i + 2)+\t\($x)" end)' \
   "$D/release.json"
 echo "== (5) pull requests with no Changelog: line"
-jq -r '.[] | select((.body // "") | split("\n") | any(startswith("Changelog:")) | not)
+jq -r '.[] | select((.body // "") | gsub("\r\n?"; "\n") | split("\n") | any(startswith("Changelog:")) | not)
   | "#\(.number)\t\(.title)"' "$D/release.json"
 echo "== (6) pull requests that edited CHANGELOG.md"
 git log --first-parent --format='%h %s' "$TAG..$MAIN" -- CHANGELOG.md
@@ -92,7 +92,7 @@ git log --format='%h %s' -i --grep='revert' --grep='back out' "$TAG..$MAIN"
    - a line whose pull request an entry under `## [Unreleased]` already links with a different section or text, so that only one is kept;
    - an entry under `## [Unreleased]` with no pull request link or under a heading that is not accepted. `git log -S'<words of the entry>' --format='%h %s' -- CHANGELOG.md` finds the pull request that added it.
 
-The commands find the release range, the pull requests outside it, release commits without a pull request, the candidate lines with their line numbers and the lines that follow them, the pull requests without a line, those that edited `CHANGELOG.md`, the changeset files and the commits that mention a revert. Classifying each candidate line, finding lines inside fenced code blocks and HTML comments (in `release.json`), and comparing entries with `## [Unreleased]` and with changeset files are done by hand. Delete the printed directory when the release pull request is ready, or when the commands stop after printing it.
+The commands find the release range, the pull requests outside it, release commits without a pull request, the candidate lines with their line numbers and the lines that follow them, the pull requests without a line, those that edited `CHANGELOG.md`, the changeset files and the commits that mention a revert. They read each of `\r\n`, `\r` and `\n` as a line break, as Markdown does, because many pull request descriptions end their lines with `\r\n`. Classifying each candidate line, finding lines inside fenced code blocks and HTML comments (in `release.json`), and comparing entries with `## [Unreleased]` and with changeset files are done by hand. Delete the printed directory when the release pull request is ready, or when the commands stop after printing it.
 
 ## How a fix is tested
 
