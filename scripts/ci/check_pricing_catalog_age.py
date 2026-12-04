@@ -14,6 +14,15 @@ WARNING_AGE_DAYS = PR_MAX_AGE_DAYS - 14
 
 def check_age(updated: date, today: date) -> int:
     age = (today - updated).days
+    if age < 0:
+        print(
+            f"Seed pricing catalog age: {age} days. PR freshness CI already fails because "
+            f"the update date ({updated.isoformat()}) is in the future. "
+            f"Correct _meta.updated in {CATALOG_PATH.as_posix()} to the actual update date.",
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         first_failure = f"on {(updated + timedelta(days=PR_MAX_AGE_DAYS + 1)).isoformat()}"
     except OverflowError:
@@ -23,9 +32,8 @@ def check_age(updated: date, today: date) -> int:
         f"Seed pricing catalog age: {age} days. "
         f"PR freshness CI first fails at age {PR_MAX_AGE_DAYS + 1} {first_failure}."
     )
-    if age < 0 or age >= WARNING_AGE_DAYS:
-        reason = "The update date is in the future." if age < 0 else "Refresh is due."
-        print(f"{message} {reason} Refresh {CATALOG_PATH.as_posix()}.", file=sys.stderr)
+    if age >= WARNING_AGE_DAYS:
+        print(f"{message} Refresh is due. Refresh {CATALOG_PATH.as_posix()}.", file=sys.stderr)
         return 1
     print(f"{message} Catalog to refresh: {CATALOG_PATH.as_posix()}.")
     return 0
