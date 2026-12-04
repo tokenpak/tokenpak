@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -25,10 +25,98 @@ def _seed_pricing(model: str) -> dict:
     raise AssertionError(f"missing seed pricing row for {model}")
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _catalog_age_days(updated: date, now: datetime) -> int:
+    """Return the catalog age in UTC calendar days.
+
+    ``_meta.updated`` is the UTC date of the refresh, so the age uses the UTC
+    date of ``now`` whatever zone ``now`` is expressed in.
+    """
+    if now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    return (now.astimezone(timezone.utc).date() - updated).days
+
+
 def test_seed_catalog_is_inside_ci_staleness_window():
     data = json.loads(SEED_CATALOG.read_text(encoding="utf-8"))
     updated = date.fromisoformat(data["_meta"]["updated"])
-    assert 0 <= (date.today() - updated).days <= _STALENESS_DAYS
+    now = _utc_now()
+    age_days = _catalog_age_days(updated, now)
+    assert 0 <= age_days <= _STALENESS_DAYS, (
+        f"_meta.updated ({updated}) is {age_days} UTC days old at {now.isoformat()}; "
+        f"the window is 0 to {_STALENESS_DAYS} days"
+    )
+
+
+_REFRESH_DAY = date(2026, 12, 4)
+_UTC_MIDNIGHT = datetime(2026, 12, 4, tzinfo=timezone.utc)
+_ONE_SECOND = timedelta(seconds=1)
+
+
+@pytest.mark.parametrize(
+    "zone",
+    [
+        timezone.utc,
+        timezone(timedelta(hours=-8)),  # America/Los_Angeles in December
+        timezone(timedelta(hours=-12)),
+        timezone(timedelta(hours=14)),
+    ],
+    ids=["utc", "utc-8", "utc-12", "utc+14"],
+)
+@pytest.mark.parametrize(
+    ("instant", "updated", "accepted"),
+    [
+        (_UTC_MIDNIGHT - _ONE_SECOND, _REFRESH_DAY, False),
+        (_UTC_MIDNIGHT, _REFRESH_DAY, True),
+        (_UTC_MIDNIGHT + _ONE_SECOND, _REFRESH_DAY, True),
+        (
+            _UTC_MIDNIGHT - _ONE_SECOND,
+            _REFRESH_DAY - timedelta(days=_STALENESS_DAYS + 1),
+            True,
+        ),
+        (_UTC_MIDNIGHT, _REFRESH_DAY - timedelta(days=_STALENESS_DAYS + 1), False),
+        (
+            _UTC_MIDNIGHT + _ONE_SECOND,
+            _REFRESH_DAY - timedelta(days=_STALENESS_DAYS + 1),
+            False,
+        ),
+    ],
+    ids=[
+        "future-before-midnight",
+        "fresh-at-midnight",
+        "fresh-after-midnight",
+        "oldest-before-midnight",
+        "stale-at-midnight",
+        "stale-after-midnight",
+    ],
+)
+def test_staleness_window_uses_utc_date_around_midnight(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    zone: timezone,
+    instant: datetime,
+    updated: date,
+    accepted: bool,
+):
+    catalog = tmp_path / "seed_catalog.json"
+    catalog.write_text(json.dumps({"_meta": {"updated": updated.isoformat()}}), encoding="utf-8")
+    monkeypatch.setitem(globals(), "SEED_CATALOG", catalog)
+    monkeypatch.setitem(globals(), "_utc_now", lambda: instant.astimezone(zone))
+
+    if accepted:
+        test_seed_catalog_is_inside_ci_staleness_window()
+    else:
+        with pytest.raises(AssertionError):
+            test_seed_catalog_is_inside_ci_staleness_window()
+
+
+def test_staleness_clock_is_utc_and_rejects_naive_times():
+    assert _utc_now().utcoffset() == timedelta(0)
+    with pytest.raises(ValueError):
+        _catalog_age_days(_REFRESH_DAY, _UTC_MIDNIGHT.replace(tzinfo=None))
 
 
 def test_seed_catalog_records_current_official_sources():
