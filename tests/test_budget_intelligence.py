@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from tokenpak._cli_core import main
 from tokenpak.cli.commands.budget import (
     _calc_burn_rate,
     _calc_depletion_eta,
@@ -27,6 +29,20 @@ def isolated_oss_home(tmp_path, monkeypatch):
         monkeypatch.setenv(key, str(tmp_path))
     for key in ("TOKENPAK_DB", "TOKENPAK_MONITOR_DB", "TOKENPAK_LICENSE_FILE"):
         monkeypatch.delenv(key, raising=False)
+
+
+def test_budget_intelligence_cli_raw(tmp_path, monkeypatch, capsys):
+    (tmp_path / "budget_config.yaml").write_text("monthly_limit_usd: 42\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["tokenpak", "budget", "intelligence", "--raw"])
+
+    main()
+
+    captured = capsys.readouterr()
+    assert not captured.err
+    result = json.loads(captured.out)
+    assert result["monthly_budget_usd"] == 42
+    assert result["spent_mtd_usd"] == 0
+    assert result["remaining_usd"] == 42
 
 
 # ---------------------------------------------------------------------------
