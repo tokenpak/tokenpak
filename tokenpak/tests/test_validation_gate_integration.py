@@ -115,8 +115,9 @@ def test_malformed_capsule_count_is_rejected(field, value):
         ({"tokens": "7"}, 7),
         ({"token_count": None, "tokens": 7}, 7),
         ({"token_count": 0, "tokens": 7}, 7),
-        ({"token_count": "0", "tokens": 7}, 7),
         ({"token_count": 0.0, "tokens": 7}, 7),
+        ({"token_count": Decimal(0), "tokens": 7}, 7),
+        ({"token_count": Fraction(0), "tokens": 7}, 7),
         ({"token_count": 6.0, "tokens": 7}, 6),
         ({"token_count": "6", "tokens": []}, 6),
     ],
@@ -126,6 +127,17 @@ def test_capsule_count_precedence(fields, expected):
     assert result.valid
     assert type(result.budget_used) is int
     assert result.budget_used == expected
+
+
+@pytest.mark.parametrize("primary", ["0", " 0 ", "+0", "-0"])
+@pytest.mark.parametrize("alias", [7, "bad"])
+def test_explicit_zero_text_capsule_count_ignores_alias(primary, alias):
+    result = ValidationGate(token_budget_cap=5).validate(
+        SimpleNamespace(token_count=primary, tokens=alias)
+    )
+    assert result.valid
+    assert type(result.budget_used) is int
+    assert result.budget_used == 0
 
 
 @pytest.mark.parametrize("value", [*_INVALID_INTEGERS, -1, "-1"])
