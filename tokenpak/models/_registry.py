@@ -2,7 +2,6 @@
 """Core model registry — single source of truth for model metadata.
 
 Thread-safe, hot-reloadable, zero heavy dependencies.
-Imports only: json, re, threading, pathlib, dataclasses, time, logging.
 Safe to import from proxy.py's fast path.
 """
 
@@ -13,6 +12,7 @@ import logging
 import re
 import threading
 from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from ._families import PROVIDER_PREFIXES, FamilyRule, get_sorted_families
@@ -30,6 +30,19 @@ _DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
 # 1M-input-token tier of the base model.
 _LONG_CONTEXT_SUFFIX = "[1m]"
 _LONG_CONTEXT_TOKENS = 1_000_000
+
+
+def _utc_today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def _is_lower_rate(candidate: float, current: float) -> bool:
+    # JSON can decode booleans and non-finite numbers as well as real tariffs.
+    return (
+        type(candidate) in (int, float)
+        and type(current) in (int, float)
+        and 0 <= candidate < current < float("inf")
+    )
 
 
 @dataclass(frozen=True)
@@ -51,6 +64,11 @@ class ModelInfo:
     # to their configured static threshold rather than inventing a value.
     max_input_tokens: int | None = None
     rate_bands: tuple[RateBand, ...] = ()
+    retired_on: date | None = None
+    price_status: str = "official"
+
+    def _is_active_on(self, day: date) -> bool:
+        return self.retired_on is None or self.retired_on > day
 
     def rate_band_for(self, context: PricingContext | None) -> RateBand | None:
         """Return the context-specific rate band, or ``None`` for scalar rates."""
@@ -113,6 +131,7 @@ class ModelRegistry:
         # Models
         models_raw = raw.get("models", {})
         for model_id, data in models_raw.items():
+            retired_on = data.get("retired_on")
             info = ModelInfo(
                 model_id=model_id,
                 provider=data.get("provider", "unknown"),
@@ -128,6 +147,8 @@ class ModelRegistry:
                 rate_bands=tuple(
                     RateBand.from_mapping(band) for band in data.get("pricing_bands", [])
                 ),
+                retired_on=date.fromisoformat(retired_on) if retired_on is not None else None,
+                price_status=data.get("price_status") or "official",
             )
             self._models[model_id] = info
             for alias in info.aliases:
@@ -342,6 +363,7 @@ class ModelRegistry:
         # Step down one tier — find the best model at exactly (tier - 1)
         # If nothing at that tier, try lower tiers
         best: ModelInfo | None = None
+        today = _utc_today()
         with self._lock:
             for search_tier in range(info.tier - 1, 0, -1):
                 for mid, candidate in self._models.items():
@@ -354,6 +376,13 @@ class ModelRegistry:
                     # Skip alias-style entries (e.g. "claude-opus" without version)
                     if not any(c.isdigit() for c in mid) and mid not in ("codex", "o3", "o1"):
                         continue
+                    if not candidate._is_active_on(today) or candidate.price_status == "estimate":
+                        continue
+                    if not (
+                        _is_lower_rate(candidate.input_per_mtok, info.input_per_mtok)
+                        and _is_lower_rate(candidate.output_per_mtok, info.output_per_mtok)
+                    ):
+                        continue
                     # Prefer models with higher input cost within the tier (more capable)
                     if best is None or candidate.input_per_mtok > best.input_per_mtok:
                         best = candidate
@@ -363,10 +392,7 @@ class ModelRegistry:
         if best is None:
             return None
 
-        if info.input_per_mtok > 0:
-            savings = 1.0 - (best.input_per_mtok / info.input_per_mtok)
-        else:
-            savings = 0.0
+        savings = 1.0 - (best.input_per_mtok / info.input_per_mtok)
         return (best.model_id, round(savings, 2))
 
     def get_all_tiers(self) -> dict[str, int]:

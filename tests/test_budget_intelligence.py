@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -13,7 +15,9 @@ from tokenpak.cli.commands.budget import (
     _calc_depletion_eta,
     _generate_suggestions,
     print_budget_intelligence,
+    run_budget_cmd,
 )
+from tokenpak.models import _registry
 
 
 @pytest.fixture(autouse=True)
@@ -236,3 +240,36 @@ def test_intelligence_json_output(capsys):
     }
     assert data["suggestions"] == ["test suggestion"]
     assert data["trend_7d_pct"] == 5.0
+
+
+@pytest.mark.parametrize("rejected_input", [8, 12], ids=["retired", "negative-savings"])
+def test_budget_intelligence_suggests_an_eligible_model(
+    tmp_path, monkeypatch, capsys, rejected_input
+):
+    models = {
+        "gpt-source-1": {"tier": 3, "input": 10, "output": 20},
+        "gpt-rejected-1": {"tier": 2, "input": rejected_input, "output": 18},
+        "gpt-eligible-1": {"tier": 2, "input": 5, "output": 10},
+    }
+    if rejected_input < 10:
+        models["gpt-rejected-1"]["retired_on"] = "2000-01-01"
+    for row in models.values():
+        row["provider"] = "openai"
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
+    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+    monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+
+    db = tmp_path / "monitor.db"
+    monkeypatch.setenv("TOKENPAK_DB", str(db))
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE requests (model TEXT, timestamp TEXT, estimated_cost REAL)")
+        conn.execute(
+            "INSERT INTO requests VALUES (?, ?, ?)", ("gpt-source-1", date.today().isoformat(), 7.0)
+        )
+    conn.close()
+
+    run_budget_cmd(SimpleNamespace(budget_cmd="intelligence", raw=True))
+    assert json.loads(capsys.readouterr().out)["suggestions"] == [
+        "Switch gpt-source-1 → gpt-eligible-1 on low-priority queries (-$0.50/day)"
+    ]
