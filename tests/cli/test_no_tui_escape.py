@@ -27,6 +27,13 @@ def _reset_no_tui_flag(monkeypatch):
     yield
 
 
+def test_cli_core_reexports_interactive_helpers():
+    assert (
+        _cli_core._no_tui is _interactive._no_tui
+        and _cli_core._interactive_menu_allowed is _interactive._interactive_menu_allowed
+    )
+
+
 # ---------------------------------------------------------------------------
 # --no-tui stripping happens in main()
 # ---------------------------------------------------------------------------
