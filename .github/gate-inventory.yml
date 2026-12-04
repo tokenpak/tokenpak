@@ -18,6 +18,7 @@ files:
   integration.yml: fb1ff5944d69d45aac181c9563fc5292eef6674832b3c297560a50ad2a491768
   javascript-dependency-audit.yml: a77f86e725ac888cb56a4b240db321dd0babbd4f9c27f3687832955b5e8ff1f3
   license-check.yml: 005e014738b9aaba93ac6621c352051eb2fe17f9eb927e2e2b4078a8a86a993e
+  pricing-catalog-age.yml: 04e3469b6c793743708d5836d903e3e64f4fd2f6eab93573162e913155fd200a
   public-baseline-scan.yml: 4e8cd3f24ebd2b7289053dcbb3250cf5365764eb5cc557893e0dc06a272d27e5
   public-layout-check.yml: 1423f30b12a78b46d7da8763f9a2f04052e95955754a94f3fc75fe151cabe965
   release-rehearsal.yml: 5aa6b91e1cfb19ee94d716af1431624a13bcb1e7687c1413378fa88f45045332
