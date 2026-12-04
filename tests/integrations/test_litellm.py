@@ -11,11 +11,134 @@ offline stand-in wherever litellm itself would be called.
 # fail collection instead of skipping the whole file.
 import builtins
 import sys
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
 
 import tokenpak.sdk.integrations.litellm  # noqa: F401
+
+
+@pytest.mark.parametrize("field", ["tokenpak_budget", "max_tokens"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        False,
+        [],
+        {},
+        object(),
+        -1,
+        1.5,
+        Fraction(2**60 + 1, 2**60),
+        float("nan"),
+        float("inf"),
+        10**400,
+        "1.0",
+    ],
+)
+def test_budget_conversion_rejects_malformed_values(field, value):
+    from tokenpak.sdk.integrations.litellm.parser import extract_budget_from_kwargs
+
+    with pytest.raises(ValueError, match=rf"Invalid field '{field}'"):
+        extract_budget_from_kwargs({field: value})
+
+
+@pytest.mark.parametrize(
+    ("explicit", "maximum", "effective"),
+    [
+        (None, 20, 20),
+        (0, 30, 30),
+        ("", None, 8000),
+        (0, "", 8000),
+        ("0", 20, 0),
+        (None, "0", 0),
+        (Fraction(2**53 + 1), 20, 2**53 + 1),
+    ],
+)
+def test_budget_conversion_preserves_supported_values(explicit, maximum, effective):
+    from tokenpak.sdk.integrations.litellm.parser import extract_budget_from_kwargs
+
+    assert (
+        extract_budget_from_kwargs({"tokenpak_budget": explicit, "max_tokens": maximum})
+        == effective
+    )
+
+
+@pytest.mark.parametrize("entry_point", ["hook", "wrap"])
+@pytest.mark.parametrize(
+    ("kwargs", "configured", "effective"),
+    [
+        ({}, 40, 8000),
+        ({"tokenpak_budget": 0, "max_tokens": None}, 0, 8000),
+        ({"tokenpak_budget": "0", "max_tokens": 20}, 40, 40),
+        ({"max_tokens": "0"}, 0, 0),
+        ({"max_tokens": 25}, 40, 25),
+        ({"tokenpak_budget": Fraction(2**53 + 1)}, 40, 2**53 + 1),
+    ],
+)
+def test_middleware_resolves_exact_budget(entry_point, kwargs, configured, effective):
+    from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+
+    middleware = TokenPakMiddleware(budget=configured)
+    data = {"tokenpak": [_make_block()], **kwargs}
+    if entry_point == "hook":
+        result = middleware.pre_call_hook(None, None, data, "completion")
+        assert result["_tokenpak_meta"]["budget"] == effective
+    else:
+        result = middleware.wrap_kwargs(**data)
+    assert (
+        result["messages"][0]["content"].splitlines()[1].startswith(f"BUDGET: {{max:{effective},")
+    )
+
+
+@pytest.mark.parametrize("entry_point", ["hook", "wrap"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("budget", None),
+        ("budget", False),
+        ("budget", 10**400),
+        ("tokenpak_budget", Fraction(2**60 + 1, 2**60)),
+        ("max_tokens", float("nan")),
+        ("tokenpak[0].compressed_tokens", -1),
+        ("tokenpak[0].compressed_tokens", []),
+    ],
+)
+def test_middleware_reports_actionable_validation_errors(entry_point, field, value):
+    from tokenpak.sdk.integrations.litellm import TokenPakMiddleware
+
+    block = _make_block()
+    calls = []
+
+    def read():
+        calls.append(1)
+        yield block
+
+    data = {"tokenpak": SimpleNamespace(list_blocks=read)}
+    middleware = TokenPakMiddleware(budget=value if field == "budget" else 40)
+    if field.startswith("tokenpak["):
+        block.compressed_tokens = value
+    elif field == "budget":
+        data["tokenpak_budget"] = "0"
+    else:
+        data[field] = value
+
+    with pytest.raises(ValueError) as caught:
+        if entry_point == "hook":
+            middleware.pre_call_hook(None, None, data, "completion")
+        else:
+            middleware.wrap_kwargs(**data)
+    assert f"Invalid field '{field}'" in str(caught.value)
+    assert calls == ([1] if field.startswith("tokenpak[") else [])
+
+
+def test_formatter_checks_estimated_and_explicit_token_total():
+    from tokenpak.sdk.integrations.litellm.formatter import compile_pack
+
+    blocks = [_make_block(tokens=int(sys.float_info.max)), _make_block(tokens=0)]
+    with pytest.raises(ValueError, match=r"tokenpak\[1\]\.compressed_tokens.*add up"):
+        compile_pack(blocks, compaction="none")
+
 
 # ---------------------------------------------------------------------------
 # Helpers

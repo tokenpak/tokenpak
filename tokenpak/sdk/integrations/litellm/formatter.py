@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import sys
+from collections.abc import Mapping
 from numbers import Real
 from typing import Any, Dict, List, Optional
 
@@ -41,6 +42,10 @@ class _InvalidField(ValueError):
         self.field = field
         self.expected = expected
         super().__init__(f"Invalid field '{field}': expected {expected}.")
+
+
+class _InvalidRegistry(_InvalidField, TypeError):
+    """A registry cannot be read as a pack."""
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -113,6 +118,74 @@ def _whole_tokens(tokens: Any) -> int:
     return math.floor(tokens)
 
 
+def _read_object_blocks(blocks: List[Any], *, raw_pack: bool = False) -> List[Dict[str, Any]]:
+    """Read every block before compaction can skip any of them.
+
+    Legacy block-like objects may expose content instead of compressed_content.
+    Missing, null or zero compressed_tokens asks for a token estimate.
+    Object blocks accept UTF-8 text, finite real quality scores, and finite
+    non-negative real token counts whose total fits in a float. The file type
+    is free-form text. A missing, null or empty slice ID requests generation.
+    Raw packs retain their separate wire-format validation and fallback rules.
+    """
+    result = []
+    total = 0
+    for index, block in enumerate(blocks):
+        field = f"tokenpak[{index}]"
+        if not (hasattr(block, "compressed_content") or hasattr(block, "content")):
+            raise _InvalidField(field, "a Block object with compressed_content or content")
+        compressed = getattr(block, "compressed_content", None)
+        if compressed is not None and not isinstance(compressed, str):
+            raise _InvalidField(f"{field}.compressed_content", "a string or null")
+        content = getattr(block, "content", "")
+        if not isinstance(content, str):
+            raise _InvalidField(f"{field}.content", "a string")
+        raw = compressed or content
+
+        tokens = getattr(block, "compressed_tokens", None)
+        if not raw_pack and tokens is not None and not (_is_finite_number(tokens) and tokens >= 0):
+            raise _InvalidField(f"{field}.compressed_tokens", _TOKENS_SHAPE)
+        tokens = tokens or _estimate_tokens(raw)
+
+        quality = getattr(block, "quality_score", 1.0)
+        ref = getattr(block, "path", "unknown")
+        file_type = getattr(block, "file_type", "text")
+        slice_id = getattr(block, "slice_id", None)
+        if slice_id is None:
+            slice_id = ""
+        if not raw_pack:
+            total += tokens
+            if total > _MAX_TOKEN_COUNT:
+                raise _InvalidField(f"{field}.compressed_tokens", _TOKEN_TOTAL_SHAPE)
+            if not _is_finite_number(quality):
+                raise _InvalidField(f"{field}.quality_score", "a finite number such as 0.9")
+            raw_field = "compressed_content" if compressed else "content"
+            for name, value in (
+                ("path", ref),
+                ("file_type", file_type),
+                ("slice_id", slice_id),
+                (raw_field, raw),
+            ):
+                if not isinstance(value, str):
+                    raise _InvalidField(f"{field}.{name}", "a string")
+                try:
+                    value.encode("utf-8")
+                except UnicodeEncodeError:
+                    raise _InvalidField(f"{field}.{name}", "a UTF-8 encodable string") from None
+
+        result.append(
+            {
+                "ref": ref,
+                "type": file_type,
+                "quality": quality,
+                "tokens": tokens,
+                "content": raw,
+                "slice_id": slice_id,
+            }
+        )
+    return result
+
+
 def blocks_to_messages(
     blocks: List[Any],
     budget: int = 8000,
@@ -132,6 +205,15 @@ def blocks_to_messages(
         A ``messages`` list with the compiled TokenPak as the first
         ``system`` message, followed by ``existing_messages``.
     """
+    return _wire_to_messages(_read_object_blocks(blocks), budget, compaction, existing_messages)
+
+
+def _wire_to_messages(
+    blocks: List[Dict[str, Any]],
+    budget: int,
+    compaction: str,
+    existing_messages: Optional[List[Dict]],
+) -> List[Dict[str, str]]:
     from tokenpak.compression.wire import pack as wire_pack
 
     # Apply compaction if requested and content exceeds budget
@@ -139,8 +221,8 @@ def blocks_to_messages(
     total_tokens = 0
 
     for block in blocks:
-        raw = getattr(block, "compressed_content", None) or getattr(block, "content", "")
-        tokens = getattr(block, "compressed_tokens", None) or _estimate_tokens(raw)  # type: ignore[arg-type]  # raw may be Any | None from the getattr fallback above; _estimate_tokens expects str
+        raw = block["content"]
+        tokens = block["tokens"]
 
         if compaction != "none" and total_tokens + tokens > budget:
             if compaction == "aggressive":
@@ -162,7 +244,7 @@ def blocks_to_messages(
                     hints = CompactionHints(
                         target_tokens=_whole_tokens(remaining), aggressive=False
                     )
-                    raw = engine.compact(raw, hints)  # type: ignore[arg-type]  # raw may be Any | None from the getattr fallback above; compact() expects str
+                    raw = engine.compact(raw, hints)
                     tokens = _estimate_tokens(raw)
                 except Exception:
                     # Fallback: plain truncate
@@ -172,16 +254,7 @@ def blocks_to_messages(
                     raw = (raw or "")[: _whole_tokens(remaining) * 4] + "\n…"
                     tokens = _estimate_tokens(raw)
 
-        wire_blocks.append(
-            {
-                "ref": getattr(block, "path", "unknown"),
-                "type": getattr(block, "file_type", "text"),
-                "quality": getattr(block, "quality_score", 1.0),
-                "tokens": tokens,
-                "content": raw,
-                "slice_id": getattr(block, "slice_id", ""),
-            }
-        )
+        wire_blocks.append({**block, "tokens": tokens, "content": raw})
         total_tokens += tokens
 
     system_content = wire_pack(wire_blocks, budget)
@@ -207,8 +280,9 @@ def compile_pack(
     Accepts:
     - ``tokenpak.core.registry.BlockRegistry`` instance, or another object
       with an ``all_blocks()`` or ``list_blocks()`` method. ``all_blocks()``
-      is read when it is callable, otherwise ``list_blocks()``. An object
-      with neither compiles as an empty pack.
+      is read when it is callable, otherwise ``list_blocks()``. The reader
+      returns an iterable of block objects, which may be empty. An object
+      with neither method compiles as an empty pack.
     - ``list`` of ``tokenpak.registry.Block`` objects
     - Raw ``dict`` in the form ``{"version": "1.0", "blocks": [...]}``
 
@@ -218,15 +292,22 @@ def compile_pack(
     if isinstance(pack, list):
         blocks = pack
     elif isinstance(pack, dict):
-        # Raw wire-format dict — reconstruct minimal block objects
-        blocks = _dict_to_blocks(pack)
+        blocks = _read_object_blocks(_dict_to_blocks(pack), raw_pack=True)
+        return _wire_to_messages(blocks, budget, compaction, existing_messages)
     else:
         # Assume BlockRegistry — iterate its blocks
         try:
             read_blocks = _registry_reader(pack)
-            blocks = list(read_blocks()) if read_blocks is not None else []
+            entries = read_blocks() if read_blocks is not None else []
+            if isinstance(entries, (str, bytes, bytearray, Mapping)):
+                raise TypeError("Expected a collection of block objects")
+            blocks = list(entries)
         except Exception as exc:
-            raise TypeError(f"Cannot compile TokenPak from {type(pack).__name__}: {exc}") from exc
+            raise _InvalidRegistry(
+                "tokenpak",
+                "a registry whose all_blocks() or list_blocks() returns iterable blocks "
+                "(Cannot compile TokenPak from this registry)",
+            ) from exc
 
     return blocks_to_messages(
         blocks,
