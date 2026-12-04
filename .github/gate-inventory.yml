@@ -15,7 +15,7 @@ files:
   forbidden-impl-vocab-check.yml: 058ce920d2d4014da311f24ee3cb6402b46e20d7a48e0773cf6b5a347b6e70cc
   gate-inventory-check.yml: d228cec1c1fc7dddf5e6992e81509fe89a0b11397bf246e5d2ac4200b6330ca6
   identity-language-check.yml: c9d49a997619b707344431e099221b18fd18144de8bb69115ca1422d978757d1
-  integration.yml: b4bc89d7486b05fc23ef4ff525f33276c863a90a28daefb6e032d865945ab8ee
+  integration.yml: 5d6c71154a19d371b39edc4b39ba4318fffcdcc8d1a3aee0bd0a533ffe899e85
   javascript-dependency-audit.yml: 84250cf97a6cbab07f8e5712cd1a8e5b334e97ed558089c21e7b09bcc8a063b3
   license-check.yml: 005e014738b9aaba93ac6621c352051eb2fe17f9eb927e2e2b4078a8a86a993e
   public-baseline-scan.yml: 4e8cd3f24ebd2b7289053dcbb3250cf5365764eb5cc557893e0dc06a272d27e5
