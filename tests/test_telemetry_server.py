@@ -16,6 +16,7 @@ Covers:
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 
 import pytest
 
@@ -28,6 +29,7 @@ pytest.importorskip(
 
 from fastapi.testclient import TestClient
 
+from tokenpak.companion.capsules import CapsuleBuilder
 from tokenpak.telemetry.server import create_app, parse_filter
 from tokenpak.telemetry.storage import TelemetryDB
 
@@ -582,6 +584,42 @@ class TestAlertSettings:
 
 
 class TestCapsuleEndpoint:
+    @pytest.mark.parametrize(
+        ("count", "status"),
+        [
+            (119999, 200),
+            (120000, 200),
+            (120001, 422),
+            *(
+                (bad, 422)
+                for bad in (False, 1.5, float("nan"), float("inf"), -1, "", [], {}, object())
+            ),
+        ],
+    )
+    def test_capsule_builder_usage_is_validated(self, monkeypatch, count, status):
+        @dataclass
+        class BuiltCapsule:
+            token_count: object
+            created_at: str = "2026-01-01T00:00:00"
+
+        monkeypatch.setattr(
+            CapsuleBuilder, "build", lambda self, **kwargs: BuiltCapsule(count), raising=False
+        )
+        response = _make_client().post("/v1/capsule", json={"budget_tokens": 120000})
+        assert response.status_code == status, response.text
+        if status == 200:
+            assert response.json()["capsule"]["token_count"] == count
+        else:
+            detail = response.json()["detail"]
+            assert detail["error"] == "capsule_validation_failed"
+            assert detail["budget_limit"] == 120000
+            if count == 120001:
+                assert detail["budget_used"] == count
+                assert detail["errors"] == ["token budget exceeded: 120001 > 120000"]
+            else:
+                assert detail["budget_used"] == 0
+                assert detail["errors"] == ["token_count must be a nonnegative integer"]
+
     def test_capsule_minimal_body(self):
         client = _make_client()
         r = client.post("/v1/capsule", json={"budget_tokens": 100})
