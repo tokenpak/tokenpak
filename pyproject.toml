@@ -154,7 +154,7 @@ dev = [
     "black>=24.0.0",
     # Formatter output is a release gate; pin it so a tool release cannot turn
     # an unchanged checkout red or silently rewrite the baseline.
-    "ruff==0.17.1",
+    "ruff==0.17.6",
     # Artifact metadata validation is a release gate. Keep Twine in the
     # candidate lock so validation lanes can provision it with hashes and run
     # `twine check` offline against the exact wheel and sdist under review.
@@ -163,7 +163,7 @@ dev = [
     # candidate lock so offline validation does not depend on an unrecorded
     # host package or a network-enabled PEP 517 build environment.
     "build==1.6.1",
-    "setuptools==84.1.0",
+    "setuptools==84.2.1",
     # Architecture-contract gate (.importlinter) and its contract tests
     # under tests/lint/test_import_contracts.py.
     "import-linter>=2.0",
@@ -202,6 +202,8 @@ serve = [
     "starlette>=0.36.0",
     "pydantic>=2.0.0",
     "fastapi>=0.100.0",
+    # FastAPI telemetry is incompatible with the OpenTelemetry API 1.46 logs changes.
+    "opentelemetry-api<1.46",
     # Dashboard HTML rendering and settings forms are imported when the
     # dashboard app is created, so both packages are part of the serve
     # runtime rather than development-only test dependencies.
@@ -215,6 +217,7 @@ serve = [
 telemetry = [
     "pydantic>=2.0.0",
     "fastapi>=0.100.0",
+    "opentelemetry-api<1.46",
     "flask>=3.0.0",
     "jinja2>=3.1.0",
     "python-multipart>=0.0.9",
