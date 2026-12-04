@@ -729,7 +729,7 @@ def test_setup_after_kept_loopback_edit(
 
 
 @pytest.mark.parametrize("hard", [False, True])
-@pytest.mark.parametrize("edit", [None, LATER_GATEWAY, DEFAULT_PROXY])
+@pytest.mark.parametrize("edit", [None, LATER_GATEWAY, CUSTOM_PROXY.upper(), DEFAULT_PROXY])
 def test_custom_setup_uninstall_roundtrip(settings_path, no_pip, capsys, edit, hard):
     original = {"env": {**PRIOR, "ANTHROPIC_BASE_URL": PRIOR_GATEWAY}, "theme": "dark"}
     install._atomic_write_settings(original)
@@ -841,16 +841,69 @@ def test_unusable_record_keeps_legacy_custom_setup(settings_path, capsys, record
         "http://x.invalid/a\x01b",
         "http://x.invalid/a\x7fb",
         "ftp://proxy.invalid",
+        "https://route.invalid/a%zz",
+        "https://route.invalid/?q=%0",
+        "https://route.invalid/#%",
+        "https://u%xx@route.invalid/",
+        "https://route%.invalid/",
+        r"https://bad\host.invalid/v1",
+        "https://[::1]junk:9443",
+        "https://[::gg]:9443",
+        "https://[:::1]:9443",
+        "https://[v1.]:9443",
+        "https://[v1.%41]:9443",
+        "https://[fe80::1%25eth0]:9443",
+        "https://::1:9443",
+        "https://a@b@route.invalid/",
+        "https://user[info]@route.invalid/",
+        "https://:9443/",
+        "https://route.invalid:65536/",
+        "https://route.invalid:100000/",
+        "https://route.invalid:+9443/",
+        "https://route.invalid:９４４３/",
+        "https://route.invalid/<raw>",
+        "https://route.invalid/?q=[raw]",
+        "https://route.invalid/#one#two",
+        "https://route.invalid/café",
+        "https://route.invalid/\u212a",
     ],
 )
-@pytest.mark.parametrize("in_backup", [False, True])
-def test_malformed_url_record_cannot_claim_equal_value(settings_path, capsys, value, in_backup):
+@pytest.mark.parametrize("source", ["setup", "live", "backup"])
+def test_malformed_url_record_cannot_claim_equal_value(settings_path, capsys, value, source):
+    if source == "setup":
+        setup.configure_claude_code(proxy_url=value)
+        assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": value}}
+        assert _repeat_uninstall(capsys) == "noop"
+        assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": value}}
+        return
     env = {"ANTHROPIC_BASE_URL": value, RECORD: value}
     install._atomic_write_settings({"env": env})
-    if in_backup:
+    if source == "backup":
         setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
     plan, step = _plan_then_uninstall(settings_path, capsys)
     assert step["outcome"] == "done"
-    assert plan["detail"] == ("" if in_backup else KEPT)
+    assert plan["detail"] == ("" if source == "backup" else KEPT)
     assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": value}}
     assert _repeat_uninstall(capsys) == "noop"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "HtTpS://pr%6Fxy.invalid:/",
+        "https://user%40site:pass%3A@[2001:db8::1]:65535/v1",
+        "http://[::ffff:192.0.2.1]:00080/",
+        "https://[vF.a:~!$:]/",
+        "https://xn--bcher-kva.invalid:0//v1:@!$&'()*+,;=%5B?q=%3C/%ff?x#%23/?",
+        "http://route.invalid/?#",
+        " https://route.invalid:09443/a ",
+    ],
+)
+def test_valid_custom_setup_url_with_uri_components(settings_path, capsys, value):
+    setup.configure_claude_code(proxy_url=value)
+    assert install._load_settings_for_update() == {
+        "env": {"ANTHROPIC_BASE_URL": value, RECORD: value}
+    }
+    plan, step = _plan_then_uninstall(settings_path, capsys)
+    _assert_reported(plan, step, settings_path, kept=False)
+    assert install._load_settings_for_update() == {"env": {}}
