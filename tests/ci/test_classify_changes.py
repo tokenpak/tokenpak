@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from scripts.ci.classify_changes import (
+    CATEGORY_NAMES,
     JOB_NAMES,
     ChangedPath,
     categories_for_path,
@@ -263,3 +266,82 @@ def test_cli_git_error_fails_visible_and_conservative(tmp_path, monkeypatch) -> 
     assert summary["classifier_ok"] is False
     assert summary["reasons"] == ["classifier_error"]
     assert all(summary["selections"].values())
+
+
+@pytest.mark.parametrize(
+    ("paths", "categories", "unmatched", "reasons"),
+    [
+        pytest.param(["AGENTS.md"], {"docs_claims"}, [], [], id="root-guidance"),
+        pytest.param(
+            ["AGENTS.md", "docs/usage.md"], {"docs_claims"}, [], [], id="guidance-and-docs"
+        ),
+        pytest.param(
+            ["misc/AGENTS.md"],
+            {"unknown"},
+            ["misc/AGENTS.md"],
+            ["unclassified_path", "unknown"],
+            id="nested-guidance",
+        ),
+        pytest.param(
+            ["AGENTS.md", "assets/product.bin"],
+            {"docs_claims", "unknown"},
+            ["assets/product.bin"],
+            ["unclassified_path", "unknown"],
+            id="guidance-and-unknown",
+        ),
+        pytest.param(
+            ["AGENTS.md", "sdk/src/index.ts"],
+            {"docs_claims", "javascript_sdk"},
+            [],
+            ["multi_surface"],
+            id="guidance-and-sdk",
+        ),
+    ],
+)
+def test_cli_selects_jobs_for_guidance_changes(tmp_path, paths, categories, unmatched, reasons):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / "README.md").write_text("baseline\n", encoding="utf-8")
+    base = _commit(repo, "baseline")
+    for path in paths:
+        changed_file = repo / path
+        changed_file.parent.mkdir(parents=True, exist_ok=True)
+        changed_file.write_text(f"change {path}\n", encoding="utf-8")
+    head = _commit(repo, "change")
+    output = tmp_path / "selection.json"
+    github_output = tmp_path / "github-output.txt"
+    classifier = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "classify_changes.py"
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(classifier),
+            "--base",
+            base,
+            "--head",
+            head,
+            "--output-json",
+            str(output),
+            "--github-output",
+            str(github_output),
+        ],
+        cwd=repo,
+        check=True,
+    )
+
+    summary = json.loads(output.read_text(encoding="utf-8"))
+    outputs = dict(line.split("=", 1) for line in github_output.read_text().splitlines())
+    full_conservative = bool(reasons)
+    expected_jobs = {name: full_conservative or name == "docs_claims" for name in JOB_NAMES}
+    assert summary["classifier_ok"] is True
+    assert summary["categories"] == {name: name in categories for name in CATEGORY_NAMES}
+    assert summary["unmatched_paths"] == unmatched
+    assert summary["reasons"] == reasons
+    assert summary["signals"]["full_conservative"] is full_conservative
+    assert summary["selections"] == expected_jobs
+    assert outputs["classifier_ok"] == "true"
+    assert outputs["full_conservative"] == str(full_conservative).lower()
+    assert {key: value for key, value in outputs.items() if key.startswith("run_")} == {
+        f"run_{name}": str(selected).lower() for name, selected in expected_jobs.items()
+    }
