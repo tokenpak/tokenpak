@@ -11,11 +11,41 @@ import pytest
 
 from tokenpak.models import get_rates, translate_model
 from tokenpak.models._families import get_sorted_families
-from tokenpak.telemetry.cost import SEED_PRICING
+from tokenpak.models._registry import ModelRegistry
+from tokenpak.telemetry.cost import CURRENT_EFFECTIVE_DATE, SEED_PRICING, CostEngine
 from tokenpak.telemetry.pricing import _STALENESS_DAYS, PricingCatalog
 
 ROOT = Path(__file__).resolve().parents[1]
 SEED_CATALOG = ROOT / "tokenpak" / "models" / "data" / "seed_catalog.json"
+
+
+def test_sqlite_seed_pricing_matches_every_catalog_id_and_alias(tmp_path):
+    registry = ModelRegistry()
+    engine = CostEngine(str(tmp_path / "catalog-pricing.db"))
+    mismatches = {}
+    for model in registry.all_models():
+        for name in (model.model_id, *model.aliases):
+            info = registry.resolve(name)
+            read = info.cache_read_per_mtok
+            write = info.cache_write_per_mtok
+            expected = (
+                info.input_per_mtok / 1_000_000,
+                info.output_per_mtok / 1_000_000,
+                (info.input_per_mtok if read is None else read) / 1_000_000,
+                (info.input_per_mtok if write is None else write) / 1_000_000,
+            )
+            price = engine.get_pricing(name, CURRENT_EFFECTIVE_DATE)
+            actual = (
+                price.input_per_token,
+                price.output_per_token,
+                price.cache_read_per_token,
+                price.cache_write_per_token,
+            )
+            if actual != pytest.approx(expected, rel=1e-12, abs=0):
+                mismatches[name] = {"ledger": actual, "catalog": expected}
+
+    assert registry.all_models()
+    assert not mismatches, mismatches
 
 
 def _seed_pricing(model: str) -> dict:
