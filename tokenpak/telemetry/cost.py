@@ -207,15 +207,15 @@ SEED_PRICING: List[dict[str, PricingSeedValue]] = [
     {
         "provider": "openai",
         "model": "gpt-5.6-sol",
-        "input_rate": 4.00,
-        "output_rate": 20.00,
+        "input_rate": 5.00,
+        "output_rate": 30.00,
         "source": "official",
     },
     {
         "provider": "openai",
         "model": "gpt-5.6",
-        "input_rate": 4.00,
-        "output_rate": 20.00,
+        "input_rate": 5.00,
+        "output_rate": 30.00,
         "source": "official",
     },
     {
@@ -383,7 +383,7 @@ SEED_PRICING: List[dict[str, PricingSeedValue]] = [
     },
 ]
 
-CURRENT_PRICING_VERSION = "2026.09"
+CURRENT_PRICING_VERSION = "2026.12"
 
 
 @lru_cache(maxsize=1)
@@ -406,7 +406,7 @@ def _bundled_workload_prices() -> dict[str, dict[str, object]]:
     return result
 
 
-CURRENT_EFFECTIVE_DATE = "2026-09-04"
+CURRENT_EFFECTIVE_DATE = "2026-12-04"
 
 
 class PricingRefreshError(RuntimeError):
