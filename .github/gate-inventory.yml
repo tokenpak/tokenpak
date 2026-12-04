@@ -9,7 +9,7 @@
 #   public/main:  license-check (ruleset 18198213); force-push+deletion blocked (ruleset 18449162)
 files:
   bandit-scan.yml: 8e018f67ce5b995d831f1e4811c67ca16f4a6f1fec15b618dbe3848683762a77
-  benchmarks.yml: 96c09fe0c207249655fb3f9909ffbe21fc17f628721ff60d1ad80266834af0cb
+  benchmarks.yml: aab0f076cd0c2cad6e6354e2391d625833daf744dd4deb0dc50c20a92fd2ba38
   ci.yml: 6c25defb3ef56b685e7fb072b72dd4e575a8d07534a15ce869a165f39b12cd65
   determinism.yml: e7b53688a5f4397b63709c9291b0c90ead9a99b8188c82eb157639fecd5b4d97
   forbidden-impl-vocab-check.yml: fd6989bf7bece08a471183c99934593422ad648082f52b24681ec0fb5d701da7
