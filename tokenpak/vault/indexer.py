@@ -40,7 +40,7 @@ INGEST_ENTRIES_DIR = Path.home() / "vault" / ".tokenpak" / "entries"
 
 from tokenpak.compression.extraction import EntityExtractor
 from tokenpak.compression.processors import get_processor
-from tokenpak.telemetry.tokens import count_tokens
+from tokenpak.core.tokens import count_tokens
 from tokenpak.vault._atomic import _atomic_write
 from tokenpak.vault.ingest.schema_converter import convert_document
 from tokenpak.vault.walker import detect_file_type, walk_directory
