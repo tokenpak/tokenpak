@@ -914,6 +914,25 @@ def test_invalid_context_windows_stay_unknown(
         )
 
 
+def test_invalid_context_window_decides_where_a_valid_one_would(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    windows = {
+        # An exact key with a provider prefix decides before the key without it.
+        "openai/gpt-tested-1": None,
+        "gpt-tested-1": 64000,
+        # A dated name's undated key decides before a longer key that prefixes it.
+        "gpt-eligible-1": "200000",
+        "gpt-eligible-1-2025": 32000,
+    }
+    payload = {"context_windows": windows, "models": _catalog_models()}
+    registry, *_ = _readers(tmp_path, monkeypatch, payload)
+    assert registry.get_max_context("openai/gpt-tested-1") is None
+    assert registry.get_max_context("anthropic/gpt-tested-1") == 64000
+    assert registry.get_max_context("gpt-eligible-1-20250101") is None
+    assert registry.get_max_context("gpt-eligible-1-2025-x") == 32000
+
+
 def test_valid_context_window_bounds_are_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

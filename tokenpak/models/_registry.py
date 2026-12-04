@@ -362,8 +362,6 @@ class ModelRegistry:
             suffix = model.split("/", 1)[1]
             if suffix in windows:
                 return windows[suffix]
-            if suffix in invalid:
-                return None
             model = suffix
 
         # 3. Strip trailing 8-digit date suffix and retry.
