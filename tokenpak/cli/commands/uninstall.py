@@ -122,14 +122,21 @@ class Receipt:
 # ---------------------------------------------------------------------------
 
 
+def _is_default_claude_endpoint(value: Any) -> bool:
+    """Recognize supported spellings of the default Claude route."""
+    from . import setup
+
+    return setup._is_http_url(value) and same_endpoint(value, _DEFAULT_CLAUDE_PROXY_URL)
+
+
 def _owns_base_url(env: "dict[str, Any]") -> bool:
     """Whether TokenPak set ``ANTHROPIC_BASE_URL`` in this one settings entry.
 
     Only the entry's own evidence counts, never another snapshot's record or
     the uninstalling process's ``TOKENPAK_PROXY_URL``. An HTTP(S) URL record
     from setup, install or integrate decides on its own. Custom URLs require
-    an exact match. Without a usable record, only the default loopback
-    endpoint in any supported spelling counts. An older setup may have
+    an exact match. Without a usable record, only a well-formed default
+    loopback endpoint in any supported spelling counts. An older setup may have
     written a custom URL, so uninstall keeps it when ownership is unknown.
     A retained loopback edit keeps its record for later uninstall runs.
     """
@@ -141,7 +148,7 @@ def _owns_base_url(env: "dict[str, Any]") -> bool:
     recorded = env.get(install._INSTALLED_BASE_URL_KEY)
     if setup._is_http_url(recorded) and not same_endpoint(recorded, _DEFAULT_CLAUDE_PROXY_URL):
         return url == recorded
-    return same_endpoint(url, _DEFAULT_CLAUDE_PROXY_URL)
+    return _is_default_claude_endpoint(url)
 
 
 def _routing_keys(env: Any) -> list[str]:
@@ -264,7 +271,7 @@ def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], st
         endpoint, source = env.get("ANTHROPIC_BASE_URL", _DELETE), env
     # A loopback default that is not TokenPak's always has a valid URL record in
     # its entry that names another URL (see ``_owns_base_url``).
-    keep_record = same_endpoint(endpoint, _DEFAULT_CLAUDE_PROXY_URL)
+    keep_record = _is_default_claude_endpoint(endpoint)
     if keep_record:
         targets[install._INSTALLED_BASE_URL_KEY] = source[install._INSTALLED_BASE_URL_KEY]
     changes = {key: value for key, value in targets.items() if key not in env or value != env[key]}

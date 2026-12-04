@@ -907,3 +907,54 @@ def test_valid_custom_setup_url_with_uri_components(settings_path, capsys, value
     plan, step = _plan_then_uninstall(settings_path, capsys)
     _assert_reported(plan, step, settings_path, kept=False)
     assert install._load_settings_for_update() == {"env": {}}
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        pytest.param(MISSING, id="absent"),
+        pytest.param("not-a-url", id="unusable"),
+        pytest.param(CUSTOM_PROXY, id="valid-mismatch"),
+    ],
+)
+@pytest.mark.parametrize("source", ["live", "backup"])
+@pytest.mark.parametrize(
+    ("endpoint", "valid"),
+    [
+        pytest.param("http://local\thost:8766", False, id="tab-in-host"),
+        pytest.param("http://127.0.0.1:87\n66", False, id="newline-in-port"),
+        pytest.param("http://localhost:8766/\r/", False, id="carriage-return-in-path"),
+        pytest.param("\x00http://localhost:8766", False, id="leading-nul"),
+        pytest.param(DEFAULT_PROXY, True, id="canonical"),
+        pytest.param(" HTTP://LOCALHOST:8766// ", True, id="supported-alias"),
+    ],
+)
+def test_uninstall_validates_default_loopback_fallback(
+    settings_path, capsys, endpoint, valid, source, record
+):
+    env = {"ANTHROPIC_BASE_URL": endpoint, "USER_SETTING": "keep"}
+    if record is not MISSING:
+        env[RECORD] = record
+    install._atomic_write_settings({"env": env})
+    if source == "backup":
+        setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
+    snapshots = {path: path.read_bytes() for path in settings_path.parent.glob("*.bak.*")}
+
+    plan, step = _plan_then_uninstall(settings_path, capsys)
+    expected = {"USER_SETTING": "keep"}
+    if not valid or record == CUSTOM_PROXY:
+        expected["ANTHROPIC_BASE_URL"] = endpoint
+    if valid and record == CUSTOM_PROXY:
+        expected[RECORD] = record
+
+    assert plan["outcome"] == "skip"
+    expected_outcome = "done"
+    if source == "live" and (
+        (valid and record == CUSTOM_PROXY) or (not valid and record is MISSING)
+    ):
+        expected_outcome = "noop"
+    assert step["outcome"] == expected_outcome
+    assert install._load_settings_for_update() == {"env": expected}
+    assert _repeat_uninstall(capsys) == "noop"
+    assert install._load_settings_for_update() == {"env": expected}
+    assert {path: path.read_bytes() for path in settings_path.parent.glob("*.bak.*")} == snapshots
