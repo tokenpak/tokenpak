@@ -32,7 +32,6 @@ import sqlite3
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from functools import lru_cache
 from math import isfinite
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, cast
@@ -82,8 +81,7 @@ except (ImportError, AttributeError):
     }
 
 # ---------------------------------------------------------------------------
-# Current pricing rates (USD per 1M input/output tokens)
-# Source: official provider pricing pages, fetched 2026-09-04
+# Seed pricing uses USD per 1M tokens.
 # ---------------------------------------------------------------------------
 PricingSeedValue = str | float
 
@@ -96,260 +94,21 @@ PROVENANCE_FALLBACK = "FALLBACK"
 SEED_PRICING_UNIT_BASIS = UNIT_BASIS_USD_PER_1M
 
 
-SEED_PRICING: List[dict[str, PricingSeedValue]] = [
-    # Anthropic
-    {
-        "provider": "anthropic",
-        "model": "claude-fable-5-1",
-        "input_rate": 10.00,
-        "output_rate": 50.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-fable-5",
-        "input_rate": 10.00,
-        "output_rate": 50.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-mythos-5-1",
-        "input_rate": 10.00,
-        "output_rate": 50.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-mythos-5",
-        "input_rate": 10.00,
-        "output_rate": 50.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-opus-5",
-        "input_rate": 5.00,
-        "output_rate": 25.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-opus-4-8",
-        "input_rate": 5.00,
-        "output_rate": 25.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-opus-4-7",
-        "input_rate": 5.00,
-        "output_rate": 25.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-opus-4-6",
-        "input_rate": 5.00,
-        "output_rate": 25.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-opus-4-5",
-        "input_rate": 5.00,
-        "output_rate": 25.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-sonnet-5",
-        "input_rate": 2.00,
-        "output_rate": 10.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-sonnet-4-6",
-        "input_rate": 3.00,
-        "output_rate": 15.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-sonnet-4-5",
-        "input_rate": 3.00,
-        "output_rate": 15.00,
-        "source": "official",
-    },
+def _bundled_models_by_name() -> dict[str, dict[str, Any]]:
+    """Load bundled canonical models and exact aliases for versioned SQLite rows."""
+    path = Path(__file__).parents[1] / "models" / "data" / "seed_catalog.json"
+    models = json.loads(path.read_text(encoding="utf-8"))["models"]
+    aliases = {alias: data for data in models.values() for alias in data.get("aliases", [])}
+    return {**aliases, **models}
+
+
+_BUNDLED_MODELS = _bundled_models_by_name()
+_LEDGER_ONLY_SEED_PRICING: List[dict[str, PricingSeedValue]] = [
     {
         "provider": "anthropic",
         "model": "claude-haiku-4-6",
         "input_rate": 0.80,
         "output_rate": 4.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-haiku-4-5",
-        "input_rate": 1.00,
-        "output_rate": 5.00,
-        "source": "official",
-    },
-    {
-        "provider": "anthropic",
-        "model": "claude-haiku-3-5",
-        "input_rate": 0.80,
-        "output_rate": 4.00,
-        "source": "official",
-    },
-    # OpenAI
-    {
-        "provider": "openai",
-        "model": "gpt-5.6-sol",
-        "input_rate": 5.00,
-        "output_rate": 30.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5.6",
-        "input_rate": 5.00,
-        "output_rate": 30.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5.6-terra",
-        "input_rate": 2.00,
-        "output_rate": 12.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5.6-luna",
-        "input_rate": 0.20,
-        "output_rate": 1.20,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5.5",
-        "input_rate": 5.00,
-        "output_rate": 30.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5.4",
-        "input_rate": 2.50,
-        "output_rate": 15.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5.4-mini",
-        "input_rate": 0.75,
-        "output_rate": 4.50,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5.4-nano",
-        "input_rate": 0.20,
-        "output_rate": 1.25,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5.3-codex",
-        "input_rate": 1.75,
-        "output_rate": 14.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5.2",
-        "input_rate": 1.75,
-        "output_rate": 14.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5.1",
-        "input_rate": 1.25,
-        "output_rate": 10.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5",
-        "input_rate": 1.25,
-        "output_rate": 10.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5-mini",
-        "input_rate": 0.25,
-        "output_rate": 2.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-5-nano",
-        "input_rate": 0.05,
-        "output_rate": 0.40,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-4o",
-        "input_rate": 2.50,
-        "output_rate": 10.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-4o-mini",
-        "input_rate": 0.15,
-        "output_rate": 0.60,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-4-turbo",
-        "input_rate": 10.00,
-        "output_rate": 30.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "gpt-3.5-turbo",
-        "input_rate": 0.50,
-        "output_rate": 1.50,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "o1",
-        "input_rate": 15.00,
-        "output_rate": 60.00,
-        "source": "official",
-    },
-    {
-        "provider": "openai",
-        "model": "o1-mini",
-        "input_rate": 3.00,
-        "output_rate": 12.00,
-        "source": "official",
-    },
-    # Google
-    {
-        "provider": "google",
-        "model": "gemini-2.0-flash",
-        "input_rate": 0.10,
-        "output_rate": 0.40,
         "source": "official",
     },
     {
@@ -360,21 +119,6 @@ SEED_PRICING: List[dict[str, PricingSeedValue]] = [
         "source": "official",
     },
     {
-        "provider": "google",
-        "model": "gemini-1.5-pro",
-        "input_rate": 3.50,
-        "output_rate": 10.50,
-        "source": "official",
-    },
-    {
-        "provider": "google",
-        "model": "gemini-1.5-flash",
-        "input_rate": 0.075,
-        "output_rate": 0.30,
-        "source": "official",
-    },
-    # Fallback (unknown model)
-    {
         "provider": "unknown",
         "model": "_fallback",
         "input_rate": 3.00,
@@ -383,29 +127,18 @@ SEED_PRICING: List[dict[str, PricingSeedValue]] = [
     },
 ]
 
+SEED_PRICING: List[dict[str, PricingSeedValue]] = [
+    {
+        "provider": data["provider"],
+        "model": model,
+        "input_rate": data["input"],
+        "output_rate": data["output"],
+        "source": "official",
+    }
+    for model, data in _BUNDLED_MODELS.items()
+] + [row for row in _LEDGER_ONLY_SEED_PRICING if row["model"] not in _BUNDLED_MODELS]
+
 CURRENT_PRICING_VERSION = "2026.12"
-
-
-@lru_cache(maxsize=1)
-def _bundled_workload_prices() -> dict[str, dict[str, object]]:
-    """Read packaged bands once; never use discovered or process-local prices."""
-    path = Path(__file__).parents[1] / "models" / "data" / "seed_catalog.json"
-    models = json.loads(path.read_text(encoding="utf-8"))["models"]
-    result = {}
-    for model, data in models.items():
-        if not data.get("pricing_bands"):
-            continue
-        bands = [RateBand.from_mapping(raw).to_mapping() for raw in data["pricing_bands"]]
-        result[f"{data['provider']}/{model}"] = {
-            "input": data["input"],
-            "output": data["output"],
-            "cache_read": data.get("cache_read"),
-            "cache_write": data.get("cache_write"),
-            "bands": bands,
-        }
-    return result
-
-
 CURRENT_EFFECTIVE_DATE = "2026-12-04"
 
 
@@ -790,7 +523,7 @@ class CostEngine:
             {
                 "unit_basis": SEED_PRICING_UNIT_BASIS,
                 "rows": SEED_PRICING,
-                "workload_prices": _bundled_workload_prices(),
+                "catalog_models": _BUNDLED_MODELS,
             }
         )
 
@@ -809,13 +542,10 @@ class CostEngine:
         version: str,
         effective_date: str,
     ) -> dict[str, object]:
-        workload = _bundled_workload_prices().get(cls._seed_key(seed))
-        if workload is not None and (
-            workload["input"] != seed["input_rate"] or workload["output"] != seed["output_rate"]
-        ):
-            raise PricingRefreshError("packaged workload and scalar seed rates disagree")
-        read = workload.get("cache_read") if workload else None
-        write = workload.get("cache_write") if workload else None
+        catalog_model = _BUNDLED_MODELS.get(str(seed["model"]), {})
+        read = catalog_model.get("cache_read")
+        write = catalog_model.get("cache_write")
+        bands = catalog_model.get("pricing_bands", [])
         return {
             "version": version,
             "effective_date": effective_date,
@@ -838,9 +568,12 @@ class CostEngine:
             if write is None
             else cls._normalize_rate_to_per_1k(float(write), SEED_PRICING_UNIT_BASIS),
             "rate_bands_json": json.dumps(
-                workload["bands"], sort_keys=True, separators=(",", ":"), allow_nan=False
+                [RateBand.from_mapping(raw).to_mapping() for raw in bands],
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
             )
-            if workload
+            if bands
             else None,
         }
 
