@@ -44,7 +44,7 @@ def _fallback_count_tokens(text: str) -> int:
 
 _count_tokens_impl: Callable[[str], int]
 try:
-    from tokenpak.telemetry.tokens import count_tokens as _cached_count_tokens
+    from tokenpak.core.tokens import count_tokens as _cached_count_tokens
 
     _count_tokens_impl = _cached_count_tokens
 except ImportError:

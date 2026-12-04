@@ -4929,77 +4929,85 @@ async def dispatch(self, request: Request, call_next) -> Any
 
 - **Returns:** `Any`
 
-### `tokenpak.agent.proxy.stats.CompressionStats`
+### `tokenpak.proxy.stats.CompressionStats`
 
 **Bases:** object
 
-Thread-safe compression telemetry recorder.
+Thread-safe compression telemetry collector.
 
-Usage::
+```python
+from tokenpak.proxy.stats import CompressionStats
 
- stats = CompressionStats()
- stats.record_compression(
- model="claude-sonnet-4-6",
- input_tokens=4200,
- output_tokens=1800,
- ratio=0.57,
- latency_ms=42,
- status="ok",
- )
- summary = stats.get_stats()
+stats = CompressionStats()
+stats.record_compression(
+    model="claude-sonnet-4-6",
+    tokens_in=4200,
+    tokens_out=1800,
+    ratio=0.57,
+    latency_ms=42,
+    status="ok",
+)
+summary = stats.get_stats()
+```
+
+`record_compression()` and `get_stats()` work in memory only, so a new collector starts with zero counts. The collector writes to disk only through `flush_shutdown_record()`, which the proxy calls once on graceful shutdown with a record whose `event` is `"shutdown"`.
+
+**Reading the log from disk.** `CompressionStats` has no method that reads the log back; `read_events()` and `stats_from_file()` no longer exist. Read the JSONL file at `log_path` instead, one JSON object per line:
+
+```python
+import json
+
+from tokenpak.proxy.stats import CompressionStats
+
+log_path = CompressionStats().log_path
+records = []
+if log_path.exists():
+    with log_path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                continue  # skip a partial, malformed or undecodable line
+shutdowns = [r for r in records if isinstance(r, dict) and r.get("event") == "shutdown"]
+```
+
+Other records, such as demo data, share the file, so check a record's fields before using it. Each rotation keeps one `.jsonl.1` backup and replaces the previous one; see `flush_shutdown_record()`.
 
 #### `__init__`
 
 ```python
-def __init__(self, log_path: Optional[str] = None, start_time: Optional[float] = None) -> Any
+def __init__(self, log_path: str | Path | None = None) -> None
 ```
 
-- **Returns:** `Any`
+- **Returns:** `None`
+- **Description:** Create a collector. `log_path`, also available as the `log_path` attribute (a `Path`), is the JSONL file that `flush_shutdown_record()` appends to. When it is omitted, the collector resolves the path when it is created: the first existing `compression_events.jsonl` in `TOKENPAK_HOME`, `~/.tpk` or `~/.tokenpak`, checked in that order, or else a new file in the home where TokenPak writes new state.
 
 #### `record_compression`
 
 ```python
-def record_compression(self, model: str, input_tokens: int, output_tokens: int, ratio: float, latency_ms: int, status: str = 'ok') -> Dict[str, Any]
+def record_compression(self, model: str, tokens_in: int, tokens_out: int, ratio: float, latency_ms: int, status: str = 'ok') -> dict[str, object]
 ```
 
-- **Returns:** `Dict[str, Any]`
-- **Description:** Record one compression event.
+- **Returns:** `dict[str, object]`
+- **Description:** Record one compression event in memory and return it as a dict keyed by the argument names. A `status` other than `"ok"` counts as an error.
 
 #### `get_stats`
 
 ```python
-def get_stats(self) -> Dict[str, Any]
+def get_stats(self) -> dict[str, object]
 ```
 
-- **Returns:** `Dict[str, Any]`
-- **Description:** Return aggregated stats over the rolling window (last 100 requests).
-
-#### `read_events`
-
-```python
-def read_events(self, limit: int = ROLLING_WINDOW) -> List[Dict[str, Any]]
-```
-
-- **Returns:** `List[Dict[str, Any]]`
-- **Description:** Read the last *limit* events from the JSONL log file on disk.
-
-#### `stats_from_file`
-
-```python
-def stats_from_file(self, limit: int = ROLLING_WINDOW) -> Dict[str, Any]
-```
-
-- **Returns:** `Dict[str, Any]`
-- **Description:** Compute stats entirely from the on-disk JSONL (no in-memory state).
+- **Returns:** `dict[str, object]`
+- **Description:** Return `requests_total` and `requests_errors` for every event this collector has recorded, and `avg_ratio` and `avg_latency_ms` over the last 1,000 events (`ROLLING_WINDOW`).
 
 #### `flush_shutdown_record`
 
 ```python
-def flush_shutdown_record(self, record: Dict[str, Any]) -> None
+def flush_shutdown_record(self, record: Mapping[str, object]) -> bool
 ```
 
-- **Returns:** `None`
-- **Description:** Append a ``event: shutdown`` record to the telemetry JSONL file.
+- **Returns:** `bool`
+- **Description:** Append `record` to `log_path` as one JSON line, then flush and sync it to disk. If the file is already 10 MB (`MAX_LOG_BYTES`) or larger, it is first renamed to a single backup whose last suffix is replaced by `.jsonl.1` (`compression_events.jsonl.1` for the default log), replacing any earlier backup. Values that are not JSON types are written with `str()`. Returns `True` when the record is written. If the write fails, it prints a warning to stderr and returns `False` instead of raising.
 
 ### `tokenpak.agent.proxy.stats_api.StatsAPI`
 
