@@ -34,16 +34,23 @@ field (for example ``tokenpak.blocks[0].tokens``) and the expected shape:
   empty; part types are left to LiteLLM) or null; each ``role`` is a string
   or null.
 - ``tokenpak``: an object. ``tokenpak.blocks`` is a list of objects, which
-  may be empty, whose ``content`` is a string, ``tokens`` a non-negative
-  number and ``quality`` a finite number. The ``tokens`` of all blocks add
-  up to at most the largest float, 1.7976931348623157e+308.
+  may be empty. Content, effective reference (``ref`` or legacy ``path``),
+  type and slice ID are UTF-8 text. Missing, null or empty slice IDs request
+  generation. Quality is a finite number. Token counts are finite
+  non-negative numbers. Missing, null or zero counts are estimated from
+  content. The exact sum of effective counts may be at most the largest
+  float, 1.7976931348623157e+308.
   ``tokenpak.policies`` is an object.
 - ``tokenpak_budget`` and ``tokenpak.policies.budget``: a non-negative whole
-  number up to 1.7976931348623157e+308, or text holding one. Missing, null,
-  ``""`` or a numeric ``0`` falls back to the next source:
+  Python real number (excluding booleans) or integer text accepted by
+  ``int()``. The inclusive range is 0 through ``int(1.7976931348623157e+308)``,
+  and in-process callers' values must be exactly whole in their original
+  numeric representation. Missing, null, ``""`` or a numeric ``0`` falls
+  back to the next source:
   ``tokenpak_budget``, then ``tokenpak.policies.budget``, then the
   handler's ``budget``. Text that holds zero, such as ``"0"``, sets a zero
-  budget, as it did before.
+  budget. The same exact range and types apply to the configured budget,
+  where numeric zero sets a zero budget.
 - ``tokenpak_compaction`` and ``tokenpak.policies.compaction``: ``"none"``,
   ``"balanced"`` or ``"aggressive"``, with the same fallback for missing,
   null or ``""``.
@@ -78,27 +85,21 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import re
 import sys
 import time
-from numbers import Integral, Real
 from typing import Any, Dict, List, Optional, Tuple
 
 from .formatter import (
     _COMPACTION_STRATEGIES,
-    _MAX_TOKEN_COUNT,
     _InvalidField,
     _validate_pack_blocks,
     compile_pack,
 )
+from .parser import _exact_budget, _read_budget
 
 logger = logging.getLogger(__name__)
 
-_BUDGET_SHAPE = (
-    f"a non-negative whole number of tokens up to {_MAX_TOKEN_COUNT!r}, or text holding one;"
-    " a numeric 0, null or '' uses the next budget source"
-)
 _COMPACTION_SHAPE = "one of " + ", ".join(f"'{name}'" for name in _COMPACTION_STRATEGIES)
 _JSON_PACK_SHAPE = "an object with a 'blocks' list"
 _IN_PROCESS_PACK_SHAPE = (
@@ -172,7 +173,7 @@ class ProxyHandler:
         if body.get("tokenpak") is None:
             return _json_error(400, "Missing required field: 'tokenpak'")
         try:
-            pack_data, model, extra_messages, budget, compaction = self._read_request(
+            pack_data, model, extra_messages, budget, stats_budget, compaction = self._read_request(
                 body, json_body=json_body
             )
         except _InvalidField as exc:
@@ -191,12 +192,15 @@ class ProxyHandler:
 
         # Compile pack → messages
         t0 = time.perf_counter()
-        messages = compile_pack(
-            pack_data,
-            budget=int(budget),
-            compaction=str(compaction),
-            existing_messages=extra_messages,
-        )
+        try:
+            messages = compile_pack(
+                pack_data,
+                budget=budget,
+                compaction=str(compaction),
+                existing_messages=extra_messages,
+            )
+        except _InvalidField as exc:
+            return _json_error(400, str(exc))
         compile_ms = round((time.perf_counter() - t0) * 1000, 1)
 
         # Forward to litellm
@@ -218,7 +222,7 @@ class ProxyHandler:
             )
             response.tokenpak_stats = {
                 "compile_ms": compile_ms,
-                "budget": budget,
+                "budget": stats_budget,
                 "compaction": compaction,
                 "system_tokens": system_tokens,
                 "prompt_tokens": getattr(usage, "prompt_tokens", None),
@@ -230,10 +234,10 @@ class ProxyHandler:
 
     def _read_request(
         self, body: Dict[str, Any], *, json_body: bool = False
-    ) -> Tuple[Any, Any, List[Any], Any, Any]:
+    ) -> Tuple[Any, Any, List[Any], int, Any, Any]:
         """Check the request fields and resolve defaults.
 
-        Returns ``(pack, model, messages, budget, compaction)``. Budget and
+        Returns ``(pack, model, messages, budget, stats_budget, compaction)``. Budget and
         compaction keep the earlier precedence: ``tokenpak_*`` first, then
         ``tokenpak.policies``, then the handler default.
 
@@ -278,13 +282,14 @@ class ProxyHandler:
         policy_compaction = _read_compaction(
             policies.get("compaction"), "tokenpak.policies.compaction"
         )
-        # _read_budget returns None for each value that falls back, including
-        # a numeric 0, so the first value it keeps wins, including "0".
-        budget = next(
-            (value for value in (request_budget, policy_budget) if value is not None), self.budget
-        )
+        if request_budget is not None:
+            budget, stats_budget = request_budget, body["tokenpak_budget"]
+        elif policy_budget is not None:
+            budget, stats_budget = policy_budget, policies["budget"]
+        else:
+            budget, stats_budget = _exact_budget(self.budget, "budget"), self.budget
         compaction = request_compaction or policy_compaction or self.compaction
-        return pack_data, model, messages, budget, compaction
+        return pack_data, model, messages, budget, stats_budget, compaction
 
 
 def _validate_in_process_pack(pack: Any) -> None:
@@ -331,45 +336,6 @@ def _validate_messages(messages: Any) -> None:
             raise _InvalidField(
                 f"messages[{index}].content", "a string, a list of content-part objects, or null"
             )
-
-
-def _read_budget(value: Any, field: str) -> Optional[Any]:
-    """Return ``value`` if it sets the budget, or ``None`` to fall back.
-
-    Missing, null, ``""`` and a numeric zero fall back to the next budget
-    source, as they did before. Whole-number text is accepted because the
-    handler has always converted the budget with ``int()``. Text is never
-    empty here, so text that holds zero (``"0"``, ``"-0"``, ``" 0 "``) is
-    kept and sets a zero budget, as it did when the sources were chained
-    with ``or``. A budget above ``_MAX_TOKEN_COUNT`` is refused: the
-    compiler subtracts fractional token counts from it in float arithmetic.
-    """
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        raise _InvalidField(field, _BUDGET_SHAPE)
-    if isinstance(value, Integral):
-        number = int(value)
-    elif isinstance(value, Real):
-        try:
-            as_float = float(value)
-        except OverflowError:
-            raise _InvalidField(field, _BUDGET_SHAPE) from None
-        if not (math.isfinite(as_float) and as_float.is_integer()):
-            raise _InvalidField(field, _BUDGET_SHAPE)
-        number = int(as_float)
-    elif isinstance(value, str):
-        try:
-            number = int(value)
-        except ValueError:
-            raise _InvalidField(field, _BUDGET_SHAPE) from None
-    else:
-        raise _InvalidField(field, _BUDGET_SHAPE)
-    if number < 0 or number > _MAX_TOKEN_COUNT:
-        raise _InvalidField(field, _BUDGET_SHAPE)
-    if number == 0 and not isinstance(value, str):
-        return None
-    return value
 
 
 def _read_compaction(value: Any, field: str) -> Optional[str]:
