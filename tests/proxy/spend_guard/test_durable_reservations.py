@@ -6,7 +6,10 @@ import multiprocessing
 import os
 import sqlite3
 import stat
+import sys
+import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
@@ -70,6 +73,37 @@ def domain(tmp_path):
         monitor_module._DB_CONNECTION_PATH = None
 
 
+def _assert_monitor_flushed(monitor, timeout=3):
+    if monitor.flush(timeout=timeout):
+        return
+
+    diagnostics = [f"Monitor.flush(timeout={timeout}) returned False"]
+    try:
+        # Release the generation lock before inspecting the queue or counter.
+        with monitor_module._DB_QUEUE_LOCK:
+            queue = monitor_module._DB_WRITE_QUEUE
+            writer = monitor_module._DB_BACKGROUND_THREAD
+        diagnostics.append(
+            f"writer exists={writer is not None}, alive={writer is not None and writer.is_alive()}"
+        )
+        unfinished = queue.unfinished_tasks if queue is not None else None
+        size = queue.qsize() if queue is not None else None
+        diagnostics.append(f"queue unfinished_tasks={unfinished}, qsize()={size}")
+        diagnostics.append(f"dropped_row_count()={monitor.dropped_row_count()}")
+    except Exception as exc:
+        diagnostics.append(f"Could not read writer state: {exc!r}")
+
+    try:
+        names = {thread.ident: thread.name for thread in threading.enumerate()}
+        for ident, frame in sys._current_frames().items():
+            diagnostics.append(f"Thread {names.get(ident, '<unknown>')} ({ident})")
+            diagnostics.append("".join(traceback.format_stack(frame)).rstrip())
+    except Exception as exc:
+        diagnostics.append(f"Could not capture thread stacks: {exc!r}")
+
+    pytest.fail("\n".join(diagnostics), pytrace=False)
+
+
 def _log(monitor, ref, cost=4.0, complete=True):
     from .pricing_fixtures import synthetic_price
 
@@ -88,7 +122,58 @@ def _log(monitor, ref, cost=4.0, complete=True):
         guard_usage_complete=complete,
         guard_price_json=synthetic_price(cost).to_json(),
     )
-    assert monitor.flush(timeout=3)
+    _assert_monitor_flushed(monitor)
+
+
+def test_flush_timeout_reports_live_writer(domain, monkeypatch):
+    _, monitor = domain
+    received = threading.Event()
+    release = threading.Event()
+    write_row = monitor_module._write_row
+
+    def stalled_write(*args):
+        received.set()
+        release.wait()
+        write_row(*args)
+
+    monkeypatch.setattr(monitor_module, "_write_row", stalled_write)
+    dropped_rows = monitor.dropped_row_count()
+    try:
+        monitor.log(
+            model="test-model",
+            input_tokens=3,
+            output_tokens=2,
+            cost=4.0,
+            latency_ms=1,
+            status_code=200,
+            endpoint="/v1/messages",
+        )
+        assert received.wait(3)
+        with pytest.raises(pytest.fail.Exception) as failure:
+            _assert_monitor_flushed(monitor, timeout=0.05)
+        message = str(failure.value)
+        assert "Thread TokenPak-DB-Writer" in message
+        assert "in stalled_write" in message
+        assert "writer exists=True, alive=True" in message
+        assert "queue unfinished_tasks=1, qsize()=0" in message
+        assert f"dropped_row_count()={dropped_rows}" in message
+    finally:
+        release.set()
+
+
+def test_flush_timeout_reports_absent_writer(domain, monkeypatch):
+    _, monitor = domain
+    assert monitor.stop(timeout=3)
+    monkeypatch.setattr(monitor, "flush", lambda timeout: False)
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _assert_monitor_flushed(monitor)
+    message = str(failure.value)
+    assert "Monitor.flush(timeout=3) returned False" in message
+    assert "writer exists=False, alive=False" in message
+    assert "queue unfinished_tasks=None, qsize()=None" in message
+    assert f"dropped_row_count()={monitor.dropped_row_count()}" in message
+    assert "in test_flush_timeout_reports_absent_writer" in message
 
 
 def _rows(store):
@@ -549,7 +634,7 @@ def _record_workload(domain):
         guard_usage_complete=True,
         guard_price_json=price_request(observed).to_json(),
     )
-    assert monitor.flush(timeout=3)
+    _assert_monitor_flushed(monitor)
     store.finish_request(coverage)
     return coverage, observed
 
