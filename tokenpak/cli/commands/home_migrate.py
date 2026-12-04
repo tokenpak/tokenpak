@@ -10,7 +10,8 @@ Rules, in one place:
 
 * The product-state set comes from :mod:`tokenpak._paths`. Anything else in the
   legacy home is reported as left in place and is never read or copied.
-* The legacy tree is never written. SQLite sources are snapshotted into a
+* Legacy data is kept in place. Compression telemetry uses a persistent
+  lock sidecar in each home. SQLite sources are snapshotted into a
   private temporary directory first, so a database with un-checkpointed WAL
   rows is read completely and no ``-wal``/``-shm`` file is touched in place.
 * Symbolic links are never followed or copied through; they are recreated as
@@ -40,6 +41,7 @@ import stat
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -193,15 +195,16 @@ def _sizes(src: Path) -> tuple[int, int]:
 # --------------------------------------------------------------------------
 
 
-def _backup(dest: Path, ctx: _Ctx) -> None:
+def _backup(dest: Path, ctx: _Ctx, *, target_path: Optional[Path] = None) -> None:
     """Back up *dest* (once) before it is modified. Apply mode only."""
-    if not ctx.apply or dest in ctx.backed_up or not dest.exists():
+    source = target_path if target_path is not None else dest
+    if not ctx.apply or dest in ctx.backed_up or not source.exists():
         return
     rel = dest.relative_to(ctx.canonical)
     target = ctx.backup_root / rel
     _mkdirs(target.parent, ctx.canonical)
-    if _is_sqlite(dest):
-        src = sqlite3.connect(str(dest), timeout=1.0)
+    if target_path is None and _is_sqlite(source):
+        src = sqlite3.connect(str(source), timeout=1.0)
         try:
             out = sqlite3.connect(str(target))
             try:
@@ -211,8 +214,8 @@ def _backup(dest: Path, ctx: _Ctx) -> None:
         finally:
             src.close()
     else:
-        shutil.copy2(dest, target)
-    os.chmod(target, _private_mode(dest) or 0o600)
+        shutil.copy2(source, target)
+    os.chmod(target, _private_mode(source) or 0o600)
     ctx.backed_up.add(dest)
 
 
@@ -562,9 +565,12 @@ def _keep_beside(
     return Item(rel, CONFLICT, detail, side=side.name)
 
 
-def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
+def _merge_lines(
+    src: Path, dest: Path, rel: str, ctx: _Ctx, *, target_path: Optional[Path] = None
+) -> Item:
     """Append legacy lines the canonical file lacks (append-only record files)."""
-    have = set(dest.read_text(encoding="utf-8", errors="replace").splitlines())
+    target = target_path if target_path is not None else dest
+    have = set(target.read_text(encoding="utf-8", errors="replace").splitlines())
     new = [
         line
         for line in src.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -573,9 +579,9 @@ def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     if not new:
         return Item(rel, SKIP_IDENTICAL, "0 new lines")
     if ctx.apply:
-        _backup(dest, ctx)
-        existing = dest.read_bytes()
-        with open(dest, "ab") as handle:
+        _backup(dest, ctx, target_path=target_path)
+        existing = target.read_bytes()
+        with open(target, "ab") as handle:
             if existing and not existing.endswith(b"\n"):
                 handle.write(b"\n")
             handle.write(("\n".join(new) + "\n").encode("utf-8"))
@@ -989,24 +995,62 @@ def _is_sidecar(name: str, state: frozenset[str]) -> bool:
     return False
 
 
+def _process_compression_log(src: Path, dest: Path, ctx: _Ctx) -> None:
+    from tokenpak.telemetry._proxy_stats import _locked_log_family, _log_family_paths, _log_targets
+
+    if ctx.apply:
+        _mkdirs(dest.parent, ctx.canonical)
+    source_family = src.parent.resolve() / src.name
+    dest_family = dest.parent.resolve() / dest.name
+    families = _log_family_paths(source_family, dest_family)
+    with ExitStack() as locks:
+        if ctx.apply:
+            for path in families:
+                locks.enter_context(_locked_log_family(path))
+        # Recheck the active file after any in-flight source rotation.
+        if not os.path.lexists(src):
+            return
+        targets = _log_targets(*families)
+        source, target = targets[source_family], targets[dest_family]
+        if not source.exists():
+            ctx.items.append(Item(src.name, CONFLICT, "legacy compression log target is missing"))
+        elif not target.exists():
+            _copy_file(source, target, ctx)
+            ctx.items.append(Item(src.name, COPY))
+        elif source == target or filecmp.cmp(source, target, shallow=False):
+            ctx.items.append(Item(src.name, SKIP_IDENTICAL))
+        else:
+            ctx.items.append(_merge_lines(source, dest, src.name, ctx, target_path=target))
+
+
 def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Optional[Path]]:
     """Compute (and with ``apply``, execute) the migration.
 
     Returns the plan and the backup directory used (``None`` if nothing needed one).
     """
     from tokenpak import _paths
+    from tokenpak.telemetry._proxy_stats import COMPRESSION_LOG_NAME, _log_lock_path
 
     state = _paths.product_state_names()
+    log = legacy / COMPRESSION_LOG_NAME
+    lock_name = _log_lock_path(log).name
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     with tempfile.TemporaryDirectory(prefix="tokenpak-home-migrate-") as scratch:
         ctx = _Ctx(legacy, canonical, apply, Path(scratch), stamp)
-        for entry in sorted(legacy.iterdir(), key=lambda p: p.name):
-            if entry.name in state:
-                _process(entry, canonical / entry.name, entry.name, ctx)
-            elif entry.name.endswith(_LEGACY_SUFFIX) or _is_sidecar(entry.name, state):
+        names = {entry.name for entry in legacy.iterdir()}
+        if apply and lock_name in names:
+            # The directory scan may have landed between rotation and append.
+            names.add(log.name)
+        for name in sorted(names):
+            entry = legacy / name
+            if name == log.name:
+                _process_compression_log(entry, canonical / name, ctx)
+            elif name in state:
+                _process(entry, canonical / name, name, ctx)
+            elif name == lock_name or name.endswith(_LEGACY_SUFFIX) or _is_sidecar(name, state):
                 continue
             else:
-                ctx.items.append(Item(entry.name, KEEP_LEGACY, "not TokenPak state; left in place"))
+                ctx.items.append(Item(name, KEEP_LEGACY, "not TokenPak state; left in place"))
         built = ctx.backup_root if ctx.backed_up else None
         return ctx.items, built
 
@@ -1147,7 +1191,7 @@ def run(args: Any) -> int:
     except (OSError, sqlite3.Error) as error:
         print(f"✗ tokenpak home migrate - {error}", file=sys.stderr)
         print(
-            "\n  Nothing in the legacy home was changed. Re-run with --apply once fixed.",
+            "\n  Legacy data was kept in place. Re-run with --apply once fixed.",
             file=sys.stderr,
         )
         return EXIT_FAILURE
@@ -1215,7 +1259,7 @@ def run(args: Any) -> int:
         print(f"Backups of every changed target: {backup_dir}")
     if outcome == OUTCOME_COMPLETE:
         print(
-            f"\n✅ Done. {legacy} is untouched. Once you have run TokenPak from {canonical} "
+            f"\n✅ Done. Your data in {legacy} was kept in place. Once you have run TokenPak from {canonical} "
             "for a while and are satisfied, you can remove the legacy home yourself;"
             "\n   this command never does."
         )
