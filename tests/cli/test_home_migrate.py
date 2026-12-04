@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 import time
 from pathlib import Path
 
@@ -70,6 +71,52 @@ def count(path: Path, table: str) -> int:
 
 
 E = "INSERT INTO entries (session_id, entry_type, content, content_hash) VALUES (?,?,?,?)"
+
+
+@pytest.mark.parametrize("flags", [("--apply", "--dry-run"), ("--dry-run", "--apply")])
+@pytest.mark.parametrize("existing_receipt", [False, True])
+def test_cli_rejects_conflicting_modes(homes, monkeypatch, capsys, flags, existing_receipt):
+    from tokenpak.cli import main
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    (legacy / "config.yaml").write_text("a: 1\nb: 2\n")
+    (legacy / "requests.jsonl").write_text('{"i":1}\n')
+    (canonical / "config.yaml").write_text("a: 1\n")
+    if existing_receipt:
+        _old_receipt(legacy, canonical, {"COPY": 1})
+    before = tree_hash(legacy.parent)
+
+    monkeypatch.setattr(sys, "argv", ["tokenpak", "home", "migrate", *flags])
+    with pytest.raises(SystemExit) as error:
+        main()
+
+    assert tree_hash(legacy.parent) == before
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert f"argument {flags[1]}: not allowed with argument {flags[0]}" in message
+
+
+@pytest.mark.parametrize(
+    ("flags", "applied"), [((), False), (("--dry-run",), False), (("--apply",), True)]
+)
+def test_cli_migration_modes(homes, monkeypatch, capsys, flags, applied):
+    from tokenpak.cli import main
+
+    legacy, canonical = homes
+    source = legacy / "config.yaml"
+    source.write_bytes(b"a: 1\n")
+    before = tree_hash(legacy.parent)
+
+    monkeypatch.setattr(sys, "argv", ["tokenpak", "home", "migrate", "--json", *flags])
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["applied"] is applied
+    if applied:
+        assert source.read_bytes() == (canonical / source.name).read_bytes() == b"a: 1\n"
+        assert (canonical / "home-migrated.json").is_file()
+    else:
+        assert tree_hash(legacy.parent) == before
 
 
 def test_dry_run_changes_nothing(homes, capsys):
