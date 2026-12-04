@@ -17,6 +17,7 @@ import sys
 from fractions import Fraction
 from importlib import import_module
 from importlib.util import find_spec
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -121,11 +122,8 @@ class TestLiteLLMConcurrency:
 # ---------------------------------------------------------------------------
 #
 # HTTP requests go to a Starlette endpoint that awaits ProxyHandler.handle()
-# and wraps its result in a JSONResponse (see _post). This is not the mount
-# in docs/integrations/litellm.md, which passes handle itself as the route
-# endpoint: handle returns a dict or a LiteLLM response rather than a
-# Starlette response, so that mount fails on the base release too and is
-# outside these tests. Requests reach the real LiteLLM package. LiteLLM's
+# and wraps its result as shown in the LiteLLM guide (see _post). Requests
+# reach the real LiteLLM package. LiteLLM's
 # ``mock_response`` stands in for the provider and a spy counts calls to
 # ``litellm.acompletion``. In-process callers call handle() with a dict. A
 # second spy counts calls to the compile step. Sockets are refused during
@@ -209,14 +207,11 @@ def _post(handler, body=None, raw=None):
 
     async def endpoint(request):
         result = await handler.handle(request)
-        if isinstance(result, dict) and "error" in result:
+        if isinstance(result, dict):
             return JSONResponse(result, status_code=result["error"]["status"])
-        return JSONResponse(
-            {
-                "reply": result.choices[0].message.content,
-                "tokenpak_stats": result.tokenpak_stats,
-            }
-        )
+        payload = result.model_dump(mode="json")
+        payload["tokenpak_stats"] = result.tokenpak_stats
+        return JSONResponse(payload)
 
     app = Starlette(routes=[Route("/tokenpak", endpoint, methods=["POST"])])
     content = raw if raw is not None else json.dumps(body)  # NaN/Infinity stay literals
@@ -263,6 +258,54 @@ def isolated_litellm(monkeypatch, no_network, litellm):
     return litellm
 
 
+@pytest.mark.parametrize(
+    ("case", "status", "message"),
+    [
+        ("valid", 200, None),
+        ("invalid-json", 400, "Invalid JSON:"),
+        ("missing-tokenpak", 400, "Missing required field: 'tokenpak'"),
+        ("provider-error", 502, "LiteLLM error: synthetic provider failure"),
+    ],
+)
+def test_guide_proxy_endpoint(monkeypatch, isolated_litellm, case, status, message):
+    from starlette.testclient import TestClient
+
+    guide = Path(__file__).resolve().parents[2] / "docs/integrations/litellm.md"
+    option = guide.read_text(encoding="utf-8").split("### Option 4", 1)[1]
+    example = option.split("```python\n", 1)[1].split("```", 1)[0]
+    namespace = {}
+    exec(compile(example, str(guide), "exec"), namespace)
+
+    complete = isolated_litellm.acompletion
+
+    async def mock_completion(**kwargs):
+        if case == "provider-error":
+            raise RuntimeError("synthetic provider failure")
+        return await complete(**kwargs, mock_response=MOCK_REPLY)
+
+    monkeypatch.setattr(isolated_litellm, "acompletion", mock_completion)
+    body = json.dumps({} if case == "missing-tokenpak" else _request())
+    with TestClient(namespace["app"], raise_server_exceptions=False) as client:
+        response = client.post(
+            "/tokenpak",
+            content="invalid JSON" if case == "invalid-json" else body,
+            headers={"content-type": "application/json"},
+        )
+
+    assert response.status_code == status, response.text
+    payload = response.json()
+    if case == "valid":
+        assert payload["choices"][0]["message"]["content"] == MOCK_REPLY
+        assert payload["tokenpak_stats"]["budget"] == 8000
+        assert payload["tokenpak_stats"]["compaction"] == "balanced"
+    else:
+        assert payload["error"]["status"] == status
+        if case == "invalid-json":
+            assert payload["error"]["message"].startswith(message)
+        else:
+            assert payload["error"]["message"] == message
+
+
 @pytest.fixture
 def provider_calls(monkeypatch, isolated_litellm):
     """Real LiteLLM with a mocked provider; returns the list of calls made."""
@@ -291,8 +334,9 @@ def stub_provider_calls(monkeypatch, isolated_litellm):
 
     async def stub(**kwargs):
         calls.append(copy.deepcopy(kwargs))
-        message = SimpleNamespace(role="assistant", content=MOCK_REPLY)
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+        return litellm.ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": MOCK_REPLY}}],
+        )
 
     monkeypatch.setattr(litellm, "acompletion", stub)
     return calls
@@ -790,7 +834,7 @@ NULL_ROLE_MESSAGES = [{"role": None, "content": "Hi."}, {"role": "user", "conten
 def _assert_forwarded(status, payload, calls, body, expected):
     """The request reached the provider once with the expected values."""
     assert status == 200, payload
-    assert payload["reply"] == MOCK_REPLY
+    assert payload["choices"][0]["message"]["content"] == MOCK_REPLY
     assert len(calls) == 1
     sent = calls[0]
     assert sent["model"] == expected["model"]
@@ -874,7 +918,7 @@ class TestProxyRequestValidation:
         assert len(provider_calls) == 1
         assert provider_calls[0]["messages"][1:] == NULL_ROLE_MESSAGES
         if status == 200:
-            assert payload["reply"] == MOCK_REPLY
+            assert payload["choices"][0]["message"]["content"] == MOCK_REPLY
         else:
             assert status == 502, payload
             assert payload["error"]["message"].startswith("LiteLLM error: ")
