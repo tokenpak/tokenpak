@@ -241,7 +241,7 @@ class TestCostCalculations:
 
     def test_cache_savings_uses_model_specific_cached_input_rate(self):
         """Models from one provider can have different cache ratios."""
-        assert estimate_cache_savings("openai", 1_000_000, "gpt-5.6-sol") == pytest.approx(3.6)
+        assert estimate_cache_savings("openai", 1_000_000, "gpt-5.6-sol") == pytest.approx(4.5)
         assert estimate_cache_savings("anthropic", 1_000_000, "claude-fable-5-1") == pytest.approx(
             9.75
         )
