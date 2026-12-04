@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
 from copy import deepcopy
+from ipaddress import IPv6Address
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from tokenpak.cli.commands._loopback_url import _endpoint, same_endpoint
+from tokenpak.cli.commands._loopback_url import same_endpoint
 from tokenpak.cli.commands.install import (
     _DEFAULT_CLAUDE_PROXY_URL,
     _INSTALLED_BASE_URL_KEY,
@@ -18,6 +20,18 @@ from tokenpak.cli.commands.install import (
 
 PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
 OPENAI_PROXY_URL = os.environ.get("TOKENPAK_OPENAI_PROXY_URL", "http://127.0.0.1:8767")
+
+# RFC 3986 URI components. A percent escape is a single grammar token.
+_REG_NAME_CHAR = r"(?:[a-z0-9._~!$&'()*+,;=-]|%[a-f0-9]{2})"
+_USERINFO_CHAR = rf"(?:{_REG_NAME_CHAR}|:)"
+_PCHAR = rf"(?:{_USERINFO_CHAR}|@)"
+_QUERY_CHAR = rf"(?:{_PCHAR}|[/?])"
+_HTTP_URI = re.compile(
+    rf"https?://(?:{_USERINFO_CHAR}*@)?"
+    rf"(?:{_REG_NAME_CHAR}+|\[(?:(?P<ipv6>[0-9a-f:.]+)|v[0-9a-f]+\.[a-z0-9._~!$&'()*+,;=:-]+)\])"
+    rf"(?::(?P<port>[0-9]*))?(?:/{_PCHAR}*)*(?:\?{_QUERY_CHAR}*)?(?:\#{_QUERY_CHAR}*)?",
+    re.ASCII | re.IGNORECASE,
+)
 
 
 def detect_claude_code() -> Optional[Path]:
@@ -37,13 +51,21 @@ def detect_google() -> bool:
 
 
 def _is_http_url(value: Any) -> bool:
-    """Recognize HTTP(S) endpoints suitable for a Claude routing record."""
-    if not isinstance(value, str) or any(
-        char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value.strip()
-    ):
+    """Recognize a complete HTTP(S) URI with a host and a usable port."""
+    if not isinstance(value, str):
         return False
-    endpoint = _endpoint(value)
-    return endpoint is not None and endpoint[0] in ("http", "https")
+    match = _HTTP_URI.fullmatch(value.strip())
+    if match is None:
+        return False
+    port = (match["port"] or "").lstrip("0")
+    if len(port) > 5 or (len(port) == 5 and port > "65535"):
+        return False
+    if match["ipv6"]:
+        try:
+            IPv6Address(match["ipv6"])
+        except ValueError:
+            return False
+    return True
 
 
 def configure_claude_code(
