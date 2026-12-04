@@ -933,6 +933,19 @@ def test_invalid_context_window_decides_where_a_valid_one_would(
     assert registry.get_max_context("gpt-eligible-1-2025-x") == 32000
 
 
+def test_reload_forgets_invalid_context_windows_of_the_previous_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = {"context_windows": {"gpt-tested": 64000, "gpt-tested-1": None}}
+    registry, path, *_ = _readers(tmp_path, monkeypatch, {**payload, "models": _catalog_models()})
+    assert registry.get_max_context("gpt-tested-1") is None
+    del payload["context_windows"]["gpt-tested-1"]
+    path.write_text(json.dumps({**payload, "models": _catalog_models()}), encoding="utf-8")
+    registry.reload(path)
+    # Without the entry, the id takes the window of its longest key, as before.
+    assert registry.get_max_context("gpt-tested-1") == 64000
+
+
 def test_valid_context_window_bounds_are_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
