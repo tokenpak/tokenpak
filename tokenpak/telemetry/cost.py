@@ -32,13 +32,13 @@ import sqlite3
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from math import isfinite
+from math import isfinite, isnan
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, cast
 
 from tokenpak.models import PricingContext, RateBand
 from tokenpak.models._pricing import select_rate_band
-from tokenpak.models._registry import _catalog_aliases, _is_catalog_rate
+from tokenpak.models._registry import _catalog_aliases
 
 logger = logging.getLogger(__name__)
 
@@ -95,14 +95,32 @@ PROVENANCE_FALLBACK = "FALLBACK"
 SEED_PRICING_UNIT_BASIS = UNIT_BASIS_USD_PER_1M
 
 
+def _seedable_rate(value: object) -> bool:
+    """Return whether seeding can store *value* as a rate, as it could before.
+
+    Seeding converts a rate with ``float()``. A value that it cannot convert,
+    and NaN, stop the seed for every row. Any other rate is stored as before:
+    the ledger refuses an infinite or negative rate when it is looked up.
+    """
+    if not isinstance(value, (str, int, float)):
+        return False
+    try:
+        rate = float(value)
+    except (ValueError, OverflowError):
+        return False
+    return not isnan(rate)
+
+
 def _bundled_models_by_name(path: Path | None = None) -> dict[str, dict[str, Any]]:
     """Load bundled canonical models and exact aliases for versioned SQLite rows.
 
     Rows and aliases are read as the model registry's seed loader reads them:
     a row that is not an object is skipped, and only non-empty string entries
-    of an ``aliases`` list are used. Seed pricing records only published rates,
-    so a row also needs a ``provider`` string and finite, non-negative
-    ``input`` and ``output`` rates (cache rates may be ``null``).
+    of an ``aliases`` list are used. A row is also left out of seed pricing
+    when seeding it would fail for every row: it has no ``provider``, ``input``
+    or ``output``, or one of its rates is not one that :func:`_seedable_rate`
+    accepts (``cache_read`` and ``cache_write`` may be missing or ``null``).
+    Every other row is seeded as before, so the ledger keeps its refusals.
     """
     path = path or Path(__file__).parents[1] / "models" / "data" / "seed_catalog.json"
     raw = json.loads(path.read_text(encoding="utf-8"))
@@ -120,16 +138,15 @@ def _bundled_models_by_name(path: Path | None = None) -> dict[str, dict[str, Any
             logger.warning("Model %s: catalog row is not an object", model)
             continue
         if not (
-            type(data.get("provider")) is str
-            and data["provider"]
-            and _is_catalog_rate(data.get("input"))
-            and _is_catalog_rate(data.get("output"))
+            all(field in data for field in ("provider", "input", "output"))
+            and _seedable_rate(data["input"])
+            and _seedable_rate(data["output"])
             and all(
-                data.get(field) is None or _is_catalog_rate(data[field])
+                data.get(field) is None or _seedable_rate(data[field])
                 for field in ("cache_read", "cache_write")
             )
         ):
-            logger.warning("Model %s: catalog row has no valid provider and rates", model)
+            logger.warning("Model %s: catalog row cannot be seeded", model)
             continue
         models[model] = data
         raw_aliases = data.get("aliases", [])
