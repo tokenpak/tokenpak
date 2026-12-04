@@ -370,7 +370,7 @@ def test_refresh_preserves_old_date_version_rows_and_surfaces_metadata(tmp_path:
     assert engine.apply_seed_refresh(plan)["status"] == "applied"
 
     historical = engine.get_pricing("gpt-4o-mini", "2026-01-02")
-    current = engine.get_pricing("gpt-4o-mini", "2026-09-05")
+    current = engine.get_pricing("gpt-4o-mini", CURRENT_EFFECTIVE_DATE)
     assert historical.input_rate == pytest.approx(0.15)
     assert historical.unit_basis == UNKNOWN_METADATA
     assert current.input_rate == pytest.approx(0.00015)
