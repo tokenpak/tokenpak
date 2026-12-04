@@ -7089,7 +7089,7 @@ def main() -> None:
     # Strip --no-tui from argv before any other parsing so per-subcommand
     # parsers don't need to know about it.
     if "--no-tui" in sys.argv:
-        _interactive._NO_TUI_FLAG = True
+        _interactive._set_no_tui()
         sys.argv = [a for a in sys.argv if a != "--no-tui"]
 
     parser = build_parser()
