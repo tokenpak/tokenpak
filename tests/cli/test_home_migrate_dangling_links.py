@@ -37,12 +37,16 @@ def make_junction(link, target):
 
 
 @pytest.fixture(params=["symlink", "junction"])
-def directory_link(request):
+def directory_link(request, directory_symlink):
     if request.param == "junction":
         if os.name != "nt":
             pytest.skip("NTFS junctions require Windows")
         return make_junction
+    return directory_symlink
 
+
+@pytest.fixture
+def directory_symlink():
     def make_symlink(link, target):
         try:
             link.symlink_to(target, target_is_directory=True)
@@ -53,6 +57,30 @@ def directory_link(request):
         assert link.is_symlink()
 
     return make_symlink
+
+
+@pytest.fixture
+def migrate_cli(homes, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+        "TOKENPAK_PORT": "0",
+    }
+
+    def run(mode):
+        return subprocess.run(
+            [sys.executable, "-m", "tokenpak.cli", "home", "migrate", mode, "--json"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    return run
 
 
 @pytest.mark.parametrize("apply", [False, True])
@@ -185,21 +213,13 @@ def test_dangling_state_junction(homes, location, capsys):
     [("data", "file"), ("data", "link"), ("data", None), ("data/nested", "file")],
     ids=["file-child", "link-child", "empty", "nested"],
 )
-def test_apply_reports_dangling_directory_link(tmp_path, monkeypatch, relative, child):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
-    env = {
-        **os.environ,
-        "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
-        "TOKENPAK_PORT": "0",
-    }
-    legacy = tmp_path / ".tokenpak"
-    canonical = tmp_path / ".tpk"
+def test_apply_reports_dangling_directory_link(homes, migrate_cli, relative, child):
+    legacy, canonical = homes
     source = legacy / relative
     destination = canonical / relative
     source.mkdir(parents=True)
     destination.parent.mkdir(parents=True)
-    missing_target = tmp_path / "absent"
+    missing_target = canonical.with_name("absent")
     destination.symlink_to(missing_target, target_is_directory=True)
     sentinel = source / "sentinel"
     data = b"legacy-only\x00\xff"
@@ -211,15 +231,7 @@ def test_apply_reports_dangling_directory_link(tmp_path, monkeypatch, relative, 
     (canonical / "config.json").write_bytes(canonical_sentinel)
     (legacy / "config.json").write_bytes(canonical_sentinel)
 
-    result = subprocess.run(
-        [sys.executable, "-m", "tokenpak.cli", "home", "migrate", "--apply", "--json"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    result = migrate_cli("--apply")
 
     assert result.returncode == 1, result.stdout
     assert result.stderr == ""
@@ -251,24 +263,106 @@ def test_apply_reports_dangling_directory_link(tmp_path, monkeypatch, relative, 
         assert sentinel.readlink() == Path("legacy-only")
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux symlink regression")
-def test_apply_writes_through_working_directory_link(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
-    env = {
-        **os.environ,
-        "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
-        "TOKENPAK_PORT": "0",
-    }
-    legacy = tmp_path / ".tokenpak"
-    canonical = tmp_path / ".tpk"
-    source = legacy / "data"
-    source.mkdir(parents=True)
+@pytest.mark.parametrize("has_receipt", [False, True], ids=["no-receipt", "existing-receipt"])
+def test_dry_run_preserves_dangling_directory_link(
+    homes, directory_symlink, migrate_cli, has_receipt
+):
+    legacy, canonical = homes
     canonical.mkdir()
-    target = tmp_path / "existing-directory"
-    target.mkdir()
+    source = legacy / "data"
+    source.mkdir()
+    (source / "sentinel").write_bytes(b"legacy-only")
+    config = b'{"port": 8765}\n'
+    (legacy / "config.json").write_bytes(config)
+    (canonical / "config.json").write_bytes(config)
+    copy_source = legacy / "alert_state.json"
+    copy_source.write_bytes(b'{"example": true}\n')
     destination = canonical / "data"
-    destination.symlink_to(target, target_is_directory=True)
+    missing_target = canonical.with_name("absent")
+    directory_symlink(destination, missing_target)
+    link_before = destination.readlink()
+    assert not destination.exists()
+
+    receipt = _paths.migration_receipt_path()
+    receipt_bytes = b'{"status": "complete", "unresolved": [], "summary": {"COPY": 1}}\n'
+    if has_receipt:
+        receipt.write_bytes(receipt_bytes)
+    canonical_entries_before = set(canonical.iterdir())
+    state_before = (
+        _paths.is_split_home(),
+        _paths.is_migrated_home(),
+        _paths.is_migration_incomplete(),
+    )
+    assert state_before == (True, has_receipt, False)
+
+    result = migrate_cli("--dry-run")
+
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.stderr == ""
+    report = json.loads(result.stdout)
+    assert report["applied"] is False
+    assert report["outcome"] == "planned"
+    assert report["receipt"] is None
+    assert report["summary"]["COPY"] == 1
+    assert report["unresolved"] == [
+        {
+            "path": "data",
+            "detail": "canonical entry is a broken symbolic link; nothing copied",
+            "legacy_copy": None,
+        }
+    ]
+    assert destination.is_symlink()
+    assert destination.readlink() == link_before
+    assert not missing_target.exists()
+    assert set(canonical.iterdir()) == canonical_entries_before
+    assert (
+        (canonical / "config.json").read_bytes() == (legacy / "config.json").read_bytes() == config
+    )
+    assert set(legacy.iterdir()) == {source, legacy / "config.json", copy_source}
+    assert list(source.iterdir()) == [source / "sentinel"]
+    assert (source / "sentinel").read_bytes() == b"legacy-only"
+    assert copy_source.read_bytes() == b'{"example": true}\n'
+    if has_receipt:
+        assert receipt.read_bytes() == receipt_bytes
+    else:
+        assert not receipt.exists()
+    assert (
+        _paths.is_split_home(),
+        _paths.is_migrated_home(),
+        _paths.is_migration_incomplete(),
+    ) == state_before
+
+
+@pytest.mark.parametrize("layout", ["absolute", "relative", "nested", "chained"])
+def test_apply_writes_through_working_directory_link(homes, directory_symlink, migrate_cli, layout):
+    legacy, canonical = homes
+    relative_path = Path("data/nested") if layout == "nested" else Path("data")
+    source = legacy / relative_path
+    source.mkdir(parents=True)
+    destination = canonical / relative_path
+    destination.parent.mkdir(parents=True)
+    target = canonical.with_name("existing-directory")
+    target.mkdir()
+    link_target = target
+    if layout == "relative":
+        link_target = Path("..") / target.name
+    elif layout == "nested":
+        assert destination.parent == canonical / "data"
+        assert not destination.parent.is_symlink()
+    elif layout == "chained":
+        link_target = canonical.with_name("intermediate")
+        directory_symlink(link_target, target)
+        intermediate_before = link_target.readlink()
+        assert link_target.resolve(strict=True) == target.resolve()
+    directory_symlink(destination, link_target)
+    link_before = destination.readlink()
+    assert link_before.is_absolute() == (layout != "relative")
+    if layout == "relative":
+        assert link_before == link_target
+    else:
+        assert link_before.parent.resolve() / link_before.name == link_target
+    assert destination.resolve(strict=True) == target.resolve()
+    assert not _paths.migration_receipt_path().exists()
     data = b"legacy-only\x00\xff"
     (source / "sentinel").write_bytes(data)
     target_sentinel = b"existing target data"
@@ -277,15 +371,7 @@ def test_apply_writes_through_working_directory_link(tmp_path, monkeypatch):
     (canonical / "config.json").write_bytes(canonical_sentinel)
     (legacy / "config.json").write_bytes(canonical_sentinel)
 
-    result = subprocess.run(
-        [sys.executable, "-m", "tokenpak.cli", "home", "migrate", "--apply", "--json"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    result = migrate_cli("--apply")
 
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert result.stderr == ""
@@ -294,10 +380,15 @@ def test_apply_writes_through_working_directory_link(tmp_path, monkeypatch):
     assert report["receipt"] == "written"
     assert report["unresolved"] == []
     receipt = _paths.read_migration_receipt()
+    assert receipt is not None
     assert receipt["status"] == "complete"
     assert receipt["unresolved"] == []
+    assert _paths.is_migrated_home()
     assert destination.is_symlink()
-    assert destination.readlink() == target
+    assert destination.readlink() == link_before
+    if layout == "chained":
+        assert link_target.is_symlink()
+        assert link_target.readlink() == intermediate_before
     assert (target / "sentinel").read_bytes() == data
     assert (target / "existing").read_bytes() == target_sentinel
     assert (source / "sentinel").read_bytes() == data
