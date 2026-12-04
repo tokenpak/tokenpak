@@ -12,7 +12,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, cast
 
-PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", "http://127.0.0.1:8766")
+_DEFAULT_CLAUDE_PROXY_URL = "http://127.0.0.1:8766"
+PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
+
+# Records the ANTHROPIC_BASE_URL value TokenPak wrote, so uninstall can tell it
+# apart from a gateway the user points Claude Code at afterwards.
+_INSTALLED_BASE_URL_KEY = "TOKENPAK_INSTALLED_BASE_URL"
 
 MODE_PROFILE_MAP: Dict[str, str] = {
     "cli": "balanced",
@@ -204,6 +209,7 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
     settings = _load_settings_for_update()
     env = settings.setdefault("env", {})
     env["ANTHROPIC_BASE_URL"] = proxy_url
+    env[_INSTALLED_BASE_URL_KEY] = proxy_url
     env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP[mode]
     # An empty snapshot stops uninstall from walking into an older cycle
     # when there was no settings file to back up for this install.

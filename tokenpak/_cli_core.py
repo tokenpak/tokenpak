@@ -8539,6 +8539,8 @@ def _build_cost_parser(sub: Subparsers) -> None:
 
 
 def _build_budget_parser(sub: Subparsers) -> None:
+    from tokenpak.cli.commands.budget import run_budget_cmd
+
     p_budget = sub.add_parser("budget", help="Manage budget limits")
     bsub = p_budget.add_subparsers(dest="budget_cmd", required=False)
 
@@ -8564,6 +8566,13 @@ def _build_budget_parser(sub: Subparsers) -> None:
     p_hist.add_argument("--limit", type=int, default=20)
     p_hist.add_argument("--month", action="store_true", help="Show this month")
     p_hist.set_defaults(func=cmd_budget_history)
+
+    p_intelligence = bsub.add_parser(
+        "intelligence", help="Show budget burn rate, depletion ETA, and suggestions"
+    )
+    p_intelligence.add_argument("--raw", action="store_true", help="Output JSON")
+    p_intelligence.set_defaults(func=run_budget_cmd)
+
     p_budget.set_defaults(func=lambda a: p_budget.print_help())
 
 

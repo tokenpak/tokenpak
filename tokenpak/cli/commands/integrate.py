@@ -255,6 +255,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
     """
     try:
         from tokenpak.cli.commands.install import (
+            _INSTALLED_BASE_URL_KEY,
             MODE_PROFILE_MAP,
             ClaudeSettingsError,
             _atomic_write_settings,
@@ -289,9 +290,19 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
         profile = MODE_PROFILE_MAP.get(mode, "balanced")
 
         env["ANTHROPIC_BASE_URL"] = proxy_url
+        env[_INSTALLED_BASE_URL_KEY] = proxy_url
         env["TOKENPAK_PROFILE"] = profile
-        bak = _backup_settings()
-        _atomic_write_settings(settings)
+        settings_p = _settings_path()
+        # An empty snapshot keeps uninstall and revert within this routing cycle.
+        record_missing = not settings_p.exists()
+        bak = _backup_settings(settings_p, record_missing=record_missing)
+        try:
+            _atomic_write_settings(settings, settings_p)
+        except BaseException:
+            if record_missing and bak is not None:
+                bak.unlink(missing_ok=True)
+                bak = None
+            raise
 
         changes: list[str] = []
         if prev_base != proxy_url:
@@ -308,7 +319,6 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
                 backup_path=str(bak) if bak else None,
             )
 
-        settings_p = _settings_path()
         rollback = f"cp {bak} {settings_p}" if bak else f"edit {settings_p} manually"
         return ApplyResult(
             ok=True,

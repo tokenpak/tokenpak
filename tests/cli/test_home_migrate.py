@@ -535,6 +535,124 @@ def test_config_merge_adds_legacy_only_sections_and_keeps_comments(homes, capsys
     assert _items(capsys)["config.yaml"]["action"] == "CONFLICT"  # only the differing value left
 
 
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize("terminated", [True, False], ids=["terminated", "unterminated"])
+@pytest.mark.parametrize("nested", [False, True], ids=["append", "rewrite"])
+def test_config_merge_preserves_line_endings(homes, newline, terminated, nested):
+    """Regression: merging legacy YAML must not translate canonical line endings."""
+    import yaml
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    lines = [b"# caf\xc3\xa9", b"base: 1"]
+    old = b"base: 1\nadded: |\n  first\n  second\n"
+    expected = {"base": 1, "added": "first\nsecond\n"}
+    if nested:
+        lines = [b"# caf\xc3\xa9", b"section:", b"  base: 1"]
+        old = b"section:\n  base: 1\n  added: |\n    first\n    second\n"
+        expected = {"section": expected}
+    original = newline.join(lines) + (newline if terminated else b"")
+    dest = canonical / "config.yaml"
+    dest.write_bytes(original)
+    (legacy / "config.yaml").write_bytes(old)
+    before = tree_hash(legacy), tree_hash(canonical)
+    assert run() == 0
+    assert (tree_hash(legacy), tree_hash(canonical)) == before
+    assert run(apply=True) == 0
+    backups = list((canonical / "backups").rglob("config.yaml"))
+    assert [p.read_bytes() for p in backups] == [original]
+    assert (legacy / "config.yaml").read_bytes() == old
+    merged = dest.read_bytes()
+    assert yaml.safe_load(merged) == expected
+    remainder = merged.replace(newline, b"")
+    assert b"\n" not in remainder and b"\r" not in remainder
+    assert merged.endswith(newline)
+    if not nested:
+        assert merged.startswith(original + (b"" if terminated else newline))
+    assert run(apply=True) == 0
+    assert dest.read_bytes() == merged
+    assert [p.read_bytes() for p in backups] == [original]
+
+
+@pytest.mark.parametrize(
+    ("original", "appended", "existing"),
+    [
+        pytest.param(b"base: 1", b"\nadded: 2\n", {"base": 1}, id="no-line-break"),
+        pytest.param(b"", b"added: 2\n", {}, id="empty"),
+        pytest.param(b"# first\r\nbase: 1\n", b"added: 2\r\n", {"base": 1}, id="first-not-last"),
+        pytest.param(
+            b"# first\n# second\r\n# third\r\n# fourth\r\nbase: 1\n",
+            b"added: 2\n",
+            {"base": 1},
+            id="first-not-majority",
+        ),
+        pytest.param(b"# first\nbase: 1\r", b"added: 2\n", {"base": 1}, id="mixed-ending-in-cr"),
+        pytest.param(b"# first\rbase: 1\r", b"added: 2\r", {"base": 1}, id="all-cr"),
+        pytest.param(
+            b"# first\r\n# second\nbase: 1",
+            b"\r\nadded: 2\r\n",
+            {"base": 1},
+            id="unterminated-mixed",
+        ),
+    ],
+)
+def test_config_merge_append_preserves_original_bytes(
+    homes, monkeypatch, capsys, original, appended, existing
+):
+    """Keep mixed endings intact and use the first ending, or LF, for new lines."""
+    from tokenpak.core import config_loader
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    dest = canonical / "config.yaml"
+    dest.write_bytes(original)
+    (legacy / "config.yaml").write_bytes(b"added: 2\n")
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(config_loader, "_load_error", None)
+
+    # Give default text writes Windows newline translation on every host.
+    # Binary opens and all reads still go through the real filesystem.
+    real_open = Path.open
+
+    def open_with_windows_newlines(
+        path, mode="r", buffering=-1, encoding=None, errors=None, newline=None
+    ):
+        if path.is_relative_to(canonical) and "b" not in mode and "w" in mode and newline is None:
+            newline = "\r\n"
+        return real_open(path, mode, buffering, encoding, errors, newline)
+
+    monkeypatch.setattr(Path, "open", open_with_windows_newlines)
+
+    before = tree_hash(legacy), tree_hash(canonical)
+    assert run(as_json=True) == 0
+    [plan] = json.loads(capsys.readouterr().out)["items"]
+    assert plan == {
+        "path": "config.yaml",
+        "action": "MERGE",
+        "detail": "1 setting added: added",
+        "rows": 1,
+    }
+    assert (tree_hash(legacy), tree_hash(canonical)) == before
+
+    row = _doctor_row(capsys, "home_config")
+    assert row and row["status"] == "warn"
+    assert "added." in row["detail"]
+    assert "If the plan confirms the merge, run `tokenpak home migrate --apply`." in row["detail"]
+    assert (tree_hash(legacy), tree_hash(canonical)) == before
+
+    assert run(apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["items"] == [plan]
+    assert dest.read_bytes() == original + appended
+    assert config_loader.config_read_path() == dest
+    # Doctor can populate the process cache. Read as a fresh runtime would.
+    monkeypatch.setattr(config_loader, "_config", None)
+    assert config_loader.load_config() == {**existing, "added": 2}
+    backups = list((canonical / "backups").rglob("config.yaml"))
+    assert [p.read_bytes() for p in backups] == [original]
+    assert tree_hash(legacy) == before[0]
+
+
 def test_config_merge_nested_keeps_canonical_values(homes, capsys):
     import yaml
 

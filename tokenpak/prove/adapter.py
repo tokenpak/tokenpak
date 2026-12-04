@@ -26,7 +26,8 @@ Three axes, all user-extensible:
     - ``proxy``: HTTPS through the tokenpak proxy (compression, caching active)
     - ``cli``:   subprocess (``claude -p``, ``codex exec``, etc.)
 
-  **Model + pricing** — resolved from the built-in table or user config.
+  **Model + pricing** — selected from the built-in table or user config,
+  with seed catalog rates for built-in models when available.
 
 Users register custom providers in ``~/.tokenpak/prove/providers.yaml``::
 
@@ -62,6 +63,7 @@ import httpx
 import yaml
 
 from tokenpak import _paths
+from tokenpak.models import get_registry as _get_registry
 
 # ── Data classes ────────────────────────────────────────────────────────
 
@@ -256,12 +258,23 @@ def _get_model_rates(provider: str, model: str) -> dict[str, float]:
     """Get pricing rates for a model, with prefix fallback."""
     reg = _get_provider(provider)
     models = reg.get("models", {})
-    if model in models:
-        return models[model]
-    for key, rates in models.items():
-        if model.startswith(key):
-            return rates
-    return {"input": 3.0, "output": 15.0, "cached": 0.30}
+    key = model if model in models else next((key for key in models if model.startswith(key)), None)
+    if key is None:
+        return {"input": 3.0, "output": 15.0, "cached": 0.30}
+
+    rates = models[key]
+    if key in _load_user_providers().get(provider, {}).get("models", {}):
+        return rates
+
+    info = _get_registry().resolve(key)
+    if info.source != "seed" or (key != info.model_id and key not in info.aliases):
+        return rates
+    cache_read = info.cache_read_per_mtok
+    return {
+        "input": info.input_per_mtok,
+        "output": info.output_per_mtok,
+        "cached": rates["cached"] if cache_read is None else cache_read,
+    }
 
 
 def list_providers() -> list[dict[str, object]]:
