@@ -5643,6 +5643,7 @@ dev = [
     { name = "import-linter" },
     { name = "jinja2" },
     { name = "jsonschema" },
+    { name = "opentelemetry-api" },
     { name = "pydantic" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -5702,6 +5703,7 @@ retrieval = [
 serve = [
     { name = "fastapi" },
     { name = "jinja2" },
+    { name = "opentelemetry-api" },
     { name = "pydantic" },
     { name = "python-multipart" },
     { name = "starlette" },
@@ -5712,6 +5714,7 @@ telemetry = [
     { name = "fastapi" },
     { name = "flask" },
     { name = "jinja2" },
+    { name = "opentelemetry-api" },
     { name = "pydantic" },
     { name = "python-multipart" },
 ]
@@ -5741,6 +5744,8 @@ requires-dist = [
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.5.0" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5.0" },
     { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.24.0" },
+    { name = "opentelemetry-api", marker = "extra == 'serve'", specifier = "<1.46" },
+    { name = "opentelemetry-api", marker = "extra == 'telemetry'", specifier = "<1.46" },
     { name = "opentelemetry-exporter-otlp-proto-grpc", marker = "extra == 'otel'", specifier = ">=1.24.0" },
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'otel'", specifier = ">=1.24.0" },
     { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.24.0" },
