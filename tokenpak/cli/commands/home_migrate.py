@@ -1373,12 +1373,13 @@ def _write_receipt(
 
 
 def add_arguments(parser: Any) -> None:
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--apply",
         action="store_true",
         help="Write the changes (default: print the plan only)",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--dry-run",
         action="store_true",
         help="Print the plan without writing (this is the default)",
