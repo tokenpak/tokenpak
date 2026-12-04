@@ -1,5 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Migration through real directory symlinks and NTFS junctions."""
+
+import argparse
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -7,10 +12,174 @@ from pathlib import Path
 import pytest
 
 from tokenpak import _paths
+from tokenpak.cli.commands import home_migrate
+from tokenpak.cli.commands.home_cmd import cmd_home_migrate
+from tokenpak.cli.exit_codes import EXIT_FAILURE
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux symlink regression")
+
+@pytest.fixture
+def homes(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("TOKENPAK_HOME", " ")
+    monkeypatch.setattr(home_migrate, "busy_reasons", lambda *args, **kwargs: [])
+    legacy = tmp_path / ".tokenpak"
+    legacy.mkdir()
+    return legacy, tmp_path / ".tpk"
 
 
+def make_junction(link, target):
+    subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/j", str(link), str(target)],
+        check=True,
+        capture_output=True,
+    )
+    assert link.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
+@pytest.fixture(params=["symlink", "junction"])
+def directory_link(request):
+    if request.param == "junction":
+        if os.name != "nt":
+            pytest.skip("NTFS junctions require Windows")
+        return make_junction
+
+    def make_symlink(link, target):
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as error:
+            if os.name == "nt" and error.winerror == 1314:
+                pytest.skip("Windows symlink creation requires additional privileges")
+            raise
+        assert link.is_symlink()
+
+    return make_symlink
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_dangling_canonical_home(homes, directory_link, apply, as_json, capsys, monkeypatch):
+    legacy, canonical = homes
+    source = legacy / "config.json"
+    source.write_bytes(b'{"port": 8765}')
+    target = canonical.with_name("target")
+    target.mkdir()
+    directory_link(canonical, target)
+    target.rmdir()
+    before = os.readlink(canonical)
+    assert not canonical.exists()
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("a dangling canonical home should be rejected before the idle probe")
+
+    monkeypatch.setattr(home_migrate, "busy_reasons", unexpected_probe)
+    code = cmd_home_migrate(argparse.Namespace(apply=apply, as_json=as_json))
+    output = capsys.readouterr()
+
+    assert os.readlink(canonical) == before
+    assert not target.exists()
+    assert source.read_bytes() == b'{"port": 8765}'
+    assert sorted(p.name for p in legacy.iterdir()) == ["config.json"]
+    assert code == (EXIT_FAILURE if apply else 0)
+    if as_json:
+        result = json.loads(output.out)
+        assert result["outcome"] == ("incomplete" if apply else "planned")
+        assert result["summary"] == {"CONFLICT": 1}
+        assert result["receipt"] is None
+        assert "dangling" in result["items"][0]["detail"]
+    else:
+        assert "CONFLICT" in output.out
+        assert "dangling" in output.out
+        assert str(canonical) in output.out
+        assert "Restore the target or repair the link before retrying." in output.out
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux reports ENOTDIR for this link target")
+def test_canonical_link_target_has_a_file_parent(homes, capsys):
+    legacy, canonical = homes
+    (legacy / "config.json").write_text("{}", encoding="utf-8")
+    target_parent = canonical.with_name("file-parent")
+    target_parent.touch()
+    canonical.symlink_to(target_parent / "child", target_is_directory=True)
+    with pytest.raises(NotADirectoryError):
+        canonical.stat()
+
+    assert cmd_home_migrate(argparse.Namespace(apply=False, as_json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["summary"] == {"CONFLICT": 1}
+
+
+def test_canonical_root_probe_leaves_other_stat_errors_to_migration(homes, capsys, monkeypatch):
+    legacy, canonical = homes
+    (legacy / "config.json").write_text("{}", encoding="utf-8")
+    original_stat = Path.stat
+
+    def deny_root_stat(path, *args, **kwargs):
+        if path == canonical:
+            raise PermissionError("stat denied")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_root_stat)
+    assert cmd_home_migrate(argparse.Namespace(apply=False, as_json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["summary"] == {"COPY": 1}
+
+
+def test_working_canonical_home_link(homes, directory_link, capsys):
+    legacy, canonical = homes
+    source = legacy / "config.json"
+    source.write_bytes(b'{"port": 8765}')
+    target = canonical.with_name("target")
+    target.mkdir()
+    directory_link(canonical, target)
+    before = os.readlink(canonical)
+
+    assert cmd_home_migrate(argparse.Namespace(apply=False, as_json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["summary"] == {"COPY": 1}
+    assert list(target.iterdir()) == []
+
+    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["outcome"] == "complete"
+    assert result["receipt"] == "written"
+    assert os.readlink(canonical) == before
+    assert (target / source.name).read_bytes() == source.read_bytes() == b'{"port": 8765}'
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS junctions require Windows")
+@pytest.mark.parametrize("location", ["legacy", "canonical-directory", "canonical-file"])
+def test_dangling_state_junction(homes, location, capsys):
+    legacy, canonical = homes
+    canonical.mkdir()
+    if location == "legacy":
+        junction = legacy / "companion"
+        source = legacy / "config.json"
+    elif location == "canonical-directory":
+        junction = canonical / "companion"
+        source = legacy / "companion" / "settings.json"
+        source.parent.mkdir()
+    else:
+        junction = canonical / "config.json"
+        source = legacy / "config.json"
+
+    source.write_bytes(b'{"port": 8765}')
+    target = canonical.with_name("target")
+    target.mkdir()
+    make_junction(junction, target)
+    target.rmdir()
+    before = os.readlink(junction)
+
+    for apply in (False, True):
+        code = cmd_home_migrate(argparse.Namespace(apply=apply, as_json=True))
+        output = capsys.readouterr()
+        assert os.readlink(junction) == before
+        assert not target.exists()
+        assert source.read_bytes() == b'{"port": 8765}'
+        assert code == (EXIT_FAILURE if apply else 0)
+        result = json.loads(output.out)
+        assert result["summary"]["CONFLICT"] == 1
+        assert result["unresolved"][0]["path"] == junction.name
+        assert result["unresolved"][0]["legacy_copy"] is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux symlink regression")
 @pytest.mark.parametrize(
     ("relative", "child"),
     [("data", "file"), ("data", "link"), ("data", None), ("data/nested", "file")],
@@ -82,6 +251,7 @@ def test_apply_reports_dangling_directory_link(tmp_path, monkeypatch, relative, 
         assert sentinel.readlink() == Path("legacy-only")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux symlink regression")
 def test_apply_writes_through_working_directory_link(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("TOKENPAK_HOME", raising=False)
