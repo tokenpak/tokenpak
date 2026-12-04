@@ -19,15 +19,19 @@ The accepted section headings are `Added`, `Fixed`, `Changed`, `Compatibility`, 
 
 ### Release preparation
 
-The `release: prepare X.Y.Z` pull request collects entries with the commands below. Paste the block at a bash or dash prompt in a checkout of the repository. It runs the commands in a new bash process, so `set -e` stops them at the first failed command even when the block is the condition of `if`, `||`, `&&` or `!`. They read Git and GitHub only; they do not tag or publish. They stop with an error when a command fails or cannot write its file, when the nearest tag on `main` is not the latest release, when the local `main` differs from `main` on GitHub, when the list of merged pull requests is not one JSON list, reaches `--limit` or names a pull request or merge commit twice, or when a listed pull request lacks a number from 1 to 999999999 written as digits, a text title, a description that is text or null, or a merge commit with a full commit ID, so an empty section of output means that nothing was found. Printed titles and lines show each control or invisible formatting character as `�`. They were checked in bash 5.2.21 with git 2.43.0, gh 2.45.0, jq 1.7.1 (`jq --version` prints `jq-1.7`) and GNU coreutils 9.4 on Ubuntu 24.04, pasted at a bash 5.2.21 or dash 0.5.12 prompt. Other versions have not been checked.
+The `release: prepare X.Y.Z` pull request collects entries with the commands below. Paste the block at a bash or dash prompt in a checkout of the repository. It runs the commands in a new bash process, without `BASH_ENV`, inherited shell functions or `~/.jq`, so `set -e` stops them at the first failed command even when the block is the condition of `if`, `||`, `&&` or `!`. They still use the `git`, `gh` and `jq` on your `PATH` with your git and gh configuration, so run them in an environment you trust. They read Git and GitHub only; they do not tag or publish. They stop with an error when a command fails or cannot write its file, when the nearest tag on `main` is not the latest release or has a character other than an ASCII letter, a digit, `.`, `_`, `+` or `-` in its name, when the merge commit of a listed pull request is not in the checkout, when the local `main` differs from `main` on GitHub, when the list of merged pull requests is not one JSON list, reaches `--limit` or names a pull request or merge commit twice, or when a listed pull request lacks a number from 1 to 999999999 that jq prints as plain digits, a text title, a description that is text or null, or a merge commit with a full commit ID, so an empty section of output means that nothing was found. Printed titles, commit subjects and description lines show each control character, invisible character and space other than an ASCII space as `�`. When the commands stop with an error, they delete their directory. They were checked in bash 5.2.21 with git 2.43.0, gh 2.45.0, jq 1.7.1 (`jq --version` prints `jq-1.7`) and GNU coreutils 9.4 on Ubuntu 24.04, pasted at a bash 5.2.21 or dash 0.5.12 prompt. Other versions have not been checked.
 
 ```bash
-bash -c "$(cat <<'EOF'
+env -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS bash -c "$(cat <<'EOF'
+unset -f $(compgen -A function)
 set -euo pipefail
+jq() { HOME=/dev/null command jq "$@"; }
 RE='^[^[:alnum:]]*(([0-9]+|[a-z])[.)][^[:alnum:]]*)?(\[[ x]\][^[:alnum:]]*)?([a-z]+[ \t]+)?change[ _-]?logs?(?!\.md)([ \t]+[a-z]+)?[ \t]*([^[:alpha:][:space:]]|$|(none|added|fixed|changed|compatibility|known|security|removed|deprecated)\b)'
-SHOW='def shown: gsub("[\\p{Cc}\\p{Cf}]"; "\ufffd");'
+SHOW='def shown: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\p{Default_Ignorable_Code_Point}]|(?! )\\p{Zs}"; "\ufffd");'
 git fetch origin --tags
 TAG=$(git describe --tags --abbrev=0 origin/main)
+jq -en --arg t "$TAG" '$t | test("\\A[0-9A-Za-z._+-]+\\z")' > /dev/null ||
+  { echo "the nearest tag name has a character other than an ASCII letter, a digit, ., _, + or -" >&2; exit 1; }
 MAIN=$(git rev-parse origin/main)
 LATEST=$(gh release view -R tokenpak/tokenpak --json tagName --jq .tagName)
 REMOTE=$(gh api repos/tokenpak/tokenpak/commits/main --jq .sha)
@@ -35,6 +39,7 @@ REMOTE=$(gh api repos/tokenpak/tokenpak/commits/main --jq .sha)
 [ "$MAIN" = "$REMOTE" ] || { echo "origin/main $MAIN is not main on GitHub ($REMOTE); run again" >&2; exit 1; }
 TAGC=$(git rev-parse "$TAG^{commit}")
 D=$(mktemp -d)
+trap 'rc=$?; [ "$rc" -eq 0 ] || rm -rf -- "$D"' EXIT
 echo "tag $TAG $TAGC, main $MAIN, files in $D"
 SINCE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d "$TAG")
 gh pr list -R tokenpak/tokenpak --state merged --base main --search "merged:>=$SINCE" \
@@ -58,13 +63,16 @@ C=$(wc -l < "$D/range.txt")
 echo "== (1) $N listed, $R in the release, $C commits on main since $TAG"
 echo "== (2) release commits that no listed pull request merged [pull requests GitHub links to them]"
 comm -13 "$D/merged.txt" "$D/range.txt" | while read -r c; do
-  s=$(git log -1 --format='%h %s' "$c")
+  s=$(git log -1 --format='%h %s' "$c" | jq -Rr "$SHOW"'shown')
   p=$(gh api "repos/tokenpak/tokenpak/commits/$c/pulls" --jq '[.[].number] | join(",")')
   echo "$s [$p]"
 done
 echo "== (3) listed pull requests that are neither in the release nor in $TAG"
 comm -23 "$D/merged.txt" "$D/range.txt" | while read -r c; do
-  git merge-base --is-ancestor "$c" "$TAG" 2>/dev/null ||
+  git cat-file -e "$c^{commit}" || { echo "merge commit $c of a listed pull request is not in this checkout; run again" >&2; exit 1; }
+  rc=0; git merge-base --is-ancestor "$c" "$TAG" || rc=$?
+  [ "$rc" -le 1 ] || exit "$rc"
+  [ "$rc" -eq 0 ] ||
     jq -r --arg c "$c" "$SHOW"'.[] | select(.mergeCommit.oid == $c) | "#\(.number)\t\(.title | shown)"' "$D/prs.json"
 done
 echo "== (4) candidate lines: pull request, line number (+ for the line after a candidate), text"
@@ -77,15 +85,17 @@ echo "== (5) pull requests with no Changelog: line"
 jq -r "$SHOW"'.[] | select((.body // "") | gsub("\r\n?"; "\n") | split("\n") | any(startswith("Changelog:")) | not)
   | "#\(.number)\t\(.title | shown)"' "$D/release.json"
 echo "== (6) pull requests that edited CHANGELOG.md"
-git log --first-parent --format='%h %s' "$TAG..$MAIN" -- CHANGELOG.md
+git log --first-parent --format='%h %s' "$TAG..$MAIN" -- CHANGELOG.md | jq -Rr "$SHOW"'shown'
 echo "== (7) changeset files changed in the release"
-git log --first-parent --format='%h %s' --name-status "$TAG..$MAIN" -- .changeset
+git log --first-parent --format='%h %s' --name-status "$TAG..$MAIN" -- .changeset |
+  jq -Rr "$SHOW"'gsub("\t"; " ") | shown'
 echo "== (8) commits whose message mentions a revert"
-git log --format='%h %s' -i --grep='revert' --grep='back out' "$TAG..$MAIN"
+git log --format='%h %s' -i --grep='revert' --grep='back out' "$TAG..$MAIN" | jq -Rr "$SHOW"'shown'
 echo "== (9) other lines that mention a change log, in pull requests that have a Changelog: line"
 jq -r --arg re "$RE" "$SHOW"'.[] | .number as $n | ((.body // "") | gsub("\r\n?"; "\n") | split("\n")) as $l
   | select(any($l[]; startswith("Changelog:"))) | range($l | length) as $i
-  | select(($l[$i] | gsub("<[^>]*>"; "") | gsub("[^[:alnum:]]"; "") | test("changelog"; "i"))
+  | select(($l[$i] | gsub("<[^>]*>"; "") | gsub("\\p{Default_Ignorable_Code_Point}"; "") | gsub("[^[:alnum:]]"; "")
+      | test("changelog"; "i"))
     and ($l[$i] | test($re; "i") | not))
   | "#\($n)\tL\($i + 1)\t\($l[$i] | shown)"' "$D/release.json"
 EOF
@@ -108,7 +118,7 @@ EOF
    - a line whose pull request an entry under `## [Unreleased]` already links with a different section or text, so that only one is kept;
    - an entry under `## [Unreleased]` with no pull request link or under a heading that is not accepted. `git log -S'<words of the entry>' --format='%h %s' -- CHANGELOG.md` finds the pull request that added it.
 
-The commands find the release range, the pull requests outside it, release commits without a pull request, the candidate lines with their line numbers and the lines that follow them, the pull requests without a line, those that edited `CHANGELOG.md`, the changeset files, the commits that mention a revert and, in pull requests that have a `Changelog:` line, every other line that mentions a change log. A line mentions a change log when its letters and digits, after HTML tags are removed, contain `changelog` in any case, so `Change log:`, `CHANGE-LOG`, `<b>Change</b>log` and a word broken by an invisible character count. A word written with character references such as `&#103;` or with look-alike letters of another script does not count. A pull request with no `Changelog:` line is listed in output (5) whatever its other lines say, and a line that does not mention a change log is not a changelog line. They read each of `\r\n`, `\r` and `\n` as a line break, as Markdown does, because many pull request descriptions end their lines with `\r\n`. Classifying each line of outputs (4) and (9), finding lines inside fenced code blocks and HTML comments (in `release.json`), and comparing entries with `## [Unreleased]` and with changeset files are done by hand. Delete the printed directory when the release pull request is ready, or when the commands stop after printing it.
+The commands find the release range, the pull requests outside it, release commits without a pull request, the candidate lines with their line numbers and the lines that follow them, the pull requests without a line, those that edited `CHANGELOG.md`, the changeset files, the commits that mention a revert and, in pull requests that have a `Changelog:` line, every other line that mentions a change log. A line mentions a change log when, after HTML tags and invisible characters (Unicode `Default_Ignorable_Code_Point`) are removed, its letters and digits contain the ASCII letters `changelog` in any case, so `Change log:`, `CHANGE-LOG`, `<b>Change</b>log` and a word broken by an invisible character count. A word written with character references such as `&#103;`, or with other letters, such as fullwidth, small capital, mathematical or look-alike letters of another script, does not count. A pull request with no `Changelog:` line is listed in output (5) whatever its other lines say, and a line that does not mention a change log is not a changelog line. They read each of `\r\n`, `\r` and `\n` as a line break, as Markdown does, because many pull request descriptions end their lines with `\r\n`. Classifying each line of outputs (4) and (9), finding lines inside fenced code blocks and HTML comments (in `release.json`), and comparing entries with `## [Unreleased]` and with changeset files are done by hand. Delete the printed directory when the release pull request is ready.
 
 ## How a fix is tested
 
