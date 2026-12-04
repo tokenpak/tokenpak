@@ -18,12 +18,12 @@ import types
 
 import pytest
 
-from tokenpak import _cli_core
+from tokenpak import _cli_core, _interactive
 
 
 @pytest.fixture(autouse=True)
 def _reset_no_tui_flag(monkeypatch):
-    monkeypatch.setattr(_cli_core, "_NO_TUI_FLAG", False)
+    monkeypatch.setattr(_interactive, "_NO_TUI_FLAG", False)
     yield
 
 
