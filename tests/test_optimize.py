@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import unittest
+from datetime import date
 from unittest.mock import patch
 
 import pytest
@@ -14,6 +16,7 @@ from tokenpak.cli.commands.optimize import (
     _model_cost_per_request,
     run_optimize,
 )
+from tokenpak.models import _registry
 
 
 @pytest.fixture(autouse=True)
@@ -195,6 +198,45 @@ def test_optimize_json_without_license_or_database(session, capsys):
     assert data["redundancy"]["redundant_tokens"] == 0
     assert len(data["recommendations"]) == 1
     assert data["recommendations"][0]["apply_cmd"] == "tokenpak config set compression aggressive"
+
+
+@pytest.mark.parametrize("rejected_input", [8, 12], ids=["retired", "negative-savings"])
+def test_optimize_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, rejected_input):
+    models = {
+        "gpt-source-1": {"tier": 3, "input": 10, "output": 20},
+        "gpt-rejected-1": {"tier": 2, "input": rejected_input, "output": 18},
+        "gpt-eligible-1": {"tier": 2, "input": 5, "output": 10},
+    }
+    if rejected_input < 10:
+        models["gpt-rejected-1"]["retired_on"] = "2000-01-01"
+    for row in models.values():
+        row["provider"] = "openai"
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
+    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+    monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+
+    db = tmp_path / "monitor.db"
+    monkeypatch.setenv("TOKENPAK_DB", str(db))
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE requests (model TEXT, timestamp TEXT, input_tokens INTEGER, "
+            "output_tokens INTEGER, estimated_cost REAL)"
+        )
+        # Imported rows without an input token count use the registry savings directly.
+        conn.execute(
+            "INSERT INTO requests VALUES (?, ?, ?, ?, ?)",
+            ("gpt-source-1", date.today().isoformat(), 0, 1000, 0.02),
+        )
+    conn.close()
+
+    with patch("tokenpak.cli.commands.optimize._proxy_get", return_value=None):
+        run_optimize(as_json=True)
+    model = json.loads(capsys.readouterr().out)["model"]
+    assert model["current_model"] == "gpt-source-1"
+    assert model["best_alternative"] == "gpt-eligible-1"
+    assert model["alt_savings_pct"] == 50
+    assert model["alt_cost_per_request"] == 0.01
 
 
 if __name__ == "__main__":

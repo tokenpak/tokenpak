@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import json
 import threading
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 from tokenpak.models import (
     ModelRegistry,
     PricingContext,
+    _registry,
     detect_provider,
     get_all_tiers,
     get_cheaper_alternative,
@@ -23,6 +25,148 @@ from tokenpak.models import (
     known_models,
     translate_model,
 )
+from tokenpak.telemetry.pricing import PricingCatalog
+
+
+@pytest.fixture
+def cheaper_catalog(tmp_path, monkeypatch):
+    def load(rows):
+        path = tmp_path / "catalog.json"
+        models = {"gpt-source-1": {"provider": "openai", "tier": 3, "input": 10, "output": 20}}
+        for model, overrides in rows.items():
+            models[model] = {"provider": "openai", "tier": 2, "input": 8, "output": 16}
+            models[model].update(overrides)
+        path.write_text(json.dumps({"models": models}), encoding="utf-8")
+        monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", path)
+        return ModelRegistry(), path
+
+    return load
+
+
+@pytest.mark.parametrize(
+    "ineligible",
+    [
+        {"retired_on": "2000-01-01", "price_status": "historical"},
+        {"price_status": "estimate"},
+        {"input": 12},
+        {"input": 10},
+        {"output": 22},
+        {"output": 20},
+    ],
+    ids=["retired", "estimated", "higher-input", "equal-input", "higher-output", "equal-output"],
+)
+def test_cheaper_alternative_filters_catalog_candidates(cheaper_catalog, ineligible):
+    registry, _ = cheaper_catalog(
+        {
+            "gpt-rejected-1": ineligible,
+            "gpt-eligible-1": {"input": 3.5, "output": 7, "tier": 1},
+        }
+    )
+    assert registry.get_cheaper_alternative("gpt-source-1") == ("gpt-eligible-1", 0.65)
+
+
+def test_cheaper_alternative_no_eligible_model(cheaper_catalog):
+    registry, _ = cheaper_catalog({"gpt-rejected-1": {"price_status": "estimate"}})
+    assert registry.get_cheaper_alternative("gpt-source-1") is None
+
+
+@pytest.mark.parametrize("rate", [None, float("nan"), float("inf"), -1, True])
+@pytest.mark.parametrize("field", ["input", "output"])
+def test_cheaper_alternative_filters_invalid_catalog_candidates(cheaper_catalog, field, rate):
+    registry, _ = cheaper_catalog({"gpt-rejected-1": {field: rate}})
+    assert registry.get_cheaper_alternative("gpt-source-1") is None
+
+
+def test_cheaper_alternative_preserves_eligible_tier_and_price_ranking(cheaper_catalog):
+    registry, _ = cheaper_catalog(
+        {
+            "gpt-lower-price-1": {"input": 6},
+            "gpt-higher-price-1": {"input": 7, "price_status": "historical"},
+            "gpt-lower-tier-1": {"input": 9, "tier": 1},
+        }
+    )
+    assert registry.get_cheaper_alternative("gpt-source-1") == ("gpt-higher-price-1", 0.3)
+
+
+def test_cheaper_alternative_retirement_at_utc_midnight(cheaper_catalog, monkeypatch):
+    instant = datetime(2026, 12, 3, 23, 59, 59, tzinfo=timezone.utc)
+    local_zone = timezone(timedelta(hours=-8))
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return instant.astimezone(local_zone).replace(tzinfo=None)
+            return instant.astimezone(tz)
+
+    class FrozenLocalDate(date):
+        @classmethod
+        def today(cls):
+            return instant.astimezone(local_zone).date()
+
+    monkeypatch.setattr(_registry, "datetime", FrozenDateTime, raising=False)
+    monkeypatch.setattr(_registry, "date", FrozenLocalDate, raising=False)
+    registry, _ = cheaper_catalog(
+        {
+            "gpt-retires-first-1": {"retired_on": "2026-12-04"},
+            "gpt-retires-next-1": {"retired_on": "2026-12-05", "input": 7},
+        }
+    )
+    assert registry.get_cheaper_alternative("gpt-source-1") == ("gpt-retires-first-1", 0.2)
+    instant += timedelta(seconds=1)
+    assert registry.get_cheaper_alternative("gpt-source-1") == ("gpt-retires-next-1", 0.3)
+
+
+def test_catalog_pricing_readers_preserve_rates_and_aliases(cheaper_catalog):
+    registry, path = cheaper_catalog(
+        {
+            "gpt-first-1": {
+                "aliases": ["gpt-alias"],
+                "retired_on": "2000-01-01",
+                "price_status": "historical",
+            },
+            "gpt-second-1": {
+                "aliases": ["gpt-alias"],
+                "input": 7,
+                "retired_on": None,
+                "price_status": None,
+            },
+            "gpt-estimated-1": {"price_status": "estimate"},
+        }
+    )
+    catalog = PricingCatalog.load(path)
+    for model in ("gpt-alias", "gpt-first-1", "gpt-estimated-1", "gpt-source-1"):
+        info = registry.resolve(model)
+        rates = catalog.get_model(model)
+        assert rates.model == info.model_id
+        assert rates.input_per_token * 1_000_000 == pytest.approx(info.input_per_mtok)
+        assert rates.output_per_token * 1_000_000 == pytest.approx(info.output_per_mtok)
+    retired = registry.resolve("gpt-first-1")
+    assert retired.retired_on == date(2000, 1, 1)
+    assert retired.price_status == "historical"
+    assert registry.resolve("gpt-estimated-1").price_status == "estimate"
+    for model in ("gpt-alias", "gpt-source-1"):
+        assert registry.resolve(model).retired_on is None
+        assert registry.resolve(model).price_status == "official"
+
+
+def test_real_catalog_cheaper_alternatives_reduce_both_rates():
+    registry = ModelRegistry()
+    violations = []
+    for model in registry.all_models():
+        result = registry.get_cheaper_alternative(model.model_id)
+        if result is None:
+            continue
+        alternative_id, savings = result
+        alternative = registry.resolve(alternative_id)
+        if not (
+            savings >= 0
+            and alternative.input_per_mtok < model.input_per_mtok
+            and alternative.output_per_mtok < model.output_per_mtok
+        ):
+            violations.append((model.model_id, alternative_id, savings))
+    assert violations == []
+
 
 # ---------------------------------------------------------------------------
 # Known models: exact match from seed catalog
