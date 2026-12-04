@@ -1,6 +1,13 @@
 """Tests for agent/compression/directives.py"""
 
+import math
+from decimal import Decimal
+from fractions import Fraction
+
+import pytest
+
 from tokenpak.compression.directives import (
+    DirectiveCache,
     DirectiveResult,
     apply_agent_dedup,
     apply_compression_directives,
@@ -558,13 +565,224 @@ class TestNewDirectivesInKnownActions:
 
 
 # ---------------------------------------------------------------------------
-# DirectiveCache
+# Directive token caps
 # ---------------------------------------------------------------------------
 
-from tokenpak.compression.directives import DirectiveCache
+
+class StringLikeBudget:
+    def __str__(self):
+        return "1"
+
+
+BUDGET_SEGMENT = {"content": "one\ntwo\nthree\nfour", "tokens": 4}
+BUDGET_ACTIONS = ("recipe_override", "budget_adjustment")
+
+
+def budget_directive(action, **params):
+    return {"action": action, "target": "segment_0", "params": params}
+
+
+def assert_budget_result(action, cap, updated, applied, skipped):
+    expected = {**BUDGET_SEGMENT, "_compressed": action}
+    label = f"{action}(segment_0)"
+    if action == "recipe_override":
+        expected["max_tokens"] = cap
+        assert type(updated[0]["max_tokens"]) is int
+    else:
+        expected["_budget_cap"] = cap
+        assert type(updated[0]["_budget_cap"]) is int
+        if cap < 4:
+            expected["content"] = "one"
+            expected["tokens"] = cap
+    assert updated == [expected]
+    assert applied == [label]
+    assert skipped == []
+
+
+@pytest.mark.parametrize("action", BUDGET_ACTIONS)
+@pytest.mark.parametrize(
+    ("value", "cap"),
+    [
+        (1, 1),
+        (1.0, 1),
+        (" +1 ", 1),
+        ("1_000", 1000),
+        (0, 0),
+        (-0.0, 0),
+        ("-0", 0),
+        (10**400, 10**400),
+        pytest.param(10**5000, 10**5000, id="huge-int"),
+        (float(2**60), 2**60),
+    ],
+)
+def test_exact_directive_caps(action, value, cap):
+    directives = [budget_directive(action, max_tokens=value, reduction_pct=0.5)]
+    direct = apply_compression_directives([BUDGET_SEGMENT], directives)
+    assert_budget_result(action, cap, *direct)
+    result = apply_directives([BUDGET_SEGMENT], [], {"compression": directives})
+    assert_budget_result(action, cap, result.segments, result.applied, result.skipped)
+    assert result.tokens_saved == (max(0, 4 - cap) if action == "budget_adjustment" else 0)
+
+
+@pytest.mark.parametrize("action", BUDGET_ACTIONS)
+@pytest.mark.parametrize(
+    "value",
+    [
+        math.nextafter(1, 2),
+        math.nextafter(1, 0),
+        math.nextafter(0, -1),
+        0.5,
+        -1,
+        -1.0,
+        "-1",
+        True,
+        False,
+        math.nan,
+        math.inf,
+        -math.inf,
+        "1.0",
+        "1e0",
+        "bad",
+        "",
+        b"1",
+        [],
+        {},
+        (1,),
+        Decimal("1"),
+        Fraction(1),
+        1 + 0j,
+        StringLikeBudget(),
+    ],
+)
+def test_invalid_directive_caps_skip_without_reduction(action, value):
+    directives = [budget_directive(action, max_tokens=value, reduction_pct=0.5)]
+    expected = ([BUDGET_SEGMENT], [], [f"{action}(segment_0)"])
+    assert apply_compression_directives([BUDGET_SEGMENT], directives) == expected
+    result = apply_directives([BUDGET_SEGMENT], [], {"compression": directives})
+    assert (result.segments, result.applied, result.skipped) == expected
+    assert result.tokens_saved == 0
+
+
+@pytest.mark.parametrize("cap_params", [{}, {"max_tokens": None}])
+@pytest.mark.parametrize(
+    ("action", "params", "changes"),
+    [
+        (
+            "recipe_override",
+            {"recipe_name": "debug", "priority_order": [], "required_blocks": [1]},
+            {"_recipe_name": "debug", "_priority_order": [], "_required_blocks": [1]},
+        ),
+        ("budget_adjustment", {}, {}),
+        (
+            "budget_adjustment",
+            {"reduction_pct": 0.5},
+            {"content": "one\ntwo", "tokens": 2, "_budget_reduction": 0.5},
+        ),
+    ],
+)
+def test_absent_directive_caps_preserve_behavior(cap_params, action, params, changes):
+    directives = [budget_directive(action, **cap_params, **params)]
+    expected = {**BUDGET_SEGMENT, "_compressed": action, **changes}
+    label = f"{action}(segment_0)"
+    assert apply_compression_directives([BUDGET_SEGMENT], directives) == ([expected], [label], [])
+    result = apply_directives([BUDGET_SEGMENT], [], {"compression": directives})
+    assert result.segments == [expected]
+    assert result.applied == [label]
+    assert result.skipped == []
+    assert result.tokens_saved == 4 - expected["tokens"]
+
+
+@pytest.mark.parametrize("action", BUDGET_ACTIONS)
+@pytest.mark.parametrize("cap", [math.nan, math.nextafter(1, 2)], ids=["nan", "fractional"])
+@pytest.mark.parametrize("mixed", [False, True], ids=["skipped-only", "mixed"])
+def test_skipped_directive_preserves_server_result(action, cap, mixed):
+    blocks = [{"id": 1}]
+    directives = [budget_directive(action, max_tokens=cap, reduction_pct=0.5)]
+    if mixed:
+        directives.append(budget_directive("budget_adjustment", max_tokens=2))
+
+    calls = []
+
+    def local_recipe(segments, vault_blocks):
+        calls.append((segments, vault_blocks))
+        return DirectiveResult(segments=[{"content": "local", "tokens": 1}])
+
+    result = apply_directives(
+        [BUDGET_SEGMENT], blocks, {"compression": directives}, local_recipe_fn=local_recipe
+    )
+    assert calls == []
+    assert result.vault_blocks == blocks
+    assert result.skipped == [f"{action}(segment_0)"]
+    if mixed:
+        assert result.applied == ["budget_adjustment(segment_0)"]
+        assert result.segments == [
+            {
+                "content": "one\ntwo",
+                "tokens": 2,
+                "_budget_cap": 2,
+                "_compressed": "budget_adjustment",
+            }
+        ]
+        assert result.tokens_saved == 2
+    else:
+        assert result.applied == []
+        assert result.segments == [BUDGET_SEGMENT]
+        assert result.tokens_saved == 0
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [{}, {"compression": []}, {"compression": [budget_directive("unknown", max_tokens=1)]}],
+    ids=["missing", "empty", "unknown-action"],
+)
+def test_local_recipe_runs_when_no_server_directives_are_eligible(raw):
+    blocks = [{"id": 1}]
+    calls = []
+    fallback = DirectiveResult(
+        segments=[{"content": "local", "tokens": 1}], applied=["local"], tokens_saved=3
+    )
+
+    def local_recipe(segments, vault_blocks):
+        calls.append((segments, vault_blocks))
+        return fallback
+
+    result = apply_directives([BUDGET_SEGMENT], blocks, raw, local_recipe_fn=local_recipe)
+    assert calls == [([BUDGET_SEGMENT], blocks)]
+    assert result is fallback
+    assert result.segments == [{"content": "local", "tokens": 1}]
+    assert result.applied == ["local"]
+    assert result.skipped == []
+    assert result.tokens_saved == 3
 
 
 class TestDirectiveCache:
+    def test_unencodable_payload_is_not_cached(self):
+        cache = DirectiveCache()
+        raw = {"compression": [budget_directive("recipe_override", max_tokens=StringLikeBudget())]}
+        cache.set(raw, parse_directives(raw))
+        assert cache.size == 0
+        assert cache.get(raw) is None
+        assert cache.invalidate(raw) is False
+
+    @pytest.mark.parametrize("action", BUDGET_ACTIONS)
+    @pytest.mark.parametrize("valid_first", [True, False])
+    def test_cache_does_not_conflate_text_with_unsupported_cap(self, action, valid_first):
+        caps = ["1", StringLikeBudget()]
+        if not valid_first:
+            caps.reverse()
+        cache = DirectiveCache()
+        for cap in caps:
+            raw = {"compression": [budget_directive(action, max_tokens=cap)]}
+            result = apply_directives([BUDGET_SEGMENT], [], raw, cache=cache)
+            if isinstance(cap, str):
+                assert_budget_result(action, 1, result.segments, result.applied, result.skipped)
+                assert result.tokens_saved == (3 if action == "budget_adjustment" else 0)
+            else:
+                assert result.segments == [BUDGET_SEGMENT]
+                assert result.applied == []
+                assert result.skipped == [f"{action}(segment_0)"]
+                assert result.tokens_saved == 0
+
     def test_cache_hit_returns_parsed(self):
         cache = DirectiveCache()
         raw = {"compression": [{"target": "segment_0", "action": "prune", "params": {}}]}
