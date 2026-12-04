@@ -35,6 +35,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from ._loopback_url import matches_any
+
 # ANSI markers, gated on a TTY so piped/JSON output stays clean.
 _GREEN = "\033[92m"
 _YELLOW = "\033[93m"
@@ -125,6 +127,10 @@ def _routing_keys(env: Any) -> list[str]:
 
     if not isinstance(env, dict):
         return []
+    # The default loopback routes match by endpoint, as doctor's route check
+    # does, so a spelling such as http://LOCALHOST:8766/ is recognized too.
+    # URLs taken from this process's environment still need an exact match: a
+    # differently spelled value is not evidence that TokenPak wrote it.
     loopback_proxy_urls = ("http://127.0.0.1:8766", "http://localhost:8766")
     keys = []
     # Install and integrate pair the profile with the Anthropic URL, including
@@ -134,14 +140,14 @@ def _routing_keys(env: Any) -> list[str]:
         keys.append("TOKENPAK_PROFILE")
     if "ANTHROPIC_BASE_URL" in env and (
         has_profile
-        or env["ANTHROPIC_BASE_URL"] in (install.PROXY_URL, setup.PROXY_URL, *loopback_proxy_urls)
+        or env["ANTHROPIC_BASE_URL"] in (install.PROXY_URL, setup.PROXY_URL)
+        or matches_any(env["ANTHROPIC_BASE_URL"], loopback_proxy_urls)
     ):
         keys.append("ANTHROPIC_BASE_URL")
-    if env.get("OPENAI_BASE_URL") in (
-        setup.OPENAI_PROXY_URL,
-        "http://127.0.0.1:8767",
-        *loopback_proxy_urls,
-        *(f"{url}/v1" for url in loopback_proxy_urls),
+    openai_url = env.get("OPENAI_BASE_URL")
+    if openai_url == setup.OPENAI_PROXY_URL or matches_any(
+        openai_url,
+        ("http://127.0.0.1:8767", *loopback_proxy_urls, *(f"{u}/v1" for u in loopback_proxy_urls)),
     ):
         keys.append("OPENAI_BASE_URL")
     return keys
