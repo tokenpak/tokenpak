@@ -4,9 +4,72 @@ Before every push, run `python scripts/ci_ruff.py` from the repository root and 
 
 ## Changelog entries
 
-These instructions apply to pull requests prepared under `AGENTS.md`. A pull request edits `CHANGELOG.md` only when its task names that file. Otherwise, write each entry on a `Changelog:` line in the pull request description using a section heading from `CHANGELOG.md`. For example, `Changelog: Fixed: The status command shows the active profile.` Write `Changelog: none` when the change has no user-visible effect. The `release: prepare X.Y.Z` pull request moves these entries from merged pull requests into `CHANGELOG.md`.
+These instructions apply to pull requests prepared under `AGENTS.md`. A pull request edits `CHANGELOG.md` only when its task names that file. Otherwise, write each entry on a `Changelog:` line in the pull request description using one of the accepted section headings below. For example, `Changelog: Fixed: The status command shows the active profile.` Write `Changelog: none` when the change has no user-visible effect. The `release: prepare X.Y.Z` pull request moves these entries from merged pull requests into `CHANGELOG.md`.
 
 Other contributors follow step 5 of "Submitting Changes" in `CONTRIBUTING.md`, which calls for adding an entry directly under `## [Unreleased]` in `CHANGELOG.md` with a link to the pull request.
+
+### Line format
+
+A `Changelog:` line starts with `Changelog:`, with no indentation, list marker or emphasis before it, and has one of two forms:
+
+- `Changelog: <section>: <text>`, where `<section>` is an accepted heading spelled and capitalized as listed and `<text>` is not empty. Write one line for each entry, so a pull request with changes in two sections writes two lines.
+- `Changelog: none`, alone or followed by a reason in parentheses, such as `Changelog: none (tests only).` A pull request with a `none` line has no entry lines.
+
+The accepted section headings, in the order a release lists them, are `Added`, `Fixed`, `Changed`, `Compatibility`, `Known issues` and `Security`. Releases since 1.28.0 use only these headings, and they include the four that `CONTRIBUTING.md` names. Older releases in `CHANGELOG.md` also use headings such as `Removed` and `Dependencies`, which are not accepted for new entries.
+
+### Release preparation
+
+The `release: prepare X.Y.Z` pull request collects entries with the commands below. They read Git and GitHub only; they do not tag or publish. They stop with an error when a command fails or cannot write its file, when the nearest tag on `main` is not the latest release, or when the list reaches `--limit`, so an empty section of output means that nothing was found. They were run in bash 5.2 with git 2.43.0, gh 2.45.0, jq 1.7 and GNU coreutils 9.4 on Ubuntu 24.04.
+
+```sh
+(
+set -euo pipefail
+git fetch origin --tags
+TAG=$(git describe --tags --abbrev=0 origin/main)
+MAIN=$(git rev-parse origin/main)
+LATEST=$(gh release view -R tokenpak/tokenpak --json tagName --jq .tagName)
+[ "$TAG" = "$LATEST" ] || { echo "nearest tag $TAG is not the latest release $LATEST" >&2; exit 1; }
+echo "tag $TAG $(git rev-parse "$TAG^{commit}"), main $MAIN"
+D=$(mktemp -d)  # working files stay out of the checkout
+SINCE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d "$TAG")
+gh pr list -R tokenpak/tokenpak --state merged --base main --search "merged:>=$SINCE" \
+  --limit 300 --json number,title,body,mergeCommit > "$D/prs.json"
+N=$(jq length "$D/prs.json")
+[ "$N" -lt 300 ] || { echo "$N pull requests reached --limit 300; raise it" >&2; exit 1; }
+git rev-list "$TAG..$MAIN" | sort > "$D/range.txt"
+jq -r '.[].mergeCommit.oid' "$D/prs.json" | sort > "$D/merged.txt"
+jq --rawfile r "$D/range.txt" '($r | split("\n")) as $s | [.[] | select(.mergeCommit.oid | IN($s[]))]' \
+  "$D/prs.json" > "$D/release.json"
+echo "== (1) $N listed, $(jq length "$D/release.json") in $TAG..$MAIN, $(wc -l < "$D/range.txt") commits"
+echo "== (2) release commits that no listed pull request merged"
+comm -13 "$D/merged.txt" "$D/range.txt"
+echo "== (3) candidate lines"
+jq -r '.[] | .number as $n | (.body // "") | split("\n")[]
+  | select(test("^[\\s>*_`+.)0-9-]*changelog[*_`]*\\s*:"; "i")) | "#\($n)\t\(.)"' "$D/release.json"
+echo "== (4) pull requests with no Changelog: line"
+jq -r '.[] | select((.body // "") | split("\n") | any(startswith("Changelog:")) | not)
+  | "#\(.number)\t\(.title)"' "$D/release.json"
+echo "== (5) pull requests that edited CHANGELOG.md"
+git log --format='%h %s' "$TAG..$MAIN" -- CHANGELOG.md
+echo "== (6) changeset files added in the release"
+git log --format='%h %s' --name-only --diff-filter=A "$TAG..$MAIN" -- .changeset
+)
+```
+
+1. Record the tag, its commit and the `main` commit from the first line of output in the release pull request. If the list reaches `--limit`, raise the limit in both places and run the commands again. GitHub reads the date in `merged:>=` as a UTC day, so the list also holds pull requests merged earlier that day, before the tag. `release.json` keeps only the pull requests whose merge commit is in the release range, and output (1) gives the counts.
+2. Classify each line of output (3) by the line format as an entry, a `none` or a reported issue. Their counts add up to the number of lines in output (3). Each entry becomes `- <text> ([#123](https://github.com/tokenpak/tokenpak/pull/123))` under its section, with the number of its pull request.
+3. Keep every entry under `## [Unreleased]`, including entries added through `CONTRIBUTING.md`, and move them with their sections into the new `## [X.Y.Z] — YYYY-MM-DD` section. When a line has the same section and text as an entry already there, list the entry once, with the pull request link.
+4. List each pull request in output (4) in the release pull request. The task for the release names them as well. Mark the ones that output (5) or a link in `## [Unreleased]` shows already have an entry. A `.changeset/` file in output (6) explains a public API change for the snapshot check and is not an entry; when it describes a user-visible change, compare it with the entries of its pull request, and list that pull request here if it has none.
+5. List each reported issue in the release pull request with its pull request number, the line and how it was resolved. An author can fix a line after merge by editing the pull request description, because the commands read its current text. Reported issues are:
+   - each commit in output (2), such as a direct push or a pull request number that GitHub does not resolve;
+   - a line in neither form, such as one with no section or no text, `Changelog: None`, or text after `none` outside parentheses;
+   - a section that is not accepted, including another capitalization such as `fixed` or an older heading such as `Removed`;
+   - a candidate line that does not start with `Changelog:` (indented, after a list marker, in bold or in lowercase), and a `Changelog:` line inside a fenced code block, which does not count as an entry;
+   - a pull request with both `Changelog: none` and entry lines, whose entries wait until it is resolved;
+   - a line whose pull request an entry under `## [Unreleased]` already links with different text, so that only one wording is kept;
+   - an entry under `## [Unreleased]` with no pull request link or under a heading that is not accepted. `git log -S'<words of the entry>' --format='%h %s' -- CHANGELOG.md` finds the pull request that added it.
+
+The commands find the release range, how many listed pull requests fall outside it, release commits without a pull request, the candidate lines, the pull requests without a line, those that edited `CHANGELOG.md` and the changeset files. Classifying each candidate line, finding lines inside fenced code blocks, and comparing entries with `## [Unreleased]` and with changeset files are done by hand.
 
 ## How a fix is tested
 
