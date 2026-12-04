@@ -12,6 +12,11 @@ This project follows [Semantic Versioning](https://semver.org/).
   bands, and applied published cached-input rates to GPT-4o and other supported
   OpenAI models.
 
+### Security
+
+- Upgraded the PyPI publishing action (`pypa/gh-action-pypi-publish`) to
+  v1.14.3 for a security update. ([#418](https://github.com/tokenpak/tokenpak/pull/418))
+
 ## [1.31.1] — 2026-12-02
 
 ### Fixed
