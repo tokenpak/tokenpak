@@ -50,6 +50,9 @@ def test_soft_uninstall_after_repeated_localhost_integration(settings_path):
         pytest.param(LOCALHOST, id="localhost"),
         pytest.param("http://127.0.0.1:8766/v1", id="loopback-v1"),
         pytest.param(f"{LOCALHOST}/v1", id="localhost-v1"),
+        pytest.param("http://LOCALHOST:8767/", id="default-openai-proxy-spelled"),
+        pytest.param("http://LOCALHOST:8766/", id="localhost-spelled"),
+        pytest.param("HTTP://LocalHost:8766/v1/", id="localhost-v1-spelled"),
     ],
 )
 def test_soft_uninstall_recognized_openai_route(settings_path, monkeypatch, url):
@@ -69,4 +72,24 @@ def test_soft_uninstall_preserves_unrecognized_gateway(settings_path, capsys):
 
     assert uninstall.run_uninstall(soft=True, output_json=True) == 0
     assert json.loads(capsys.readouterr().out)["operations"][0]["outcome"] == "noop"
+    assert settings_path.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("http://LOCALHOST:8766/V1", id="path-case"),
+        pytest.param("http://127.0.0.1:8768", id="other-loopback-port"),
+        pytest.param("http://localhost.example.invalid:8767", id="lookalike-host"),
+        pytest.param("https://localhost:8767", id="other-scheme"),
+        pytest.param("http://openai-proxy.example:9000/", id="configured-proxy-spelled"),
+        pytest.param(8767, id="non-string"),
+    ],
+)
+def test_soft_uninstall_preserves_unrelated_openai_endpoint(settings_path, monkeypatch, url):
+    monkeypatch.setattr(setup, "OPENAI_PROXY_URL", "http://openai-proxy.example:9000")
+    original = json.dumps({"env": {"OPENAI_BASE_URL": url}}).encode()
+    settings_path.write_bytes(original)
+
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
     assert settings_path.read_bytes() == original

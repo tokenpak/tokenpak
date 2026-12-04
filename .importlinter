@@ -66,17 +66,12 @@ ignore_imports =
     tokenpak.compression.pipeline -> tokenpak.proxy.request
     tokenpak.compression.pipeline -> tokenpak.proxy.shadow_reader
     tokenpak.compression.pipeline -> tokenpak.proxy.request_pipeline
-    ; Group 5 — vault upward imports (IMP-038..IMP-047)
+    ; Group 5 — vault upward imports (IMP-038..IMP-042)
     tokenpak.vault.search -> tokenpak.companion.memory.session_capsules
     tokenpak.vault.indexer -> tokenpak.proxy.config
     tokenpak.vault.indexer -> tokenpak.proxy.vault_bridge
     tokenpak.vault.chunk_shaping -> tokenpak.proxy.config
     tokenpak.vault.ingest.api -> tokenpak.telemetry.query.api
-    tokenpak.vault.sqlite_backend -> tokenpak.telemetry.tokens
-    tokenpak.vault.watcher -> tokenpak.telemetry.tokens
-    tokenpak.vault.indexer -> tokenpak.telemetry.tokens
-    tokenpak.vault.search -> tokenpak.telemetry.tokens
-    tokenpak.vault.retrieval.vault_index -> tokenpak.telemetry.tokens
     ; Group 6 — telemetry upward imports (IMP-048, IMP-049, IMP-053)
     tokenpak.telemetry.pipeline -> tokenpak.proxy.shadow_hook
     tokenpak.telemetry.pipeline -> tokenpak.proxy.shadow_reader

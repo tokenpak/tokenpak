@@ -158,15 +158,39 @@ def test_lockfile_requires_frozen_root_tests_on_every_supported_python() -> None
     assert root["if"] == "${{ needs.changes.outputs.uv_lock_changed == 'true' }}"
     assert root["strategy"]["matrix"]["python-version"] == supported
     assert root["strategy"]["fail-fast"] == "false"
+    assert root.get("continue-on-error", "false") == "false", (
+        "Frozen root dependencies must fail when a matrix job fails"
+    )
     assert root["steps"][0]["with"]["ref"] == "${{ needs.changes.outputs.head }}"
     assert 'uv sync --frozen --python "${{ matrix.python-version }}" --extra dev' in commands
     assert "uv pip check" in commands
-    assert "uv run --no-sync python -m pytest" in commands
+
+    runtime_check = next(
+        step
+        for step in root["steps"]
+        if step.get("name") == "Exercise the locked CLI and proxy runtime"
+    )
+    assert "if" not in runtime_check, "Frozen root runtime checks must run after setup succeeds"
+    assert runtime_check.get("continue-on-error", "false") == "false", (
+        "Frozen root runtime checks must propagate failures"
+    )
+    runtime_commands = re.sub(r"\\\n[ \t]*", "", runtime_check["run"]).strip().splitlines()
+    assert runtime_commands[:1] == ["uv run --no-sync python -m tokenpak --version"], (
+        "Frozen root dependencies must check the CLI version"
+    )
+    assert runtime_commands[1:] == [
+        "uv run --no-sync python -m pytest -q --tb=short "
+        "tests/test_cli_serve_smoke.py tests/test_core_runtime_proxy_compat.py"
+    ], "Frozen root dependencies must run the complete pytest command"
 
     result_check = next(
         step
         for step in jobs["ci_required"]["steps"]
         if step.get("name") == "Verify frozen root dependencies result"
+    )
+    assert "if" not in result_check, "Frozen root result must be checked after checkout succeeds"
+    assert result_check.get("continue-on-error", "false") == "false", (
+        "Frozen root result check must propagate failures"
     )
     assert result_check["env"] == {
         "LOCK_CHANGED": "${{ needs.changes.outputs.uv_lock_changed }}",
@@ -184,7 +208,22 @@ def test_javascript_and_workflow_jobs_carry_the_required_commands() -> None:
 
     for command in ("npm ci", "npm run build", "npm test"):
         assert command in javascript
-    assert "npm audit --include=dev --audit-level=high" in javascript.splitlines()
+    audit_steps = [
+        step
+        for step in javascript_job["steps"]
+        if step.get("run", "").strip() == "npm audit --include=dev --audit-level=high"
+    ]
+    assert len(audit_steps) == 1, "javascript_sdk must run npm audit as a standalone step"
+    audit_step = audit_steps[0]
+
+    # Keep failure handling static and use the default success() step condition.
+    assert javascript_job.get("continue-on-error", "false") == "false", (
+        "javascript_sdk must fail when npm audit fails"
+    )
+    assert audit_step.get("continue-on-error", "false") == "false", (
+        "npm audit step must propagate failure"
+    )
+    assert "if" not in audit_step, "npm audit step must run whenever prior steps succeed"
     matrix = javascript_job["strategy"]["matrix"]["include"]
     assert {entry["package-directory"] for entry in matrix} == {
         "sdk",

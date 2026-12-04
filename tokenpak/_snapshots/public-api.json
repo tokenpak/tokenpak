@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-02T16:06:05Z",
+  "generated_at": "2026-12-04T06:18:59Z",
   "package_version": "1.31.1",
   "symbols": [
     {
@@ -5674,6 +5674,30 @@
     {
       "module": "tokenpak.core.state_schemas",
       "name": "get_schema_path"
+    },
+    {
+      "module": "tokenpak.core.tokens",
+      "name": "cache_info"
+    },
+    {
+      "module": "tokenpak.core.tokens",
+      "name": "clear_cache"
+    },
+    {
+      "module": "tokenpak.core.tokens",
+      "name": "count_tokens"
+    },
+    {
+      "module": "tokenpak.core.tokens",
+      "name": "count_tokens_uncached"
+    },
+    {
+      "module": "tokenpak.core.tokens",
+      "name": "estimate_tokens"
+    },
+    {
+      "module": "tokenpak.core.tokens",
+      "name": "truncate_to_tokens"
     },
     {
       "module": "tokenpak.core.validation",

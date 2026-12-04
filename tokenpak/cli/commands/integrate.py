@@ -292,8 +292,17 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
         env["ANTHROPIC_BASE_URL"] = proxy_url
         env[_INSTALLED_BASE_URL_KEY] = proxy_url
         env["TOKENPAK_PROFILE"] = profile
-        bak = _backup_settings()
-        _atomic_write_settings(settings)
+        settings_p = _settings_path()
+        # An empty snapshot keeps uninstall and revert within this routing cycle.
+        record_missing = not settings_p.exists()
+        bak = _backup_settings(settings_p, record_missing=record_missing)
+        try:
+            _atomic_write_settings(settings, settings_p)
+        except BaseException:
+            if record_missing and bak is not None:
+                bak.unlink(missing_ok=True)
+                bak = None
+            raise
 
         changes: list[str] = []
         if prev_base != proxy_url:
@@ -310,7 +319,6 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
                 backup_path=str(bak) if bak else None,
             )
 
-        settings_p = _settings_path()
         rollback = f"cp {bak} {settings_p}" if bak else f"edit {settings_p} manually"
         return ApplyResult(
             ok=True,
@@ -1405,9 +1413,9 @@ def run_integrate(args: argparse.Namespace) -> int:
         if not result.ok:
             return 1
         if tier_engaged and tier is not None:
-            # The base applier already backed up the pre-apply file state;
-            # a second backup here would overwrite that .bak with a
-            # post-apply copy, so the tier write reuses the existing one.
+            # Claude Code backups use unique numeric timestamp suffixes.
+            # Skip a post-apply backup for the tier write so --revert still
+            # selects the original pre-apply snapshot.
             return _apply_tier_and_render(integration.key, tier, backup=False)
         return 0
 

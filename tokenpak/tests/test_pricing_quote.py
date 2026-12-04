@@ -5,9 +5,15 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from tokenpak.models import ModelRegistry, PricingQuoteUnavailable, RateBand, quote_workload
+from tokenpak.models import (
+    ModelInfo,
+    ModelRegistry,
+    PricingQuoteUnavailable,
+    RateBand,
+    quote_workload,
+)
 
-AS_OF = datetime(2026, 9, 8, 8, tzinfo=timezone.utc)
+AS_OF = datetime(2026, 12, 4, 1, tzinfo=timezone.utc)
 
 
 def quote(**overrides):
@@ -43,8 +49,9 @@ def test_official_anthropic_cache_tiers_are_complete_and_distinct(ttl, write):
 @pytest.mark.parametrize(
     "tokens,inp,out,read,write",
     [
-        (272000, 4, 20, 0.4, 5),
-        (272001, 8, 30, 0.8, 10),
+        (272000, 5, 30, 0.5, 6.25),
+        (272001, 10, 45, 1, 12.5),
+        (922000, 10, 45, 1, 12.5),
     ],
 )
 def test_official_openai_threshold_prices_full_tuple(tokens, inp, out, read, write):
@@ -57,6 +64,16 @@ def test_official_openai_threshold_prices_full_tuple(tokens, inp, out, read, wri
         result.band.cache_read_per_mtok,
         result.band.cache_write_per_mtok,
     ) == (inp, out, read, write)
+
+
+def test_openai_quote_rejects_input_above_model_limit():
+    with pytest.raises(PricingQuoteUnavailable, match="no price band matches"):
+        quote(
+            provider="openai",
+            model="gpt-5.6-sol",
+            input_tokens=922001,
+            cache_ttl_seconds=1800,
+        )
 
 
 @pytest.mark.parametrize(
@@ -116,10 +133,39 @@ def test_unknown_inferred_or_inapplicable_workload_refuses(overrides):
 
 
 def test_promotional_price_expiry_is_checked_even_under_long_freshness_policy():
+    registry = ModelRegistry()
+    registry._ensure_loaded()
+    model = "test-promotional-model"
+    band = RateBand(
+        band_id="test-promotion",
+        input_per_mtok=4,
+        output_per_mtok=20,
+        cache_read_per_mtok=0.4,
+        cache_write_per_mtok=5,
+        max_input_tokens=272001,
+        input_modalities=("text",),
+        output_modalities=("text",),
+        service_tiers=("standard",),
+        regions=("global",),
+        cache_ttl_seconds=1800,
+        source="official",
+        source_url="https://developers.openai.com/api/docs/pricing",
+        verified_at="2026-09-08T07:53:46.855516+00:00",
+        expires_at="2026-11-21T00:00:00Z",
+    )
+    registry._models[model] = ModelInfo(
+        model_id=model,
+        provider="openai",
+        tier=4,
+        input_per_mtok=4,
+        output_per_mtok=20,
+        rate_bands=(band,),
+    )
     with pytest.raises(PricingQuoteUnavailable, match="expired"):
         quote(
             provider="openai",
-            model="gpt-5.6-sol",
+            model=model,
+            registry=registry,
             cache_ttl_seconds=1800,
             as_of=datetime(2026, 11, 22, tzinfo=timezone.utc),
             max_age_seconds=365 * 86400,
