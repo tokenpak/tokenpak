@@ -828,6 +828,23 @@ class TestEnrichUpstreamError:
         else:
             assert "Did you mean" not in suggestion
 
+    @pytest.mark.parametrize(
+        "value", ["", " ", "invalid", "2027-02-29", 20270101, 1.5, True, [], {}]
+    )
+    def test_404_suggestion_survives_malformed_retirement(self, tmp_path, monkeypatch, value):
+        models = {
+            "gpt-malformed-1": {"retired_on": value},
+            "gpt-active-1": {"retired_on": None},
+        }
+        catalog = tmp_path / "catalog.json"
+        catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
+        monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+        monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+        normalized = self._wrap("model_not_found", "Model 'gpt-malformed-1-typo' is unavailable")
+        suggestion = _enrich_upstream_error(normalized, 404)["error"]["suggestion"]
+        assert "Did you mean: 'gpt-active-1'?" in suggestion
+        assert "gpt-malformed-1" not in suggestion
+
     def test_429_rate_limit_with_retry_after_header(self):
         normalized = self._wrap("rate_limit_error")
         result = _enrich_upstream_error(normalized, 429, retry_after_header="30")

@@ -30,12 +30,16 @@ from tokenpak.telemetry.pricing import PricingCatalog
 
 @pytest.fixture
 def cheaper_catalog(tmp_path, monkeypatch):
-    def load(rows):
+    def load(rows, missing=None):
         path = tmp_path / "catalog.json"
         models = {"gpt-source-1": {"provider": "openai", "tier": 3, "input": 10, "output": 20}}
         for model, overrides in rows.items():
             models[model] = {"provider": "openai", "tier": 2, "input": 8, "output": 16}
             models[model].update(overrides)
+        if missing:
+            model, fields = missing
+            for field in fields:
+                del models[model][field]
         path.write_text(json.dumps({"models": models}), encoding="utf-8")
         monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", path)
         return ModelRegistry(), path
@@ -75,6 +79,56 @@ def test_cheaper_alternative_no_eligible_model(cheaper_catalog):
 def test_cheaper_alternative_filters_invalid_catalog_candidates(cheaper_catalog, field, rate):
     registry, _ = cheaper_catalog({"gpt-rejected-1": {field: rate}})
     assert registry.get_cheaper_alternative("gpt-source-1") is None
+
+
+@pytest.mark.parametrize("fields", [("input",), ("output",), ("input", "output")])
+@pytest.mark.parametrize("model", ["gpt-source-1", "gpt-candidate-1"])
+def test_missing_catalog_rates_are_ineligible(cheaper_catalog, model, fields):
+    registry, _ = cheaper_catalog(
+        {"gpt-candidate-1": {"input": 2, "output": 10}}, missing=(model, fields)
+    )
+    # Other pricing readers keep seeing the legacy defaults for missing rates.
+    info = registry.resolve(model)
+    if "input" in fields:
+        assert info.input_per_mtok == 3.0
+    if "output" in fields:
+        assert info.output_per_mtok == 15.0
+    assert registry.get_cheaper_alternative("gpt-source-1") is None
+
+
+@pytest.mark.parametrize("rate", [None, "8", "invalid", True, float("nan"), float("inf")])
+@pytest.mark.parametrize("field", ["input", "output"])
+@pytest.mark.parametrize("model", ["gpt-source-1", "gpt-candidate-1"])
+def test_malformed_explicit_rates_are_ineligible(cheaper_catalog, model, field, rate):
+    source = {field: rate} if model == "gpt-source-1" else {}
+    candidate = {"input": 2, "output": 10}
+    if model == "gpt-candidate-1":
+        candidate[field] = rate
+    registry, _ = cheaper_catalog(
+        {"gpt-source-1": {"tier": 3, **source}, "gpt-candidate-1": candidate}
+    )
+    assert registry.get_cheaper_alternative("gpt-source-1") is None
+
+
+def test_inferred_source_has_no_explicit_catalog_rates(cheaper_catalog):
+    registry, _ = cheaper_catalog(
+        {"claude-budget-1": {"provider": "anthropic", "tier": 1, "input": 1, "output": 2}}
+    )
+    assert registry.resolve("claude-sonnet-unlisted").source == "inferred"
+    assert registry.get_cheaper_alternative("claude-sonnet-unlisted") is None
+
+
+@pytest.mark.parametrize("value", ["", " ", "invalid", "2027-02-29", 20270101, 1.5, True, [], {}])
+def test_malformed_retirement_does_not_hide_eligible_catalog_rows(cheaper_catalog, value):
+    registry, path = cheaper_catalog(
+        {
+            "gpt-malformed-1": {"retired_on": value},
+            "gpt-eligible-1": {"input": 7, "retired_on": None},
+        }
+    )
+    assert registry.get_cheaper_alternative("gpt-source-1") == ("gpt-eligible-1", 0.3)
+    assert registry.resolve("gpt-malformed-1").input_per_mtok == 8
+    assert PricingCatalog.load(path).get_model("gpt-malformed-1").input_per_token == 8 / 1_000_000
 
 
 def test_cheaper_alternative_preserves_eligible_tier_and_price_ranking(cheaper_catalog):

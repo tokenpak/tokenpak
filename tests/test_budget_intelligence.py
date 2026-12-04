@@ -154,7 +154,7 @@ def test_suggestions_generated_for_expensive_model():
     """Expensive model in breakdown should trigger a switch suggestion."""
     burn = {"daily_avg_7d": 0.50, "trend_7d_pct": 5.0}
     model_breakdown = [
-        {"model": "claude-sonnet-4", "requests": 100, "total_cost": 3.50, "daily_avg": 0.50}
+        {"model": "claude-sonnet-4-6", "requests": 100, "total_cost": 3.50, "daily_avg": 0.50}
     ]
     suggestions = _generate_suggestions(burn, model_breakdown)
     assert len(suggestions) >= 1
@@ -242,17 +242,21 @@ def test_intelligence_json_output(capsys):
     assert data["trend_7d_pct"] == 5.0
 
 
-@pytest.mark.parametrize("rejected_input", [8, 12], ids=["retired", "negative-savings"])
-def test_budget_intelligence_suggests_an_eligible_model(
-    tmp_path, monkeypatch, capsys, rejected_input
-):
+@pytest.mark.parametrize("case", ["retired", "negative-savings", "missing-rate", "bad-retirement"])
+def test_budget_intelligence_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, case):
     models = {
         "gpt-source-1": {"tier": 3, "input": 10, "output": 20},
-        "gpt-rejected-1": {"tier": 2, "input": rejected_input, "output": 18},
+        "gpt-rejected-1": {"tier": 2, "input": 8, "output": 18},
         "gpt-eligible-1": {"tier": 2, "input": 5, "output": 10},
     }
-    if rejected_input < 10:
+    if case == "retired":
         models["gpt-rejected-1"]["retired_on"] = "2000-01-01"
+    elif case == "negative-savings":
+        models["gpt-rejected-1"]["input"] = 12
+    elif case == "missing-rate":
+        del models["gpt-rejected-1"]["output"]
+    else:
+        models["gpt-rejected-1"]["retired_on"] = "2027-02-29"
     for row in models.values():
         row["provider"] = "openai"
     catalog = tmp_path / "catalog.json"

@@ -200,15 +200,21 @@ def test_optimize_json_without_license_or_database(session, capsys):
     assert data["recommendations"][0]["apply_cmd"] == "tokenpak config set compression aggressive"
 
 
-@pytest.mark.parametrize("rejected_input", [8, 12], ids=["retired", "negative-savings"])
-def test_optimize_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, rejected_input):
+@pytest.mark.parametrize("case", ["retired", "negative-savings", "missing-rate", "bad-retirement"])
+def test_optimize_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, case):
     models = {
         "gpt-source-1": {"tier": 3, "input": 10, "output": 20},
-        "gpt-rejected-1": {"tier": 2, "input": rejected_input, "output": 18},
+        "gpt-rejected-1": {"tier": 2, "input": 8, "output": 18},
         "gpt-eligible-1": {"tier": 2, "input": 5, "output": 10},
     }
-    if rejected_input < 10:
+    if case == "retired":
         models["gpt-rejected-1"]["retired_on"] = "2000-01-01"
+    elif case == "negative-savings":
+        models["gpt-rejected-1"]["input"] = 12
+    elif case == "missing-rate":
+        del models["gpt-rejected-1"]["output"]
+    else:
+        models["gpt-rejected-1"]["retired_on"] = "2027-02-29"
     for row in models.values():
         row["provider"] = "openai"
     catalog = tmp_path / "catalog.json"
