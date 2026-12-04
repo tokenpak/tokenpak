@@ -4,7 +4,9 @@ Before every push, run `python scripts/ci_ruff.py` from the repository root and 
 
 ## Changelog entries
 
-A pull request edits `CHANGELOG.md` only when its task names that file. Otherwise, write each entry on a `Changelog:` line in the pull request description using a section heading from `CHANGELOG.md`. For example, `Changelog: Fixed: The status command shows the active profile.` Write `Changelog: none` when the change has no user-visible effect. The `release: prepare X.Y.Z` pull request moves entries from merged pull requests into `CHANGELOG.md`. This follows step 5 of "Submitting Changes" in `CONTRIBUTING.md`.
+These instructions apply to pull requests prepared under `AGENTS.md`. A pull request edits `CHANGELOG.md` only when its task names that file. Otherwise, write each entry on a `Changelog:` line in the pull request description using a section heading from `CHANGELOG.md`. For example, `Changelog: Fixed: The status command shows the active profile.` Write `Changelog: none` when the change has no user-visible effect. The `release: prepare X.Y.Z` pull request moves these entries from merged pull requests into `CHANGELOG.md`.
+
+Other contributors follow step 5 of "Submitting Changes" in `CONTRIBUTING.md`, which calls for adding an entry directly under `## [Unreleased]` in `CHANGELOG.md` with a link to the pull request.
 
 ## How a fix is tested
 
