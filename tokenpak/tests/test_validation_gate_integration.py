@@ -4,8 +4,167 @@ Covers: validation_gate.py — validation rules, error handling, bypass modes.
 """
 
 import json
+from decimal import Decimal
+from fractions import Fraction
+from types import SimpleNamespace
+
+import pytest
 
 from tokenpak.core.validation_gate import ValidationGate, ValidationResult
+
+_INVALID_INTEGERS = [
+    False,
+    True,
+    1.5,
+    float("nan"),
+    float("inf"),
+    -float("inf"),
+    Decimal("NaN"),
+    Decimal("Infinity"),
+    Decimal("1.5"),
+    Fraction(3, 2),
+    "",
+    "1.5",
+    "bad",
+    [],
+    {},
+    object(),
+    b"1",
+    1 + 0j,
+]
+
+
+@pytest.mark.parametrize("cap", [*_INVALID_INTEGERS, None])
+def test_invalid_direct_cap(cap):
+    with pytest.raises(ValueError, match="token_budget_cap must be an integer"):
+        ValidationGate(token_budget_cap=cap)
+
+
+@pytest.mark.parametrize(
+    ("cap", "expected"), [(" 80000 ", 80000), (8.0, 8), (Decimal(8), 8), (Fraction(8), 8)]
+)
+def test_direct_cap_accepts_whole_values(cap, expected):
+    result = ValidationGate(token_budget_cap=cap).validate(SimpleNamespace(token_count=expected))
+    assert result.valid
+    assert type(result.budget_limit) is int
+    assert result.budget_limit == expected
+
+
+def test_numeric_subclasses_use_their_underlying_value():
+    class MisleadingInt(int):
+        def __int__(self):
+            return 0
+
+    class MisleadingFloat(float):
+        def is_integer(self):
+            return True
+
+        def __float__(self):
+            return 0.0
+
+    class MisleadingText(str):
+        def __int__(self):
+            return 0
+
+    gate = ValidationGate(token_budget_cap=MisleadingInt(7))
+    assert gate.token_budget_cap == 7
+    assert not gate.validate(SimpleNamespace(token_count=MisleadingFloat(7.5))).valid
+    assert not gate.validate_request(b"{}", "model", MisleadingText("invalid")).valid
+
+
+@pytest.mark.parametrize("cap", [0, -1])
+def test_nonpositive_direct_cap_is_unlimited(cap):
+    gate = ValidationGate(token_budget_cap=cap)
+    assert gate.validate(SimpleNamespace(token_count=10**400)).valid
+    assert gate.validate_request(b"{}", "model", 10**400).valid
+
+
+@pytest.mark.parametrize("cap", [10**400, 10**5000], ids=["large", "beyond-display-limit"])
+def test_very_large_cap_comparison_is_exact(cap):
+    gate = ValidationGate(token_budget_cap=cap)
+    for count, expected in [(cap - 1, True), (cap, True), (cap + 1, False)]:
+        assert gate.validate(SimpleNamespace(token_count=count)).valid is expected
+        result = gate.validate_request(b"{}", "model", count)
+        assert result.valid is expected
+        assert result.budget_used == result.plan["input_tokens"] == count
+
+
+@pytest.mark.parametrize(("count", "valid"), [(119999, True), (120000, True), (120001, False)])
+def test_default_cap_boundary(count, valid):
+    gate = ValidationGate()
+    assert gate.validate(SimpleNamespace(token_count=count)).valid is valid
+    assert gate.validate_request(b"{}", "model", count).valid is valid
+
+
+@pytest.mark.parametrize("field", ["token_count", "tokens"])
+@pytest.mark.parametrize("value", [*_INVALID_INTEGERS, -1, "-1"])
+def test_malformed_capsule_count_is_rejected(field, value):
+    fields = {"tokens": 7, field: value}
+    result = ValidationGate().validate(SimpleNamespace(**fields))
+    assert not result.valid
+    assert result.errors == [f"{field} must be a nonnegative integer"]
+    assert result.budget_used == 0
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({}, 0),
+        ({"tokens": None}, 0),
+        ({"tokens": 0}, 0),
+        ({"tokens": "7"}, 7),
+        ({"token_count": None, "tokens": 7}, 7),
+        ({"token_count": 0, "tokens": 7}, 7),
+        ({"token_count": "0", "tokens": 7}, 7),
+        ({"token_count": 0.0, "tokens": 7}, 7),
+        ({"token_count": 6.0, "tokens": 7}, 6),
+        ({"token_count": "6", "tokens": []}, 6),
+    ],
+)
+def test_capsule_count_precedence(fields, expected):
+    result = ValidationGate().validate(SimpleNamespace(**fields))
+    assert result.valid
+    assert type(result.budget_used) is int
+    assert result.budget_used == expected
+
+
+@pytest.mark.parametrize("value", [*_INVALID_INTEGERS, -1, "-1"])
+def test_malformed_request_count_is_rejected(value):
+    result = ValidationGate().validate_request(b"{}", "model", value)
+    assert not result.valid
+    assert result.errors == ["input_tokens must be a nonnegative integer"]
+    assert result.budget_used == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, 0), (0, 0), ("7", 7), (7.0, 7), (Decimal(7), 7), (Fraction(7), 7)],
+)
+def test_request_count_is_normalized_in_result_and_plan(value, expected):
+    result = ValidationGate().validate_request(b"{}", "model", value)
+    assert result.valid
+    assert type(result.budget_used) is type(result.plan["input_tokens"]) is int
+    assert result.budget_used == result.plan["input_tokens"] == expected
+
+
+def test_request_count_argument_remains_required():
+    with pytest.raises(TypeError, match="input_tokens"):
+        ValidationGate().validate_request(b"{}", "model")
+
+
+@pytest.mark.parametrize(("count", "used"), [(None, 0), ("7", 7), (7.0, 7), (False, 0)])
+def test_invalid_json_retains_an_integer_usage_count(count, used):
+    result = ValidationGate().validate_request(b"{", "model", count)
+    assert not result.valid
+    assert any(error.startswith("invalid JSON payload:") for error in result.errors)
+    assert type(result.budget_used) is int
+    assert result.budget_used == used
+
+
+def test_disabled_gate_bypasses_bad_payload_and_counts():
+    gate = ValidationGate(enabled=False)
+    assert gate.validate(SimpleNamespace(token_count=False, tokens=[])).valid
+    assert gate.validate_request(b"{", "model", []).valid
 
 
 class TestValidationGateBasics:
