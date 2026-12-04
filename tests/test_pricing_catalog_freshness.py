@@ -55,6 +55,18 @@ def test_seed_catalog_records_current_official_sources():
             "url": "https://developers.openai.com/api/docs/guides/prompt-caching",
             "fetched_at": "2026-09-05T20:31:58Z",
         },
+        {
+            "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "fetched_at": "2026-12-04T00:48:31Z",
+        },
+        {
+            "url": "https://developers.openai.com/api/docs/pricing",
+            "fetched_at": "2026-12-04T00:48:31Z",
+        },
+        {
+            "url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+            "fetched_at": "2026-12-04T00:48:31Z",
+        },
     ]
 
 
@@ -75,7 +87,8 @@ def test_seed_catalog_records_current_official_sources():
         ("claude-sonnet-4-5", 3.0, 15.0, 0.3, 3.75),
         ("claude-haiku-4-5", 1.0, 5.0, 0.1, 1.25),
         ("claude-haiku-3-5", 0.8, 4.0, 0.08, 1.0),
-        ("gpt-5.6-sol", 4.0, 20.0, 0.4, 5.0),
+        ("gpt-4o", 2.5, 10.0, 1.25, None),
+        ("gpt-5.6-sol", 5.0, 30.0, 0.5, 6.25),
         ("gpt-5.6-terra", 2.0, 12.0, 0.2, 2.5),
         ("gpt-5.6-luna", 0.2, 1.2, 0.02, 0.25),
         ("gpt-5.5", 5.0, 30.0, 0.5, None),

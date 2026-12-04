@@ -131,9 +131,9 @@ def test_fresh_seed_uses_current_bands_and_cache_rates(engine):
     price = engine.get_pricing(
         "gpt-5.6-sol", context=PricingContext(300000, cache_ttl_seconds=1800)
     )
-    assert price.input_rate == 0.008
-    assert price.output_rate == 0.030
-    assert price.cache_read_rate == 0.0008
+    assert price.input_rate == 0.010
+    assert price.output_rate == 0.045
+    assert price.cache_read_rate == 0.001
     result = engine.calculate("claude-sonnet-4-6", 1000, 1000, 100, cache_read_tokens=400)
     assert result.actual_cost == pytest.approx(600 * 3e-6 + 400 * 0.3e-6 + 100 * 15e-6)
 
