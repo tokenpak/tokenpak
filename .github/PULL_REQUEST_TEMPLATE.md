@@ -27,5 +27,5 @@ Brief description of changes.
 - [ ] Documentation updated (if applicable)
 - [ ] No new warnings introduced
 - [ ] Changelog guidance followed for this pull request
-  - For contributions following [CONTRIBUTING.md](../CONTRIBUTING.md#submitting-changes), add an entry under `## [Unreleased]` in `CHANGELOG.md` in the appropriate section and link to this pull request.
-  - For pull requests prepared under [AGENTS.md](../AGENTS.md#changelog-entries), edit `CHANGELOG.md` only when the task names it. Otherwise, add a `Changelog: <section>: <entry>` line to the PR description for each entry, using a section heading from `CHANGELOG.md`. Use `Changelog: none` if the change has no user-visible effect.
+  - For contributions following [CONTRIBUTING.md](https://github.com/tokenpak/tokenpak/blob/main/CONTRIBUTING.md#submitting-changes), add an entry under `## [Unreleased]` in `CHANGELOG.md` in the appropriate section and link to this pull request.
+  - For pull requests prepared under [AGENTS.md](https://github.com/tokenpak/tokenpak/blob/main/AGENTS.md#changelog-entries), edit `CHANGELOG.md` only when the task names it. Otherwise, add a `Changelog: <section>: <entry>` line to the PR description for each entry, using a section heading from `CHANGELOG.md`. Use `Changelog: none` if the change has no user-visible effect.
