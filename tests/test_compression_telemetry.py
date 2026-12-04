@@ -590,7 +590,8 @@ def test_repair_seed_rotates_at_most_once(log_path, monkeypatch):
 
 
 @pytest.mark.parametrize("operation", ["seed", "cleanup"])
-def test_repair_demo_resolves_home_after_migration(log_path, monkeypatch, operation):
+@pytest.mark.parametrize("has_config", [False, True], ids=["log-only", "installed"])
+def test_repair_demo_resolves_home_after_migration(log_path, monkeypatch, operation, has_config):
     from tokenpak import _paths
     from tokenpak.cli.commands import home_migrate
     from tokenpak.telemetry import _proxy_stats, demo
@@ -601,6 +602,9 @@ def test_repair_demo_resolves_home_after_migration(log_path, monkeypatch, operat
     legacy.parent.mkdir()
     original = b'{"model":"historical"}\n{"is_demo":true}\n'
     legacy.write_bytes(original)
+    legacy.with_suffix(".jsonl.1").write_bytes(b'{"is_demo":true}\n')
+    if has_config:
+        (legacy.parent / "config.yaml").write_text("{}", encoding="utf-8")
     lock = getattr(_proxy_stats, "_locked_log_family", None)
     if lock is None:
         # The comparison base has no lock. Pause at its first log open.
@@ -629,6 +633,7 @@ def test_repair_demo_resolves_home_after_migration(log_path, monkeypatch, operat
         assert demo.clear_demo_data() == {"deleted_events": 1, "remaining_events": 1}
         assert canonical.read_bytes() == b'{"model":"historical"}\n'
     assert legacy.read_bytes() == original
+    assert legacy.with_suffix(".jsonl.1").read_bytes() == b'{"is_demo":true}\n'
 
 
 def _install_test_symlink(link, target, monkeypatch):
