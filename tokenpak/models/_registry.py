@@ -66,7 +66,7 @@ class ModelInfo:
     max_input_tokens: int | None = None
     rate_bands: tuple[RateBand, ...] = ()
     retired_on: date | None = None
-    price_status: str = "official"
+    price_status: object = "official"
     _has_explicit_rates: bool = True
     _valid_retirement: bool = True
 
@@ -145,6 +145,7 @@ class ModelRegistry:
                 else:
                     # Keep the catalog's YYYY-MM-DD format consistent across Python versions.
                     valid_retirement = retired_on.isoformat() == raw_retirement
+            raw_price_status = data.get("price_status")
             info = ModelInfo(
                 model_id=model_id,
                 provider=data.get("provider", "unknown"),
@@ -161,7 +162,7 @@ class ModelRegistry:
                     RateBand.from_mapping(band) for band in data.get("pricing_bands", [])
                 ),
                 retired_on=retired_on,
-                price_status=data.get("price_status") or "official",
+                price_status="official" if raw_price_status is None else raw_price_status,
                 _has_explicit_rates="input" in data and "output" in data,
                 _valid_retirement=valid_retirement,
             )
@@ -396,7 +397,10 @@ class ModelRegistry:
                     # Skip alias-style entries (e.g. "claude-opus" without version)
                     if not any(c.isdigit() for c in mid) and mid not in ("codex", "o3", "o1"):
                         continue
-                    if not candidate._is_active_on(today) or candidate.price_status == "estimate":
+                    if not candidate._is_active_on(today) or candidate.price_status not in (
+                        "official",
+                        "historical",
+                    ):
                         continue
                     if not (
                         _is_lower_rate(candidate.input_per_mtok, info.input_per_mtok)

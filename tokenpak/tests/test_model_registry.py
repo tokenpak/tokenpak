@@ -47,6 +47,38 @@ def cheaper_catalog(tmp_path, monkeypatch):
     return load
 
 
+def test_invalid_candidate_price_status_preserves_catalog_rates(cheaper_catalog):
+    invalid_statuses = [
+        "estimate",
+        "Official",
+        "HISTORICAL",
+        "Estimate",
+        "estimated",
+        "historic",
+        "official_estimate",
+        " official",
+        "historical ",
+        "",
+        True,
+        False,
+        0,
+        1,
+        1.5,
+        [],
+        ["official"],
+        {},
+    ]
+    rows = {
+        f"gpt-invalid-status-{i}": {"price_status": status, "input": i + 1, "output": i + 2}
+        for i, status in enumerate(invalid_statuses)
+    }
+    registry, _ = cheaper_catalog(rows)
+    for model, row in rows.items():
+        info = registry.resolve(model)
+        assert info.model_id == model
+        assert (info.input_per_mtok, info.output_per_mtok) == (row["input"], row["output"])
+
+
 @pytest.mark.parametrize(
     "ineligible",
     [
