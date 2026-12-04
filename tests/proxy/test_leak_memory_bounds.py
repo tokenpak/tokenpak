@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
+import sys
+from typing import Iterator
 
 import pytest
 
@@ -57,18 +60,26 @@ def test_cache_hit_refreshes_eviction_order() -> None:
     assert cache.get("first") == cache.get("third") == signature
 
 
-def _body(tools: list[str], *, system: str = "sys", size: int = 0, images: bool = False) -> bytes:
+def _body(
+    tools: list[str],
+    *,
+    system: str = "sys",
+    size: int = 0,
+    images: bool = False,
+    stream: bool | None = None,
+) -> bytes:
     content: list[dict[str, object]] = [{"type": "text", "text": "q" * size}]
     if images:
         content.append({"type": "image", "source": {"type": "base64", "data": "AA=="}})
-    return json.dumps(
-        {
-            "model": "claude-opus-4-8",
-            "system": system,
-            "tools": [{"name": t, "input_schema": {"type": "object"}} for t in tools],
-            "messages": [{"role": "user", "content": content}],
-        }
-    ).encode()
+    request: dict[str, object] = {
+        "model": "claude-opus-4-8",
+        "system": system,
+        "tools": [{"name": t, "input_schema": {"type": "object"}} for t in tools],
+        "messages": [{"role": "user", "content": content}],
+    }
+    if stream is not None:
+        request["stream"] = stream
+    return json.dumps(request).encode()
 
 
 @pytest.mark.parametrize(
@@ -119,10 +130,9 @@ def test_signature_diff_matches_the_body_detector(
     assert via_signatures == _detect_cache_invalidators(prev, curr)
 
 
-@pytest.mark.timeout(180)
-def test_proxy_caches_a_signature_not_the_request_body(
-    tmp_path, monkeypatch, stub_upstream
-) -> None:
+@contextlib.contextmanager
+def _running_proxy(tmp_path, monkeypatch, stub_upstream) -> Iterator[int]:
+    """A real in-process ProxyServer in front of the stub upstream; yields its port."""
     from tests.proxy._proxy_subprocess import free_port
     from tokenpak.proxy import cache_invalidator, router
     from tokenpak.proxy import server as server_module
@@ -151,34 +161,90 @@ def test_proxy_caches_a_signature_not_the_request_body(
     proxy.start(blocking=False)
     try:
         assert proxy._server is not None
-        port = int(proxy._server.server_address[1])
-        session = "signature-session"
-        for _ in range(3):
-            body = _body(["read", "write"], size=256 << 10)
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
-            try:
-                conn.request(
-                    "POST",
-                    "/v1/messages",
-                    body=body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-api-key": "test-key",
-                        "anthropic-version": "2023-06-01",
-                        "X-Claude-Code-Session-Id": session,
-                    },
-                )
-                resp = conn.getresponse()
-                resp.read()
-                assert resp.status == 200
-            finally:
-                conn.close()
+        yield int(proxy._server.server_address[1])
     finally:
         proxy.stop()
+
+
+def _post_messages(port: int, body: bytes, headers: dict[str, str]) -> int:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    try:
+        conn.request(
+            "POST",
+            "/v1/messages",
+            body=body,
+            headers={
+                "Content-Type": "application/json",
+                "x-api-key": "test-key",
+                "anthropic-version": "2023-06-01",
+                **headers,
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
+    finally:
+        conn.close()
+
+
+@pytest.mark.timeout(180)
+def test_proxy_caches_a_signature_not_the_request_body(
+    tmp_path, monkeypatch, stub_upstream
+) -> None:
+    from tokenpak.proxy import cache_invalidator
+
+    session = "signature-session"
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        for _ in range(3):
+            body = _body(["read", "write"], size=256 << 10)
+            assert _post_messages(port, body, {"X-Claude-Code-Session-Id": session}) == 200
     entry = cache_invalidator._get_session_cache().get(session)
     assert entry is not None
     assert entry == cache_invalidator._body_signature(_body(["read", "write"]))
     assert entry.nbytes < 1024
+
+
+def _retained_size(entry: object) -> int:
+    """Bytes a session cache entry keeps alive, whatever form the cache stores."""
+    size = sys.getsizeof(entry)
+    if isinstance(entry, tuple):
+        size += sum(sys.getsizeof(field) for field in entry if isinstance(field, (bytes, str)))
+    return size
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize(
+    "session_header",
+    ["X-Claude-Code-Session-Id", "X-TokenPak-Session"],
+    ids=["claude-code-route", "tokenpak-route"],
+)
+def test_proxy_session_cache_does_not_keep_large_request_bodies(
+    tmp_path, monkeypatch, stub_upstream, session_header: str
+) -> None:
+    """Large conversations through the proxy leave only small per-session entries.
+
+    The cache once kept each session's last raw request body. In the memory
+    replay (2.5 MB Claude Code turns across 120 sessions) that held 100 bodies,
+    266 MB, after the run. Both request routes and both response modes write
+    the cache, so each is driven here; the measure does not depend on what
+    type the cache stores.
+    """
+    from tokenpak.proxy import cache_invalidator
+
+    sessions = [f"large-body-{i}" for i in range(3)]
+    body_size = 512 << 10
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        for turn, stream in enumerate((False, True)):
+            for session in sessions:
+                body = _body(["read", "write"], size=body_size + turn, stream=stream)
+                assert _post_messages(port, body, {session_header: session}) == 200
+
+    cache = cache_invalidator._get_session_cache()
+    entries = {session: cache.get(session) for session in sessions}
+    # Every session stays tracked, so the detector still sees its next turn.
+    assert all(entry is not None for entry in entries.values()), entries.keys()
+    retained = {session: _retained_size(entry) for session, entry in entries.items()}
+    assert sum(retained.values()) < 16 << 10, retained
 
 
 def test_byte_cap_counts_bytes_not_characters(monkeypatch) -> None:
