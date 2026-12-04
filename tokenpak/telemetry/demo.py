@@ -7,6 +7,7 @@ import os
 import random
 import stat
 import tempfile
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
@@ -79,8 +80,6 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
 
     models = ["claude-haiku-3-5", "claude-sonnet-4", "gpt-4", "gpt-3.5-turbo", "claude-opus-4"]
 
-    log_path = _proxy_stats.default_log_path()
-    backup = log_path.with_suffix(".jsonl.1")
     cache_hits = 0
     total_cache_read = 0
 
@@ -88,7 +87,8 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
     start_time = now - timedelta(hours=hours)
 
     total_events = demo_events = 0
-    with _proxy_stats._locked_log_family(log_path, create=count > 0) as locked:
+    with _proxy_stats._locked_demo_log(create=count > 0) as log_path, ExitStack() as append:
+        stream = None
         for _ in range(count):
             # Spread requests across the time window, favoring business hours (9-17)
             # Total seconds in the window
@@ -149,12 +149,15 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
                 "input_tokens_sent": input_tokens_sent,
             }
 
-            _proxy_stats._append_log_record(
-                log_path, json.dumps(event_dict).encode("utf-8") + b"\n"
-            )
+            line = json.dumps(event_dict).encode("utf-8") + b"\n"
+            if stream is None:
+                stream = append.enter_context(_proxy_stats._open_log_append(log_path))
+            stream.write(line)
 
-        if locked:
-            for path in (log_path, backup):
+        append.close()
+        if log_path is not None:
+            _proxy_stats._reject_linked_log_family(log_path)
+            for path in (log_path, log_path.with_suffix(".jsonl.1")):
                 try:
                     with path.open("rb") as fh:
                         for line in fh:
@@ -236,10 +239,10 @@ def _clear_demo_log(path: Path) -> tuple[int, int]:
 
 def clear_demo_data() -> dict[str, Any]:
     """Remove explicitly marked demo events from the active log and its backup."""
-    log_path = _proxy_stats.default_log_path()
     deleted = remaining = 0
-    with _proxy_stats._locked_log_family(log_path, create=False) as locked:
-        if locked:
+    with _proxy_stats._locked_demo_log(create=False) as log_path:
+        if log_path is not None:
+            _proxy_stats._reject_linked_log_family(log_path)
             for path in (log_path, log_path.with_suffix(".jsonl.1")):
                 file_deleted, file_remaining = _clear_demo_log(path)
                 deleted += file_deleted

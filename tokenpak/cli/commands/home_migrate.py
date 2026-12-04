@@ -996,13 +996,12 @@ def _is_sidecar(name: str, state: frozenset[str]) -> bool:
 
 
 def _process_compression_log(src: Path, dest: Path, ctx: _Ctx) -> None:
-    from tokenpak.telemetry._proxy_stats import _locked_log_family
+    from tokenpak.telemetry._proxy_stats import _locked_log_family, _log_family_paths
 
     _mkdirs(dest.parent, ctx.canonical)
     # Order the two homes consistently and acquire only once if they alias.
-    families = sorted({path.parent.resolve() / path.name for path in (src, dest)})
     with ExitStack() as locks:
-        for path in families:
+        for path in _log_family_paths(src, dest):
             locks.enter_context(_locked_log_family(path))
         # Recheck the active file after any in-flight source rotation.
         if not os.path.lexists(src):
