@@ -138,7 +138,7 @@ def test_doctor_counts_summary_only_conflicts(homes, capsys, count, expected):
 def test_doctor_interprets_explicit_empty_list(homes, capsys, summary_fields, status):
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
-    body = {"status": "complete", "unresolved": [], "epoch": 1e12, **summary_fields}
+    body = {"status": "complete", "unresolved": [], "epoch": 4102444800, **summary_fields}
     _paths.migration_receipt_path().write_text(json.dumps(body), encoding="utf-8")
 
     row = _boundary_row(capsys)
@@ -148,32 +148,49 @@ def test_doctor_interprets_explicit_empty_list(homes, capsys, summary_fields, st
 
 
 @pytest.mark.parametrize(
-    ("epoch_fields", "expected"),
+    ("epoch_json", "expected"),
     [
-        pytest.param({}, "unknown", id="missing"),
-        pytest.param({"epoch": "invalid"}, "unknown", id="malformed"),
-        pytest.param({"epoch": None}, "unknown", id="null"),
-        pytest.param({"epoch": []}, "unknown", id="list"),
-        pytest.param({"epoch": True}, "unknown", id="boolean"),
-        pytest.param({"epoch": -1}, "unknown", id="negative"),
-        pytest.param({"epoch": float("nan")}, "unknown", id="nan"),
-        pytest.param({"epoch": float("inf")}, "unknown", id="infinity"),
-        pytest.param({"epoch": float("-inf")}, "unknown", id="negative-infinity"),
-        pytest.param({"epoch": 10**400}, "unknown", id="overflow"),
-        pytest.param({"epoch": "1e400"}, "unknown", id="text-overflow"),
-        pytest.param({"epoch": 1700000000}, "quiet", id="equal-mtime"),
-        pytest.param({"epoch": "1700000000.5"}, "quiet", id="later-numeric-text"),
-        pytest.param({"epoch": 1699999999.5}, "newer", id="earlier-fractional-epoch"),
+        pytest.param(None, "unknown", id="missing"),
+        pytest.param('"invalid"', "unknown", id="malformed"),
+        pytest.param('"_1"', "unknown", id="misplaced-underscore"),
+        pytest.param("null", "unknown", id="null"),
+        pytest.param("[]", "unknown", id="list"),
+        pytest.param("true", "unknown", id="boolean"),
+        pytest.param("-1", "unknown", id="negative"),
+        pytest.param("NaN", "unknown", id="nan"),
+        pytest.param("Infinity", "unknown", id="infinity"),
+        pytest.param("-Infinity", "unknown", id="negative-infinity"),
+        pytest.param(str(10**400), "unknown", id="overflow"),
+        pytest.param('"1e400"', "unknown", id="text-overflow"),
+        pytest.param("1e20", "unknown", id="future-float"),
+        pytest.param('"1e20"', "unknown", id="future-text"),
+        pytest.param(str(10**100), "unknown", id="huge-integer"),
+        pytest.param("1e308", "unknown", id="huge-finite-float"),
+        pytest.param("253402300800", "unknown", id="year-10000"),
+        pytest.param('"253402300800"', "unknown", id="year-10000-text"),
+        pytest.param("253402300800.000001", "unknown", id="just-above-bound"),
+        pytest.param('"-1e-9999"', "unknown", id="negative-text-underflow"),
+        pytest.param("-1e-9999", "unknown", id="negative-number-underflow"),
+        pytest.param("253402300799.999999", "quiet", id="just-below-bound"),
+        pytest.param('"253402300799.999999"', "quiet", id="just-below-bound-text"),
+        pytest.param("1700000000", "quiet", id="equal-mtime"),
+        pytest.param('"  +1_700_000_000.5  "', "quiet", id="later-numeric-text"),
+        pytest.param("1699999999.5", "newer", id="earlier-fractional-epoch"),
+        pytest.param("1699999999.999999999", "newer", id="epoch-rounds-to-mtime"),
+        pytest.param("0", "newer", id="zero"),
     ],
 )
-def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_fields, expected):
+def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_json, expected):
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
     legacy_config = legacy / "config.yaml"
     legacy_config.write_text("a: 1\nb: 2\n", encoding="utf-8")
     os.utime(legacy_config, (1700000000, 1700000000))
-    body = {"summary": {}, **epoch_fields}
-    _paths.migration_receipt_path().write_text(json.dumps(body), encoding="utf-8")
+    # Keep the original JSON number so the test fixture does not round it.
+    epoch_field = "" if epoch_json is None else f', "epoch": {epoch_json}'
+    _paths.migration_receipt_path().write_text(
+        '{"summary": {}' + epoch_field + "}", encoding="utf-8"
+    )
 
     boundary = _boundary_row(capsys)
     config = _doctor_row(capsys, "home_config")
