@@ -10,7 +10,7 @@ Brief description of changes.
 - [ ] Documentation update
 - [ ] Refactor (no functional changes)
 
-## Testing
+## Verification
 
 - [ ] Tests pass locally (`pytest tests/`)
 - [ ] New tests added for new functionality

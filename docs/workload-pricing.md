@@ -24,11 +24,18 @@ token-count accuracy, account access or non-token tool charges.
 
 The bundled verified bands cover direct, global, standard text requests for the
 listed Claude models at 300- and 3,600-second cache lifetimes, and GPT-5.6 Sol at
-1,800 seconds. Sol's full rate tuple changes above 272,000 input tokens. Its
-promotional bands conservatively expire at `2026-11-21T00:00:00Z` unless refreshed.
-Other regions, service tiers, modalities and model identifiers require their own
-verified bands. Sources: [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing),
-[Sol pricing](https://developers.openai.com/api/docs/models/gpt-5.6-sol) and
+its 30-minute (1,800-second) cache lifetime. The Sol short band covers 0 through
+272,000 input tokens at $5 input, $30 output, $0.50 cache read and $6.25 cache
+write per million tokens. The long-context band covers 272,001 through 922,000
+input tokens and prices the full request at $10 input, $45 output, $1 cache read
+and $12.50 cache write per million tokens. Quotes above Sol's 922,000-token input
+limit are unavailable. Sol's 12-hour cache lifetime has a different write rate
+and no bundled band. Quotes require the 30-minute lifetime. The bundled
+bands carry no fixed expiry date; a quote stays valid until your maximum price age
+elapses after the recorded verification time. Other regions, service tiers,
+modalities and model identifiers require their own verified bands. Sources:
+[Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing),
+[Sol model limits and pricing](https://developers.openai.com/api/docs/models/gpt-5.6-sol.md) and
 [OpenAI cache lifetime](https://developers.openai.com/api/docs/guides/prompt-caching).
 
 ## Telemetry compatibility

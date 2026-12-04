@@ -454,7 +454,7 @@ class TestRegressionValues:
         assert costs["input"] == 2.5
         assert costs["output"] == 10.0
 
-    def test_o3_matches_old_companion(self):
+    def test_o3_matches_current_catalog(self):
         costs = get_model_costs("o3")
-        assert costs["input"] == 10.0
-        assert costs["output"] == 40.0
+        assert costs["input"] == 2.0
+        assert costs["output"] == 8.0
