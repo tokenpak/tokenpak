@@ -44,6 +44,7 @@ Callsites that need a directory must call ``ensure_home()`` (creates
 
 from __future__ import annotations
 
+import math
 import os
 import sqlite3
 import stat
@@ -367,15 +368,20 @@ def is_migration_incomplete() -> bool:
     return receipt is not None and has_legacy() and not migration_receipt_complete(receipt)
 
 
-def legacy_written_since_migration(limit: int = 5) -> list[str]:
-    """Product-state files in the legacy home modified after the receipt, if any."""
+def legacy_written_since_migration(limit: int = 5) -> Optional[list[str]]:
+    """Return newer legacy files, or None when the receipt epoch is unavailable."""
     receipt = read_migration_receipt()
     if receipt is None:
-        return []
+        return None
+    epoch = receipt.get("epoch")
+    if isinstance(epoch, bool):
+        return None
     try:
-        since = float(receipt["epoch"])
-    except (KeyError, TypeError, ValueError):
-        return []
+        since = float(epoch)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(since) or since < 0:
+        return None
     legacy = legacy_home()
     newer: list[str] = []
 

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import os
 
 import pytest
 
-from tests.cli.test_home_migrate import _boundary_row, _old_receipt, _split_fixture
+from tests.cli.test_home_migrate import _boundary_row, _doctor_row, _old_receipt, _split_fixture
 from tests.cli.test_home_migrate import homes as homes
 from tokenpak import _paths
 
@@ -98,8 +99,20 @@ def test_doctor_accepts_a_finite_zero_in_summary_only_receipt(homes, capsys, cou
     assert "migrated on" in row["message"]
 
 
-@pytest.mark.parametrize("count", [2, 2.0, "2"])
-def test_doctor_counts_summary_only_conflicts(homes, capsys, count):
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        (2, 2),
+        (2.0, 2),
+        ("2", 2),
+        pytest.param(" \t+002\n", 2, id="signed-padded-integer-text"),
+        pytest.param("1_000", 1000, id="underscores-in-integer-text"),
+        pytest.param("\u0662", 2, id="unicode-decimal-digit"),
+        pytest.param(10**400, 10**400, id="integer-beyond-float-range"),
+        pytest.param(str(10**400), 10**400, id="integer-text-beyond-float-range"),
+    ],
+)
+def test_doctor_counts_summary_only_conflicts(homes, capsys, count, expected):
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
     _old_receipt(legacy, canonical, {"CONFLICT": count})
@@ -107,13 +120,74 @@ def test_doctor_counts_summary_only_conflicts(homes, capsys, count):
     row = _boundary_row(capsys)
 
     assert row["status"] == "warn"
-    assert "migration incomplete: 2 unresolved" in row["message"]
+    assert f"migration incomplete: {expected} unresolved" in row["message"]
 
 
-def test_doctor_accepts_empty_list_when_summary_is_null(homes, capsys):
+@pytest.mark.parametrize(
+    ("summary_fields", "status"),
+    [
+        pytest.param({}, "pass", id="empty-list-without-summary"),
+        pytest.param({"summary": None}, "pass", id="empty-list-fallback-for-null-summary"),
+        pytest.param(
+            {"summary": {"CONFLICT": None}}, "pass", id="empty-list-fallback-for-null-count"
+        ),
+        pytest.param({"summary": {}}, "pass", id="missing-conflict-key-means-zero"),
+        pytest.param({"summary": {"CONFLICT": 2}}, "warn", id="empty-list-keeps-summary-conflicts"),
+    ],
+)
+def test_doctor_interprets_explicit_empty_list(homes, capsys, summary_fields, status):
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
-    body = {"status": "complete", "summary": None, "unresolved": [], "epoch": 1e12}
+    body = {"status": "complete", "unresolved": [], "epoch": 1e12, **summary_fields}
     _paths.migration_receipt_path().write_text(json.dumps(body), encoding="utf-8")
 
-    assert _boundary_row(capsys)["status"] == "pass"
+    row = _boundary_row(capsys)
+    assert row["status"] == status
+    if status == "warn":
+        assert "2 unresolved" in row["message"]
+
+
+@pytest.mark.parametrize(
+    ("epoch_fields", "expected"),
+    [
+        pytest.param({}, "unknown", id="missing"),
+        pytest.param({"epoch": "invalid"}, "unknown", id="malformed"),
+        pytest.param({"epoch": None}, "unknown", id="null"),
+        pytest.param({"epoch": []}, "unknown", id="list"),
+        pytest.param({"epoch": True}, "unknown", id="boolean"),
+        pytest.param({"epoch": -1}, "unknown", id="negative"),
+        pytest.param({"epoch": float("nan")}, "unknown", id="nan"),
+        pytest.param({"epoch": float("inf")}, "unknown", id="infinity"),
+        pytest.param({"epoch": float("-inf")}, "unknown", id="negative-infinity"),
+        pytest.param({"epoch": 10**400}, "unknown", id="overflow"),
+        pytest.param({"epoch": "1e400"}, "unknown", id="text-overflow"),
+        pytest.param({"epoch": 1700000000}, "quiet", id="equal-mtime"),
+        pytest.param({"epoch": "1700000000.5"}, "quiet", id="later-numeric-text"),
+        pytest.param({"epoch": 1699999999.5}, "newer", id="earlier-fractional-epoch"),
+    ],
+)
+def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_fields, expected):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    legacy_config = legacy / "config.yaml"
+    legacy_config.write_text("a: 1\nb: 2\n", encoding="utf-8")
+    os.utime(legacy_config, (1700000000, 1700000000))
+    body = {"summary": {}, **epoch_fields}
+    _paths.migration_receipt_path().write_text(json.dumps(body), encoding="utf-8")
+
+    boundary = _boundary_row(capsys)
+    config = _doctor_row(capsys, "home_config")
+    if expected == "quiet":
+        assert boundary["status"] == "pass"
+        assert "can be removed" in boundary["detail"]
+        assert config is None
+    else:
+        assert boundary["status"] == "warn", boundary
+        assert "can be removed" not in boundary["detail"]
+        assert config and config["status"] == "warn"
+        if expected == "unknown":
+            assert "could not check for later legacy writes" in boundary["message"]
+            assert "Keep it." in boundary["detail"]
+        else:
+            assert "legacy home written after migration" in boundary["message"]
+            assert "config.yaml" in boundary["detail"]
