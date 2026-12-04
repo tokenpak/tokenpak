@@ -541,7 +541,8 @@ def _locked_demo_log(*, create: bool):
                 not create
                 and not override
                 and not _paths._holds_state(canonical.parent)
-                and legacy.with_suffix(".jsonl.1").exists()
+                and not _has_log_family(canonical)
+                and _has_log_family(legacy)
             ):
                 path = legacy
             path = _log_family_paths(path)[0]
@@ -555,6 +556,10 @@ def _locked_demo_log(*, create: bool):
                 path.parent.mkdir(parents=True, exist_ok=True)
             # A home can appear while we wait for the other lock. Retry in
             # shared order rather than acquiring a second lock out of order.
+
+
+def _has_log_family(path: _pathlib.Path) -> bool:
+    return any(_os.path.lexists(member) for member in (path, path.with_suffix(".jsonl.1")))
 
 
 def _reject_linked_log_family(path: _pathlib.Path) -> None:
