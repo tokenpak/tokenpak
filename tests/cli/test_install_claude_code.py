@@ -669,7 +669,13 @@ def test_run_install_cmd_still_creates_missing_settings(tmp_home, no_openclaw, m
     monkeypatch.setattr(install_mod, "detect_claude_binary", lambda: "/bin/claude")
     run_install_cmd(_fake_args(mode="cli"))
     data = json.loads(_settings_path().read_text())
-    assert data == {"env": {"ANTHROPIC_BASE_URL": PROXY_URL, "TOKENPAK_PROFILE": "balanced"}}
+    assert data == {
+        "env": {
+            "ANTHROPIC_BASE_URL": PROXY_URL,
+            "TOKENPAK_INSTALLED_BASE_URL": PROXY_URL,
+            "TOKENPAK_PROFILE": "balanced",
+        }
+    }
     no_openclaw.assert_called_once_with(PROXY_URL)
 
 
