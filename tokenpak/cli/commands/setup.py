@@ -7,7 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from tokenpak.cli.commands._loopback_url import same_endpoint
+from tokenpak.cli.commands._loopback_url import _endpoint, same_endpoint
 from tokenpak.cli.commands.install import (
     _DEFAULT_CLAUDE_PROXY_URL,
     _INSTALLED_BASE_URL_KEY,
@@ -36,6 +36,16 @@ def detect_google() -> bool:
     return bool(os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"))
 
 
+def _is_http_url(value: Any) -> bool:
+    """Recognize HTTP(S) endpoints suitable for a Claude routing record."""
+    if not isinstance(value, str) or any(
+        char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value.strip()
+    ):
+        return False
+    endpoint = _endpoint(value)
+    return endpoint is not None and endpoint[0] in ("http", "https")
+
+
 def configure_claude_code(
     proxy_url: str = PROXY_URL,
     openai_proxy_url: str = OPENAI_PROXY_URL,
@@ -47,6 +57,7 @@ def configure_claude_code(
     existing ``settings.json`` cannot be parsed; the file is left byte-for-byte
     intact. Changed settings are backed up before atomic replacement; unchanged
     settings are returned without writing or backing up. A missing file is created.
+    A changed custom HTTP(S) route gets an ownership record alongside the URL.
     """
     base = claude_dir or detect_claude_code() or Path.home() / ".claude"
     settings_path = base / "settings.json"
@@ -54,12 +65,13 @@ def configure_claude_code(
     original = deepcopy(settings)
 
     env = settings.setdefault("env", {})
-    if env.get("ANTHROPIC_BASE_URL") != proxy_url and same_endpoint(
-        proxy_url, _DEFAULT_CLAUDE_PROXY_URL
-    ):
+    if env.get("ANTHROPIC_BASE_URL") != proxy_url:
         # The backup keeps the prior ownership record with the URL it describes.
-        env.pop(_INSTALLED_BASE_URL_KEY, None)
-    env["ANTHROPIC_BASE_URL"] = proxy_url
+        if _is_http_url(proxy_url) and not same_endpoint(proxy_url, _DEFAULT_CLAUDE_PROXY_URL):
+            env[_INSTALLED_BASE_URL_KEY] = proxy_url
+        else:
+            env.pop(_INSTALLED_BASE_URL_KEY, None)
+        env["ANTHROPIC_BASE_URL"] = proxy_url
     if detect_openai():
         env["OPENAI_BASE_URL"] = openai_proxy_url
 

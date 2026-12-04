@@ -2,15 +2,23 @@
 """Regression tests for uninstalling Claude Code routing in a fake home."""
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from tokenpak.cli.commands import doctor, install, integrate, setup, uninstall
 
+DEFAULT_PROXY = "http://127.0.0.1:8766"
+
 
 @pytest.fixture
 def settings_path(tmp_path, monkeypatch):
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(doctor, "CANONICAL_PROXY_URL", DEFAULT_PROXY)
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / ".tokenpak"))
     monkeypatch.setattr(uninstall, "_teardown_codex", lambda: ("noop", "test"))
@@ -72,7 +80,7 @@ def test_soft_uninstall_restores_gateway_from_mixed_backup(
 ):
     # Setup with an OpenAI key routes both providers and, with no file yet, leaves no backup.
     monkeypatch.setattr(setup, "detect_openai", lambda: True)
-    setup.configure_claude_code()
+    setup.configure_claude_code(proxy_url=DEFAULT_PROXY)
     assert list(settings_path.parent.glob("settings.json.bak*")) == []
     # The user then points Claude Code at their own gateway and routes again.
     mixed = install._load_settings_for_update()
@@ -81,7 +89,7 @@ def test_soft_uninstall_restores_gateway_from_mixed_backup(
     if router == "install":
         install.configure_settings(proxy_url="http://localhost:9000")
     else:
-        setup.configure_claude_code()
+        setup.configure_claude_code(proxy_url=DEFAULT_PROXY)
 
     [backup] = settings_path.parent.glob("settings.json.bak*")
     assert json.loads(backup.read_bytes()) == mixed
@@ -121,7 +129,7 @@ def test_soft_uninstall_walks_each_route_back_on_its_own(settings_path, cycle_bo
         "env": {"ANTHROPIC_BASE_URL": CUSTOM_GATEWAY, "OPENAI_BASE_URL": "http://127.0.0.1:8767"}
     }
     install._atomic_write_settings(mixed)
-    install.configure_settings()
+    install.configure_settings(proxy_url=DEFAULT_PROXY)
 
     assert uninstall.run_uninstall(soft=True, output_json=True) == 0
     # The newest snapshot that does not route a key decides that key alone.
@@ -133,7 +141,7 @@ def test_soft_uninstall_walks_each_route_back_on_its_own(settings_path, cycle_bo
 
 def test_soft_uninstall_without_backup(settings_path, monkeypatch):
     monkeypatch.setattr(setup, "detect_openai", lambda: True)
-    setup.configure_claude_code()
+    setup.configure_claude_code(proxy_url=DEFAULT_PROXY)
     assert uninstall.run_uninstall(soft=True, output_json=True) == 0
     assert install._load_settings_for_update() == {"env": {}}
 
@@ -152,7 +160,7 @@ def test_soft_uninstall_after_routing_creates_settings(
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://process-gateway.invalid")
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
     if router == "setup":
-        setup.configure_claude_code()
+        setup.configure_claude_code(proxy_url=DEFAULT_PROXY)
     elif router == "integrate":
         result = integrate._apply_claude_code("http://localhost:9000")
         assert result.ok, result.error
@@ -177,7 +185,7 @@ def test_soft_uninstall_restores_user_edit_matching_older_gateway(
     monkeypatch.setenv("ANTHROPIC_BASE_URL", CUSTOM_GATEWAY)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     if router == "setup":
-        setup.configure_claude_code()
+        setup.configure_claude_code(proxy_url=DEFAULT_PROXY)
     else:
         assert integrate._apply_claude_code("http://localhost:9000").ok
 
@@ -201,7 +209,7 @@ def test_failed_routing_creation_preserves_earlier_backup(settings_path, monkeyp
     monkeypatch.setattr(install.os, "replace", fail_replace)
     if router == "setup":
         with pytest.raises(PermissionError, match="synthetic replace failure"):
-            setup.configure_claude_code()
+            setup.configure_claude_code(proxy_url=DEFAULT_PROXY)
     else:
         result = integrate._apply_claude_code("http://localhost:9000")
         assert not result.ok
@@ -234,7 +242,7 @@ def test_soft_uninstall_after_clock_rollback(settings_path, monkeypatch):
 
 
 def test_failed_uninstall_write_preserves_live_settings(settings_path, monkeypatch):
-    install.configure_settings()
+    install.configure_settings(proxy_url=DEFAULT_PROXY)
     before = settings_path.read_bytes()
 
     def fail_replace(*args):
@@ -275,7 +283,7 @@ def test_unreadable_settings_named_in_plan_and_preserved(settings_path, content,
 )
 def test_plan_note_for_readable_or_absent_settings(settings_path, settings, note, capsys):
     if settings == "routed":
-        install.configure_settings()
+        install.configure_settings(proxy_url=DEFAULT_PROXY)
     elif settings is not None:
         install._atomic_write_settings(settings)
     before = settings_path.read_bytes() if settings_path.exists() else None
@@ -286,7 +294,7 @@ def test_plan_note_for_readable_or_absent_settings(settings_path, settings, note
         "phase": "soft",
         "op": f"Un-route Claude Code settings.json [{note}]",
         "outcome": "skip",
-        "detail": "",
+        "detail": KEPT if isinstance(settings, dict) else "",
     }
     assert (settings_path.read_bytes() if settings_path.exists() else None) == before
 
@@ -300,7 +308,7 @@ SAME = "ANTHROPIC_BASE_URL stays: an earlier settings backup has the same value"
 KEPT_RECORD = (
     "TOKENPAK_INSTALLED_BASE_URL is kept so that a later uninstall also keeps ANTHROPIC_BASE_URL"
 )
-# Where install and integrate record the Anthropic URL they wrote.
+# Where routing commands record the Anthropic URL they wrote.
 RECORD = "TOKENPAK_INSTALLED_BASE_URL"
 MISSING = object()
 
@@ -346,7 +354,7 @@ def _assert_reported(plan, step, settings_path, kept, note=KEPT):
 
 @pytest.mark.parametrize("edited", [False, True])
 @pytest.mark.parametrize("prior", [None, PRIOR_GATEWAY])
-@pytest.mark.parametrize("proxy_url", [install.PROXY_URL, CUSTOM_PROXY])
+@pytest.mark.parametrize("proxy_url", [DEFAULT_PROXY, CUSTOM_PROXY])
 @pytest.mark.parametrize("router", ["install", "integrate"])
 def test_soft_uninstall_keeps_gateway_set_after_routing(
     settings_path, router, proxy_url, prior, edited, capsys
@@ -378,6 +386,7 @@ def test_soft_uninstall_keeps_gateway_set_after_routing(
         pytest.param(MISSING, id="no-record"),
         pytest.param(None, id="null-record"),
         pytest.param(8766, id="number-record"),
+        pytest.param("not-a-url", id="invalid-url-record"),
     ],
 )
 @pytest.mark.parametrize("backup_name", [None, "settings.json.bak", "settings.json.bak.1"])
@@ -456,6 +465,7 @@ PRIOR = {"ANTHROPIC_AUTH_TOKEN": "dummy-token"}
 
 @pytest.fixture
 def process_proxy(monkeypatch):
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", PROCESS_PROXY)
     monkeypatch.setattr(install, "PROXY_URL", PROCESS_PROXY)
     monkeypatch.setattr(setup, "PROXY_URL", PROCESS_PROXY)
 
@@ -548,7 +558,10 @@ def test_soft_uninstall_process_proxy_url_is_not_ownership(
 
     if profile is None:
         before = settings_path.read_bytes()
-        assert _repeat_uninstall(capsys) == "noop"
+        plan, step = _plan_then_uninstall(settings_path, capsys)
+        assert plan["detail"] == KEPT
+        assert step["outcome"] == "noop"
+        assert KEPT in step["detail"]
         assert settings_path.read_bytes() == before
         return
     plan, step = _plan_then_uninstall(settings_path, capsys)
@@ -687,6 +700,7 @@ def test_setup_after_kept_loopback_edit(
     setup.configure_claude_code(proxy_url=setup_url)
     assert doctor._route_state() == ("active", setup_url)
     routed = settings_path.read_bytes()
+    assert RECORD not in json.loads(routed)["env"]
     snapshots = backups()
     [snapshot] = snapshots.keys() - earlier.keys()
     assert snapshots == {**earlier, snapshot: kept_bytes}
@@ -712,3 +726,131 @@ def test_setup_after_kept_loopback_edit(
     assert settings_path.read_bytes() == after
     assert backups() == snapshots
     assert list(settings_path.parent.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize("hard", [False, True])
+@pytest.mark.parametrize("edit", [None, LATER_GATEWAY, DEFAULT_PROXY])
+def test_custom_setup_uninstall_roundtrip(settings_path, no_pip, capsys, edit, hard):
+    original = {"env": {**PRIOR, "ANTHROPIC_BASE_URL": PRIOR_GATEWAY}, "theme": "dark"}
+    install._atomic_write_settings(original)
+    setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
+    routed = settings_path.read_bytes()
+    setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
+    assert settings_path.read_bytes() == routed
+    assert json.loads(routed)["env"][RECORD] == CUSTOM_PROXY
+    assert len(list(settings_path.parent.glob("settings.json.bak.*"))) == 1
+
+    if edit is not None:
+        _set_endpoint(edit)
+    plan, step = _plan_then_uninstall(settings_path, capsys, hard=hard)
+    expected = original
+    if edit is not None:
+        env = {**PRIOR, "ANTHROPIC_BASE_URL": edit}
+        if edit == DEFAULT_PROXY:
+            env[RECORD] = CUSTOM_PROXY
+        expected = {**original, "env": env}
+    assert install._load_settings_for_update() == expected
+    if edit == DEFAULT_PROXY:
+        assert step["outcome"] == "noop"
+    else:
+        _assert_reported(plan, step, settings_path, kept=edit is not None)
+    assert _repeat_uninstall(capsys) == "noop"
+    assert install._load_settings_for_update() == expected
+
+
+def test_setup_command_uses_process_proxy_override(settings_path, capsys, tmp_path):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from types import SimpleNamespace; "
+            "from tokenpak.cli.commands.setup import run_setup_cmd; "
+            "run_setup_cmd(SimpleNamespace(claude_dir=sys.argv[1]))",
+            str(settings_path.parent),
+        ],
+        env={
+            **os.environ,
+            "HOME": str(tmp_path),
+            "USERPROFILE": str(tmp_path),
+            "TOKENPAK_PROXY_URL": CUSTOM_PROXY,
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == ""
+    assert install._load_settings_for_update()["env"] == {
+        "ANTHROPIC_BASE_URL": CUSTOM_PROXY,
+        RECORD: CUSTOM_PROXY,
+    }
+    plan, step = _plan_then_uninstall(settings_path, capsys)
+    assert install._load_settings_for_update() == {"env": {}}
+    _assert_reported(plan, step, settings_path, kept=False)
+
+
+def test_custom_setup_judges_each_backup_by_its_own_record(settings_path, capsys):
+    original = {"env": {**PRIOR, "ANTHROPIC_BASE_URL": CUSTOM_PROXY}}
+    install._atomic_write_settings(original)
+    setup.configure_claude_code(proxy_url=LATER_GATEWAY)
+    setup.configure_claude_code(proxy_url=PROCESS_PROXY)
+    plan, step = _plan_then_uninstall(settings_path, capsys)
+    _assert_reported(plan, step, settings_path, kept=False)
+    assert install._load_settings_for_update() == original
+    assert _repeat_uninstall(capsys) == "noop"
+
+
+def test_setup_does_not_record_non_url_input(settings_path, capsys):
+    setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
+    setup.configure_claude_code(proxy_url="not-a-url")
+    before = settings_path.read_bytes()
+    assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": "not-a-url"}}
+    assert _repeat_uninstall(capsys) == "noop"
+    assert settings_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("record", [MISSING, None, False, 0, -1, 0.5, [], {}, 10**400])
+def test_unusable_record_keeps_legacy_custom_setup(settings_path, capsys, record):
+    env = {"ANTHROPIC_BASE_URL": CUSTOM_PROXY}
+    install._atomic_write_settings({"env": env})
+    before = settings_path.read_bytes()
+    setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
+    assert settings_path.read_bytes() == before
+    assert not list(settings_path.parent.glob("settings.json.bak*"))
+    if record is not MISSING:
+        install._atomic_write_settings({"env": {**env, RECORD: record}})
+    plan, step = _plan_then_uninstall(settings_path, capsys)
+    assert plan["detail"] == KEPT
+    assert KEPT in step["detail"]
+    assert step["outcome"] == ("noop" if record is MISSING else "done")
+    assert install._load_settings_for_update() == {"env": env}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "8766",
+        "NaN",
+        "Infinity",
+        "not-a-url",
+        "https://",
+        "http://[",
+        "http://x:bad",
+        "http://two words.invalid",
+        "http://x.invalid/a\tb",
+        "http://x.invalid/a\x01b",
+        "http://x.invalid/a\x7fb",
+        "ftp://proxy.invalid",
+    ],
+)
+@pytest.mark.parametrize("in_backup", [False, True])
+def test_malformed_url_record_cannot_claim_equal_value(settings_path, capsys, value, in_backup):
+    env = {"ANTHROPIC_BASE_URL": value, RECORD: value}
+    install._atomic_write_settings({"env": env})
+    if in_backup:
+        setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
+    plan, step = _plan_then_uninstall(settings_path, capsys)
+    assert step["outcome"] == "done"
+    assert plan["detail"] == ("" if in_backup else KEPT)
+    assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": value}}
+    assert _repeat_uninstall(capsys) == "noop"

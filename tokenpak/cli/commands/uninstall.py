@@ -126,21 +126,20 @@ def _owns_base_url(env: "dict[str, Any]") -> bool:
     """Whether TokenPak set ``ANTHROPIC_BASE_URL`` in this one settings entry.
 
     Only the entry's own evidence counts, never another snapshot's record or
-    the uninstalling process's ``TOKENPAK_PROXY_URL``. A string record from
-    install or integrate decides on its own. The default loopback endpoint
-    matches in any supported spelling. Custom URLs require an exact match.
-    Without a usable record (settings from before the record, or written by
-    setup), only a conventional loopback proxy URL counts. Any other value may
-    be the user's gateway, so it is kept. Uninstall leaves the record next to a
-    loopback default it keeps, so a repeat run still sees the later edit.
+    the uninstalling process's ``TOKENPAK_PROXY_URL``. An HTTP(S) URL record
+    from setup, install or integrate decides on its own. Custom URLs require
+    an exact match. Without a usable record, only the default loopback
+    endpoint in any supported spelling counts. An older setup may have
+    written a custom URL, so uninstall keeps it when ownership is unknown.
+    A retained loopback edit keeps its record for later uninstall runs.
     """
-    from . import install
+    from . import install, setup
 
     url = env.get("ANTHROPIC_BASE_URL")
     if not isinstance(url, str):
         return False
     recorded = env.get(install._INSTALLED_BASE_URL_KEY)
-    if isinstance(recorded, str) and not same_endpoint(recorded, _DEFAULT_CLAUDE_PROXY_URL):
+    if setup._is_http_url(recorded) and not same_endpoint(recorded, _DEFAULT_CLAUDE_PROXY_URL):
         return url == recorded
     return same_endpoint(url, _DEFAULT_CLAUDE_PROXY_URL)
 
@@ -250,11 +249,12 @@ def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], st
     not set: without that record, a later uninstall would take the value for a
     route from before the record and remove it.
     """
-    from . import install
+    from . import install, setup
 
     keys = _routing_keys(env)
     if not keys:
-        return {}, ""
+        endpoint = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
+        return {}, _KEPT_ENDPOINT if setup._is_http_url(endpoint) else ""
     previous = _unrouted_backup_values(_backup_envs(settings_path), keys)
     targets = {key: previous[key][0] if key in previous else _DELETE for key in keys}
     # The endpoint left after un-routing, and the entry that decided it stays.
@@ -262,7 +262,7 @@ def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], st
         endpoint, source = previous.get("ANTHROPIC_BASE_URL", (_DELETE, env))
     else:
         endpoint, source = env.get("ANTHROPIC_BASE_URL", _DELETE), env
-    # A loopback default that is not TokenPak's always has a string record in
+    # A loopback default that is not TokenPak's always has a valid URL record in
     # its entry that names another URL (see ``_owns_base_url``).
     keep_record = same_endpoint(endpoint, _DEFAULT_CLAUDE_PROXY_URL)
     if keep_record:
@@ -273,7 +273,7 @@ def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], st
         notes.append(_KEPT_ENDPOINT if "ANTHROPIC_BASE_URL" not in keys else _SAME_ENDPOINT)
     if keep_record:
         notes.append(_KEPT_RECORD)
-    return changes, "; ".join(notes)
+    return changes, "; ".join(notes) if changes else ""
 
 
 def _unroute_settings() -> "tuple[str, str]":
@@ -291,7 +291,8 @@ def _unroute_settings() -> "tuple[str, str]":
     env = data.get("env")
     changes, note = _unroute_changes(env, settings_path)
     if not changes:
-        return _OUTCOME_NOOP, f"already un-routed ({settings_path})"
+        detail = f"already un-routed ({settings_path})"
+        return _OUTCOME_NOOP, f"{detail}; {note}" if note else detail
 
     for key, value in changes.items():
         if value is _DELETE:
@@ -322,7 +323,7 @@ def _routing_status() -> "tuple[str, str]":
     changes, note = _unroute_changes(env, _install._settings_path())
     if changes:
         return "active → un-route", note
-    return "not routed (idempotent)", ""
+    return "not routed (idempotent)", note
 
 
 def _teardown_codex() -> "tuple[str, str]":
