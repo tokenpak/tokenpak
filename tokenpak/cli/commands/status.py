@@ -1934,8 +1934,8 @@ def run_full(
     avg_savings = _metric("avg_savings_pct")
     errors = _metric("errors")
     compression_avg = health.get("compression_ratio_avg")
-    # Fixed-point formatting converts integers to floats; do not overflow it.
-    if not _health_number(compression_avg) or compression_avg > sys.float_info.max:
+    # Canonical health reports saved/input_tokens, a fraction in [0, 1].
+    if not _health_number(compression_avg) or compression_avg > 1:
         compression_avg = None
 
     if minimal:
