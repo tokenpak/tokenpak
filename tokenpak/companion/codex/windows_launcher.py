@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         def answered() -> bool:
             with urlopen(base_url + "/health", timeout=timeout) as response:
                 health = json.load(response)
-            return health.get("status") == "ok" and bool(health.get("version"))
+            return _endpoint.health_is_live(health)
 
         def healthy() -> bool:
             # Bounded in wall-clock time, not only per network operation.
