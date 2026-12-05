@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import sys
 import time
+from codecs import BOM_UTF8
 from pathlib import Path
 
 import pytest
@@ -341,6 +342,124 @@ def test_jsonl_merge_preserves_line_endings(homes, original, separator, newline)
     assert list(canonical.glob("backups/home-migrate-*/requests.jsonl")) == backups
     assert backups[0].read_bytes() == original
     assert source.read_bytes() == legacy_bytes
+
+
+@pytest.mark.parametrize(
+    ("original", "legacy_text", "appended"),
+    [
+        pytest.param(
+            '{"s":"a\u2028z"}\n',
+            '{"s":"a\u2028z"}\n{"s":"a\u2028y"}\n',
+            '{"s":"a\u2028y"}\n',
+            id="unicode-line-separator",
+        ),
+        pytest.param(
+            '{"s":"a\u0085z"}\n',
+            '{"s":"a\u0085z"}\n{"s":"a\u0085y"}\n',
+            '{"s":"a\u0085y"}\n',
+            id="unicode-next-line",
+        ),
+        pytest.param('\ufeff{"i":1}\n', '{"i":1}\n{"i":2}\n', '{"i":2}\n', id="canonical-bom"),
+        pytest.param(
+            '{"i":1}\n', '\ufeff{"i":1}\n{"i":2}\n', '{"i":2}\n', id="legacy-bom-duplicate"
+        ),
+        pytest.param(
+            '{"i":1}\n', '\ufeff{"s":"\ufeff"}\n', '{"s":"\ufeff"}\n', id="legacy-bom-new"
+        ),
+        pytest.param(
+            '{"i":1} \t\r\n', '{"i":1}\n{"i":2}\n', '{"i":2}\r\n', id="canonical-trailing-space"
+        ),
+        pytest.param(
+            '{"i":1}\n', '{"i":1} \t\n{"i":2} \t\n', '{"i":2} \t\n', id="legacy-trailing-space"
+        ),
+        pytest.param('{"i":1}\n', '\ufeff{"i":1}\t\n', "", id="duplicate-only"),
+        pytest.param(
+            '{"i":1}\n',
+            ' {"i":1}\n{"i": 1}\n{"i": 1}\n',
+            ' {"i":1}\n{"i": 1}\n{"i": 1}\n',
+            id="other-whitespace-and-legacy-multiplicity",
+        ),
+    ],
+)
+def test_jsonl_merge_preserves_physical_records(homes, original, legacy_text, appended):
+    legacy, canonical = homes
+    canonical.mkdir()
+    target = canonical / "requests.jsonl"
+    source = legacy / target.name
+    original_bytes = original.encode("utf-8")
+    legacy_bytes = legacy_text.encode("utf-8")
+    target.write_bytes(original_bytes)
+    source.write_bytes(legacy_bytes)
+
+    assert run() == 0
+    assert target.read_bytes() == original_bytes
+    assert not (canonical / "backups").exists()
+
+    expected_text = original + appended
+    expected = expected_text.encode("utf-8")
+    for _ in range(2):
+        assert run(apply=True) == 0
+        actual = target.read_bytes()
+        assert actual.startswith(original_bytes)
+        assert source.read_bytes() == legacy_bytes
+        backups = list(canonical.glob("backups/home-migrate-*/requests.jsonl"))
+        assert [backup.read_bytes() for backup in backups] == ([original_bytes] if appended else [])
+        records = [json.loads(line) for line in actual.decode("utf-8-sig").split("\n") if line]
+        assert records == [
+            json.loads(line) for line in expected_text.removeprefix("\ufeff").split("\n") if line
+        ]
+        assert actual == expected
+
+
+@pytest.mark.parametrize(
+    ("original", "separator"),
+    [
+        pytest.param(b"", b"", id="empty"),
+        pytest.param(BOM_UTF8, b"", id="bom-only"),
+        pytest.param(b'{"i":0}', b"\n", id="unterminated"),
+        pytest.param(BOM_UTF8 + b'{"i":0}', b"\n", id="bom-and-unterminated"),
+    ],
+)
+@pytest.mark.parametrize(
+    "legacy_prefix", [pytest.param(b"", id="plain-legacy"), pytest.param(BOM_UTF8, id="bom-legacy")]
+)
+def test_jsonl_merge_preserves_bom_prefix(homes, original, separator, legacy_prefix):
+    legacy, canonical = homes
+    canonical.mkdir()
+    target = canonical / "requests.jsonl"
+    source = legacy / target.name
+    record = b'{"i":1}\n'
+    target.write_bytes(original)
+    source.write_bytes(legacy_prefix + record)
+
+    assert run() == 0
+    assert target.read_bytes() == original
+    assert not (canonical / "backups").exists()
+
+    for _ in range(2):
+        assert run(apply=True) == 0
+        actual = target.read_bytes()
+        backups = list(canonical.glob("backups/home-migrate-*/requests.jsonl"))
+        assert [backup.read_bytes() for backup in backups] == [original]
+        assert source.read_bytes() == legacy_prefix + record
+        *lines, terminator = actual.decode("utf-8-sig").split("\n")
+        assert terminator == ""
+        expected_rows = [{"i": 0}, {"i": 1}] if separator else [{"i": 1}]
+        assert [json.loads(line) for line in lines] == expected_rows
+        assert actual == original + separator + record
+
+
+def test_jsonl_merge_preserves_opaque_lines(homes):
+    legacy, canonical = homes
+    canonical.mkdir()
+    target = canonical / "requests.jsonl"
+    target.write_bytes(b'{"i":1}\n\n')
+    (legacy / target.name).write_bytes(b'{"i":1}\n \n\t\ninvalid\xff\n')
+
+    assert run(apply=True) == 0
+    assert target.read_bytes() == b'{"i":1}\n\n \n\t\ninvalid\xef\xbf\xbd\n'
+    assert run(apply=True) == 0
+    assert target.read_bytes() == b'{"i":1}\n\n \n\t\ninvalid\xef\xbf\xbd\n'
 
 
 def test_wal_db_with_uncheckpointed_rows_is_merged(homes):
