@@ -15,6 +15,7 @@ import pytest
 
 from tokenpak import _cli_core, _update_cache
 from tokenpak.core import _update_check
+from tokenpak.core.runtime import update_pending
 
 
 class _TTY:
@@ -488,12 +489,22 @@ def test_update_check_preference_flags_never_touch_network(monkeypatch, tmp_path
 def test_direct_check_does_not_enable_automatic_checks(monkeypatch, tmp_path):
     path = _cache_at(monkeypatch, tmp_path)
     assert _cli_core._set_automatic_update_checks(False)
-    monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", lambda timeout: "999.0.0")
+    consent_before = json.loads(path.read_text())["automatic_checks"]
+    assert consent_before is False
+    monkeypatch.setattr(update_pending, "detect", update_pending.PendingUpdate)
+    lookups = []
+
+    def latest(timeout):
+        lookups.append(timeout)
+        return "999.0.0"
+
+    monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", latest)
 
     args = _cli_core.build_parser().parse_args(["update", "--check"])
     _cli_core.cmd_update(args)
 
-    assert json.loads(path.read_text())["automatic_checks"] is False
+    assert lookups == [5]
+    assert json.loads(path.read_text())["automatic_checks"] is consent_before
 
 
 def test_windows_cache_lock_path_uses_msvcrt(monkeypatch, tmp_path):

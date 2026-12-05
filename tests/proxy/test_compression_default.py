@@ -74,7 +74,7 @@ def _set_clean_env():
     """Clear compression overrides and redirect config to non-existent file."""
     stashed = {k: os.environ.pop(k) for k in _COMPRESSION_ENV_KEYS if k in os.environ}
     old_cfg = os.environ.get("TOKENPAK_CONFIG")
-    os.environ["TOKENPAK_CONFIG"] = "/tmp/_tokenpak_test_nonexistent_TRIX01.yaml"
+    os.environ["TOKENPAK_CONFIG"] = "/tmp/_tokenpak_test_nonexistent.yaml"
     # Force config_loader to re-read CONFIG_PATH from env
     _reload_config_loader()
     return stashed, old_cfg
@@ -108,20 +108,23 @@ def pv4():
     """Load proxy.py with no compression-related env vars and no config file."""
     stashed, old_cfg = _set_clean_env()
 
-    # Remove cached module if present from a prior run
-    sys.modules.pop(_MOD_NAME, None)
-
-    spec = importlib.util.spec_from_file_location(_MOD_NAME, _PROXY_PATH)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[_MOD_NAME] = mod
+    mod = None
     try:
-        spec.loader.exec_module(mod)
-    except Exception as exc:
-        pytest.skip(f"proxy.py failed to load: {exc}")
+        # Remove cached module if present from a prior run.
+        sys.modules.pop(_MOD_NAME, None)
+        spec = importlib.util.spec_from_file_location(_MOD_NAME, _PROXY_PATH)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[_MOD_NAME] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception as exc:
+            pytest.skip(f"proxy.py failed to load: {exc}")
 
-    yield mod
-
-    _restore_env(stashed, old_cfg)
+        yield mod
+    finally:
+        if mod is not None and sys.modules.get(_MOD_NAME) is mod:
+            sys.modules.pop(_MOD_NAME)
+        _restore_env(stashed, old_cfg)
 
 
 @pytest.fixture
