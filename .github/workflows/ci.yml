@@ -33,7 +33,6 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   cli-docs-check:
@@ -216,15 +215,6 @@ jobs:
             echo "::warning::Overall coverage below 45% baseline — monitoring (non-blocking)"
             exit 0
           }
-
-      - name: Upload coverage (Tier-1)
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        if: matrix.python-version == '3.11'
-        with:
-          files: ./coverage.xml,./coverage-tier1.xml
-          fail_ci_if_error: false
-          flags: phase2-coverage
-          use_oidc: true
 
       - name: Upload test results
         if: always()
