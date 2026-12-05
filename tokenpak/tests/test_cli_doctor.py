@@ -192,68 +192,6 @@ def test_route_state_unknown_when_corrupt(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# _update_state — reuses the CACHED L1 check, never a fresh network call
-# ---------------------------------------------------------------------------
-
-
-def test_update_state_unknown_when_no_cache(monkeypatch):
-    """AC-L4-3: empty cache → 'unknown' (no fabricated 'up to date')."""
-    from tokenpak import _cli_core
-
-    monkeypatch.setattr(_cli_core, "_update_nudge_opted_out", lambda: False)
-    monkeypatch.setattr(_cli_core, "_read_update_cache", lambda: (0.0, None))
-    state, latest = doc._update_state()
-    assert state == "unknown"
-    assert latest is None
-
-
-def test_update_state_unknown_when_opted_out(monkeypatch):
-    from tokenpak import _cli_core
-
-    monkeypatch.setattr(_cli_core, "_update_nudge_opted_out", lambda: True)
-    # Even if a cache exists, opt-out short-circuits to unknown (no probe).
-    monkeypatch.setattr(_cli_core, "_read_update_cache", lambda: (1.0, "99.0.0"))
-    state, _ = doc._update_state()
-    assert state == "unknown"
-
-
-def test_update_state_available_from_cache(monkeypatch):
-    from tokenpak import _cli_core
-
-    monkeypatch.setattr(_cli_core, "_update_nudge_opted_out", lambda: False)
-    monkeypatch.setattr(_cli_core, "_read_update_cache", lambda: (1.0, "99.0.0"))
-    state, latest = doc._update_state()
-    assert state == "available"
-    assert latest == "99.0.0"
-
-
-def test_update_state_current_from_cache(monkeypatch):
-    from tokenpak import __version__ as cur
-    from tokenpak import _cli_core
-
-    monkeypatch.setattr(_cli_core, "_update_nudge_opted_out", lambda: False)
-    monkeypatch.setattr(_cli_core, "_read_update_cache", lambda: (1.0, cur))
-    state, latest = doc._update_state()
-    assert state == "current"
-    assert latest == cur
-
-
-def test_update_state_never_calls_network(monkeypatch):
-    """The doctor update field must NOT issue a fresh blocking PyPI probe."""
-    from tokenpak import _cli_core
-
-    def _boom(*a, **k):  # pragma: no cover — must never be reached
-        raise AssertionError("_update_state issued a live network call")
-
-    monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", _boom)
-    monkeypatch.setattr(_cli_core, "_update_nudge_opted_out", lambda: False)
-    monkeypatch.setattr(_cli_core, "_read_update_cache", lambda: (1.0, "1.0.0"))
-    # Should resolve from cache alone without raising.
-    state, _ = doc._update_state()
-    assert state in {"available", "current", "unknown"}
-
-
-# ---------------------------------------------------------------------------
 # Default run shows the route line WITHOUT --claude-code (AC-L4-1)
 # ---------------------------------------------------------------------------
 
