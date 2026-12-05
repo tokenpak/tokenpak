@@ -141,6 +141,7 @@ def _remove_temp_root(root, owner_pid):
 
 def _remove_stale_temp_roots(fcntl):
     """Remove the roots of this user's earlier runs that ended without exit handlers."""
+    import stat as _stat
     import time
 
     for entry in list(_os.scandir(_shm)):
@@ -152,11 +153,17 @@ def _remove_stale_temp_roots(fcntl):
             if entry.stat(follow_symlinks=False).st_uid != _os.getuid():
                 continue
             # A folder without the lock file was not made here; it stays.
-            fd = _os.open(_os.path.join(entry.path, _TEMP_ROOT_LOCK), _os.O_RDONLY)
+            fd = _os.open(
+                _os.path.join(entry.path, _TEMP_ROOT_LOCK),
+                _os.O_RDONLY | _os.O_NOFOLLOW | _os.O_NONBLOCK,
+            )
         except OSError:
             continue
         try:
-            if time.time() - _os.fstat(fd).st_mtime < _TEMP_ROOT_GRACE_SECONDS:
+            lock = _os.fstat(fd)
+            if not _stat.S_ISREG(lock.st_mode):
+                continue  # only a plain file is a lock made here
+            if time.time() - lock.st_mtime < _TEMP_ROOT_GRACE_SECONDS:
                 continue
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

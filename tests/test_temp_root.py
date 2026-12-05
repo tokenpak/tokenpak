@@ -39,13 +39,26 @@ RELEASE_ENV = "TOKENPAK_TEST_TEMP_ROOT_RELEASE"
 OUTSIDE_ENV = "TOKENPAK_TEST_TEMP_ROOT_OUTSIDE"
 TEMP_ROOT_ENV = "PYTEST_DEBUG_TEMPROOT"
 SHM = Path("/dev/shm")
-SHM_WRITABLE = SHM.is_dir() and os.access(SHM, os.W_OK)
 ROOT_PREFIX = "tokenpak-pytest-root-"
 LOCK_NAME = ".tokenpak-run.lock"
 PLUGIN = "temp_root_case_plugin"
 AN_HOUR_AGO = 3600
 
-needs_shm = pytest.mark.skipif(not SHM_WRITABLE, reason="needs a writable /dev/shm")
+
+def _shm_usable() -> bool:
+    """The conftest's own rule: a writable /dev/shm that allows running programs."""
+    if not (SHM.is_dir() and os.access(SHM, os.W_OK)):
+        return False
+    try:
+        return not os.statvfs(SHM).f_flag & getattr(os, "ST_NOEXEC", 0)
+    except OSError:
+        return False
+
+
+SHM_USABLE = _shm_usable()
+needs_shm = pytest.mark.skipif(
+    not SHM_USABLE, reason="needs a writable /dev/shm that allows running programs"
+)
 not_as_root = pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0,
     reason="root removes read-only folders without changing them",
@@ -265,9 +278,9 @@ def _assert_system_temp(result: dict) -> None:
     assert _under(result["tmp_path"], result["gettempdir"])
 
 
-def test_tmp_path_is_in_memory_when_dev_shm_is_writable(tmp_path, child_pids):
+def test_tmp_path_is_in_memory_when_dev_shm_is_usable(tmp_path, child_pids):
     result = _run_child(tmp_path, child_pids)
-    if not SHM_WRITABLE:
+    if not SHM_USABLE:
         _assert_system_temp(result)
         return
     root = result["env"]
@@ -365,8 +378,9 @@ def test_root_of_a_killed_run_is_removed_by_the_next_run(tmp_path, child_pids):
         # No exit handler ran, so the root is still there.
         assert os.path.isdir(root)
         _backdate(Path(root) / LOCK_NAME)
-        _run_child(tmp_path / "next", child_pids)
+        following = _run_child(tmp_path / "next", child_pids)
         assert not os.path.lexists(root)
+        assert following["own_roots"] == [following["env"]]
     finally:
         _force_remove(Path(killed["home"]))
 
@@ -381,15 +395,17 @@ def test_root_of_a_running_run_is_kept(tmp_path, child_pids):
         running = _wait_for_report(proc, report)
         root = running["env"]
         _backdate(Path(root) / LOCK_NAME)
-        _run_child(tmp_path / "other", child_pids)
+        other = _run_child(tmp_path / "other", child_pids)
         assert os.path.isdir(root)
+        # The other run passed over the held root and still went to memory.
+        assert other["own_roots"] == [other["env"]]
     finally:
         release.touch()
     _finish_child(proc, report)
     assert not os.path.lexists(root)
 
 
-def _plant(planted: list[Path], *, lock: bool, age: float, prefix: str = ROOT_PREFIX) -> Path:
+def _plant(planted: list[Path], *, lock: str, age: float, prefix: str = ROOT_PREFIX) -> Path:
     """A folder in /dev/shm shaped like a root that a run left behind."""
     folder = Path(tempfile.mkdtemp(prefix=f"{prefix}planted-", dir=SHM))
     planted.append(folder)
@@ -397,16 +413,25 @@ def _plant(planted: list[Path], *, lock: bool, age: float, prefix: str = ROOT_PR
     locked.mkdir(parents=True)
     (locked / "state.db").write_bytes(b"x")
     locked.chmod(0o500)
-    if lock:
-        (folder / LOCK_NAME).touch()
-        _backdate(folder / LOCK_NAME, age)
+    lock_path = folder / LOCK_NAME
+    if lock == "file":
+        lock_path.touch()
+    elif lock == "fifo":
+        os.mkfifo(lock_path)
+    elif lock == "folder":
+        lock_path.mkdir()
+    elif lock == "link":
+        (folder / "real-lock").touch()
+        lock_path.symlink_to(folder / "real-lock")
+    if lock != "none":
+        _backdate(lock_path, age)
     return folder
 
 
 @needs_shm
 @not_as_root
 def test_next_run_removes_a_stale_root(tmp_path, child_pids, planted):
-    stale = _plant(planted, lock=True, age=AN_HOUR_AGO)
+    stale = _plant(planted, lock="file", age=AN_HOUR_AGO)
     result = _run_child(tmp_path, child_pids)
     assert not os.path.lexists(stale)
     assert result["own_roots"] == [result["env"]]
@@ -414,15 +439,21 @@ def test_next_run_removes_a_stale_root(tmp_path, child_pids, planted):
 
 OTHER_USER_PLUGIN = """
     import os
+    import time
 
-    # Another user's folders, as the conftest sees them at import. pytest
-    # checks the real owner of its own folders later, so configure restores it.
+    # As the conftest sees them at import: another user's folders, an hour
+    # later. The planted lock file is new, so other runs on the machine leave
+    # it alone. pytest checks the real owner of its own folders later, so
+    # configure restores both.
     _getuid = os.getuid
+    _time = time.time
     os.getuid = lambda: _getuid() + 1
+    time.time = lambda: _time() + 3600
 
 
     def pytest_configure(config):
         os.getuid = _getuid
+        time.time = _time
 """
 
 
@@ -430,12 +461,23 @@ OTHER_USER_PLUGIN = """
 @pytest.mark.parametrize(
     ("lock", "age", "prefix", "plugin"),
     [
-        (False, AN_HOUR_AGO, ROOT_PREFIX, None),
-        (True, 0, ROOT_PREFIX, None),
-        (True, AN_HOUR_AGO, "tokenpak-pytest-other-", None),
-        (True, AN_HOUR_AGO, ROOT_PREFIX, OTHER_USER_PLUGIN),
+        ("none", AN_HOUR_AGO, ROOT_PREFIX, None),
+        ("file", 0, ROOT_PREFIX, None),
+        ("file", AN_HOUR_AGO, "tokenpak-pytest-other-", None),
+        ("file", 0, ROOT_PREFIX, OTHER_USER_PLUGIN),
+        ("fifo", AN_HOUR_AGO, ROOT_PREFIX, None),
+        ("folder", AN_HOUR_AGO, ROOT_PREFIX, None),
+        ("link", AN_HOUR_AGO, ROOT_PREFIX, None),
     ],
-    ids=["no-lock-file", "lock-file-just-made", "other-name", "other-user"],
+    ids=[
+        "no-lock-file",
+        "lock-file-just-made",
+        "other-name",
+        "other-user",
+        "lock-is-a-fifo",
+        "lock-is-a-folder",
+        "lock-is-a-link",
+    ],
 )
 def test_next_run_keeps_folders_that_are_not_stale_roots(
     tmp_path, child_pids, planted, lock, age, prefix, plugin
