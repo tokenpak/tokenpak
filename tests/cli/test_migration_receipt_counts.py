@@ -407,3 +407,90 @@ def test_doctor_displays_migration_receipt_date(homes, capsys, state, date_field
         assert row["status"] == "warn"
         assert "migration incomplete: 1 unresolved" in row["message"]
         assert row["detail"].startswith(f"The migration on {expected} left items unresolved")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({}, id="legacy-summary"),
+        *[
+            pytest.param({"unresolved": value}, id=f"container-{case}")
+            for case, value in [
+                ("null", None),
+                ("empty-list", []),
+                ("text", "config.yaml"),
+                ("object", {"path": "config.yaml"}),
+                ("number", 1),
+                ("bool", True),
+            ]
+        ],
+        *[
+            pytest.param({"unresolved": [value]}, id=f"entry-{case}")
+            for case, value in [
+                ("null", None),
+                ("empty-object", {}),
+                ("text", "config.yaml"),
+                ("list", [{"path": "config.yaml"}]),
+                ("number", 1),
+                ("bool", True),
+            ]
+        ],
+        *[
+            pytest.param({"unresolved": [{"path": value}]}, id=f"path-{case}")
+            for case, value in [
+                ("null", None),
+                ("empty", ""),
+                ("zero", 0),
+                ("negative", -1),
+                ("fractional", 0.5),
+                ("large-integer", 10**400),
+                ("nan", float("nan")),
+                ("infinity", float("inf")),
+                ("negative-infinity", float("-inf")),
+                ("false", False),
+                ("true", True),
+                ("empty-list", []),
+                ("list", ["config.yaml"]),
+                ("empty-object", {}),
+                ("object", {"name": "config.yaml"}),
+                ("nul", "config\0.yaml"),
+                ("surrogate", "config\ud800.yaml"),
+            ]
+        ],
+    ],
+)
+def test_doctor_omits_invalid_unresolved_path_examples(homes, capsys, fields):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    body = {"summary": {"CONFLICT": 1}, **fields}
+    _paths.migration_receipt_path().write_text(json.dumps(body), encoding="utf-8")
+
+    row = _boundary_row(capsys)
+    assert row["status"] == "warn"
+    assert "migration incomplete: 1 unresolved" in row["message"]
+    assert "left items unresolved, so" in row["detail"]
+
+
+def test_doctor_displays_first_three_valid_unresolved_paths(homes, capsys):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    body = {
+        "status": "incomplete",
+        "unresolved": [
+            {"path": "data/caf\u00e9.db"},
+            {"path": False},
+            {"path": "0"},
+            {},
+            {"path": " state.json "},
+            {"path": "fourth.db"},
+        ],
+    }
+    _paths.migration_receipt_path().write_text(json.dumps(body), encoding="utf-8")
+
+    row = _boundary_row(capsys)
+    assert row["status"] == "warn"
+    assert "migration incomplete: 6 unresolved" in row["message"]
+    assert (
+        "left items unresolved (for example data/caf\u00e9.db, 0,  state.json ), so"
+        in row["detail"]
+    )
