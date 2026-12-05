@@ -1360,10 +1360,11 @@ def _write_receipt(
     """
     from tokenpak import __version__, _paths
 
-    now = time.time()
+    now_ns = time.time_ns()
     body = {
-        "migrated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-        "epoch": now,
+        "migrated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ns // 10**9)),
+        # Decimal seconds as text preserve every nanosecond through JSON readers.
+        "epoch": f"{now_ns}e-9",
         "source": str(legacy),
         "target": str(canonical),
         "summary": counts,
