@@ -23,6 +23,7 @@ import random
 import sqlite3
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from types import ModuleType
@@ -168,13 +169,22 @@ def _proxy_port(proxy_base: str) -> int:
 
 
 def _fetch(url: str, timeout: int = 5) -> Optional[Dict[str, Any]]:
-    """Fetch JSON from a URL. Returns None on failure."""
+    """Fetch JSON, retaining an unhealthy health responder as reachable."""
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
             payload = json.loads(r.read())
             if isinstance(payload, dict):
                 return payload
             return None
+    except urllib.error.HTTPError as error:
+        from urllib.parse import urlsplit
+
+        from tokenpak.core.runtime.lifecycle import _unhealthy_payload
+
+        if error.code == 503 and urlsplit(url).path == "/health":
+            return _unhealthy_payload(error)
+        error.close()
+        return None
     except Exception:
         return None
 
@@ -1175,6 +1185,8 @@ def _print_runtime_and_routing(
         row("Proxy", "unresponsive", f"PID {snap.pid} is alive but not answering")
     else:
         row("Proxy", "not running", f"nothing listening on {port}")
+    if snap.health_ok and snap.health_payload.get("status") == "unhealthy":
+        row("Health", "degraded", "proxy is responding but unhealthy")
     # "found" meant "a file is at that path", which reported a config with a
     # YAML syntax error as healthy — the one state where the user most needs
     # to be told something is wrong.
@@ -1850,6 +1862,8 @@ def run_full(
     minimal: bool = False,
 ) -> None:
     """Print legacy proxy status to stdout (original output, backward compat)."""
+    import math
+
     SEP_LEGACY = "────────────────────────────────────"
 
     # --- Fetch health ---
@@ -1878,10 +1892,24 @@ def run_full(
     is_degraded_value = health.get("is_degraded")
     is_degraded = is_degraded_value if isinstance(is_degraded_value, bool) else None
     health_status = health.get("status")
-    status_known = health_status in {"ok", "degraded", "shutting_down"}
+    status_known = isinstance(health_status, str) and health_status in {
+        "ok",
+        "degraded",
+        "shutting_down",
+        "unhealthy",
+    }
     uptime_value = health.get("uptime_seconds")
-    if isinstance(uptime_value, (int, float)) and not isinstance(uptime_value, bool):
-        uptime_s = max(0, int(uptime_value))
+
+    def _health_number(value: object) -> bool:
+        # Integers need no float conversion (even very large uptimes are valid).
+        return (
+            type(value) in (int, float)
+            and value >= 0
+            and (not isinstance(value, float) or math.isfinite(value))
+        )
+
+    if _health_number(uptime_value):
+        uptime_s = int(uptime_value)
         uptime_h = uptime_s // 3600
         uptime_m = (uptime_s % 3600) // 60
         uptime_str = f"{uptime_h}h {uptime_m}m" if uptime_h else f"{uptime_m}m"
@@ -1906,6 +1934,9 @@ def run_full(
     avg_savings = _metric("avg_savings_pct")
     errors = _metric("errors")
     compression_avg = health.get("compression_ratio_avg")
+    # Canonical health reports saved/input_tokens, a fraction in [0, 1].
+    if not _health_number(compression_avg) or compression_avg > 1:
+        compression_avg = None
 
     if minimal:
         if is_degraded is True:
@@ -1925,19 +1956,42 @@ def run_full(
     print("\nTOKENPAK  |  Status (Full)")
     print(SEP_LEGACY)
 
-    proxy_label = "✅  Proxy running" if status_known else "⚠️  Proxy health"
+    proxy_label = (
+        "⚠️  Proxy running (degraded)"
+        if health_status == "unhealthy"
+        else "✅  Proxy running"
+        if status_known
+        else "⚠️  Proxy health"
+    )
     proxy_state = str(health_status) if status_known else "unknown"
     print(f"{proxy_label:<28}port {proxy_base.split(':')[-1]} — {proxy_state}")
     print(f"{'✅  Uptime':<28}{uptime_str}")
-    if errors == 0 and status_known:
+    if health_status == "unhealthy":
+        print(f"{'⚠️  Health':<28}unhealthy (proxy is responding)")
+    elif errors == 0 and status_known:
         print(f"{'✅  Health':<28}OK (0 errors)")
     elif errors is not None:
         print(f"{'⚠️  Health':<28}{_count(errors)} errors")
     else:
         print(f"{'⚠️  Health':<28}error count unknown")
 
-    agent_concurrency = health.get("agent_concurrency") or {}
-    if agent_concurrency.get("enabled"):
+    agent_concurrency = health.get("agent_concurrency")
+
+    def _concurrency_known(value: object) -> bool:
+        if not isinstance(value, dict) or value.get("enabled") is not True:
+            return False
+        for name in ("effective_cap", "max_parallel_subagents"):
+            if type(value.get(name)) is not int or value[name] < 1:
+                return False
+        # Older snapshots omitted counters and the serial flag. Keep those
+        # defaults, but never treat an explicitly malformed value as a count.
+        for name in ("in_flight", "queued", "rejected_queue_full", "rejected_wait_timeout"):
+            count = value.get(name, 0)
+            if type(count) is not int or count < 0:
+                return False
+        return isinstance(value.get("degraded_serial", False), bool)
+
+    if _concurrency_known(agent_concurrency):
         cap = agent_concurrency.get("effective_cap")
         configured = agent_concurrency.get("max_parallel_subagents")
         cap_label = (
