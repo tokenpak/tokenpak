@@ -22,6 +22,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import textwrap
 import time
@@ -248,7 +249,12 @@ def _start_child(
     proc = subprocess.Popen(
         [
             *(
-                [str(Path(sys.executable).with_name("pytest.exe" if os.name == "nt" else "pytest"))]
+                [
+                    str(
+                        Path(sysconfig.get_path("scripts"))
+                        / ("pytest.exe" if os.name == "nt" else "pytest")
+                    )
+                ]
                 if console
                 else [sys.executable, "-m", "pytest"]
             ),
