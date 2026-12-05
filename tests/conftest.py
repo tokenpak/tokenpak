@@ -124,6 +124,10 @@ def _remove_temp_root(root, owner_pid, identity):
     _shutil.rmtree(root, ignore_errors=True)
     if not still_owned():
         return
+    try:
+        _os.chmod(root, 0o700)
+    except OSError:
+        pass
     for dirpath, dirnames, _filenames in _os.walk(root):
         for name in dirnames:
             path = _os.path.join(dirpath, name)
