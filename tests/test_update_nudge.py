@@ -59,11 +59,15 @@ def test_update_cache_write_is_atomic_private_and_backward_compatible(monkeypatc
 
     _cli_core._write_update_cache("2.0.0", checked_at=123.0)
 
+    lock_path = path.with_suffix(".lock")
+    assert home.is_dir()
     assert _cli_core._read_update_cache() == (123.0, "2.0.0")
     assert json.loads(path.read_text()) == {"checked_at": 123.0, "latest": "2.0.0"}
-    assert stat.S_IMODE(home.stat().st_mode) == 0o700
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert stat.S_IMODE(path.with_suffix(".lock").stat().st_mode) == 0o600
+    assert lock_path.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(home.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
     assert list(home.glob("*.tmp")) == []
 
 
