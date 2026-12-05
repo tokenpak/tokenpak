@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -244,28 +245,33 @@ fi
 """
 
 
-def _assert_pr_audit_topology(workflow: dict) -> None:
-    assert {key: value for key, value in workflow.items() if key != "jobs"} == {
-        "name": "Risk-selected CI",
-        "on": {
-            "pull_request": {"branches": ["main", "develop"]},
-            "push": {"branches": ["main", "develop"]},
-            "workflow_dispatch": {
-                "inputs": {
-                    "base_sha": {
-                        "description": "Exact ancestor commit for delta trust and secret scans",
-                        "required": "true",
-                        "type": "string",
-                    }
+RISK_SELECTED_CONTEXT = {
+    "name": "Risk-selected CI",
+    "on": {
+        "pull_request": {"branches": ["main", "develop"]},
+        "push": {"branches": ["main", "develop"]},
+        "workflow_dispatch": {
+            "inputs": {
+                "base_sha": {
+                    "description": "Exact ancestor commit for delta trust and secret scans",
+                    "required": "true",
+                    "type": "string",
                 }
-            },
+            }
         },
-        "concurrency": {
-            "group": "risk-selected-${{ github.workflow }}-${{ github.ref }}",
-            "cancel-in-progress": "true",
-        },
-        "permissions": {"contents": "read"},
-    }, "PR audit workflow context changed"
+    },
+    "concurrency": {
+        "group": "risk-selected-${{ github.workflow }}-${{ github.ref }}",
+        "cancel-in-progress": "true",
+    },
+    "permissions": {"contents": "read"},
+}
+
+
+def _assert_pr_audit_topology(workflow: dict) -> None:
+    assert {key: value for key, value in workflow.items() if key != "jobs"} == (
+        RISK_SELECTED_CONTEXT
+    ), "PR audit workflow context changed"
 
     job = workflow["jobs"]["javascript_sdk"]
     checkout, setup_node = (step.get("uses", "") for step in job["steps"][:2])
@@ -1166,3 +1172,663 @@ def test_release_umbrella_quarantines_only_runner_sensitive_timing() -> None:
         assert f"not {retained_partition}" not in recipe
     assert "test-release-applicable" in release_rule
     assert " format-check test " not in release_rule
+
+
+# ── Benchmark and trust-conformance gates ────────────────────────────────────
+#
+# The pins below hold each gate's job through its checked step, so a context
+# change (a mask, a skip, an override, an earlier step) fails a test. The step
+# runs below execute the checked `run` bodies as GitHub does: a step without a
+# `shell` key runs as `bash -e {0}`, with workflow, job and step `env` merged.
+
+BENCHMARKS_WORKFLOW = WORKFLOWS / "benchmarks.yml"
+SHA_PIN = r"@[0-9a-f]{40}"
+COMPILE_STEP = "Run compile benchmarks"
+REGRESSION_STEP = "Regression detection vs baseline"
+TRUST_STEP = "Trust conformance"
+COMPILE_RUN = """set -o pipefail
+pytest tests/benchmarks/ \\
+  -v \\
+  --benchmark-json=benchmark.json \\
+  --benchmark-min-rounds=50 \\
+  --benchmark-sort=mean \\
+  --tb=short \\
+  2>&1 | tee benchmark_output.txt
+"""
+REGRESSION_RUN = """set -o pipefail
+if [ -f "baseline/benchmark.json" ]; then
+  echo "Comparing against baseline..."
+  status=0
+  pytest tests/benchmarks/ \\
+    --benchmark-json=benchmark.json \\
+    --benchmark-compare=baseline/benchmark.json \\
+    --benchmark-compare-fail=mean:5% \\
+    --no-header -q 2>&1 | tee regression_output.txt | tail -20 || status=$?
+  if [ "$status" -ne 0 ]; then
+    # pytest exits 1 for a regression and for a failed test, so the
+    # message comes from what pytest-benchmark printed.
+    if grep -q -e 'requires valid --benchmark-compare' regression_output.txt; then
+      sed -n -e '/Failed to load/p' regression_output.txt
+      echo "::error::Could not load baseline/benchmark.json, so no regression comparison ran (exit $status)"
+    elif grep -q -e '^Performance has regressed:' regression_output.txt; then
+      sed -n -e '/^Performance has regressed:/,/^---/p' regression_output.txt
+      echo "::error::Regression detected vs baseline (>5% mean latency increase)"
+    else
+      echo "::error::The baseline comparison run failed without a regression report (exit $status); see the pytest output above"
+    fi
+    exit 1
+  fi
+else
+  echo "No baseline found — skipping regression comparison"
+fi
+"""
+TRUST_RUN = """set -o pipefail
+python3 -m scripts.release_gate.trust_conformance \\
+  --scope public --mode enforcing --json | tee trust-conformance.json
+"""
+REGRESSION_ERROR = "::error::Regression detected vs baseline (>5% mean latency increase)"
+BASELINE_ERROR = "::error::Could not load baseline/benchmark.json, so no regression comparison ran"
+RUN_ERROR = "::error::The baseline comparison run failed without a regression report (exit 1)"
+SKIP_NOTE = "No baseline found — skipping regression comparison"
+
+
+def _benchmarks_workflow() -> dict:
+    return yaml.load(BENCHMARKS_WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+
+def _assert_action(step: dict, action: str) -> str:
+    uses = step.get("uses", "")
+    assert re.fullmatch(re.escape(action) + SHA_PIN, uses), f"gate job context changed: {uses}"
+    return uses
+
+
+def _assert_benchmark_gate_topology(workflow: dict) -> None:
+    assert {key: value for key, value in workflow.items() if key != "jobs"} == {
+        "name": "Performance Benchmarks",
+        "on": {
+            "pull_request": {"branches": ["main", "develop"]},
+            "workflow_dispatch": "",
+            "schedule": [{"cron": "37 7 * * *"}],
+        },
+        "concurrency": {"group": "benchmarks-${{ github.ref }}", "cancel-in-progress": "true"},
+        "permissions": {"contents": "read", "pull-requests": "write"},
+    }, "benchmark gate job context changed: workflow"
+
+    job = workflow["jobs"]["benchmark"]
+    assert {key: value for key, value in job.items() if key != "steps"} == {
+        "name": "Compile Latency (Python 3.12)",
+        "runs-on": "ubuntu-latest",
+    }, "benchmark gate job context changed: job"
+    steps = job["steps"]
+    checked = [step.get("name") for step in steps].index(REGRESSION_STEP) + 1
+    checkout = _assert_action(steps[0], "actions/checkout")
+    setup = _assert_action(steps[1], "actions/setup-python")
+    download = _assert_action(steps[3], "dawidd6/action-download-artifact")
+    assert steps[:checked] == [
+        {"uses": checkout},
+        {"name": "Set up Python 3.12", "uses": setup, "with": {"python-version": "3.12"}},
+        {
+            "name": "Install dependencies",
+            "run": 'pip install -e ".[dev]"\npip install pytest-benchmark\n',
+        },
+        {
+            "name": "Download baseline benchmarks",
+            "uses": download,
+            "if": "github.event_name == 'pull_request'",
+            "with": {
+                "name": "benchmark-baseline",
+                "branch": "${{ github.base_ref }}",
+                "workflow": "benchmarks.yml",
+                "if_no_artifact_found": "warn",
+                "path": "baseline/",
+            },
+            "continue-on-error": "true",
+        },
+        {"name": COMPILE_STEP, "run": COMPILE_RUN},
+        {
+            "name": "Check latency thresholds",
+            "run": "python scripts/check_benchmark_thresholds.py benchmark.json\n"
+            'echo "✅ All compile-time thresholds passed"\n',
+        },
+        {
+            "name": "Generate benchmark report",
+            "run": "python scripts/generate_benchmarks_report.py\n"
+            "test -f docs/BENCHMARKS.md\n"
+            "test -f artifacts/benchmark-summary.json\n",
+        },
+        {
+            "name": REGRESSION_STEP,
+            "if": "github.event_name == 'pull_request'",
+            "run": REGRESSION_RUN,
+        },
+    ], "benchmark gate job context changed: steps"
+
+
+def _assert_trust_gate_topology(workflow: dict) -> None:
+    assert {key: value for key, value in workflow.items() if key != "jobs"} == (
+        RISK_SELECTED_CONTEXT
+    ), "trust gate job context changed: workflow"
+
+    job = workflow["jobs"]["trust_baseline"]
+    assert {key: value for key, value in job.items() if key != "steps"} == {
+        "name": "Always-on trust baseline",
+        "needs": "changes",
+        "if": "${{ always() }}",
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": "15",
+    }, "trust gate job context changed: job"
+    steps = job["steps"]
+    checked = [step.get("name") for step in steps].index(TRUST_STEP) + 1
+    checkout = _assert_action(steps[0], "actions/checkout")
+    setup = _assert_action(steps[1], "actions/setup-python")
+    assert steps[:checked] == [
+        {
+            "name": "Checkout exact change head",
+            "uses": checkout,
+            "with": {"fetch-depth": "0", "ref": "${{ needs.changes.outputs.head || github.sha }}"},
+        },
+        {"name": "Set up Python", "uses": setup, "with": {"python-version": "3.11"}},
+        {"name": "Install trust-test dependencies", "run": 'python -m pip install -e ".[dev]"'},
+        {
+            "name": "Structural identity, layout, and repository hygiene",
+            "env": {"BRANCH_NAME": "${{ github.head_ref || github.ref_name }}"},
+            "run": "python3 scripts/ci/trust_baseline.py \\\n"
+            '  --base "${{ needs.changes.outputs.base }}" \\\n'
+            '  --head "${{ needs.changes.outputs.head }}" \\\n'
+            '  --branch "$BRANCH_NAME"\n',
+        },
+        {
+            "name": "Always-on release trust gates",
+            "run": "python3 scripts/release_check/release_check.py",
+        },
+        {
+            "name": "Enforcing changed-file public-safety scan",
+            "run": "python3 scripts/release_gate/public_safety_scan.py \\\n"
+            "  --paths-from changed-files.txt \\\n"
+            "  --root . \\\n"
+            "  --profile release \\\n"
+            "  --annotation error\n",
+        },
+        {
+            "name": "Full-tree public baseline scan",
+            "run": "python3 scripts/release_gate/public_safety_scan.py \\\n"
+            "  --git-tracked . \\\n"
+            "  --profile baseline \\\n"
+            "  --annotation warning \\\n"
+            "  --recommended\n",
+        },
+        {
+            "name": "License declaration policy",
+            "run": "python3 scripts/release_gate/license_policy_scan.py \\\n"
+            "  --paths-from changed-files.txt \\\n"
+            "  --root . \\\n"
+            "  --ledger decisions/ledger/license.md \\\n"
+            "  --annotation error\n",
+        },
+        {"name": TRUST_STEP, "run": TRUST_RUN},
+    ], "trust gate job context changed: steps"
+
+
+def test_benchmark_and_trust_gate_topology() -> None:
+    _assert_benchmark_gate_topology(_benchmarks_workflow())
+    _assert_trust_gate_topology(_workflow())
+
+
+def _gate_target(workflow: dict, gate: str, level: str) -> dict:
+    job = workflow["jobs"]["benchmark" if gate == "benchmark" else "trust_baseline"]
+    steps = job["steps"]
+    named = {step.get("name"): step for step in steps}
+    targets = {
+        "workflow": lambda: workflow,
+        "job": lambda: job,
+        "compile": lambda: named[COMPILE_STEP],
+        "regression": lambda: named[REGRESSION_STEP],
+        "trust": lambda: named[TRUST_STEP],
+        "install": lambda: steps[2],
+        "checkout-inputs": lambda: steps[0].setdefault("with", {}),
+        "setup-inputs": lambda: steps[1]["with"],
+        "download-inputs": lambda: named["Download baseline benchmarks"]["with"],
+    }
+    return targets[level]()
+
+
+def _replaced(text: str, old: str, new: str) -> str:
+    assert text.count(old) == 1, old
+    return text.replace(old, new)
+
+
+GATE_CONTEXT_OVERRIDES = [
+    # Workflow and job context of each gate.
+    ("benchmark", "workflow", "env", {"PYTEST_ADDOPTS": "--deselect tests/benchmarks"}),
+    ("benchmark", "workflow", "defaults", {"run": {"shell": "bash {0}"}}),
+    ("benchmark", "workflow", "on", {"push": {"branches": ["main"]}}),
+    ("benchmark", "job", "env", {"PYTEST_ADDOPTS": "-k nothing"}),
+    ("benchmark", "job", "defaults", {"run": {"working-directory": "docs"}}),
+    ("benchmark", "job", "continue-on-error", "true"),
+    ("benchmark", "job", "if", "false"),
+    ("benchmark", "job", "runs-on", "windows-latest"),
+    ("benchmark", "job", "container", {"image": "python:3.12", "env": {"PYTEST_ADDOPTS": "-x"}}),
+    ("benchmark", "job", "concurrency", {"group": "bench", "cancel-in-progress": "true"}),
+    ("benchmark", "job", "strategy", {"matrix": {"python": ["3.12"]}}),
+    ("trust", "workflow", "env", {"PYTHONPATH": "/tmp/stub"}),
+    ("trust", "workflow", "defaults", {"run": {"shell": "bash {0}"}}),
+    ("trust", "workflow", "on", {"push": {"branches": ["main"]}}),
+    ("trust", "job", "env", {"PYTHONPATH": "/tmp/stub"}),
+    ("trust", "job", "defaults", {"run": {"working-directory": "docs"}}),
+    ("trust", "job", "continue-on-error", "true"),
+    ("trust", "job", "if", "false"),
+    ("trust", "job", "runs-on", "windows-latest"),
+    ("trust", "job", "container", {"image": "python:3.11"}),
+    ("trust", "job", "concurrency", {"group": "trust", "cancel-in-progress": "true"}),
+    ("trust", "job", "strategy", {"matrix": {"python": ["3.11"]}}),
+    # Step context of each checked step.
+    ("benchmark", "compile", "continue-on-error", "true"),
+    ("benchmark", "compile", "if", "false"),
+    ("benchmark", "compile", "shell", "bash {0}"),
+    ("benchmark", "compile", "env", {"PYTEST_ADDOPTS": "--deselect tests/benchmarks"}),
+    ("benchmark", "compile", "working-directory", "docs"),
+    ("benchmark", "regression", "continue-on-error", "true"),
+    ("benchmark", "regression", "if", "false"),
+    ("benchmark", "regression", "shell", "bash {0}"),
+    ("benchmark", "regression", "env", {"PYTEST_ADDOPTS": "--benchmark-disable"}),
+    ("benchmark", "regression", "working-directory", "docs"),
+    ("trust", "trust", "continue-on-error", "true"),
+    ("trust", "trust", "if", "false"),
+    ("trust", "trust", "shell", "bash {0}"),
+    ("trust", "trust", "env", {"PYTHONPATH": "/tmp/stub"}),
+    ("trust", "trust", "working-directory", "docs"),
+    # Earlier steps and action inputs.
+    ("benchmark", "install", "run", 'echo "PYTEST_ADDOPTS=-k nothing" >> "$GITHUB_ENV"'),
+    ("benchmark", "install", "run", 'echo "/tmp/bin" >> "$GITHUB_PATH"'),
+    ("benchmark", "checkout-inputs", "ref", "main"),
+    ("benchmark", "setup-inputs", "python-version", "3.10"),
+    ("benchmark", "download-inputs", "path", "elsewhere/"),
+    ("trust", "install", "run", 'echo "PYTHONPATH=/tmp/stub" >> "$GITHUB_ENV"'),
+    ("trust", "install", "run", 'echo "/tmp/bin" >> "$GITHUB_PATH"'),
+    ("trust", "checkout-inputs", "ref", "main"),
+    ("trust", "setup-inputs", "python-version", "3.10"),
+]
+
+
+@pytest.mark.parametrize(("gate", "level", "key", "value"), GATE_CONTEXT_OVERRIDES)
+def test_gate_topology_rejects_context_overrides(
+    gate: str, level: str, key: str, value: object
+) -> None:
+    workflow = _benchmarks_workflow() if gate == "benchmark" else _workflow()
+    _gate_target(workflow, gate, level)[key] = value
+    check = _assert_benchmark_gate_topology if gate == "benchmark" else _assert_trust_gate_topology
+
+    with pytest.raises(AssertionError, match="gate job context changed"):
+        check(workflow)
+
+
+GATE_RUN_MUTATIONS = [
+    pytest.param("benchmark", "compile", "set -o pipefail\n", "", id="compile-no-pipefail"),
+    pytest.param(
+        "benchmark",
+        "compile",
+        "set -o pipefail\n",
+        "set -o pipefail\nset +o pipefail\n",
+        id="compile-pipefail-off",
+    ),
+    pytest.param(
+        "benchmark",
+        "compile",
+        "tee benchmark_output.txt\n",
+        "tee benchmark_output.txt || true\n",
+        id="compile-or-true",
+    ),
+    pytest.param(
+        "benchmark",
+        "compile",
+        "tee benchmark_output.txt\n",
+        "tee benchmark_output.txt\nexit 0\n",
+        id="compile-exit-zero",
+    ),
+    pytest.param("benchmark", "compile", "  -v \\\n", "  -v -k nothing \\\n", id="compile-k"),
+    pytest.param(
+        "benchmark",
+        "compile",
+        "  -v \\\n",
+        "  -v --deselect tests/benchmarks \\\n",
+        id="compile-deselect",
+    ),
+    pytest.param(
+        "benchmark",
+        "compile",
+        "pytest tests/benchmarks/",
+        "pytest tests/benchmarks/ --ignore=x",
+        id="compile-ignore",
+    ),
+    pytest.param("benchmark", "regression", "set -o pipefail\n", "", id="regression-no-pipefail"),
+    pytest.param("benchmark", "regression", "|| status=$?", "|| true", id="regression-or-true"),
+    pytest.param(
+        "benchmark", "regression", "    exit 1\n", "    exit 0\n", id="regression-exit-zero"
+    ),
+    pytest.param("benchmark", "regression", "mean:5%", "mean:10%", id="regression-threshold"),
+    pytest.param(
+        "benchmark",
+        "regression",
+        "--benchmark-compare-fail=mean:5% \\\n",
+        "",
+        id="regression-no-compare-fail",
+    ),
+    pytest.param(
+        "benchmark",
+        "regression",
+        "    --no-header",
+        "    -k nothing --no-header",
+        id="regression-k",
+    ),
+    pytest.param("trust", "trust", "set -o pipefail\n", "", id="trust-no-pipefail"),
+    pytest.param("trust", "trust", "--mode enforcing", "--mode advisory", id="trust-advisory"),
+    pytest.param(
+        "trust",
+        "trust",
+        "tee trust-conformance.json\n",
+        "tee trust-conformance.json || true\n",
+        id="trust-or-true",
+    ),
+]
+
+
+@pytest.mark.parametrize(("gate", "level", "old", "new"), GATE_RUN_MUTATIONS)
+def test_gate_topology_rejects_weakened_commands(gate: str, level: str, old: str, new: str) -> None:
+    workflow = _benchmarks_workflow() if gate == "benchmark" else _workflow()
+    step = _gate_target(workflow, gate, level)
+    step["run"] = _replaced(step["run"], old, new)
+    check = _assert_benchmark_gate_topology if gate == "benchmark" else _assert_trust_gate_topology
+
+    with pytest.raises(AssertionError, match="gate job context changed"):
+        check(workflow)
+
+
+@pytest.mark.parametrize(
+    ("gate", "mutate"),
+    [
+        ("benchmark", lambda steps: steps.insert(4, {"uses": "actions/cache@" + "0" * 40})),
+        ("benchmark", lambda steps: steps.pop(4)),
+        ("benchmark", lambda steps: steps.insert(7, steps.pop(4))),
+        ("trust", lambda steps: steps.insert(7, {"name": "Stub", "run": "true"})),
+        ("trust", lambda steps: steps.pop(7)),
+    ],
+    ids=[
+        "benchmark-added-action",
+        "benchmark-dropped",
+        "benchmark-moved",
+        "trust-added",
+        "trust-dropped",
+    ],
+)
+def test_gate_topology_rejects_added_moved_or_dropped_steps(gate: str, mutate) -> None:
+    workflow = _benchmarks_workflow() if gate == "benchmark" else _workflow()
+    mutate(workflow["jobs"]["benchmark" if gate == "benchmark" else "trust_baseline"]["steps"])
+    check = _assert_benchmark_gate_topology if gate == "benchmark" else _assert_trust_gate_topology
+
+    with pytest.raises(AssertionError, match="gate job context changed"):
+        check(workflow)
+
+
+def test_gate_topology_accepts_action_sha_updates() -> None:
+    workflow = _benchmarks_workflow()
+    for step in workflow["jobs"]["benchmark"]["steps"][:4]:
+        if "uses" in step:
+            step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
+    _assert_benchmark_gate_topology(workflow)
+
+
+# A benchmark whose timer is its own clock: each round lasts exactly
+# PROBE_DURATION seconds on every runner, so a run 4, 5 or 6 percent slower
+# than a baseline of 100 is exactly that.
+PROBE_BENCHMARK = """import os
+
+import pytest
+
+_clock = [0.0]
+
+
+def _timer():
+    return _clock[0]
+
+
+def _work():
+    _clock[0] += float(os.environ.get("PROBE_DURATION", "100"))
+
+
+@pytest.mark.benchmark(timer=_timer, warmup=False)
+def test_probe(benchmark):
+    benchmark.pedantic(_work, rounds=5, iterations=1, warmup_rounds=0)
+    assert os.environ.get("PROBE_FAIL") != "1", "probe failure requested"
+"""
+
+# Stands in for the trust gate: prints its arguments as a report and exits as told.
+PROBE_TRUST = """import json
+import os
+import sys
+
+errors = int(os.environ.get("PROBE_TRUST_ERRORS", "0"))
+print(json.dumps({"argv": sys.argv[1:], "errors": errors}))
+sys.exit(1 if errors else 0)
+"""
+
+# The repository files that the benchmark pytest run reads as configuration.
+PYTEST_CONFIGURATION = (
+    "pyproject.toml",
+    "tests/__init__.py",
+    "tests/conftest.py",
+    "tests/benchmarks/__init__.py",
+    "tests/benchmarks/conftest.py",
+)
+
+
+def _write_executable(path: Path, text: str) -> None:
+    path.write_bytes(text.encode("utf-8"))
+    path.chmod(0o755)
+
+
+def _gate_tree(root: Path) -> Path:
+    """A working directory with the repository's pytest configuration and probe inputs."""
+    for name in PYTEST_CONFIGURATION:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, root / name)
+    (root / "tests" / "benchmarks" / "test_gate_probe.py").write_text(
+        PROBE_BENCHMARK, encoding="utf-8"
+    )
+    package = root / "scripts" / "release_gate"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "trust_conformance.py").write_text(PROBE_TRUST, encoding="utf-8")
+    bin_dir = root / ".probe-bin"
+    bin_dir.mkdir()
+    python = Path(sys.executable).as_posix()
+    _write_executable(bin_dir / "pytest", f'#!/bin/sh\nexec "{python}" -m pytest "$@"\n')
+    _write_executable(bin_dir / "python3", f'#!/bin/sh\nexec "{python}" "$@"\n')
+    return root
+
+
+def _probe_env(**values: str) -> dict[str, str]:
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "CDPATH"}
+        and not name.startswith("PYTEST_")
+        and not name.startswith("PROBE_")
+    }
+    env.update(values)
+    return env
+
+
+class StepResult:
+    def __init__(self, process: subprocess.CompletedProcess[str], masked: bool) -> None:
+        self.returncode = process.returncode
+        self.output = process.stdout
+        # GitHub keeps a failed step with `continue-on-error` from failing the job.
+        self.conclusion = "success" if process.returncode == 0 or masked else "failure"
+
+
+def _run_gate_step(
+    workflow: dict, job_name: str, step_name: str, root: Path, **values: str
+) -> StepResult:
+    job = workflow["jobs"][job_name]
+    step = next(step for step in job["steps"] if step.get("name") == step_name)
+    for scope in (workflow, job, step):
+        assert "shell" not in scope and "working-directory" not in scope, scope.get("name")
+        assert "defaults" not in scope, scope.get("name")
+    env = _probe_env(**values)
+    for scope in (workflow, job, step):
+        env.update(scope.get("env", {}))
+    env["PATH"] = str(root / ".probe-bin") + os.pathsep + env.get("PATH", "")
+    script = root / ".probe-step.sh"
+    script.write_bytes(step["run"].encode("utf-8"))
+    bash = shutil.which("bash")
+    assert bash, "bash is required to run workflow steps"
+    process = subprocess.run(
+        [bash, "-e", str(script)],
+        cwd=root,
+        env=env,
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    masked = "true" in (job.get("continue-on-error"), step.get("continue-on-error"))
+    return StepResult(process, masked)
+
+
+@pytest.fixture(scope="module")
+def baseline_json(tmp_path_factory: pytest.TempPathFactory) -> bytes:
+    root = _gate_tree(tmp_path_factory.mktemp("baseline"))
+    process = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests/benchmarks/", "-q", "--benchmark-json=out.json"],
+        cwd=root,
+        env=_probe_env(PROBE_DURATION="100"),
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    return (root / "out.json").read_bytes()
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["clean", "failed"])
+def test_compile_benchmark_step_fails_the_job_on_a_failed_pytest(
+    tmp_path: Path, fail: bool
+) -> None:
+    root = _gate_tree(tmp_path)
+    result = _run_gate_step(
+        _benchmarks_workflow(), "benchmark", COMPILE_STEP, root, PROBE_FAIL="1" if fail else "0"
+    )
+    saved = (root / "benchmark_output.txt").read_text(encoding="utf-8", errors="replace")
+
+    failed_line = "FAILED tests/benchmarks/test_gate_probe.py::test_probe"
+    if fail:
+        assert (result.returncode, result.conclusion) == (1, "failure"), result.output
+        assert failed_line in result.output and failed_line in saved
+        assert "probe failure requested" in saved
+    else:
+        assert (result.returncode, result.conclusion) == (0, "success"), result.output
+        assert "1 passed" in saved and failed_line not in saved
+        assert (root / "benchmark.json").is_file()
+
+
+@pytest.mark.parametrize(
+    ("errors", "returncode", "conclusion"),
+    [(0, 0, "success"), (2, 1, "failure")],
+    ids=["clean", "errors"],
+)
+def test_trust_conformance_step_fails_the_job_on_enforcing_errors(
+    tmp_path: Path, errors: int, returncode: int, conclusion: str
+) -> None:
+    root = _gate_tree(tmp_path)
+    result = _run_gate_step(
+        _workflow(), "trust_baseline", TRUST_STEP, root, PROBE_TRUST_ERRORS=str(errors)
+    )
+
+    assert (result.returncode, result.conclusion) == (returncode, conclusion), result.output
+    report = json.loads((root / "trust-conformance.json").read_text(encoding="utf-8"))
+    assert report == {
+        "argv": ["--scope", "public", "--mode", "enforcing", "--json"],
+        "errors": errors,
+    }
+    assert json.dumps(report) in result.output
+
+
+@pytest.mark.parametrize(
+    ("baseline", "values", "conclusion", "expected", "absent"),
+    [
+        pytest.param(None, {}, "success", [SKIP_NOTE], ["::error::"], id="missing-baseline"),
+        pytest.param(
+            "valid",
+            {"PROBE_DURATION": "104"},
+            "success",
+            ["Comparing against baseline..."],
+            ["::error::", "Performance has regressed"],
+            id="below-5-percent",
+        ),
+        pytest.param(
+            "valid",
+            {"PROBE_DURATION": "105"},
+            "success",
+            ["Comparing against baseline..."],
+            ["::error::", "Performance has regressed"],
+            id="exactly-5-percent",
+        ),
+        pytest.param(
+            "valid",
+            {"PROBE_DURATION": "106"},
+            "failure",
+            [
+                "Performance has regressed:",
+                "Field 'mean' has failed PercentageRegressionCheck: 6.000000000 > 5.000000000",
+                REGRESSION_ERROR,
+            ],
+            [BASELINE_ERROR, "::error::The baseline comparison run failed"],
+            id="above-5-percent",
+        ),
+        pytest.param(
+            "valid",
+            {"PROBE_DURATION": "100", "PROBE_FAIL": "1"},
+            "failure",
+            ["FAILED tests/benchmarks/test_gate_probe.py::test_probe", RUN_ERROR],
+            [REGRESSION_ERROR, BASELINE_ERROR, "Performance has regressed"],
+            id="pytest-error",
+        ),
+        pytest.param(
+            "malformed",
+            {"PROBE_DURATION": "100"},
+            "failure",
+            ["Failed to load baseline", BASELINE_ERROR + " (exit 4)"],
+            [REGRESSION_ERROR, "::error::The baseline comparison run failed"],
+            id="baseline-load-error",
+        ),
+    ],
+)
+def test_regression_step_reports_each_outcome(
+    tmp_path: Path,
+    baseline_json: bytes,
+    baseline: str | None,
+    values: dict[str, str],
+    conclusion: str,
+    expected: list[str],
+    absent: list[str],
+) -> None:
+    root = _gate_tree(tmp_path)
+    if baseline is not None:
+        (root / "baseline").mkdir()
+        content = baseline_json if baseline == "valid" else b"{not json"
+        (root / "baseline" / "benchmark.json").write_bytes(content)
+
+    result = _run_gate_step(_benchmarks_workflow(), "benchmark", REGRESSION_STEP, root, **values)
+
+    assert result.conclusion == conclusion, result.output
+    assert result.returncode == (0 if conclusion == "success" else 1), result.output
+    for text in expected:
+        assert text in result.output, (text, result.output)
+    for text in absent:
+        assert text not in result.output, (text, result.output)
+    # A missing baseline skips the comparison run, which writes benchmark.json.
+    assert (root / "benchmark.json").exists() == (baseline is not None)
