@@ -1488,6 +1488,8 @@ def test_longest_prefix_tie_goes_to_the_earlier_row_as_on_base(
         models = {"claude-opus-4-5": readable, "claude-opus-4-1": skipped}
     else:
         models = {"claude-opus-4-1": skipped, "claude-opus-4-5": readable}
+    # A later skipped row that does not match keeps the skipped rows in file order.
+    models["gpt-4o-old"] = _skipped_row(field, value, [])
     _registry_obj, catalogs = _collision_readers(tmp_path, monkeypatch, models)
     for catalog in catalogs:
         # Both ids are 15 characters long and start with "claude-opus", so the
