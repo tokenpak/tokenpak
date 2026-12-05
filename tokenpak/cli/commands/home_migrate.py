@@ -1386,16 +1386,6 @@ def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
                 file=sys.stderr,
             )
             return EXIT_BUSY
-        if locks is not None:
-            try:
-                target = canonical.resolve()
-            except (OSError, RuntimeError) as error:
-                raise _Busy(
-                    f"cannot resolve canonical migration target {canonical} ({error})"
-                ) from error
-            locks.enter_context(
-                _migration_lock(target.parent / f".{target.name}.migration-target.lock")
-            )
     elif not blocked:
         try:
             notes = busy_reasons(legacy, canonical, wait=False)
@@ -1425,6 +1415,17 @@ def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
             blocked.extend(item for item in plan if isinstance(item, _LinkConflict))
 
     if apply and not blocked:
+        if locks is not None:
+            # Aliases of the same directory open the same lock file. Even
+            # when two profiles race to create that directory, neither may
+            # write migration data before holding its target lock.
+            try:
+                canonical.mkdir(mode=0o700, exist_ok=True)
+            except OSError as error:
+                raise _Busy(
+                    f"cannot prepare canonical migration target {canonical} ({error})"
+                ) from error
+            locks.enter_context(_migration_lock(canonical / ".tpk-migration-target.lock"))
         stale = _invalidate_receipt()
         if stale:
             print(

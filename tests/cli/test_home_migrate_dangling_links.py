@@ -564,6 +564,29 @@ def test_apply_holds_lock_across_state_and_receipt_writes(
     assert migrate_cli("--apply").returncode == 0
 
 
+@pytest.mark.skipif(
+    os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="requires non-root POSIX filesystem permissions",
+)
+def test_apply_to_writable_target_under_read_only_parent(homes, migrate_cli, directory_symlink):
+    legacy, canonical = homes
+    source = legacy / "config.json"
+    source.write_bytes(b'{"legacy": true}')
+    outer = canonical.with_name("restricted")
+    target = outer / "canonical"
+    target.mkdir(parents=True)
+    directory_symlink(canonical, target)
+    outer.chmod(0o500)
+    try:
+        result = migrate_cli("--apply")
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["outcome"] == "complete"
+        assert canonical.readlink() == target
+        assert (target / source.name).read_bytes() == source.read_bytes()
+    finally:
+        outer.chmod(0o700)
+
+
 def test_apply_cannot_list_legacy_before_writing(homes, monkeypatch, capsys):
     legacy, canonical = homes
     canonical.mkdir()
