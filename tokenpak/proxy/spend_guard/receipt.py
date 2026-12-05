@@ -40,11 +40,13 @@ snapshot. Consumers import the names directly.
 
 from __future__ import annotations
 
-import json
+import math
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence, cast
 from uuid import uuid4
+
+from tokenpak import _json_output
 
 SCHEMA_VERSION = "receipt.v1"
 
@@ -71,6 +73,8 @@ class ProofField:
     @classmethod
     def known(cls, value: Any) -> "ProofField":
         """A proven datum the runtime actually observed."""
+        if isinstance(value, float) and not math.isfinite(value):
+            return cls.unavailable("value_not_finite")
         return cls(available=True, value=value)
 
     @classmethod
@@ -236,7 +240,7 @@ def _field_from_record(record: Mapping[str, Any], *keys: str, missing_reason: st
     """Pull the first present (non-None) key from ``record`` as a proven field.
 
     A key present with a falsy value (``0``, ``0.0``, ``""``) is still *proven*;
-    only a genuinely-absent or ``None`` value yields an explicit unavailable.
+    absent, ``None``, and non-finite float values yield explicit unavailability.
     """
     for key in keys:
         value = record.get(key, _MISSING)
@@ -349,7 +353,11 @@ def build_request_receipt(
 
     # --- route ----------------------------------------------------------
     model_field = _field_from_record(rec, "model", missing_reason="model_not_recorded")
-    if not model_field.available and risk is not None and getattr(risk, "model", None):
+    if (
+        model_field.reason == "model_not_recorded"
+        and risk is not None
+        and getattr(risk, "model", None)
+    ):
         model_field = ProofField.known(risk.model)
     model_str = model_field.value if isinstance(model_field.value, str) else ""
     provider = _provider_from_model(model_str)
@@ -369,7 +377,7 @@ def build_request_receipt(
     cost_field = _field_from_record(
         rec, "estimated_cost", "cost", missing_reason="cost_not_recorded"
     )
-    if not cost_field.available and risk is not None:
+    if cost_field.reason == "cost_not_recorded" and risk is not None:
         projected = getattr(risk, "projected_cost_usd", None)
         if projected is not None:
             cost_field = ProofField.known(projected)
@@ -463,7 +471,7 @@ def build_request_receipt(
 
 def render_receipt(receipt: RequestReceiptV1, *, redact: bool = True, indent: int = 2) -> str:
     """Render a receipt to a redaction-safe JSON string (``redact=True`` default)."""
-    return json.dumps(receipt.to_dict(redact=redact), indent=indent, default=str)
+    return _json_output.dumps(receipt.to_dict(redact=redact), indent=indent, default=str)
 
 
 __all__: list[str] = []
