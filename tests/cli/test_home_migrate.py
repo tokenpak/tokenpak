@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import sys
 import time
+from codecs import BOM_UTF8
 from pathlib import Path
 
 import pytest
@@ -408,6 +409,44 @@ def test_jsonl_merge_preserves_physical_records(homes, original, legacy_text, ap
             json.loads(line) for line in expected_text.removeprefix("\ufeff").split("\n") if line
         ]
         assert actual == expected
+
+
+@pytest.mark.parametrize(
+    ("original", "separator"),
+    [
+        pytest.param(b"", b"", id="empty"),
+        pytest.param(BOM_UTF8, b"", id="bom-only"),
+        pytest.param(b'{"i":0}', b"\n", id="unterminated"),
+        pytest.param(BOM_UTF8 + b'{"i":0}', b"\n", id="bom-and-unterminated"),
+    ],
+)
+@pytest.mark.parametrize(
+    "legacy_prefix", [pytest.param(b"", id="plain-legacy"), pytest.param(BOM_UTF8, id="bom-legacy")]
+)
+def test_jsonl_merge_preserves_bom_prefix(homes, original, separator, legacy_prefix):
+    legacy, canonical = homes
+    canonical.mkdir()
+    target = canonical / "requests.jsonl"
+    source = legacy / target.name
+    record = b'{"i":1}\n'
+    target.write_bytes(original)
+    source.write_bytes(legacy_prefix + record)
+
+    assert run() == 0
+    assert target.read_bytes() == original
+    assert not (canonical / "backups").exists()
+
+    for _ in range(2):
+        assert run(apply=True) == 0
+        actual = target.read_bytes()
+        backups = list(canonical.glob("backups/home-migrate-*/requests.jsonl"))
+        assert [backup.read_bytes() for backup in backups] == [original]
+        assert source.read_bytes() == legacy_prefix + record
+        *lines, terminator = actual.decode("utf-8-sig").split("\n")
+        assert terminator == ""
+        expected_rows = [{"i": 0}, {"i": 1}] if separator else [{"i": 1}]
+        assert [json.loads(line) for line in lines] == expected_rows
+        assert actual == original + separator + record
 
 
 def test_jsonl_merge_preserves_opaque_lines(homes):

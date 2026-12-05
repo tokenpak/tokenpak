@@ -41,6 +41,7 @@ import stat
 import sys
 import tempfile
 import time
+from codecs import BOM_UTF8
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -603,7 +604,7 @@ def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
         ending = re.search(rb"\r\n|\r|\n", existing)
         newline = ending.group() if ending else b"\n"
         with open(dest, "ab") as handle:
-            if existing and not existing.endswith((b"\r", b"\n")):
+            if existing not in (b"", BOM_UTF8) and not existing.endswith((b"\r", b"\n")):
                 handle.write(newline)
             handle.write(newline.join(line.encode("utf-8") for line in new) + newline)
     return Item(rel, MERGE, f"{len(new)} new {_plural(len(new), 'line')}", len(new))
