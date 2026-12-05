@@ -326,17 +326,20 @@ def test_summarize_counts_each_status(tmp_path):
 
 INDEX_DIRECTORY = object()
 INTEGER_DIGIT_LIMIT = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+# The JSON decoder can accept more levels than Python's call recursion limit.
+DEEP_INDEX = '{"blocks":{},"extra":' + "[" * 10_000 + "0" + "]" * 10_000 + "}"
+
+
+def test_deep_vault_index_exceeds_json_decoder_limit():
+    with pytest.raises(RecursionError):
+        json.loads(DEEP_INDEX)
 
 
 @pytest.mark.parametrize(
     ("contents", "status", "message"),
     [
         pytest.param(
-            '{"blocks":{},"extra":'
-            + "[" * (sys.getrecursionlimit() + 100)
-            + "0"
-            + "]" * (sys.getrecursionlimit() + 100)
-            + "}",
+            DEEP_INDEX,
             "fail",
             "invalid JSON",
             id="deeply-nested",
