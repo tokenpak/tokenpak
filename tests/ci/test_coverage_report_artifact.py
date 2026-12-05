@@ -1,6 +1,7 @@
 """Pin coverage jobs and keep external uploads out of the coverage workflows."""
 
 import hashlib
+import os
 import re
 import shutil
 import sys
@@ -337,7 +338,24 @@ PYTEST_SETTINGS = {
     "timeout": 30,
 }
 COVERAGE_SETTINGS = {"run": {"omit": ["tokenpak/**/tests/*"]}}
-CONFIG_FILENAMES = ("pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", ".coveragerc")
+# Files that pytest 9 (pytest.toml to setup.cfg) or coverage 7 (.coveragerc to
+# setup.cfg) read in place of, or before, pyproject.toml.
+CONFIG_FILENAMES = (
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "tox.ini",
+    "setup.cfg",
+    ".coveragerc",
+    ".coveragerc.toml",
+)
+BUILD_SYSTEM = {"requires": ["setuptools>=64"], "build-backend": "setuptools.build_meta"}
+# `python -m pytest` and `python -m coverage` import from the repository root
+# first, so the root holds no modules and only these packages.
+ROOT_PACKAGES = {"tests", "tokenpak"}
+# Import suffixes on every platform: source, bytecode, Windows and Unix extensions.
+MODULE_SUFFIXES = (".py", ".pyw", ".pyc", ".pyd", ".so")
 # SHA-256 of each conftest.py under tests/, with line endings read as LF. A
 # change to one of them must be reviewed for its effect on the coverage runs.
 CONFTEST_SHA256 = {
@@ -353,14 +371,50 @@ CONFTEST_SHA256 = {
 }
 
 
+def is_link(path):
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def walk_tests_dir(root):
+    """Every path under tests/. A link fails, because pytest follows it and a walk may not."""
+    paths = []
+    for directory, dirnames, filenames in os.walk(root / "tests"):
+        for name in (*dirnames, *filenames):
+            path = Path(directory) / name
+            assert not is_link(path), path.relative_to(root).as_posix()
+            paths.append(path)
+    return paths
+
+
+def root_imports(root):
+    """Modules and regular packages that the repository root provides to `python -m`."""
+    found = set()
+    for path in root.iterdir():
+        if path.is_file() and path.name.endswith(MODULE_SUFFIXES):
+            found.add(path.name)
+        elif path.is_dir() and any(
+            init.name.endswith(MODULE_SUFFIXES) for init in path.glob("__init__.*")
+        ):
+            found.add(path.name)
+    return found
+
+
 def assert_coverage_config(root):
     """Pin the pytest and coverage settings that the coverage commands read."""
     for name in (*CONFIG_FILENAMES, "conftest.py"):
         assert not (root / name).exists(), name
-    for name in (*CONFIG_FILENAMES, "pyproject.toml"):
-        found = sorted(path.relative_to(root).as_posix() for path in (root / "tests").rglob(name))
-        assert not found, found
-    tool = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["tool"]
+    assert root_imports(root) == ROOT_PACKAGES
+    tree = walk_tests_dir(root)
+    found = sorted(
+        path.relative_to(root).as_posix()
+        for path in tree
+        if path.name in (*CONFIG_FILENAMES, "pyproject.toml")
+    )
+    assert not found, found
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["build-system"] == BUILD_SYSTEM
+    assert "pytest11" not in pyproject["project"].get("entry-points", {})
+    tool = pyproject["tool"]
     assert set(tool["pytest"]) == {"ini_options"}, tool["pytest"]
     settings = dict(tool["pytest"]["ini_options"])
     markers = settings.pop("markers", [])
@@ -371,7 +425,8 @@ def assert_coverage_config(root):
         path.relative_to(root).as_posix(): hashlib.sha256(
             path.read_bytes().replace(b"\r\n", b"\n")
         ).hexdigest()
-        for path in (root / "tests").rglob("conftest.py")
+        for path in tree
+        if path.name == "conftest.py"
     }
     assert conftests == CONFTEST_SHA256
 
@@ -950,7 +1005,7 @@ def test_coverage_config_is_pinned():
 @pytest.fixture
 def config_copy(tmp_path):
     shutil.copy(ROOT / "pyproject.toml", tmp_path / "pyproject.toml")
-    for name in CONFTEST_SHA256:
+    for name in (*CONFTEST_SHA256, "tests/__init__.py", "tokenpak/__init__.py"):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / name, tmp_path / name)
     assert_coverage_config(tmp_path)
@@ -964,12 +1019,51 @@ def edit_pyproject(root, old, new):
     path.write_text(text.replace(old, new), encoding="utf-8")
 
 
+# Each file name is written out, so that a name dropped from CONFIG_FILENAMES fails.
+CONFIG_INI = "[pytest]\naddopts = --no-cov\n"
 CONFIG_CHANGES = [
-    *((f"root-{name}", name, "[pytest]\naddopts = --no-cov\n") for name in CONFIG_FILENAMES),
+    ("root-pytest.toml", "pytest.toml", CONFIG_INI),
+    ("root-.pytest.toml", ".pytest.toml", CONFIG_INI),
+    ("root-pytest.ini", "pytest.ini", CONFIG_INI),
+    ("root-.pytest.ini", ".pytest.ini", CONFIG_INI),
+    ("root-tox.ini", "tox.ini", CONFIG_INI),
+    ("root-setup.cfg", "setup.cfg", CONFIG_INI),
+    ("root-.coveragerc", ".coveragerc", CONFIG_INI),
+    ("root-.coveragerc.toml", ".coveragerc.toml", CONFIG_INI),
     ("root-conftest", "conftest.py", "def pytest_configure(config):\n    pass\n"),
-    *(
-        (f"tests-{name}", f"tests/{name}", "[pytest]\naddopts = --no-cov\n")
-        for name in CONFIG_FILENAMES
+    ("tests-pytest.toml", "tests/pytest.toml", CONFIG_INI),
+    ("tests-.pytest.toml", "tests/.pytest.toml", CONFIG_INI),
+    ("tests-pytest.ini", "tests/pytest.ini", CONFIG_INI),
+    ("tests-.pytest.ini", "tests/.pytest.ini", CONFIG_INI),
+    ("tests-tox.ini", "tests/tox.ini", CONFIG_INI),
+    ("tests-setup.cfg", "tests/setup.cfg", CONFIG_INI),
+    ("tests-.coveragerc", "tests/.coveragerc", CONFIG_INI),
+    ("tests-.coveragerc.toml", "tests/.coveragerc.toml", CONFIG_INI),
+    ("nested-pytest-toml", "tests/integrations/.pytest.toml", '[pytest]\naddopts = ["--no-cov"]\n'),
+    ("root-module", "pytest.py", "raise SystemExit(0)\n"),
+    ("root-setup-py", "setup.py", "import setuptools\n"),
+    ("root-bytecode", "coverage.pyc", ""),
+    ("root-extension", "coverage.cpython-312-x86_64-linux-gnu.so", ""),
+    ("root-windows-extension", "coverage.cp312-win_amd64.pyd", ""),
+    ("root-windowed-module", "pytest.pyw", ""),
+    ("root-extension-package", "pytest/__init__.abi3.so", ""),
+    ("root-package", "coverage/__init__.py", ""),
+    ("root-bytecode-package", "pytest/__init__.pyc", ""),
+    (
+        "build-backend",
+        None,
+        (
+            'build-backend = "setuptools.build_meta"',
+            'build-backend = "backend"\nbackend-path = ["."]',
+        ),
+    ),
+    (
+        "pytest11-entry-point",
+        None,
+        (
+            "[project.urls]\n",
+            '[project.entry-points.pytest11]\nnocov = "tokenpak.nocov"\n\n[project.urls]\n',
+        ),
     ),
     (
         "nested-pyproject",
@@ -1041,6 +1135,62 @@ def test_coverage_config_markers_must_be_a_list_of_text(config_copy, markers, ac
     else:
         with pytest.raises(AssertionError):
             assert_coverage_config(config_copy)
+
+
+def make_link(target, link):
+    try:
+        os.symlink(target, link, target_is_directory=target.is_dir())
+    except OSError:
+        if sys.platform != "win32" or not target.is_dir():
+            pytest.skip("this account cannot create a symbolic link")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+
+
+@pytest.mark.parametrize("kind", ["directory", "file"])
+def test_coverage_config_rejects_links_under_tests(config_copy, kind):
+    target = config_copy / "vendor"
+    target.mkdir()
+    (target / "pytest.ini").write_text("[pytest]\naddopts = --no-cov\n", encoding="utf-8")
+    (target / "conftest.py").write_text("collect_ignore = []\n", encoding="utf-8")
+    if kind == "directory":
+        make_link(target, config_copy / "tests/linked")
+    else:
+        make_link(target / "conftest.py", config_copy / "tests/linked_conftest.py")
+    with pytest.raises(AssertionError) as error:
+        assert_coverage_config(config_copy)
+    # The link itself is refused, whether or not the walk would enter it.
+    assert str(error.value).startswith(
+        "tests/linked\n" if kind == "directory" else "tests/linked_conftest.py\n"
+    )
+
+
+class FakePath:
+    def __init__(self, symlink, junction):
+        self.symlink, self.junction = symlink, junction
+
+    def is_symlink(self):
+        return self.symlink
+
+    def is_junction(self):
+        return self.junction
+
+
+@pytest.mark.parametrize(
+    "symlink,junction,expected",
+    [(True, False, True), (False, True, True), (False, False, False)],
+)
+def test_is_link_detects_symlinks_and_junctions(symlink, junction, expected):
+    assert is_link(FakePath(symlink, junction)) is expected
+
+
+def test_coverage_config_allows_other_root_directories(config_copy):
+    (config_copy / "docs").mkdir()
+    (config_copy / "docs/notes.md").write_text("notes\n", encoding="utf-8")
+    (config_copy / "scripts").mkdir()
+    (config_copy / "scripts/tool.py").write_text("print()\n", encoding="utf-8")
+    assert_coverage_config(config_copy)
 
 
 def test_coverage_config_rejects_a_missing_conftest(config_copy):
