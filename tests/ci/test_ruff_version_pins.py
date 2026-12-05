@@ -148,7 +148,7 @@ def known_env(bindir="/usr/local/bin"):
     return {
         "PATH": f"{bindir}:/usr/bin:/bin",
         "HOME": "/known/home",
-        "TMPDIR": "/known/tmp",
+        "TMPDIR": "/tmp",
         "USER": "known-user",
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
@@ -301,8 +301,8 @@ def assert_make_execution(root, tmp):
     record = json.loads((tree / "scripts" / "record.json").read_text(encoding="utf-8"))
     resolved = shutil.which("python3", path=env["PATH"])
     assert resolved == str(bindir / "python3")
-    assert os.path.samefile(record["executable"], resolved)
     assert record["executable"] == resolved
+    assert os.path.samefile(record["executable"], resolved)
     assert record["argv"] == ["scripts/ci_ruff.py"]
     assert_environment(record["environ"], env)
 
