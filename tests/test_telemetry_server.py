@@ -31,6 +31,7 @@ pytest.importorskip(
 )
 
 from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from tokenpak.companion.capsules import CapsuleBuilder
@@ -637,7 +638,7 @@ def capsule_client(request, monkeypatch):
     clients = []
 
     def capture_app(app, **kwargs):
-        assert any(route.path == "/ingest" for route in app.routes)
+        assert "post" in app.openapi()["paths"].get("/ingest", {})
         clients.append(TestClient(app, raise_server_exceptions=False))
 
     monkeypatch.setattr(
@@ -680,7 +681,11 @@ def test_capsule_returns_422_when_validation_metadata_cannot_render(
         }
         raise RequestValidationError([error | metadata])
 
-    route = next(route for route in capsule_client.app.routes if route.path == "/v1/capsule")
+    route = next(
+        route
+        for route in capsule_client.app.routes
+        if isinstance(route, APIRoute) and route.path == "/v1/capsule"
+    )
     monkeypatch.setattr(route.dependant.body_params[0], "validate", reject_body)
 
     response = capsule_client.post("/v1/capsule", json={"budget_tokens": 100})
@@ -717,7 +722,11 @@ def test_capsule_fallback_does_not_handle_ingest_metadata_errors(capsule_client,
         )
 
     path = "/v1/telemetry/ingest"
-    route = next(route for route in capsule_client.app.routes if route.path == path)
+    route = next(
+        route
+        for route in capsule_client.app.routes
+        if isinstance(route, APIRoute) and route.path == path
+    )
     monkeypatch.setattr(route.dependant.body_params[0], "validate", reject_body)
 
     response = capsule_client.post(path, json={"events": [{}]})
