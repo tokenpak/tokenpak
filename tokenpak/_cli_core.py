@@ -34,9 +34,10 @@ from typing import (
     cast,
 )
 
-from tokenpak import _paths
+from tokenpak import _interactive, _paths
 from tokenpak._formatting import OutputFormatter, OutputMode, resolve_mode
 from tokenpak._formatting import symbols as FS
+from tokenpak._interactive import _interactive_menu_allowed, _no_tui
 
 CommandArgs = argparse.Namespace
 CommandHandler = Callable[[CommandArgs], object]
@@ -183,37 +184,6 @@ def _as_int(value: object, default: int = 0) -> int:
         except ValueError:
             pass
     return default
-
-
-# ── --no-tui global escape ────────────────────
-# Set true when --no-tui is present anywhere on the command line. Stripped
-# from sys.argv early in main() so per-subcommand parsers don't need to
-# know about it. Honored at every TTY entry point: bare `tokenpak`, `tokenpak
-# setup`, and `tokenpak integrate <X>` without `--apply`.
-_NO_TUI_FLAG = False
-
-
-def _no_tui() -> bool:
-    return _NO_TUI_FLAG
-
-
-def _interactive_menu_allowed() -> bool:
-    """Whether bare ``tokenpak`` may launch the interactive menu (spec F1/F2).
-
-    The menu runs ONLY when both streams are a TTY, ``--no-tui`` is absent,
-    ``TOKENPAK_NONINTERACTIVE`` is unset, CI is not detected, and ``TERM`` is
-    not ``dumb``. Every other case falls through to deterministic, exit-0
-    non-interactive output.
-    """
-    if _no_tui():
-        return False
-    if os.environ.get("TOKENPAK_NONINTERACTIVE"):
-        return False
-    if os.environ.get("CI"):
-        return False
-    if os.environ.get("TERM", "") == "dumb":
-        return False
-    return bool(sys.stdin.isatty() and sys.stdout.isatty())
 
 
 def _emit_bare_json() -> None:
@@ -7116,11 +7086,10 @@ def _bare_help(
 
 
 def main() -> None:
-    global _NO_TUI_FLAG
     # Strip --no-tui from argv before any other parsing so per-subcommand
     # parsers don't need to know about it.
     if "--no-tui" in sys.argv:
-        _NO_TUI_FLAG = True
+        _interactive._set_no_tui()
         sys.argv = [a for a in sys.argv if a != "--no-tui"]
 
     parser = build_parser()
