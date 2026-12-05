@@ -43,14 +43,32 @@ def endpoint(request):
             worker.join()
 
 
-def test_shell_watchdog_restarts_only_when_absent(endpoint, tmp_path):
+@pytest.mark.parametrize(
+    ("endpoint", "curl_config"),
+    [
+        pytest.param(200, None, id="healthy"),
+        pytest.param(503, None, id="pressured"),
+        pytest.param(503, "fail", id="pressured-curlrc-fail"),
+        pytest.param(503, "fail-with-body", id="pressured-curlrc-fail-with-body"),
+        pytest.param(None, None, id="absent"),
+    ],
+    indirect=["endpoint"],
+)
+def test_shell_watchdog_restarts_only_when_absent(endpoint, curl_config, tmp_path):
     port, status = endpoint
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("requires bash")
     (tmp_path / "tokenpak").mkdir()
+    if curl_config is not None:
+        (tmp_path / ".curlrc").write_text(f"{curl_config}\n", encoding="utf-8")
     commands = {
-        "curl": f'exec "$PROBE_CURL" -q --noproxy "*" --connect-to "::127.0.0.1:{port}" "$@"',
+        # Keep curl's first argument intact: only a leading -q disables .curlrc.
+        "curl": (
+            'first="$1"\n'
+            "shift\n"
+            f'exec "$PROBE_CURL" "$first" --noproxy "*" --connect-to "::127.0.0.1:{port}" "$@"'
+        ),
         "date": 'printf "%s\n" "synthetic time"',
         "systemctl": 'printf "%s\n" "$*" >> "$HOME/restart.log"',
     }
@@ -66,7 +84,7 @@ def test_shell_watchdog_restarts_only_when_absent(endpoint, tmp_path):
             "-c",
             'export PROBE_CURL="$(type -P curl)"\n'
             'test -x "$PROBE_CURL" || exit 125\n'
-            'export HOME="$PWD" PATH="$PWD"\n'
+            'export HOME="$PWD" CURL_HOME="$PWD" PATH="$PWD"\n'
             'exec "$BASH" "$1"',
             "watchdog-test",
             (ROOT / "scripts/tokenpak-watchdog.sh").as_posix(),
