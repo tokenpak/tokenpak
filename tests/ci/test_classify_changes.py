@@ -410,3 +410,90 @@ def test_sdk_client_keeps_single_surface_summary() -> None:
         "javascript_sdk"
     }
     assert summary["reasons"] == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "security.js.map",
+        "security.d.ts.map",
+        "claims.js.map",
+        "README.md",
+        "LICENSE",
+        "NOTICE",
+        "CHANGELOG.md",
+        "nested/no-extension",
+        "data.bin",
+        "index.js",
+    ],
+)
+@pytest.mark.parametrize("operation", ["add", "modify", "delete", "move-in", "move-out"])
+@pytest.mark.parametrize("check", ["selection", "dispatch"])
+def test_sdk_dist_git_changes_select_and_require_sdk(
+    tmp_path, monkeypatch, name, operation, check
+) -> None:
+    from scripts.ci.verify_selected_jobs import verify_selected_jobs
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / "README.md").write_text("baseline\n", encoding="utf-8")
+    dist = repo / "sdk" / "dist" / name
+    outside = repo / "docs" / name
+    initial = outside if operation == "move-in" else dist
+    if operation != "add":
+        initial.parent.mkdir(parents=True, exist_ok=True)
+        initial.write_text("original\n", encoding="utf-8")
+    base = _commit(repo, "baseline")
+    if operation in {"add", "modify"}:
+        dist.parent.mkdir(parents=True, exist_ok=True)
+        dist.write_text("changed\n", encoding="utf-8")
+    elif operation == "delete":
+        dist.unlink()
+    else:
+        destination = dist if operation == "move-in" else outside
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        initial.rename(destination)
+    head = _commit(repo, "dist change")
+    output = tmp_path / "selection.json"
+    github_output = tmp_path / "github-output.txt"
+    monkeypatch.chdir(repo)
+    assert (
+        main(
+            [
+                "--base",
+                base,
+                "--head",
+                head,
+                "--output-json",
+                str(output),
+                "--github-output",
+                str(github_output),
+            ]
+        )
+        == 0
+    )
+    summary = json.loads(output.read_text(encoding="utf-8"))
+    if operation.startswith("move"):
+        assert summary["changes"][0]["status"].startswith("R")
+    if check == "selection":
+        assert "run_javascript_sdk=true" in github_output.read_text(encoding="utf-8")
+        assert summary["categories"]["javascript_sdk"] is True
+        return
+    results = {
+        job: "success" if selected else "skipped" for job, selected in summary["selections"].items()
+    }
+    arguments = dict(
+        classifier_ok=True,
+        full_conservative=summary["signals"]["full_conservative"],
+        unknown=summary["categories"]["unknown"],
+        changes_result="success",
+        trust_baseline_result="success",
+        selections=summary["selections"],
+        results=results,
+    )
+    assert verify_selected_jobs(**arguments) == []
+    results["javascript_sdk"] = "skipped"
+    assert "selected job 'javascript_sdk' finished as 'skipped'" in verify_selected_jobs(
+        **arguments
+    )
