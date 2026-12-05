@@ -9,6 +9,7 @@ import json
 import socket
 import threading
 import time
+import zlib
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -94,9 +95,17 @@ def exchange(tmp_path, monkeypatch, request):
             self.send_response(status)
             for key, value in headers.items():
                 self.send_header(key, value)
-            self.send_header("Content-Length", str(len(body)))
+            chunked = headers.get("Transfer-Encoding") == "chunked"
+            if not chunked:
+                self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if chunked:
+                for chunk in (body[:3], body[3:]):
+                    if chunk:
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+            else:
+                self.wfile.write(body)
 
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     thread = threading.Thread(
@@ -489,6 +498,135 @@ def test_sync_codex_429_decodes_entity_and_rebuilds_framing(exchange, stream):
     assert "keep-alive" not in result["headers"]
     if stream:
         assert result["headers"]["content-length"] == str(len(body))
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("representation", ["gzip", "deflate", "unsupported", "untyped"])
+def test_review_429_representation(exchange, stream, representation):
+    body = b'{"error":{"code":"rate_limit_exceeded"}}'
+    headers = {"Retry-After": "60", "Keep-Alive": "timeout=5"}
+    wire_body = body
+    if representation != "untyped":
+        headers["Content-Type"] = "application/json"
+        headers["Content-Encoding"] = representation
+    if representation == "gzip":
+        wire_body = gzip.compress(body)
+    elif representation == "deflate":
+        wire_body = zlib.compress(body)
+    result = exchange([(429, headers, wire_body)], stream=stream)
+    assert (result["status"], result["attempts"], result["waits"]) == (429, 1, [])
+    assert result["body"] == body
+    assert result["headers"].get("content-type") == headers.get("Content-Type")
+    assert result["headers"].get("content-encoding") == (
+        "unsupported" if representation == "unsupported" else None
+    )
+    assert "keep-alive" not in result["headers"]
+    assert "transfer-encoding" not in result["headers"]
+    if "content-length" in result["headers"]:
+        assert result["headers"]["content-length"] == str(len(body))
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    "encoding,content_type,body,chunked",
+    [
+        (None, None, b"", False),
+        (None, "", b"\xff\x00", True),
+        ("", None, b"busy", False),
+        ("identity", "text/plain; charset=iso-8859-1", b"busy", True),
+        ("GZip", None, b"busy", True),
+        ("gzip, deflate", None, b"busy", False),
+        ("unsupported, gzip", None, b"\xff\x00", True),
+        ("first-unknown, second-unknown", "application/octet-stream", b"\xff\x00", False),
+        ("deflate", "application/problem+json", b"null", True),
+        ("gzip", None, b"", False),
+    ],
+)
+def test_codex_429_encoding_chains_and_framing(
+    exchange, stream, encoding, content_type, body, chunked
+):
+    headers = {"Retry-After": "60", "Connection": "close", "Keep-Alive": "timeout=5"}
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    if encoding is not None:
+        headers["Content-Encoding"] = encoding
+    if chunked:
+        headers["Transfer-Encoding"] = "chunked"
+    wire_body = body
+    remaining = []
+    for coding in (encoding or "").split(","):
+        coding = coding.strip()
+        if coding.lower() == "gzip":
+            wire_body = gzip.compress(wire_body)
+        elif coding == "deflate":
+            wire_body = zlib.compress(wire_body)
+        elif coding and coding != "identity":
+            remaining.append(coding)
+    result = exchange([(429, headers, wire_body)], stream=stream)
+    assert (result["status"], result["attempts"], result["waits"]) == (429, 1, [])
+    assert result["body"] == body
+    assert result["headers"].get("content-type") == content_type
+    assert result["headers"].get("content-encoding") == (", ".join(remaining) or None)
+    assert "transfer-encoding" not in result["headers"]
+    assert "keep-alive" not in result["headers"]
+    assert "connection" not in result["headers"]
+    if "content-length" in result["headers"]:
+        assert result["headers"]["content-length"] == str(len(body))
+    elif not stream or result["backend"] == "sync":
+        pytest.fail("Buffered Codex 429 responses must frame the emitted body length")
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_codex_429_unavailable_decoder_preserves_encoding(exchange, stream, monkeypatch):
+    from httpx._decoders import SUPPORTED_DECODERS
+
+    # Optional codecs depend on the HTTPX install. Simulate an unavailable
+    # decoder without making the test depend on an optional codec package.
+    monkeypatch.delitem(SUPPORTED_DECODERS, "gzip")
+    body = gzip.compress(b"busy")
+    result = exchange([(429, {"Content-Encoding": "gzip"}, body)], stream=stream)
+    assert (result["status"], result["attempts"], result["waits"]) == (429, 1, [])
+    assert result["body"] == body
+    assert result["headers"].get("content-encoding") == "gzip"
+    assert "content-type" not in result["headers"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("encoding", ["br", "zstd"])
+def test_codex_429_optional_decoders(exchange, stream, encoding):
+    from httpx._decoders import SUPPORTED_DECODERS
+
+    if encoding not in SUPPORTED_DECODERS:
+        pytest.skip(f"HTTPX has no {encoding} decoder in this environment")
+    body = b'{"error":{"code":"rate_limit_exceeded"}}'
+    if encoding == "br":
+        try:
+            import brotli
+        except ImportError:
+            import brotlicffi as brotli
+        wire_body = brotli.compress(body)
+    else:
+        import zstandard
+
+        wire_body = zstandard.ZstdCompressor().compress(body)
+    result = exchange([(429, {"Content-Encoding": encoding}, wire_body)], stream=stream)
+    assert (result["status"], result["attempts"], result["waits"]) == (429, 1, [])
+    assert result["body"] == body
+    assert "content-encoding" not in result["headers"]
+    assert "content-type" not in result["headers"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_success_keeps_default_content_type(exchange, stream):
+    result = exchange([(200, {}, b"{}")], stream=stream)
+    expected = None
+    if stream:
+        expected = (
+            "text/event-stream; charset=utf-8"
+            if result["backend"] == "async"
+            else "text/event-stream"
+        )
+    assert result["headers"].get("content-type") == expected
 
 
 @pytest.mark.parametrize("mode", ["deterministic", "invalid", "stream_started", "one_attempt"])
