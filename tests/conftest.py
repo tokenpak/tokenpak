@@ -90,42 +90,39 @@ else:
 _atexit.register(_shutil.rmtree, _FAKE_HOME, ignore_errors=True)
 
 # Pytest's own temporary folders (``tmp_path``, ``tmp_path_factory``) go to
-# memory as well. Many tests create SQLite files there and commit with forced
-# syncs; in the system temporary folder each of those is a small synchronous
-# disk write, which slows the suite and adds load to a busy disk. When
-# /dev/shm is a writable folder that allows running programs (tests run
-# programs they write to ``tmp_path``), this run gets its own root there
-# through PYTEST_DEBUG_TEMPROOT, which pytest reads when it makes its first
-# test folder. Each test still gets its own folder below that root. The root
-# is removed at exit, and a root that a killed run left behind is removed by
-# the next run: the owning run holds a lock on a file in its root while it
-# lives.
+# memory as well: SQLite commits there do not force small writes to disk.
+# Wait for pytest_configure so pytest has resolved --basetemp from the CLI,
+# PYTEST_ADDOPTS and its supported configuration files. A runner's basetemp
+# or PYTEST_DEBUG_TEMPROOT (even empty) prevents creating an automatic root.
+# TMPDIR is not such an override; use PYTEST_DEBUG_TEMPROOT=$TMPDIR or
+# --basetemp when /dev/shm is too small or crowded for the run.
 #
-# The runner's choice wins: when PYTEST_DEBUG_TEMPROOT is in the environment
-# (even empty), it is left to pytest, and when --basetemp is given, the root
-# made here is removed before any test (see ``pytest_configure`` below). Either
-# one keeps the folders of a failed run. TMPDIR, which other programs read
-# too, is not such a choice; set PYTEST_DEBUG_TEMPROOT=$TMPDIR for that, or
-# when /dev/shm is too small for a run. Without a usable /dev/shm, pytest uses
-# the system temporary folder as before.
+# Each run owns only the fresh root it creates. Normal exit removes it,
+# including read-only test folders. An abrupt kill can leave that root;
+# later runs never sweep it, since it may now hold retained artifacts.
+# Children inherit the root and do not own it. Without a writable /dev/shm
+# that allows running programs, pytest uses its usual system temp folder.
 _TEMP_ROOT_ENV = "PYTEST_DEBUG_TEMPROOT"
 _TEMP_ROOT_PREFIX = "tokenpak-pytest-root-"
-_TEMP_ROOT_LOCK = ".tokenpak-run.lock"
-# An unlocked root is left alone while its lock file is younger than this,
-# which covers the moment between making a root and locking it.
-_TEMP_ROOT_GRACE_SECONDS = 60
-_OWN_TEMP_ROOT = None
-_TEMP_ROOT_LOCK_FD = None
-_TEMP_ROOT_CONFIGURED = False
 
 
-def _remove_temp_root(root, owner_pid):
-    """Remove a temporary root, also folders a test left read-only."""
+def _remove_temp_root(root, owner_pid, identity):
+    """Remove only this process's original root, without following links."""
     if _os.getpid() != owner_pid:
         # A forked child that runs exit handlers must leave its parent's root.
         return
+
+    def still_owned():
+        try:
+            info = _os.lstat(root)
+        except OSError:
+            return False
+        return (info.st_dev, info.st_ino) == identity and not _os.path.islink(root)
+
+    if not still_owned():
+        return
     _shutil.rmtree(root, ignore_errors=True)
-    if not _os.path.lexists(root):
+    if not still_owned():
         return
     for dirpath, dirnames, _filenames in _os.walk(root):
         for name in dirnames:
@@ -139,84 +136,28 @@ def _remove_temp_root(root, owner_pid):
     _shutil.rmtree(root, ignore_errors=True)
 
 
-def _remove_stale_temp_roots(fcntl):
-    """Remove the roots of this user's earlier runs that ended without exit handlers."""
-    import stat as _stat
-    import time
-
-    for entry in list(_os.scandir(_shm)):
-        if not entry.name.startswith(_TEMP_ROOT_PREFIX):
-            continue
-        try:
-            if not entry.is_dir(follow_symlinks=False):
-                continue
-            if entry.stat(follow_symlinks=False).st_uid != _os.getuid():
-                continue
-            # A folder without the lock file was not made here; it stays.
-            fd = _os.open(
-                _os.path.join(entry.path, _TEMP_ROOT_LOCK),
-                _os.O_RDONLY | _os.O_NOFOLLOW | _os.O_NONBLOCK,
-            )
-        except OSError:
-            continue
-        try:
-            lock = _os.fstat(fd)
-            if not _stat.S_ISREG(lock.st_mode):
-                continue  # only a plain file is a lock made here
-            if time.time() - lock.st_mtime < _TEMP_ROOT_GRACE_SECONDS:
-                continue
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                continue  # its run is still going
-            _remove_temp_root(entry.path, _os.getpid())
-        finally:
-            _os.close(fd)
-
-
-def _make_temp_root():
-    """Make and lock this run's root in /dev/shm; raise when that is not possible."""
-    import fcntl
-
-    if _os.statvfs(_shm).f_flag & getattr(_os, "ST_NOEXEC", 0):
-        raise OSError("/dev/shm does not allow running programs")
-    _remove_stale_temp_roots(fcntl)
-    root = _tempfile.mkdtemp(prefix=f"{_TEMP_ROOT_PREFIX}{_os.getpid()}-", dir=_shm)
-    try:
-        fd = _os.open(_os.path.join(root, _TEMP_ROOT_LOCK), _os.O_RDWR | _os.O_CREAT | _os.O_EXCL)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            _os.close(fd)
-            raise
-    except OSError:
-        _remove_temp_root(root, _os.getpid())
-        raise
-    return root, fd
-
-
-if _TEMP_ROOT_ENV not in _os.environ and _shm.is_dir() and _os.access(_shm, _os.W_OK):
-    try:
-        _OWN_TEMP_ROOT, _TEMP_ROOT_LOCK_FD = _make_temp_root()
-    except (ImportError, OSError):
-        _OWN_TEMP_ROOT = None
-    else:
-        _os.environ[_TEMP_ROOT_ENV] = _OWN_TEMP_ROOT
-        _atexit.register(_remove_temp_root, _OWN_TEMP_ROOT, _os.getpid())
-
-
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
-    """With the runner's --basetemp, drop this run's unused temporary root."""
-    global _TEMP_ROOT_CONFIGURED
-    if _TEMP_ROOT_CONFIGURED:
-        # A pytest.main() run inside a test must not touch the outer run's root.
+    """Create a fresh automatic root only after pytest resolves runner overrides."""
+    # The inherited environment also makes nested pytest runs non-owners.
+    if config.option.basetemp is not None or _TEMP_ROOT_ENV in _os.environ:
         return
-    _TEMP_ROOT_CONFIGURED = True
-    if _OWN_TEMP_ROOT is None or config.option.basetemp is None:
+    if not (_shm.is_dir() and _os.access(_shm, _os.W_OK)):
         return
-    if _os.environ.get(_TEMP_ROOT_ENV) == _OWN_TEMP_ROOT:
-        del _os.environ[_TEMP_ROOT_ENV]
-    _remove_temp_root(_OWN_TEMP_ROOT, _os.getpid())
+    try:
+        if _os.statvfs(_shm).f_flag & getattr(_os, "ST_NOEXEC", 0):
+            return
+        root = _tempfile.mkdtemp(prefix=f"{_TEMP_ROOT_PREFIX}{_os.getpid()}-", dir=_shm)
+    except OSError:
+        return
+    try:
+        info = _os.lstat(root)
+    except OSError:
+        # Identity could not be established. Leave the root alone and let
+        # pytest use its normal destination, without installing cleanup.
+        return
+    _os.environ[_TEMP_ROOT_ENV] = root
+    _atexit.register(_remove_temp_root, root, _os.getpid(), (info.st_dev, info.st_ino))
 
 
 _os.environ["HOME"] = str(_FAKE_HOME)
