@@ -347,3 +347,66 @@ def test_cli_selects_jobs_for_guidance_changes(tmp_path, paths, categories, unma
     assert {key: value for key, value in outputs.items() if key.startswith("run_")} == {
         f"run_{name}": str(selected).lower() for name, selected in expected_jobs.items()
     }
+
+
+@pytest.mark.parametrize("package", ["sdk", "packages/tokenpak-js"])
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "src/security.mts",
+        "src/readme.cts",
+        "src/claims.mts",
+        "src/plain.mts",
+        "src/security.ts",
+        "src/README.md",
+        "src/LICENSE",
+        "src/data.bin",
+        "src/nested/no-extension",
+        "src/a.d.mts",
+        "src/a.d.cts",
+        "tests/a.cts",
+        "tests/security.mts",
+        "tests/readme.cts",
+        "scripts/a.d.mts",
+        "scripts/a.d.cts",
+    ],
+)
+def test_sdk_compiler_inputs_select_sdk(package: str, relative: str) -> None:
+    summary = classify_changes([ChangedPath("M", f"{package}/{relative}")])
+    assert summary["categories"]["javascript_sdk"] is True
+    assert summary["categories"]["unknown"] is False
+    assert github_outputs(summary)["run_javascript_sdk"] == "true"
+
+
+@pytest.mark.parametrize("package", ["sdk", "packages/tokenpak-js"])
+@pytest.mark.parametrize("name", ["README.md", "LICENSE"])
+def test_sdk_documentation_keeps_docs_only(package: str, name: str) -> None:
+    summary = classify_changes([ChangedPath("M", f"{package}/{name}")])
+    assert summary["categories"]["docs_claims"] is True
+    assert summary["categories"]["javascript_sdk"] is False
+    assert summary["signals"]["full_conservative"] is False
+    assert sum(summary["selections"].values()) == 1
+
+
+@pytest.mark.parametrize(
+    "path", ["sdk/.npmignore", "packages/tokenpak-js/.npmignore", "other/src/security.mts"]
+)
+def test_sdk_selection_keeps_other_paths(path: str) -> None:
+    summary = classify_changes([ChangedPath("M", path)])
+    assert summary["categories"]["javascript_sdk"] is False
+    if path.endswith(".npmignore"):
+        assert summary["categories"]["unknown"] is True
+        assert summary["signals"]["full_conservative"] is True
+    else:
+        assert summary["selections"]["docs_claims"] is True
+
+
+def test_sdk_client_keeps_single_surface_summary() -> None:
+    summary = classify_changes([ChangedPath("M", "sdk/src/client.ts")])
+    assert {name for name, selected in summary["categories"].items() if selected} == {
+        "javascript_sdk"
+    }
+    assert {name for name, selected in summary["selections"].items() if selected} == {
+        "javascript_sdk"
+    }
+    assert summary["reasons"] == []
