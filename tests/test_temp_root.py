@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -91,8 +92,8 @@ def _under(path: str | Path, parent: str | Path) -> bool:
     return Path(path).resolve().is_relative_to(Path(parent).resolve())
 
 
-def _backdate(path: str | Path, seconds: float = AN_HOUR_AGO) -> None:
-    then = time.time() - seconds
+def _backdate(path: str | Path) -> None:
+    then = time.time() - AN_HOUR_AGO
     os.utime(path, (then, then))
 
 
@@ -112,6 +113,8 @@ def test_child_reports_temp_root(tmp_path):
         "home": os.environ.get("HOME"),
     }
     action = os.environ.get(ACTION_ENV, "")
+    if action == "read-only-root":
+        Path(os.environ[TEMP_ROOT_ENV]).chmod(0o500)
     if action in {"read-only", "link"}:
         # Folders that a test made read-only, which a plain rmtree cannot empty.
         locked = tmp_path / "locked"
@@ -336,6 +339,30 @@ def test_root_is_removed_when_a_test_left_read_only_folders(tmp_path, child_pids
 
 @needs_shm
 @not_as_root
+@pytest.mark.parametrize("refused", [False, True], ids=["writable-again", "chmod-refused"])
+def test_cleanup_of_a_read_only_root(tmp_path, child_pids, refused):
+    plugin = """
+        import os
+        _chmod = os.chmod
+        def chmod(path, mode, *args, **kwargs):
+            if isinstance(path, str) and os.path.basename(path).startswith("tokenpak-pytest-root-") and mode == 0o700:
+                raise PermissionError("root chmod refused")
+            return _chmod(path, mode, *args, **kwargs)
+        os.chmod = chmod
+    """
+    result = _run_child(
+        tmp_path, child_pids, action="read-only-root", plugin=plugin if refused else None
+    )
+    root = Path(result["env"])
+    if refused:
+        assert root.is_dir()
+        root.chmod(0o700)
+    else:
+        assert not root.exists()
+
+
+@needs_shm
+@not_as_root
 def test_cleanup_leaves_folders_outside_the_root(tmp_path, child_pids):
     outside = tmp_path / "outside"
     (outside / "inner").mkdir(parents=True)
@@ -459,26 +486,17 @@ def test_root_of_a_running_run_is_kept(tmp_path, child_pids):
     assert not os.path.lexists(root)
 
 
-def _plant(planted: list[Path], *, lock: str, age: float, prefix: str = ROOT_PREFIX) -> Path:
-    """A folder in /dev/shm shaped like a root that a run left behind."""
-    folder = Path(tempfile.mkdtemp(prefix=f"{prefix}planted-", dir=SHM))
+def _plant(planted: list[Path]) -> Path:
+    """Retained legacy root with the old, unlocked regular lock file."""
+    folder = Path(tempfile.mkdtemp(prefix=f"{ROOT_PREFIX}planted-", dir=SHM))
     planted.append(folder)
     locked = folder / "pytest-of-someone" / "locked"
     locked.mkdir(parents=True)
     (locked / "state.db").write_bytes(b"x")
     locked.chmod(0o500)
     lock_path = folder / LOCK_NAME
-    if lock == "file":
-        lock_path.touch()
-    elif lock == "fifo":
-        os.mkfifo(lock_path)
-    elif lock == "folder":
-        lock_path.mkdir()
-    elif lock == "link":
-        (folder / "real-lock").touch()
-        lock_path.symlink_to(folder / "real-lock")
-    if lock != "none":
-        _backdate(lock_path, age)
+    lock_path.touch()
+    _backdate(lock_path)
     return folder
 
 
@@ -538,7 +556,7 @@ def test_runner_temp_root_is_used_and_kept(tmp_path, child_pids, with_basetemp):
     ],
 )
 def test_runner_basetemp_is_used_and_kept(tmp_path, child_pids, form):
-    basetemp = tmp_path / "runner-basetemp"
+    basetemp = tmp_path / "runner basetemp"
     option = f"--basetemp={basetemp}"
     attempts = tmp_path / "automatic-root-attempts"
     plugin = f"""
@@ -559,7 +577,7 @@ def test_runner_basetemp_is_used_and_kept(tmp_path, child_pids, form):
     if form == "option":
         args = ("--basetemp", str(basetemp))
     elif form == "PYTEST_ADDOPTS":
-        env = {"PYTEST_ADDOPTS": option}
+        env = {"PYTEST_ADDOPTS": shlex.quote(option)}
     else:
         config = tmp_path / form
         if form in {"pyproject.toml", "pytest.toml"}:
@@ -567,7 +585,7 @@ def test_runner_basetemp_is_used_and_kept(tmp_path, child_pids, form):
             config.write_text(f"[{section}]\naddopts = [{json.dumps(option)}]\n", encoding="utf-8")
         else:
             section = "tool:pytest" if form == "setup.cfg" else "pytest"
-            config.write_text(f"[{section}]\naddopts = {option}\n", encoding="utf-8")
+            config.write_text(f"[{section}]\naddopts = {shlex.quote(option)}\n", encoding="utf-8")
         args = ("-c", str(config))
     result = _run_child(tmp_path / "child", child_pids, args=args, env=env, plugin=plugin)
     child_tmp = Path(result["tmp_path"])
@@ -582,7 +600,7 @@ def test_runner_basetemp_is_used_and_kept(tmp_path, child_pids, form):
 @needs_shm
 @pytest.mark.parametrize("override", ["default", "env", "basetemp", "addopts", "config"])
 def test_retained_old_root_survives_subsequent_runs(tmp_path, child_pids, planted, override):
-    retained = _plant(planted, lock="file", age=AN_HOUR_AGO)
+    retained = _plant(planted)
     sentinel = retained / "pytest-of-someone" / "locked" / "state.db"
     args = ()
     env = {}
