@@ -88,7 +88,12 @@ def read_health(monkeypatch, tmp_path, capsys):
             _cli_core.cmd_stats(SimpleNamespace(raw=True))
             return json.loads(capsys.readouterr().out)
         output_mode = "raw" if reader == "legacy_raw" else "normal"
-        _cli_core._cmd_status_legacy(SimpleNamespace(output=output_mode, minimal=False))
+
+        def unavailable(**kwargs):
+            raise RuntimeError("synthetic legacy fallback")
+
+        monkeypatch.setattr("tokenpak.cli.commands.status.run", unavailable)
+        _cli_core.cmd_status(SimpleNamespace(output=output_mode, raw=reader == "legacy_raw"))
         return capsys.readouterr().out
 
     return read
@@ -271,3 +276,116 @@ def test_legacy_status_displays_configured_circuit(read_health):
     )
     assert "Providers: 1 active (anthropic)" in output
     assert "Circuits:        anthropic 🔴" in output
+
+
+def reject_constant(value):
+    raise ValueError(f"Non-JSON constant: {value}")
+
+
+@pytest.mark.parametrize("value", NONFINITE)
+@pytest.mark.parametrize(
+    "field",
+    [
+        "uptime_seconds",
+        "requests_total",
+        "requests_errors",
+        "compression_ratio_avg",
+        "in_flight_requests",
+        "canonical nested",
+        "extra nested",
+    ],
+)
+def test_legacy_raw_health_nonfinite(read_health, field, value):
+    if field == "canonical nested":
+        payload = changed("memory_guard", {"values": [0, {"value": value}, value]})
+        expected = changed("memory_guard", {"values": [0, {"value": None}, None]})
+    elif field == "extra nested":
+        payload = CANONICAL | {"extra": [value, {"values": [value, 1]}]}
+        expected = CANONICAL | {"extra": [None, {"values": [None, 1]}]}
+    else:
+        payload = changed(field, value)
+        expected = changed(field, None)
+    output = json.loads(read_health("legacy_raw", payload), parse_constant=reject_constant)
+    assert output["proxy"] == expected
+
+
+def test_legacy_raw_health_preserves_valid_values(read_health):
+    payload = CANONICAL | {
+        "requests_total": 0,
+        "uptime_seconds": 0,
+        "memory_guard": {"values": [0, 1.25, -2, HUGE, None, False, {"label": "café"}]},
+        "extra": ["legacy text", {"label": "NaN, Infinity, -Infinity"}, [], {}],
+    }
+    output = json.loads(read_health("legacy_raw", payload), parse_constant=reject_constant)
+    assert output["proxy"] == payload
+
+
+@pytest.mark.parametrize("payload", [None, {}, [], "legacy"])
+def test_legacy_raw_health_preserves_unavailable_response(read_health, payload):
+    output = json.loads(read_health("legacy_raw", payload), parse_constant=reject_constant)
+    assert output["proxy"] == ({} if payload == {} else None)
+    assert output["active_providers"] == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [*INVALID, 0, -1, 1.5, HUGE, "", "unknown", "OPEN", "0"],
+)
+def test_legacy_circuit_invalid_state(read_health, value):
+    record = {} if value is MISSING else {"state": value}
+    payload = changed("circuit_breakers", {"providers": {"bad": record}})
+    output = read_health("legacy", payload)
+    assert "Providers: none configured" in output
+    assert "Circuits:" not in output
+    raw = json.loads(read_health("legacy_raw", payload), parse_constant=reject_constant)
+    assert raw["active_providers"] == []
+
+
+@pytest.mark.parametrize("name", ["", "\ud800"])
+def test_legacy_circuit_invalid_name(read_health, name):
+    payload = changed("circuit_breakers", {"providers": {name: {"state": "closed"}}})
+    output = read_health("legacy", payload)
+    assert "Providers: none configured" in output
+    assert "Circuits:" not in output
+    raw = json.loads(read_health("legacy_raw", payload), parse_constant=reject_constant)
+    assert raw["active_providers"] == []
+
+
+def test_legacy_circuit_preserves_recognized_states(read_health):
+    payload = changed(
+        "circuit_breakers",
+        {
+            "providers": {
+                "zeta": {"state": "open"},
+                "alpha": {"state": "closed", "extra": [0, False]},
+                "éclair": {"state": "half_open"},
+            },
+        },
+    )
+    output = read_health("legacy", payload)
+    assert "Providers: 3 active (alpha, zeta, éclair)" in output
+    assert "Circuits:        zeta 🔴 | alpha ✅ | éclair ✅" in output
+    raw = json.loads(read_health("legacy_raw", payload), parse_constant=reject_constant)
+    assert raw["proxy"] == payload
+    assert raw["active_providers"] == ["alpha", "zeta", "éclair"]
+
+
+def test_legacy_circuit_mixed_records(read_health):
+    payload = changed(
+        "circuit_breakers",
+        {
+            "providers": {
+                "kept": {"state": "half_open"},
+                "missing": {},
+                "unknown": {"state": "unknown"},
+                "container": {"state": []},
+                "": {"state": "open"},
+            },
+        },
+    )
+    output = read_health("legacy", payload)
+    assert "Providers: 1 active (kept)" in output
+    assert "Circuits:        kept ✅\n" in output
+    raw = json.loads(read_health("legacy_raw", payload), parse_constant=reject_constant)
+    assert raw["active_providers"] == ["kept"]
+    assert raw["proxy"] == payload
