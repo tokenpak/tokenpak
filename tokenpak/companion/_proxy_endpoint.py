@@ -41,11 +41,12 @@ _T = TypeVar("_T")
 
 
 def health_is_live(payload: object) -> bool:
-    """Accept a versioned proxy health response that can start a session."""
+    """Accept an ok/degraded JSON object with a nonblank string version."""
     return (
         isinstance(payload, dict)
         and payload.get("status") in ("ok", "degraded")
-        and bool(payload.get("version"))
+        and isinstance(payload.get("version"), str)
+        and bool(payload["version"].strip())
     )
 
 
