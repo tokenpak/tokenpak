@@ -16,9 +16,16 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import sqlite3
+import subprocess
+import sys
+import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
@@ -61,6 +68,107 @@ _SESSION_LEDGER_COLUMNS = (
 )
 
 _OPTIONAL_SESSION_LEDGER_COLUMNS = frozenset({"reasoning_effort_source", "reasoning_effort_raw"})
+
+
+def _ledger_file_version(path: Path) -> tuple[int, int, int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _stage_wal_snapshot(path: Path, snapshot: Path, timeout: float) -> bool:
+    """Copy a stable WAL generation and leave recovery of committed frames to SQLite."""
+    wal = path.with_name(path.name + "-wal")
+    snapshot_wal = snapshot.with_name(snapshot.name + "-wal")
+    deadline = time.monotonic() + timeout
+    while True:
+        with path.open("rb") as source:
+            header = source.read(20)
+        if header[:16] != b"SQLite format 3\x00" or header[18:20] == b"\x01\x01":
+            return False
+
+        sources = [(path, snapshot)]
+        if wal.exists():
+            sources.append((wal, snapshot_wal))
+        else:
+            snapshot_wal.unlink(missing_ok=True)
+        try:
+            versions = [_ledger_file_version(original) for original, _ in sources]
+            for original, copy in sources:
+                shutil.copyfile(original, copy)
+            for original, copy in sources:
+                with original.open("rb") as source, copy.open("rb") as staged:
+                    chunks = iter(partial(source.read, 1024 * 1024), b"")
+                    same_bytes = all(chunk == staged.read(len(chunk)) for chunk in chunks)
+                    if not same_bytes or staged.read(1):
+                        break
+            else:
+                if wal.exists() == (len(sources) == 2) and versions == [
+                    _ledger_file_version(original) for original, _ in sources
+                ]:
+                    return True
+        except FileNotFoundError:
+            # The last writer can checkpoint and unlink its WAL during staging.
+            pass
+        if time.monotonic() >= deadline:
+            raise sqlite3.OperationalError("monitor ledger changed while staging its WAL")
+        time.sleep(0.01)
+
+
+@contextmanager
+def _open_ledger_read(path: str | Path, *, timeout: float) -> Iterator[sqlite3.Connection]:
+    from tokenpak.proxy import monitor
+
+    path = Path(path).resolve()
+    uri = path.as_uri()
+    # Keep the proxy's own writer alive until the reader closes. SQLite can
+    # share its WAL index and reuse its database descriptor in this case.
+    with monitor._DB_LOCK:
+        if (
+            monitor._DB_CONNECTION is not None
+            and monitor._DB_CONNECTION_PATH is not None
+            and Path(monitor._DB_CONNECTION_PATH).resolve() == path
+        ):
+            with closing(sqlite3.connect(uri + "?mode=rw", uri=True, timeout=timeout)) as conn:
+                conn.execute("PRAGMA query_only = ON")
+                yield conn
+            return
+
+    with tempfile.TemporaryDirectory(prefix="tokenpak-ledger-") as directory:
+        snapshot = Path(directory) / "ledger.db"
+        if os.name == "posix":
+            # Closing a raw descriptor in this process can release SQLite's
+            # POSIX record locks on the same inode, including a writer's.
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "import sys; from pathlib import Path; "
+                    "sys.path.insert(0, sys.argv[1]); "
+                    "from tokenpak.proxy.spend_guard.session_state import _stage_wal_snapshot; "
+                    "print(int(_stage_wal_snapshot(Path(sys.argv[2]), Path(sys.argv[3]), "
+                    "float(sys.argv[4]))))",
+                    str(Path(__file__).resolve().parents[3]),
+                    str(path),
+                    str(snapshot),
+                    str(timeout),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout + 5,
+            )
+            if result.returncode or result.stdout.strip() not in {"0", "1"}:
+                raise sqlite3.OperationalError("could not stage monitor ledger")
+            staged = result.stdout.strip() == "1"
+        else:
+            try:
+                staged = _stage_wal_snapshot(path, snapshot, timeout)
+            except OSError as exc:
+                raise sqlite3.OperationalError("could not stage monitor ledger") from exc
+        read_uri = snapshot.as_uri() + "?mode=rw" if staged else uri + "?mode=ro"
+        with closing(sqlite3.connect(read_uri, uri=True, timeout=timeout)) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            yield conn
 
 
 @dataclass(frozen=True)
@@ -195,8 +303,7 @@ def session_cumulative_cost(
 
     cutoff_iso = _dt.datetime.fromtimestamp(cutoff_ts).isoformat()
     try:
-        conn = sqlite3.connect(str(p), timeout=5.0)
-        try:
+        with _open_ledger_read(p, timeout=5.0) as conn:
             row = conn.execute(
                 """SELECT COALESCE(SUM(estimated_cost), 0.0)
                    FROM requests
@@ -204,8 +311,6 @@ def session_cumulative_cost(
                      AND timestamp >= ?""",
                 (session_id, cutoff_iso),
             ).fetchone()
-        finally:
-            conn.close()
         return float(row[0] or 0.0)
     except sqlite3.OperationalError as e:
         _log.debug("spend_guard.session_state: monitor.db query failed: %s", e)
@@ -235,8 +340,7 @@ def session_cumulative_cost_from_audit(
         return 0.0
     cutoff_ts = time.time() - window_seconds
     try:
-        conn = sqlite3.connect(str(p), timeout=5.0)
-        try:
+        with _open_ledger_read(p, timeout=5.0) as conn:
             row = conn.execute(
                 """SELECT COALESCE(SUM(projected_cost_usd), 0.0)
                    FROM spend_guard_audit
@@ -245,8 +349,6 @@ def session_cumulative_cost_from_audit(
                      AND event_type IN ('allow','warn','tip_bypass','replay')""",
                 (session_id, cutoff_ts),
             ).fetchone()
-        finally:
-            conn.close()
         return float(row[0] or 0.0)
     except Exception as e:
         _log.debug("spend_guard.session_state: audit query failed: %s", e)
@@ -273,43 +375,44 @@ def _read_completed_session_rows(
     if not p.exists():
         return _SessionLedgerRead("no_data", reason="monitor ledger does not exist")
 
-    conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(str(p), timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests'"
-        ).fetchone()
-        if table is None:
-            return _SessionLedgerRead("no_data", reason="monitor ledger has no requests table")
+        with _open_ledger_read(p, timeout=5.0) as conn:
+            conn.row_factory = sqlite3.Row
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests'"
+            ).fetchone()
+            if table is None:
+                return _SessionLedgerRead("no_data", reason="monitor ledger has no requests table")
 
-        available = {str(row[1]) for row in conn.execute("PRAGMA table_info(requests)").fetchall()}
-        required = set(_SESSION_LEDGER_COLUMNS) - _OPTIONAL_SESSION_LEDGER_COLUMNS
-        missing = sorted(required - available)
-        if missing:
-            return _SessionLedgerRead(
-                "error",
-                reason="monitor ledger schema is missing columns: " + ", ".join(missing),
+            available = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(requests)").fetchall()
+            }
+            required = set(_SESSION_LEDGER_COLUMNS) - _OPTIONAL_SESSION_LEDGER_COLUMNS
+            missing = sorted(required - available)
+            if missing:
+                return _SessionLedgerRead(
+                    "error",
+                    reason="monitor ledger schema is missing columns: " + ", ".join(missing),
+                )
+
+            columns = ", ".join(
+                column if column in available else f"'' AS {column}"
+                for column in _SESSION_LEDGER_COLUMNS
             )
+            raw_rows = conn.execute(
+                f"SELECT {columns} FROM requests "
+                "WHERE session_id = ? AND status_code BETWEEN 200 AND 599 "
+                "ORDER BY timestamp ASC, id ASC",
+                (session_id.strip(),),
+            ).fetchall()
+            if not raw_rows:
+                return _SessionLedgerRead("no_data", reason="session has no completed request rows")
 
-        columns = ", ".join(
-            column if column in available else f"'' AS {column}"
-            for column in _SESSION_LEDGER_COLUMNS
-        )
-        raw_rows = conn.execute(
-            f"SELECT {columns} FROM requests "
-            "WHERE session_id = ? AND status_code BETWEEN 200 AND 599 "
-            "ORDER BY timestamp ASC, id ASC",
-            (session_id.strip(),),
-        ).fetchall()
-        if not raw_rows:
-            return _SessionLedgerRead("no_data", reason="session has no completed request rows")
-
-        rows = tuple(
-            _SessionLedgerRow(**{column: row[column] for column in _SESSION_LEDGER_COLUMNS})
-            for row in raw_rows
-        )
-        return _SessionLedgerRead("observed", rows=rows)
+            rows = tuple(
+                _SessionLedgerRow(**{column: row[column] for column in _SESSION_LEDGER_COLUMNS})
+                for row in raw_rows
+            )
+            return _SessionLedgerRead("observed", rows=rows)
     except sqlite3.Error as exc:
         _log.warning("spend_guard.session_state: session ledger read failed: %s", exc)
         return _SessionLedgerRead(
@@ -322,9 +425,6 @@ def _read_completed_session_rows(
             "error",
             reason=f"unexpected monitor ledger failure: {type(exc).__name__}: {exc}",
         )
-    finally:
-        if conn is not None:
-            conn.close()
 
 
 __all__ = [
