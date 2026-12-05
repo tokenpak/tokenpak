@@ -79,7 +79,7 @@ def _catalog_meta(meta: object, source: object) -> tuple[str, Optional[str]]:
 
 def _parse_models(
     models_raw: object, source: object
-) -> tuple[dict[str, "ModelPricing"], dict[str, str], set[str], set[str]]:
+) -> tuple[dict[str, "ModelPricing"], dict[str, str], set[str], set[str], dict[str, None]]:
     """Parse the catalog ``models`` object into pricing records and aliases.
 
     A row that is not an object is skipped, and only non-empty string entries
@@ -90,11 +90,11 @@ def _parse_models(
     registry, a later row takes an alias from an earlier one, also when the
     later row is skipped.
 
-    Returns the pricing records, the aliases of readable rows, and the ids and
-    the aliases of skipped rows. Lookups give those ids and aliases no price,
-    not a neighbour's. They match the ids and aliases of readable rows first,
-    so a name that a readable row also holds keeps that row's price (see
-    :meth:`PricingCatalog._resolve_model`).
+    Returns the pricing records, the aliases of readable rows, the ids and the
+    aliases of skipped rows, and every row id in catalog order. Lookups give
+    the ids and aliases of skipped rows no price, not a neighbour's. They match
+    the ids and aliases of readable rows first, so a name that a readable row
+    also holds keeps that row's price (see :meth:`PricingCatalog._resolve_model`).
     """
     if not isinstance(models_raw, dict):
         raise ValueError(f"Pricing catalog at {source}: 'models' is not an object.")
@@ -114,8 +114,9 @@ def _parse_models(
         ):
             logger.warning("Model %s: invalid rate", model_id)
             skipped.add(model_id)
-            # Its aliases name the same model, so they get no price either,
-            # unless a readable row also holds them.
+            # Its aliases name the same model, so they get no price either.
+            # As above, it takes a shared alias from an earlier row, and a later
+            # readable row takes it back.
             for alias in _catalog_aliases(entry.get("aliases", [])) or ():
                 aliases.pop(alias, None)
                 skipped_aliases.add(alias)
@@ -130,7 +131,7 @@ def _parse_models(
             logger.warning("Model %s: invalid alias", model_id)
         for alias in row_aliases:
             aliases[alias] = model_id
-    return models, aliases, skipped, skipped_aliases
+    return models, aliases, skipped, skipped_aliases, dict.fromkeys(models_raw)
 
 
 class ModelPricing:
@@ -241,6 +242,8 @@ class PricingCatalog:
         # holds them (see :func:`_parse_models`).
         self._skipped: set[str] = set()
         self._skipped_aliases: set[str] = set()
+        # Every row id of the catalog file in its order, readable or skipped.
+        self._row_ids: dict[str, None] = {}
 
     # ------------------------------------------------------------------
     # Constructors
@@ -272,11 +275,7 @@ class PricingCatalog:
             raise ValueError(f"Pricing catalog at {catalog_path} is missing a 'models' key.")
 
         version, updated = _catalog_meta(raw.get("_meta", {}), catalog_path)
-
-        models, aliases, skipped, skipped_aliases = _parse_models(raw["models"], catalog_path)
-
-        catalog = cls(version=version, models=models, updated=updated, aliases=aliases)
-        catalog._skipped, catalog._skipped_aliases = skipped, skipped_aliases
+        catalog = cls._from_rows(version, updated, raw["models"], catalog_path)
         catalog.check_staleness()
         return catalog
 
@@ -286,9 +285,17 @@ class PricingCatalog:
         if not isinstance(data, dict):
             raise ValueError("Pricing catalog data is not an object.")
         version, updated = _catalog_meta(data.get("_meta", {}), "<dict>")
-        models, aliases, skipped, skipped_aliases = _parse_models(data.get("models", {}), "<dict>")
+        return cls._from_rows(version, updated, data.get("models", {}), "<dict>")
+
+    @classmethod
+    def _from_rows(
+        cls, version: str, updated: Optional[str], models_raw: object, source: object
+    ) -> "PricingCatalog":
+        """Build a catalog from its ``models`` object (see :func:`_parse_models`)."""
+        models, aliases, skipped, skipped_aliases, row_ids = _parse_models(models_raw, source)
         catalog = cls(version=version, models=models, updated=updated, aliases=aliases)
         catalog._skipped, catalog._skipped_aliases = skipped, skipped_aliases
+        catalog._row_ids = row_ids
         return catalog
 
     def check_staleness(self) -> None:
@@ -337,12 +344,12 @@ class PricingCatalog:
         2. Strip date suffix (e.g. ``-20250514``) and retry
         3. Longest prefix match from catalog keys
 
-        Aliases match in steps 1 and 2 only; step 3 compares catalog ids. In
-        steps 1 and 2 the id of a readable row comes first, then its alias,
-        then the id or alias of a row that could not be read (see
-        :func:`_parse_models`). When the match that decides is such a row (its
-        id in any step, or its alias in steps 1 and 2), the model has no price,
-        not a neighbour's.
+        Aliases match in steps 1 and 2 only; step 3 compares catalog ids, and
+        of the longest matches the first in catalog order wins. In steps 1 and
+        2 the id of a readable row comes first, then its alias, then the id or
+        alias of a row that could not be read (see :func:`_parse_models`). When
+        the match that decides is such a row (its id in any step, or its alias
+        in steps 1 and 2), the model has no price, not a neighbour's.
 
         Parameters
         ----------
@@ -377,10 +384,12 @@ class PricingCatalog:
         # 3. Longest prefix match
         # Try models where either model starts with catalog key
         # or catalog key starts with model's base prefix. Only ids take part,
-        # also the ids of skipped rows; aliases never do.
+        # readable or skipped, in catalog order so that the first of the longest
+        # matches wins as on base; aliases never do.
         matches: list[str] = []
         model_parts = model.split("-")
-        for key in (*self.models, *self._skipped):
+        added = (key for key in self.models if key not in self._row_ids)
+        for key in (*self._row_ids, *added):
             # catalog key is prefix of model
             if model.startswith(key):
                 matches.append(key)
