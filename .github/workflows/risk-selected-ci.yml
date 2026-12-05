@@ -658,13 +658,36 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for workflow in .github/workflows/*.yml; do
-            name="$(basename "$workflow")"
-            expected="$(awk -v key="$name" '$1 == key ":" {print $2}' .github/gate-inventory.yml)"
-            actual="$(sha256sum "$workflow" | awk '{print $1}')"
-            test -n "$expected"
-            test "$expected" = "$actual"
+          shopt -s nullglob dotglob
+          inventory=.github/gate-inventory
+          if [[ ! -d .github/workflows ]]; then
+            echo "::error::Workflow directory .github/workflows is missing."
+            exit 1
+          fi
+          workflows=(.github/workflows/*.{yml,yaml})
+          for workflow in "${workflows[@]}"; do
+            entry="$inventory/${workflow##*/}.sha256"
+            if [[ ! -f "$entry" || -L "$entry" ]]; then
+              echo "::error::Missing inventory entry $entry for $workflow."
+              exit 1
+            fi
+            actual="$(sha256sum < "$workflow")"
+            if ! cmp -s "$entry" <(printf '%s  %s\n' "${actual%% *}" "$workflow"); then
+              echo "::error::Hash mismatch or invalid entry in $entry for $workflow."
+              exit 1
+            fi
           done
+          for entry in "$inventory"/*.{yml,yaml}.sha256; do
+            workflow=".github/workflows/${entry##*/}"
+            if [[ ! -f "${workflow%.sha256}" ]]; then
+              echo "::error::Inventory entry $entry has no workflow."
+              exit 1
+            fi
+          done
+          if (( ${#workflows[@]} == 0 )); then
+            echo "::error::No .yml or .yaml workflows found in .github/workflows."
+            exit 1
+          fi
       - name: Run workflow and release guard tests
         run: |
           python -m pytest tests/release_gate/ tests/release_check/ tests/ci/ \
