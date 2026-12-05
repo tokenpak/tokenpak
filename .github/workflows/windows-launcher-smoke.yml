@@ -34,14 +34,25 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Build wheel from checked-out commit
         run: |
-          python -m pip install build==1.6.0 setuptools==84.2.1
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $venv = Join-Path $env:RUNNER_TEMP 'launcher build venv'
+          python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = Join-Path $venv 'Scripts/python.exe'
+          & $python --version | Out-File dist/python-version.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip install --report dist/build-install.json build==1.6.0 setuptools==84.2.1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip freeze --all | Out-File dist/build-packages.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:SOURCE_DATE_EPOCH = git log -1 --format=%ct HEAD
-          python -m build --wheel --no-isolation
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m build --wheel --no-isolation
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git rev-parse HEAD | Out-File dist/source-sha.txt
-          Get-FileHash dist/*.whl -Algorithm SHA256 | Format-List | Out-File dist/wheel-sha256.txt
-      - name: Install wheel into disposable environment
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install wheel and smoke-test dependencies into disposable environment
+        id: smoke_setup
         run: |
           $venv = Join-Path $env:RUNNER_TEMP 'launcher smoke venv'
           python -m venv $venv
@@ -49,11 +60,19 @@ jobs:
           $python = Join-Path $venv 'Scripts/python.exe'
           $wheels = @(Get-ChildItem dist/*.whl)
           if ($wheels.Count -ne 1) { throw 'Expected exactly one built wheel' }
-          & $python -m pip install $wheels[0].FullName
+          Get-FileHash -LiteralPath $wheels[0].FullName -Algorithm SHA256 |
+            Format-List | Out-File dist/wheel-sha256.txt
+          & $python -m pip install --report dist/runtime-install.json $wheels[0].FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $python -m pip check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python -m pip freeze | Out-File dist/installed-packages.txt
+          & $python -m pip freeze --all | Out-File dist/installed-packages.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip install --report dist/smoke-install.json pytest==8.3.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip freeze --all | Out-File dist/smoke-packages.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise native launchers outside the source checkout
         run: |
@@ -66,16 +85,16 @@ jobs:
           & $python -I -X utf8 test_windows_packaged_launchers.py 2>&1 | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify unknown-command help exits nonzero
+        if: ${{ !cancelled() && steps.smoke_setup.outcome == 'success' }}
         run: |
           $smoke = Join-Path $env:RUNNER_TEMP 'packaged launcher smoke'
           $python = Join-Path $env:RUNNER_TEMP 'launcher smoke venv/Scripts/python.exe'
-          & $python -m pip install pytest==8.3.5
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item tests/cli/test_cli_surface_trust.py $smoke
           Set-Location $smoke
           & $python -I -X utf8 -m pytest -q test_cli_surface_trust.py::test_unknown_command_help_flag_exits_nonzero
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run Spend Guard reservation-store tests
+        if: ${{ !cancelled() && steps.smoke_setup.outcome == 'success' }}
         run: |
           $python = Join-Path $env:RUNNER_TEMP 'launcher smoke venv/Scripts/python.exe'
           & $python -X utf8 -m pytest -q -rs tests/proxy/spend_guard/test_durable_reservations.py
