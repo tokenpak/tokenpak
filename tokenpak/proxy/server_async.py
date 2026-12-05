@@ -944,7 +944,8 @@ def _record_telemetry(
 
 
 async def handle_health(request: Request) -> JSONResponse:
-    return JSONResponse(_ps().health())
+    health = _ps().health()
+    return JSONResponse(health, status_code=503 if health["status"] == "unhealthy" else 200)
 
 
 async def handle_stats(request: Request) -> JSONResponse:

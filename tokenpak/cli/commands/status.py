@@ -23,6 +23,7 @@ import random
 import sqlite3
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from types import ModuleType
@@ -168,13 +169,22 @@ def _proxy_port(proxy_base: str) -> int:
 
 
 def _fetch(url: str, timeout: int = 5) -> Optional[Dict[str, Any]]:
-    """Fetch JSON from a URL. Returns None on failure."""
+    """Fetch JSON, retaining an unhealthy health responder as reachable."""
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
             payload = json.loads(r.read())
             if isinstance(payload, dict):
                 return payload
             return None
+    except urllib.error.HTTPError as error:
+        from urllib.parse import urlsplit
+
+        from tokenpak.core.runtime.lifecycle import _unhealthy_payload
+
+        if error.code == 503 and urlsplit(url).path == "/health":
+            return _unhealthy_payload(error)
+        error.close()
+        return None
     except Exception:
         return None
 
@@ -1175,6 +1185,8 @@ def _print_runtime_and_routing(
         row("Proxy", "unresponsive", f"PID {snap.pid} is alive but not answering")
     else:
         row("Proxy", "not running", f"nothing listening on {port}")
+    if snap.health_ok and snap.health_payload.get("status") == "unhealthy":
+        row("Health", "degraded", "proxy is responding but unhealthy")
     # "found" meant "a file is at that path", which reported a config with a
     # YAML syntax error as healthy — the one state where the user most needs
     # to be told something is wrong.
@@ -1850,6 +1862,8 @@ def run_full(
     minimal: bool = False,
 ) -> None:
     """Print legacy proxy status to stdout (original output, backward compat)."""
+    import math
+
     SEP_LEGACY = "────────────────────────────────────"
 
     # --- Fetch health ---
@@ -1878,10 +1892,24 @@ def run_full(
     is_degraded_value = health.get("is_degraded")
     is_degraded = is_degraded_value if isinstance(is_degraded_value, bool) else None
     health_status = health.get("status")
-    status_known = health_status in {"ok", "degraded", "shutting_down"}
+    status_known = isinstance(health_status, str) and health_status in {
+        "ok",
+        "degraded",
+        "shutting_down",
+        "unhealthy",
+    }
     uptime_value = health.get("uptime_seconds")
-    if isinstance(uptime_value, (int, float)) and not isinstance(uptime_value, bool):
-        uptime_s = max(0, int(uptime_value))
+
+    def _health_number(value: object) -> bool:
+        # Integers need no float conversion (even very large uptimes are valid).
+        return (
+            type(value) in (int, float)
+            and value >= 0
+            and (not isinstance(value, float) or math.isfinite(value))
+        )
+
+    if _health_number(uptime_value):
+        uptime_s = int(uptime_value)
         uptime_h = uptime_s // 3600
         uptime_m = (uptime_s % 3600) // 60
         uptime_str = f"{uptime_h}h {uptime_m}m" if uptime_h else f"{uptime_m}m"
@@ -1890,7 +1918,18 @@ def run_full(
 
     def _metric(name: str) -> int | float | None:
         value = session.get(name) if session is not None else None
-        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        if not _health_number(value):
+            return None
+        if name in {"total_cost", "session_total_saved", "avg_savings_pct"}:
+            # These reach float formatting. Large counts can be printed as
+            # integers, but unrepresentable prices are not measurements.
+            if value > sys.float_info.max:
+                return None
+            if name == "avg_savings_pct" and value > 100:
+                return None
+        elif isinstance(value, float) and not value.is_integer():
+            return None
+        return value
 
     def _count(value: int | float | None) -> str:
         return f"{int(value):,}" if value is not None else "unknown"
@@ -1906,6 +1945,9 @@ def run_full(
     avg_savings = _metric("avg_savings_pct")
     errors = _metric("errors")
     compression_avg = health.get("compression_ratio_avg")
+    # Canonical health reports saved/input_tokens, a fraction in [0, 1].
+    if not _health_number(compression_avg) or compression_avg > 1:
+        compression_avg = None
 
     if minimal:
         if is_degraded is True:
@@ -1925,19 +1967,42 @@ def run_full(
     print("\nTOKENPAK  |  Status (Full)")
     print(SEP_LEGACY)
 
-    proxy_label = "✅  Proxy running" if status_known else "⚠️  Proxy health"
+    proxy_label = (
+        "⚠️  Proxy running (degraded)"
+        if health_status == "unhealthy"
+        else "✅  Proxy running"
+        if status_known
+        else "⚠️  Proxy health"
+    )
     proxy_state = str(health_status) if status_known else "unknown"
     print(f"{proxy_label:<28}port {proxy_base.split(':')[-1]} — {proxy_state}")
     print(f"{'✅  Uptime':<28}{uptime_str}")
-    if errors == 0 and status_known:
+    if health_status == "unhealthy":
+        print(f"{'⚠️  Health':<28}unhealthy (proxy is responding)")
+    elif errors == 0 and status_known:
         print(f"{'✅  Health':<28}OK (0 errors)")
     elif errors is not None:
         print(f"{'⚠️  Health':<28}{_count(errors)} errors")
     else:
         print(f"{'⚠️  Health':<28}error count unknown")
 
-    agent_concurrency = health.get("agent_concurrency") or {}
-    if agent_concurrency.get("enabled"):
+    agent_concurrency = health.get("agent_concurrency")
+
+    def _concurrency_known(value: object) -> bool:
+        if not isinstance(value, dict) or value.get("enabled") is not True:
+            return False
+        for name in ("effective_cap", "max_parallel_subagents"):
+            if type(value.get(name)) is not int or value[name] < 1:
+                return False
+        # Older snapshots omitted counters and the serial flag. Keep those
+        # defaults, but never treat an explicitly malformed value as a count.
+        for name in ("in_flight", "queued", "rejected_queue_full", "rejected_wait_timeout"):
+            count = value.get(name, 0)
+            if type(count) is not int or count < 0:
+                return False
+        return isinstance(value.get("degraded_serial", False), bool)
+
+    if _concurrency_known(agent_concurrency):
         cap = agent_concurrency.get("effective_cap")
         configured = agent_concurrency.get("max_parallel_subagents")
         cap_label = (
@@ -1957,11 +2022,40 @@ def run_full(
 
     # Calculate and display savings summary
     pricing_inputs = (tokens_raw, tokens_saved, _metric("cache_read_tokens"))
-    savings_data = (
-        _estimate_session_savings(session)
-        if session is not None and all(value is not None for value in pricing_inputs)
-        else None
-    )
+
+    def _display_text(value: object, default: str = "") -> str:
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                pass
+            else:
+                return value
+        return default
+
+    savings_data = None
+    if session is not None and all(value is not None for value in pricing_inputs):
+        # Do not forward arbitrary model objects or unknown session fields to
+        # the pricing helper. Preserve its default for absent/unknown models.
+        pricing_session: dict[str, Any] = dict(
+            zip(("tokens_raw", "tokens_saved", "cache_read_tokens"), pricing_inputs)
+        )
+        pricing_session["model"] = _display_text(session.get("model"))
+        try:
+            savings_data = _estimate_session_savings(pricing_session)
+        except (ArithmeticError, ValueError):
+            # Valid integer counts can exceed float arithmetic's range.
+            # Keep the existing unpriced summary in that case.
+            pass
+        if savings_data is not None:
+            for name in ("cache_hit_rate", "total_cost_saved"):
+                value = savings_data.get(name)
+                if (
+                    type(value) not in (int, float)
+                    or not -sys.float_info.max <= value <= sys.float_info.max
+                ):
+                    savings_data = None
+                    break
     if savings_data is not None:
         print("💰  Session Savings")
         print(f"    Requests:      {_count(requests)}")
@@ -2002,28 +2096,37 @@ def run_full(
         print()
 
     # --- Degradation block ---
-    if is_degraded is True or deg.get("recent_events"):
+    recent_value = deg.get("recent_events")
+    recent = (
+        [event for event in recent_value[:5] if isinstance(event, dict)]
+        if isinstance(recent_value, list)
+        else []
+    )
+    if is_degraded is True or recent:
         print()
         print(SEP_LEGACY)
         deg.get("status", "unknown")
-        deg_msg = deg.get("message", "")
+        deg_msg = _display_text(deg.get("message"))
         print(f"{'Degradation:':<28}{deg_msg}")
 
-        comp_fail = deg.get("lifetime_compression_failures", 0)
-        fo = deg.get("lifetime_provider_failovers", 0)
+        def _degradation_count(name: str) -> int:
+            value = deg.get(name)
+            return value if type(value) is int and value >= 0 else 0
+
+        comp_fail = _degradation_count("lifetime_compression_failures")
+        fo = _degradation_count("lifetime_provider_failovers")
         if comp_fail or fo:
             print(f"{'Compression failures:':<28}{comp_fail}")
             print(f"{'Provider failovers:':<28}{fo}")
 
-        recent = deg.get("recent_events", [])
         if recent:
             print()
             print("Recent degradation events:")
             for ev in recent[:5]:
-                ts = ev.get("timestamp", "")[:19].replace("T", " ")
-                etype = ev.get("event_type", "?")
-                detail = ev.get("detail", "")
-                recovered = "✅" if ev.get("recovered") else "❌"
+                ts = _display_text(ev.get("timestamp"))[:19].replace("T", " ")
+                etype = _display_text(ev.get("event_type"), "?")
+                detail = _display_text(ev.get("detail"))
+                recovered = "✅" if ev.get("recovered") is True else "❌"
                 print(f"  {recovered} [{ts}] {etype}: {detail[:70]}")
 
     _print_session_economics_block(proxy_base)
