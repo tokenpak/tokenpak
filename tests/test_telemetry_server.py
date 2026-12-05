@@ -209,6 +209,43 @@ class TestIngestEndpoint:
         )
         assert r.status_code == 422
 
+    @pytest.mark.parametrize(
+        ("body", "location"),
+        [
+            (b'{"events":NaN}', ["body", "events"]),
+            (b'{"events":Infinity}', ["body", "events"]),
+            (b'{"events":-Infinity}', ["body", "events"]),
+            (b'{"events":[1e999]}', ["body", "events", 0]),
+            (rb'{"events":"\ud800"}', ["body", "events"]),
+            (rb'{"events":{"\udfff":0}}', ["body", "events"]),
+            (rb'{"events":[{"usage":[NaN,"\ud800"]}]}', ["body", "events", 0, "usage"]),
+        ],
+    )
+    def test_ingest_renders_validation_error_without_unrenderable_input(self, body, location):
+        response = _make_client().post(
+            "/v1/telemetry/ingest", content=body, headers={"Content-Type": "application/json"}
+        )
+        assert response.status_code == 422, response.text
+        (error,) = response.json()["detail"]
+        assert error["loc"] == location
+        assert error["type"]
+        assert error["msg"]
+        assert "input" not in error
+
+    def test_ingest_preserves_renderable_validation_error(self):
+        response = _make_client().post("/v1/telemetry/ingest", json={"events": {}})
+        assert response.status_code == 422
+        assert response.json() == {
+            "detail": [
+                {
+                    "type": "list_type",
+                    "loc": ["body", "events"],
+                    "msg": "Input should be a valid list",
+                    "input": {},
+                }
+            ]
+        }
+
     def test_ingest_minimal_event(self):
         """Events can be minimal — all fields optional except structure."""
         client = _make_client()
