@@ -41,8 +41,10 @@ def main():
     if uvx := shutil.which("uvx"):
         command = [uvx, "--from", pin, "ruff"]
         if subprocess.run([*command, "--version"], cwd=ROOT).returncode == 0:
+            print("Ruff runner: uvx", flush=True)
             return run_checks(command)
 
+    print("Ruff runner: venv", flush=True)
     with tempfile.TemporaryDirectory(prefix="tokenpak-ruff-") as directory:
         subprocess.run([sys.executable, "-m", "venv", directory], check=True, cwd=ROOT)
         bin_dir = Path(directory) / ("Scripts" if os.name == "nt" else "bin")
