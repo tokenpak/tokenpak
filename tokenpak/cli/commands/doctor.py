@@ -30,6 +30,8 @@ from os import PathLike
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
+from tokenpak.cli.cli_doctor import _vault_index_block_count
+
 from ._loopback_url import same_endpoint
 
 
@@ -1308,38 +1310,34 @@ def run_doctor(
     # Vault state is not part of canonical /health. Read the durable index
     # directly so absent telemetry cannot become a false zero or disabled state.
     index_path = tokenpak_dir / "index.json"
-    if index_path.exists():
-        try:
-            data = json.loads(index_path.read_text())
-            block_count = len(data.get("blocks", []))
-            age_hours = (time.time() - os.path.getmtime(index_path)) / 3600
-            if block_count > 0:
-                status = "warn" if age_hours > 24 else "pass"
-                age_note = (
-                    f"stale ({age_hours:.1f}h)" if age_hours > 24 else f"{age_hours:.1f}h old"
-                )
-                _record(
-                    "vault_index",
-                    status,
-                    f"Vault index         {index_path} — {block_count:,} blocks, {age_note}",
-                )
-            else:
-                _record(
-                    "vault_index",
-                    "warn",
-                    f"Vault index         {index_path} — 0 blocks (run: tokenpak index)",
-                )
-        except json.JSONDecodeError:
+    try:
+        block_count = _vault_index_block_count(index_path)
+        if block_count is None:
             _record(
                 "vault_index",
-                "fail",
-                f"Vault index         {index_path} — invalid JSON",
+                "warn",
+                "Vault index         not found (run: tokenpak index <path>)",
             )
-    else:
+        elif block_count > 0:
+            age_hours = (time.time() - os.path.getmtime(index_path)) / 3600
+            status = "warn" if age_hours > 24 else "pass"
+            age_note = f"stale ({age_hours:.1f}h)" if age_hours > 24 else f"{age_hours:.1f}h old"
+            _record(
+                "vault_index",
+                status,
+                f"Vault index         {index_path} — {block_count:,} blocks, {age_note}",
+            )
+        else:
+            _record(
+                "vault_index",
+                "warn",
+                f"Vault index         {index_path} — 0 blocks (run: tokenpak index)",
+            )
+    except (OSError, ValueError):
         _record(
             "vault_index",
-            "warn",
-            "Vault index         not found (run: tokenpak index <path>)",
+            "fail",
+            f"Vault index         {index_path} — invalid JSON",
         )
 
     # === Check 7b: Registered vault paths staleness ============================
