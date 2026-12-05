@@ -1329,7 +1329,7 @@ def run_doctor(
                     "warn",
                     f"Vault index         {index_path} — 0 blocks (run: tokenpak index)",
                 )
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             _record(
                 "vault_index",
                 "fail",

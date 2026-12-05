@@ -17,6 +17,8 @@ Covers Component 3 of `2026-04-28-tokenpak-vault-directory-scheduling`:
 from __future__ import annotations
 
 import json
+import os
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -319,6 +321,51 @@ def test_summarize_counts_each_status(tmp_path):
 # ---------------------------------------------------------------------------
 # Doctor CLI integration (end-to-end through run_doctor JSON output)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("contents", "status", "message"),
+    [
+        pytest.param(
+            '{"blocks":{},"extra":'
+            + "[" * (sys.getrecursionlimit() + 100)
+            + "0"
+            + "]" * (sys.getrecursionlimit() + 100)
+            + "}",
+            "fail",
+            "invalid JSON",
+            id="deeply-nested",
+        ),
+        pytest.param("", "fail", "invalid JSON", id="empty-file"),
+        pytest.param("\ufeff", "fail", "invalid JSON", id="bom-only"),
+        pytest.param('{"blocks":{}}', "warn", "0 blocks", id="empty-index"),
+        pytest.param('{"blocks":[]}', "warn", "0 blocks", id="legacy-empty-index"),
+        pytest.param('{"blocks":{"sample":{}}}', "pass", "1 blocks", id="fresh-index"),
+        pytest.param('{"blocks":{"sample":{}}}', "warn", "stale (25.", id="stale-index"),
+        pytest.param(None, "warn", "not found", id="missing-index"),
+    ],
+)
+def test_run_doctor_json_reports_vault_index(
+    tmp_path, monkeypatch, capsys, contents, status, message
+):
+    from tokenpak.cli.commands import doctor as doctor_mod
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    index_path = tmp_path / "index.json"
+    if contents is not None:
+        index_path.write_text(contents, encoding="utf-8")
+    if message.startswith("stale"):
+        timestamp = datetime.now(timezone.utc).timestamp() - 25 * HOUR
+        os.utime(index_path, (timestamp, timestamp))
+
+    doctor_mod.run_doctor(output_json=True)
+    captured = capsys.readouterr().out
+    last_brace = captured.rfind("\n{")
+    payload = json.loads(captured[last_brace + 1 :] if last_brace != -1 else captured)
+    checks = [check for check in payload["checks"] if check["check"] == "vault_index"]
+    assert len(checks) == 1
+    assert checks[0]["status"] == status
+    assert message in checks[0]["message"]
 
 
 def test_run_doctor_json_includes_vds03_warning_for_stale_path(tmp_path, monkeypatch, capsys):
