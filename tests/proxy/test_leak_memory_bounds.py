@@ -492,7 +492,16 @@ NON_OBJECT_BODIES = {
     "negative-infinity": b"-Infinity",
     "array-too-deep": b"[" * 100_000 + b"]" * 100_000,
 }
-# Bodies the detector cannot read at all.
+
+
+def _with_code_unit(unit: bytes, encoding: str) -> bytes:
+    """``{"system": "<unit>"}`` in ``encoding``, with ``unit`` as raw bytes."""
+    return '{"system": "'.encode(encoding) + unit + '"}'.encode(encoding)
+
+
+# Bodies the detector cannot read at all. Lone surrogates encoded in each
+# encoding json.loads detects are unreadable: json.loads would accept them,
+# the detector decodes strictly (cache_invalidator module docstring).
 UNREADABLE_BODIES = {
     "not-json": b"not json",
     "whitespace": b"   ",
@@ -501,9 +510,12 @@ UNREADABLE_BODIES = {
     "invalid-utf8": b'{"system": "\xff"}',
     "encoded-surrogate": b'{"system": "\xed\xa0\x80"}',
     "encoded-surrogate-pair": b'{"system": "\xed\xa0\xbd\xed\xb8\x80"}',
-    "utf-16": '{"system": "a"}'.encode("utf-16"),
-    "utf-16-le": '{"system": "a"}'.encode("utf-16-le"),
-    "utf-32": '{"system": "a"}'.encode("utf-32"),
+    "utf-16-lone-surrogate": b"\xff\xfe" + _with_code_unit(b"\x00\xd8", "utf-16-le"),
+    "utf-16-le-lone-surrogate": _with_code_unit(b"\x00\xdc", "utf-16-le"),
+    "utf-16-be-lone-surrogate": _with_code_unit(b"\xd8\x00", "utf-16-be"),
+    "utf-16-odd-length": '{"system": "a"}'.encode("utf-16-le") + b"\x00",
+    "utf-32-surrogate": b"\xff\xfe\x00\x00" + _with_code_unit(b"\x00\xd8\x00\x00", "utf-32-le"),
+    "utf-32-be-surrogate": _with_code_unit(b"\x00\x00\xd8\x00", "utf-32-be"),
     "integer-over-digit-limit": b"1" * 5000,
     "object-integer-over-digit-limit": b'{"system": ' + b"1" * 5000 + b"}",
     "object-too-deep": b'{"system": ' + b"[" * 100_000 + b"]" * 100_000 + b"}",
@@ -559,13 +571,80 @@ def test_utf8_byte_order_mark_is_ignored() -> None:
     assert _body_signature(bytearray(FIRST)) == _body_signature(FIRST.decode()) is not None
 
 
+# Each encoding that json.loads detects from the first bytes of a body, as the
+# request hook reads it. utf-8-sig is UTF-8 after a byte order mark.
+DETECTED_ENCODINGS = [
+    "utf-8-sig",
+    "utf-16",
+    "utf-16-le",
+    "utf-16-be",
+    "utf-32",
+    "utf-32-le",
+    "utf-32-be",
+]
+# A request outside ASCII and the Basic Multilingual Plane, so UTF-16 needs a
+# surrogate pair for it.
+NON_ASCII = _request(system="caf\u00e9 \U0001d11e")
+
+
+@pytest.mark.parametrize("encoding", DETECTED_ENCODINGS)
+def test_each_detected_encoding_is_read_like_utf8(encoding: str) -> None:
+    from tokenpak.proxy.cache_invalidator import _body_signature, _detect_cache_invalidators
+
+    for body in (FIRST, CHANGED, NON_ASCII):
+        encoded = body.decode().encode(encoding)
+        assert _body_signature(encoded) == _body_signature(body) is not None
+    assert _detect_cache_invalidators(FIRST, CHANGED.decode().encode(encoding)) == (
+        _detect_cache_invalidators(FIRST, CHANGED)
+    )
+    assert _detect_cache_invalidators(NON_ASCII.decode().encode(encoding), NON_ASCII) == []
+
+
 @pytest.mark.parametrize("wrap", [bytearray, memoryview])
-def test_other_byte_buffers_are_read_as_strictly_as_bytes(wrap: type) -> None:
+def test_other_byte_buffers_are_read_like_bytes(wrap: type) -> None:
     from tokenpak.proxy.cache_invalidator import _body_signature
 
     assert _body_signature(wrap(FIRST)) == _body_signature(FIRST) is not None
-    assert _body_signature(wrap('{"system": "a"}'.encode("utf-16"))) is None
-    assert _body_signature(wrap(b'{"system": "\xed\xa0\x80"}')) is None
+    for encoding in DETECTED_ENCODINGS:
+        encoded = NON_ASCII.decode().encode(encoding)
+        assert _body_signature(wrap(encoded)) == _body_signature(NON_ASCII) is not None
+    for body in UNREADABLE_BODIES.values():
+        assert _body_signature(wrap(body)) is None
+
+
+def test_released_memoryview_has_no_signature() -> None:
+    from tokenpak.proxy.cache_invalidator import _body_signature
+
+    view = memoryview(FIRST)
+    view.release()
+    assert _body_signature(view) is None
+
+
+UNSUPPORTED_BODIES = {
+    "none": None,
+    "true": True,
+    "zero": 0,
+    "int": 123,
+    "float": 1.5,
+    "list-of-ints": [123, 125],
+    "tuple-of-ints": (123, 125),
+    "dict": {"system": "a"},
+    "object": object(),
+}
+
+
+@pytest.mark.parametrize("body", list(UNSUPPORTED_BODIES.values()), ids=list(UNSUPPORTED_BODIES))
+def test_body_of_an_unsupported_type_is_refused(body: object) -> None:
+    """Only a str or a bytes-like body is read; ``bytes()`` would turn ints into bytes.
+
+    ``json.loads`` raises TypeError for these types, and so does the detector.
+    """
+    from tokenpak.proxy.cache_invalidator import _body_signature, _detect_cache_invalidators
+
+    with pytest.raises(TypeError):
+        _body_signature(body)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        _detect_cache_invalidators(FIRST, body)  # type: ignore[arg-type]
 
 
 def test_changed_request_differs_in_every_compared_field() -> None:
@@ -633,6 +712,39 @@ def test_proxy_session_routes_compare_across_a_non_object_request(
         for body in (first, b"[1, 2]", b"null", changed):
             assert _post_messages(port, body, headers) == 200
     assert _events(tmp_path / "monitor.db") == _expected_events(session, first, changed)
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-be", "utf-32"])
+@pytest.mark.parametrize(
+    "session_header",
+    ["X-TokenPak-Session", "X-Claude-Code-Session-Id"],
+    ids=["tokenpak", "claude-code"],
+)
+def test_proxy_compares_a_request_sent_in_utf16_or_utf32(
+    tmp_path, monkeypatch, stub_upstream, session_header: str, encoding: str
+) -> None:
+    """A changed request in another encoding json.loads detects is logged.
+
+    On a route other than Claude Code's, the request hook re-encodes the body
+    and the provider gets the changed request as UTF-8 JSON, so not logging it
+    would be a false negative. The Claude Code route forwards the bytes
+    unchanged, and a change logged there is at most a false positive.
+    """
+    headers = {session_header: "encoded"}
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        assert _post_messages(port, FIRST, headers) == 200
+        assert _post_messages(port, CHANGED.decode().encode(encoding), headers) == 200
+        forwarded = stub_upstream.last_request_body
+        assert _post_messages(port, FIRST, headers) == 200
+    if session_header == "X-TokenPak-Session":
+        # The hook adds cache markers, so compare what the request changed.
+        sent = json.loads(forwarded.decode("utf-8"))
+        assert [tool["name"] for tool in sent["tools"]] == ["read", "write"]
+        assert sent["tool_choice"] == {"type": "any"}
+    assert _events(tmp_path / "monitor.db") == (
+        _expected_events("encoded", FIRST, CHANGED) + _expected_events("encoded", CHANGED, FIRST)
+    )
 
 
 # A missing field means what its default means in the request: no tools, no

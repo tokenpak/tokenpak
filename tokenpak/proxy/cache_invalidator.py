@@ -41,21 +41,31 @@ rows are written. A single signature larger than the budget is not kept
 either: its session then has no signature, and the session's next request is
 not compared.
 
-A request body that is not a JSON object (an array, a string, a number,
-``true``, ``false`` or ``null``), or that the detector cannot read as UTF-8
-JSON (not JSON, bytes that are not valid UTF-8 such as UTF-16 text or
-encoded surrogates, nesting deeper than the JSON parser allows, or an
-integer over the digit limit), has no signature. A UTF-8 byte order mark is
-ignored, as ``json.loads`` ignores it. A body without a signature leaves the
-session's last signature in place, so the next request is compared with the
-last request that had one, and it still counts as the session's most recent
-use for eviction. A non-object body has none of the compared fields, and
-JSON exchanged between systems is UTF-8 (RFC 8259), so neither is a request
-a provider can serve or one that changed the prompt cache; clearing the
-signature instead would hide a change made by the next request. For an
+Request body bytes are decoded in the encoding that ``json.loads`` detects
+from their first bytes (UTF-8, UTF-16 or UTF-32, a byte order mark ignored),
+as the proxy's request hook reads them before forwarding. On routes other
+than Claude Code's, the hook forwards a UTF-16 or UTF-32 request as UTF-8
+JSON, so such a request is compared like any other. Unlike ``json.loads``,
+the detector decodes strictly: an encoded lone surrogate makes the body
+unreadable. The hook cannot re-encode one, so the proxy forwards those bytes
+unchanged, and they are not valid JSON text for a provider (RFC 8259). A
+request body that is not a JSON object (an array, a string, a number,
+``true``, ``false`` or ``null``), or that the detector cannot read (not JSON,
+bytes that are not valid in the detected encoding, nesting deeper than the
+JSON parser allows, or an integer over the digit limit) has no signature; a
+body that is not a ``str``, ``bytes``, ``bytearray`` or ``memoryview`` raises
+``TypeError``, as ``json.loads`` does, and the proxy skips the detector. A body
+without a signature leaves the session's last signature in place, so the
+next request is compared with the last request that had one, and it still
+counts as the session's most recent use for eviction. A non-object body has
+none of the compared fields, so neither it nor an unreadable body is a
+request a provider can serve or one that changed the prompt cache; clearing
+the signature instead would hide a change made by the next request. For an
 object the detector cannot read, a change it made is logged at the next
-readable request; false positives are acceptable in this log-only phase,
-false negatives are not. An empty body skips the detector.
+readable request, and a change logged for a UTF-16 or UTF-32 body that the
+Claude Code route forwards unchanged is a false positive; false positives
+are acceptable in this log-only phase, false negatives are not. An empty
+body skips the detector.
 """
 
 from __future__ import annotations
@@ -239,19 +249,31 @@ def _canonical_json_bytes(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogatepass")
 
 
-def _body_signature(body: Union[bytes, str]) -> Optional[_BodySignature]:
+def _body_signature(
+    body: Union[bytes, bytearray, memoryview, str],
+) -> Optional[_BodySignature]:
     """Parse a request body once into the fields the detector compares.
 
-    Returns None when the body is not a JSON object or cannot be read as
-    UTF-8 JSON, including JSON nested too deeply to parse.
+    Bytes are decoded strictly in the encoding ``json.loads`` detects. Returns
+    None when the body is not a JSON object or cannot be read, including JSON
+    nested too deeply to parse (module docstring). Raises TypeError, as
+    ``json.loads`` does, for a body that is not a str or bytes-like.
     """
+    if not isinstance(body, (str, bytes, bytearray, memoryview)):
+        # bytes() would turn an int or a list of ints into a body.
+        raise TypeError(f"request body must be str or bytes-like, not {type(body).__name__}")
     try:
-        # json.loads(bytes) would also accept UTF-16, UTF-32 and surrogates
-        # encoded as UTF-8; a provider reads UTF-8 JSON, so decode strictly.
-        text = body if isinstance(body, str) else bytes(body).decode("utf-8-sig")
+        if isinstance(body, str):
+            text = body
+        else:
+            raw = bytes(body)
+            # The encoding json.loads(bytes) detects, as the request hook
+            # reads the body, but without its "surrogatepass": the proxy
+            # forwards a body with an encoded lone surrogate unchanged.
+            text = raw.decode(json.detect_encoding(raw))
         parsed = json.loads(text)
     except (ValueError, RecursionError):
-        # ValueError covers invalid UTF-8, invalid JSON and integers over
+        # ValueError covers undecodable bytes, invalid JSON and integers over
         # Python's digit limit.
         return None
     if not isinstance(parsed, dict):
