@@ -2,7 +2,6 @@
 
 import json
 import os
-import sys
 from decimal import localcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,14 +14,33 @@ from tokenpak import _paths
 from tokenpak.core import config_loader
 
 
-def test_doctor_warns_for_deeply_nested_migration_receipt(homes, capsys):
+@pytest.mark.parametrize("opener,closer", [("[", "]"), ('{"extra":', "}")])
+@pytest.mark.parametrize("inject_decoder_failure", [False, True], ids=["native", "injected"])
+def test_doctor_warns_for_deeply_nested_migration_receipt(
+    homes, capsys, monkeypatch, opener, closer, inject_decoder_failure
+):
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
-    depth = sys.getrecursionlimit() + 1
-    nested = "[" * depth + "0" + "]" * depth
-    _paths.migration_receipt_path().write_text(
-        '{"status":"complete","summary":{},"extra":' + nested + "}", encoding="utf-8"
-    )
+    # Since Python 3.12, the C decoder's limit is independent of
+    # sys.getrecursionlimit(). Check that the native input actually overflows,
+    # and inject the same failure to pin the contract independently of that limit.
+    nested = opener * 10_000 + "0" + closer * 10_000
+    receipt = '{"status":"complete","summary":{},"extra":' + nested + "}"
+    _paths.migration_receipt_path().write_text(receipt, encoding="utf-8")
+    if inject_decoder_failure:
+        loads = json.loads
+
+        def decode(text, **kwargs):
+            if text == receipt:
+                raise RecursionError("receipt exceeds decoder recursion limit")
+            return loads(text, **kwargs)
+
+        monkeypatch.setattr(json, "loads", decode)
+
+    for preserve_decimal_text in (False, True):
+        with pytest.raises(RecursionError):
+            json.loads(receipt, parse_float=str if preserve_decimal_text else None)
+        assert _paths.read_migration_receipt(preserve_decimal_text=preserve_decimal_text) is None
 
     row = _boundary_row(capsys)
     assert row["status"] == "warn"
