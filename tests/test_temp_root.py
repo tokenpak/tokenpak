@@ -86,11 +86,20 @@ def test_child_reports_temp_root(tmp_path):
         (locked / "inner").mkdir(parents=True)
         (locked / "inner" / "state.db").write_bytes(b"x")
         (locked / "inner").chmod(0)
+        if action == "link":
+            # A link in a folder that the first removal cannot empty.
+            (locked / "outside-link").symlink_to(
+                os.environ["TOKENPAK_TEST_TEMP_ROOT_OUTSIDE"], target_is_directory=True
+            )
         locked.chmod(0o500)
-    if action == "link":
-        (tmp_path / "outside-link").symlink_to(
-            os.environ["TOKENPAK_TEST_TEMP_ROOT_OUTSIDE"], target_is_directory=True
-        )
+    if action == "chmod-fails":
+        # Two read-only folders; the plugin of the case refuses to open up the first.
+        for name in ("locked-a", "locked-b"):
+            locked = tmp_path / name
+            locked.mkdir()
+            (locked / "state.db").write_bytes(b"x")
+            locked.chmod(0o500)
+        result["locked_b"] = str(tmp_path / "locked-b")
     if action == "fork":
         pid = os.fork()
         if pid == 0:
@@ -216,6 +225,32 @@ def test_cleanup_leaves_folders_outside_the_root(tmp_path, child_pids):
         assert (outside / "inner" / "keep.txt").read_text() == "keep\n"
     finally:
         (outside / "inner").chmod(0o700)
+
+
+REFUSED_CHMOD_PLUGIN = """
+    import os
+
+    _chmod = os.chmod
+
+
+    def chmod(path, mode, *args, **kwargs):
+        if os.path.basename(os.fspath(path)) == "locked-a" and mode == 0o700:
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return _chmod(path, mode, *args, **kwargs)
+
+
+    os.chmod = chmod
+"""
+
+
+@needs_shm
+def test_cleanup_goes_on_after_a_folder_it_cannot_open(tmp_path, child_pids):
+    if os.geteuid() == 0:
+        pytest.skip("root can remove read-only folders without changing them")
+    result = _run_child(tmp_path, child_pids, action="chmod-fails", plugin=REFUSED_CHMOD_PLUGIN)
+    # The folder that stayed read-only is left; everything else is removed.
+    assert (Path(result["tmp_path"]) / "locked-a" / "state.db").is_file()
+    assert not os.path.lexists(result["locked_b"])
 
 
 @needs_shm
