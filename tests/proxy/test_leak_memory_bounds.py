@@ -541,10 +541,15 @@ def test_utf8_byte_order_mark_is_ignored() -> None:
 
     assert _body_signature(b"\xef\xbb\xbf" + FIRST) == _body_signature(FIRST) is not None
     assert _body_signature(bytearray(FIRST)) == _body_signature(FIRST.decode()) is not None
-    # Other byte buffers are read as strictly as bytes.
-    for wrap in (bytearray, memoryview):
-        assert _body_signature(wrap('{"system": "a"}'.encode("utf-16"))) is None
-        assert _body_signature(wrap(b'{"system": "\xed\xa0\x80"}')) is None
+
+
+@pytest.mark.parametrize("wrap", [bytearray, memoryview])
+def test_other_byte_buffers_are_read_as_strictly_as_bytes(wrap: type) -> None:
+    from tokenpak.proxy.cache_invalidator import _body_signature
+
+    assert _body_signature(wrap(FIRST)) == _body_signature(FIRST) is not None
+    assert _body_signature(wrap('{"system": "a"}'.encode("utf-16"))) is None
+    assert _body_signature(wrap(b'{"system": "\xed\xa0\x80"}')) is None
 
 
 def test_changed_request_differs_in_every_compared_field() -> None:
