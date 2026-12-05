@@ -96,6 +96,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 from urllib.parse import parse_qsl, urlparse
 
 import httpx
+from httpx._decoders import SUPPORTED_DECODERS
 
 from tokenpak import __version__ as _tokenpak_version
 from tokenpak import _paths  # scoped-home path resolver (honors TOKENPAK_HOME)
@@ -2678,12 +2679,23 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 self.send_response(resp.status_code)
                                 if _preserve_rate_limit:
                                     for _header, _value in resp.headers.items():
+                                        if _header.lower() == "content-encoding":
+                                            # iter_bytes removes only codings that this
+                                            # HTTPX installation knows how to decode.
+                                            _value = ", ".join(
+                                                coding
+                                                for coding in resp.headers.get_list(
+                                                    "content-encoding", split_commas=True
+                                                )
+                                                if coding.strip().lower() not in SUPPORTED_DECODERS
+                                            )
+                                            if not _value:
+                                                continue
                                         if _header.lower() not in {
                                             "connection",
                                             "keep-alive",
                                             "transfer-encoding",
                                             "content-length",
-                                            "content-encoding",
                                         }:
                                             self.send_header(_header, _value)
                                 else:
@@ -2933,6 +2945,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.send_response(resp.status_code)
                 for h_key, h_val in resp.headers.items():
                     h_lower = h_key.lower()
+                    if h_lower == "content-encoding" and _preserve_rate_limit:
+                        # resp.content has already passed through HTTPX's decoders.
+                        h_val = ", ".join(
+                            coding
+                            for coding in resp.headers.get_list(
+                                "content-encoding", split_commas=True
+                            )
+                            if coding.strip().lower() not in SUPPORTED_DECODERS
+                        )
+                        if h_val:
+                            self.send_header(h_key, h_val)
                     if h_lower in (
                         "connection",
                         "keep-alive",
@@ -2950,6 +2973,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self.send_header(h_key, h_val)
                 if _is_upstream_error and not _preserve_rate_limit:
                     self.send_header("Content-Type", "application/json")
+                if _preserve_rate_limit:
+                    self.send_header("Content-Length", str(len(resp_body)))
                 # Debug header: stable prefix hash for cache determinism verification.
                 # Emitted for all messages requests (not just intercepted hosts)
                 # so integration tests and local stubs can verify determinism.
