@@ -88,13 +88,10 @@ modules =
     tokenpak.alerts
 ignore_imports =
     ; Group 2b — cli entry modules -> _cli_core monolith; each is a real direct
-    ; edge and the vehicle of every transitive sibling violation (IMP-055..IMP-060)
+    ; edge and the vehicle of every transitive sibling violation (IMP-055–IMP-056, IMP-059)
     tokenpak.cli.__main__ -> tokenpak._cli_core
     tokenpak.cli.main -> tokenpak._cli_core
-    tokenpak.cli.commands.doctor -> tokenpak._cli_core
-    tokenpak.cli.commands.integrate -> tokenpak._cli_core
     tokenpak.cli.commands.menu -> tokenpak._cli_core
-    tokenpak.cli.commands.permissions -> tokenpak._cli_core
     ; Group 8 — direct entrypoint-sibling edges (IMP-061..IMP-071)
     tokenpak.cli.commands.pak -> tokenpak.companion.journal.pak_aware
     tokenpak.cli.commands.pakplan -> tokenpak.companion.recall

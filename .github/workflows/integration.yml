@@ -157,6 +157,7 @@ jobs:
       # (57,890 of 101,991 statements covered). This floor only goes up.
       # Keep enough precision to prevent a below-floor result from rounding up.
       - name: Full test suite with combined coverage
+        id: combined-coverage
         run: |
           pytest tests/ -q --tb=short \
             --cov=tokenpak \
@@ -172,3 +173,11 @@ jobs:
           flags: combined
           fail_ci_if_error: false
           use_oidc: true
+
+      - name: Preserve failed combined coverage report
+        if: ${{ failure() && !cancelled() && steps.combined-coverage.outcome == 'failure' && hashFiles('coverage-combined.xml') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-combined
+          path: coverage-combined.xml
+          if-no-files-found: ignore

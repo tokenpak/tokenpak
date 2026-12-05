@@ -107,6 +107,7 @@ from typing import TYPE_CHECKING, Callable, Dict, Optional, TypeVar, cast
 import urllib3
 
 from tokenpak import _paths
+from tokenpak.core.validation_gate import _configured_validation_gate_cap
 from tokenpak.proxy.adapters import build_default_registry
 
 if TYPE_CHECKING:
@@ -651,8 +652,8 @@ def get_pool_manager() -> urllib3.PoolManager:
 VALIDATION_GATE_ENABLED: bool = _cfg(
     "features.validation_gate", True, "TOKENPAK_VALIDATION_GATE", bool
 )
-VALIDATION_GATE_BUDGET_CAP: int = _cfg(
-    "budget.validation_gate_cap", 120000, "TOKENPAK_VALIDATION_GATE_BUDGET_CAP", int
+VALIDATION_GATE_BUDGET_CAP: int = _configured_validation_gate_cap(
+    _cfg("budget.validation_gate_cap", 120000, "TOKENPAK_VALIDATION_GATE_BUDGET_CAP")
 )
 VALIDATION_GATE_SOFT: bool = _cfg(
     "features.validation_gate_soft", True, "TOKENPAK_VALIDATION_GATE_SOFT", bool

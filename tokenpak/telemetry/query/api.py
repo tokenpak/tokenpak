@@ -29,10 +29,13 @@ import os
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
 from tokenpak import _paths
@@ -290,8 +293,38 @@ class ExportRequest(BaseModel):
 # Router
 # ---------------------------------------------------------------------------
 
+
+class _QueryRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        route_handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                return await route_handler(request)
+            except RequestValidationError as exc:
+                try:
+                    try:
+                        return await request_validation_exception_handler(request, exc)
+                    except ValueError:
+                        # Retry with the standard fields when JSON cannot echo the input.
+                        detail = [
+                            {key: error[key] for key in ("loc", "msg", "type")}
+                            for error in exc.errors()
+                        ]
+                        return JSONResponse(status_code=422, content={"detail": detail})
+                except (KeyError, TypeError, ValueError, RecursionError):
+                    return JSONResponse(
+                        status_code=422,
+                        content={
+                            "detail": [{"loc": [], "type": "value_error", "msg": "Invalid request"}]
+                        },
+                    )
+
+        return handle
+
+
 _store = EntryStore()
-router = APIRouter(tags=["query"])
+router = APIRouter(tags=["query"], route_class=_QueryRoute)
 
 
 @router.get("/query/entries")

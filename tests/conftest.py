@@ -65,9 +65,9 @@ def pytest_addoption(parser):
 # consistent.
 #
 # Scope and limits:
-#   - HOME (+ USERPROFILE) only. ``TOKENPAK_HOME`` is deliberately NOT set:
-#     several suites monkeypatch ``Path.home()`` and rely on the documented
-#     env-var-absent resolution order.
+#   - Remove the runner's ``TOKENPAK_`` variables except test switches.
+#     Leave ``TOKENPAK_HOME`` unset so suites that monkeypatch ``Path.home()``
+#     exercise the documented fallback order.
 #   - Tests that monkeypatch HOME / ``Path.home()`` themselves still win:
 #     per-test patches override this process-scoped value.
 # ---------------------------------------------------------------------------
@@ -91,6 +91,14 @@ _atexit.register(_shutil.rmtree, _FAKE_HOME, ignore_errors=True)
 _os.environ["HOME"] = str(_FAKE_HOME)
 # Windows equivalent — harmless elsewhere.
 _os.environ["USERPROFILE"] = str(_FAKE_HOME)
+for _name in tuple(_os.environ):
+    if (
+        _name.startswith("TOKENPAK_")
+        and not _name.startswith("TOKENPAK_TEST_")
+        and _name not in {"TOKENPAK_SNAPSHOT_GEN", "TOKENPAK_RENDER_PROBE"}
+    ):
+        del _os.environ[_name]
+
 # Keep read-mostly tool/model caches warm: libraries honouring XDG
 # (huggingface, torch, ...) would otherwise re-download into the fake
 # home. Only set when the runner has not chosen its own location.
