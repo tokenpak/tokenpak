@@ -827,7 +827,17 @@ def run_doctor(
         left = _paths.migration_unresolved(receipt)
         listed = receipt.get("unresolved")
         entries = listed if isinstance(listed, list) else []
-        names = [str(e["path"]) for e in entries if isinstance(e, dict) and e.get("path")]
+        names = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            path = entry.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            # Receipt JSON can contain escaped NULs or lone surrogates.
+            if re.search(r"[\x00\ud800-\udfff]", path):
+                continue
+            names.append(path)
         example = f" (for example {', '.join(names[:3])})" if names else ""
         count = f"{left} unresolved" if left else "items unresolved"
         _record(
