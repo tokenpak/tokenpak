@@ -2087,7 +2087,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _ci_sig = _body_signature(body)
                     # A body that is not a readable JSON object has no
                     # signature. Keep the session's last one, so the next
-                    # request is compared with the last that had one
+                    # request is compared with the last that had one; the
+                    # get above still marks the session as recently used
                     # (cache_invalidator module docstring).
                     if _ci_sig is not None:
                         if _ci_prev_sig is not None:
