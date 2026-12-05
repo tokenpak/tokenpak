@@ -1,6 +1,9 @@
 """Pin coverage jobs and keep external uploads out of the coverage workflows."""
 
+import hashlib
 import re
+import shutil
+import sys
 import textwrap
 from copy import deepcopy
 from pathlib import Path
@@ -8,7 +11,13 @@ from pathlib import Path
 import pytest
 import yaml
 
-WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
+if sys.version_info < (3, 11):
+    import tomli as tomllib
+else:
+    import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github/workflows"
 FILENAMES = ("ci.yml", "integration.yml")
 
 # Reviewed workflow contracts. Action names are fixed and their commit pins may
@@ -304,6 +313,67 @@ def assert_no_codecov(workflow, filename):
 
 def assert_workflow_permissions(workflow):
     assert workflow.get("permissions") == {"contents": "read"}
+    # No job widens the workflow grant: a job-level `permissions` replaces it.
+    for job_id, job in workflow["jobs"].items():
+        assert "permissions" not in job, (job_id, job["permissions"])
+
+
+# Repository configuration that the pinned pytest and coverage commands read.
+# The commands run from the repository root on paths under tests/, so pytest
+# takes its settings from the first of these it finds from tests/ upward, and
+# coverage reads its settings from the root.
+PYTEST_SETTINGS = {
+    "testpaths": ["tests"],
+    "python_files": ["test_*.py"],
+    "norecursedirs": [
+        "tests/archive",
+        "tests/_internal",
+        ".git",
+        "__pycache__",
+        "*.egg-info",
+        "dist",
+        "build",
+    ],
+    "timeout": 30,
+}
+COVERAGE_SETTINGS = {"run": {"omit": ["tokenpak/**/tests/*"]}}
+CONFIG_FILENAMES = ("pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", ".coveragerc")
+# SHA-256 of each conftest.py under tests/, with line endings read as LF. A
+# change to one of them must be reviewed for its effect on the coverage runs.
+CONFTEST_SHA256 = {
+    "tests/benchmarks/conftest.py": "043c78ee5bec758f68cd619ccb569d2f31496beaebd9556e9e0d752b45442f20",
+    "tests/companion/conftest.py": "279be73d020743aeb3a39bebfd2ac6f5d944a65340e1fb5ce0f01682d5825be2",
+    "tests/companion/recall/conftest.py": "01edc168885f98a944593bbefe4e093db2d37c9abe2a35a7c39f803d527d60e6",
+    "tests/conftest.py": "589e6a57929afb6cc112538847eed5addd4279b7f797ec8ae75a147d817a73e3",
+    "tests/integration/conftest.py": "562349c1c1ae47c24dd8b2650c215e9040b5e9f425f9249748c82f6c4157ba31",
+    "tests/orchestration/dispatch/conftest.py": "f3b54b14d43c5cc8d90e2bced9ba254fdedeafbb0aa9f776dd638c246beceae5",
+    "tests/proxy/conftest.py": "583927ec1bf8e81ad6487922d4067869639852004d6811a9d060aaf50ec68e21",
+    "tests/proxy/spend_guard/conftest.py": "3e96301133ce76804ca2531880cd22ca55e867c780265b8a65e978aa15b8325a",
+    "tests/services/optimization/conftest.py": "77123fdf1880ba0be1de6249a19556c678727e585ef2596ffc42fac02fc17c58",
+}
+
+
+def assert_coverage_config(root):
+    """Pin the pytest and coverage settings that the coverage commands read."""
+    for name in (*CONFIG_FILENAMES, "conftest.py"):
+        assert not (root / name).exists(), name
+    for name in (*CONFIG_FILENAMES, "pyproject.toml"):
+        found = sorted(path.relative_to(root).as_posix() for path in (root / "tests").rglob(name))
+        assert not found, found
+    tool = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["tool"]
+    assert set(tool["pytest"]) == {"ini_options"}, tool["pytest"]
+    settings = dict(tool["pytest"]["ini_options"])
+    markers = settings.pop("markers", [])
+    assert isinstance(markers, list) and all(isinstance(marker, str) for marker in markers)
+    assert settings == PYTEST_SETTINGS
+    assert tool["coverage"] == COVERAGE_SETTINGS
+    conftests = {
+        path.relative_to(root).as_posix(): hashlib.sha256(
+            path.read_bytes().replace(b"\r\n", b"\n")
+        ).hexdigest()
+        for path in (root / "tests").rglob("conftest.py")
+    }
+    assert conftests == CONFTEST_SHA256
 
 
 def assert_workflow_context(workflow, expected):
@@ -833,16 +903,156 @@ def test_codecov_scan_rejects_recursive_nodes():
         load_yaml("jobs: &loop [*loop]\n")
 
 
-@pytest.mark.parametrize("filename", FILENAMES)
-@pytest.mark.parametrize(
-    "permissions", [{"contents": "read", "id-token": "write"}, {"contents": "write"}, {}, []]
+PERMISSIONS = (
+    {"contents": "read", "id-token": "write"},
+    {"id-token": "write"},
+    {"contents": "write"},
+    {"contents": "read"},
+    {},
+    [],
+    "write-all",
+    "read-all",
+    "",
 )
+
+
+@pytest.mark.parametrize("filename", FILENAMES)
+@pytest.mark.parametrize("permissions", [p for p in PERMISSIONS if p != {"contents": "read"}])
 def test_rejects_permissions_changes(filename, permissions):
     workflow = load_yaml(CONTRACTS[filename])
     assert_workflow_permissions(workflow)
     workflow["permissions"] = permissions
     with pytest.raises(AssertionError):
         assert_workflow_permissions(workflow)
+
+
+@pytest.mark.parametrize("filename", FILENAMES)
+@pytest.mark.parametrize("permissions", PERMISSIONS)
+@pytest.mark.parametrize("where", ["added-job", "coverage-job"])
+def test_rejects_job_permissions(filename, permissions, where):
+    workflow = load_yaml(CONTRACTS[filename])
+    assert_workflow_permissions(workflow)
+    if where == "added-job":
+        workflow["jobs"]["extra"] = {"runs-on": "ubuntu-latest", "steps": [{"run": "true"}]}
+        assert_workflow_permissions(workflow)
+        job = workflow["jobs"]["extra"]
+    else:
+        job = next(iter(workflow["jobs"].values()))
+    job["permissions"] = permissions
+    with pytest.raises(AssertionError):
+        assert_workflow_permissions(workflow)
+
+
+def test_coverage_config_is_pinned():
+    assert_coverage_config(ROOT)
+
+
+@pytest.fixture
+def config_copy(tmp_path):
+    shutil.copy(ROOT / "pyproject.toml", tmp_path / "pyproject.toml")
+    for name in CONFTEST_SHA256:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / name, tmp_path / name)
+    assert_coverage_config(tmp_path)
+    return tmp_path
+
+
+def edit_pyproject(root, old, new):
+    path = root / "pyproject.toml"
+    text = path.read_text(encoding="utf-8")
+    assert text.count(old) == 1, old
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+CONFIG_CHANGES = [
+    *((f"root-{name}", name, "[pytest]\naddopts = --no-cov\n") for name in CONFIG_FILENAMES),
+    ("root-conftest", "conftest.py", "def pytest_configure(config):\n    pass\n"),
+    *(
+        (f"tests-{name}", f"tests/{name}", "[pytest]\naddopts = --no-cov\n")
+        for name in CONFIG_FILENAMES
+    ),
+    (
+        "nested-pyproject",
+        "tests/integrations/pyproject.toml",
+        '[tool.pytest.ini_options]\naddopts = "--no-cov"\n',
+    ),
+    ("added-conftest", "tests/chaos/conftest.py", "collect_ignore = ['test_chaos.py']\n"),
+    ("edited-conftest", "tests/conftest.py", "\npytest_plugins = []\n"),
+    ("addopts", None, ("timeout = 30\n", 'timeout = 30\naddopts = "--no-cov"\n')),
+    ("timeout", None, ("timeout = 30\n", "timeout = 1\n")),
+    ("testpaths", None, ('testpaths = [\n    "tests",\n', 'testpaths = [\n    "tests/unit",\n')),
+    (
+        "norecursedirs",
+        None,
+        ('    "tests/archive",\n', '    "tests/archive",\n    "tests/chaos",\n'),
+    ),
+    ("python-files", None, ('    "test_*.py",\n', '    "test_*.py",\n    "check_*.py",\n')),
+    ("markers-type", None, ("markers = [", "markers = 0\nunused = [")),
+    ("markers-item-type", None, ("markers = [", "markers = [1,")),
+    (
+        "coverage-omit",
+        None,
+        ('    "tokenpak/**/tests/*",\n', '    "tokenpak/**/tests/*",\n    "tokenpak/*",\n'),
+    ),
+    (
+        "coverage-report",
+        None,
+        (
+            "[tool.coverage.run]\n",
+            '[tool.coverage.report]\nexclude_lines = ["return"]\n\n[tool.coverage.run]\n',
+        ),
+    ),
+    (
+        "native-pytest-table",
+        None,
+        ("[tool.black]\n", '[tool.pytest]\naddopts = ["--no-cov"]\n\n[tool.black]\n'),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "case,path,change", CONFIG_CHANGES, ids=[case[0] for case in CONFIG_CHANGES]
+)
+def test_rejects_coverage_config_changes(config_copy, case, path, change):
+    if path is None:
+        edit_pyproject(config_copy, *change)
+    else:
+        target = config_copy / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8", newline="\n") as file:
+            file.write(change)
+    with pytest.raises(AssertionError):
+        assert_coverage_config(config_copy)
+
+
+@pytest.mark.parametrize("markers,accepted", [("[]", True), ('"x"', False), ("{}", False)])
+def test_coverage_config_markers_must_be_a_list_of_text(config_copy, markers, accepted):
+    path = config_copy / "pyproject.toml"
+    text, count = re.subn(
+        r"^markers = \[.*?^\]$",
+        f"markers = {markers}",
+        path.read_text(encoding="utf-8"),
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    assert count == 1
+    path.write_text(text, encoding="utf-8")
+    if accepted:
+        assert_coverage_config(config_copy)
+    else:
+        with pytest.raises(AssertionError):
+            assert_coverage_config(config_copy)
+
+
+def test_coverage_config_rejects_a_missing_conftest(config_copy):
+    (config_copy / "tests/proxy/conftest.py").unlink()
+    with pytest.raises(AssertionError):
+        assert_coverage_config(config_copy)
+
+
+def test_coverage_config_reads_crlf_conftest_as_lf(config_copy):
+    path = config_copy / "tests/conftest.py"
+    path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    assert_coverage_config(config_copy)
 
 
 @pytest.mark.parametrize("filename", FILENAMES)
@@ -898,6 +1108,8 @@ JOB_CHANGES = [
     ("checkout", "uses", "actions/checkout@" + "g" * 40),
     ("checkout", "uses", "other/checkout@" + "a" * 40),
     ("checkout", "uses", "actions/checkout@" + "a" * 39),
+    ("checkout", "uses", "actions/checkout@" + "a" * 41),
+    ("checkout", "uses", "actions/checkout@" + "a" * 40 + " # v7"),
     ("install", "run", "pip install -e ."),
     ("insert", "run", 'echo "PYTEST_ADDOPTS=--no-cov" >> "$GITHUB_ENV"'),
     ("insert", "run", 'echo "/custom/bin" >> "$GITHUB_PATH"'),
@@ -964,6 +1176,13 @@ def test_rejects_gate_or_artifact_changes(filename, job_id, index, key, value):
     actual["steps"][index][key] = value
     with pytest.raises(AssertionError):
         assert_coverage_job(actual, expected)
+
+
+def test_coverage_job_matches_action_names_literally():
+    expected = {"steps": [{"uses": "actions/set.up"}]}
+    assert_coverage_job({"steps": [{"uses": "actions/set.up@" + "a" * 40}]}, expected)
+    with pytest.raises(AssertionError):
+        assert_coverage_job({"steps": [{"uses": "actions/setxup@" + "a" * 40}]}, expected)
 
 
 @pytest.mark.parametrize("filename,job_id", COVERAGE_JOBS)
