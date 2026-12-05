@@ -1,10 +1,12 @@
 """Keep every Ruff entry point on the dev extra's pin."""
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from subprocess import CompletedProcess
 
@@ -123,52 +125,112 @@ def assert_makefile(makefile):
     assert re.findall(r"(?m)^PYTHON\s*:?=\s*(.*?)\s*$", makefile) == ["python3"]
 
 
-def test_make_effective_target():
-    assert_make_target(ROOT)
+MAKE = shutil.which("make")
+# Names that GNU Make itself adds to a recipe's environment, plus those that
+# /bin/sh adds when it runs a recipe line.
+MAKE_ADDITIONS = re.compile(r"MAKELEVEL|MAKEFLAGS|MFLAGS|MAKE_TERMINAL_.*")
+SHELL_ADDITIONS = {"PWD", "OLDPWD", "SHLVL", "_"}
+STUB = (
+    "import json, os, sys\n"
+    "from pathlib import Path\n"
+    "record = {'executable': sys.executable, 'argv': sys.argv, 'environ': dict(os.environ)}\n"
+    "Path(__file__).with_name('record.json').write_text(json.dumps(record), encoding='utf-8')\n"
+)
+PROBE = (
+    "import json, os, sys\n"
+    "from pathlib import Path\n"
+    "Path(sys.argv[1]).write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n"
+)
 
 
-def assert_make_target(root):
-    if not shutil.which("make"):
-        pytest.skip("GNU Make is optional; the source contract is checked on every platform")
-    result = subprocess.run(
-        ["make", "-rRp", "--no-print-directory", "--always-make", "--dry-run", "pre-push-ruff"],
+def known_env(bindir="/usr/local/bin"):
+    """The fixed environment given to make; it holds the names a Makefile could abuse."""
+    return {
+        "PATH": f"{bindir}:/usr/bin:/bin",
+        "HOME": "/known/home",
+        "TMPDIR": "/known/tmp",
+        "USER": "known-user",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONPATH": "/known/pythonpath",
+        "PYTHONUSERBASE": "/known/userbase",
+        "VIRTUAL_ENV": "/known/venv",
+        "PIP_INDEX_URL": "http://known.invalid/simple",
+        "PIP_CONFIG_FILE": "/known/pip.conf",
+        "UV_INDEX_URL": "http://known.invalid/uv",
+        "UV_CACHE_DIR": "/known/uv-cache",
+        "XDG_CACHE_HOME": "/known/cache",
+    }
+
+
+def run_make(root, args, env):
+    return subprocess.run(
+        [MAKE, "--no-print-directory", *args],
         cwd=root,
-        env={
-            key: value
-            for key, value in os.environ.items()
-            if key not in {"MAKEFLAGS", "MAKEFILES", "GNUMAKEFLAGS"}
-        },
+        env=env,
         capture_output=True,
         text=True,
-        check=True,
     )
+
+
+def make_variables(database):
+    """Return (name, origin) for each variable in the `make -p` database."""
+    section = database.split("# Variables\n", 1)[1].split("# variable set hash-table stats", 1)[0]
+    origin = None
+    found = []
+    for line in section.splitlines():
+        if line.startswith("# "):
+            origin = line[2:]
+        elif origin is not None:
+            match = re.match(r"(?:define\s+)?([^\s:=?+!]+)", line)
+            if match:
+                found.append((match.group(1), origin))
+    return found
+
+
+def pattern_variables(database, target):
+    """Return the names of pattern-specific variables whose pattern matches target."""
+    if "# Pattern-specific Variable Values\n" not in database:
+        return []
+    section = database.split("# Pattern-specific Variable Values\n", 1)[1].split(
+        "# Directories", 1
+    )[0]
+    names = []
+    applies = False
+    for line in section.splitlines():
+        header = re.fullmatch(r"(\S+) :", line)
+        if header:
+            prefix, _, suffix = header.group(1).partition("%")
+            applies = (
+                target.startswith(prefix)
+                and target.endswith(suffix)
+                and len(target) >= len(prefix + suffix)
+            )
+        elif applies:
+            name = re.match(r"# (\S+) (?::{0,3}|\?|\+|!)= ", line)
+            if name:
+                names.append(name.group(1))
+    return names
+
+
+def assert_make_target(root, env=None):
+    if not MAKE:
+        pytest.skip("GNU Make is optional; the source contract is checked on every platform")
+    env = known_env() if env is None else env
+    base = ["-rRp", "--always-make", "--dry-run"]
+    result = run_make(root, [*base, "pre-push-ruff"], env)
+    assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     assert result.stdout.split("# GNU Make", 1)[0] == "python3 scripts/ci_ruff.py\n"
     assert re.findall(r"(?m)^pre-push-ruff:.*$", result.stdout) == ["pre-push-ruff:"]
     # Compare effective shell settings with Make's own platform defaults, not
     # just literal assignments: variable-expanded names can override these too.
-    defaults = subprocess.run(
-        [
-            "make",
-            "-rRp",
-            "--no-print-directory",
-            "--always-make",
-            "--dry-run",
-            "-f",
-            "-",
-            "pre-push-ruff",
-        ],
-        input="PYTHON := python3\npre-push-ruff:\n",
-        cwd=root,
-        env={
-            key: value
-            for key, value in os.environ.items()
-            if key not in {"MAKEFLAGS", "MAKEFILES", "GNUMAKEFLAGS"}
-        },
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    with tempfile.TemporaryDirectory() as tmp:
+        plain = Path(tmp) / "plain.mk"
+        plain.write_text("PYTHON := python3\npre-push-ruff:\n", encoding="utf-8")
+        defaults = run_make(root, [*base, "-f", str(plain), "pre-push-ruff"], env)
+    assert defaults.returncode == 0, defaults.stderr
     shell_settings = r"(?m)^(?:SHELL|\.SHELLFLAGS|\.RECIPEPREFIX|PYTHON|MAKEFLAGS|GNUMAKEFLAGS|MAKEFILES)\s*:?=.*$"
     assert sorted(re.findall(shell_settings, result.stdout)) == sorted(
         re.findall(shell_settings, defaults.stdout)
@@ -177,6 +239,80 @@ def assert_make_target(root):
         r"(?m)^\.(?:IGNORE|ONESHELL|SILENT|POSIX|SECONDEXPANSION|EXPORT_ALL_VARIABLES):",
         result.stdout,
     )
+    # A variable that the Makefile sets and the environment also gives to make
+    # reaches the recipe with the Makefile's value, so the Makefile may not
+    # assign any such name, in any form or at any indentation.
+    assigned = [
+        name
+        for name, origin in make_variables(result.stdout)
+        if not origin.startswith(("default", "automatic", "environment")) and name in env
+    ]
+    assert assigned == []
+    # No pattern-specific variable may apply to the target ("pre-push-ruff:"
+    # lines with a variable were refused above).
+    assert pattern_variables(result.stdout, "pre-push-ruff") == []
+    assert_recipe_environment(root, env)
+
+
+def assert_recipe_environment(root, env):
+    """The recipe environment is the given one plus Make's own additions.
+
+    Make does not record `export` and `unexport` in its database, so ask it
+    through a probe target of a second makefile that runs in the same Make.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = Path(tmp) / "probe.py"
+        out = Path(tmp) / "environ.json"
+        probe.write_text(PROBE, encoding="utf-8")
+        probe_mk = Path(tmp) / "probe.mk"
+        recipe = f'"{sys.executable}" -I "{probe}" "{out}"'.replace("$", "$$")
+        probe_mk.write_text(f"tokenpak-env-probe:\n\t@{recipe}\n", encoding="utf-8")
+        result = run_make(root, ["-f", "Makefile", "-f", str(probe_mk), "tokenpak-env-probe"], env)
+        assert result.returncode == 0, result.stderr
+        assert_environment(json.loads(out.read_text(encoding="utf-8")), env)
+
+
+def assert_environment(recipe_env, env):
+    extra = {
+        name
+        for name in recipe_env
+        if name not in env and not MAKE_ADDITIONS.fullmatch(name) and name not in SHELL_ADDITIONS
+    }
+    assert extra == set()
+    for name, value in env.items():
+        assert recipe_env.get(name) == value
+
+
+def assert_make_execution(root, tmp):
+    """Run the real `make pre-push-ruff` on a copy of the Makefile with a stub runner."""
+    if not MAKE:
+        pytest.skip("GNU Make is optional; the source contract is checked on every platform")
+    tree = Path(tmp) / "tree"
+    (tree / "scripts").mkdir(parents=True)
+    shutil.copyfile(Path(root) / "Makefile", tree / "Makefile")
+    (tree / "scripts" / "ci_ruff.py").write_text(STUB, encoding="utf-8")
+    bindir = Path(tmp) / "bin"
+    bindir.mkdir()
+    (bindir / "python3").symlink_to(sys.executable)
+    env = known_env(bindir)
+    result = run_make(tree, ["pre-push-ruff"], env)
+    assert result.returncode == 0, result.stderr
+    assert (tree / "scripts" / "record.json").is_file(), "the stub runner did not run"
+    record = json.loads((tree / "scripts" / "record.json").read_text(encoding="utf-8"))
+    resolved = shutil.which("python3", path=env["PATH"])
+    assert resolved == str(bindir / "python3")
+    assert os.path.samefile(record["executable"], resolved)
+    assert record["executable"] == resolved
+    assert record["argv"] == ["scripts/ci_ruff.py"]
+    assert_environment(record["environ"], env)
+
+
+def test_make_effective_target():
+    assert_make_target(ROOT)
+
+
+def test_make_execution_runs_shared_runner(tmp_path):
+    assert_make_execution(ROOT, tmp_path)
 
 
 @pytest.mark.parametrize("event", ["push", "pull_request"])
@@ -436,6 +572,95 @@ def test_make_rejects_effective_context(tmp_path, addition):
     (tmp_path / "Makefile").write_text(makefile + "\n" + addition, encoding="utf-8")
     with pytest.raises(AssertionError):
         assert_make_target(tmp_path)
+
+
+def environment_cases(planted):
+    """Makefile additions that change what the recipe sees (None when the case needs the planted dir)."""
+    lines = (Path(ROOT / "Makefile").read_text(encoding="utf-8")).splitlines(keepends=True)
+    after_line_8 = "".join(lines[:8]) + "PATH := /nonexistent\n" + "".join(lines[8:])
+    return {
+        "path-append": ("append", "PATH := /nonexistent\n"),
+        "path-after-line-8": ("replace", after_line_8),
+        "path-recursive": ("append", "PATH = /nonexistent\n"),
+        "path-planted-python": ("append", f"PATH := {planted}:$(PATH)\n"),
+        "path-computed-name": ("append", "context := PATH\n$(context) := /nonexistent\n"),
+        "indented-export-path": ("append", " export PATH := /nonexistent\n"),
+        "indented-export-index": (
+            "append",
+            " export PIP_INDEX_URL := http://127.0.0.1:9/simple\n",
+        ),
+        "home": ("append", "HOME := /nonexistent\n"),
+        "target-specific-computed-name": (
+            "append",
+            "name := pre-push-ruff\n$(name): PATH := /nonexistent\n",
+        ),
+        "override-home": ("append", "override HOME := /nonexistent\n"),
+        "home-append": ("append", "HOME += x\n"),
+        "pattern-specific": ("append", "%: PATH := /nonexistent\n"),
+        "indented-unexport": ("append", " unexport PATH\n"),
+        "tab-export-between-rules": (
+            "replace",
+            "".join(lines).replace(
+                "\nlint:", "\nfoo := bar\n\texport PATH := /nonexistent\nlint:", 1
+            ),
+        ),
+        "export-new-name": ("append", "export EXTRA := 1\n"),
+        "export-all": ("append", ".EXPORT_ALL_VARIABLES:\n"),
+        "define-path": ("append", "define PATH\n/nonexistent\nendef\n"),
+        "shell-assign": ("append", "PATH != echo /nonexistent\n"),
+        "double-colon-home": ("append", "HOME ::= /nonexistent\n"),
+        "triple-colon-home": ("append", "HOME :::= /nonexistent\n"),
+    }
+
+
+ENVIRONMENT_CASES = sorted(environment_cases("/planted"))
+
+
+def write_case(tmp_path, name):
+    planted = tmp_path / "planted"
+    planted.mkdir()
+    (planted / "python3").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (planted / "python3").chmod(0o755)
+    mode, text = environment_cases(planted)[name]
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    tree = tmp_path / "case"
+    (tree / "scripts").mkdir(parents=True)
+    (tree / "Makefile").write_text(
+        makefile + "\n" + text if mode == "append" else text, encoding="utf-8"
+    )
+    return tree
+
+
+@pytest.mark.parametrize("name", ENVIRONMENT_CASES)
+def test_make_rejects_recipe_environment_change(tmp_path, name):
+    tree = write_case(tmp_path, name)
+    with pytest.raises(AssertionError):
+        assert_make_target(tree)
+
+
+@pytest.mark.parametrize("name", ENVIRONMENT_CASES)
+def test_make_execution_rejects_recipe_environment_change(tmp_path, name):
+    tree = write_case(tmp_path, name)
+    with pytest.raises(AssertionError):
+        assert_make_execution(tree, tmp_path / "run")
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "",
+        "FOO := bar\n",
+        "FOO = bar\nBAR := $(FOO)\n",
+        "other:\n\t@PATH=/nonexistent:$$PATH true\n",
+        "other: FOO := bar\nother:\n\t@true\n",
+    ],
+)
+def test_make_accepts_unexported_new_names_and_recipe_local_path(tmp_path, addition):
+    tree = write_case(tmp_path, "export-new-name")
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    (tree / "Makefile").write_text(makefile + "\n" + addition, encoding="utf-8")
+    assert_make_target(tree)
+    assert_make_execution(tree, tmp_path / "run")
 
 
 @pytest.mark.parametrize("args", [[], ["check", "example.py"], ["format", "example.py"]])
