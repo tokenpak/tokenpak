@@ -83,19 +83,35 @@ response = litellm.completion(
 
 ### Option 4 — `/tokenpak` Proxy Endpoint
 
-Add a dedicated endpoint to your Starlette/FastAPI app:
+Add a dedicated endpoint for non-streaming completions. The wrapper sends the
+handler's error status over HTTP and adds `tokenpak_stats` to the LiteLLM
+completion JSON.
 
 ```python
 from starlette.applications import Starlette
+from starlette.responses import JSONResponse
 from starlette.routing import Route
 from tokenpak.sdk.integrations.litellm import ProxyHandler
 
 handler = ProxyHandler(default_model="gpt-4", budget=8000)
 
+
+async def tokenpak_endpoint(request):
+    result = await handler.handle(request)
+    if isinstance(result, dict):
+        return JSONResponse(result, status_code=result["error"]["status"])
+    payload = result.model_dump(mode="json")
+    payload["tokenpak_stats"] = result.tokenpak_stats
+    return JSONResponse(payload)
+
+
 app = Starlette(routes=[
-    Route("/tokenpak", handler.handle, methods=["POST"]),
+    Route("/tokenpak", tokenpak_endpoint, methods=["POST"]),
 ])
 ```
+
+The example was verified on Windows 11 (build 26300) with Python 3.12.11,
+Starlette 1.10.0, and LiteLLM 1.112.2.
 
 Call it with curl:
 

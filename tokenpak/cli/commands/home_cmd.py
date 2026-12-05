@@ -129,10 +129,33 @@ def cmd_home_path(args: Any) -> int:
     return 0
 
 
+def _is_dangling_link(path: Path) -> bool:
+    try:
+        # readlink recognizes both symbolic links and Windows junctions.
+        path.readlink()
+    except OSError:
+        return False
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        # An inaccessible target is not evidence of a missing target.
+        return False
+    return False
+
+
 def cmd_home_init(args: Any) -> int:
     from tokenpak import _paths
 
-    home = _paths.ensure_home()
+    try:
+        home = _paths.ensure_home()
+    except FileExistsError as exc:
+        canonical = _paths.canonical_home()
+        if exc.filename != str(canonical) or not _is_dangling_link(canonical):
+            raise
+        print(f"Cannot initialize TokenPak home at {canonical}: dangling link.", file=sys.stderr)
+        return 1
     cfg_path = home / "config.json"
     if cfg_path.exists() and not getattr(args, "force", False):
         print(f"ℹ️  Config already exists at {cfg_path} (use --force to overwrite)")

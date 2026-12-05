@@ -13,17 +13,19 @@ Covers:
   - CLI integration: `tokenpak benchmark` exits 0
 """
 
-import pytest
-
-pytest.importorskip("tokenpak.benchmark", reason="module not available in current build")
 import json
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 import pytest
-from tokenpak.benchmark import (
+
+pytest.importorskip(
+    "tokenpak.orchestration.benchmark", reason="module not available in current build"
+)
+from tokenpak.orchestration.benchmark import (
     BUILTIN_SAMPLES,
     _run_single_compression_test,
     run_compression_benchmark,
@@ -298,7 +300,8 @@ class TestCliIntegration:
         result = subprocess.run(
             [sys.executable, "-m", "tokenpak", "benchmark"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             cwd=str(Path(__file__).parent.parent),
         )
         assert result.returncode == 0, f"stderr: {result.stderr}"
@@ -308,7 +311,8 @@ class TestCliIntegration:
         result = subprocess.run(
             [sys.executable, "-m", "tokenpak", "benchmark", "--json"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             cwd=str(Path(__file__).parent.parent),
         )
         assert result.returncode == 0, f"stderr: {result.stderr}"
@@ -321,7 +325,8 @@ class TestCliIntegration:
         result = subprocess.run(
             [sys.executable, "-m", "tokenpak", "benchmark", "--samples"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             cwd=str(Path(__file__).parent.parent),
         )
         assert result.returncode == 0, f"stderr: {result.stderr}"
