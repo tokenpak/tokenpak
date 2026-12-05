@@ -659,8 +659,9 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob dotglob
-          for workflow in .github/workflows/*.yml; do
-            entry=".github/gate-inventory/${workflow##*/}.sha256"
+          inventory=.github/gate-inventory
+          for workflow in .github/workflows/*.{yml,yaml}; do
+            entry="$inventory/${workflow##*/}.sha256"
             if [[ ! -f "$entry" || -L "$entry" ]]; then
               echo "::error::Missing inventory entry $entry for $workflow."
               exit 1
@@ -668,6 +669,13 @@ jobs:
             actual="$(sha256sum < "$workflow")"
             if ! cmp -s "$entry" <(printf '%s  %s\n' "${actual%% *}" "$workflow"); then
               echo "::error::Hash mismatch or invalid entry in $entry for $workflow."
+              exit 1
+            fi
+          done
+          for entry in "$inventory"/*.{yml,yaml}.sha256; do
+            workflow=".github/workflows/${entry##*/}"
+            if [[ ! -f "${workflow%.sha256}" ]]; then
+              echo "::error::Inventory entry $entry has no workflow."
               exit 1
             fi
           done

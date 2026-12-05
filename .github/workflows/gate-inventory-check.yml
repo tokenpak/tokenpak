@@ -27,7 +27,7 @@ jobs:
             exit 1
           fi
           fail=0
-          for workflow in .github/workflows/*.yml; do
+          for workflow in .github/workflows/*.{yml,yaml}; do
             entry="$inventory/${workflow##*/}.sha256"
             if [[ ! -f "$entry" || -L "$entry" ]]; then
               echo "::error::Missing inventory entry $entry for $workflow — add it and state the gate delta in the PR body."
@@ -47,7 +47,7 @@ jobs:
                   continue
                 fi
                 ;;
-              *.yml.sha256)
+              *.yml.sha256|*.yaml.sha256)
                 workflow=".github/workflows/${entry##*/}"
                 workflow="${workflow%.sha256}"
                 if [[ -f "$workflow" ]]; then

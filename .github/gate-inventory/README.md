@@ -1,8 +1,8 @@
 # TokenPak CI gate inventory
 
-A pull request that adds, changes or removes a workflow must add, change or
-remove its corresponding entry file in the same pull request and state the
-gate delta (added, removed or modified) in the pull request description.
+A pull request that adds, changes or removes a `.yml` or `.yaml` workflow must
+add, change or remove its corresponding entry file in the same pull request and
+state the gate delta (added, removed or modified) in the pull request description.
 Each entry file contains the SHA-256 digest and repository-relative path of
 its workflow in sha256sum output form. The Gate inventory check verifies
 coverage and checksums.
