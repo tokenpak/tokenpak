@@ -17,6 +17,87 @@ def reset_config_cache():
     _cl._config = None
 
 
+@pytest.fixture
+def validation_gate_yaml(monkeypatch, tmp_path):
+    monkeypatch.delenv("TOKENPAK_VALIDATION_GATE_BUDGET_CAP", raising=False)
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    path = tmp_path / "config.yaml"
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(path))
+    return path
+
+
+@pytest.mark.parametrize(
+    ("yaml_cap", "env_cap", "expected"),
+    [
+        (None, None, 120000),
+        ("null", None, 120000),
+        ("0", None, 0),
+        ("12.0", None, 12),
+        ('" 12 "', None, 12),
+        (str(10**400), None, 10**400),
+        ("false", "0", 0),
+        ("1", str(10**400), 10**400),
+    ],
+)
+def test_effective_validation_gate_cap(
+    validation_gate_yaml, monkeypatch, yaml_cap, env_cap, expected
+):
+    if yaml_cap is not None:
+        validation_gate_yaml.write_text(
+            f"budget:\n  validation_gate_cap: {yaml_cap}\n", encoding="utf-8"
+        )
+    if env_cap is not None:
+        monkeypatch.setenv("TOKENPAK_VALIDATION_GATE_BUDGET_CAP", env_cap)
+    cap = _cl.get_all()["budget.validation_gate_cap"]
+    assert type(cap) is int
+    assert cap == expected
+
+
+@pytest.mark.parametrize(
+    ("yaml_cap", "env_cap"),
+    [
+        *(
+            (value, None)
+            for value in (
+                "true",
+                "false",
+                "-1",
+                "1.5",
+                ".nan",
+                ".inf",
+                "-.inf",
+                '""',
+                "[]",
+                "{}",
+                "bad",
+            )
+        ),
+        *(("12", value) for value in ("", "false", "-1", "1.5", "nan", "inf", "[]", "bad")),
+    ],
+)
+def test_effective_validation_gate_rejects_bad_selected_cap(
+    validation_gate_yaml, monkeypatch, yaml_cap, env_cap
+):
+    validation_gate_yaml.write_text(
+        f"budget:\n  validation_gate_cap: {yaml_cap}\n", encoding="utf-8"
+    )
+    if env_cap is not None:
+        monkeypatch.setenv("TOKENPAK_VALIDATION_GATE_BUDGET_CAP", env_cap)
+    with pytest.raises(
+        ValueError, match=r"budget\.validation_gate_cap must be a nonnegative integer"
+    ):
+        _cl.get_all()
+
+
+def test_effective_validation_gate_rejects_unsupported_python_object(monkeypatch):
+    monkeypatch.delenv("TOKENPAK_VALIDATION_GATE_BUDGET_CAP", raising=False)
+    monkeypatch.setattr(_cl, "load_config", lambda: {"budget": {"validation_gate_cap": object()}})
+    with pytest.raises(
+        ValueError, match=r"budget\.validation_gate_cap must be a nonnegative integer"
+    ):
+        _cl.get_all()
+
+
 # ---------------------------------------------------------------------------
 # _deep_get helper
 # ---------------------------------------------------------------------------

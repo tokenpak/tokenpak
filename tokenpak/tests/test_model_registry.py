@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from datetime import date, datetime, timedelta, timezone
 
@@ -45,6 +46,39 @@ def cheaper_catalog(tmp_path, monkeypatch):
         return ModelRegistry(), path
 
     return load
+
+
+@pytest.mark.parametrize("reload", [False, True], ids=["lazy-load", "reload"])
+@pytest.mark.parametrize(
+    "bad_value",
+    ["unsupported", "20270101", "", [], {}, True, -1, 1.5, float("nan"), float("inf")],
+)
+def test_catalog_warns_about_rejected_optional_metadata(cheaper_catalog, caplog, reload, bad_value):
+    registry, path = cheaper_catalog(
+        {
+            "gpt-bad-status-1": {"price_status": bad_value, "input": 1},
+            "gpt-bad-retirement-1": {"retired_on": bad_value, "input": 2},
+            "gpt-estimate-1": {"price_status": "estimate", "input": 3},
+            "gpt-null-metadata-1": {"price_status": None, "retired_on": None, "tier": 3},
+            "gpt-eligible-1": {"price_status": "historical", "retired_on": "9999-12-31"},
+        }
+    )
+    if reload:
+        registry.resolve("gpt-source-1")
+        caplog.clear()
+        registry.reload(path)
+    assert registry.get_cheaper_alternative("gpt-source-1") == ("gpt-eligible-1", 0.2)
+    assert registry.resolve("gpt-bad-status-1").input_per_mtok == 1
+    assert registry.resolve("gpt-bad-retirement-1").input_per_mtok == 2
+    assert registry.resolve("gpt-null-metadata-1").price_status == "official"
+    assert registry.resolve("gpt-source-1").retired_on is None
+    catalog = PricingCatalog.load(path)
+    assert catalog.get_model("gpt-bad-status-1").input_per_token == 1 / 1_000_000
+    assert catalog.get_model("gpt-bad-retirement-1").input_per_token == 2 / 1_000_000
+    assert [(record.levelno, record.getMessage()) for record in caplog.records] == [
+        (logging.WARNING, "Model gpt-bad-status-1: unsupported price_status"),
+        (logging.WARNING, "Model gpt-bad-retirement-1: invalid retired_on"),
+    ]
 
 
 def test_invalid_candidate_price_status_preserves_catalog_rates(cheaper_catalog):

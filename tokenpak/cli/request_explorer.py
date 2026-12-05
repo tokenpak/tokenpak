@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from codecs import BOM_UTF8
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any, Optional
 
@@ -54,7 +56,13 @@ def load_requests(path: Optional[Path] = None, limit: Optional[int] = None) -> l
     if not p.exists():
         return []
     rows: list[dict[str, Any]] = []
-    for line in p.read_text().splitlines():
+    with p.open("rb") as raw:
+        # Consume only the file signature and retain the default text decoder.
+        if raw.peek(len(BOM_UTF8)).startswith(BOM_UTF8):
+            raw.read(len(BOM_UTF8))
+        with TextIOWrapper(raw) as stream:
+            lines = stream.read().splitlines()
+    for line in lines:
         line = line.strip()
         if not line:
             continue

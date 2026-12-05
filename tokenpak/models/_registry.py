@@ -26,15 +26,60 @@ _SEED_CATALOG_PATH = Path(__file__).parent / "data" / "seed_catalog.json"
 
 # Strip trailing date suffixes like -20261015 or -20241022
 _DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
+# A savings quote can use either snapshot date format, with consistent separators.
+_SNAPSHOT_SUFFIX_RE = re.compile(r"-([0-9]{4})(-?)([0-9]{2})\2([0-9]{2})\Z")
 
 # Long-context tier marker, e.g. "claude-fable-5[1m]" — the provider's
 # 1M-input-token tier of the base model.
 _LONG_CONTEXT_SUFFIX = "[1m]"
 _LONG_CONTEXT_TOKENS = 1_000_000
+# Largest context window accepted from the catalog: a 64-bit (SQLite) integer.
+_MAX_CONTEXT_TOKENS = 2**63 - 1
+
+# Catalog cost tiers: 1=budget, 2=mid, 3=premium, 4=frontier. A row without
+# a usable tier keeps the legacy default for readers of ``ModelInfo.tier``.
+_CATALOG_TIERS = (1, 2, 3, 4)
+_DEFAULT_TIER = 2
+
+
+def _catalog_tier(value: object) -> int | None:
+    """Return *value* when it is a supported catalog tier, else ``None``."""
+    # bool is an int subclass, and 2.0 or "2" are not catalog tiers.
+    if type(value) is int and value in _CATALOG_TIERS:
+        return value
+    return None
+
+
+def _catalog_aliases(value: object) -> list[str] | None:
+    """Return the usable aliases of a catalog row, or ``None`` for a non-list."""
+    if not isinstance(value, list):
+        return None
+    return [alias for alias in value if type(alias) is str and alias]
+
+
+def _is_catalog_rate(value: object) -> bool:
+    """Return whether *value* is a finite, non-negative USD-per-1M rate."""
+    # Compare before any float conversion, so 10**400 and NaN are refused too.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return 0 <= value <= float_info.max
 
 
 def _utc_today() -> date:
     return datetime.now(timezone.utc).date()
+
+
+def _snapshot_base(model: str) -> str:
+    """Strip a valid calendar snapshot suffix from a model identifier."""
+    match = _SNAPSHOT_SUFFIX_RE.search(model)
+    if match is None:
+        return model
+    year, _separator, month, day = match.groups()
+    try:
+        date(int(year), int(month), int(day))
+    except ValueError:
+        return model
+    return model[: match.start()]
 
 
 def _is_lower_rate(candidate: float, current: float) -> bool:
@@ -69,9 +114,16 @@ class ModelInfo:
     price_status: object = "official"
     _has_explicit_rates: bool = True
     _valid_retirement: bool = True
+    # False for a catalog row whose tier is missing or invalid: ``tier`` then
+    # holds the display default, which tier rankings never use.
+    _has_explicit_tier: bool = True
 
     def _is_active_on(self, day: date) -> bool:
         return self._valid_retirement and (self.retired_on is None or self.retired_on > day)
+
+    def _ranking_tier(self) -> int | None:
+        """Return the stated tier that tier decisions may rank by, else ``None``."""
+        return _catalog_tier(self.tier) if self._has_explicit_tier else None
 
     def rate_band_for(self, context: PricingContext | None) -> RateBand | None:
         """Return the context-specific rate band, or ``None`` for scalar rates."""
@@ -100,7 +152,11 @@ class ModelRegistry:
         self._families: list[FamilyRule] = get_sorted_families()
         self._shadow_targets: dict[str, dict[str, str]] = {}
         self._context_windows: dict[str, int] = {}
+        # Context-window keys whose value could not be used: their window is unknown.
+        self._invalid_windows: set[str] = set()
         self._provider_cache_multipliers: dict[str, dict[str, float]] = {}
+        # Ids of catalog rows that could not be read.
+        self._skipped: set[str] = set()
         self._lock = threading.RLock()
         self._loaded = False
 
@@ -119,6 +175,9 @@ class ModelRegistry:
         except (FileNotFoundError, json.JSONDecodeError) as exc:
             log.warning("Failed to load seed catalog from %s: %s", catalog_path, exc)
             return
+        if not isinstance(raw, dict):
+            log.warning("Seed catalog %s is not a JSON object", catalog_path)
+            return
 
         # Provider cache multipliers
         self._provider_cache_multipliers = raw.get("provider_cache_multipliers", {})
@@ -127,13 +186,40 @@ class ModelRegistry:
         self._shadow_targets = raw.get("shadow_targets", {})
 
         # Max input-context windows (tokens), keyed by dateless model id
-        self._context_windows = {
-            str(mid).lower(): int(tokens) for mid, tokens in raw.get("context_windows", {}).items()
-        }
+        raw_windows = raw.get("context_windows", {})
+        if not isinstance(raw_windows, dict):
+            log.warning("Seed catalog %s: context_windows is not an object", catalog_path)
+            raw_windows = {}
+        self._context_windows = {}
+        for mid, tokens in raw_windows.items():
+            # Only a whole number of tokens from 1 to _MAX_CONTEXT_TOKENS is a
+            # window; any other value leaves the model's window unknown.
+            if type(tokens) is int and 0 < tokens <= _MAX_CONTEXT_TOKENS:
+                self._context_windows[str(mid).lower()] = tokens
+            else:
+                log.warning("Model %s: invalid context window", mid)
+                self._invalid_windows.add(str(mid).lower())
 
         # Models
         models_raw = raw.get("models", {})
+        if not isinstance(models_raw, dict):
+            log.warning("Seed catalog %s: models is not an object", catalog_path)
+            models_raw = {}
         for model_id, data in models_raw.items():
+            if not isinstance(data, dict):
+                log.warning("Model %s: catalog row is not an object", model_id)
+                self._skipped.add(model_id)
+                continue
+            tier = _catalog_tier(data.get("tier"))
+            if tier is None and "tier" in data:
+                log.warning("Model %s: invalid tier", model_id)
+            raw_aliases = data.get("aliases", [])
+            aliases = _catalog_aliases(raw_aliases)
+            if aliases is None:
+                log.warning("Model %s: aliases is not a list", model_id)
+                aliases = []
+            elif len(aliases) != len(raw_aliases):
+                log.warning("Model %s: invalid alias", model_id)
             raw_retirement = data.get("retired_on")
             retired_on = None
             valid_retirement = True
@@ -145,17 +231,21 @@ class ModelRegistry:
                 else:
                     # Keep the catalog's YYYY-MM-DD format consistent across Python versions.
                     valid_retirement = retired_on.isoformat() == raw_retirement
+            if not valid_retirement:
+                log.warning("Model %s: invalid retired_on", model_id)
             raw_price_status = data.get("price_status")
+            if raw_price_status not in (None, "official", "historical", "estimate"):
+                log.warning("Model %s: unsupported price_status", model_id)
             info = ModelInfo(
                 model_id=model_id,
                 provider=data.get("provider", "unknown"),
-                tier=data.get("tier", 2),
+                tier=_DEFAULT_TIER if tier is None else tier,
                 input_per_mtok=data.get("input", 3.0),
                 output_per_mtok=data.get("output", 15.0),
                 cache_read_per_mtok=data.get("cache_read"),
                 cache_write_per_mtok=data.get("cache_write"),
                 translations=data.get("translations", {}),
-                aliases=data.get("aliases", []),
+                aliases=aliases,
                 source="seed",
                 max_input_tokens=self._lookup_context_window(model_id.lower()),
                 rate_bands=tuple(
@@ -165,6 +255,7 @@ class ModelRegistry:
                 price_status="official" if raw_price_status is None else raw_price_status,
                 _has_explicit_rates="input" in data and "output" in data,
                 _valid_retirement=valid_retirement,
+                _has_explicit_tier=tier is not None,
             )
             self._models[model_id] = info
             for alias in info.aliases:
@@ -182,7 +273,13 @@ class ModelRegistry:
         4. Longest prefix match in registry
         5. Family pattern match (inferred)
         6. Provider-aware default
+
+        A match in steps 1-4 on a catalog row that could not be read goes on
+        to step 5, so the model is never resolved to a neighbouring row.
         """
+        return self._resolve(model, require_source_match=False)
+
+    def _resolve(self, model: str, *, require_source_match: bool) -> ModelInfo:
         self._ensure_loaded()
 
         if not model:
@@ -199,8 +296,10 @@ class ModelRegistry:
                 return self._models[canonical]
 
             # 3. Strip date suffix
-            stripped = _DATE_SUFFIX_RE.sub("", model)
-            if stripped != model:
+            stripped = (
+                _snapshot_base(model) if require_source_match else _DATE_SUFFIX_RE.sub("", model)
+            )
+            if stripped != model and model not in self._skipped:
                 if stripped in self._models:
                     return self._models[stripped]
                 canonical = self._aliases.get(stripped)
@@ -214,7 +313,12 @@ class ModelRegistry:
                 if model.startswith(mid) and len(mid) > best_len:
                     best_match = info
                     best_len = len(mid)
-            if best_match is not None:
+            # A longer match on a row that could not be read wins over them.
+            if any(model.startswith(mid) and len(mid) > best_len for mid in self._skipped):
+                best_match = None
+            if best_match is not None and (
+                not require_source_match or model[best_len:] == _LONG_CONTEXT_SUFFIX
+            ):
                 return best_match
 
         # 5. Family pattern match (no lock needed — families are immutable)
@@ -261,12 +365,19 @@ class ModelRegistry:
 
     def _lookup_context_window(self, model: str) -> int | None:
         """Match a normalized (lowercase, trimmed) model id against the
-        context-window table. Returns None when unknown."""
+        context-window table. Returns None when unknown.
+
+        A match on a key whose value could not be used is unknown too, so the
+        model never takes a shorter neighbouring key's window.
+        """
         windows = self._context_windows
+        invalid = self._invalid_windows
 
         # 1. Exact match.
         if model in windows:
             return windows[model]
+        if model in invalid:
+            return None
 
         # 2. Strip provider prefix ("anthropic/claude-…") and retry.
         if "/" in model:
@@ -279,16 +390,18 @@ class ModelRegistry:
         stripped = _DATE_SUFFIX_RE.sub("", model)
         if stripped != model and stripped in windows:
             return windows[stripped]
+        if stripped != model and stripped in invalid:
+            return None
 
         # 4. Longest-prefix match.
         best_key: str | None = None
         best_len = 0
-        for key in windows:
+        for key in (*windows, *invalid):
             if (model.startswith(key) or stripped.startswith(key)) and len(key) > best_len:
                 best_key = key
                 best_len = len(key)
         if best_key is not None:
-            return windows[best_key]
+            return windows.get(best_key)
 
         return None
 
@@ -369,11 +482,14 @@ class ModelRegistry:
         """Find a cheaper model in the same provider, return (model_id, savings_fraction).
 
         Uses tier ordering: frontier→premium→mid→budget.
-        Returns None if no cheaper alternative is known.
+        Uses source rates from exact rows, aliases, or supported variants.
+        Returns None if the source rates or a cheaper alternative are unavailable.
         """
-        info = self.resolve(model)
+        info = self._resolve(model, require_source_match=True)
+        source_tier = info._ranking_tier()
         if (
-            info.tier <= 1
+            source_tier is None
+            or source_tier <= 1
             or info.source == "inferred"
             or not info._has_explicit_rates
             or not info._valid_retirement
@@ -386,11 +502,11 @@ class ModelRegistry:
         best: ModelInfo | None = None
         today = _utc_today()
         with self._lock:
-            for search_tier in range(info.tier - 1, 0, -1):
+            for search_tier in range(source_tier - 1, 0, -1):
                 for mid, candidate in self._models.items():
                     if candidate.provider != info.provider:
                         continue
-                    if candidate.tier != search_tier:
+                    if candidate._ranking_tier() != search_tier:
                         continue
                     if candidate.source != "seed" or not candidate._has_explicit_rates:
                         continue
@@ -420,7 +536,11 @@ class ModelRegistry:
         return (best.model_id, round(savings, 2))
 
     def get_all_tiers(self) -> dict[str, int]:
-        """Return model_id → tier mapping for all known models."""
+        """Return model_id → tier mapping for all known models.
+
+        A catalog row whose tier is missing or invalid shows the display
+        default 2; tier rankings read :meth:`get_ranking_tiers` instead.
+        """
         self._ensure_loaded()
         with self._lock:
             result = {mid: info.tier for mid, info in self._models.items()}
@@ -428,6 +548,32 @@ class ModelRegistry:
             for mid, info in self._models.items():
                 prefixed = f"{info.provider}/{mid}"
                 result[prefixed] = info.tier
+        return result
+
+    def get_ranking_tiers(self) -> dict[str, int | None]:
+        """Return model_id → tier mapping for tier rankings, such as the broker's.
+
+        It has the names of :meth:`get_all_tiers`. A model whose catalog tier is
+        missing or invalid maps to ``None``, under its id, its provider-prefixed
+        id and its aliases; so does the id of a catalog row that could not be
+        read. Such a model is listed, so a ranking can tell it from a name that
+        is not listed, and it is never ranked. Other aliases stay unlisted.
+        """
+        self._ensure_loaded()
+        with self._lock:
+            result = {mid: info._ranking_tier() for mid, info in self._models.items()}
+            for mid, info in self._models.items():
+                result[f"{info.provider}/{mid}"] = info._ranking_tier()
+            for alias, mid in self._aliases.items():
+                named = self._models.get(mid)
+                if named is not None and named._ranking_tier() is None:
+                    result.setdefault(alias, None)
+            for mid in self._skipped:
+                result[mid] = None
+                # Discovery may register the id later; it still never ranks.
+                registered = self._models.get(mid)
+                if registered is not None:
+                    result[f"{registered.provider}/{mid}"] = None
         return result
 
     def get_default_routes(self) -> dict[str, str]:
@@ -456,7 +602,9 @@ class ModelRegistry:
             self._aliases.clear()
             self._shadow_targets.clear()
             self._context_windows.clear()
+            self._invalid_windows.clear()
             self._provider_cache_multipliers.clear()
+            self._skipped.clear()
             self._load_seed_catalog(path)
 
     @property

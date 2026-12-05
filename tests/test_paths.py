@@ -67,8 +67,10 @@ def test_resolved_home_canonical_when_neither_and_does_not_create(fake_home):
 
 def test_ensure_home_creates_with_mode_0700(fake_home):
     h = _paths.ensure_home()
-    assert h.exists()
-    assert (os.stat(h).st_mode & 0o777) == 0o700
+    assert h == fake_home / _paths.CANONICAL_DIRNAME
+    assert h.is_dir()
+    if os.name != "nt":
+        assert (h.stat().st_mode & 0o777) == 0o700
 
 
 def test_ensure_home_idempotent(fake_home):
@@ -179,10 +181,13 @@ def test_ensure_home_does_not_move_a_legacy_install(legacy_install):
 
 
 def test_ensure_home_hardens_the_home_that_is_actually_used(legacy_install):
-    """The 0700 guarantee has to land on the directory holding the secrets."""
+    """Keep using the legacy directory and enforce mode 0700 on POSIX."""
     legacy_install.chmod(0o775)
-    _paths.ensure_home()
-    assert (legacy_install.stat().st_mode & 0o777) == 0o700
+    assert _paths.ensure_home() == legacy_install
+    assert legacy_install.is_dir()
+    assert not (legacy_install.parent / _paths.CANONICAL_DIRNAME).exists()
+    if os.name != "nt":
+        assert (legacy_install.stat().st_mode & 0o777) == 0o700
 
 
 def test_reads_and_writes_agree_on_a_legacy_install(legacy_install):

@@ -733,10 +733,18 @@ def _handle_compress(handler: Any, body: dict[str, Any]) -> None:
     """Head/tail truncate to fit max_tokens; record savings to journal when
     session_id is provided."""
     text = str(body.get("text", ""))
-    try:
-        max_tokens = int(body.get("max_tokens", 2000))
-    except (TypeError, ValueError):
-        max_tokens = 2000
+    budget = body.get("max_tokens")
+    max_tokens = 2000
+    # JSON integers include whole-valued floats. Also accept legacy integer strings.
+    if (
+        type(budget) is int
+        or isinstance(budget, str)
+        or (isinstance(budget, float) and budget.is_integer())
+    ):
+        try:
+            max_tokens = int(budget)
+        except ValueError:
+            pass
     max_tokens = max(50, max_tokens)
     session_id = str(body.get("session_id", "")).strip()
 

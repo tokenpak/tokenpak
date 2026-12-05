@@ -8,7 +8,7 @@ violations immediately**; these known edges burn down over time.
 - **Source commit (edge inventory):** `26fa65007b47bcf77fd9bca342f4f3ab0922bd36`
   (github-staging/main at ruling time; applies to every row unless noted)
 - **Policy:** declared-debt ratchet; known edges are explicit, never silent.
-- **Baseline row count:** **83**. **Current row count:** **68**.
+- **Baseline row count:** **83**. **Current row count:** **60**.
   This ledger is **monotonically shrinking**:
   rows may only be removed (with the matching `.importlinter` entry, in the same
   PR that removes the physical import). Adding a row requires an explicit
@@ -164,7 +164,7 @@ Closed: the retry primitive (`RetryEngine`, `RetryExhaustedError`,
 under the same import path and `routing.fallback` now imports directly from
 `core`. No rows remain in this group.
 
-## Group 2b — cli entry modules → `_cli_core` monolith (6 edges)
+## Group 2b — cli entry modules → `_cli_core` monolith (3 edges)
 
 Rationale: surfaced by the sibling-independence contract (post-ruling, same
 staging base). Each is a real direct edge into the root-level monolith and the
@@ -176,10 +176,7 @@ tracker: `BURN-A4-G2`.
 |---|---|---|---|---|---|
 | IMP-055 | `tokenpak.cli.__main__ -> tokenpak._cli_core` | monolith-coupling | ⬜ pending | BURN-A4-G2 | 26fa650 |
 | IMP-056 | `tokenpak.cli.main -> tokenpak._cli_core` | monolith-coupling | ⬜ pending | BURN-A4-G2 | 26fa650 |
-| IMP-057 | `tokenpak.cli.commands.doctor -> tokenpak._cli_core` | monolith-coupling | ⬜ pending | BURN-A4-G2 | 26fa650 |
-| IMP-058 | `tokenpak.cli.commands.integrate -> tokenpak._cli_core` | monolith-coupling | ⬜ pending | BURN-A4-G2 | 26fa650 |
 | IMP-059 | `tokenpak.cli.commands.menu -> tokenpak._cli_core` | monolith-coupling | ⬜ pending | BURN-A4-G2 | 26fa650 |
-| IMP-060 | `tokenpak.cli.commands.permissions -> tokenpak._cli_core` | monolith-coupling | ⬜ pending | BURN-A4-G2 | 26fa650 |
 
 ## Group 8 — direct entrypoint-sibling edges (11 edges)
 

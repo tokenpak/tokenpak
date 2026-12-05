@@ -1,12 +1,11 @@
-import pytest
-
-pytest.importorskip("tokenpak.aggregate", reason="module not available in current build")
 import json
+from codecs import BOM_UTF8
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from tokenpak.aggregate import (
+
+from tokenpak.cli.aggregate import (
     aggregate_records,
     load_requests,
     parse_since,
@@ -60,6 +59,16 @@ def test_load_requests_filters_by_since(tmp_path: Path):
     loaded = load_requests(path=path, since=since)
     assert len(loaded) == 1
     assert loaded[0]["model"] == "m2"
+
+
+@pytest.mark.parametrize("prefix", [b"", BOM_UTF8])
+def test_load_requests_file_prefix(tmp_path: Path, prefix: bytes):
+    path = tmp_path / "requests.jsonl"
+    assert load_requests(path) == []
+    path.write_bytes(
+        prefix + b'{"id":"first"}\r\n{invalid}\r' + BOM_UTF8 + b'{"id":"embedded"}\n{"id":"last"}'
+    )
+    assert load_requests(path) == [{"id": "first"}, {"id": "last"}]
 
 
 def test_aggregate_records_totals():

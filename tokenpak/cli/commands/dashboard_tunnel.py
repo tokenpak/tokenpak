@@ -252,7 +252,7 @@ def _health_response_ok(raw: bytes) -> bool:
         data = json.loads(text)
     except json.JSONDecodeError:
         return text.upper() == "OK"
-    return str(data.get("status", "")).lower() == "ok"
+    return isinstance(data, dict) and str(data.get("status", "")).lower() in ("ok", "degraded")
 
 
 def wait_for_dashboard_health(
