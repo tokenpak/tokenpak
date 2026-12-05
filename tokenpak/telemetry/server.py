@@ -711,7 +711,7 @@ def create_app(
         try:
             return await request_validation_exception_handler(request, exc)
         except (UnicodeEncodeError, ValueError):
-            if request.scope.get("endpoint") is not build_capsule:
+            if request.scope.get("endpoint") not in (build_capsule, ingest):
                 raise
             # The default renderer cannot echo non-finite floats or lone surrogates.
             errors = [
