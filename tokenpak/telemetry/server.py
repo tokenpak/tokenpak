@@ -14,10 +14,23 @@ import time
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, FiniteFloat
+
+
+def _require_utf8(value: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("Input must be UTF-8 encodable") from None
+    return value
+
+
+_Utf8String = Annotated[str, AfterValidator(_require_utf8)]
 
 
 class CapsuleBody(BaseModel):
@@ -25,10 +38,10 @@ class CapsuleBody(BaseModel):
 
     budget_tokens: int = Field(..., ge=1)
     segments: list[dict[str, Any]] = Field(default_factory=list)
-    session_id: str = ""
-    agent_id: str = ""
-    coverage_score: float = 0.0
-    retrieval_chunks: list[str] = Field(default_factory=list)
+    session_id: _Utf8String = ""
+    agent_id: _Utf8String = ""
+    coverage_score: FiniteFloat = 0.0
+    retrieval_chunks: list[_Utf8String] = Field(default_factory=list)
 
 
 from .cache import (
@@ -648,7 +661,7 @@ def create_app(
             from tokenpak.companion.capsules import CapsuleBuilder
 
             builder = CapsuleBuilder()
-            capsule = builder.build(  # type: ignore[attr-defined]  # CapsuleBuilder currently exposes process()/_maybe_capsulise(), not build(); this call targets a method that doesn't exist on the class (not fixed here — comments-only change)
+            capsule = builder.build(
                 segments=body.segments,
                 budget_tokens=body.budget_tokens,
                 session_id=body.session_id,
@@ -690,6 +703,24 @@ def create_app(
             raise
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_request_validation_error(
+        request: Request, exc: RequestValidationError
+    ) -> Response:
+        try:
+            return await request_validation_exception_handler(request, exc)
+        except (UnicodeEncodeError, ValueError):
+            if request.scope.get("endpoint") is not build_capsule:
+                raise
+            # The default renderer cannot echo non-finite floats or lone surrogates.
+            errors = [
+                {key: value for key, value in error.items() if key != "input"}
+                for error in exc.errors()
+            ]
+            return await request_validation_exception_handler(
+                request, RequestValidationError(errors)
+            )
 
     _rollup_state: dict[str, float | None] = {"last_refresh": None}
 

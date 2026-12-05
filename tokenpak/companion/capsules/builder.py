@@ -56,7 +56,11 @@ import hashlib
 import json
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Tuple
+
+from tokenpak.core.tokens import estimate_tokens as _estimate_tokens
+from tokenpak.telemetry.models import ContextCapsule as _ContextCapsule
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -224,6 +228,12 @@ def _wrap_capsule(original: str, compressed: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+class _BuiltCapsule(_ContextCapsule):
+    @property
+    def token_count(self) -> int:
+        return self.actual_tokens
+
+
 class CapsuleBuilder:
     """
     Compress eligible role-less narrative blocks in a request payload.
@@ -256,6 +266,58 @@ class CapsuleBuilder:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def build(
+        self,
+        *,
+        segments: list[dict[str, Any]],
+        budget_tokens: int,
+        session_id: str,
+        agent_id: str,
+        coverage_score: float,
+        retrieval_chunks: list[str],
+    ) -> _ContextCapsule:
+        """Pack text segments in request order using estimates from their content."""
+        included: list[str] = []
+        dropped: dict[str, str] = {}
+        parts: list[str] = []
+        raw_tokens = actual_tokens = 0
+        for index, segment in enumerate(segments):
+            key = str(index)
+            content = segment.get("content")
+            if not isinstance(content, str):
+                dropped[key] = "invalid_content"
+                continue
+            content = content.encode("utf-8", errors="replace").decode("utf-8")
+            tokens = _estimate_tokens(content)
+            raw_tokens += tokens
+            # Charge each inserted newline even when its token merges with nearby text.
+            used = actual_tokens + tokens + bool(parts)
+            if used > budget_tokens:
+                dropped[key] = "budget"
+                continue
+            included.append(key)
+            parts.append(content)
+            actual_tokens = used
+
+        content = "\n".join(parts)
+        return _BuiltCapsule(
+            capsule_id=_capsule_id(content),
+            session_id=session_id,
+            agent_id=agent_id,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            budget_tokens=budget_tokens,
+            actual_tokens=actual_tokens,
+            headroom_tokens=budget_tokens - actual_tokens,
+            segments_included=included,
+            segments_dropped=list(dropped),
+            drop_reason=dropped,
+            raw_tokens_before=raw_tokens,
+            compression_ratio=1.0,
+            retrieval_chunks=retrieval_chunks,
+            coverage_score=coverage_score,
+            content=content,
+        )
 
     def process(
         self,
