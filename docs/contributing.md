@@ -62,7 +62,7 @@ CI runs automatically on every push and pull request targeting `main` or `oss-la
 1. **Lint** — `ruff` checks all source and test files (zero-tolerance, exits non-zero on any error)
 2. **Type Check** — `mypy` validates type annotations in the `tokenpak/` package
 3. **Test Matrix** — `pytest` runs across Python 3.10, 3.11, 3.12, and 3.13 with `--cov-fail-under=70`
-4. **Coverage Reporting** — Coverage summaries appear in the GitHub Actions job logs. If the combined coverage gate fails and produces `coverage-combined.xml`, download it from the run's `coverage-combined` artifact.
+4. **Coverage Reporting** — Coverage summaries appear in the GitHub Actions job logs. If the `coverage-gate` job of the Integration & Chaos Tests workflow (`integration.yml`) fails and produces `coverage-combined.xml`, download it from that workflow run's `coverage-combined` artifact.
 
 CI badge: [![CI](https://github.com/tokenpak/tokenpak/actions/workflows/ci.yml/badge.svg)](https://github.com/tokenpak/tokenpak/actions)
 
