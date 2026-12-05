@@ -30,6 +30,7 @@ Rules, in one place:
 
 from __future__ import annotations
 
+import errno
 import filecmp
 import hashlib
 import json
@@ -73,6 +74,14 @@ OUTCOME_UNRECORDED = "unrecorded"  # merged cleanly, but the receipt was not wri
 
 class _Busy(Exception):
     """Something is using TokenPak or a target database right now."""
+
+
+class _IdleProbeError(Exception):
+    """The activity check found no known activity but could not establish idle."""
+
+
+class _ApplyStopped(Exception):
+    """An item failed during apply and was recorded in the plan."""
 
 
 @dataclass
@@ -130,11 +139,21 @@ def _private_mode(path: Path) -> int:
         return 0o600
 
 
-def _mkdirs(path: Path, stop: Path) -> None:
+def _write_stat(path: Path) -> Optional[os.stat_result]:
+    """Inspect a destination without treating a broken link as a vacant name."""
+    try:
+        return path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        if os.path.lexists(path):
+            raise FileNotFoundError(errno.ENOENT, "destination is a dangling link", path)
+        return None
+
+
+def _mkdirs(path: Path) -> None:
     """Create *path* and any missing parents with mode 0700."""
     todo: list[Path] = []
     cur = path
-    while not cur.exists():
+    while _write_stat(cur) is None:
         todo.append(cur)
         cur = cur.parent
     for d in reversed(todo):
@@ -142,14 +161,8 @@ def _mkdirs(path: Path, stop: Path) -> None:
         os.chmod(d, 0o700)
 
 
-def _is_sqlite(path: Path) -> bool:
-    if not path.name.endswith(_SQLITE_SUFFIXES):
-        return False
-    try:
-        with open(path, "rb") as handle:
-            return handle.read(16) == _SQLITE_MAGIC
-    except OSError:
-        return False
+def _is_sqlite(path: Path, *, strict: bool = False) -> bool:
+    return path.name.endswith(_SQLITE_SUFFIXES) and _is_sqlite_content(path, strict=strict)
 
 
 def _snapshot(src: Path, ctx: _Ctx) -> Path:
@@ -197,11 +210,14 @@ def _sizes(src: Path) -> tuple[int, int]:
 
 def _backup(dest: Path, ctx: _Ctx) -> None:
     """Back up *dest* (once) before it is modified. Apply mode only."""
-    if not ctx.apply or dest in ctx.backed_up or not dest.exists():
+    if not ctx.apply or dest in ctx.backed_up or _write_stat(dest) is None:
         return
     rel = dest.relative_to(ctx.canonical)
     target = ctx.backup_root / rel
-    _mkdirs(target.parent, ctx.canonical)
+    _mkdirs(target.parent)
+    existing = _write_stat(target)
+    if existing is not None and not stat.S_ISREG(existing.st_mode):
+        raise OSError(errno.EINVAL, "backup destination must be a regular file", str(target))
     if _is_sqlite(dest):
         src = sqlite3.connect(str(dest), timeout=1.0)
         try:
@@ -404,12 +420,25 @@ def _virtual_table_db(snap: Path, dest: Path, rel: str, ctx: _Ctx, same: bool) -
     return Item(rel, CONFLICT, detail, side=side.name)
 
 
-def _is_sqlite_content(path: Path) -> bool:
+def _is_sqlite_content(path: Path, *, strict: bool = False) -> bool:
     try:
         with open(path, "rb") as handle:
             return handle.read(16) == _SQLITE_MAGIC
     except OSError:
+        if strict:
+            raise
         return False
+
+
+def _sqlite_lock_error(error: sqlite3.OperationalError) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in (5, 6)  # SQLITE_BUSY and SQLITE_LOCKED, including extended codes
+    return str(error).split(":", 1)[0] in (
+        "database is locked",
+        "database table is locked",
+        "database schema is locked",
+    )
 
 
 def _check_unlocked(path: Path) -> None:
@@ -422,7 +451,9 @@ def _check_unlocked(path: Path) -> None:
         finally:
             conn.close()
     except sqlite3.OperationalError as error:
-        raise _Busy(f"{path.name} is locked ({error})") from error
+        if _sqlite_lock_error(error):
+            raise _Busy(f"{path.name} is locked ({error})") from error
+        raise
 
 
 def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
@@ -432,7 +463,7 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
         return Item(rel, CONFLICT, f"legacy database is unreadable ({error})")
     if not dest.exists():
         if ctx.apply:
-            _mkdirs(dest.parent, ctx.canonical)
+            _mkdirs(dest.parent)
             tmp = dest.with_name(f".{dest.name}.migrate-tmp")
             reader = sqlite3.connect(str(snap))
             try:
@@ -463,7 +494,7 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
             else:
                 same = False
         except sqlite3.OperationalError as error:
-            if ctx.apply:
+            if ctx.apply and _sqlite_lock_error(error):
                 raise _Busy(f"{dest.name} is locked ({error})") from error
             raise
     finally:
@@ -504,7 +535,7 @@ def _json_equal(a: Path, b: Path) -> bool:
 def _copy_file(src: Path, dest: Path, ctx: _Ctx, *, force_private: bool = False) -> None:
     if not ctx.apply:
         return
-    _mkdirs(dest.parent, ctx.canonical)
+    _mkdirs(dest.parent)
     tmp = dest.with_name(f".{dest.name}.migrate-tmp")
     shutil.copyfile(src, tmp)
     os.chmod(tmp, 0o600 if force_private else _private_mode(src))
@@ -916,12 +947,22 @@ def _process_link(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
             return Item(rel, SKIP_IDENTICAL, f"same link -> {target}")
         return Item(rel, CONFLICT, "canonical already has a different entry here; link not created")
     if ctx.apply:
-        _mkdirs(dest.parent, ctx.canonical)
+        _mkdirs(dest.parent)
         os.symlink(target, dest)
     return Item(rel, LINK, f"-> {target}{note}")
 
 
 def _process(src: Path, dest: Path, rel: str, ctx: _Ctx) -> None:
+    try:
+        _process_entry(src, dest, rel, ctx)
+    except (OSError, sqlite3.Error) as error:
+        if not ctx.apply:
+            raise
+        ctx.items.append(Item(rel, CONFLICT, f"migration stopped: {error}"))
+        raise _ApplyStopped from error
+
+
+def _process_entry(src: Path, dest: Path, rel: str, ctx: _Ctx) -> None:
     from tokenpak import _paths
 
     name = src.name
@@ -981,34 +1022,47 @@ def busy_reasons(legacy: Path, canonical: Path, *, wait: bool = True) -> list[st
     from tokenpak.cli.commands import update_apply
 
     reasons: list[str] = []
-    if wait:
-        reason, _ = update_apply.idle_gate()
-    else:
-        reason = update_apply.busy_reason()
-    if reason:
-        reasons.append(f"the proxy is in use ({reason})")
-    for held in _open_by_others([legacy, canonical]):
-        reasons.append(f"a running process has {held} open (a companion session is active)")
-    for locked in _locked_targets(canonical):
+    errors: list[str] = []
+    try:
+        reason = update_apply.idle_gate()[0] if wait else update_apply.busy_reason()
+        if reason:
+            reasons.append(f"the proxy is in use ({reason})")
+    except OSError as error:
+        errors.append(f"proxy activity probe: {error}")
+    try:
+        for held in _open_by_others([legacy, canonical]):
+            reasons.append(f"a running process has {held} open (a companion session is active)")
+    except OSError as error:
+        errors.append(f"open database probe: {error}")
+    for locked in _locked_targets(canonical, errors):
         reasons.append(f"{locked} is locked by another connection")
+    if errors and not reasons:
+        raise _IdleProbeError("; ".join(errors))
     return reasons
 
 
-def _locked_targets(canonical: Path) -> list[str]:
+def _locked_targets(canonical: Path, errors: list[str]) -> Iterator[str]:
     """Existing canonical state databases that cannot take a write lock now."""
     from tokenpak import _paths
 
-    found: list[str] = []
+    def visit(path: Path, *, top: bool = False) -> Iterator[str]:
+        try:
+            mode = path.stat().st_mode
+            if stat.S_ISDIR(mode) and (top or not path.is_symlink()):
+                for child in sorted(path.iterdir()):
+                    yield from visit(child)
+            elif stat.S_ISREG(mode) and _is_sqlite(path, strict=True):
+                _check_unlocked(path)
+        except _Busy:
+            yield str(path.relative_to(canonical))
+        except (FileNotFoundError, NotADirectoryError):
+            # A missing entry or dangling link cannot hold an open database.
+            pass
+        except (OSError, sqlite3.Error) as error:
+            errors.append(f"{path}: {error}")
+
     for name in sorted(_paths.product_state_names()):
-        top = canonical / name
-        files = [top] if top.is_file() else list(top.rglob("*")) if top.is_dir() else []
-        for path in files:
-            if path.is_file() and _is_sqlite(path):
-                try:
-                    _check_unlocked(path)
-                except _Busy:
-                    found.append(str(path.relative_to(canonical)))
-    return found
+        yield from visit(canonical / name, top=True)
 
 
 # --------------------------------------------------------------------------
@@ -1037,7 +1091,10 @@ def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Op
         ctx = _Ctx(legacy, canonical, apply, Path(scratch), stamp)
         for entry in sorted(legacy.iterdir(), key=lambda p: p.name):
             if entry.name in state:
-                _process(entry, canonical / entry.name, entry.name, ctx)
+                try:
+                    _process(entry, canonical / entry.name, entry.name, ctx)
+                except _ApplyStopped:
+                    break
             elif entry.name.endswith(_LEGACY_SUFFIX) or _is_sidecar(entry.name, state):
                 continue
             else:
@@ -1133,6 +1190,7 @@ def run(args: Any) -> int:
         return EXIT_OK
 
     notes: list[str] = []
+    probe_error = None
     blocked_root = _is_dangling(canonical)
     if blocked_root:
         items = [Item(".", CONFLICT, "canonical home is a dangling link or junction")]
@@ -1140,6 +1198,9 @@ def run(args: Any) -> int:
     elif apply:
         try:
             reasons = busy_reasons(legacy, canonical)
+        except _IdleProbeError as error:
+            probe_error = error
+            reasons = []
         except Exception as error:  # a failed probe must not read as "idle"
             reasons = [f"the idle check could not complete ({error})"]
         if reasons:
@@ -1175,7 +1236,10 @@ def run(args: Any) -> int:
         except Exception:
             notes = []
 
-    if not blocked_root:
+    if probe_error is not None:
+        items = [Item(".", CONFLICT, f"the idle check could not complete: {probe_error}")]
+        backup_dir = None
+    elif not blocked_root:
         try:
             items, backup_dir = build(legacy, canonical, apply=apply)
         except _Busy as error:
