@@ -12,11 +12,12 @@ import pytest
 pytestmark = pytest.mark.needs_fast_host
 
 
+# Set TOKENPAK_TEST_PROXY_PORT to check a proxy on a different port.
 def _proxy_reachable() -> bool:
     """Return True if tokenpak proxy is reachable on localhost."""
     import os
 
-    port = int(os.environ.get("TOKENPAK_PORT", "8766"))
+    port = int(os.environ.get("TOKENPAK_TEST_PROXY_PORT", "8766"))
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=1):
             return True
