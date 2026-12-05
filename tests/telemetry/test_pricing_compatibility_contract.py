@@ -9,6 +9,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1262,6 +1263,311 @@ def test_forecast_provenance_uses_valid_rows_of_a_mixed_catalog(
     assert (known.catalog_version, known.freshness) == ("v9", PriceFreshness.FRESH)
     unknown = _catalog_provenance(turns("gpt-eligible-1", "gpt-bad-rate-1"), as_of)
     assert unknown.freshness == PriceFreshness.UNKNOWN
+
+
+# ---------------------------------------------------------------------------
+# A skipped row that claims a name a readable row holds
+# ---------------------------------------------------------------------------
+
+# Rates that make PricingCatalog skip a row (null is a valid cache rate).
+_SKIPPING_RATES = [
+    pytest.param(field, value, id=f"{field}-{value_id}")
+    for field in ("input", "cache_read")
+    for value, value_id in zip(_BAD_RATES, _BAD_RATE_IDS)
+    if not (field == "cache_read" and value is None)
+]
+# The rates the formal review named, for the slower production-caller tests.
+_NAMED_SKIPPING_RATES = [
+    pytest.param("input", -1, id="input-negative"),
+    pytest.param("input", float("inf"), id="input-inf"),
+    pytest.param("input", float("nan"), id="input-nan"),
+    pytest.param("cache_read", -0.5, id="cache_read-negative-fraction"),
+]
+_GPT_4O = {"provider": "openai", "tier": 3, "input": 2.5, "output": 10}
+_GPT_5 = {"provider": "openai", "tier": 3, "input": 1.25, "output": 10, "aliases": ["gpt-5-latest"]}
+_TURBO = {"provider": "openai", "tier": 1, "input": 0.5, "output": 1.5}
+# Requests that base prices as gpt-4o, and as gpt-5, in the catalogs below.
+_GPT_4O_REQUESTS = [
+    "gpt-4o",
+    "gpt-4o-20240806",
+    "gpt-4o-2024-08-06",
+    "gpt-4o-audio-preview",
+    "gpt-4o-search",
+    "gpt-4o-search-preview",
+]
+_GPT_5_REQUESTS = [
+    "gpt-5",
+    "gpt-5-latest",
+    "gpt-5-latest-20250101",
+    "gpt-5-latest-preview",
+    "gpt-5-2025-08-07",
+]
+
+
+def _skipped_row(field: str, value: object, aliases: list[str]) -> dict[str, object]:
+    """Return a row that PricingCatalog skips for its *field* rate."""
+    # Tier 4 keeps the row out of the registry's cheaper-model search on base too.
+    row: dict[str, object] = {
+        "provider": "openai",
+        "tier": 4,
+        "input": 5,
+        "output": 15,
+        "aliases": aliases,
+    }
+    row[field] = value
+    return row
+
+
+def _collision_catalog(
+    field: str, value: object, valid_alias_holder: str = "gpt-5"
+) -> dict[str, object]:
+    """Return a catalog where skipped rows claim names that readable rows hold.
+
+    ``chatgpt-4o-latest`` is skipped and lists the model id ``gpt-4o`` as an
+    alias. ``openai-next`` is skipped and lists ``gpt-5-latest``. When
+    *valid_alias_holder* is ``"gpt-5"``, the later row ``gpt-5`` takes that alias
+    back; when it is ``"skipped-row"``, the skipped row takes it from ``gpt-5``.
+    """
+    models: dict[str, object] = {
+        "chatgpt-4o-latest": _skipped_row(field, value, ["gpt-4o", "chatgpt-4o-alias"]),
+        "gpt-4o": _GPT_4O,
+        "gpt-3.5-turbo": _TURBO,
+    }
+    skipped_next = _skipped_row(field, value, ["gpt-5-latest", "next-only"])
+    if valid_alias_holder == "gpt-5":
+        models.update({"openai-next": skipped_next, "gpt-5": _GPT_5})
+    else:
+        models.update({"gpt-5": _GPT_5, "openai-next": skipped_next})
+    return models
+
+
+def _collision_readers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, models: dict[str, object]
+) -> tuple[Any, list[Any]]:
+    """Load *models* through the registry, ``PricingCatalog.load`` and ``from_dict``."""
+    from tokenpak.models import _registry
+    from tokenpak.telemetry.pricing import PricingCatalog
+
+    path = tmp_path / "seed_catalog.json"
+    payload = {"_meta": {"version": "v-collision"}, "models": models}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return _registry.ModelRegistry(), [PricingCatalog.load(path), PricingCatalog.from_dict(data)]
+
+
+@pytest.mark.parametrize("order", ["skipped-row-first", "skipped-row-last"])
+@pytest.mark.parametrize(("field", "value"), _SKIPPING_RATES)
+def test_model_id_keeps_its_price_when_a_skipped_row_lists_it_as_an_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object, order: str
+) -> None:
+    skipped = _skipped_row(field, value, ["gpt-4o", "chatgpt-4o-alias"])
+    rows = {"gpt-4o": _GPT_4O, "gpt-3.5-turbo": _TURBO}
+    if order == "skipped-row-first":
+        models = {"chatgpt-4o-latest": skipped, **rows}
+    else:
+        models = {**rows, "chatgpt-4o-latest": skipped}
+    registry, catalogs = _collision_readers(tmp_path, monkeypatch, models)
+    for catalog in catalogs:
+        for request in _GPT_4O_REQUESTS:
+            assert catalog.get_model(request) is catalog.models["gpt-4o"], request
+            assert catalog.compute_cost(request, 1000, 1000, 0).pricing_version == "v-collision"
+        assert catalog.get_model("gpt-3.5-turbo-0125") is catalog.models["gpt-3.5-turbo"]
+    for request in _GPT_4O_REQUESTS:
+        assert registry.resolve(request).model_id == "gpt-4o", request
+    assert registry.get_cheaper_alternative("gpt-4o-audio-preview") == ("gpt-3.5-turbo", 0.8)
+
+
+@pytest.mark.parametrize(("field", "value"), _SKIPPING_RATES)
+def test_alias_keeps_its_price_when_a_later_row_takes_it_from_a_skipped_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    models = {
+        "openai-next": _skipped_row(field, value, ["gpt-5-latest", "next-only"]),
+        "gpt-5": _GPT_5,
+        "gpt-3.5-turbo": _TURBO,
+    }
+    registry, catalogs = _collision_readers(tmp_path, monkeypatch, models)
+    for catalog in catalogs:
+        assert catalog.aliases["gpt-5-latest"] == "gpt-5"
+        for request in _GPT_5_REQUESTS:
+            assert catalog.get_model(request) is catalog.models["gpt-5"], request
+            assert catalog.compute_cost(request, 1000, 1000, 0).pricing_version == "v-collision"
+        assert catalog.get_model("gpt-3.5-turbo-0125") is catalog.models["gpt-3.5-turbo"]
+    for request in _GPT_5_REQUESTS:
+        assert registry.resolve(request).model_id == "gpt-5", request
+    assert registry.get_cheaper_alternative("gpt-5-latest") == ("gpt-3.5-turbo", 0.6)
+
+
+@pytest.mark.parametrize("holder", ["skipped-row-only", "taken-from-gpt-5"])
+@pytest.mark.parametrize(("field", "value"), _SKIPPING_RATES)
+def test_alias_of_a_skipped_row_takes_no_part_in_the_prefix_match(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: object,
+    holder: str,
+) -> None:
+    gpt_5 = dict(_GPT_5)
+    if holder == "skipped-row-only":
+        del gpt_5["aliases"]
+    models = {
+        "gpt-5": gpt_5,
+        "gpt-4o": _GPT_4O,
+        "openai-next": _skipped_row(field, value, ["gpt-5-latest", "gpt-4o-mini"]),
+    }
+    _registry_obj, catalogs = _collision_readers(tmp_path, monkeypatch, models)
+    for catalog in catalogs:
+        # As on base, only catalog ids take part in the prefix match, so the
+        # longer aliases of the skipped row do not hide gpt-5 or gpt-4o.
+        for request in ("gpt-5-2025-08-07", "gpt-5-latest-preview"):
+            assert catalog.get_model(request) is catalog.models["gpt-5"], request
+        assert catalog.get_model("gpt-4o-2024-08-06") is catalog.models["gpt-4o"]
+
+
+@pytest.mark.parametrize("holder", ["gpt-5", "skipped-row"])
+@pytest.mark.parametrize(("field", "value"), _SKIPPING_RATES)
+def test_names_that_only_a_skipped_row_holds_have_no_price(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: object,
+    holder: str,
+) -> None:
+    models = _collision_catalog(field, value, valid_alias_holder=holder)
+    _registry_obj, catalogs = _collision_readers(tmp_path, monkeypatch, models)
+    requests = [
+        "chatgpt-4o-latest",
+        "chatgpt-4o-latest-20250101",
+        "chatgpt-4o-latest-preview",
+        "chatgpt-4o-alias",
+        "chatgpt-4o-alias-20250101",
+        "openai-next",
+        "openai-next-20250101",
+        "openai-next-preview",
+        "next-only",
+        "next-only-20250101",
+    ]
+    if holder == "skipped-row":
+        # The later skipped row took the alias from gpt-5, as in the registry.
+        requests += ["gpt-5-latest", "gpt-5-latest-20250101"]
+    for catalog in catalogs:
+        for request in requests:
+            assert catalog.get_model(request) is None, request
+            assert catalog.compute_cost(request, 1000, 1000, 0).pricing_version == "unknown"
+        # The readable rows keep their own names.
+        for request in ("gpt-4o", "gpt-4o-2024-08-06", "gpt-4o-audio-preview"):
+            assert catalog.get_model(request) is catalog.models["gpt-4o"], request
+        for request in ("gpt-5", "gpt-5-2025-08-07", "gpt-5-latest-preview"):
+            assert catalog.get_model(request) is catalog.models["gpt-5"], request
+
+
+@pytest.mark.parametrize(("field", "value"), _SKIPPING_RATES)
+def test_dated_alias_of_a_skipped_row_is_not_priced_as_its_undated_neighbour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    models = {
+        "gpt-4o": _GPT_4O,
+        "gpt-4o-snapshot": _skipped_row(field, value, ["gpt-4o-20240513"]),
+    }
+    _registry_obj, catalogs = _collision_readers(tmp_path, monkeypatch, models)
+    for catalog in catalogs:
+        # Without the date the name is gpt-4o, but the exact name decides first.
+        assert catalog.get_model("gpt-4o-20240513") is None
+        assert catalog.compute_cost("gpt-4o-20240513", 1000, 1000, 0).pricing_version == "unknown"
+
+
+def _collision_pricing_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    """Point the bundled pricing catalog at :func:`_collision_catalog`."""
+    from tokenpak.telemetry import pricing as pricing_module
+
+    path = tmp_path / "pricing_catalog.json"
+    payload = {
+        "_meta": {"version": "v9", "updated": "2026-12-01"},
+        "models": _collision_catalog(field, value),
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(pricing_module, "_CATALOG_PATH", path)
+    monkeypatch.setattr(pricing_module, "_default_catalog", None)
+
+
+def _seed_turns(*models: str) -> list[object]:
+    from types import SimpleNamespace
+
+    return [SimpleNamespace(row=SimpleNamespace(pricing_source="seed", model=m)) for m in models]
+
+
+@pytest.mark.parametrize(("field", "value"), _NAMED_SKIPPING_RATES)
+def test_pricing_callers_keep_valid_prices_beside_a_skipped_row_that_claims_their_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    from datetime import datetime, timezone
+
+    from tokenpak.proxy.session_forecast import PriceFreshness, _catalog_provenance
+    from tokenpak.telemetry.pricing import compute_baseline_cost
+
+    _collision_pricing_module(tmp_path, monkeypatch, field, value)
+    for request in _GPT_4O_REQUESTS:
+        assert compute_baseline_cost(request, 1_000_000) == pytest.approx(2.5), request
+    for request in _GPT_5_REQUESTS:
+        assert compute_baseline_cost(request, 1_000_000) == pytest.approx(1.25), request
+    as_of = datetime(2026, 12, 4, tzinfo=timezone.utc)
+    known = _catalog_provenance(_seed_turns(*_GPT_4O_REQUESTS, *_GPT_5_REQUESTS), as_of)
+    assert (known.catalog_version, known.freshness) == ("v9", PriceFreshness.FRESH)
+
+
+@pytest.mark.parametrize(("field", "value"), _NAMED_SKIPPING_RATES)
+def test_pricing_callers_give_no_price_to_names_that_only_a_skipped_row_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    from datetime import datetime, timezone
+
+    from tokenpak.proxy.session_forecast import PriceFreshness, _catalog_provenance
+    from tokenpak.telemetry.pricing import compute_baseline_cost
+
+    _collision_pricing_module(tmp_path, monkeypatch, field, value)
+    as_of = datetime(2026, 12, 4, tzinfo=timezone.utc)
+    for request in ("chatgpt-4o-latest", "chatgpt-4o-alias", "openai-next", "next-only-20250101"):
+        assert compute_baseline_cost(request, 1_000_000) == 0.0, request
+        provenance = _catalog_provenance(_seed_turns("gpt-4o", request), as_of)
+        assert provenance.freshness == PriceFreshness.UNKNOWN, request
+
+
+def _collision_pricing_endpoint_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> list[str]:
+    """Return the models that ``/v1/pricing`` lists for :func:`_collision_catalog`."""
+    testclient = pytest.importorskip("fastapi.testclient", reason="requires the serve extra")
+    from tokenpak.telemetry.server import create_app
+    from tokenpak.telemetry.storage import TelemetryDB
+
+    _collision_pricing_module(tmp_path, monkeypatch, field, value)
+    db = tmp_path / "http.db"
+    CostEngine(str(db))
+    with testclient.TestClient(create_app(db_path=str(db), storage=TelemetryDB(db))) as client:
+        response = client.get("/v1/pricing")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["version"] == "v9"
+    return body["models"]
+
+
+@pytest.mark.parametrize(("field", "value"), _NAMED_SKIPPING_RATES)
+def test_pricing_endpoint_lists_readable_rows_beside_a_skipped_row_that_claims_their_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    models = _collision_pricing_endpoint_models(tmp_path, monkeypatch, field, value)
+    assert {"gpt-3.5-turbo", "gpt-4o", "gpt-5"} <= set(models)
+
+
+@pytest.mark.parametrize(("field", "value"), _NAMED_SKIPPING_RATES)
+def test_pricing_endpoint_leaves_out_a_skipped_row_that_claims_a_readable_row_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    models = _collision_pricing_endpoint_models(tmp_path, monkeypatch, field, value)
+    assert models == ["gpt-3.5-turbo", "gpt-4o", "gpt-5"]
 
 
 # Imports the cost module with a replacement seed catalog, then reads the seed
