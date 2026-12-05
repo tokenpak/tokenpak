@@ -287,7 +287,7 @@ def read_migration_receipt(*, preserve_decimal_text: bool = False) -> Optional[d
             migration_receipt_path().read_text(encoding="utf-8"),
             parse_float=str if preserve_decimal_text else None,
         )
-    except (OSError, ValueError):
+    except (OSError, RecursionError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
