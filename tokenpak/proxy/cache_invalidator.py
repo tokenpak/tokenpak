@@ -249,7 +249,7 @@ def _body_signature(body: Union[bytes, str]) -> Optional[_BodySignature]:
     try:
         # json.loads(bytes) would also accept UTF-16, UTF-32 and surrogates
         # encoded as UTF-8; a provider reads UTF-8 JSON, so decode strictly.
-        text = body.decode("utf-8-sig") if isinstance(body, (bytes, bytearray)) else body
+        text = body if isinstance(body, str) else bytes(body).decode("utf-8-sig")
         parsed = json.loads(text)
     except (ValueError, RecursionError):
         # ValueError covers invalid UTF-8, invalid JSON and integers over
