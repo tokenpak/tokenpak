@@ -26,6 +26,8 @@ _SEED_CATALOG_PATH = Path(__file__).parent / "data" / "seed_catalog.json"
 
 # Strip trailing date suffixes like -20261015 or -20241022
 _DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
+# A savings quote can use either snapshot date format, with consistent separators.
+_SNAPSHOT_SUFFIX_RE = re.compile(r"-([0-9]{4})(-?)([0-9]{2})\2([0-9]{2})\Z")
 
 # Long-context tier marker, e.g. "claude-fable-5[1m]" — the provider's
 # 1M-input-token tier of the base model.
@@ -67,15 +69,17 @@ def _utc_today() -> date:
     return datetime.now(timezone.utc).date()
 
 
-def _is_supported_prefix_variant(suffix: str) -> bool:
-    """Recognize the long-context marker and hyphenated snapshot dates."""
-    if suffix == _LONG_CONTEXT_SUFFIX:
-        return True
+def _snapshot_base(model: str) -> str:
+    """Strip a valid calendar snapshot suffix from a model identifier."""
+    match = _SNAPSHOT_SUFFIX_RE.search(model)
+    if match is None:
+        return model
+    year, _separator, month, day = match.groups()
     try:
-        snapshot = date.fromisoformat(suffix[1:])
+        date(int(year), int(month), int(day))
     except ValueError:
-        return False
-    return suffix == f"-{snapshot.isoformat()}"
+        return model
+    return model[: match.start()]
 
 
 def _is_lower_rate(candidate: float, current: float) -> bool:
@@ -292,7 +296,9 @@ class ModelRegistry:
                 return self._models[canonical]
 
             # 3. Strip date suffix
-            stripped = _DATE_SUFFIX_RE.sub("", model)
+            stripped = (
+                _snapshot_base(model) if require_source_match else _DATE_SUFFIX_RE.sub("", model)
+            )
             if stripped != model and model not in self._skipped:
                 if stripped in self._models:
                     return self._models[stripped]
@@ -311,7 +317,7 @@ class ModelRegistry:
             if any(model.startswith(mid) and len(mid) > best_len for mid in self._skipped):
                 best_match = None
             if best_match is not None and (
-                not require_source_match or _is_supported_prefix_variant(model[best_len:])
+                not require_source_match or model[best_len:] == _LONG_CONTEXT_SUFFIX
             ):
                 return best_match
 
