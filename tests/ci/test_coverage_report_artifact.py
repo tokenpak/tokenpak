@@ -4,8 +4,10 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import sys
 import textwrap
+import types
 from copy import deepcopy
 from pathlib import Path
 
@@ -351,6 +353,7 @@ CONFIG_FILENAMES = (
     ".coveragerc.toml",
 )
 BUILD_SYSTEM = {"requires": ["setuptools>=64"], "build-backend": "setuptools.build_meta"}
+SETUPTOOLS_DYNAMIC = {"version": {"attr": "tokenpak.__version__"}}
 # `python -m pytest` and `python -m coverage` import from the repository root
 # first, so the root holds no modules and only these packages.
 ROOT_PACKAGES = {"tests", "tokenpak"}
@@ -371,8 +374,16 @@ CONFTEST_SHA256 = {
 }
 
 
+def is_junction(path):
+    if hasattr(path, "is_junction"):
+        return path.is_junction()
+    # Python 3.10 and 3.11 have no Path.is_junction; a junction is a reparse point.
+    attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
 def is_link(path):
-    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+    return path.is_symlink() or is_junction(path)
 
 
 def walk_tests_dir(root):
@@ -414,6 +425,9 @@ def assert_coverage_config(root):
     pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["build-system"] == BUILD_SYSTEM
     assert "pytest11" not in pyproject["project"].get("entry-points", {})
+    # setuptools can also read entry points from a file named under dynamic.
+    assert pyproject["project"].get("dynamic") == ["version"]
+    assert pyproject["tool"]["setuptools"].get("dynamic") == SETUPTOOLS_DYNAMIC
     tool = pyproject["tool"]
     assert set(tool["pytest"]) == {"ini_options"}, tool["pytest"]
     settings = dict(tool["pytest"]["ini_options"])
@@ -1058,6 +1072,19 @@ CONFIG_CHANGES = [
         ),
     ),
     (
+        "dynamic-entry-points",
+        None,
+        ('dynamic = ["version"]', 'dynamic = ["version", "entry-points"]'),
+    ),
+    (
+        "setuptools-dynamic-entry-points",
+        None,
+        (
+            'version = {attr = "tokenpak.__version__"}\n',
+            'version = {attr = "tokenpak.__version__"}\nentry-points = {file = ["entry_points.cfg"]}\n',
+        ),
+    ),
+    (
         "pytest11-entry-point",
         None,
         (
@@ -1183,6 +1210,24 @@ class FakePath:
 )
 def test_is_link_detects_symlinks_and_junctions(symlink, junction, expected):
     assert is_link(FakePath(symlink, junction)) is expected
+
+
+class OldPath:
+    def is_symlink(self):
+        return False
+
+
+@pytest.mark.parametrize(
+    "attributes,expected", [(stat.FILE_ATTRIBUTE_REPARSE_POINT, True), (0, False), (None, False)]
+)
+def test_is_link_reads_reparse_points_without_is_junction(monkeypatch, attributes, expected):
+    result = (
+        types.SimpleNamespace()
+        if attributes is None
+        else types.SimpleNamespace(st_file_attributes=attributes)
+    )
+    monkeypatch.setattr(os, "lstat", lambda path: result)
+    assert is_link(OldPath()) is expected
 
 
 def test_coverage_config_allows_other_root_directories(config_copy):
