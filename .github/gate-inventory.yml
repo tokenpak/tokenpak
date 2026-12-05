@@ -28,3 +28,4 @@ files:
   secret-scan.yml: bba5dbc96b88734320631c4d45617d1173e7b916ba379b15f4c0abd6d6aa0de2
   trust-conformance.yml: f2d3866ed8914d2f781bb51b693fa136f78a15c0ffcb50f5f5350d935f284fef
   windows-launcher-smoke.yml: c5fae52bcd5acbbe65dd7fb13a050e4fc3438c64f65ead957ee312bb6e8b7ad1
+  latest-dependencies.yml: 18e7a02c85c0078e4a43aeb884b4dd954c3b184a055df9068de060753a772953
