@@ -28,6 +28,7 @@ def _expected():
         next(s for s in jobs[j]["steps"] if "python -m pytest tests/" in s.get("run", ""))
         for j in ("full_python", "integration_chaos")
     ]
+    tests[1]["if"] = "${{ !cancelled() && steps.setup_complete.outcome == 'success' }}"
     return {
         "name": "Latest dependency releases",
         "on": {"schedule": [{"cron": "37 9 * * *"}], "workflow_dispatch": "null"},
@@ -53,7 +54,11 @@ def _expected():
                         "name": "Install latest dependency releases",
                         "run": 'python -m pip install -e ".[dev]"',
                     },
-                    {"name": "List installed versions", "run": "python -m pip list"},
+                    {
+                        "name": "List installed versions",
+                        "id": "setup_complete",
+                        "run": "python -m pip list",
+                    },
                     *tests,
                     {
                         "name": "Explain dependency test failure",
@@ -268,3 +273,21 @@ def test_action_updates_accept_any_full_sha():
     for step in workflow["jobs"]["latest"]["steps"][:2]:
         step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
     _assert_workflow(workflow)
+
+
+@pytest.mark.parametrize("setup", ["success", "failure", "skipped", "cancelled"])
+@pytest.mark.parametrize("first_failed", [False, True])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_partition_outcomes(setup, first_failed, cancelled):
+    """Exercise the status expression, including the implicit success default."""
+    steps = _load(WORKFLOW)["jobs"]["latest"]["steps"]
+    expression = steps[5].get("if", "success()")
+    expression = expression.removeprefix("${{").removesuffix("}}").strip()
+    expression = expression.replace("!cancelled()", repr(not cancelled))
+    expression = expression.replace("steps.setup_complete.outcome", repr(setup))
+    expression = expression.replace("success()", repr(setup == "success" and not first_failed))
+    expression = expression.replace("&&", " and ")
+    assert eval(expression, {"__builtins__": {}}) == (setup == "success" and not cancelled)
+    assert steps[3]["id"] == "setup_complete"
+    assert "if" not in steps[4]
+    assert all("continue-on-error" not in step for step in steps)

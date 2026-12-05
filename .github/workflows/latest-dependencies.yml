@@ -25,6 +25,7 @@ jobs:
     - name: Install latest dependency releases
       run: python -m pip install -e ".[dev]"
     - name: List installed versions
+      id: setup_complete
       run: python -m pip list
     - name: Run full applicable Python suite
       run: |
@@ -32,6 +33,7 @@ jobs:
           --continue-on-collection-errors \
           -m "not integration and not chaos and not slow and not needs_fast_host"
     - name: Run integration, chaos, and slow partitions
+      if: ${{ !cancelled() && steps.setup_complete.outcome == 'success' }}
       env:
         TOKENPAK_TEST_MODE: '1'
       run: |
