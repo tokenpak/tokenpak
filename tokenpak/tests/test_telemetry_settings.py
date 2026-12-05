@@ -271,7 +271,7 @@ class TestTelemetryConfig:
     def test_default_server_config(self):
         cfg = ServerConfig()
         assert cfg.port == 17888
-        assert cfg.host == "0.0.0.0"
+        assert cfg.host == "127.0.0.1"
 
     def test_custom_server_port(self):
         cfg = ServerConfig(port=9999)

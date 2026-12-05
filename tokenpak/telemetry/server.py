@@ -11,7 +11,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Optional
@@ -19,6 +19,7 @@ from typing import Annotated, Any, Optional
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse as _JSONResponse
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, FiniteFloat
 
 
@@ -708,19 +709,37 @@ def create_app(
     async def handle_request_validation_error(
         request: Request, exc: RequestValidationError
     ) -> Response:
+        endpoint = request.scope.get("endpoint")
         try:
             return await request_validation_exception_handler(request, exc)
-        except (UnicodeEncodeError, ValueError):
-            if request.scope.get("endpoint") not in (build_capsule, ingest):
+        except (TypeError, ValueError, RecursionError) as render_error:
+            if endpoint not in (build_capsule, ingest):
                 raise
-            # The default renderer cannot echo non-finite floats or lone surrogates.
-            errors = [
-                {key: value for key, value in error.items() if key != "input"}
-                for error in exc.errors()
-            ]
-            return await request_validation_exception_handler(
-                request, RequestValidationError(errors)
-            )
+            if isinstance(render_error, ValueError):
+                try:
+                    # Retry without input that cannot be echoed as JSON.
+                    details = exc.errors()
+                    if not isinstance(details, Sequence) or isinstance(details, (str, bytes)):
+                        raise TypeError("Expected a sequence of validation records")
+                    errors = []
+                    for error in details:
+                        if not isinstance(error, Mapping):
+                            raise TypeError("Expected a validation record mapping")
+                        errors.append(
+                            {key: value for key, value in error.items() if key != "input"}
+                        )
+                    return await request_validation_exception_handler(
+                        request, RequestValidationError(errors)
+                    )
+                except Exception:
+                    # A malformed record or metadata value can also fail during the retry.
+                    pass
+        return _JSONResponse(
+            status_code=422,
+            content={
+                "detail": [{"loc": ["body"], "type": "value_error", "msg": "Invalid request body"}]
+            },
+        )
 
     _rollup_state: dict[str, float | None] = {"last_refresh": None}
 

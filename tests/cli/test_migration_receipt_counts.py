@@ -2,6 +2,7 @@
 
 import json
 import os
+from decimal import localcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,18 +14,34 @@ from tokenpak import _paths
 from tokenpak.core import config_loader
 
 
-@pytest.mark.parametrize("count", [4, 5, 6, 999, 1000, 1001])
-def test_doctor_checks_config_independently_of_legacy_scan_limit(homes, capsys, monkeypatch, count):
+@pytest.mark.parametrize(
+    ("count", "config_newer"),
+    [(4, True), (5, True), (6, True), (999, True), (1000, True), (1001, True), (1001, False)],
+)
+def test_doctor_checks_config_independently_of_legacy_scan_limit(
+    homes, capsys, monkeypatch, count, config_newer
+):
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
-    (legacy / "config.yaml").write_text("a: 9\nb: 2\n", encoding="utf-8")
+    config = legacy / "config.yaml"
+    config.write_text("a: 9\nb: 2\n", encoding="utf-8")
+    receipt_ns = 1_700_000_000_000_000_000
+    later_ns = receipt_ns + 2_000_000_000
+    config_ns = later_ns if config_newer else receipt_ns - 2_000_000_000
+    os.utime(config, ns=(config_ns, config_ns))
     artifacts = legacy / "artifacts"
     artifacts.mkdir()
     for number in range(count):
-        (artifacts / f"{number:04}.json").touch()
-    _paths.migration_receipt_path().write_text('{"summary": {}, "epoch": 0}', encoding="utf-8")
+        sibling = artifacts / f"{number:04}.json"
+        sibling.touch()
+        os.utime(sibling, ns=(later_ns, later_ns))
+    _paths.migration_receipt_path().write_text(
+        '{"summary": {}, "epoch": 1700000000}', encoding="utf-8"
+    )
 
-    expected = [f"artifacts/{number:04}.json" for number in range(count)] + ["config.yaml"]
+    expected = [f"artifacts/{number:04}.json" for number in range(count)]
+    if config_newer:
+        expected.append("config.yaml")
     assert _paths.legacy_written_since_migration() == expected[:5]
     assert _paths.legacy_written_since_migration(limit=1000) == expected[:1000]
     assert config_loader.load_config() == {"a": 1}
@@ -39,8 +56,11 @@ def test_doctor_checks_config_independently_of_legacy_scan_limit(homes, capsys, 
 
     monkeypatch.setattr(Path, "iterdir", count_artifact_scans)
     row = _doctor_row(capsys, "home_config")
-    assert row and row["status"] == "warn"
-    assert "Legacy-only settings: b." in row["detail"]
+    if config_newer:
+        assert row and row["status"] == "warn"
+        assert "Legacy-only settings: b." in row["detail"]
+    else:
+        assert row is None
     assert scans == 1
 
 
@@ -51,6 +71,8 @@ def test_doctor_checks_config_independently_of_legacy_scan_limit(homes, capsys, 
         ("a: 9\n", '{"summary": {}, "epoch": 0}', False),
         ("a: 9\nb: 2\n", '{"summary": {}, "epoch": 4102444800}', False),
         ("a: 9\nb: 2\n", None, True),
+        ("a: 9\nb: 2\n", "", True),
+        ("a: 9\nb: 2\n", "\ufeff", True),
         ("a: 9\nb: 2\n", "[]", True),
         ("a: 9\nb: 2\n", '{"summary": {}, "status": []}', True),
     ],
@@ -73,6 +95,7 @@ def test_doctor_preserves_legacy_settings_warning_conditions(
     assert (_doctor_row(capsys, "home_config") is not None) == warn
 
 
+@pytest.mark.parametrize("precision", [28, 6])
 @pytest.mark.parametrize(
     ("stored_ns", "epoch", "newer"),
     [
@@ -86,10 +109,13 @@ def test_doctor_preserves_legacy_settings_warning_conditions(
         (0, "1699999999.999999999", True),
         (-2_000_000_000, "1700000000", False),
         (2_000_000_000, "1700000000", True),
+        (500_000_000, "1700000000", True),
+        (750_000_000, "1700000000.25", True),
+        (750_000_000, '"1700000000.25"', True),
     ],
 )
 def test_doctor_compares_observed_mtime_without_float_rounding(
-    homes, capsys, monkeypatch, stored_ns, epoch, newer
+    homes, capsys, monkeypatch, stored_ns, epoch, newer, precision
 ):
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
@@ -113,9 +139,11 @@ def test_doctor_compares_observed_mtime_without_float_rounding(
         return actual
 
     monkeypatch.setattr(Path, "stat", config_stat)
-    boundary = _boundary_row(capsys)
-    assert ("legacy home written after migration" in boundary["message"]) == newer
-    assert (_doctor_row(capsys, "home_config") is not None) == newer
+    with localcontext() as context:
+        context.prec = precision
+        boundary = _boundary_row(capsys)
+        assert ("legacy home written after migration" in boundary["message"]) == newer
+        assert (_doctor_row(capsys, "home_config") is not None) == newer
 
 
 @pytest.mark.parametrize(
@@ -264,6 +292,7 @@ def test_doctor_interprets_explicit_empty_list(homes, capsys, summary_fields, st
         pytest.param("null", "unknown", id="null"),
         pytest.param("[]", "unknown", id="list"),
         pytest.param("true", "unknown", id="boolean"),
+        pytest.param(r'"\ud800"', "unknown", id="lone-surrogate"),
         pytest.param("-1", "unknown", id="negative"),
         pytest.param("NaN", "unknown", id="nan"),
         pytest.param("Infinity", "unknown", id="infinity"),
@@ -319,3 +348,167 @@ def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_json
         else:
             assert "legacy home written after migration" in boundary["message"]
             assert "config.yaml" in boundary["detail"]
+
+
+@pytest.mark.parametrize("state", ["complete", "legacy-written", "incomplete"])
+@pytest.mark.parametrize(
+    ("date_fields", "expected"),
+    [
+        pytest.param({}, "an earlier run", id="missing"),
+        pytest.param({"migrated_at_utc": None}, "an earlier run", id="null"),
+        pytest.param(
+            {"migrated_at_utc": "2026-10-01T00:00:00Z"}, "2026-10-01T00:00:00Z", id="valid"
+        ),
+        pytest.param(
+            {"migrated_at_utc": "2024-02-29T12:34:56Z"}, "2024-02-29T12:34:56Z", id="leap-day"
+        ),
+        *[
+            pytest.param({"migrated_at_utc": value}, "an earlier run", id=case)
+            for case, value in [
+                ("empty-text", ""),
+                ("whitespace", " \t"),
+                ("numeric-text", "0"),
+                ("other-text", "legacy display date"),
+                ("zero", 0),
+                ("negative", -1),
+                ("fractional", 0.5),
+                ("false", False),
+                ("true", True),
+                ("empty-list", []),
+                ("nonempty-list", ["2026-10-01T00:00:00Z"]),
+                ("empty-object", {}),
+                ("object", {"date": "2026-10-01T00:00:00Z"}),
+                ("nan", float("nan")),
+                ("infinity", float("inf")),
+                ("negative-infinity", float("-inf")),
+                ("large-integer", 10**400),
+                ("invalid-day", "2026-02-29T12:34:56Z"),
+                ("invalid-time", "2026-10-01T24:00:00Z"),
+                ("date-only", "2026-10-01"),
+                ("offset", "2026-10-01T00:00:00+00:00"),
+                ("fractional-seconds", "2026-10-01T00:00:00.123Z"),
+                ("unpadded", "2026-1-01T00:00:00Z"),
+                ("space-separator", "2026-10-01 00:00:00Z"),
+                ("lowercase", "2026-10-01t00:00:00z"),
+                ("lowercase-t", "2026-10-01t00:00:00Z"),
+                ("lowercase-z", "2026-10-01T00:00:00z"),
+                ("non-ascii-year", "202\u0666-10-01T00:00:00Z"),
+                ("non-ascii-day", "2026-10-1\u0661T00:00:00Z"),
+                ("non-ascii-hour", "2026-10-01T0\u0660:00:00Z"),
+                ("non-ascii-minute", "2026-10-01T00:0\u0660:00Z"),
+                ("non-ascii-second", "2026-10-01T00:00:0\u0660Z"),
+                ("trailing-newline", "2026-10-01T00:00:00Z\n"),
+            ]
+        ],
+    ],
+)
+def test_doctor_displays_migration_receipt_date(homes, capsys, state, date_fields, expected):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    body = {"summary": {}, "epoch": 4102444800, **date_fields}
+    if state == "legacy-written":
+        body["epoch"] = 0
+    elif state == "incomplete":
+        body["summary"] = {"CONFLICT": 1}
+    _paths.migration_receipt_path().write_text(json.dumps(body), encoding="utf-8")
+
+    row = _boundary_row(capsys)
+
+    if state == "complete":
+        assert row["status"] == "pass"
+        assert row["message"] == f"~/.tpk/ boundary    migrated on {expected}"
+    elif state == "legacy-written":
+        assert row["status"] == "warn"
+        assert "legacy home written after migration" in row["message"]
+        assert f"after the migration on {expected} (for example" in row["detail"]
+    else:
+        assert row["status"] == "warn"
+        assert "migration incomplete: 1 unresolved" in row["message"]
+        assert row["detail"].startswith(f"The migration on {expected} left items unresolved")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({}, id="legacy-summary"),
+        *[
+            pytest.param({"unresolved": value}, id=f"container-{case}")
+            for case, value in [
+                ("null", None),
+                ("empty-list", []),
+                ("text", "config.yaml"),
+                ("object", {"path": "config.yaml"}),
+                ("number", 1),
+                ("bool", True),
+            ]
+        ],
+        *[
+            pytest.param({"unresolved": [value]}, id=f"entry-{case}")
+            for case, value in [
+                ("null", None),
+                ("empty-object", {}),
+                ("text", "config.yaml"),
+                ("list", [{"path": "config.yaml"}]),
+                ("number", 1),
+                ("bool", True),
+            ]
+        ],
+        *[
+            pytest.param({"unresolved": [{"path": value}]}, id=f"path-{case}")
+            for case, value in [
+                ("null", None),
+                ("empty", ""),
+                ("zero", 0),
+                ("negative", -1),
+                ("fractional", 0.5),
+                ("large-integer", 10**400),
+                ("nan", float("nan")),
+                ("infinity", float("inf")),
+                ("negative-infinity", float("-inf")),
+                ("false", False),
+                ("true", True),
+                ("empty-list", []),
+                ("list", ["config.yaml"]),
+                ("empty-object", {}),
+                ("object", {"name": "config.yaml"}),
+                ("nul", "config\0.yaml"),
+                ("surrogate", "config\ud800.yaml"),
+            ]
+        ],
+    ],
+)
+def test_doctor_omits_invalid_unresolved_path_examples(homes, capsys, fields):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    body = {"summary": {"CONFLICT": 1}, **fields}
+    _paths.migration_receipt_path().write_text(json.dumps(body), encoding="utf-8")
+
+    row = _boundary_row(capsys)
+    assert row["status"] == "warn"
+    assert "migration incomplete: 1 unresolved" in row["message"]
+    assert "left items unresolved, so" in row["detail"]
+
+
+def test_doctor_displays_first_three_valid_unresolved_paths(homes, capsys):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    body = {
+        "status": "incomplete",
+        "unresolved": [
+            {"path": "data/caf\u00e9.db"},
+            {"path": False},
+            {"path": "0"},
+            {},
+            {"path": " state.json "},
+            {"path": "fourth.db"},
+        ],
+    }
+    _paths.migration_receipt_path().write_text(json.dumps(body), encoding="utf-8")
+
+    row = _boundary_row(capsys)
+    assert row["status"] == "warn"
+    assert "migration incomplete: 6 unresolved" in row["message"]
+    assert (
+        "left items unresolved (for example data/caf\u00e9.db, 0,  state.json ), so"
+        in row["detail"]
+    )

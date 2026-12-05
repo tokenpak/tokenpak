@@ -494,13 +494,27 @@ class TestBudgetEndpoint(unittest.TestCase):
 @pytest.mark.parametrize("path", ["/v1/compress", "/v1/budget"])
 @pytest.mark.parametrize(
     "unrenderable",
-    [float("nan"), float("inf"), -float("inf"), "\ud800", object(), {("key",): 1}],
-    ids=["nan", "positive-infinity", "negative-infinity", "surrogate", "object", "tuple-key"],
+    [float("nan"), float("inf"), -float("inf"), "\ud800", object(), {("key",): 1}, None],
+    ids=[
+        "nan",
+        "positive-infinity",
+        "negative-infinity",
+        "surrogate",
+        "object",
+        "tuple-key",
+        "cycle",
+    ],
 )
 def test_unrenderable_validation_error_returns_422(path, unrenderable, monkeypatch):
     from fastapi.exceptions import RequestValidationError
 
     client, key = _make_test_client()
+
+    metadata = {"input": {"nested": [unrenderable]}}
+    if unrenderable is None:
+        cycle = []
+        cycle.append(cycle)
+        metadata = {"ctx": {"cycle": cycle}}
 
     async def raise_validation_error(**kwargs):
         raise RequestValidationError(
@@ -509,7 +523,7 @@ def test_unrenderable_validation_error_returns_422(path, unrenderable, monkeypat
                     "loc": ("body", "content"),
                     "type": "string_type",
                     "msg": "Synthetic validation failure",
-                    "input": {"nested": [unrenderable]},
+                    **metadata,
                 }
             ]
         )

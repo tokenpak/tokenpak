@@ -342,7 +342,7 @@ def create_app(
     async def _invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
         try:
             return await request_validation_exception_handler(request, exc)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             # Validation details can contain values that cannot be encoded as JSON.
             # Use fixed metadata so the fallback never echoes the offending values.
             return JSONResponse(
