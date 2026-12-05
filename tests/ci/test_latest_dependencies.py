@@ -6,6 +6,7 @@ import copy
 import os
 import re
 import subprocess
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ def _load(path):
     return yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
+@cache
 def _expected():
     jobs = _load(RISK)["jobs"]
     versions = jobs["full_python"]["strategy"]["matrix"]["python-version"]
