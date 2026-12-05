@@ -610,8 +610,21 @@ jobs:
         run: test -f package.json && test -f package-lock.json
       - name: Frozen dependency install
         run: npm ci
+      - name: Remove committed build before rebuilding
+        if: ${{ matrix.package-directory == 'sdk' }}
+        run: npm run clean
       - name: Build and typecheck
         run: npm run build
+      - name: Verify committed build matches a fresh build
+        if: ${{ matrix.package-directory == 'sdk' }}
+        run: |
+          changes="$(git status --porcelain --ignored --untracked-files=all -- dist)"
+          if [ -n "$changes" ]; then
+            echo "Files in sdk/dist that differ from a fresh build:"
+            printf '%s\n' "$changes"
+            echo '::error::sdk/dist does not match a fresh build of sdk/src; run `npm run build` in `sdk/` and commit `sdk/dist`.'
+            exit 1
+          fi
       - name: Run SDK tests
         run: npm test -- --runInBand
       - name: Audit production and development dependencies
