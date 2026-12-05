@@ -798,6 +798,8 @@ def run_doctor(
     # cannot disagree about whether this install has been set up.
     pre_setup = not _paths.is_configured()
 
+    from tokenpak.cli.commands.home_migrate import _shown
+
     def _record(
         name: str,
         status: str,
@@ -813,6 +815,9 @@ def run_doctor(
         """
         if entailed_by_setup and pre_setup and status == "warn":
             status = "expected"
+        # Paths can hold filename bytes that are not UTF-8; write those as escapes
+        # so neither a strict UTF-8 stdout nor a JSON reader meets a lone surrogate.
+        message, detail = _shown(message), _shown(detail)
         checks.append({"check": name, "status": status, "message": message, "detail": detail})
         counts[status] += 1
         if not output_json:
@@ -943,24 +948,36 @@ def run_doctor(
             f"~/.tpk/ boundary    {tokenpak_dir}",
         )
 
-    if _paths.has_legacy() and not os.environ.get(_paths.ENV_VAR, "").strip():
+    # Whether `tokenpak home migrate --apply` would be refused right now. Only a
+    # pending or incomplete migration needs that answer. A finished one (a
+    # complete receipt and no legacy writes since, as the boundary check reads
+    # them) keeps the legacy home as a backup, so ordinary use is not a problem.
+    if (
+        _paths.has_legacy()
+        and not os.environ.get(_paths.ENV_VAR, "").strip()
+        and not (
+            _paths.migration_receipt_complete(_paths.read_migration_receipt())
+            and _paths.legacy_written_since_migration() == []
+        )
+    ):
         from tokenpak.cli.commands.home_migrate import _is_dangling, _preview_idle_check
 
         legacy = _paths.legacy_home()
         canonical = _paths.canonical_home()
         if not _is_dangling(canonical):
+            # Reads locks without opening a database, so Doctor changes no file.
             activity, idle_check_error = _preview_idle_check(legacy, canonical)
-            if idle_check_error:
-                _record(
-                    "home_migration_idle",
-                    "warn",
-                    f"Home migration idle check could not complete: {idle_check_error}",
-                )
-            elif activity:
+            if activity:
                 _record(
                     "home_migration_idle",
                     "warn",
                     f"Home migration: TokenPak is in use: {'; '.join(activity)}",
+                )
+            elif idle_check_error:
+                _record(
+                    "home_migration_idle",
+                    "warn",
+                    f"Home migration idle check could not complete: {idle_check_error}",
                 )
 
     # Name legacy-only settings unless migration already ran and the legacy
@@ -1180,6 +1197,7 @@ def run_doctor(
     _resolved_db = _paths.monitor_db(mode="read")
     db_path = _resolved_db if _resolved_db is not None else (tokenpak_dir / "monitor.db")
     if db_path.exists():
+        conn = None
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
@@ -1198,6 +1216,9 @@ def run_doctor(
                 "warn",
                 f"Monitor DB          {db_path} — could not query: {exc}",
             )
+        finally:
+            if conn is not None:
+                conn.close()
     else:
         _record(
             "db_rowcount",
@@ -1208,6 +1229,7 @@ def run_doctor(
 
     # === Check 3: DB schema version =============================================
     if db_path.exists():
+        conn = None
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
@@ -1251,9 +1273,13 @@ def run_doctor(
                 "warn",
                 f"DB schema version   could not check: {exc}",
             )
+        finally:
+            if conn is not None:
+                conn.close()
 
     # === Check 4: Budget controller row count ===================================
     if db_path.exists():
+        conn = None
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
@@ -1294,6 +1320,9 @@ def run_doctor(
                 "warn",
                 f"Budget controller   could not check: {exc}",
             )
+        finally:
+            if conn is not None:
+                conn.close()
 
     # === Check 5: Shadow reader configuration ===================================
     # Feature-specific state is not part of canonical /health. Inspect the
@@ -1469,6 +1498,7 @@ def run_doctor(
 
     # === Check 8: Recent error rate from last 100 requests ======================
     if db_path.exists():
+        conn = None
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
@@ -1520,6 +1550,9 @@ def run_doctor(
                 "warn",
                 f"Recent error rate   could not compute: {exc}",
             )
+        finally:
+            if conn is not None:
+                conn.close()
     else:
         _record(
             "recent_error_rate",
@@ -1530,6 +1563,7 @@ def run_doctor(
 
     # === Check 9: Token savings summary from last 100 requests ==================
     if db_path.exists():
+        conn = None
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
@@ -1577,6 +1611,9 @@ def run_doctor(
                 "warn",
                 f"Token savings       could not compute: {exc}",
             )
+        finally:
+            if conn is not None:
+                conn.close()
     else:
         _record(
             "token_savings",
