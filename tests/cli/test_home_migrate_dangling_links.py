@@ -71,11 +71,11 @@ def migrate_cli(homes, tmp_path, monkeypatch):
         "TOKENPAK_PORT": "0",
     }
 
-    def run(mode):
+    def run(mode, *, profile=tmp_path):
         return subprocess.run(
             [sys.executable, "-m", "tokenpak.cli", "home", "migrate", mode, "--json"],
             cwd=tmp_path,
-            env=env,
+            env={**env, "HOME": str(profile), "USERPROFILE": str(profile)},
             capture_output=True,
             text=True,
             timeout=30,
@@ -343,10 +343,8 @@ def test_invalid_state_link(homes, migrate_cli, directory_link, location, proble
             assert (canonical / "canonical-only").read_bytes() == b"canonical data"
 
 
-@pytest.mark.parametrize(
-    "stage", ["copy", "receipt", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"]
-)
-def test_dangling_staging_link(homes, migrate_cli, staging_link, stage):
+@pytest.fixture
+def staged_migration(homes, stage):
     legacy, canonical = homes
     canonical.mkdir()
     (canonical / "canonical-only").write_bytes(b"canonical data")
@@ -391,6 +389,15 @@ def test_dangling_staging_link(homes, migrate_cli, staging_link, stage):
     else:
         suffix = ".legacy" if stage in {"side-copy", "virtual", "yaml-side"} else ""
         staging = dest.with_name(f".{dest.name}{suffix}.migrate-tmp")
+    return source, dest, receipt, staging, prior_source, prior_dest, prior_receipt
+
+
+@pytest.mark.parametrize(
+    "stage", ["copy", "receipt", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"]
+)
+def test_dangling_staging_link(homes, migrate_cli, staging_link, staged_migration):
+    _, canonical = homes
+    source, dest, receipt, staging, prior_source, prior_dest, prior_receipt = staged_migration
     target = canonical.with_name("missing")
     target.mkdir()
     staging_link(staging, target)
@@ -417,6 +424,41 @@ def test_dangling_staging_link(homes, migrate_cli, staging_link, stage):
         assert receipt.read_bytes() == prior_receipt
         assert (canonical / "canonical-only").read_bytes() == b"canonical data"
         assert not (canonical / "backups").exists()
+
+
+@pytest.mark.parametrize(
+    "stage", ["copy", "receipt", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"]
+)
+@pytest.mark.parametrize("linked", [False, True])
+def test_occupied_staging_directory(migrate_cli, directory_link, staged_migration, stage, linked):
+    source, dest, receipt, staging, prior_source, prior_dest, prior_receipt = staged_migration
+    target = staging.with_name("stage-target") if linked else staging
+    target.mkdir()
+    sentinel = target / "keep"
+    sentinel.write_bytes(b"occupied")
+    if linked:
+        directory_link(staging, target)
+    before = staging.lstat().st_mode, sentinel.stat().st_mode
+    link_target = staging.readlink() if linked else None
+
+    for mode in ("--dry-run", "--apply"):
+        result = migrate_cli(mode)
+        assert result.returncode == (0 if mode == "--dry-run" else EXIT_FAILURE)
+        report = json.loads(result.stdout)
+        assert report["outcome"] != "complete"
+        assert report["unresolved"][0]["path"] == staging.name
+        assert "occupied" in report["unresolved"][0]["detail"]
+        assert (staging.lstat().st_mode, sentinel.stat().st_mode) == before
+        assert sentinel.read_bytes() == b"occupied"
+        if linked:
+            assert staging.readlink() == link_target
+        assert source.read_bytes() == prior_source
+        if stage != "receipt" or linked or mode == "--dry-run":
+            assert receipt.read_bytes() == prior_receipt
+            assert (dest.read_bytes() if dest.exists() else None) == prior_dest
+        else:
+            assert report["receipt"] == "failed"
+            assert not receipt.exists()
 
 
 def test_absent_destination_and_staging_paths(homes, migrate_cli):
@@ -482,20 +524,29 @@ def test_apply_with_missing_legacy_home_does_not_create_a_lock(homes, migrate_cl
     assert not (legacy.parent / ".tpk-home-migrate.lock").exists()
 
 
-def test_apply_holds_lock_across_state_and_receipt_writes(homes, migrate_cli, monkeypatch, capsys):
+@pytest.mark.parametrize("shared_target", [False, True])
+def test_apply_holds_lock_across_state_and_receipt_writes(
+    homes, migrate_cli, directory_link, shared_target, monkeypatch, capsys
+):
     legacy, canonical = homes
     canonical.mkdir()
     source = legacy / "config.json"
     source.write_bytes(b'{"legacy": true}')
     dest = canonical / source.name
     receipt = canonical / _paths.MIGRATION_RECEIPT
+    profile = canonical.parent
+    if shared_target:
+        profile = canonical.with_name("other-profile")
+        profile.mkdir()
+        directory_link(profile / canonical.name, canonical)
+        directory_link(profile / legacy.name, legacy)
     original_replace = os.replace
     refused = []
 
     def replace(src, dst):
         if Path(dst) in (dest, receipt):
             before = Path(src).read_bytes()
-            result = migrate_cli("--apply")
+            result = migrate_cli("--apply", profile=profile)
             refused.append(result)
             assert Path(src).read_bytes() == before
             assert not receipt.exists()

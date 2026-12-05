@@ -43,7 +43,7 @@ import sys
 import tempfile
 import time
 from codecs import BOM_UTF8
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -580,9 +580,28 @@ def _check_entry_link(path: Path, relative: str, label: str, *, staging: bool = 
             ) from error
 
 
-def _check_staging_path(path: Path, canonical: Path) -> None:
+def _check_staging_path(path: Path, canonical: Path, *, allow_directory: bool = False) -> None:
     relative = path.relative_to(canonical).as_posix()
     _check_entry_link(path, relative, "migration temporary path", staging=True)
+    try:
+        entry = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as error:
+        raise _UnsafeLink(
+            _LinkConflict(
+                relative, CONFLICT, f"could not inspect migration temporary path: {error}"
+            )
+        ) from error
+    plain_file = stat.S_ISREG(entry.st_mode)
+    if allow_directory and stat.S_ISDIR(entry.st_mode):
+        plain_file = True
+    if not plain_file or getattr(entry, "st_reparse_tag", 0):
+        raise _UnsafeLink(
+            _LinkConflict(
+                relative, CONFLICT, "migration temporary path is occupied by a link or non-file"
+            )
+        )
 
 
 def _copy_staging_path(dest: Path, ctx: _Ctx) -> Path:
@@ -1243,9 +1262,8 @@ def _summary(items: list[Item]) -> dict[str, int]:
 
 
 @contextmanager
-def _migration_lock() -> Iterator[None]:
-    """Serialize applies for a profile, even when its canonical home is absent."""
-    path = Path.home() / ".tpk-home-migrate.lock"
+def _migration_lock(path: Path) -> Iterator[None]:
+    """Hold a nonblocking apply lock for a profile or canonical target."""
     try:
         try:
             entry = path.lstat()
@@ -1294,8 +1312,9 @@ def run(args: Any) -> int:
     except OSError:
         pass
     try:
-        with _migration_lock():
-            return _run(args)
+        with ExitStack() as locks:
+            locks.enter_context(_migration_lock(Path.home() / ".tpk-home-migrate.lock"))
+            return _run(args, locks=locks)
     except _Busy as error:
         print(f"TokenPak home migration is busy. {error}", file=sys.stderr)
         return EXIT_BUSY
@@ -1309,7 +1328,7 @@ def _nothing_to_migrate(legacy: Path, as_json: bool) -> int:
     return EXIT_OK
 
 
-def _run(args: Any) -> int:
+def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
     from tokenpak import _paths
 
     apply = bool(getattr(args, "apply", False))
@@ -1367,6 +1386,16 @@ def _run(args: Any) -> int:
                 file=sys.stderr,
             )
             return EXIT_BUSY
+        if locks is not None:
+            try:
+                target = canonical.resolve()
+            except (OSError, RuntimeError) as error:
+                raise _Busy(
+                    f"cannot resolve canonical migration target {canonical} ({error})"
+                ) from error
+            locks.enter_context(
+                _migration_lock(target.parent / f".{target.name}.migration-target.lock")
+            )
     elif not blocked:
         try:
             notes = busy_reasons(legacy, canonical, wait=False)
@@ -1375,7 +1404,10 @@ def _run(args: Any) -> int:
 
     if not blocked:
         try:
-            _check_staging_path(_receipt_staging_path(canonical), canonical)
+            # A real directory here may prevent recording a genuine partial
+            # apply. Keep that receipt-publication failure distinct from an
+            # unsafe link, which must stop apply before any state changes.
+            _check_staging_path(_receipt_staging_path(canonical), canonical, allow_directory=apply)
         except _UnsafeLink as error:
             blocked.append(error.item)
 
