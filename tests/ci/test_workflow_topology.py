@@ -1266,10 +1266,12 @@ def problem(path):
 reason = problem(sys.argv[1])
 if reason:
     print(f"::error::Could not load baseline/benchmark.json: {reason}, so no regression comparison ran")
-    sys.exit(1)
+    sys.exit(3)
 PY
+  # Exit 3 is a refused baseline, already reported; any other
+  # failure (an uncaught exception exits 1) means the check broke.
   if [ "$checked" -ne 0 ]; then
-    [ "$checked" -eq 1 ] || echo "::error::Could not check baseline/benchmark.json (exit $checked), so no regression comparison ran"
+    [ "$checked" -eq 3 ] || echo "::error::Could not check baseline/benchmark.json (exit $checked), so no regression comparison ran"
     exit 1
   fi
   if ! : > regression_output.txt; then
@@ -1324,7 +1326,8 @@ RUN_ERROR = (
 )
 WRITE_ERROR = "::error::Could not write regression_output.txt, so no regression comparison ran"
 SKIP_NOTE = "No baseline found — skipping regression comparison"
-ALL_ERRORS = (REGRESSION_ERROR, BASELINE_ERROR, TEST_ERROR, RUN_ERROR, WRITE_ERROR)
+CHECK_ERROR = "::error::Could not check baseline/benchmark.json"
+ALL_ERRORS = (REGRESSION_ERROR, BASELINE_ERROR, TEST_ERROR, RUN_ERROR, WRITE_ERROR, CHECK_ERROR)
 
 
 def _benchmarks_workflow() -> dict:
@@ -1849,13 +1852,14 @@ CHECKS = (_probe_check,)
 
 """
 
-# Stands in for `python`, `python3` and `pytest` on the runner. With
-# PROBE_SKIP_BASELINE_CHECK=1 the baseline check passes whatever it reads, so
-# that a baseline reaches pytest-benchmark as it would without the check.
+# Stands in for `python` and `python3` on the runner. With
+# PROBE_BASELINE_CHECK_EXIT set, the baseline check (`python -`) exits with
+# that status whatever it reads: 0 lets a baseline reach pytest-benchmark as
+# it would without the check, and other values stand for a broken check.
 PROBE_PYTHON = """#!/bin/sh
-if [ "$PROBE_SKIP_BASELINE_CHECK" = 1 ] && [ "$1" = - ]; then
+if [ -n "$PROBE_BASELINE_CHECK_EXIT" ] && [ "$1" = - ]; then
   cat > /dev/null
-  exit 0
+  exit "$PROBE_BASELINE_CHECK_EXIT"
 fi
 exec "{python}" "$@"
 """
@@ -2101,7 +2105,7 @@ GROUP = "::group::Full output of the comparison run"
         ),
         pytest.param(
             "not-json",
-            {"PROBE_SKIP_BASELINE_CHECK": "1"},
+            {"PROBE_BASELINE_CHECK_EXIT": "0"},
             "failure",
             [
                 "Failed to load baseline",
@@ -2111,7 +2115,7 @@ GROUP = "::group::Full output of the comparison run"
         ),
         pytest.param(
             "not-json",
-            {"PROBE_SKIP_BASELINE_CHECK": "1", "PROBE_FAIL": "1"},
+            {"PROBE_BASELINE_CHECK_EXIT": "0", "PROBE_FAIL": "1"},
             "failure",
             [
                 BASELINE_ERROR + ", so no regression comparison ran (exit 4)",
@@ -2121,10 +2125,24 @@ GROUP = "::group::Full output of the comparison run"
         ),
         pytest.param(
             "no-machine-info",
-            {"PROBE_SKIP_BASELINE_CHECK": "1"},
+            {"PROBE_BASELINE_CHECK_EXIT": "0"},
             "failure",
             ["INTERNALERROR", RUN_ERROR + " (exit 3)"],
             id="internal-error",
+        ),
+        pytest.param(
+            "valid",
+            {"PROBE_BASELINE_CHECK_EXIT": "1"},
+            "failure",
+            [CHECK_ERROR + " (exit 1), so no regression comparison ran"],
+            id="baseline-check-crashed",
+        ),
+        pytest.param(
+            "valid",
+            {"PROBE_BASELINE_CHECK_EXIT": "127"},
+            "failure",
+            [CHECK_ERROR + " (exit 127), so no regression comparison ran"],
+            id="baseline-check-not-run",
         ),
         pytest.param(
             "valid",
@@ -2172,8 +2190,12 @@ def test_regression_step_reports_each_outcome(
     for text in ALL_ERRORS:
         if not any(text in shown for shown in expected):
             assert text not in result.output, (text, result.output)
-    ran = baseline is not None and "PROBE_OUTPUT" not in values
-    # A missing baseline or an unwritable output skips the comparison run,
+    ran = (
+        baseline is not None
+        and "PROBE_OUTPUT" not in values
+        and values.get("PROBE_BASELINE_CHECK_EXIT", "0") == "0"
+    )
+    # A missing baseline, a broken check or an unwritable output skips the comparison run,
     # which writes benchmark.json; the full output is shown when it fails.
     if not ran:
         assert not (root / "benchmark.json").exists()
@@ -2233,6 +2255,8 @@ REJECTED_BASELINES = [
     ("no-benchmarks", _drop(_top, "benchmarks"), "it has no benchmarks"),
     ("benchmarks-null", _set(_top, "benchmarks", None), "it has no benchmarks"),
     ("benchmarks-object", _set(_top, "benchmarks", {}), "it has no benchmarks"),
+    ("benchmarks-text", _set(_top, "benchmarks", "probe"), "it has no benchmarks"),
+    ("benchmarks-filled-object", _set(_top, "benchmarks", {"0": {}}), "it has no benchmarks"),
     ("benchmarks-empty", _set(_top, "benchmarks", []), "it has no benchmarks"),
     ("benchmark-number", _set(_top, "benchmarks", [1]), "benchmark 0 has no fullname"),
     ("benchmark-empty", _set(_top, "benchmarks", [{}]), "benchmark 0 has no fullname"),
@@ -2312,6 +2336,7 @@ def test_regression_step_refuses_a_malformed_baseline(
     assert (result.returncode, result.conclusion) == (1, "failure"), result.output
     assert BASELINE_ERROR + ": " in result.output and reason in result.output, result.output
     assert ", so no regression comparison ran" in result.output
+    assert CHECK_ERROR not in result.output, result.output
     assert not (root / "benchmark.json").exists() and not (root / "regression_output.txt").exists()
 
 

@@ -191,10 +191,12 @@ jobs:
           reason = problem(sys.argv[1])
           if reason:
               print(f"::error::Could not load baseline/benchmark.json: {reason}, so no regression comparison ran")
-              sys.exit(1)
+              sys.exit(3)
           PY
+            # Exit 3 is a refused baseline, already reported; any other
+            # failure (an uncaught exception exits 1) means the check broke.
             if [ "$checked" -ne 0 ]; then
-              [ "$checked" -eq 1 ] || echo "::error::Could not check baseline/benchmark.json (exit $checked), so no regression comparison ran"
+              [ "$checked" -eq 3 ] || echo "::error::Could not check baseline/benchmark.json (exit $checked), so no regression comparison ran"
               exit 1
             fi
             if ! : > regression_output.txt; then
