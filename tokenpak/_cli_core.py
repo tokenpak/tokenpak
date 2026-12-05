@@ -2085,6 +2085,8 @@ def cmd_search(args: CommandArgs) -> None:
 
 def cmd_stats(args: CommandArgs) -> None:
     """Show compression telemetry stats (last 100 requests)."""
+    import math
+
     SEP = "─" * 45
 
     # Try to pull live stats from the running proxy
@@ -2105,16 +2107,27 @@ def cmd_stats(args: CommandArgs) -> None:
     file_stats = cs.get_stats()
 
     # Prefer live proxy data for request counts / uptime when available
-    if proxy_data:
-        requests_total = proxy_data.get("requests_total", file_stats["requests_total"])
-        requests_errors = proxy_data.get("requests_errors", file_stats["requests_errors"])
-        avg_ratio = proxy_data.get("compression_ratio_avg", file_stats["avg_ratio"])
-        uptime_s = proxy_data.get("uptime_seconds")
-    else:
-        requests_total = file_stats["requests_total"]
-        requests_errors = file_stats["requests_errors"]
-        avg_ratio = file_stats["avg_ratio"]
-        uptime_s = None
+    health = _json_object(proxy_data)
+
+    def health_count(key: str) -> int | float:
+        value = health.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, float) and math.isfinite(value):
+            return value
+        return file_stats[key]
+
+    requests_total = health_count("requests_total")
+    requests_errors = health_count("requests_errors")
+    avg_ratio = file_stats["avg_ratio"]
+    health_ratio = health.get("compression_ratio_avg")
+    if isinstance(health_ratio, (int, float)) and not isinstance(health_ratio, bool):
+        try:
+            if math.isfinite(float(health_ratio) * 100):
+                avg_ratio = health_ratio
+        except OverflowError:
+            pass
+    uptime_s = health.get("uptime_seconds")
 
     avg_latency = _as_float(file_stats.get("avg_latency_ms"))
 
@@ -2141,12 +2154,17 @@ def cmd_stats(args: CommandArgs) -> None:
         else _no_data("no requests observed")
     )
 
-    if uptime_s is not None:
-        h, rem = divmod(int(uptime_s), 3600)
+    uptime_str = "n/a (proxy not running)"
+    uptime_int = None
+    if isinstance(uptime_s, (int, float, str)) and not isinstance(uptime_s, bool):
+        try:
+            uptime_int = int(uptime_s)
+        except (ValueError, OverflowError):
+            pass
+    if uptime_int is not None:
+        h, rem = divmod(uptime_int, 3600)
         m = rem // 60
         uptime_str = f"{h}h {m:02d}m" if h else f"{m}m"
-    else:
-        uptime_str = "n/a (proxy not running)"
 
     if getattr(args, "raw", False):
         print(
@@ -4532,6 +4550,8 @@ def _get_cache_hit_rate(cache: CachePayload) -> float | None:
 
 def _cmd_status_legacy(args: CommandArgs) -> None:
     """Show system status — legacy technical output (now accessible via --full)."""
+    import math
+
     mode = resolve_mode(args)
     fmt = OutputFormatter("Status", mode=mode, minimal=getattr(args, "minimal", False))
 
@@ -4539,8 +4559,32 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
     health = cast(HealthPayload | None, _proxy_get("/health"))
     stats = cast(StatsPayload | None, _proxy_get("/stats"))
     cache = cast(CachePayload | None, _proxy_get("/cache-stats"))
+    cbs = _json_object(health.get("circuit_breakers")) if health else {}
+    providers = {}
+    for name, record in _json_object(cbs.get("providers")).items():
+        state = _json_object(record).get("state")
+        if (
+            name
+            and not any("\ud800" <= char <= "\udfff" for char in name)
+            and isinstance(state, str)
+            and state in {"closed", "open", "half_open"}
+        ):
+            providers[name] = state
+    active_providers = sorted(providers)
 
     if mode == OutputMode.RAW:
+        # The health decoder accepts non-finite constants. Render them as
+        # unavailable throughout the decoded object, including unknown fields.
+        pending = [health] if health is not None else []
+        while pending:
+            container = pending.pop()
+            keys = range(len(container)) if isinstance(container, list) else container
+            for key in keys:
+                value = container[key]
+                if isinstance(value, (dict, list)):
+                    pending.append(value)
+                elif isinstance(value, float) and not math.isfinite(value):
+                    container[key] = None
         print(
             fmt.raw(
                 {
@@ -4548,7 +4592,7 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
                     "proxy": health,
                     "stats": stats.get("session") if stats else None,
                     "cache": cache,
-                    "active_providers": _get_active_providers(health) if health else [],
+                    "active_providers": active_providers,
                     "cache_hit_rate": _get_cache_hit_rate(cache) if cache else None,
                 }
             )
@@ -4575,13 +4619,23 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
             return f"${float(value):.4f}" if value is not None else "unknown"
 
         uptime_value = health.get("uptime_seconds")
+        uptime_str = "unknown"
         if isinstance(uptime_value, (int, float)) and not isinstance(uptime_value, bool):
-            uptime_s = max(0.0, float(uptime_value))
-            h, rem = divmod(int(uptime_s), 3600)
-            m = rem // 60
-            uptime_str = f"{h}h {m:02d}m" if h else f"{m}m"
-        else:
-            uptime_str = "unknown"
+            try:
+                uptime_s = float(uptime_value)
+            except OverflowError:
+                pass
+            else:
+                if math.isfinite(uptime_s):
+                    h, rem = divmod(max(0, int(uptime_s)), 3600)
+                    m = rem // 60
+                    uptime_str = f"{h}h {m:02d}m" if h else f"{m}m"
+
+        def health_count(key: str) -> int | float | str:
+            value = _number(health, key)
+            if value is None or (isinstance(value, float) and not math.isfinite(value)):
+                return "unknown"
+            return value
 
         # Proxy status line
         print(
@@ -4592,13 +4646,12 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
             )
         )
         print(f"  Uptime:          {uptime_str}")
-        print(f"  Requests:        {health.get('requests_total', 'unknown')}")
-        print(f"  Errors:          {health.get('requests_errors', 'unknown')}")
+        print(f"  Requests:        {health_count('requests_total')}")
+        print(f"  Errors:          {health_count('requests_errors')}")
         print(f"  Compilation:     {(stats or {}).get('compilation_mode', 'unknown')}")
         print()
 
         # Active Providers (NEW)
-        active_providers = _get_active_providers(health)
         if active_providers:
             providers_str = ", ".join(active_providers)
             print(
@@ -4748,11 +4801,9 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
             pass
 
         # Circuit breakers
-        cbs = health.get("circuit_breakers", {})
-        providers = cbs.get("providers", {})
         if providers:
             cb_parts = [
-                f"{provider} {'🔴' if state.get('state') == 'open' else '✅'}"
+                f"{provider} {'🔴' if state == 'open' else '✅'}"
                 for provider, state in providers.items()
             ]
             print(f"  Circuits:        {' | '.join(cb_parts)}")
