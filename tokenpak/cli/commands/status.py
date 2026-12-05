@@ -1918,7 +1918,18 @@ def run_full(
 
     def _metric(name: str) -> int | float | None:
         value = session.get(name) if session is not None else None
-        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        if not _health_number(value):
+            return None
+        if name in {"total_cost", "session_total_saved", "avg_savings_pct"}:
+            # These reach float formatting. Large counts can be printed as
+            # integers, but unrepresentable prices are not measurements.
+            if value > sys.float_info.max:
+                return None
+            if name == "avg_savings_pct" and value > 100:
+                return None
+        elif isinstance(value, float) and not value.is_integer():
+            return None
+        return value
 
     def _count(value: int | float | None) -> str:
         return f"{int(value):,}" if value is not None else "unknown"
@@ -2011,11 +2022,40 @@ def run_full(
 
     # Calculate and display savings summary
     pricing_inputs = (tokens_raw, tokens_saved, _metric("cache_read_tokens"))
-    savings_data = (
-        _estimate_session_savings(session)
-        if session is not None and all(value is not None for value in pricing_inputs)
-        else None
-    )
+
+    def _display_text(value: object, default: str = "") -> str:
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                pass
+            else:
+                return value
+        return default
+
+    savings_data = None
+    if session is not None and all(value is not None for value in pricing_inputs):
+        # Do not forward arbitrary model objects or unknown session fields to
+        # the pricing helper. Preserve its default for absent/unknown models.
+        pricing_session: dict[str, Any] = dict(
+            zip(("tokens_raw", "tokens_saved", "cache_read_tokens"), pricing_inputs)
+        )
+        pricing_session["model"] = _display_text(session.get("model"))
+        try:
+            savings_data = _estimate_session_savings(pricing_session)
+        except (ArithmeticError, ValueError):
+            # Valid integer counts can exceed float arithmetic's range.
+            # Keep the existing unpriced summary in that case.
+            pass
+        if savings_data is not None:
+            for name in ("cache_hit_rate", "total_cost_saved"):
+                value = savings_data.get(name)
+                if (
+                    type(value) not in (int, float)
+                    or not -sys.float_info.max <= value <= sys.float_info.max
+                ):
+                    savings_data = None
+                    break
     if savings_data is not None:
         print("💰  Session Savings")
         print(f"    Requests:      {_count(requests)}")
@@ -2056,28 +2096,37 @@ def run_full(
         print()
 
     # --- Degradation block ---
-    if is_degraded is True or deg.get("recent_events"):
+    recent_value = deg.get("recent_events")
+    recent = (
+        [event for event in recent_value[:5] if isinstance(event, dict)]
+        if isinstance(recent_value, list)
+        else []
+    )
+    if is_degraded is True or recent:
         print()
         print(SEP_LEGACY)
         deg.get("status", "unknown")
-        deg_msg = deg.get("message", "")
+        deg_msg = _display_text(deg.get("message"))
         print(f"{'Degradation:':<28}{deg_msg}")
 
-        comp_fail = deg.get("lifetime_compression_failures", 0)
-        fo = deg.get("lifetime_provider_failovers", 0)
+        def _degradation_count(name: str) -> int:
+            value = deg.get(name)
+            return value if type(value) is int and value >= 0 else 0
+
+        comp_fail = _degradation_count("lifetime_compression_failures")
+        fo = _degradation_count("lifetime_provider_failovers")
         if comp_fail or fo:
             print(f"{'Compression failures:':<28}{comp_fail}")
             print(f"{'Provider failovers:':<28}{fo}")
 
-        recent = deg.get("recent_events", [])
         if recent:
             print()
             print("Recent degradation events:")
             for ev in recent[:5]:
-                ts = ev.get("timestamp", "")[:19].replace("T", " ")
-                etype = ev.get("event_type", "?")
-                detail = ev.get("detail", "")
-                recovered = "✅" if ev.get("recovered") else "❌"
+                ts = _display_text(ev.get("timestamp"))[:19].replace("T", " ")
+                etype = _display_text(ev.get("event_type"), "?")
+                detail = _display_text(ev.get("detail"))
+                recovered = "✅" if ev.get("recovered") is True else "❌"
                 print(f"  {recovered} [{ts}] {etype}: {detail[:70]}")
 
     _print_session_economics_block(proxy_base)
