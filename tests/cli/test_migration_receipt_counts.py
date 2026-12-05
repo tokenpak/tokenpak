@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import io
 import json
 import os
+from contextlib import redirect_stdout
 from decimal import localcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ import pytest
 from tests.cli.test_home_migrate import _boundary_row, _doctor_row, _old_receipt, _split_fixture
 from tests.cli.test_home_migrate import homes as homes
 from tokenpak import _paths
+from tokenpak.cli.commands.doctor import run_doctor
 from tokenpak.core import config_loader
 
 
@@ -350,6 +353,226 @@ def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_json
             assert "config.yaml" in boundary["detail"]
 
 
+MODES = ["default", "verbose", "json"]
+
+
+def _doctor_strict_utf8(mode, *, fix=False):
+    """Run Doctor into a strict UTF-8 stream; return (exit code, text, parsed JSON or None)."""
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="utf-8", errors="strict", write_through=True)
+    with redirect_stdout(out):
+        code = run_doctor(fix=fix, verbose=mode == "verbose", output_json=mode == "json")
+    out.flush()
+    text = raw.getvalue().decode("utf-8")
+    out.detach()
+    if mode != "json":
+        return code, text, None
+    parsed = json.loads(text)
+
+    def encodable(value):
+        if isinstance(value, str):
+            value.encode("utf-8")
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                encodable(key)
+                encodable(item)
+        elif isinstance(value, list):
+            for item in value:
+                encodable(item)
+
+    encodable(parsed)  # a strict consumer can re-encode every decoded string
+    return code, text, parsed
+
+
+def _check_row(parsed, name):
+    return next((c for c in parsed["checks"] if c["check"] == name), None)
+
+
+def _expect_in_mode(mode, parsed, text, row_name, *, message=None, detail=None):
+    """Assert exact rendered text for each mode; detail lines show only with --verbose or --json."""
+    if mode == "json":
+        row = _check_row(parsed, row_name)
+        assert row is not None
+        if message is not None:
+            assert message in row["message"]
+        if detail is not None:
+            assert detail in row["detail"]
+    else:
+        if message is not None:
+            assert message in text
+        if detail is not None:
+            assert (detail in text) == (mode == "verbose")
+
+
+@pytest.fixture
+def surrogate_home(tmp_path, monkeypatch):
+    """A home whose name has valid Unicode and a lone surrogate (POSIX undecodable byte)."""
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    home = tmp_path / "caf\u00e9-\udcff"
+    if os.name != "posix":
+        pytest.skip("this filesystem cannot create a name from an undecodable byte")
+    os.mkdir(home)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    from tokenpak.cli.commands import home_migrate
+
+    monkeypatch.setattr(home_migrate, "busy_reasons", lambda *a, **k: [])
+    return home
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_doctor_displays_legacy_filenames_in_strict_utf8(homes, monkeypatch, mode):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    _paths.migration_receipt_path().write_text('{"summary": {}, "epoch": 0}', encoding="utf-8")
+    valid_name = "artifacts/caf\u00e9.db"
+    undecodable_name = "artifacts/odd\udcff.db"
+    if os.name == "posix":
+        (legacy / "artifacts").mkdir()
+        (legacy / valid_name).touch()
+        with open(os.fsencode(legacy) + b"/artifacts/odd\xff.db", "wb"):
+            pass
+        newer = _paths.legacy_written_since_migration()
+        assert newer is not None
+        assert {valid_name, undecodable_name} <= set(newer[:3])
+    else:
+        # Windows cannot create a filename from an undecodable POSIX byte.
+        monkeypatch.setattr(
+            _paths, "legacy_written_since_migration", lambda: [valid_name, undecodable_name]
+        )
+
+    code, text, parsed = _doctor_strict_utf8(mode)
+
+    assert code in (1, 2)  # a warning (or a failure elsewhere): never a crash
+    _expect_in_mode(
+        mode,
+        parsed,
+        text,
+        "home_boundary",
+        message="legacy home written after migration",
+    )
+    if mode != "default":
+        detail = text if parsed is None else _check_row(parsed, "home_boundary")["detail"]
+        assert valid_name in detail
+        assert r"artifacts/odd\udcff.db" in detail
+    if mode == "json":
+        assert _check_row(parsed, "home_boundary")["status"] == "warn"
+        assert parsed["exit_code"] == code
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_doctor_displays_legacy_yaml_keys_in_strict_utf8(homes, mode):
+    legacy, canonical = homes
+    (legacy / "config.yaml").write_text(
+        '"caf\\u00e9": 1\n"odd\\ud800": 2\na: 1\n', encoding="utf-8"
+    )
+    canonical.mkdir()
+    (canonical / "config.yaml").write_text("a: 1\n", encoding="utf-8")
+
+    code, text, parsed = _doctor_strict_utf8(mode)
+
+    assert code in (1, 2)
+    _expect_in_mode(
+        mode,
+        parsed,
+        text,
+        "home_config",
+        message="Ignored settings    2 only in ",
+        detail="Legacy-only settings: caf\u00e9, odd\\ud800.",
+    )
+    if mode == "json":
+        assert _check_row(parsed, "home_config")["status"] == "warn"
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("fixture", ["posix-undecodable", "portable-patch"])
+def test_doctor_displays_default_monitor_db_path_in_strict_utf8(
+    request, tmp_path, monkeypatch, mode, fixture
+):
+    if fixture == "posix-undecodable":
+        home = request.getfixturevalue("surrogate_home") / ".tpk"
+        home.mkdir()
+        expected_dir = str(home).replace("\udcff", "\\udcff")
+    else:
+        # A filesystem that rejects the name still gets the same check from a patched home.
+        monkeypatch.delenv("TOKENPAK_DB", raising=False)
+        monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+        home = tmp_path / "caf\u00e9-\ud800"
+        monkeypatch.setattr(_paths, "home", lambda: home)
+        monkeypatch.setattr(_paths, "monitor_db", lambda *a, **k: None)
+        expected_dir = str(home).replace("\ud800", "\\ud800")
+
+    code, text, parsed = _doctor_strict_utf8(mode)
+
+    assert code in (1, 2)
+    expected = f"Monitor DB          not found \u2014 {expected_dir}/monitor.db"
+    assert "caf\u00e9-" in expected
+    _expect_in_mode(mode, parsed, text, "db_rowcount", message=expected)
+    if mode == "json":
+        assert _check_row(parsed, "db_rowcount")["status"] == "expected"  # before setup
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_doctor_displays_legacy_home_warning_path_in_strict_utf8(surrogate_home, mode):
+    legacy = surrogate_home / ".tokenpak"
+    legacy.mkdir()
+    (legacy / "config.yaml").write_text("a: 1\n", encoding="utf-8")
+
+    code, text, parsed = _doctor_strict_utf8(mode)
+
+    assert code in (1, 2)
+    expected_legacy = str(legacy).replace("\udcff", "\\udcff")
+    _expect_in_mode(
+        mode,
+        parsed,
+        text,
+        "home_boundary",
+        message=f"~/.tpk/ boundary    legacy: {expected_legacy}",
+    )
+    if mode == "json":
+        assert _check_row(parsed, "home_boundary")["status"] == "warn"
+
+
+@pytest.mark.parametrize("mode", ["default", "verbose"])
+@pytest.mark.parametrize("scenario", ["create", "reset"])
+def test_doctor_displays_fix_output_paths_in_strict_utf8(surrogate_home, mode, scenario):
+    # Direct prints of paths: "Created <dir>", "Backed up invalid config", "Created <config>".
+    canonical = surrogate_home / ".tpk"
+    canonical.mkdir()
+    config = _paths.config_write_path()
+    if scenario == "reset":
+        config.write_text("a: [\n", encoding="utf-8")
+
+    code, text, _ = _doctor_strict_utf8(mode, fix=True)
+
+    def shown(path):
+        return str(path).replace("\udcff", "\\udcff")
+
+    assert code == (2 if scenario == "reset" else 1)
+    assert f"  \u2713 Created {shown(canonical / 'cache')}" in text
+    assert f"  \u2713 Created {shown(config)}" in text
+    assert "caf\u00e9-\\udcff" in text
+    if scenario == "reset":
+        assert f"  \u2713 Backed up invalid config \u2192 {shown(config)}.backup" in text
+        assert Path(str(config) + ".backup").read_text(encoding="utf-8") == "a: [\n"
+    assert (canonical / "cache").is_dir()
+
+
+def test_doctor_verbose_shows_valid_unicode_env_conflict_verbatim(homes, monkeypatch):
+    # TOKENPAK_PORT must parse as an integer, so it cannot carry a surrogate; valid
+    # non-ASCII digits stay verbatim in the verbose "\u2192" line.
+    monkeypatch.setenv("TOKENPAK_PORT", "\uff18\uff10\uff18\uff10")
+
+    code, text, _ = _doctor_strict_utf8("verbose")
+
+    assert code in (1, 2)
+    assert (
+        "         \u2192 TOKENPAK_PORT=\uff18\uff10\uff18\uff10 (non-default; expected 8766)"
+        in text
+    )
+
+
 @pytest.mark.parametrize("state", ["complete", "legacy-written", "incomplete"])
 @pytest.mark.parametrize(
     ("date_fields", "expected"),
@@ -369,6 +592,7 @@ def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_json
                 ("whitespace", " \t"),
                 ("numeric-text", "0"),
                 ("other-text", "legacy display date"),
+                ("lone-surrogate", "\ud800"),
                 ("zero", 0),
                 ("negative", -1),
                 ("fractional", 0.5),
