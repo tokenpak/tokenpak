@@ -57,7 +57,7 @@ class LifecycleSnapshot:
 
     @property
     def running(self) -> bool:
-        """True only when a live PID *and* a healthy endpoint agree.
+        """True only when a live PID *and* a responding endpoint agree.
 
         Deliberately conservative: a healthy endpoint alone is not proof that
         *our* proxy is running, which is exactly the inference that made setup
@@ -140,15 +140,42 @@ def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
 
 
 def probe_health(port: int, timeout: float = 2.0) -> tuple[bool, Dict[str, Any]]:
-    """GET ``/health``. Returns ``(ok, payload)``; never raises."""
+    """GET ``/health``. Returns ``(responding, payload)``; never raises.
+
+    HTTP 503 is an unhealthy but live responder. Transport failures still
+    mean absence for lifecycle callers; health callers retain HTTP 503.
+    """
+    import urllib.error
     import urllib.request
 
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
             payload = json.loads(resp.read().decode())
         return (isinstance(payload, dict), payload if isinstance(payload, dict) else {})
+    except urllib.error.HTTPError as error:
+        if error.code == 503:
+            return True, _unhealthy_payload(error)
+        error.close()
+        return False, {}
     except Exception:
         return False, {}
+
+
+def _unhealthy_payload(response: Any) -> Dict[str, Any]:
+    """Read and close a 503 response without losing evidence of liveness."""
+    payload: Dict[str, Any] = {}
+    try:
+        with response:
+            value = json.loads(response.read())
+            if isinstance(value, dict):
+                payload = value
+    except Exception:
+        pass
+    # The HTTP status is authoritative even if the body is missing, malformed,
+    # or contradicts it. Keep counters and PID for busy and ownership checks.
+    payload["status"] = "unhealthy"
+    payload["is_degraded"] = True
+    return payload
 
 
 def _health_identifies_pid(payload: Dict[str, Any], pid: Optional[int]) -> Optional[bool]:
