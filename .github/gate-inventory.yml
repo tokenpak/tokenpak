@@ -24,7 +24,7 @@ files:
   release-rehearsal.yml: 5aa6b91e1cfb19ee94d716af1431624a13bcb1e7687c1413378fa88f45045332
   release.yml: d82fd910f4189797d31c37f447f1d9c8feaa391e9f1dc25df61e56af74dd9bf2
   repo-hygiene.yml: 2a4bae4a40c2ba946446c4046076061f0c2ee7c343bc30dd93fc77c0ffcdf6fe
-  risk-selected-ci.yml: 1b48f4e692aef665ab12b3f4f89289f468df6104de480eb0bf1642243d1caf53
+  risk-selected-ci.yml: e3ade37e7751aa79923459a851fb5c2428c519645e9bc5c51caacf2b17e86c87
   secret-scan.yml: bba5dbc96b88734320631c4d45617d1173e7b916ba379b15f4c0abd6d6aa0de2
   trust-conformance.yml: f2d3866ed8914d2f781bb51b693fa136f78a15c0ffcb50f5f5350d935f284fef
   windows-launcher-smoke.yml: c5fae52bcd5acbbe65dd7fb13a050e4fc3438c64f65ead957ee312bb6e8b7ad1
