@@ -144,9 +144,11 @@ def _running_proxy(tmp_path, monkeypatch, stub_upstream) -> Iterator[int]:
     - The circuit breaker and rate-limit registries keep a breaker for each
       upstream host, here ``127.0.0.1``; an open one from another test would
       refuse these requests.
-    - Events are written to ``config.MONITOR_DB``, which follows
-      ``TOKENPAK_DB`` on each read unless a value is set on the module. Undoing
-      ``monkeypatch.setattr`` of it in another test leaves one set there.
+    - Events are written to ``config.MONITOR_DB``, which resolves
+      ``TOKENPAK_DB`` again on each read unless a value is set on the module.
+      Undoing ``monkeypatch.setattr`` of it in another test leaves that test's
+      path set there, so the run sets its own path in the module's namespace,
+      which ``monkeypatch.setitem`` puts back exactly, absent or not.
     """
     from tests.proxy._proxy_subprocess import free_port
     from tokenpak.proxy import cache_invalidator, circuit_breaker, degradation, router
@@ -170,7 +172,7 @@ def _running_proxy(tmp_path, monkeypatch, stub_upstream) -> Iterator[int]:
     db = tmp_path / "monitor.db"
     Monitor(str(db))
     monkeypatch.setenv("TOKENPAK_DB", str(db))
-    monkeypatch.delitem(vars(proxy_config), "MONITOR_DB", raising=False)
+    monkeypatch.setitem(vars(proxy_config), "MONITOR_DB", str(db))
     monkeypatch.setenv("TOKENPAK_CAPSULE_BUILDER", "0")
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
     monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "0")
@@ -773,21 +775,30 @@ def test_proxy_compares_a_request_sent_in_utf16_or_utf32(
 
 
 @pytest.mark.timeout(180)
-def test_proxy_run_writes_events_to_its_own_db_when_the_db_path_was_left_set(
-    tmp_path, monkeypatch, stub_upstream
+@pytest.mark.parametrize("left", ["set", "absent"])
+def test_proxy_run_writes_events_to_its_own_db_and_restores_the_db_path(
+    tmp_path, monkeypatch, stub_upstream, left: str
 ) -> None:
-    """Undoing ``monkeypatch.setattr(config, "MONITOR_DB", ...)`` leaves a path set."""
+    """Undoing ``monkeypatch.setattr(config, "MONITOR_DB", ...)`` leaves a path set.
+
+    Whether another test left one set or not, the run writes to its own
+    database and leaves the module's namespace as it found it.
+    """
     from tokenpak.proxy import config as proxy_config
 
-    elsewhere = tmp_path / "elsewhere" / "monitor.db"
-    monkeypatch.setitem(vars(proxy_config), "MONITOR_DB", str(elsewhere))
+    elsewhere = str(tmp_path / "elsewhere" / "monitor.db")
+    if left == "set":
+        monkeypatch.setitem(vars(proxy_config), "MONITOR_DB", elsewhere)
+    else:
+        monkeypatch.delitem(vars(proxy_config), "MONITOR_DB", raising=False)
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    with _running_proxy(run_dir, monkeypatch, stub_upstream) as port:
-        for body in (FIRST, CHANGED):
-            assert _post_messages(port, body, {"X-Claude-Code-Session-Id": "left-set"}) == 200
-    assert _events(run_dir / "monitor.db") == _expected_events("left-set", FIRST, CHANGED)
-    assert not elsewhere.parent.exists()
+    with monkeypatch.context() as run_patch:
+        with _running_proxy(run_dir, run_patch, stub_upstream) as port:
+            for body in (FIRST, CHANGED):
+                assert _post_messages(port, body, {"X-Claude-Code-Session-Id": "db-path"}) == 200
+    assert _events(run_dir / "monitor.db") == _expected_events("db-path", FIRST, CHANGED)
+    assert vars(proxy_config).get("MONITOR_DB") == (elsewhere if left == "set" else None)
 
 
 @pytest.mark.timeout(180)
