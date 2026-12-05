@@ -11,9 +11,11 @@ Integration (JSON-RPC protocol) tests are in test_mcp_server.py.
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -30,6 +32,7 @@ from tokenpak.companion.mcp.tools import (
     _handle_session_info,
     active_tools,
 )
+from tokenpak.proxy import app_endpoints
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -40,6 +43,8 @@ from tokenpak.companion.mcp.tools import (
 def fake_proxy(monkeypatch):
     """Fixture-backed proxy contract so these handler tests never need a live proxy."""
     journal_entries: dict[str, list[dict[str, str]]] = {}
+    monkeypatch.delenv("TOKENPAK_PROXY_KEY", raising=False)
+    monkeypatch.setattr(app_endpoints, "_get_journal_store", Mock())
 
     def fake_get(path: str, params: dict[str, Any] | None = None):
         params = params or {}
@@ -95,13 +100,16 @@ def fake_proxy(monkeypatch):
                 "note": "approximate — install tokenpak[tokens] for exact counts",
             }
         if path == "/tpk/v1/compress":
-            text = str(body.get("text", ""))
-            max_tokens = int(body.get("max_tokens", 2000) or 2000)
-            if len(text) <= max_tokens * 4:
-                return 200, {"pruned_text": text, "reduction_pct": 0.0}
-            pruned = f"{text[:80]}\n[... elided ...]\n{text[-80:]}"
-            reduction = 100.0 * (1.0 - (len(pruned) / len(text)))
-            return 200, {"pruned_text": pruned, "reduction_pct": reduction}
+            raw = json.dumps(body).encode()
+            handler = Mock(
+                path=path,
+                client_address=("127.0.0.1", 12345),
+                headers={"Content-Length": str(len(raw))},
+                rfile=io.BytesIO(raw),
+                wfile=io.BytesIO(),
+            )
+            assert app_endpoints.try_handle_post(handler)
+            return handler.send_response.call_args.args[0], json.loads(handler.wfile.getvalue())
         if path.startswith("/tpk/v1/journal/") and path.endswith("/entry"):
             session_id = path.split("/")[-2]
             entry = {
@@ -113,7 +121,9 @@ def fake_proxy(monkeypatch):
         raise AssertionError(f"unexpected proxy POST: {path} {body} {params}")
 
     monkeypatch.setattr("tokenpak.companion.mcp.tools._proxy_get", fake_get)
-    monkeypatch.setattr("tokenpak.companion.mcp.tools._proxy_post", fake_post)
+    post = Mock(wraps=fake_post)
+    monkeypatch.setattr("tokenpak.companion.mcp.tools._proxy_post", post)
+    return post
 
 
 def _make_state(tmp_path: Path, session_id: str = "") -> CompanionState:
@@ -377,6 +387,28 @@ def test_prune_context_no_reduction_not_enveloped(tmp_path):
     state = _make_state(tmp_path)
     result = json.loads(_handle_prune_context(state, {"text": text, "max_tokens": 2000}))
     assert result["pruned_text"] == text
+
+
+def test_prune_context_forwards_budget_and_session(tmp_path, fake_proxy, monkeypatch):
+    journal = Mock()
+    monkeypatch.setattr(app_endpoints, "_get_journal_store", lambda: journal)
+    state = _make_state(tmp_path, session_id="companion-session")
+    text = "word " * 500
+
+    result = json.loads(_handle_prune_context(state, {"text": text, "max_tokens": 80}))
+
+    fake_proxy.assert_called_once_with(
+        "/tpk/v1/compress",
+        {"text": text, "max_tokens": 80, "session_id": "companion-session"},
+    )
+    journal.record_savings.assert_called_once()
+    savings = journal.record_savings.call_args.kwargs
+    assert savings["session_id"] == "companion-session"
+    assert savings["extra"] == {"max_tokens": 80}
+    assert result["original_tokens"] == 625
+    assert result["pruned_text"].startswith("[PAK id=")
+    assert result["tokens_avoided"] == savings["tokens_avoided"] > 0
+    assert result["cost_avoided_usd"] == round(savings["cost_avoided_usd"], 6)
 
 
 # ---------------------------------------------------------------------------

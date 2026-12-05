@@ -511,6 +511,19 @@ def _copy_file(src: Path, dest: Path, ctx: _Ctx, *, force_private: bool = False)
 
 
 _BROKEN_LINK = "canonical entry is a broken symbolic link"
+_DANGLING_ENTRY = "canonical entry is a dangling junction or link; nothing copied"
+
+
+def _is_dangling(path: Path) -> bool:
+    """Detect an existing directory entry whose target is missing."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return os.path.lexists(path)
+    except OSError:
+        # Let the normal migration path handle errors other than a missing target.
+        pass
+    return False
 
 
 def _process_file(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
@@ -519,7 +532,11 @@ def _process_file(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     name = src.name
     if name.endswith(".log"):
         return Item(rel, SKIP_LOG, "logs are not carried over")
-    if dest.is_symlink() and not dest.exists():
+    if _is_dangling(src):
+        return Item(rel, CONFLICT, "legacy entry is a dangling junction or link")
+    if _is_dangling(dest):
+        if not dest.is_symlink():
+            return Item(rel, CONFLICT, _DANGLING_ENTRY)
         # A broken link is still the user's entry. Writing to its path would
         # replace it with a regular file and detach whatever it is meant to name.
         if _is_sqlite(src):
@@ -908,8 +925,9 @@ def _process(src: Path, dest: Path, rel: str, ctx: _Ctx) -> None:
         ctx.items.append(_process_link(src, dest, rel, ctx))
         return
     if src.is_dir():
-        if dest.is_symlink() and not dest.exists():
-            ctx.items.append(Item(rel, CONFLICT, f"{_BROKEN_LINK}; nothing copied"))
+        if _is_dangling(dest):
+            detail = f"{_BROKEN_LINK}; nothing copied" if dest.is_symlink() else _DANGLING_ENTRY
+            ctx.items.append(Item(rel, CONFLICT, detail))
             return
         if dest.exists() and not dest.is_dir():
             ctx.items.append(Item(rel, CONFLICT, "canonical entry is a file; nothing copied"))
@@ -1108,7 +1126,11 @@ def run(args: Any) -> int:
         return EXIT_OK
 
     notes: list[str] = []
-    if apply:
+    blocked_root = _is_dangling(canonical)
+    if blocked_root:
+        items = [Item(".", CONFLICT, "canonical home is a dangling link or junction")]
+        backup_dir = None
+    elif apply:
         try:
             reasons = busy_reasons(legacy, canonical)
         except Exception as error:  # a failed probe must not read as "idle"
@@ -1146,30 +1168,34 @@ def run(args: Any) -> int:
         except Exception:
             notes = []
 
-    try:
-        items, backup_dir = build(legacy, canonical, apply=apply)
-    except _Busy as error:
-        print(
-            f"✗ tokenpak home migrate - {error}. Stopped; check the backups, then retry.",
-            file=sys.stderr,
-        )
-        return EXIT_BUSY
-    except (OSError, sqlite3.Error) as error:
-        print(f"✗ tokenpak home migrate - {error}", file=sys.stderr)
-        print(
-            "\n  Nothing in the legacy home was changed. Re-run with --apply once fixed.",
-            file=sys.stderr,
-        )
-        return EXIT_FAILURE
+    if not blocked_root:
+        try:
+            items, backup_dir = build(legacy, canonical, apply=apply)
+        except _Busy as error:
+            print(
+                f"✗ tokenpak home migrate - {error}. Stopped; check the backups, then retry.",
+                file=sys.stderr,
+            )
+            return EXIT_BUSY
+        except (OSError, sqlite3.Error) as error:
+            print(f"✗ tokenpak home migrate - {error}", file=sys.stderr)
+            print(
+                "\n  Nothing in the legacy home was changed. Re-run with --apply once fixed.",
+                file=sys.stderr,
+            )
+            return EXIT_FAILURE
 
     counts = _summary(items)
     unresolved = [i for i in items if i.unresolved]
     receipt_error = ""
+    receipt = None
     if apply:
-        try:
-            _write_receipt(legacy, canonical, counts, unresolved)
-        except OSError as error:
-            receipt_error = str(error) or error.__class__.__name__
+        if not blocked_root:
+            try:
+                _write_receipt(legacy, canonical, counts, unresolved)
+            except OSError as error:
+                receipt_error = str(error) or error.__class__.__name__
+            receipt = "failed" if receipt_error else "written"
         if unresolved:
             outcome = OUTCOME_INCOMPLETE
         elif receipt_error:
@@ -1197,11 +1223,16 @@ def run(args: Any) -> int:
                     "busy": notes,
                     "outcome": outcome,
                     "unresolved": [_unresolved_entry(i) for i in unresolved],
-                    "receipt": ("failed" if receipt_error else "written") if apply else None,
+                    "receipt": receipt,
                 },
                 indent=2,
             )
         )
+        return code
+
+    if blocked_root:
+        print(f"CONFLICT  {canonical}  {items[0].detail}. Nothing was changed.")
+        print("Restore the target or repair the link before retrying.")
         return code
 
     _print_plan(items, apply=apply, legacy=legacy, canonical=canonical)
