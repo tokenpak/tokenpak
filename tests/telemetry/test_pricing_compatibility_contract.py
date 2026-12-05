@@ -1375,7 +1375,7 @@ def test_model_id_keeps_its_price_when_a_skipped_row_lists_it_as_an_alias(
         assert catalog.get_model("gpt-3.5-turbo-0125") is catalog.models["gpt-3.5-turbo"]
     for request in _GPT_4O_REQUESTS:
         assert registry.resolve(request).model_id == "gpt-4o", request
-    assert registry.get_cheaper_alternative("gpt-4o-audio-preview") == ("gpt-3.5-turbo", 0.8)
+    assert registry.get_cheaper_alternative("gpt-4o-audio-preview") is None
 
 
 @pytest.mark.parametrize(("field", "value"), _SKIPPING_RATES)
