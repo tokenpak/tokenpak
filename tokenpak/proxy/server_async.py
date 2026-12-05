@@ -443,6 +443,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     retry_policy = UpstreamRetryPolicy.from_env(
         body=body,
         headers=dict(request.headers),
+        target_url=target_url,
     )
     tip_plan_id = extract_tip_plan_id(dict(request.headers), body, request_id)
 
