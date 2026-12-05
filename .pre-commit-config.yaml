@@ -12,11 +12,13 @@ repos:
         name: ruff lint
         language: system
         entry: python scripts/ci_ruff.py check
+        require_serial: true
         types_or: [python, pyi]
       - id: ruff-format
         name: ruff format
         language: system
         entry: python scripts/ci_ruff.py format
+        require_serial: true
         types_or: [python, pyi]
 
   # ── General file hygiene ────────────────────────────────────────────────

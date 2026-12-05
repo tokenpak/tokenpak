@@ -53,9 +53,11 @@ def main():
 
     checks = CHECKS
     if args.hook == "check":
-        checks = (("check", "--fix", "--exit-non-zero-on-fix", "--", *args.files),)
+        checks = (
+            ("check", "--force-exclude", "--fix", "--exit-non-zero-on-fix", "--", *args.files),
+        )
     elif args.hook == "format":
-        checks = (("format", "--", *args.files),)
+        checks = (("format", "--force-exclude", "--", *args.files),)
 
     pin = ruff_pin(ROOT / "pyproject.toml")
     print(f"Running Ruff with {pin}", flush=True)
