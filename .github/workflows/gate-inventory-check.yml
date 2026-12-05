@@ -1,6 +1,8 @@
 name: Gate inventory check
 # Workflow changes require matching entries in .github/gate-inventory/
-# and a gate delta (added, removed or modified) in the PR description.
+# and a Gate delta section in the PR description. Use No gate change only if
+# comparison with the PR base and review of any updated action's upstream
+# changes show that no gate was added, removed, or modified.
 
 on:
   pull_request:
