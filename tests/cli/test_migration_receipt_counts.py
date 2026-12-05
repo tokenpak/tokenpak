@@ -366,15 +366,20 @@ def test_doctor_verbose_displays_legacy_filenames(homes, monkeypatch):
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
     _paths.migration_receipt_path().write_text('{"summary": {}, "epoch": 0}', encoding="utf-8")
-    valid_name = "caf\u00e9.db"
+    valid_name = "artifacts/caf\u00e9.db"
+    undecodable_name = "artifacts/odd\udcff.db"
     if os.name == "posix":
+        (legacy / "artifacts").mkdir()
         (legacy / valid_name).touch()
-        with open(os.fsencode(legacy) + b"/odd\xff.db", "wb"):
+        with open(os.fsencode(legacy) + b"/artifacts/odd\xff.db", "wb"):
             pass
+        newer = _paths.legacy_written_since_migration()
+        assert newer is not None
+        assert {valid_name, undecodable_name} <= set(newer[:3])
     else:
         # Windows cannot create a filename from an undecodable POSIX byte.
         monkeypatch.setattr(
-            _paths, "legacy_written_since_migration", lambda: [valid_name, "odd\udcff.db"]
+            _paths, "legacy_written_since_migration", lambda: [valid_name, undecodable_name]
         )
 
     with io.BytesIO() as raw:
@@ -385,7 +390,7 @@ def test_doctor_verbose_displays_legacy_filenames(homes, monkeypatch):
 
     assert "legacy home written after migration" in rendered
     assert valid_name in rendered
-    assert r"odd\udcff.db" in rendered
+    assert r"artifacts/odd\udcff.db" in rendered
 
 
 @pytest.mark.parametrize("state", ["complete", "legacy-written", "incomplete"])
