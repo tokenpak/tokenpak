@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import json
+import logging
 import sys
 from typing import Iterator
 
@@ -772,6 +773,205 @@ def test_proxy_compares_a_request_sent_in_utf16_or_utf32(
     assert _events(tmp_path / "monitor.db") == (
         _expected_events("encoded", FIRST, CHANGED) + _expected_events("encoded", CHANGED, FIRST)
     )
+
+
+# ---------------------------------------------------------------------------
+# Text that UTF-8 cannot encode in an event value or the session id
+# ---------------------------------------------------------------------------
+
+LONE_SURROGATE = "\ud800"
+# The same six characters as text, which JSON writes with an escaped backslash.
+LITERAL_ESCAPE = "\\ud800"
+STORED_ESCAPE = "\\ud800"
+# Each compared field that reaches an event value, holding a given text.
+TEXT_FIELDS = {
+    "tools": (
+        "tools_changed",
+        lambda text: {
+            "tools": [{"name": "read", "description": text, "input_schema": {"type": "object"}}]
+        },
+    ),
+    "system": ("system_changed", lambda text: {"system": f"after {text}"}),
+    "thinking": (
+        "thinking_mode_changed",
+        lambda text: {"thinking": {"type": "enabled", "budget_tokens": 1024, "note": text}},
+    ),
+    "tool_choice": (
+        "tool_choice_changed",
+        lambda text: {"tool_choice": {"type": "tool", "name": text}},
+    ),
+}
+WITH_IMAGE = [
+    {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": "AA=="}}]}
+]
+
+
+def _cache_invalidator_warnings(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "tokenpak.proxy.cache_invalidator" and record.levelno == logging.WARNING
+    ]
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("field", list(TEXT_FIELDS))
+@pytest.mark.parametrize(
+    "session_header",
+    ["X-Claude-Code-Session-Id", "X-TokenPak-Session"],
+    ids=["claude-code", "tokenpak"],
+)
+def test_proxy_stores_a_lone_surrogate_value_as_its_json_escape_and_keeps_sibling_events(
+    tmp_path, monkeypatch, stub_upstream, caplog, session_header: str, field: str
+) -> None:
+    """A lone surrogate in one compared field no longer loses the request's events.
+
+    SQLite refuses text holding one, and the whole request's events were lost,
+    a clean image change included. The value is now stored with the surrogate
+    written as its JSON escape and reported, naming the event and column. It
+    reads back as the same value and stays apart from the same escape written
+    as text. Requests are served as before.
+    """
+    caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
+    event_type, fields = TEXT_FIELDS[field]
+    malformed = _request(**fields(LONE_SURROGATE), messages=WITH_IMAGE)
+    literal = _request(**fields(LITERAL_ESCAPE), messages=WITH_IMAGE)
+    assert LONE_SURROGATE.encode("utf-8", "surrogatepass") not in malformed
+    session = f"text-{field}"
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        for body in (FIRST, b"[1, 2]", malformed, literal):
+            assert _post_messages(port, body, {session_header: session}) == 200
+    raw = _expected_events(session, FIRST, malformed) + _expected_events(
+        session, malformed, literal
+    )
+    assert [row[1] for row in raw] == [event_type, "image_mode_changed", event_type]
+    assert LONE_SURROGATE in raw[0][3] and LONE_SURROGATE in raw[2][2]
+    stored = [
+        (
+            s,
+            kind,
+            before.replace(LONE_SURROGATE, STORED_ESCAPE),
+            after.replace(LONE_SURROGATE, STORED_ESCAPE),
+        )
+        for s, kind, before, after in raw
+    ]
+    rows = _events(tmp_path / "monitor.db")
+    assert rows == stored
+    # The clean sibling event of the same request is stored unchanged.
+    assert rows[1] == raw[1] == (session, "image_mode_changed", "no_images", "has_images")
+    # Read back as JSON, the stored value is the request's value, and the
+    # surrogate stays apart from the escape written as text.
+    surrogate_value, literal_value = rows[2][2], rows[2][3]
+    assert surrogate_value == rows[0][3] != literal_value
+    assert json.loads(surrogate_value) == json.loads(raw[0][3])
+    assert json.loads(literal_value) == json.loads(raw[2][3]) != json.loads(surrogate_value)
+    assert LITERAL_ESCAPE in json.dumps(json.loads(literal_value), ensure_ascii=False)
+    warnings = _cache_invalidator_warnings(caplog)
+    assert [w for w in warnings if f"{event_type} after_value holds a lone surrogate" in w]
+    assert [w for w in warnings if f"{event_type} before_value holds a lone surrogate" in w]
+    assert all("stored with JSON escapes" in w for w in warnings)
+
+
+@pytest.mark.timeout(180)
+def test_proxy_reports_a_session_id_with_a_lone_surrogate_and_writes_other_sessions(
+    tmp_path, monkeypatch, stub_upstream, caplog
+) -> None:
+    """Without a session header the session id is the model, which JSON can make a lone surrogate.
+
+    A session id is plain text, so no spelling of the surrogate would stay
+    apart from a model that spells the escape literally. Its events are
+    reported, naming session_id, and not written; the literal session is
+    written as before, and every request is served.
+    """
+    caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
+    surrogate_model, literal_model = f"claude-{LONE_SURROGATE}", f"claude-{LITERAL_ESCAPE}"
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        for model in (surrogate_model, literal_model):
+            for body in (
+                _request(model=model),
+                b"[1, 2]",
+                json.dumps({**json.loads(CHANGED), "model": model}).encode(),
+            ):
+                assert _post_messages(port, body, {}) == 200
+    literal_first = _request(model=literal_model)
+    literal_changed = json.dumps({**json.loads(CHANGED), "model": literal_model}).encode()
+    assert _events(tmp_path / "monitor.db") == _expected_events(
+        literal_model, literal_first, literal_changed
+    )
+    assert [
+        w for w in _cache_invalidator_warnings(caplog) if "session_id holds a lone surrogate" in w
+    ] == [
+        "cache_invalidator_events: session_id holds a lone surrogate, which UTF-8 cannot encode; "
+        "5 event(s) not written"
+    ]
+
+
+def _write_and_read(tmp_path, session_id, events) -> list[tuple[str, str, str, str]]:
+    from tokenpak.proxy.cache_invalidator import _write_cache_invalidator_events
+    from tokenpak.proxy.monitor import Monitor
+
+    db = tmp_path / "monitor.db"
+    Monitor(str(db))
+    _write_cache_invalidator_events(str(db), None, session_id, events)
+    return _events(db)
+
+
+def test_value_that_json_escapes_would_change_is_reported_and_siblings_are_written(
+    tmp_path, caplog
+) -> None:
+    """Two surrogates side by side would read back as one character, so that event is not kept."""
+    from tokenpak.proxy.cache_invalidator import CacheInvalidatorEvent
+
+    caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
+    joined = '"' + chr(0xD83D) + chr(0xDE00) + '"'
+    events = [
+        CacheInvalidatorEvent("system_changed", '"a"', joined),
+        CacheInvalidatorEvent("tool_choice_changed", "null", "not json " + LONE_SURROGATE),
+        CacheInvalidatorEvent("image_mode_changed", "no_images", "has_images"),
+    ]
+    assert _write_and_read(tmp_path, "s", events) == [
+        ("s", "image_mode_changed", "no_images", "has_images")
+    ]
+    assert _cache_invalidator_warnings(caplog) == [
+        "cache_invalidator_events: system_changed after_value holds a lone surrogate that JSON "
+        "escapes cannot keep apart; event not written",
+        "cache_invalidator_events: tool_choice_changed after_value holds a lone surrogate that JSON "
+        "escapes cannot keep apart; event not written",
+    ]
+
+
+def test_ordinary_values_and_a_missing_session_id_are_written_as_before(tmp_path, caplog) -> None:
+    from tokenpak.proxy.cache_invalidator import CacheInvalidatorEvent
+
+    caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
+    literal_json = json.dumps(LITERAL_ESCAPE)
+    events = [
+        CacheInvalidatorEvent("system_changed", '"caf\u00e9 \U0001d11e"', literal_json),
+        CacheInvalidatorEvent("image_mode_changed", "no_images", "has_images"),
+    ]
+    assert _write_and_read(tmp_path, None, events) == [
+        (None, "system_changed", '"caf\u00e9 \U0001d11e"', '"\\\\ud800"'),
+        (None, "image_mode_changed", "no_images", "has_images"),
+    ]
+    assert _cache_invalidator_warnings(caplog) == []
+
+
+def test_value_with_nan_and_a_lone_surrogate_reads_back_the_same(tmp_path, caplog) -> None:
+    from tokenpak.proxy.cache_invalidator import CacheInvalidatorEvent
+
+    caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
+    value = '{"budget_tokens": NaN, "note": "' + LONE_SURROGATE + '"}'
+    rows = _write_and_read(
+        tmp_path, "s", [CacheInvalidatorEvent("thinking_mode_changed", "null", value)]
+    )
+    assert rows == [
+        ("s", "thinking_mode_changed", "null", '{"budget_tokens": NaN, "note": "\\ud800"}')
+    ]
+    assert json.loads(rows[0][3])["note"] == LONE_SURROGATE
+    assert _cache_invalidator_warnings(caplog) == [
+        "cache_invalidator_events: thinking_mode_changed after_value holds a lone surrogate, "
+        "which UTF-8 cannot encode; stored with JSON escapes"
+    ]
 
 
 @pytest.mark.timeout(180)
