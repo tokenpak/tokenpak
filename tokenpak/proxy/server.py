@@ -1205,7 +1205,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             parsed_path = _urlparse(path)
             health_query = parse_qs(parsed_path.query)
             deep = health_query.get("deep", ["false"])[0].lower() in ("true", "1", "yes")
-            self._send_json(ps.health(deep=deep))
+            health = ps.health(deep=deep)
+            self._send_json(health, status=503 if health["status"] == "unhealthy" else 200)
             return
 
         if path == "/status":
@@ -3893,6 +3894,27 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(resp_body)
 
     def _handle_session_economics(self) -> None:
+        # Status workers abandon slow reads and try again. Concurrent corpus
+        # scans keep both the departed callers and SQLite readers alive, and
+        # make each scan slower. Admit one local ledger evaluation per proxy;
+        # never queue another caller behind it.
+        slots = self._ps._session_economics_slots
+        if not slots.acquire(blocking=False):
+            self._send_json({"error": "session_economics_capacity"}, status=503)
+            return
+        try:
+            previous_timeout = self.connection.gettimeout()
+            # A caller that never finishes sending its body must not own the
+            # sole evaluation slot indefinitely. This does not time out SQL.
+            self.connection.settimeout(5.0)
+            try:
+                self._handle_admitted_session_economics()
+            finally:
+                self.connection.settimeout(previous_timeout)
+        finally:
+            slots.release()
+
+    def _handle_admitted_session_economics(self) -> None:
         """Serve deterministic completed-session economics without upstream I/O."""
         from tokenpak._paths import monitor_db
         from tokenpak.proxy.forecast_endpoint import (
@@ -4193,9 +4215,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    def _send_json(self, data: object) -> None:
+    def _send_json(self, data: object, *, status: int = 200) -> None:
         body = json.dumps(data, indent=2).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -5064,6 +5086,7 @@ class ProxyServer:
         self._server_thread: threading.Thread | None = None
         self._admission_limit = max(1, int(os.environ.get("TOKENPAK_MANAGED_ADMISSION", "16")))
         self._admission = threading.BoundedSemaphore(self._admission_limit)
+        self._session_economics_slots = threading.BoundedSemaphore(1)
         self._admission_rejected = 0
         # Managed background-agent parallel-execution gate. The admission
         # lease above bounds how many managed connections the listener holds
@@ -5622,6 +5645,9 @@ class ProxyServer:
     # ------------------------------------------------------------------
 
     def health(self, deep: bool = False) -> dict[str, object]:
+        from tokenpak.proxy.resource_health import descriptor_pressure
+
+        fd_pressure = descriptor_pressure()
         with self._session_lock:
             uptime = round(time.time() - self.session["start_time"])
             requests_total = self.session["requests"]
@@ -5638,7 +5664,7 @@ class ProxyServer:
             and self._lifecycle_state == "running"
             and not (guard_state == "running" and guard_snapshot.get("thread_alive"))
         )
-        is_degraded = deg.is_degraded() or guard_degraded
+        is_degraded = deg.is_degraded() or guard_degraded or fd_pressure
         is_shutting_down = self.shutdown.is_shutting_down
         # Circuit breaker summary
         cb_registry = get_circuit_breaker_registry()
@@ -5647,7 +5673,7 @@ class ProxyServer:
         result: dict[str, object] = {
             "status": "shutting_down"
             if is_shutting_down
-            else ("degraded" if is_degraded else "ok"),
+            else ("unhealthy" if fd_pressure else "degraded" if is_degraded else "ok"),
             "uptime_seconds": uptime,
             "version": _tokenpak_version,
             # OS pid of the serving process. Lets the CLI verify that a healthy
