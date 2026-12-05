@@ -95,6 +95,7 @@ jobs:
       # ── Run benchmark suite ───────────────────────────────────────────
       - name: Run compile benchmarks
         run: |
+          set -o pipefail
           pytest tests/benchmarks/ \
             -v \
             --benchmark-json=benchmark.json \
@@ -102,7 +103,6 @@ jobs:
             --benchmark-sort=mean \
             --tb=short \
             2>&1 | tee benchmark_output.txt
-          echo "--- BENCHMARK EXIT CODE: $? ---"
 
       # ── Enforce thresholds (hard gate) ───────────────────────────────
       - name: Check latency thresholds
@@ -120,6 +120,7 @@ jobs:
       - name: Regression detection vs baseline
         if: github.event_name == 'pull_request'
         run: |
+          set -o pipefail
           if [ -f "baseline/benchmark.json" ]; then
             echo "Comparing against baseline..."
             pytest tests/benchmarks/ \

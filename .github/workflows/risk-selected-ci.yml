@@ -216,6 +216,7 @@ jobs:
 
       - name: Trust conformance
         run: |
+          set -o pipefail
           python3 -m scripts.release_gate.trust_conformance \
             --scope public --mode enforcing --json | tee trust-conformance.json
 
