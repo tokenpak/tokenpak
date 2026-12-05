@@ -203,6 +203,43 @@ def test_vault_ingest_unrenderable_validation(post_vault_entry, tmp_path, entry,
     assert not (tmp_path / "entries").exists()
 
 
+@pytest.mark.parametrize("failure", ["surrogate", "non-finite", "invalid-key", "cycle", "missing"])
+def test_vault_ingest_unrenderable_metadata(vault_client, monkeypatch, failure):
+    from fastapi.exceptions import RequestValidationError
+
+    client, path = vault_client
+    route = next(route for route in client.app.routes if route.path == path)
+
+    error = {
+        "type": "value_error",
+        "loc": ("body", "model"),
+        "msg": "Synthetic error",
+        "input": float("nan"),
+    }
+    if failure == "surrogate":
+        error["msg"] = "\ud800"
+    elif failure == "non-finite":
+        error["loc"] = ("body", float("inf"))
+    elif failure == "invalid-key":
+        error["ctx"] = {("key",): 1}
+    elif failure == "cycle":
+        error["ctx"] = cycle = {}
+        cycle["self"] = cycle
+    else:
+        del error["msg"]
+
+    def reject_body(*args, **kwargs):
+        raise RequestValidationError([error])
+
+    monkeypatch.setattr(route.dependant.body_params[0], "validate", reject_body)
+    response = client.post(path, json={"model": "synthetic", "tokens": 0, "cost": 0})
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {
+        "detail": [{"loc": [], "type": "value_error", "msg": "Invalid request"}]
+    }
+
+
 def test_vault_ingest_ordinary_validation(post_vault_entry, tmp_path):
     post, loc = post_vault_entry
     response = post(b'{"model":"synthetic","tokens":-1,"cost":0}')
