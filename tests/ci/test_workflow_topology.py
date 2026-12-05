@@ -512,20 +512,20 @@ def test_pr_audit_rejects_context_overrides(level: str, key: str, value: object)
     job = workflow["jobs"]["javascript_sdk"]
     steps = job["steps"]
     context = {
-        "workflow": workflow,
-        "job": job,
-        "job-defaults": job["defaults"]["run"],
-        "matrix": job["strategy"]["matrix"],
-        "sdk-entry": job["strategy"]["matrix"]["include"][0],
-        "audit": steps[-1],
-        "checkout-inputs": steps[0]["with"],
-        "setup-inputs": steps[1]["with"],
-        "install": steps[_step_index(steps, "Frozen dependency install")],
-        "clean": steps[_step_index(steps, CLEAN_STEP_NAME)],
-        "build": steps[_step_index(steps, "Build and typecheck")],
-        "check": steps[_step_index(steps, BUILD_CHECK_NAME)],
+        "workflow": lambda: workflow,
+        "job": lambda: job,
+        "job-defaults": lambda: job["defaults"]["run"],
+        "matrix": lambda: job["strategy"]["matrix"],
+        "sdk-entry": lambda: job["strategy"]["matrix"]["include"][0],
+        "audit": lambda: steps[-1],
+        "checkout-inputs": lambda: steps[0]["with"],
+        "setup-inputs": lambda: steps[1]["with"],
+        "install": lambda: steps[_step_index(steps, "Frozen dependency install")],
+        "clean": lambda: steps[_step_index(steps, CLEAN_STEP_NAME)],
+        "build": lambda: steps[_step_index(steps, "Build and typecheck")],
+        "check": lambda: steps[_step_index(steps, BUILD_CHECK_NAME)],
     }
-    context[level][key] = value
+    context[level]()[key] = value
 
     with pytest.raises(AssertionError, match="audit .*context changed"):
         _assert_pr_audit_topology(workflow)
