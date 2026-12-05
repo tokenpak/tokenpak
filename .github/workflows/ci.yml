@@ -124,7 +124,7 @@ jobs:
         env:
           RUFF_WRAPPER_MODE: ${{ matrix.mode }}
         run: |
-          $python = (Get-Command python -CommandType Application).Source
+          $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
           if ($env:RUFF_WRAPPER_MODE -eq 'venv') {
             # Keep runner-installed copies of uvx out of the wrapper's PATH.
             $env:PATH = Split-Path -Parent $python
