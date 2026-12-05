@@ -219,15 +219,26 @@ curl http://localhost:8766/health
 
 ### Kubernetes Liveness Probe
 
+Use a TCP liveness probe so Kubernetes keeps the proxy running while it is
+listening, including when descriptor pressure makes `/health` return HTTP 503.
+Use an HTTP readiness probe on `/health` so Kubernetes can take the unhealthy
+proxy out of Service traffic while it recovers.
+
 ```yaml
 livenessProbe:
- httpGet:
- path: /health
- port: 8766
- initialDelaySeconds: 40
- periodSeconds: 30
- timeoutSeconds: 10
- failureThreshold: 3
+  tcpSocket:
+    port: 8766
+  initialDelaySeconds: 40
+  periodSeconds: 30
+  timeoutSeconds: 10
+  failureThreshold: 3
+readinessProbe:
+  httpGet:
+    path: /health
+    port: 8766
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 1
 ```
 
 ## Multi-Container Setup (With Redis)
