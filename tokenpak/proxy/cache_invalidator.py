@@ -44,8 +44,11 @@ not compared.
 Request body bytes are decoded in the encoding that ``json.loads`` detects
 from their first bytes (UTF-8, UTF-16 or UTF-32, a byte order mark ignored),
 as the proxy's request hook reads them before forwarding. On routes other
-than Claude Code's, the hook forwards a UTF-16 or UTF-32 request as UTF-8
-JSON, so such a request is compared like any other. Unlike ``json.loads``,
+than Claude Code's, the hook re-encodes a UTF-16 or UTF-32 request as UTF-8
+JSON when it adds cache markers (to a request with tools or a system prompt),
+and the provider gets that request, so such a request is compared like any
+other. A body the hook leaves unchanged is forwarded as it is, and a change
+logged for it is at most a false positive. Unlike ``json.loads``,
 the detector decodes strictly: an encoded lone surrogate makes the body
 unreadable. The hook cannot re-encode one, so the proxy forwards those bytes
 unchanged, and they are not valid JSON text for a provider (RFC 8259). A
@@ -63,9 +66,9 @@ request a provider can serve or one that changed the prompt cache; clearing
 the signature instead would hide a change made by the next request. For an
 object the detector cannot read, a change it made is logged at the next
 readable request, and a change logged for a UTF-16 or UTF-32 body that the
-Claude Code route forwards unchanged is a false positive; false positives
-are acceptable in this log-only phase, false negatives are not. An empty
-body skips the detector.
+proxy forwards unchanged, as the Claude Code route always does, is a false
+positive; false positives are acceptable in this log-only phase, false
+negatives are not. An empty body skips the detector.
 """
 
 from __future__ import annotations
