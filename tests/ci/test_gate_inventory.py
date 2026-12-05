@@ -40,6 +40,7 @@ def inventory_checkout(tmp_path: Path) -> tuple[Path, Path]:
     entry = tmp_path / ".github/gate-inventory/sample.yml.sha256"
     workflow.parent.mkdir(parents=True)
     entry.parent.mkdir()
+    (entry.parent / "README.md").touch()
     workflow.write_bytes(b"name: Sample\n")
     digest = sha256(workflow.read_bytes()).hexdigest()
     entry.write_bytes(f"{digest}  .github/workflows/sample.yml\n".encode())
@@ -65,6 +66,7 @@ def inventory_command(request: pytest.FixtureRequest) -> tuple[str, bool]:
     [
         "valid",
         "missing",
+        "missing-inventory",
         "changed-workflow",
         "wrong-path",
         "empty",
@@ -91,7 +93,11 @@ def test_workflow_inventory_step(
     line = entry.read_bytes()
     command, standalone = inventory_command
     rejected = entry
-    if case == "missing":
+    if case == "missing-inventory":
+        shutil.rmtree(entry.parent)
+        if standalone:
+            rejected = entry.parent
+    elif case == "missing":
         entry.unlink()
     elif case == "changed-workflow":
         workflow.write_bytes(b"name: Changed\n")
@@ -134,3 +140,13 @@ def test_workflow_inventory_step(
     else:
         assert result.returncode == 1, result
         assert rejected.relative_to(tmp_path).as_posix().encode() in result.stdout
+        if case == "missing-inventory" and standalone:
+            assert b"Inventory directory" in result.stdout
+        elif case in {"missing", "missing-inventory"}:
+            assert b"Missing inventory entry" in result.stdout
+        elif case == "orphan":
+            assert b"has no workflow" in result.stdout
+        elif case in {"unexpected", "hidden", "directory"}:
+            assert b"Unexpected inventory file" in result.stdout
+        else:
+            assert b"Hash mismatch or invalid entry" in result.stdout
