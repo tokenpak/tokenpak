@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import unittest
 from datetime import date
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+import tokenpak
 from tokenpak.cli.commands.optimize import (
     _analyze_compression,
     _build_recommendations,
@@ -200,13 +205,31 @@ def test_optimize_json_without_license_or_database(session, capsys):
     assert data["recommendations"][0]["apply_cmd"] == "tokenpak config set compression aggressive"
 
 
-def _run_optimize_with_catalog(tmp_path, monkeypatch, capsys, models, input_tokens=0):
+_OPTIMIZE_CHILD = """
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from tokenpak.cli.commands.optimize import run_optimize
+from tokenpak.models import _registry
+
+_registry._SEED_CATALOG_PATH = Path(sys.argv[1])
+_registry._instance = _registry.ModelRegistry()
+with patch("tokenpak.cli.commands.optimize._proxy_get", return_value=None):
+    run_optimize(as_json=True)
+"""
+
+
+def _run_optimize_with_catalog(
+    tmp_path, monkeypatch, capsys, models, input_tokens=0, in_child=False
+):
     for row in models.values():
-        row["provider"] = "openai"
+        if isinstance(row, dict):
+            row["provider"] = "openai"
     catalog = tmp_path / "catalog.json"
     catalog.write_text(json.dumps({"models": models}), encoding="utf-8")
-    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
-    monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+    if not in_child:
+        monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+        monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
 
     # Imported rows without an input token count use the registry savings directly.
     db = tmp_path / "monitor.db"
@@ -223,6 +246,8 @@ def _run_optimize_with_catalog(tmp_path, monkeypatch, capsys, models, input_toke
             )
         conn.close()
 
+    if in_child:
+        return json.loads(_run_child(_OPTIMIZE_CHILD, [catalog]))["model"]
     with patch("tokenpak.cli.commands.optimize._proxy_get", return_value=None):
         run_optimize(as_json=True)
     return json.loads(capsys.readouterr().out)["model"]
@@ -319,6 +344,169 @@ def test_optimize_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, case
     assert model["best_alternative"] == "gpt-eligible-1"
     assert model["alt_savings_pct"] == 50
     assert model["alt_cost_per_request"] == 0.01
+
+
+_NO_TIER = object()
+# A catalog tier is a whole number from 1 (budget) to 4 (frontier).
+_TIER_SHAPES = [
+    _NO_TIER,
+    None,
+    "2",
+    "",
+    [],
+    {},
+    1.0,
+    2.0,
+    2.5,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    True,
+    False,
+    0,
+    -1,
+    5,
+    10**18,
+    10**400,
+    1,
+    2,
+    3,
+    4,
+]
+_TIER_IDS = [
+    "missing",
+    "null",
+    "text",
+    "empty-text",
+    "list",
+    "object",
+    "float-1",
+    "float-2",
+    "fraction",
+    "nan",
+    "inf",
+    "-inf",
+    "true",
+    "false",
+    "zero",
+    "negative",
+    "above-frontier",
+    "oversized",
+    "oversized-float-overflow",
+    "valid-1",
+    "valid-2",
+    "valid-3",
+    "valid-4",
+]
+
+
+def _with_tier(row, tier):
+    if tier is not _NO_TIER:
+        row["tier"] = tier
+    return row
+
+
+def _is_tier(value, *tiers):
+    return type(value) is int and value in tiers
+
+
+# A source tier this large made the suggestion search count down from it one
+# tier at a time and never return, so these cases run in a child process.
+_OVERSIZED_TIERS = (10**18, 10**400)
+# Time a child process may take to start Python and run the command.
+_CHILD_SECONDS = 15
+
+
+def _is_oversized(tier):
+    return type(tier) is int and tier in _OVERSIZED_TIERS
+
+
+def _run_child(script, args, seconds=_CHILD_SECONDS):
+    """Run *script* in a child Python process and return what it prints.
+
+    A call that never returns cannot be stopped in a thread, and a pytest
+    timeout on Windows ends the whole run, so a child that runs longer than
+    *seconds* is killed and reaped and the test fails.
+    """
+    root = Path(tokenpak.__file__).resolve().parents[1]
+    path = os.pathsep.join(filter(None, (str(root), os.environ.get("PYTHONPATH"))))
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, *map(str, args)],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": path, "PYTHONIOENCODING": "utf-8"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+    )
+    try:
+        out, err = child.communicate(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        out, err = None, None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+    assert child.poll() is not None
+    assert out is not None, f"the command did not finish within {seconds}s; the child was killed"
+    assert child.returncode == 0, err
+    return out
+
+
+@pytest.mark.parametrize("tier", _TIER_SHAPES, ids=_TIER_IDS)
+def test_optimize_source_tier(tmp_path, monkeypatch, capsys, tier):
+    models = {
+        "gpt-source-1": _with_tier({"input": 10, "output": 20}, tier),
+        "gpt-eligible-1": {"tier": 1, "input": 5, "output": 10},
+    }
+    model = _run_optimize_with_catalog(
+        tmp_path, monkeypatch, capsys, models, in_child=_is_oversized(tier)
+    )
+    assert model["current_model"] == "gpt-source-1"
+    if _is_tier(tier, 2, 3, 4):
+        assert (model["best_alternative"], model["alt_savings_pct"]) == ("gpt-eligible-1", 50)
+    else:
+        assert (model["best_alternative"], model["alt_savings_pct"]) == (None, 0)
+
+
+@pytest.mark.parametrize("tier", _TIER_SHAPES, ids=_TIER_IDS)
+def test_optimize_candidate_tier(tmp_path, monkeypatch, capsys, tier):
+    models = {
+        "gpt-source-1": {"tier": 3, "input": 10, "output": 20},
+        # Priced above the eligible row, so it wins tier 2 when its tier is 2.
+        "gpt-tested-1": _with_tier({"input": 8, "output": 16}, tier),
+        "gpt-eligible-1": {"tier": 2, "input": 5, "output": 10},
+    }
+    model = _run_optimize_with_catalog(tmp_path, monkeypatch, capsys, models)
+    if _is_tier(tier, 2):
+        assert (model["best_alternative"], model["alt_savings_pct"]) == ("gpt-tested-1", 20)
+    else:
+        assert (model["best_alternative"], model["alt_savings_pct"]) == ("gpt-eligible-1", 50)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        *(("row", v) for v in (None, 5, 1.5, True, "gpt-eligible-1", [], [{"tier": 2}])),
+        *(("aliases", v) for v in (None, 5, 1.5, True, "abc", {}, {"a": 1})),
+        *(("alias", v) for v in (None, 5, 1.5, float("nan"), True, "", [], ["x"], {"a": 1})),
+    ],
+)
+def test_optimize_suggestion_survives_malformed_catalog_parts(
+    tmp_path, monkeypatch, capsys, field, value
+):
+    models = {
+        "gpt-source-1": {"tier": 3, "input": 10, "output": 20},
+        "gpt-tested-1": {"tier": 2, "input": 4, "output": 8, "aliases": ["gpt-tested-alias"]},
+        "gpt-eligible-1": {"tier": 2, "input": 5, "output": 10, "aliases": ["gpt-eligible-alias"]},
+    }
+    if field == "row":
+        models["gpt-tested-1"] = value
+    elif field == "aliases":
+        models["gpt-tested-1"]["aliases"] = value
+    else:
+        models["gpt-tested-1"]["aliases"].append(value)
+    model = _run_optimize_with_catalog(tmp_path, monkeypatch, capsys, models)
+    assert (model["best_alternative"], model["alt_savings_pct"]) == ("gpt-eligible-1", 50)
 
 
 if __name__ == "__main__":

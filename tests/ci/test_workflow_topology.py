@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -252,7 +253,7 @@ def _assert_pr_audit_topology(workflow: dict) -> None:
         },
         "defaults": {"run": {"working-directory": "${{ matrix.package-directory }}"}},
         "steps": [
-            {"uses": checkout, "with": {"ref": "${{ needs.changes.outputs.head }}"}},
+            {"uses": checkout, "with": {"ref": "${{ github.sha }}"}},
             {
                 "uses": setup_node,
                 "with": {
@@ -288,6 +289,65 @@ def test_pr_audit_topology() -> None:
     _assert_pr_audit_inputs(ROOT)
 
 
+@pytest.mark.parametrize("pull_request", [True, False], ids=["pull-request", "push-or-dispatch"])
+def test_javascript_audit_checkout(tmp_path: Path, pull_request: bool) -> None:
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "commit.gpgSign=false", *args], cwd=tmp_path, text=True
+        ).strip()
+
+    def write_lockfiles(version: str) -> None:
+        for directory in AUDIT_DIRECTORIES:
+            package = tmp_path / directory
+            package.mkdir(parents=True, exist_ok=True)
+            lock = {
+                "name": "synthetic",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {
+                        "name": "synthetic",
+                        "version": "1.0.0",
+                        "devDependencies": {"fixture-dependency": "*"},
+                    },
+                    "node_modules/fixture-dependency": {"version": version, "dev": True},
+                },
+            }
+            (package / "package-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+
+    git("init", "--initial-branch=main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    write_lockfiles("1.0.0")
+    git("add", ".")
+    git("commit", "-m", "Initial lockfiles")
+    git("branch", "feature")
+    write_lockfiles("2.0.0")
+    git("commit", "-am", "Advance base lockfiles")
+    git("checkout", "feature")
+    (tmp_path / "sdk" / "feature.js").touch()
+    git("add", ".")
+    git("commit", "-m", "Change SDK source on feature branch")
+    feature = git("rev-parse", "HEAD")
+    git("merge", "--no-edit", "main")
+    merge = git("rev-parse", "HEAD")
+
+    checkout = _workflow()["jobs"]["javascript_sdk"]["steps"][0]
+    ref = checkout["with"]["ref"]
+    # A PR event's github.sha is the synthetic merge. A push or dispatch
+    # event's github.sha is the commit that triggered the workflow.
+    revisions = {
+        "${{ github.sha }}": merge if pull_request else feature,
+        "${{ needs.changes.outputs.head }}": feature,
+    }
+    git("checkout", "--detach", revisions[ref])
+    expected = "2.0.0" if pull_request else "1.0.0"
+    for directory in AUDIT_DIRECTORIES:
+        lockfile = tmp_path / directory / "package-lock.json"
+        packages = json.loads(lockfile.read_text(encoding="utf-8"))["packages"]
+        assert packages["node_modules/fixture-dependency"]["version"] == expected
+
+
 @pytest.mark.parametrize(
     ("level", "key", "value"),
     [
@@ -315,6 +375,7 @@ def test_pr_audit_topology() -> None:
         ("audit", "run", AUDIT_COMMAND + " --audit-level=none"),
         ("audit", "run", AUDIT_COMMAND.replace(" --include=dev", "")),
         ("checkout-inputs", "ref", "other-branch"),
+        ("checkout-inputs", "ref", "${{ needs.changes.outputs.head }}"),
         ("checkout-inputs", "path", "other-directory"),
         ("setup-inputs", "registry-url", "https://example.invalid"),
         ("install", "run", 'echo "NPM_CONFIG_OMIT=dev" >> "$GITHUB_ENV"'),
@@ -345,6 +406,7 @@ def test_pr_audit_topology() -> None:
         "audit-level",
         "missing-flag",
         "checkout-ref",
+        "checkout-feature-head",
         "checkout-path",
         "setup-registry",
         "github-env",
