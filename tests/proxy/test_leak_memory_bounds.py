@@ -726,10 +726,11 @@ def test_proxy_compares_a_request_sent_in_utf16_or_utf32(
 ) -> None:
     """A changed request in another encoding json.loads detects is logged.
 
-    On a route other than Claude Code's, the request hook re-encodes the body
-    and the provider gets the changed request as UTF-8 JSON, so not logging it
-    would be a false negative. The Claude Code route forwards the bytes
-    unchanged, and a change logged there is at most a false positive.
+    On a route other than Claude Code's, the request hook adds cache markers
+    to this request's tools and system prompt, so it re-encodes the body and
+    the provider gets the changed request as UTF-8 JSON; not logging it would
+    be a false negative. The Claude Code route forwards the bytes unchanged,
+    and a change logged there is at most a false positive.
     """
     headers = {session_header: "encoded"}
     with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
