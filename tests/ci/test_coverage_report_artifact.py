@@ -1,6 +1,7 @@
 """Pin coverage jobs and keep external uploads out of the coverage workflows."""
 
 import re
+import textwrap
 from copy import deepcopy
 from pathlib import Path
 
@@ -251,12 +252,54 @@ def load_yaml(text):
     return yaml.load(text, Loader=yaml.BaseLoader)
 
 
-def assert_no_codecov(workflow):
-    for job_id, job in workflow["jobs"].items():
-        assert "codecov" not in job.get("uses", "").lower(), (job_id, job["uses"])
-        for step in job.get("steps", []):
-            assert "codecov" not in step.get("uses", "").lower(), (job_id, step)
-            assert "codecov" not in step.get("run", "").lower(), (job_id, step)
+def codecov_locations(node, path=(), ancestors=()):
+    """Return each mapping key and text value that names Codecov, in any case.
+
+    The scan starts at the parsed document root and reads every mapping key,
+    mapping value and sequence item. BaseLoader gives only text, lists and
+    mappings with text keys, plus None for an empty document. Any other node
+    fails the scan, and so does a container that contains itself.
+    """
+    if node is None or isinstance(node, str):
+        return [("value", path)] if node and "codecov" in node.casefold() else []
+    if not isinstance(node, (dict, list)):
+        raise AssertionError(
+            f"unsupported YAML node {type(node).__name__} at {format_location(path)}"
+        )
+    if any(node is ancestor for ancestor in ancestors):
+        raise AssertionError(f"recursive YAML node at {format_location(path)}")
+    ancestors = (*ancestors, node)
+    found = []
+    if isinstance(node, list):
+        for index, item in enumerate(node):
+            found += codecov_locations(item, (*path, index), ancestors)
+        return found
+    for key, value in node.items():
+        if not isinstance(key, str):
+            raise AssertionError(
+                f"unsupported mapping key {type(key).__name__} at {format_location(path)}"
+            )
+        if "codecov" in key.casefold():
+            found.append(("key", (*path, key)))
+        found += codecov_locations(value, (*path, key), ancestors)
+    return found
+
+
+def format_location(path):
+    return (
+        "".join(f"[{part}]" if isinstance(part, int) else f"[{part!r}]" for part in path)
+        or "<root>"
+    )
+
+
+def assert_no_codecov(workflow, filename):
+    found = codecov_locations(workflow)
+    assert not found, f"{filename}: Codecov in " + "; ".join(
+        f"mapping key {format_location(path)}"
+        if kind == "key"
+        else f"value {format_location(path)}"
+        for kind, path in found
+    )
 
 
 def assert_workflow_permissions(workflow):
@@ -289,9 +332,9 @@ def workflow_pair(request):
     )
 
 
-def test_workflow_has_no_codecov_uploads(workflow_pair):
-    workflow, _ = workflow_pair
-    assert_no_codecov(workflow)
+@pytest.mark.parametrize("filename", FILENAMES)
+def test_workflow_has_no_codecov_uploads(filename):
+    assert_no_codecov(load_yaml((WORKFLOWS / filename).read_text(encoding="utf-8")), filename)
 
 
 def test_coverage_workflow_has_read_only_permissions(workflow_pair):
@@ -319,43 +362,475 @@ def test_coverage_job_contract(filename, job_id):
     assert_coverage_job(actual["jobs"][job_id], expected["jobs"][job_id])
 
 
-CODECOV_MUTATIONS = (
-    (
-        "restored-uploader",
-        "step",
-        "uses",
-        "codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5",
-    ),
-    ("cli", "step", "run", "pip install codecov-cli && codecovcli upload-process -f coverage.xml"),
-    (
-        "curl",
-        "step",
-        "run",
-        "curl -Os https://cli.codecov.io/latest/linux/codecov && ./codecov upload-process",
-    ),
-    ("test-results-action", "step", "uses", "codecov/test-results-action@" + "a" * 40),
-    ("local-wrapper", "step", "uses", "./.github/actions/CoDeCoV"),
-    ("docker-action", "step", "uses", "docker://codecov/codecov-cli:latest"),
-    (
-        "reusable-workflow",
+def codecov_case(case, place, snippet, *found, control=None):
+    """A YAML snippet added to a workflow, where it names Codecov, and its control.
+
+    A "job" snippet is added under `jobs:` and a "root" snippet at the top level.
+    Without an explicit control, the control spells "coverage" in place of each
+    Codecov spelling, so it parses to the same shape without the reference.
+    """
+    snippet = textwrap.dedent(snippet)
+    if control is None:
+        control = re.sub("codecov", "coverage", snippet, flags=re.IGNORECASE)
+    else:
+        control = textwrap.dedent(control)
+    return pytest.param(place, snippet, control, found, id=case)
+
+
+def job_path(*parts):
+    return ("jobs", "extra", *parts)
+
+
+SHA = "a" * 40
+CODECOV_CASES = (
+    codecov_case(
+        "step-uses-restored-uploader",
         "job",
-        "uses",
-        "CODECOV/CODECOV-ACTION/.github/workflows/upload.yml@" + "a" * 40,
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: CodeCov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        """,
+        ("value", job_path("steps", 0, "uses")),
     ),
-    ("mixed-case-script", "step", "run", "printf '%s' CoDeCoV"),
+    codecov_case(
+        "step-run-cli",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - run: pip install codecov-cli && CODECOVCLI upload-process -f coverage.xml
+        """,
+        ("value", job_path("steps", 0, "run")),
+    ),
+    codecov_case(
+        "step-run-curl-block",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - run: |
+                curl -Os https://cli.Codecov.io/latest/linux/uploader
+                ./uploader upload-process
+        """,
+        ("value", job_path("steps", 0, "run")),
+    ),
+    codecov_case(
+        "step-run-mixed-case-folded",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - run: >
+                printf '%s'
+                CoDeCoV
+        """,
+        ("value", job_path("steps", 0, "run")),
+    ),
+    codecov_case(
+        "step-uses-test-results-action",
+        "job",
+        f"""
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: codecov/Test-Results-Action@{SHA}
+        """,
+        ("value", job_path("steps", 0, "uses")),
+    ),
+    codecov_case(
+        "step-uses-local-wrapper",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: ./.github/actions/CoDeCoV
+        """,
+        ("value", job_path("steps", 0, "uses")),
+    ),
+    codecov_case(
+        "step-uses-docker-action",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: docker://CODECOV/codecov-cli:latest
+        """,
+        ("value", job_path("steps", 0, "uses")),
+    ),
+    codecov_case(
+        "job-uses-reusable-workflow",
+        "job",
+        f"""
+        extra:
+          uses: CODECOV/CODECOV-ACTION/.github/workflows/upload.yml@{SHA}
+        """,
+        ("value", job_path("uses")),
+    ),
+    codecov_case(
+        "step-with-value",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: ./.github/actions/upload
+              with:
+                service: cOdEcOv
+        """,
+        ("value", job_path("steps", 0, "with", "service")),
+    ),
+    codecov_case(
+        "step-with-key",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: ./.github/actions/upload
+              with:
+                Codecov_Token: placeholder
+        """,
+        ("key", job_path("steps", 0, "with", "Codecov_Token")),
+    ),
+    codecov_case(
+        "reusable-job-with",
+        "job",
+        """
+        extra:
+          uses: ./.github/workflows/upload.yml
+          with:
+            service: CodeCov
+        """,
+        ("value", job_path("with", "service")),
+    ),
+    codecov_case(
+        "reusable-job-secrets-value",
+        "job",
+        """
+        extra:
+          uses: ./.github/workflows/upload.yml
+          secrets:
+            token: ${{ secrets.CODECOV_TOKEN }}
+        """,
+        ("value", job_path("secrets", "token")),
+    ),
+    codecov_case(
+        "reusable-job-secrets-key",
+        "job",
+        """
+        extra:
+          uses: ./.github/workflows/upload.yml
+          secrets:
+            codeCOV_token: ${{ secrets.TOKEN }}
+        """,
+        ("key", job_path("secrets", "codeCOV_token")),
+    ),
+    codecov_case(
+        "job-container",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          container:
+            image: Codecov/codecov-cli:latest
+          steps:
+            - run: echo done
+        """,
+        ("value", job_path("container", "image")),
+    ),
+    codecov_case(
+        "job-services-value",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          services:
+            uploader:
+              image: CODECOV/cli
+          steps:
+            - run: echo done
+        """,
+        ("value", job_path("services", "uploader", "image")),
+    ),
+    codecov_case(
+        "job-services-key",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          services:
+            CoDecov:
+              image: busybox
+          steps:
+            - run: echo done
+        """,
+        ("key", job_path("services", "CoDecov")),
+    ),
+    codecov_case(
+        "step-env-value",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - run: echo "$UPLOADER"
+              env:
+                UPLOADER: CoDeCoV
+        """,
+        ("value", job_path("steps", 0, "env", "UPLOADER")),
+    ),
+    codecov_case(
+        "step-env-key",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - run: echo done
+              env:
+                CODECOV_TOKEN: placeholder
+        """,
+        ("key", job_path("steps", 0, "env", "CODECOV_TOKEN")),
+    ),
+    codecov_case(
+        "step-shell",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - run: echo done
+              shell: codecov-shell {0}
+        """,
+        ("value", job_path("steps", 0, "shell")),
+    ),
+    codecov_case(
+        "job-env",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          env:
+            UPLOAD: codeCOV
+          steps:
+            - run: echo done
+        """,
+        ("value", job_path("env", "UPLOAD")),
+    ),
+    codecov_case(
+        "job-defaults",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          defaults:
+            run:
+              working-directory: ./CoDeCoV
+          steps:
+            - run: echo done
+        """,
+        ("value", job_path("defaults", "run", "working-directory")),
+    ),
+    codecov_case(
+        "step-name",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - name: Upload to CodeCov
+              run: echo done
+        """,
+        ("value", job_path("steps", 0, "name")),
+    ),
+    codecov_case(
+        "step-id",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - id: coDECOv
+              run: echo done
+        """,
+        ("value", job_path("steps", 0, "id")),
+    ),
+    codecov_case(
+        "step-if",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - if: contains(github.ref, 'CODECOV')
+              run: echo done
+        """,
+        ("value", job_path("steps", 0, "if")),
+    ),
+    codecov_case(
+        "step-working-directory",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - run: echo done
+              working-directory: ./codeCov
+        """,
+        ("value", job_path("steps", 0, "working-directory")),
+    ),
+    codecov_case(
+        "job-id-key",
+        "job",
+        """
+        Codecov-upload:
+          runs-on: ubuntu-latest
+          steps:
+            - run: echo done
+        """,
+        ("key", ("jobs", "Codecov-upload")),
+    ),
+    codecov_case(
+        "nested-sequences",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          strategy:
+            matrix:
+              include:
+                - uploader: [first, [second, CoDeCoV]]
+          steps:
+            - run: echo done
+        """,
+        ("value", job_path("strategy", "matrix", "include", 0, "uploader", 1, 1)),
+    ),
+    codecov_case(
+        "reused-alias",
+        "job",
+        """
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - run: echo one
+              env: &shared
+                SERVICE: CodeCOV
+            - run: echo two
+              env: *shared
+        """,
+        ("value", job_path("steps", 0, "env", "SERVICE")),
+        ("value", job_path("steps", 1, "env", "SERVICE")),
+    ),
+    codecov_case(
+        "double-quoted-escape",
+        "job",
+        r"""
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - name: "Upload to \x43odecov"
+              run: echo done
+        """,
+        ("value", job_path("steps", 0, "name")),
+        control=r"""
+        extra:
+          runs-on: ubuntu-latest
+          steps:
+            - name: "Upload to \x43overage"
+              run: echo done
+        """,
+    ),
+    codecov_case(
+        "root-env-key",
+        "root",
+        """
+        env:
+          CodeCov_Token: placeholder
+        """,
+        ("key", ("env", "CodeCov_Token")),
+    ),
+    codecov_case(
+        "root-key",
+        "root",
+        """
+        x-CODECOV: [enabled]
+        """,
+        ("key", ("x-CODECOV",)),
+    ),
 )
+
+
+def add_snippet(text, place, snippet):
+    if place == "job":
+        snippet = textwrap.indent(snippet, "  ")
+    return text + snippet
 
 
 @pytest.mark.parametrize("filename", FILENAMES)
+@pytest.mark.parametrize("place,snippet,control,found", CODECOV_CASES)
+def test_rejects_codecov_reference(filename, place, snippet, control, found):
+    text = CONTRACTS[filename]
+    assert_no_codecov(load_yaml(text), filename)
+    controlled = load_yaml(add_snippet(text, place, control))
+    assert codecov_locations(controlled) == []
+    mutated = load_yaml(add_snippet(text, place, snippet))
+    assert codecov_locations(mutated) == list(found)
+    with pytest.raises(AssertionError) as error:
+        assert_no_codecov(mutated, filename)
+    assert str(error.value).startswith(f"{filename}: Codecov in ")
+    for _, path in found:
+        assert format_location(path) in str(error.value)
+
+
 @pytest.mark.parametrize(
-    "case,scope,key,value", CODECOV_MUTATIONS, ids=[case[0] for case in CODECOV_MUTATIONS]
+    "node,found",
+    [
+        (None, []),
+        ("", []),
+        ({"jobs": {"empty": "", "steps": [], "with": {}}}, []),
+        ("code cov", []),
+        ("c-o-d-e-c-o-v", []),
+        ("CODECOV", [("value", ())]),
+        (["", {"": "CoDeCoV"}], [("value", (1, ""))]),
+    ],
 )
-def test_rejects_codecov_reference(filename, case, scope, key, value):
-    workflow = load_yaml(CONTRACTS[filename])
-    assert_no_codecov(workflow)
-    workflow["jobs"]["added-job"] = {key: value} if scope == "job" else {"steps": [{key: value}]}
-    with pytest.raises(AssertionError):
-        assert_no_codecov(workflow)
+def test_codecov_scan_handles_empty_and_scalar_nodes(node, found):
+    assert codecov_locations(node) == found
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        {"jobs": 1},
+        {"jobs": True},
+        {"jobs": 1.5},
+        {"jobs": ("codecov",)},
+        {"jobs": b"codecov"},
+        {"jobs": object()},
+        {1: "x"},
+        {("codecov",): "x"},
+    ],
+    ids=["int", "bool", "float", "tuple", "bytes", "object", "int-key", "tuple-key"],
+)
+def test_codecov_scan_rejects_unsupported_nodes(node):
+    with pytest.raises(AssertionError, match="unsupported"):
+        codecov_locations(node)
+
+
+def test_codecov_scan_rejects_recursive_nodes():
+    node = {"jobs": []}
+    node["jobs"].append(node)
+    with pytest.raises(AssertionError, match="recursive YAML node at \\['jobs'\\]\\[0\\]"):
+        codecov_locations(node)
+    with pytest.raises(yaml.constructor.ConstructorError, match="recursive"):
+        load_yaml("jobs: &loop [*loop]\n")
 
 
 @pytest.mark.parametrize("filename", FILENAMES)
@@ -408,6 +883,7 @@ JOB_CHANGES = [
     ("job", "runs-on", "windows-latest"),
     ("job", "if", "false"),
     ("job", "concurrency", "coverage"),
+    ("job", "continue-on-error", "true"),
     ("job", "permissions", {"id-token": "write"}),
     ("job", "timeout-minutes", "1"),
     ("job", "name", "Different check"),
