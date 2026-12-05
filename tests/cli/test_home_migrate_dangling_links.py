@@ -479,7 +479,7 @@ def test_apply_with_missing_legacy_home_does_not_create_a_lock(homes, migrate_cl
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["message"] == "nothing to migrate"
     assert not canonical.exists()
-    assert not (legacy.parent / ".tokenpak-home-migrate.lock").exists()
+    assert not (legacy.parent / ".tpk-home-migrate.lock").exists()
 
 
 def test_apply_holds_lock_across_state_and_receipt_writes(homes, migrate_cli, monkeypatch, capsys):
@@ -543,7 +543,7 @@ def test_apply_refuses_link_at_migration_lock(homes, migrate_cli, directory_link
     legacy, canonical = homes
     source = legacy / "config.json"
     source.write_bytes(b'{"legacy": true}')
-    lock = canonical.parent / ".tokenpak-home-migrate.lock"
+    lock = canonical.parent / ".tpk-home-migrate.lock"
     target = canonical.with_name("lock-target")
     target.mkdir()
     directory_link(lock, target)
