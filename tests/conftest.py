@@ -74,6 +74,7 @@ def pytest_addoption(parser):
 import atexit as _atexit
 import os as _os
 import shutil as _shutil
+import sys as _sys
 import tempfile as _tempfile
 from pathlib import Path as _Path
 
@@ -195,6 +196,31 @@ if "PYTHONUSERBASE" not in _os.environ and (_REAL_HOME / ".local").is_dir():
 def _isolate_user_home():
     """Expose the import-time fake home (see module-level block above)."""
     yield _FAKE_HOME
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_config_override():
+    """Clear the inherited override before broader fixtures set their own."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("TOKENPAK_CONFIG", raising=False)
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_config_cache():
+    """Start with an empty cache and undo even direct changes to the override."""
+    config_loader = _sys.modules.get("tokenpak.core.config_loader")
+    with pytest.MonkeyPatch.context() as patch:
+        if config_loader is not None:
+            patch.setattr(config_loader, "_config", None)
+            patch.setattr(config_loader, "_load_error", None)
+
+        override = _os.environ.get("TOKENPAK_CONFIG")
+        # Register the original value even if the key is absent at setup.
+        patch.setenv("TOKENPAK_CONFIG", override if override is not None else "")
+        if override is None:
+            patch.delenv("TOKENPAK_CONFIG")
+        yield
 
 
 def _taxonomy_marker_for_path(nodeid: str) -> str:
