@@ -157,7 +157,7 @@ def _is_javascript_sdk_surface(path: str) -> bool:
     lower = path.lower()
     if not lower.startswith(("sdk/", "packages/tokenpak-js/")):
         return False
-    if lower.startswith(("sdk/src/", "packages/tokenpak-js/src/")):
+    if lower.startswith(("sdk/src/", "sdk/dist/", "packages/tokenpak-js/src/")):
         return True
     return PurePosixPath(lower).suffix in {
         ".mts",
