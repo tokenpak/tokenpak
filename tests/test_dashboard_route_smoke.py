@@ -26,6 +26,8 @@ is out of scope per task constraints).
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -125,19 +127,35 @@ class TestDashboardRouteSmoke:
         )
 
 
-@pytest.fixture(params=["standalone", "dashboard"])
+@pytest.fixture(params=["standalone", "dashboard", "telemetry"])
 def vault_client(request, monkeypatch, tmp_path):
-    from tokenpak.dashboard.app import create_combined_app
     from tokenpak.vault.ingest import api
 
-    monkeypatch.setattr(api, "VAULT_ENTRIES_DIR", tmp_path)
-    app = (
-        api.create_ingest_app(prefix="/vault")
-        if request.param == "standalone"
-        else create_combined_app()
-    )
+    entries_dir = tmp_path / "entries"
+    monkeypatch.setattr(api, "VAULT_ENTRIES_DIR", entries_dir)
+    assert api.VAULT_ENTRIES_DIR == entries_dir and not entries_dir.exists()
+
+    path = "/ingest"
+    if request.param == "standalone":
+        app = api.create_ingest_app(prefix="/vault")
+        path = "/vault/ingest"
+    elif request.param == "dashboard":
+        from tokenpak.dashboard.app import create_combined_app
+
+        app = create_combined_app()
+    else:
+        from tokenpak._cli_core import cmd_serve
+
+        launch = Mock()
+        monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+        monkeypatch.setenv("TOKENPAK_TELEMETRY_DB", ":memory:")
+        monkeypatch.setattr("uvicorn.run", launch)
+        cmd_serve(SimpleNamespace(port=8766, telemetry=True, workers=1))
+        launch.assert_called_once()
+        app = launch.call_args.args[0]
+
     with TestClient(app, raise_server_exceptions=False) as client:
-        yield client, "/vault/ingest" if request.param == "standalone" else "/ingest"
+        yield client, path
 
 
 @pytest.fixture(params=["single", "batch"])
@@ -181,7 +199,7 @@ def test_vault_ingest_unrenderable_validation(post_vault_entry, tmp_path, entry,
     assert error["loc"] == [*loc, field]
     assert error["msg"]
     assert set(error) == {"type", "loc", "msg"}
-    assert list(tmp_path.iterdir()) == []
+    assert not (tmp_path / "entries").exists()
 
 
 def test_vault_ingest_ordinary_validation(post_vault_entry, tmp_path):
@@ -200,7 +218,7 @@ def test_vault_ingest_ordinary_validation(post_vault_entry, tmp_path):
             }
         ]
     }
-    assert list(tmp_path.iterdir()) == []
+    assert not (tmp_path / "entries").exists()
 
 
 def test_vault_ingest_success(post_vault_entry, tmp_path):
@@ -216,7 +234,7 @@ def test_vault_ingest_success(post_vault_entry, tmp_path):
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok", "ids": ["synthetic-id"]}
-    (record,) = (tmp_path / "2026-01-01.jsonl").read_text(encoding="utf-8").splitlines()
+    (record,) = (tmp_path / "entries" / "2026-01-01.jsonl").read_text(encoding="utf-8").splitlines()
     assert json.loads(record) == {
         **entry,
         "agent": None,

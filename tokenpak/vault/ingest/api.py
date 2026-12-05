@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Optional, cast
@@ -25,6 +26,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, field_validator
 
 from tokenpak import _paths
@@ -117,7 +119,29 @@ class ErrorResponse(BaseModel):
 # Router
 # ---------------------------------------------------------------------------
 
-router = APIRouter(tags=["ingest"])
+
+class _IngestRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        route_handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                return await route_handler(request)
+            except RequestValidationError as exc:
+                try:
+                    return await request_validation_exception_handler(request, exc)
+                except ValueError:
+                    # The default renderer cannot echo non-finite numbers or lone surrogates.
+                    detail = [
+                        {key: error[key] for key in ("loc", "msg", "type")}
+                        for error in exc.errors()
+                    ]
+                    return JSONResponse(status_code=422, content={"detail": detail})
+
+        return handle
+
+
+router = APIRouter(tags=["ingest"], route_class=_IngestRoute)
 
 
 @router.post("/ingest", response_model=IngestResponse)
@@ -158,21 +182,6 @@ def ingest_batch(entries: List[Entry]) -> IngestResponse:
 # ---------------------------------------------------------------------------
 
 
-async def _handle_ingest_validation_error(
-    request: Request, exc: RequestValidationError
-) -> Response:
-    if request.scope.get("endpoint") not in (ingest_single, ingest_batch):
-        return await request_validation_exception_handler(request, exc)
-
-    try:
-        return await request_validation_exception_handler(request, exc)
-    except ValueError:
-        # The default JSON renderer cannot echo non-finite numbers or lone surrogates.
-        # The validation schema requires only the location, message, and error type.
-        detail = [{key: error[key] for key in ("loc", "msg", "type")} for error in exc.errors()]
-        return JSONResponse(status_code=422, content={"detail": detail})
-
-
 def create_ingest_app(prefix: str = "") -> Any:
     """Create a standalone FastAPI app with ingest + query routes."""
     from fastapi import FastAPI
@@ -182,7 +191,6 @@ def create_ingest_app(prefix: str = "") -> Any:
         version="5.0.0",
         description="Phase 5A+5B: Agent usage data ingest and query",
     )
-    app.add_exception_handler(RequestValidationError, _handle_ingest_validation_error)
     app.include_router(router, prefix=prefix)
 
     # Mount Phase 5B query router if available
