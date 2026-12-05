@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math as _math
 import os
 import pathlib
 from typing import Any
@@ -65,6 +66,30 @@ DEFAULT_ALERT_CONFIG: dict[str, Any] = {
 SEVERITY_LEVELS = ["info", "warning", "critical"]
 
 
+def _validate_json(value: Any, path: str) -> None:
+    """Reject values that cannot round-trip through a JSON HTTP response."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise ValueError(f"{path} field names must be strings")
+            # Validate the key before including it in an error's field path.
+            _validate_json(key, f"{path} field name")
+            _validate_json(child, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            _validate_json(child, f"{path}[{index}]")
+    elif isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(f"{path} must be UTF-8 encodable text") from None
+    elif isinstance(value, float):
+        if not _math.isfinite(value):
+            raise ValueError(f"{path} must be a finite number")
+    elif value is not None and not isinstance(value, (int, bool)):
+        raise ValueError(f"{path} must be a JSON value")
+
+
 class AlertSettings:
     """Read/write alert configuration from a JSON file."""
 
@@ -95,14 +120,33 @@ class AlertSettings:
     def _validate(self, cfg: dict[str, Any]) -> dict[str, Any]:
         """Raise ValueError on bad inputs, else return cleaned config."""
 
+        if not isinstance(cfg, dict):
+            raise ValueError("body must be a JSON object")
+        _validate_json(cfg, "body")
+        for section, default in DEFAULT_ALERT_CONFIG.items():
+            if isinstance(default, dict) and section in cfg and not isinstance(cfg[section], dict):
+                raise ValueError(f"{section} must be a JSON object")
+        channels = cfg.get("channels", {})
+        if "email" in channels and not isinstance(channels["email"], dict):
+            raise ValueError("channels.email must be a JSON object")
+
+        def number_field(val: Any, name: str, *, integer: bool = False) -> float | int:
+            try:
+                v = int(val) if integer else float(val)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"{name} must be a finite number") from None
+            if isinstance(v, float) and not _math.isfinite(v):
+                raise ValueError(f"{name} must be a finite number")
+            return v
+
         def pct_field(val: Any, name: str) -> float:
-            v = float(val)
+            v = number_field(val, name)
             if not (0 <= v <= 500):
                 raise ValueError(f"{name} must be 0-500%")
             return round(v, 2)
 
         def ms_field(val: Any, name: str) -> int:
-            v = int(val)
+            v = number_field(val, name, integer=True)
             if not (0 <= v <= 60000):
                 raise ValueError(f"{name} must be 0-60000 ms")
             return v
@@ -113,7 +157,7 @@ class AlertSettings:
         cs = out["cost_spike"]
         cs["threshold_pct"] = pct_field(cs.get("threshold_pct", 50), "cost_spike.threshold_pct")
         if cs.get("threshold_abs") is not None:
-            v = float(cs["threshold_abs"])
+            v = number_field(cs["threshold_abs"], "cost_spike.threshold_abs")
             if v < 0 or v > 10000:
                 raise ValueError("cost_spike.threshold_abs must be 0-10000")
             cs["threshold_abs"] = round(v, 2)
@@ -141,6 +185,8 @@ class AlertSettings:
         # Channels: email validation
         email_cfg = out["channels"]["email"]
         if email_cfg.get("enabled") and email_cfg.get("address"):
+            if not isinstance(email_cfg["address"], str):
+                raise ValueError("channels.email.address must be text")
             addr = email_cfg["address"].strip()
             if "@" not in addr or "." not in addr.split("@")[-1]:
                 raise ValueError("channels.email.address is not a valid email")
