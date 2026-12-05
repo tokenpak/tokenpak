@@ -1571,6 +1571,29 @@ def test_aliases_of_a_skipped_row_are_read_as_in_the_registry(
         assert catalog.get_model("gpt-5-2025-08-07") is catalog.models["gpt-5"]
 
 
+def test_string_alias_keeps_its_price_beside_a_numeric_alias_on_a_skipped_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = {
+        "gpt-5": {**_GPT_5, "aliases": ["5"]},
+        "openai-next": {
+            "provider": "openai",
+            "tier": 4,
+            "input": float("nan"),
+            "output": 15,
+            "aliases": [5],
+        },
+    }
+    registry, path, catalog_type, bundled = _readers(tmp_path, monkeypatch, {"models": models})
+
+    assert registry.resolve("5").model_id == "gpt-5"
+    assert bundled["5"]["input"] == 1.25
+    assert bundled["5"]["output"] == 10
+    for catalog in (catalog_type.load(path), catalog_type.from_dict({"models": models})):
+        assert catalog.get_model("5") is catalog.models["gpt-5"]
+        assert catalog.compute_cost("5", 1000, 1000, 1000).actual_cost == pytest.approx(0.01125)
+
+
 @pytest.mark.parametrize(
     ("change", "request_name", "expected"),
     [
