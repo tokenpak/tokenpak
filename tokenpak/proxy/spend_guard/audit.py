@@ -11,7 +11,6 @@ on the audit row, and any IO error is swallowed (logged at DEBUG).
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sqlite3
@@ -19,6 +18,8 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Optional
+
+from tokenpak import _json_output
 
 _log = logging.getLogger(__name__)
 
@@ -102,7 +103,7 @@ def write_audit(
             tip_json = ""
             if tip is not None:
                 try:
-                    tip_json = json.dumps(
+                    tip_json = _json_output.dumps(
                         {k: v for k, v in asdict(tip).items() if v not in (None, False, "", [])}
                     )
                 except Exception:
@@ -110,7 +111,7 @@ def write_audit(
             extra_json = ""
             if extra:
                 try:
-                    extra_json = json.dumps(extra, default=str)
+                    extra_json = _json_output.dumps(extra, default=str)
                 except Exception:
                     extra_json = ""
             conn.execute(
