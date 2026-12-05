@@ -231,7 +231,7 @@ if [ -n "$not_files" ]; then
   printf '%s\n' "$not_files"
 fi
 if [ -n "$changes$not_files" ]; then
-  echo '::error::sdk/dist does not match a fresh build of sdk/src; run `npm run build` in `sdk/` and commit `sdk/dist`.'
+  echo "::error::sdk/dist does not match a fresh build of sdk/src; run \`npm run build\` in \`sdk/\` and commit \`sdk/dist\`."
   exit 1
 fi
 """
