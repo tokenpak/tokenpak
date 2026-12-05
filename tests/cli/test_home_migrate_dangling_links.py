@@ -470,6 +470,18 @@ def test_denied_staging_probe_preserves_receipt(homes, temporary_name, monkeypat
     assert receipt.read_bytes() == prior
 
 
+def test_apply_with_missing_legacy_home_does_not_create_a_lock(homes, migrate_cli):
+    legacy, canonical = homes
+    legacy.rmdir()
+
+    result = migrate_cli("--apply")
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["message"] == "nothing to migrate"
+    assert not canonical.exists()
+    assert not (legacy.parent / ".tokenpak-home-migrate.lock").exists()
+
+
 def test_apply_holds_lock_across_state_and_receipt_writes(homes, migrate_cli, monkeypatch, capsys):
     legacy, canonical = homes
     canonical.mkdir()

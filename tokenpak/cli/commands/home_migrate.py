@@ -1283,12 +1283,30 @@ def run(args: Any) -> int:
 
     if not getattr(args, "apply", False) or os.environ.get(_paths.ENV_VAR, "").strip():
         return _run(args)
+    # A missing directory entry is a no-op. Return without trying to create
+    # a lock in a profile that may be read-only. Every apply that can write
+    # still inspects both homes again after acquiring the lock.
+    legacy_entry = Path.home() / _paths.LEGACY_DIRNAME
+    try:
+        legacy_entry.lstat()
+    except FileNotFoundError:
+        return _nothing_to_migrate(legacy_entry, bool(getattr(args, "as_json", False)))
+    except OSError:
+        pass
     try:
         with _migration_lock():
             return _run(args)
     except _Busy as error:
         print(f"TokenPak home migration is busy. {error}", file=sys.stderr)
         return EXIT_BUSY
+
+
+def _nothing_to_migrate(legacy: Path, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps({"applied": False, "items": [], "message": "nothing to migrate"}))
+    else:
+        print(f"Nothing to migrate: there is no legacy home at {legacy}.")
+    return EXIT_OK
 
 
 def _run(args: Any) -> int:
@@ -1316,11 +1334,7 @@ def _run(args: Any) -> int:
         blocked.append(error.item)
 
     if not blocked and not legacy.is_dir():
-        if as_json:
-            print(json.dumps({"applied": False, "items": [], "message": "nothing to migrate"}))
-        else:
-            print(f"Nothing to migrate: there is no legacy home at {legacy}.")
-        return EXIT_OK
+        return _nothing_to_migrate(legacy, as_json)
 
     notes: list[str] = []
     probe_error = None
