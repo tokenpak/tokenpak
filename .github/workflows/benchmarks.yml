@@ -123,23 +123,113 @@ jobs:
           set -o pipefail
           if [ -f "baseline/benchmark.json" ]; then
             echo "Comparing against baseline..."
+            # The comparison runs only with a baseline that pytest-benchmark
+            # reads as intended: a JSON object with a machine_info object and
+            # a non-empty benchmarks list, each benchmark an object with a
+            # unique UTF-8 fullname and stats whose timings are finite numbers
+            # of 0 or more (mean above 0), with whole rounds and iterations of
+            # 1 or more and a text outliers field. Anything else stops here.
+            checked=0
+            python - baseline/benchmark.json <<'PY' || checked=$?
+          import json
+          import math
+          import sys
+
+
+          def number(value, whole=False):
+              kinds = int if whole else (int, float)
+              if isinstance(value, bool) or not isinstance(value, kinds):
+                  return False
+              try:
+                  return math.isfinite(float(value))
+              except OverflowError:
+                  return False
+
+
+          def problem(path):
+              try:
+                  with open(path, "rb") as handle:
+                      data = json.loads(handle.read().decode("utf-8"))
+              except (OSError, UnicodeDecodeError, ValueError, RecursionError) as error:
+                  return f"it is not UTF-8 JSON ({error})"
+              if not isinstance(data, dict) or not isinstance(data.get("machine_info"), dict):
+                  return "it has no machine_info object"
+              benchmarks = data.get("benchmarks")
+              if not isinstance(benchmarks, list) or not benchmarks:
+                  return "it has no benchmarks"
+              names = set()
+              for index, bench in enumerate(benchmarks):
+                  name = bench.get("fullname") if isinstance(bench, dict) else None
+                  if not isinstance(name, str) or not name:
+                      return f"benchmark {index} has no fullname"
+                  try:
+                      name.encode("utf-8")
+                  except UnicodeEncodeError:
+                      return f"benchmark {index} has a fullname that is not UTF-8 text"
+                  if name in names:
+                      return f"{name} appears twice"
+                  names.add(name)
+                  stats = bench.get("stats")
+                  if not isinstance(stats, dict):
+                      return f"{name} has no stats"
+                  timings = ["min", "max", "mean", "stddev", "median", "iqr"]
+                  if "ops" in stats:
+                      timings.append("ops")
+                  for key in timings:
+                      if not number(stats.get(key)) or stats[key] < 0:
+                          return f"{name} stats.{key} is not a finite number of 0 or more"
+                  if stats["mean"] <= 0:
+                      return f"{name} stats.mean is not above 0"
+                  for key in ("rounds", "iterations"):
+                      if not number(stats.get(key), whole=True) or stats[key] < 1:
+                          return f"{name} stats.{key} is not a whole number of 1 or more"
+                  if not isinstance(stats.get("outliers"), str):
+                      return f"{name} stats.outliers is not text"
+              return None
+
+
+          reason = problem(sys.argv[1])
+          if reason:
+              print(f"::error::Could not load baseline/benchmark.json: {reason}, so no regression comparison ran")
+              sys.exit(1)
+          PY
+            if [ "$checked" -ne 0 ]; then
+              [ "$checked" -eq 1 ] || echo "::error::Could not check baseline/benchmark.json (exit $checked), so no regression comparison ran"
+              exit 1
+            fi
+            if ! : > regression_output.txt; then
+              echo "::error::Could not write regression_output.txt, so no regression comparison ran"
+              exit 1
+            fi
             status=0
             pytest tests/benchmarks/ \
               --benchmark-json=benchmark.json \
               --benchmark-compare=baseline/benchmark.json \
               --benchmark-compare-fail=mean:5% \
-              --no-header -q 2>&1 | tee regression_output.txt | tail -20 || status=$?
+              --color=no --no-header -q 2>&1 | tee regression_output.txt | tail -20 || status=$?
             if [ "$status" -ne 0 ]; then
-              # pytest exits 1 for a regression and for a failed test, so the
-              # message comes from what pytest-benchmark printed.
+              echo "::group::Full output of the comparison run"
+              cat regression_output.txt
+              echo "::endgroup::"
+              # pytest exits 1 for a regression and for a failed test, so each
+              # message comes from what pytest and pytest-benchmark printed.
+              reported=0
               if grep -q -e 'requires valid --benchmark-compare' regression_output.txt; then
                 sed -n -e '/Failed to load/p' regression_output.txt
                 echo "::error::Could not load baseline/benchmark.json, so no regression comparison ran (exit $status)"
-              elif grep -q -e '^Performance has regressed:' regression_output.txt; then
-                sed -n -e '/^Performance has regressed:/,/^---/p' regression_output.txt
+                reported=1
+              fi
+              if grep -q -e 'Performance has regressed:' regression_output.txt; then
+                sed -n -e '/Performance has regressed:/,/^---/p' regression_output.txt
                 echo "::error::Regression detected vs baseline (>5% mean latency increase)"
-              else
-                echo "::error::The baseline comparison run failed without a regression report (exit $status); see the pytest output above"
+                reported=1
+              fi
+              if grep -q -E '^(FAILED|ERROR) ' regression_output.txt; then
+                echo "::error::Benchmark tests failed during the baseline comparison (exit $status)"
+                reported=1
+              fi
+              if [ "$reported" -eq 0 ]; then
+                echo "::error::The baseline comparison run failed without a regression report or a failed test (exit $status); see its full output above"
               fi
               exit 1
             fi
