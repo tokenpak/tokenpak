@@ -19,6 +19,7 @@ __all__ = (
 
 import importlib.util
 import json
+import math
 import os
 import re
 import socket
@@ -122,7 +123,8 @@ def _validate_canonical_health(payload: dict[str, Any]) -> tuple[bool, str]:
 
     if set(payload) != _CANONICAL_HEALTH_FIELDS:
         return False, "top-level health fields do not match the canonical contract"
-    if payload.get("status") not in {"ok", "degraded", "shutting_down"}:
+    status = payload.get("status")
+    if not isinstance(status, str) or status not in {"ok", "degraded", "shutting_down"}:
         return False, "health status is missing or unknown"
     if not isinstance(payload.get("version"), str) or not payload["version"]:
         return False, "health version is missing or malformed"
@@ -130,13 +132,22 @@ def _validate_canonical_health(payload: dict[str, Any]) -> tuple[bool, str]:
         return False, "health timestamp is missing or malformed"
     for field in ("uptime_seconds", "requests_total", "requests_errors", "in_flight_requests"):
         value = payload.get(field)
-        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or value < 0
+            or (isinstance(value, float) and not math.isfinite(value))
+        ):
             return False, f"health {field} is missing or malformed"
     pid_value = payload.get("pid")
     if not isinstance(pid_value, int) or isinstance(pid_value, bool) or pid_value <= 0:
         return False, "health pid is missing or malformed"
     compression = payload.get("compression_ratio_avg")
-    if not isinstance(compression, (int, float)) or isinstance(compression, bool):
+    if (
+        not isinstance(compression, (int, float))
+        or isinstance(compression, bool)
+        or (isinstance(compression, float) and not math.isfinite(compression))
+    ):
         return False, "health compression_ratio_avg is missing or malformed"
     for field in ("is_degraded", "is_shutting_down"):
         if not isinstance(payload.get(field), bool):
@@ -1038,15 +1049,12 @@ def run_doctor(
         requests_total = health.get("requests_total")
         requests_errors = health.get("requests_errors")
         is_degraded = health.get("is_degraded")
-        requests_text = str(requests_total) if requests_total is not None else "unavailable"
-        errors_text = str(requests_errors) if requests_errors is not None else "unavailable"
-
         if health_valid:
             _record(
                 "proxy_health",
                 "pass",
                 f"Proxy reachable     port {proxy_port} — status={status}, "
-                f"{requests_text} reqs, {errors_text} errors",
+                f"{requests_total} reqs, {requests_errors} errors",
                 detail=(
                     f"status={status} requests_total={requests_total} "
                     f"requests_errors={requests_errors} is_degraded={is_degraded}"
