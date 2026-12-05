@@ -429,6 +429,29 @@ def test_proxy_default_session_limit_keeps_the_100_most_recent_sessions(
     assert _events(tmp_path / "monitor.db") == _expected_events(sessions[1], bodies[1], changed[1])
 
 
+@pytest.mark.timeout(180)
+def test_proxy_body_without_a_signature_still_counts_as_recent_use(
+    tmp_path, monkeypatch, stub_upstream
+) -> None:
+    """A session that sends a non-object body is used, so it is not the next to go."""
+    from tokenpak.proxy import cache_invalidator
+
+    monkeypatch.delenv("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", raising=False)
+    sessions = [f"recent-{i}" for i in range(101)]
+    bodies = [_body([f"tool-{i}"], system=f"system-{i}") for i in range(101)]
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        for session, body in zip(sessions[:100], bodies[:100]):
+            assert _post_messages(port, body, {"X-Claude-Code-Session-Id": session}) == 200
+        assert _post_messages(port, b"[1]", {"X-Claude-Code-Session-Id": sessions[0]}) == 200
+        assert _post_messages(port, bodies[100], {"X-Claude-Code-Session-Id": sessions[100]}) == 200
+        cache = cache_invalidator._get_session_cache()
+        assert len(cache) == 100
+        assert cache.get(sessions[1]) is None
+        expected = [cache_invalidator._body_signature(body) for body in bodies[2:]]
+        assert _entries(cache, sessions[2:]) == expected
+        assert cache.get(sessions[0]) == cache_invalidator._body_signature(bodies[0])
+
+
 # ---------------------------------------------------------------------------
 # A request that is not a JSON object between two valid requests
 # ---------------------------------------------------------------------------
@@ -460,6 +483,11 @@ UNREADABLE_BODIES = {
     "truncated-object": b'{"system": "a"',
     "trailing-data": b'{"system": "a"} x',
     "invalid-utf8": b'{"system": "\xff"}',
+    "encoded-surrogate": b'{"system": "\xed\xa0\x80"}',
+    "encoded-surrogate-pair": b'{"system": "\xed\xa0\xbd\xed\xb8\x80"}',
+    "utf-16": '{"system": "a"}'.encode("utf-16"),
+    "utf-16-le": '{"system": "a"}'.encode("utf-16-le"),
+    "utf-32": '{"system": "a"}'.encode("utf-32"),
     "integer-over-digit-limit": b"1" * 5000,
     "object-integer-over-digit-limit": b'{"system": ' + b"1" * 5000 + b"}",
     "object-too-deep": b'{"system": ' + b"[" * 100_000 + b"]" * 100_000 + b"}",
@@ -506,6 +534,13 @@ def test_body_without_an_object_has_no_signature(body: bytes) -> None:
     assert _body_signature(body) is None
     assert _detect_cache_invalidators(FIRST, body) == []
     assert _detect_cache_invalidators(body, CHANGED) == []
+
+
+def test_utf8_byte_order_mark_is_ignored() -> None:
+    from tokenpak.proxy.cache_invalidator import _body_signature
+
+    assert _body_signature(b"\xef\xbb\xbf" + FIRST) == _body_signature(FIRST) is not None
+    assert _body_signature(bytearray(FIRST)) == _body_signature(FIRST.decode()) is not None
 
 
 def test_changed_request_differs_in_every_compared_field() -> None:
@@ -652,19 +687,18 @@ def test_event_write_keeps_values_with_lone_surrogates(tmp_path) -> None:
             "before_value, after_value)"
         )
         conn.commit()
-    _write_cache_invalidator_events(db, None, "session-\udc80", events)
+    _write_cache_invalidator_events(db, None, "session", events)
     rows = _events(db)
     assert [row[1] for row in rows] == ["tools_changed", "system_changed"]
-    assert {row[0] for row in rows} == {"session-\\udc80"}
+    assert {row[0] for row in rows} == {"session"}
     assert rows[1][2:] == ('"plain"', '"\\ud800 and \\udfff"')
     # Each value is still the JSON of the request field.
     assert json.loads(rows[0][3]) == [{"name": "\udc80"}]
     assert json.loads(rows[1][3]) == "\ud800 and \udfff"
 
 
-@pytest.mark.parametrize("session_id", [7, None, "plain"], ids=["integer", "null", "text"])
-def test_event_write_keeps_other_session_ids_unchanged(tmp_path, session_id: object) -> None:
-    """Without a session header the session is the request's model, any JSON value."""
+def test_event_write_with_a_lone_surrogate_session_id_fails_open(tmp_path) -> None:
+    """No text spelling of such a session id stays apart from a literal one; write nothing."""
     import sqlite3
 
     from tokenpak.proxy.cache_invalidator import (
@@ -683,8 +717,9 @@ def test_event_write_keeps_other_session_ids_unchanged(tmp_path, session_id: obj
             "before_value, after_value)"
         )
         conn.commit()
-    _write_cache_invalidator_events(db, None, session_id, _diff_signatures(before, after))  # type: ignore[arg-type]
-    assert _events(db) == [(session_id, "system_changed", '"before"', '"after"')]
+    _write_cache_invalidator_events(db, None, "\ud800", _diff_signatures(before, after))
+    _write_cache_invalidator_events(db, None, "\\ud800", _diff_signatures(before, after))
+    assert _events(db) == [("\\ud800", "system_changed", '"before"', '"after"')]
 
 
 @pytest.mark.timeout(180)
@@ -780,6 +815,34 @@ def test_nonpositive_limit_disables_the_cache(limits: dict[str, int]) -> None:
         assert len(cache) == 0 and cache.nbytes == 0
     cache.put("session", None)
     assert len(cache) == 0 and cache.nbytes == 0
+
+
+def test_budget_smaller_than_one_signature_keeps_nothing() -> None:
+    from tokenpak.proxy.cache_invalidator import _body_signature, _SessionBodyCache
+
+    smallest = _body_signature(b"{}")
+    assert smallest is not None and smallest.nbytes == 144
+    too_small = _SessionBodyCache(max_bytes=smallest.nbytes - 1)
+    too_small.put("session", smallest)
+    assert too_small.get("session") is None and len(too_small) == 0
+    exact = _SessionBodyCache(max_bytes=smallest.nbytes)
+    exact.put("session", smallest)
+    assert exact.get("session") == smallest and exact.nbytes == smallest.nbytes
+
+
+def test_larger_replacement_evicts_other_sessions_to_fit_the_byte_budget() -> None:
+    from tokenpak.proxy.cache_invalidator import _body_signature, _SessionBodyCache
+
+    small = _body_signature(_body([]))
+    big = _body_signature(_body([], system="b" * 1000))
+    assert small is not None and big is not None
+    cache = _SessionBodyCache(max_bytes=small.nbytes + big.nbytes - 1)
+    cache.put("first", small)
+    cache.put("second", small)
+    cache.put("second", big)
+    assert cache.get("first") is None
+    assert cache.get("second") == big
+    assert len(cache) == 1 and cache.nbytes == big.nbytes
 
 
 @pytest.mark.timeout(180)
