@@ -1198,23 +1198,113 @@ pytest tests/benchmarks/ \\
 REGRESSION_RUN = """set -o pipefail
 if [ -f "baseline/benchmark.json" ]; then
   echo "Comparing against baseline..."
+  # The comparison runs only with a baseline that pytest-benchmark
+  # reads as intended: a JSON object with a machine_info object and
+  # a non-empty benchmarks list, each benchmark an object with a
+  # unique UTF-8 fullname and stats whose timings are finite numbers
+  # of 0 or more (mean above 0), with whole rounds and iterations of
+  # 1 or more and a text outliers field. Anything else stops here.
+  checked=0
+  python - baseline/benchmark.json <<'PY' || checked=$?
+import json
+import math
+import sys
+
+
+def number(value, whole=False):
+    kinds = int if whole else (int, float)
+    if isinstance(value, bool) or not isinstance(value, kinds):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def problem(path):
+    try:
+        with open(path, "rb") as handle:
+            data = json.loads(handle.read().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as error:
+        return f"it is not UTF-8 JSON ({error})"
+    if not isinstance(data, dict) or not isinstance(data.get("machine_info"), dict):
+        return "it has no machine_info object"
+    benchmarks = data.get("benchmarks")
+    if not isinstance(benchmarks, list) or not benchmarks:
+        return "it has no benchmarks"
+    names = set()
+    for index, bench in enumerate(benchmarks):
+        name = bench.get("fullname") if isinstance(bench, dict) else None
+        if not isinstance(name, str) or not name:
+            return f"benchmark {index} has no fullname"
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError:
+            return f"benchmark {index} has a fullname that is not UTF-8 text"
+        if name in names:
+            return f"{name} appears twice"
+        names.add(name)
+        stats = bench.get("stats")
+        if not isinstance(stats, dict):
+            return f"{name} has no stats"
+        timings = ["min", "max", "mean", "stddev", "median", "iqr"]
+        if "ops" in stats:
+            timings.append("ops")
+        for key in timings:
+            if not number(stats.get(key)) or stats[key] < 0:
+                return f"{name} stats.{key} is not a finite number of 0 or more"
+        if stats["mean"] <= 0:
+            return f"{name} stats.mean is not above 0"
+        for key in ("rounds", "iterations"):
+            if not number(stats.get(key), whole=True) or stats[key] < 1:
+                return f"{name} stats.{key} is not a whole number of 1 or more"
+        if not isinstance(stats.get("outliers"), str):
+            return f"{name} stats.outliers is not text"
+    return None
+
+
+reason = problem(sys.argv[1])
+if reason:
+    print(f"::error::Could not load baseline/benchmark.json: {reason}, so no regression comparison ran")
+    sys.exit(1)
+PY
+  if [ "$checked" -ne 0 ]; then
+    [ "$checked" -eq 1 ] || echo "::error::Could not check baseline/benchmark.json (exit $checked), so no regression comparison ran"
+    exit 1
+  fi
+  if ! : > regression_output.txt; then
+    echo "::error::Could not write regression_output.txt, so no regression comparison ran"
+    exit 1
+  fi
   status=0
   pytest tests/benchmarks/ \\
     --benchmark-json=benchmark.json \\
     --benchmark-compare=baseline/benchmark.json \\
     --benchmark-compare-fail=mean:5% \\
-    --no-header -q 2>&1 | tee regression_output.txt | tail -20 || status=$?
+    --color=no --no-header -q 2>&1 | tee regression_output.txt | tail -20 || status=$?
   if [ "$status" -ne 0 ]; then
-    # pytest exits 1 for a regression and for a failed test, so the
-    # message comes from what pytest-benchmark printed.
+    echo "::group::Full output of the comparison run"
+    cat regression_output.txt
+    echo "::endgroup::"
+    # pytest exits 1 for a regression and for a failed test, so each
+    # message comes from what pytest and pytest-benchmark printed.
+    reported=0
     if grep -q -e 'requires valid --benchmark-compare' regression_output.txt; then
       sed -n -e '/Failed to load/p' regression_output.txt
       echo "::error::Could not load baseline/benchmark.json, so no regression comparison ran (exit $status)"
-    elif grep -q -e '^Performance has regressed:' regression_output.txt; then
-      sed -n -e '/^Performance has regressed:/,/^---/p' regression_output.txt
+      reported=1
+    fi
+    if grep -q -e 'Performance has regressed:' regression_output.txt; then
+      sed -n -e '/Performance has regressed:/,/^---/p' regression_output.txt
       echo "::error::Regression detected vs baseline (>5% mean latency increase)"
-    else
-      echo "::error::The baseline comparison run failed without a regression report (exit $status); see the pytest output above"
+      reported=1
+    fi
+    if grep -q -E '^(FAILED|ERROR) ' regression_output.txt; then
+      echo "::error::Benchmark tests failed during the baseline comparison (exit $status)"
+      reported=1
+    fi
+    if [ "$reported" -eq 0 ]; then
+      echo "::error::The baseline comparison run failed without a regression report or a failed test (exit $status); see its full output above"
     fi
     exit 1
   fi
@@ -1227,9 +1317,14 @@ python3 -m scripts.release_gate.trust_conformance \\
   --scope public --mode enforcing --json | tee trust-conformance.json
 """
 REGRESSION_ERROR = "::error::Regression detected vs baseline (>5% mean latency increase)"
-BASELINE_ERROR = "::error::Could not load baseline/benchmark.json, so no regression comparison ran"
-RUN_ERROR = "::error::The baseline comparison run failed without a regression report (exit 1)"
+BASELINE_ERROR = "::error::Could not load baseline/benchmark.json"
+TEST_ERROR = "::error::Benchmark tests failed during the baseline comparison"
+RUN_ERROR = (
+    "::error::The baseline comparison run failed without a regression report or a failed test"
+)
+WRITE_ERROR = "::error::Could not write regression_output.txt, so no regression comparison ran"
 SKIP_NOTE = "No baseline found — skipping regression comparison"
+ALL_ERRORS = (REGRESSION_ERROR, BASELINE_ERROR, TEST_ERROR, RUN_ERROR, WRITE_ERROR)
 
 
 def _benchmarks_workflow() -> dict:
@@ -1447,6 +1542,18 @@ GATE_CONTEXT_OVERRIDES = [
     ("trust", "install", "run", 'echo "/tmp/bin" >> "$GITHUB_PATH"'),
     ("trust", "checkout-inputs", "ref", "main"),
     ("trust", "setup-inputs", "python-version", "3.10"),
+    # Other keys of the workflow, the jobs and the checked steps.
+    ("benchmark", "workflow", "permissions", {"contents": "write"}),
+    ("trust", "workflow", "permissions", {"contents": "write"}),
+    ("benchmark", "job", "timeout-minutes", "1"),
+    ("trust", "job", "timeout-minutes", "1"),
+    ("benchmark", "job", "environment", "other"),
+    ("trust", "job", "needs", ["other"]),
+    ("trust", "job", "services", {"stub": {"image": "python:3.11"}}),
+    ("benchmark", "compile", "timeout-minutes", "1"),
+    ("benchmark", "regression", "timeout-minutes", "1"),
+    ("trust", "trust", "timeout-minutes", "1"),
+    ("trust", "trust", "id", "trust"),
 ]
 
 
@@ -1503,7 +1610,11 @@ GATE_RUN_MUTATIONS = [
     pytest.param("benchmark", "regression", "set -o pipefail\n", "", id="regression-no-pipefail"),
     pytest.param("benchmark", "regression", "|| status=$?", "|| true", id="regression-or-true"),
     pytest.param(
-        "benchmark", "regression", "    exit 1\n", "    exit 0\n", id="regression-exit-zero"
+        "benchmark",
+        "regression",
+        "    exit 1\n  fi\nelse\n",
+        "    exit 0\n  fi\nelse\n",
+        id="regression-exit-zero",
     ),
     pytest.param("benchmark", "regression", "mean:5%", "mean:10%", id="regression-threshold"),
     pytest.param(
@@ -1516,11 +1627,72 @@ GATE_RUN_MUTATIONS = [
     pytest.param(
         "benchmark",
         "regression",
-        "    --no-header",
-        "    -k nothing --no-header",
+        "    --color=no",
+        "    -k nothing --color=no",
         id="regression-k",
     ),
+    pytest.param("benchmark", "compile", "  -v \\\n", "  -v -m nothing \\\n", id="compile-m"),
+    pytest.param(
+        "benchmark",
+        "compile",
+        "  -v \\\n",
+        "  -v --benchmark-disable \\\n",
+        id="compile-benchmark-disable",
+    ),
+    pytest.param(
+        "benchmark",
+        "regression",
+        "    --color=no",
+        "    --deselect tests/benchmarks --color=no",
+        id="regression-deselect",
+    ),
+    pytest.param(
+        "benchmark",
+        "regression",
+        "    --color=no",
+        "    --ignore=tests/benchmarks --color=no",
+        id="regression-ignore",
+    ),
+    pytest.param(
+        "benchmark", "regression", "    --color=no", "    -m nothing --color=no", id="regression-m"
+    ),
+    pytest.param(
+        "benchmark",
+        "regression",
+        "    --color=no",
+        "    --benchmark-disable --color=no",
+        id="regression-benchmark-disable",
+    ),
+    pytest.param(
+        "benchmark",
+        "regression",
+        "    --color=no",
+        "    --benchmark-skip --color=no",
+        id="regression-benchmark-skip",
+    ),
+    pytest.param(
+        "benchmark",
+        "regression",
+        "    --color=no",
+        "    -p no:benchmark --color=no",
+        id="regression-no-plugin",
+    ),
+    pytest.param("benchmark", "regression", "    --color=no", "    ", id="regression-color"),
+    pytest.param(
+        "benchmark",
+        "regression",
+        'if [ "$checked" -ne 0 ]; then',
+        "if false; then",
+        id="regression-ignores-baseline-check",
+    ),
     pytest.param("trust", "trust", "set -o pipefail\n", "", id="trust-no-pipefail"),
+    pytest.param(
+        "trust",
+        "trust",
+        "tee trust-conformance.json\n",
+        "tee trust-conformance.json; exit 0\n",
+        id="trust-exit-zero",
+    ),
     pytest.param("trust", "trust", "--mode enforcing", "--mode advisory", id="trust-advisory"),
     pytest.param(
         "trust",
@@ -1551,6 +1723,7 @@ def test_gate_topology_rejects_weakened_commands(gate: str, level: str, old: str
         ("benchmark", lambda steps: steps.insert(7, steps.pop(4))),
         ("trust", lambda steps: steps.insert(7, {"name": "Stub", "run": "true"})),
         ("trust", lambda steps: steps.pop(7)),
+        ("trust", lambda steps: steps.insert(7, {"uses": "actions/cache@" + "0" * 40})),
     ],
     ids=[
         "benchmark-added-action",
@@ -1558,6 +1731,7 @@ def test_gate_topology_rejects_weakened_commands(gate: str, level: str, old: str
         "benchmark-moved",
         "trust-added",
         "trust-dropped",
+        "trust-added-action",
     ],
 )
 def test_gate_topology_rejects_added_moved_or_dropped_steps(gate: str, mutate) -> None:
@@ -1569,12 +1743,64 @@ def test_gate_topology_rejects_added_moved_or_dropped_steps(gate: str, mutate) -
         check(workflow)
 
 
-def test_gate_topology_accepts_action_sha_updates() -> None:
-    workflow = _benchmarks_workflow()
-    for step in workflow["jobs"]["benchmark"]["steps"][:4]:
+@pytest.mark.parametrize("gate", ["benchmark", "trust"])
+def test_gate_topology_accepts_action_sha_updates(gate: str) -> None:
+    workflow = _benchmarks_workflow() if gate == "benchmark" else _workflow()
+    job = workflow["jobs"]["benchmark" if gate == "benchmark" else "trust_baseline"]
+    for step in job["steps"]:
         if "uses" in step:
             step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
-    _assert_benchmark_gate_topology(workflow)
+    check = _assert_benchmark_gate_topology if gate == "benchmark" else _assert_trust_gate_topology
+    check(workflow)
+
+
+# The files from which `pytest tests/benchmarks/` can take its configuration:
+# the first of these names in tests/benchmarks, tests or the root, then every
+# conftest.py on the way to and under tests/benchmarks.
+PYTEST_CONFIG_NAMES = (
+    "pytest.ini",
+    ".pytest.ini",
+    "pytest.toml",
+    ".pytest.toml",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+)
+
+
+def test_benchmark_runs_read_only_the_configuration_the_probes_copy() -> None:
+    found = {
+        f"{directory}/{name}".lstrip("./")
+        for directory in ("tests/benchmarks", "tests", ".")
+        for name in PYTEST_CONFIG_NAMES
+        if (ROOT / directory / name).exists()
+    }
+    found |= {
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "tests" / "benchmarks").rglob("conftest.py")
+    }
+    found |= {name for name in ("conftest.py", "tests/conftest.py") if (ROOT / name).exists()}
+
+    assert found == {"pyproject.toml", "tests/conftest.py", "tests/benchmarks/conftest.py"}
+    assert found <= set(PYTEST_CONFIGURATION)
+
+
+def test_code_run_before_the_gates_does_not_write_step_environment() -> None:
+    # The earlier steps of both gate jobs install the package and run scripts
+    # from the repository. A write to GITHUB_ENV or GITHUB_PATH there would
+    # change the environment or the commands of the checked steps.
+    offenders = [
+        path.relative_to(ROOT).as_posix()
+        for top in ("scripts", "tokenpak")
+        for path in (ROOT / top).rglob("*")
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and (b"GITHUB_ENV" in path.read_bytes() or b"GITHUB_PATH" in path.read_bytes())
+    ]
+    pyproject = (ROOT / "pyproject.toml").read_bytes()
+
+    assert offenders == []
+    assert b"GITHUB_ENV" not in pyproject and b"GITHUB_PATH" not in pyproject
 
 
 # A benchmark whose timer is its own clock: each round lasts exactly
@@ -1583,6 +1809,9 @@ def test_gate_topology_accepts_action_sha_updates() -> None:
 PROBE_BENCHMARK = """import os
 
 import pytest
+
+if os.environ.get("PROBE_IMPORT_ERROR") == "1":
+    raise ImportError("probe import error requested")
 
 _clock = [0.0]
 
@@ -1601,14 +1830,34 @@ def test_probe(benchmark):
     assert os.environ.get("PROBE_FAIL") != "1", "probe failure requested"
 """
 
-# Stands in for the trust gate: prints its arguments as a report and exits as told.
-PROBE_TRUST = """import json
-import os
-import sys
+# The real trust gate with its checks replaced, because they need a full
+# checkout: the probe check reports as many errors and warnings as asked.
+TRUST_MODULE = ROOT / "scripts" / "release_gate" / "trust_conformance.py"
+TRUST_MAIN_GUARD = 'if __name__ == "__main__":\n'
+TRUST_PROBE_CHECKS = """import os as _probe_os
 
-errors = int(os.environ.get("PROBE_TRUST_ERRORS", "0"))
-print(json.dumps({"argv": sys.argv[1:], "errors": errors}))
-sys.exit(1 if errors else 0)
+
+def _probe_check(root, report):
+    for index in range(int(_probe_os.environ.get("PROBE_TRUST_ERRORS", "0"))):
+        report.add(SEVERITY_ERROR, "probe", f"probe error {index}")
+    for index in range(int(_probe_os.environ.get("PROBE_TRUST_WARNINGS", "0"))):
+        report.add(SEVERITY_WARN, "probe", f"probe warning {index}")
+
+
+CHECKS = (_probe_check,)
+
+
+"""
+
+# Stands in for `python`, `python3` and `pytest` on the runner. With
+# PROBE_SKIP_BASELINE_CHECK=1 the baseline check passes whatever it reads, so
+# that a baseline reaches pytest-benchmark as it would without the check.
+PROBE_PYTHON = """#!/bin/sh
+if [ "$PROBE_SKIP_BASELINE_CHECK" = 1 ] && [ "$1" = - ]; then
+  cat > /dev/null
+  exit 0
+fi
+exec "{python}" "$@"
 """
 
 # The repository files that the benchmark pytest run reads as configuration.
@@ -1637,12 +1886,19 @@ def _gate_tree(root: Path) -> Path:
     package = root / "scripts" / "release_gate"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("", encoding="utf-8")
-    (package / "trust_conformance.py").write_text(PROBE_TRUST, encoding="utf-8")
+    trust = TRUST_MODULE.read_text(encoding="utf-8")
+    assert trust.count(TRUST_MAIN_GUARD) == 1
+    (package / "trust_conformance.py").write_text(
+        trust.replace(TRUST_MAIN_GUARD, TRUST_PROBE_CHECKS + TRUST_MAIN_GUARD), encoding="utf-8"
+    )
     bin_dir = root / ".probe-bin"
     bin_dir.mkdir()
-    python = Path(sys.executable).as_posix()
-    _write_executable(bin_dir / "pytest", f'#!/bin/sh\nexec "{python}" -m pytest "$@"\n')
-    _write_executable(bin_dir / "python3", f'#!/bin/sh\nexec "{python}" "$@"\n')
+    python = PROBE_PYTHON.replace("{python}", Path(sys.executable).as_posix())
+    _write_executable(bin_dir / "python", python)
+    _write_executable(bin_dir / "python3", python)
+    _write_executable(
+        bin_dir / "pytest", f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" -m pytest "$@"\n'
+    )
     return root
 
 
@@ -1651,9 +1907,11 @@ def _probe_env(**values: str) -> dict[str, str]:
         name: value
         for name, value in os.environ.items()
         if name not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "CDPATH"}
-        and not name.startswith("PYTEST_")
-        and not name.startswith("PROBE_")
+        and name not in {"PY_COLORS", "FORCE_COLOR", "NO_COLOR"}
+        and not name.startswith(("PYTEST_", "PROBE_", "GITHUB_"))
     }
+    # What a hosted runner sets for every step.
+    env.update({"CI": "true", "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request"})
     env.update(values)
     return env
 
@@ -1674,7 +1932,7 @@ def _run_gate_step(
     for scope in (workflow, job, step):
         assert "shell" not in scope and "working-directory" not in scope, scope.get("name")
         assert "defaults" not in scope, scope.get("name")
-    env = _probe_env(**values)
+    env = _probe_env(GITHUB_WORKFLOW=workflow["name"], GITHUB_JOB=job_name, **values)
     for scope in (workflow, job, step):
         env.update(scope.get("env", {}))
     env["PATH"] = str(root / ".probe-bin") + os.pathsep + env.get("PATH", "")
@@ -1714,18 +1972,27 @@ def baseline_json(tmp_path_factory: pytest.TempPathFactory) -> bytes:
     return (root / "out.json").read_bytes()
 
 
-@pytest.mark.parametrize("fail", [False, True], ids=["clean", "failed"])
-def test_compile_benchmark_step_fails_the_job_on_a_failed_pytest(
-    tmp_path: Path, fail: bool
-) -> None:
+@pytest.mark.parametrize("case", ["clean", "failed", "unwritable-output"])
+def test_compile_benchmark_step_fails_the_job_on_a_failed_pytest(tmp_path: Path, case: str) -> None:
     root = _gate_tree(tmp_path)
+    if case == "unwritable-output":
+        (root / "benchmark_output.txt").mkdir()
     result = _run_gate_step(
-        _benchmarks_workflow(), "benchmark", COMPILE_STEP, root, PROBE_FAIL="1" if fail else "0"
+        _benchmarks_workflow(),
+        "benchmark",
+        COMPILE_STEP,
+        root,
+        PROBE_FAIL="1" if case == "failed" else "0",
     )
-    saved = (root / "benchmark_output.txt").read_text(encoding="utf-8", errors="replace")
 
     failed_line = "FAILED tests/benchmarks/test_gate_probe.py::test_probe"
-    if fail:
+    if case == "unwritable-output":
+        assert (result.returncode, result.conclusion) == (1, "failure"), result.output
+        assert "tee: benchmark_output.txt" in result.output
+        assert "1 passed" in result.output
+        return
+    saved = (root / "benchmark_output.txt").read_text(encoding="utf-8", errors="replace")
+    if case == "failed":
         assert (result.returncode, result.conclusion) == (1, "failure"), result.output
         assert failed_line in result.output and failed_line in saved
         assert "probe failure requested" in saved
@@ -1736,74 +2003,142 @@ def test_compile_benchmark_step_fails_the_job_on_a_failed_pytest(
 
 
 @pytest.mark.parametrize(
-    ("errors", "returncode", "conclusion"),
-    [(0, 0, "success"), (2, 1, "failure")],
-    ids=["clean", "errors"],
+    ("errors", "warnings", "unwritable", "returncode"),
+    [(0, 0, False, 0), (2, 0, False, 1), (0, 3, False, 0), (1, 1, False, 1), (0, 0, True, 1)],
+    ids=["clean", "errors", "warnings-only", "errors-and-warnings", "unwritable-report"],
 )
 def test_trust_conformance_step_fails_the_job_on_enforcing_errors(
-    tmp_path: Path, errors: int, returncode: int, conclusion: str
+    tmp_path: Path, errors: int, warnings: int, unwritable: bool, returncode: int
 ) -> None:
     root = _gate_tree(tmp_path)
+    if unwritable:
+        (root / "trust-conformance.json").mkdir()
     result = _run_gate_step(
-        _workflow(), "trust_baseline", TRUST_STEP, root, PROBE_TRUST_ERRORS=str(errors)
+        _workflow(),
+        "trust_baseline",
+        TRUST_STEP,
+        root,
+        PROBE_TRUST_ERRORS=str(errors),
+        PROBE_TRUST_WARNINGS=str(warnings),
     )
 
-    assert (result.returncode, result.conclusion) == (returncode, conclusion), result.output
+    assert result.returncode == returncode, result.output
+    assert result.conclusion == ("success" if returncode == 0 else "failure")
+    if unwritable:
+        assert "tee: trust-conformance.json" in result.output
+        return
     report = json.loads((root / "trust-conformance.json").read_text(encoding="utf-8"))
-    assert report == {
-        "argv": ["--scope", "public", "--mode", "enforcing", "--json"],
+    assert {key: report[key] for key in ("scope", "mode", "errors", "warnings")} == {
+        "scope": "public",
+        "mode": "enforcing",
         "errors": errors,
+        "warnings": warnings,
     }
-    assert json.dumps(report) in result.output
+    assert [finding["severity"] for finding in report["findings"]] == ["ERROR"] * errors + [
+        "WARN"
+    ] * warnings
+    assert '"mode": "enforcing"' in result.output
+
+
+REGRESSED = "Field 'mean' has failed PercentageRegressionCheck: 6.000000000 > 5.000000000"
+GROUP = "::group::Full output of the comparison run"
 
 
 @pytest.mark.parametrize(
-    ("baseline", "values", "conclusion", "expected", "absent"),
+    ("baseline", "values", "conclusion", "expected"),
     [
-        pytest.param(None, {}, "success", [SKIP_NOTE], ["::error::"], id="missing-baseline"),
-        pytest.param(
-            "valid",
-            {"PROBE_DURATION": "104"},
-            "success",
-            ["Comparing against baseline..."],
-            ["::error::", "Performance has regressed"],
-            id="below-5-percent",
-        ),
-        pytest.param(
-            "valid",
-            {"PROBE_DURATION": "105"},
-            "success",
-            ["Comparing against baseline..."],
-            ["::error::", "Performance has regressed"],
-            id="exactly-5-percent",
-        ),
+        pytest.param(None, {}, "success", [SKIP_NOTE], id="missing-baseline"),
+        pytest.param("valid", {"PROBE_DURATION": "104"}, "success", [], id="below-5-percent"),
+        pytest.param("valid", {"PROBE_DURATION": "105"}, "success", [], id="exactly-5-percent"),
         pytest.param(
             "valid",
             {"PROBE_DURATION": "106"},
             "failure",
-            [
-                "Performance has regressed:",
-                "Field 'mean' has failed PercentageRegressionCheck: 6.000000000 > 5.000000000",
-                REGRESSION_ERROR,
-            ],
-            [BASELINE_ERROR, "::error::The baseline comparison run failed"],
+            ["Performance has regressed:", REGRESSED, REGRESSION_ERROR],
             id="above-5-percent",
         ),
         pytest.param(
             "valid",
-            {"PROBE_DURATION": "100", "PROBE_FAIL": "1"},
+            {"PROBE_DURATION": "106", "PY_COLORS": "1", "FORCE_COLOR": "1"},
             "failure",
-            ["FAILED tests/benchmarks/test_gate_probe.py::test_probe", RUN_ERROR],
-            [REGRESSION_ERROR, BASELINE_ERROR, "Performance has regressed"],
+            ["Performance has regressed:", REGRESSED, REGRESSION_ERROR],
+            id="above-5-percent-color-forced",
+        ),
+        pytest.param(
+            "renamed",
+            {"PROBE_DURATION": "106"},
+            "success",
+            [],
+            id="benchmark-not-in-baseline",
+        ),
+        pytest.param(
+            "valid",
+            {"PROBE_FAIL": "1"},
+            "failure",
+            ["FAILED tests/benchmarks/test_gate_probe.py::test_probe", TEST_ERROR + " (exit 1)"],
             id="pytest-error",
         ),
         pytest.param(
-            "malformed",
-            {"PROBE_DURATION": "100"},
+            "valid",
+            {"PROBE_FAIL": "1", "PY_COLORS": "1", "FORCE_COLOR": "1"},
             "failure",
-            ["Failed to load baseline", BASELINE_ERROR + " (exit 4)"],
-            [REGRESSION_ERROR, "::error::The baseline comparison run failed"],
-            id="baseline-load-error",
+            ["FAILED tests/benchmarks/test_gate_probe.py::test_probe", TEST_ERROR + " (exit 1)"],
+            id="pytest-error-color-forced",
+        ),
+        pytest.param(
+            "valid",
+            {"PROBE_IMPORT_ERROR": "1"},
+            "failure",
+            ["ERROR tests/benchmarks/test_gate_probe.py", TEST_ERROR + " (exit 2)"],
+            id="collection-error",
+        ),
+        pytest.param(
+            "valid",
+            {"PROBE_DURATION": "106", "PROBE_FAIL": "1"},
+            "failure",
+            [REGRESSED, REGRESSION_ERROR, TEST_ERROR + " (exit 1)"],
+            id="regression-and-pytest-error",
+        ),
+        pytest.param(
+            "not-json",
+            {"PROBE_SKIP_BASELINE_CHECK": "1"},
+            "failure",
+            [
+                "Failed to load baseline",
+                BASELINE_ERROR + ", so no regression comparison ran (exit 4)",
+            ],
+            id="baseline-load-error-in-pytest",
+        ),
+        pytest.param(
+            "not-json",
+            {"PROBE_SKIP_BASELINE_CHECK": "1", "PROBE_FAIL": "1"},
+            "failure",
+            [
+                BASELINE_ERROR + ", so no regression comparison ran (exit 4)",
+                TEST_ERROR + " (exit 4)",
+            ],
+            id="baseline-load-error-and-pytest-error",
+        ),
+        pytest.param(
+            "no-machine-info",
+            {"PROBE_SKIP_BASELINE_CHECK": "1"},
+            "failure",
+            ["INTERNALERROR", RUN_ERROR + " (exit 3)"],
+            id="internal-error",
+        ),
+        pytest.param(
+            "valid",
+            {"PROBE_OUTPUT": "unwritable"},
+            "failure",
+            [WRITE_ERROR],
+            id="unwritable-output",
+        ),
+        pytest.param(
+            "valid",
+            {"PROBE_OUTPUT": "unwritable", "PROBE_DURATION": "106"},
+            "failure",
+            [WRITE_ERROR],
+            id="unwritable-output-with-regression",
         ),
     ],
 )
@@ -1814,13 +2149,19 @@ def test_regression_step_reports_each_outcome(
     values: dict[str, str],
     conclusion: str,
     expected: list[str],
-    absent: list[str],
 ) -> None:
     root = _gate_tree(tmp_path)
     if baseline is not None:
+        data = json.loads(baseline_json)
+        if baseline == "renamed":
+            data["benchmarks"][0]["fullname"] += "_renamed"
+        if baseline == "no-machine-info":
+            data = {"benchmarks": []}
+        content = b"{not json" if baseline == "not-json" else json.dumps(data).encode()
         (root / "baseline").mkdir()
-        content = baseline_json if baseline == "valid" else b"{not json"
         (root / "baseline" / "benchmark.json").write_bytes(content)
+    if values.get("PROBE_OUTPUT") == "unwritable":
+        (root / "regression_output.txt").mkdir()
 
     result = _run_gate_step(_benchmarks_workflow(), "benchmark", REGRESSION_STEP, root, **values)
 
@@ -1828,7 +2169,170 @@ def test_regression_step_reports_each_outcome(
     assert result.returncode == (0 if conclusion == "success" else 1), result.output
     for text in expected:
         assert text in result.output, (text, result.output)
-    for text in absent:
-        assert text not in result.output, (text, result.output)
-    # A missing baseline skips the comparison run, which writes benchmark.json.
-    assert (root / "benchmark.json").exists() == (baseline is not None)
+    for text in ALL_ERRORS:
+        if not any(text in shown for shown in expected):
+            assert text not in result.output, (text, result.output)
+    ran = baseline is not None and "PROBE_OUTPUT" not in values
+    # A missing baseline or an unwritable output skips the comparison run,
+    # which writes benchmark.json; the full output is shown when it fails.
+    if not ran:
+        assert not (root / "benchmark.json").exists()
+    elif conclusion == "success":
+        assert (root / "benchmark.json").is_file()
+    assert (GROUP in result.output) == (ran and conclusion == "failure")
+    if GROUP in result.output:
+        # The whole run is in the log, not only the last 20 lines.
+        saved = (root / "regression_output.txt").read_text(encoding="utf-8", errors="replace")
+        assert saved.strip() in result.output
+    if baseline is not None:
+        assert "Comparing against baseline..." in result.output
+
+
+def _bench(data: dict) -> dict:
+    return data["benchmarks"][0]
+
+
+def _stats(data: dict) -> dict:
+    return data["benchmarks"][0]["stats"]
+
+
+def _set(target, key, value):
+    def change(data: dict) -> None:
+        target(data)[key] = value
+
+    return change
+
+
+def _drop(target, key):
+    def change(data: dict) -> None:
+        del target(data)[key]
+
+    return change
+
+
+def _replace(value):
+    return ("replace", value)
+
+
+def _top(data: dict) -> dict:
+    return data
+
+
+# Each malformed baseline shape, with the reason the step names for it.
+REJECTED_BASELINES = [
+    ("empty", b"", "it is not UTF-8 JSON"),
+    ("bom-only", b"\xef\xbb\xbf", "it is not UTF-8 JSON"),
+    ("bom-then-valid", "bom", "it is not UTF-8 JSON"),
+    ("prefix-only", b'{"benchmarks": [', "it is not UTF-8 JSON"),
+    ("not-utf8", b'{"machine_info": "\xff"}', "it is not UTF-8 JSON"),
+    ("null", _replace(None), "it has no machine_info object"),
+    ("list", _replace([]), "it has no machine_info object"),
+    ("empty-object", _replace({}), "it has no machine_info object"),
+    ("no-machine-info", _drop(_top, "machine_info"), "it has no machine_info object"),
+    ("machine-info-list", _set(_top, "machine_info", []), "it has no machine_info object"),
+    ("no-benchmarks", _drop(_top, "benchmarks"), "it has no benchmarks"),
+    ("benchmarks-null", _set(_top, "benchmarks", None), "it has no benchmarks"),
+    ("benchmarks-object", _set(_top, "benchmarks", {}), "it has no benchmarks"),
+    ("benchmarks-empty", _set(_top, "benchmarks", []), "it has no benchmarks"),
+    ("benchmark-number", _set(_top, "benchmarks", [1]), "benchmark 0 has no fullname"),
+    ("benchmark-empty", _set(_top, "benchmarks", [{}]), "benchmark 0 has no fullname"),
+    ("fullname-missing", _drop(_bench, "fullname"), "benchmark 0 has no fullname"),
+    ("fullname-empty", _set(_bench, "fullname", ""), "benchmark 0 has no fullname"),
+    ("fullname-number", _set(_bench, "fullname", 5), "benchmark 0 has no fullname"),
+    ("fullname-surrogate", _set(_bench, "fullname", "probe\ud800"), "is not UTF-8 text"),
+    ("stats-missing", _drop(_bench, "stats"), "has no stats"),
+    ("stats-list", _set(_bench, "stats", []), "has no stats"),
+    ("mean-missing", _drop(_stats, "mean"), "stats.mean is not a finite number of 0 or more"),
+    ("mean-null", _set(_stats, "mean", None), "stats.mean is not a finite number of 0 or more"),
+    ("mean-text", _set(_stats, "mean", "100"), "stats.mean is not a finite number of 0 or more"),
+    ("mean-boolean", _set(_stats, "mean", True), "stats.mean is not a finite number of 0 or more"),
+    ("mean-nan", _set(_stats, "mean", float("nan")), "stats.mean is not a finite number"),
+    ("mean-infinity", _set(_stats, "mean", float("inf")), "stats.mean is not a finite number"),
+    ("mean-huge", _set(_stats, "mean", 10**400), "stats.mean is not a finite number"),
+    ("mean-negative", _set(_stats, "mean", -1.0), "stats.mean is not a finite number of 0 or more"),
+    ("mean-zero", _set(_stats, "mean", 0), "stats.mean is not above 0"),
+    ("mean-object", _set(_stats, "mean", {"value": 100}), "stats.mean is not a finite number"),
+    ("min-missing", _drop(_stats, "min"), "stats.min is not a finite number"),
+    ("max-missing", _drop(_stats, "max"), "stats.max is not a finite number"),
+    ("stddev-negative", _set(_stats, "stddev", -0.5), "stats.stddev is not a finite number"),
+    ("median-missing", _drop(_stats, "median"), "stats.median is not a finite number"),
+    ("iqr-missing", _drop(_stats, "iqr"), "stats.iqr is not a finite number"),
+    ("ops-text", _set(_stats, "ops", "fast"), "stats.ops is not a finite number"),
+    ("rounds-zero", _set(_stats, "rounds", 0), "stats.rounds is not a whole number of 1 or more"),
+    ("rounds-fraction", _set(_stats, "rounds", 1.5), "stats.rounds is not a whole number"),
+    ("rounds-boolean", _set(_stats, "rounds", True), "stats.rounds is not a whole number"),
+    ("rounds-text", _set(_stats, "rounds", "5"), "stats.rounds is not a whole number"),
+    ("iterations-missing", _drop(_stats, "iterations"), "stats.iterations is not a whole number"),
+    ("outliers-missing", _drop(_stats, "outliers"), "stats.outliers is not text"),
+    ("outliers-number", _set(_stats, "outliers", 3), "stats.outliers is not text"),
+    ("duplicate", "duplicate", "appears twice"),
+]
+
+# Shapes that the check accepts, each compared as pytest-benchmark compares it.
+ACCEPTED_BASELINES = [
+    ("ops-missing", _drop(_stats, "ops")),
+    ("integer-timings", _set(_stats, "mean", 100)),
+    ("fractional-mean", _set(_stats, "mean", 100.5)),
+    ("zero-stddev", _set(_stats, "stddev", 0)),
+    ("extra-keys", _set(_top, "comment", {"note": "kept"})),
+    ("extra-benchmark", "extra"),
+]
+
+
+def _baseline_bytes(baseline_json: bytes, shape: object) -> bytes:
+    if isinstance(shape, bytes):
+        return shape
+    data = json.loads(baseline_json)
+    if shape == "bom":
+        return b"\xef\xbb\xbf" + baseline_json
+    if shape == "duplicate":
+        data["benchmarks"].append(data["benchmarks"][0])
+    elif shape == "extra":
+        data["benchmarks"].append({**data["benchmarks"][0], "fullname": "tests/other.py::test"})
+    elif isinstance(shape, tuple):
+        data = shape[1]
+    else:
+        shape(data)
+    return json.dumps(data).encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("shape", "reason"),
+    [pytest.param(shape, reason, id=name) for name, shape, reason in REJECTED_BASELINES],
+)
+def test_regression_step_refuses_a_malformed_baseline(
+    tmp_path: Path, baseline_json: bytes, shape: object, reason: str
+) -> None:
+    root = _gate_tree(tmp_path)
+    (root / "baseline").mkdir()
+    (root / "baseline" / "benchmark.json").write_bytes(_baseline_bytes(baseline_json, shape))
+
+    result = _run_gate_step(_benchmarks_workflow(), "benchmark", REGRESSION_STEP, root)
+
+    assert (result.returncode, result.conclusion) == (1, "failure"), result.output
+    assert BASELINE_ERROR + ": " in result.output and reason in result.output, result.output
+    assert ", so no regression comparison ran" in result.output
+    assert not (root / "benchmark.json").exists() and not (root / "regression_output.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "shape", [pytest.param(shape, id=name) for name, shape in ACCEPTED_BASELINES]
+)
+@pytest.mark.parametrize("duration", ["100", "106"], ids=["unchanged", "6-percent-slower"])
+def test_regression_step_compares_with_each_accepted_baseline(
+    tmp_path: Path, baseline_json: bytes, shape: object, duration: str
+) -> None:
+    root = _gate_tree(tmp_path)
+    (root / "baseline").mkdir()
+    (root / "baseline" / "benchmark.json").write_bytes(_baseline_bytes(baseline_json, shape))
+
+    result = _run_gate_step(
+        _benchmarks_workflow(), "benchmark", REGRESSION_STEP, root, PROBE_DURATION=duration
+    )
+
+    assert BASELINE_ERROR not in result.output, result.output
+    if duration == "100":
+        assert (result.returncode, result.conclusion) == (0, "success"), result.output
+    else:
+        assert (result.returncode, result.conclusion) == (1, "failure"), result.output
+        assert REGRESSION_ERROR in result.output
