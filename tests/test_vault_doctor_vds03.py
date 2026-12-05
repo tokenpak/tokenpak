@@ -20,7 +20,9 @@ import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -322,6 +324,9 @@ def test_summarize_counts_each_status(tmp_path):
 # Doctor CLI integration (end-to-end through run_doctor JSON output)
 # ---------------------------------------------------------------------------
 
+INDEX_DIRECTORY = object()
+INTEGER_DIGIT_LIMIT = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+
 
 @pytest.mark.parametrize(
     ("contents", "status", "message"),
@@ -338,25 +343,104 @@ def test_summarize_counts_each_status(tmp_path):
         ),
         pytest.param("", "fail", "invalid JSON", id="empty-file"),
         pytest.param("\ufeff", "fail", "invalid JSON", id="bom-only"),
+        pytest.param('\ufeff{"blocks":{}}', "fail", "invalid JSON", id="bom-record"),
+        pytest.param("{", "fail", "invalid JSON", id="syntax-error"),
+        pytest.param(b'{"blocks":{"\x81":{}}}', "fail", "invalid JSON", id="invalid-encoding"),
+        pytest.param(
+            '{"blocks":{"sample":{}},"extra":' + "9" * (INTEGER_DIGIT_LIMIT + 1) + "}",
+            "fail",
+            "invalid JSON",
+            marks=pytest.mark.skipif(
+                not INTEGER_DIGIT_LIMIT, reason="integer digit limit is disabled"
+            ),
+            id="decoder-digit-limit",
+        ),
+        pytest.param(INDEX_DIRECTORY, "fail", "invalid JSON", id="unreadable-directory"),
+        pytest.param("{}", "warn", "0 blocks", id="missing-blocks"),
         pytest.param('{"blocks":{}}', "warn", "0 blocks", id="empty-index"),
         pytest.param('{"blocks":[]}', "warn", "0 blocks", id="legacy-empty-index"),
         pytest.param('{"blocks":{"sample":{}}}', "pass", "1 blocks", id="fresh-index"),
+        pytest.param(
+            '{"blocks":{"café":{"content":"é"},"other":{}}}',
+            "pass",
+            "2 blocks",
+            id="utf8-index",
+        ),
+        pytest.param(
+            '{"blocks":[{"id":"sample","path":"sample.md"}]}',
+            "pass",
+            "1 blocks",
+            id="legacy-populated-index",
+        ),
         pytest.param('{"blocks":{"sample":{}}}', "warn", "stale (25.", id="stale-index"),
         pytest.param(None, "warn", "not found", id="missing-index"),
+        *[
+            pytest.param(value, "fail", "invalid JSON", id=f"root-{name}")
+            for name, value in (
+                ("null", "null"),
+                ("array", "[]"),
+                ("text", '"0"'),
+                ("bool", "false"),
+                ("number", "0"),
+            )
+        ],
+        *[
+            pytest.param('{"blocks":' + value + "}", "fail", "invalid JSON", id=f"blocks-{name}")
+            for name, value in (
+                ("null", "null"),
+                ("bool", "false"),
+                ("zero", "0"),
+                ("negative", "-1"),
+                ("fraction", "0.5"),
+                ("nan", "NaN"),
+                ("infinity", "Infinity"),
+                ("oversized", "9" * 401),
+                ("numeric-text", '"0"'),
+                ("empty-text", '""'),
+                ("surrogate", r'"\ud800"'),
+                ("map-null", '{"valid":{},"bad":null}'),
+                ("list-null", "[{},null]"),
+                ("map-array", '{"sample":[]}'),
+                ("list-text", '["bad"]'),
+            )
+        ],
     ],
 )
+@pytest.mark.parametrize("implementation", ["command", "public-helper"])
 def test_run_doctor_json_reports_vault_index(
-    tmp_path, monkeypatch, capsys, contents, status, message
+    tmp_path, monkeypatch, capsys, implementation, contents, status, message
 ):
+    from tokenpak.cli import cli_doctor
     from tokenpak.cli.commands import doctor as doctor_mod
 
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
     index_path = tmp_path / "index.json"
-    if contents is not None:
+    if contents is INDEX_DIRECTORY:
+        index_path.mkdir()
+    elif isinstance(contents, bytes):
+        index_path.write_bytes(contents)
+    elif contents is not None:
         index_path.write_text(contents, encoding="utf-8")
     if message.startswith("stale"):
         timestamp = datetime.now(timezone.utc).timestamp() - 25 * HOUR
         os.utime(index_path, (timestamp, timestamp))
+
+    if implementation == "public-helper":
+        monkeypatch.setattr(
+            "urllib.request.urlopen", lambda *_args, **_kwargs: BytesIO(b'{"status":"ok"}')
+        )
+        if status == "fail":
+            with pytest.raises(SystemExit) as exc:
+                cli_doctor.cmd_doctor(SimpleNamespace(fix=False))
+            assert exc.value.code == 1
+        else:
+            assert cli_doctor.cmd_doctor(SimpleNamespace(fix=False)) is None
+        line = next(line for line in capsys.readouterr().out.splitlines() if "Vault index" in line)
+        if message.startswith("stale"):
+            status, message = "pass", "1 blocks"
+        assert {"pass": "✅", "warn": "⚠", "fail": "❌"}[status] in line
+        assert message in line
+        return
 
     doctor_mod.run_doctor(output_json=True)
     captured = capsys.readouterr().out
@@ -366,6 +450,28 @@ def test_run_doctor_json_reports_vault_index(
     assert len(checks) == 1
     assert checks[0]["status"] == status
     assert message in checks[0]["message"]
+
+
+def test_doctor_vault_index_mtime_error_reports_failure(tmp_path, monkeypatch, capsys):
+    from tokenpak.cli.commands import doctor as doctor_mod
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    index_path = tmp_path / "index.json"
+    index_path.write_text('{"blocks":{"sample":{}}}', encoding="utf-8")
+    getmtime = os.path.getmtime
+
+    def deny_index_mtime(path):
+        if Path(path) == index_path:
+            raise PermissionError("vault index timestamp unavailable")
+        return getmtime(path)
+
+    monkeypatch.setattr(os.path, "getmtime", deny_index_mtime)
+    doctor_mod.run_doctor(output_json=True)
+    captured = capsys.readouterr().out
+    payload = json.loads(captured[captured.rfind("\n{") + 1 :])
+    check = next(check for check in payload["checks"] if check["check"] == "vault_index")
+    assert check["status"] == "fail"
+    assert "invalid JSON" in check["message"]
 
 
 def test_run_doctor_json_includes_vds03_warning_for_stale_path(tmp_path, monkeypatch, capsys):
