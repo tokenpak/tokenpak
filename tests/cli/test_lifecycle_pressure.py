@@ -343,7 +343,6 @@ def test_http200_health_shapes(responses, monkeypatch, capsys, mode, field, shap
         "positive": "  (ratio 1.000)",
         "float-zero": "  (ratio 0.000)",
         "whole-float": "  (ratio 1.000)",
-        "fraction": "  (ratio 1.500)",
     }.get(shape, "")
     assert (
         f"{'Avg Compression:':<28}unknown{ratio if field == 'compression_ratio_avg' else ''}\n"
@@ -416,7 +415,9 @@ def test_http200_valid_status_and_uptime(responses, monkeypatch, capsys, health_
 
 @pytest.mark.parametrize("ratio", [0, -0.0, 0.5, 1, 1.5, sys.float_info.max])
 @pytest.mark.parametrize("serial", [False, True])
-def test_http200_valid_ratio_and_concurrency(responses, monkeypatch, capsys, ratio, serial):
+def test_http200_ratio_boundaries_and_valid_concurrency(
+    responses, monkeypatch, capsys, ratio, serial
+):
     concurrency = dict(
         _CONCURRENCY_HEALTH,
         effective_cap=1 if serial else 2,
@@ -432,7 +433,8 @@ def test_http200_valid_ratio_and_concurrency(responses, monkeypatch, capsys, rat
     monkeypatch.setattr(status, "_print_session_economics_block", lambda base: None)
     status.run_full()
     output = capsys.readouterr().out
-    assert f"{'Avg Compression:':<28}unknown  (ratio {ratio:.3f})\n" in output
+    suffix = f"  (ratio {ratio:.3f})" if ratio <= 1 else ""
+    assert f"{'Avg Compression:':<28}unknown{suffix}\n" in output
     cap = "1 (serial — degraded, configured 2)" if serial else "2"
     label = ("⚠️ " if serial else "✅ ") + " Agent concurrency"
     assert f"{label:<28}cap {cap} — 1 in flight, 3 queued, 9 busy/refused\n" in output
