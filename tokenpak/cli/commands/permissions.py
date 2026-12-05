@@ -1155,7 +1155,7 @@ def _print_launcher_warnings(lines: list[str]) -> None:
 def _interactive_confirmation_allowed() -> bool:
     """Reuse the CLI-wide TTY/noninteractive/no-TUI policy."""
     try:
-        from tokenpak._cli_core import _interactive_menu_allowed
+        from tokenpak._interactive import _interactive_menu_allowed
 
         return _interactive_menu_allowed()
     except Exception:

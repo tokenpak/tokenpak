@@ -2,6 +2,7 @@
 
 import json
 import os
+from decimal import localcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,20 +23,34 @@ def config_homes(homes, monkeypatch):
     return homes
 
 
-@pytest.mark.parametrize("count", [4, 5, 6, 999, 1000, 1001])
+@pytest.mark.parametrize(
+    ("count", "config_newer"),
+    [(4, True), (5, True), (6, True), (999, True), (1000, True), (1001, True), (1001, False)],
+)
 def test_doctor_checks_config_independently_of_legacy_scan_limit(
-    config_homes, capsys, monkeypatch, count
+    config_homes, capsys, monkeypatch, count, config_newer
 ):
     legacy, canonical = config_homes
     _split_fixture(legacy, canonical)
-    (legacy / "config.yaml").write_text("a: 9\nb: 2\n", encoding="utf-8")
+    config = legacy / "config.yaml"
+    config.write_text("a: 9\nb: 2\n", encoding="utf-8")
+    receipt_ns = 1_700_000_000_000_000_000
+    later_ns = receipt_ns + 2_000_000_000
+    config_ns = later_ns if config_newer else receipt_ns - 2_000_000_000
+    os.utime(config, ns=(config_ns, config_ns))
     artifacts = legacy / "artifacts"
     artifacts.mkdir()
     for number in range(count):
-        (artifacts / f"{number:04}.json").touch()
-    _paths.migration_receipt_path().write_text('{"summary": {}, "epoch": 0}', encoding="utf-8")
+        sibling = artifacts / f"{number:04}.json"
+        sibling.touch()
+        os.utime(sibling, ns=(later_ns, later_ns))
+    _paths.migration_receipt_path().write_text(
+        '{"summary": {}, "epoch": 1700000000}', encoding="utf-8"
+    )
 
-    expected = [f"artifacts/{number:04}.json" for number in range(count)] + ["config.yaml"]
+    expected = [f"artifacts/{number:04}.json" for number in range(count)]
+    if config_newer:
+        expected.append("config.yaml")
     assert _paths.legacy_written_since_migration() == expected[:5]
     assert _paths.legacy_written_since_migration(limit=1000) == expected[:1000]
     assert config_loader.load_config() == {"a": 1}
@@ -50,8 +65,11 @@ def test_doctor_checks_config_independently_of_legacy_scan_limit(
 
     monkeypatch.setattr(Path, "iterdir", count_artifact_scans)
     row = _doctor_row(capsys, "home_config")
-    assert row and row["status"] == "warn"
-    assert "Legacy-only settings: b." in row["detail"]
+    if config_newer:
+        assert row and row["status"] == "warn"
+        assert "Legacy-only settings: b." in row["detail"]
+    else:
+        assert row is None
     assert scans == 1
 
 
@@ -62,6 +80,8 @@ def test_doctor_checks_config_independently_of_legacy_scan_limit(
         ("a: 9\n", '{"summary": {}, "epoch": 0}', False),
         ("a: 9\nb: 2\n", '{"summary": {}, "epoch": 4102444800}', False),
         ("a: 9\nb: 2\n", None, True),
+        ("a: 9\nb: 2\n", "", True),
+        ("a: 9\nb: 2\n", "\ufeff", True),
         ("a: 9\nb: 2\n", "[]", True),
         ("a: 9\nb: 2\n", '{"summary": {}, "status": []}', True),
     ],
@@ -84,6 +104,7 @@ def test_doctor_preserves_legacy_settings_warning_conditions(
     assert (_doctor_row(capsys, "home_config") is not None) == warn
 
 
+@pytest.mark.parametrize("precision", [28, 6])
 @pytest.mark.parametrize(
     ("stored_ns", "epoch", "newer"),
     [
@@ -97,10 +118,13 @@ def test_doctor_preserves_legacy_settings_warning_conditions(
         (0, "1699999999.999999999", True),
         (-2_000_000_000, "1700000000", False),
         (2_000_000_000, "1700000000", True),
+        (500_000_000, "1700000000", True),
+        (750_000_000, "1700000000.25", True),
+        (750_000_000, '"1700000000.25"', True),
     ],
 )
 def test_doctor_compares_observed_mtime_without_float_rounding(
-    homes, capsys, monkeypatch, stored_ns, epoch, newer
+    homes, capsys, monkeypatch, stored_ns, epoch, newer, precision
 ):
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
@@ -124,9 +148,11 @@ def test_doctor_compares_observed_mtime_without_float_rounding(
         return actual
 
     monkeypatch.setattr(Path, "stat", config_stat)
-    boundary = _boundary_row(capsys)
-    assert ("legacy home written after migration" in boundary["message"]) == newer
-    assert (_doctor_row(capsys, "home_config") is not None) == newer
+    with localcontext() as context:
+        context.prec = precision
+        boundary = _boundary_row(capsys)
+        assert ("legacy home written after migration" in boundary["message"]) == newer
+        assert (_doctor_row(capsys, "home_config") is not None) == newer
 
 
 @pytest.mark.parametrize(
@@ -275,6 +301,7 @@ def test_doctor_interprets_explicit_empty_list(homes, capsys, summary_fields, st
         pytest.param("null", "unknown", id="null"),
         pytest.param("[]", "unknown", id="list"),
         pytest.param("true", "unknown", id="boolean"),
+        pytest.param(r'"\ud800"', "unknown", id="lone-surrogate"),
         pytest.param("-1", "unknown", id="negative"),
         pytest.param("NaN", "unknown", id="nan"),
         pytest.param("Infinity", "unknown", id="infinity"),
