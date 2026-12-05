@@ -81,6 +81,7 @@ evidence is available.
 
 The optional `compression` and `full` extras also select Accelerate through
 LLMLingua. The lockfile pins Accelerate 1.15.0.
+As verified on December 4, 2026 (UTC), the GitHub advisory for
 [CVE-2026-69112 / GHSA-4j2p-28q2-5m79](https://github.com/advisories/GHSA-4j2p-28q2-5m79)
 lists Accelerate versions through 1.14.0 as affected and lists no patched
 version. Its CVSS v3.1 score of 7.1 is High under this policy. The advisory
@@ -92,7 +93,7 @@ version. Crafted shard paths in a checkpoint index can cause reads outside
 the checkpoint directory or block loading on a named pipe.
 
 Only load model repositories and checkpoint files from sources you trust.
-LLMLingua0.2.2 enables repository-provided model code by default; TokenPak's
+LLMLingua 0.2.2 enables repository-provided model code by default; TokenPak's
 optional engine does not override that setting or isolate the model loader.
 Do not pass untrusted model repositories, checkpoint indexes or local model
 paths to this integration. The base install does not select these packages.
