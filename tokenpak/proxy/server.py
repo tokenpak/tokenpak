@@ -2945,7 +2945,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.send_response(resp.status_code)
                 for h_key, h_val in resp.headers.items():
                     h_lower = h_key.lower()
-                    if h_lower == "content-encoding" and _preserve_rate_limit:
+                    if h_lower == "content-encoding" and (
+                        _preserve_rate_limit or not _is_upstream_error
+                    ):
                         # resp.content has already passed through HTTPX's decoders.
                         h_val = ", ".join(
                             coding
