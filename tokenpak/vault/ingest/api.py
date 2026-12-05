@@ -129,14 +129,22 @@ class _IngestRoute(APIRoute):
                 return await route_handler(request)
             except RequestValidationError as exc:
                 try:
-                    return await request_validation_exception_handler(request, exc)
-                except ValueError:
-                    # The default renderer cannot echo non-finite numbers or lone surrogates.
-                    detail = [
-                        {key: error[key] for key in ("loc", "msg", "type")}
-                        for error in exc.errors()
-                    ]
-                    return JSONResponse(status_code=422, content={"detail": detail})
+                    try:
+                        return await request_validation_exception_handler(request, exc)
+                    except ValueError:
+                        # Retry with the standard fields when JSON cannot echo the input.
+                        detail = [
+                            {key: error[key] for key in ("loc", "msg", "type")}
+                            for error in exc.errors()
+                        ]
+                        return JSONResponse(status_code=422, content={"detail": detail})
+                except (KeyError, TypeError, ValueError, RecursionError):
+                    return JSONResponse(
+                        status_code=422,
+                        content={
+                            "detail": [{"loc": [], "type": "value_error", "msg": "Invalid request"}]
+                        },
+                    )
 
         return handle
 

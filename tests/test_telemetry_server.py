@@ -715,11 +715,22 @@ def test_capsule_serving_app_preserves_normal_responses(capsule_client):
     assert response.json()["capsule"]["headroom_tokens"] == 100
 
 
-def test_capsule_fallback_does_not_handle_ingest_metadata_errors(capsule_client, monkeypatch):
+@pytest.mark.parametrize(
+    "metadata",
+    [{"msg": "\ud800"}, {"ctx": {"number": float("inf")}}, {"ctx": {("key",): 1}}, None],
+    ids=["surrogate", "non-finite", "invalid-key", "cycle"],
+)
+def test_capsule_fallback_does_not_handle_ingest_metadata_errors(
+    capsule_client, monkeypatch, metadata
+):
+    if metadata is None:
+        cycle = []
+        cycle.append(cycle)
+        metadata = {"ctx": {"cycle": cycle}}
+
     def reject_body(*args, **kwargs):
-        raise RequestValidationError(
-            [{"type": "value_error", "loc": ("body", "events"), "msg": "\ud800"}]
-        )
+        error = {"type": "value_error", "loc": ("body", "events"), "msg": "Synthetic error"}
+        raise RequestValidationError([error | metadata])
 
     path = "/v1/telemetry/ingest"
     route = next(
@@ -730,8 +741,37 @@ def test_capsule_fallback_does_not_handle_ingest_metadata_errors(capsule_client,
     monkeypatch.setattr(route.dependant.body_params[0], "validate", reject_body)
 
     response = capsule_client.post(path, json={"events": [{}]})
-    assert response.status_code == 500
-    assert response.text == "Internal Server Error"
+    assert response.status_code == 422, response.text
+    assert response.json() == {
+        "detail": [{"loc": ["body"], "type": "value_error", "msg": "Invalid request body"}]
+    }
+
+
+def test_ingest_serving_app_preserves_normal_responses(capsule_client):
+    path = "/v1/telemetry/ingest"
+    schema = capsule_client.get("/openapi.json")
+    assert schema.status_code == 200
+    for route in (path, "/v1/capsule"):
+        assert "422" in schema.json()["paths"][route]["post"]["responses"]
+
+    response = capsule_client.post(path, json={"events": [{}]})
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+
+    response = capsule_client.post(path, json={"events": {}})
+    assert response.status_code == 422
+    detail = {
+        "loc": ["body", "events"],
+        "msg": "Input should be a valid list",
+        "type": "list_type",
+    }
+    assert response.json() == {"detail": [detail | {"input": {}}]}
+
+    response = capsule_client.post(
+        path, content=b'{"events":NaN}', headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": [detail]}
 
 
 class TestCapsuleEndpoint:

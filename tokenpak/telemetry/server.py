@@ -725,7 +725,7 @@ def create_app(
                     request, RequestValidationError(errors)
                 )
         except (TypeError, ValueError, RecursionError):
-            if endpoint is not build_capsule:
+            if endpoint not in (build_capsule, ingest):
                 raise
             # The retry can still fail when the validation metadata itself is unsafe to echo.
             return _JSONResponse(
