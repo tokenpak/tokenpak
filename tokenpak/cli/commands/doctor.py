@@ -880,13 +880,14 @@ def run_doctor(
                 ),
             )
         elif newer:
+            examples = ", ".join(newer[:3]).encode("utf-8", "backslashreplace").decode("utf-8")
             _record(
                 "home_boundary",
                 "warn",
                 "~/.tpk/ boundary    legacy home written after migration",
                 detail=(
                     f"Something wrote to {_paths.legacy_home()} after the migration on "
-                    f"{when} (for example {', '.join(newer[:3])}). Run "
+                    f"{when} (for example {examples}). Run "
                     "`tokenpak home migrate` to see what is new, then "
                     "`tokenpak home migrate --apply`."
                 ),

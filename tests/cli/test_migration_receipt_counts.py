@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import io
 import json
 import os
+from contextlib import redirect_stdout
 from decimal import localcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ import pytest
 from tests.cli.test_home_migrate import _boundary_row, _doctor_row, _old_receipt, _split_fixture
 from tests.cli.test_home_migrate import homes as homes
 from tokenpak import _paths
+from tokenpak.cli.commands.doctor import run_doctor
 from tokenpak.core import config_loader
 
 
@@ -359,6 +362,32 @@ def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_json
             assert "config.yaml" in boundary["detail"]
 
 
+def test_doctor_verbose_displays_legacy_filenames(homes, monkeypatch):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    _paths.migration_receipt_path().write_text('{"summary": {}, "epoch": 0}', encoding="utf-8")
+    valid_name = "caf\u00e9.db"
+    if os.name == "posix":
+        (legacy / valid_name).touch()
+        with open(os.fsencode(legacy) + b"/odd\xff.db", "wb"):
+            pass
+    else:
+        # Windows cannot create a filename from an undecodable POSIX byte.
+        monkeypatch.setattr(
+            _paths, "legacy_written_since_migration", lambda: [valid_name, "odd\udcff.db"]
+        )
+
+    with io.BytesIO() as raw:
+        with io.TextIOWrapper(raw, encoding="utf-8", write_through=True) as out:
+            with redirect_stdout(out):
+                run_doctor(verbose=True)
+            rendered = raw.getvalue().decode("utf-8")
+
+    assert "legacy home written after migration" in rendered
+    assert valid_name in rendered
+    assert r"odd\udcff.db" in rendered
+
+
 @pytest.mark.parametrize("state", ["complete", "legacy-written", "incomplete"])
 @pytest.mark.parametrize(
     ("date_fields", "expected"),
@@ -378,6 +407,7 @@ def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_json
                 ("whitespace", " \t"),
                 ("numeric-text", "0"),
                 ("other-text", "legacy display date"),
+                ("lone-surrogate", "\ud800"),
                 ("zero", 0),
                 ("negative", -1),
                 ("fractional", 0.5),
