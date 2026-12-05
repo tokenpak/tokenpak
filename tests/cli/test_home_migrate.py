@@ -66,6 +66,137 @@ def make_db(path: Path, ddl: str, rows: list[tuple[str, tuple]] = ()):
     conn.close()
 
 
+@pytest.mark.parametrize("kind", ["jsonl", "sqlite", "side"])
+def test_same_second_applies_preserve_archives(homes, monkeypatch, kind):
+    legacy, canonical = homes
+    canonical.mkdir()
+    fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
+    monkeypatch.setattr(home_migrate.time, "gmtime", lambda *_: fixed)
+    ddl = "CREATE TABLE example (id INTEGER PRIMARY KEY, body TEXT)"
+    insert = "INSERT INTO example VALUES (?, ?)"
+    if kind == "sqlite":
+        rel = "telemetry.db"
+        source = legacy / rel
+        active = canonical / rel
+        make_db(source, ddl, [(insert, (1, "legacy"))])
+        make_db(active, ddl, [(insert, (2, "canonical"))])
+    elif kind == "side":
+        rel = "fleet.yaml.legacy"
+        source = legacy / "fleet.yaml"
+        active = canonical / rel
+        (canonical / source.name).write_bytes(b"mine: canonical\n")
+        source.write_bytes(b"mine: first\n")
+        active.write_bytes(b"mine: earlier side copy\n")
+    else:
+        rel = "requests.jsonl"
+        source = legacy / rel
+        active = canonical / rel
+        source.write_bytes(b'{"id":1}\n')
+        active.write_bytes(b'{"id":2}\n')
+
+    expected_code = EXIT_FAILURE if kind == "side" else 0
+    assert run(apply=True) == expected_code
+    [first] = list(canonical.glob(f"backups/home-migrate-*/{rel}"))
+    first_bytes = first.read_bytes()
+    if kind == "sqlite":
+        with sqlite3.connect(source) as conn:
+            conn.execute(insert, (3, "second"))
+        with sqlite3.connect(active) as conn:
+            expected_rows = conn.execute("SELECT * FROM example ORDER BY id").fetchall()
+    else:
+        source.write_bytes(b"mine: second\n" if kind == "side" else b'{"id":3}\n')
+    before_second = active.read_bytes()
+    assert run(apply=True) == expected_code
+    assert first.read_bytes() == first_bytes
+    [second] = set(canonical.glob(f"backups/home-migrate-*/{rel}")) - {first}
+    if kind == "sqlite":
+        with sqlite3.connect(second) as conn:
+            assert conn.execute("SELECT * FROM example ORDER BY id").fetchall() == expected_rows
+    else:
+        assert second.read_bytes() == before_second
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux special files")
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "requests.jsonl",
+        "license.json",
+        "config.yaml",
+        "telemetry.db",
+        "companion/z.txt",
+        "fleet.yaml.legacy",
+        "telemetry.db.legacy",
+        "companion/.z.txt.migrate-tmp",
+        ".home-migrated.json.tmp",
+    ],
+)
+@pytest.mark.parametrize("kind", ["fifo", "fifo-link", "socket"])
+def test_apply_rejects_special_destination_before_mutation(homes, tmp_path, rel, kind):
+    import socket
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    source = legacy / rel
+    destination = canonical / rel
+    destination.parent.mkdir(exist_ok=True)
+    source.parent.mkdir(exist_ok=True)
+    (legacy / "companion").mkdir(exist_ok=True)
+    (legacy / "companion" / "a.txt").write_bytes(b"must not be copied\n")
+    (canonical / "home-migrated.json").write_bytes(b"earlier receipt\n")
+    if rel == "telemetry.db.legacy":
+        make_db(legacy / "telemetry.db", "CREATE VIRTUAL TABLE sample USING fts5(body)")
+        make_db(canonical / "telemetry.db", "CREATE VIRTUAL TABLE sample USING fts5(body)")
+        with sqlite3.connect(legacy / "telemetry.db") as conn:
+            conn.execute("INSERT INTO sample VALUES ('legacy')")
+    elif rel == "telemetry.db":
+        make_db(source, "CREATE TABLE sample (body TEXT)")
+    elif rel == "fleet.yaml.legacy":
+        (legacy / "fleet.yaml").write_bytes(b"mine: legacy\n")
+        (canonical / "fleet.yaml").write_bytes(b"mine: canonical\n")
+    elif rel == "companion/.z.txt.migrate-tmp":
+        source.with_name("z.txt").write_bytes(b"legacy\n")
+    elif not rel.startswith("."):
+        source.write_bytes(b"legacy\n")
+
+    # Keep the socket address short on CI, where tmp_path can exceed sun_path.
+    special = tmp_path / "fifo" if kind == "fifo-link" else destination
+    with socket.socket(socket.AF_UNIX) as listener:
+        if kind == "socket":
+            previous = Path.cwd()
+            try:
+                os.chdir(destination.parent)
+                listener.bind(destination.name)
+            finally:
+                os.chdir(previous)
+        else:
+            os.mkfifo(special)
+            if kind == "fifo-link":
+                destination.symlink_to(special)
+        before = tree_hash(legacy), tree_hash(canonical), destination.lstat().st_mode
+        env = {key: value for key, value in os.environ.items() if not key.startswith("TOKENPAK_")}
+        env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path))
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import argparse, sys; "
+                "from tokenpak.cli.commands import home_migrate; "
+                "home_migrate.busy_reasons = lambda *a, **k: []; "
+                "sys.exit(home_migrate.run(argparse.Namespace(apply=True, as_json=True)))",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=5,
+        )
+        assert proc.returncode == EXIT_FAILURE, (proc.stdout, proc.stderr)
+        assert str(destination) in proc.stderr
+        assert "unsupported migration destination" in proc.stderr
+        assert (tree_hash(legacy), tree_hash(canonical), destination.lstat().st_mode) == before
+
+
 def count(path: Path, table: str) -> int:
     conn = sqlite3.connect(path)
     try:
