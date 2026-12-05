@@ -9,11 +9,13 @@ Aggregates compression events by model, tracking:
 
 from __future__ import annotations
 
-from collections import defaultdict
+import json
+from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, Optional
 
-from tokenpak.telemetry._proxy_stats import CompressionStats, default_log_path
+from tokenpak.telemetry._proxy_stats import default_log_path
 
 # Standard model pricing (USD per million tokens)
 # Canonical source: tokenpak/telemetry/data/pricing_catalog.json
@@ -146,38 +148,89 @@ class ModelStats:
         }
 
 
+def _read_model_events(path: Path, limit: int) -> deque[ModelStats]:
+    """Read the latest supported request records from the active log."""
+    events: deque[ModelStats] = deque(maxlen=max(0, limit))
+    if limit <= 0:
+        return events
+
+    try:
+        with path.open("rb") as log:
+            for line in log:
+                try:
+                    event = json.loads(line.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue
+
+                if not isinstance(event, dict) or "event" in event:
+                    continue
+                if not any(
+                    key in event
+                    for key in (
+                        "model",
+                        "status",
+                        "input_tokens",
+                        "output_tokens",
+                        "tokens_in",
+                        "tokens_out",
+                    )
+                ):
+                    continue
+                model = event.get("model", "unknown")
+                status = event.get("status", "ok")
+                if not isinstance(model, str) or not model.strip() or not isinstance(status, str):
+                    continue
+                if status != "ok":
+                    events.append(ModelStats(model, errors=1))
+                    continue
+
+                input_tokens = event.get("input_tokens", event.get("tokens_in", 0))
+                output_tokens = event.get("output_tokens", event.get("tokens_out", 0))
+                cache_read = event.get("cache_read_tokens", event.get("cache_read", 0))
+                # Demo rows record cached tokens rather than a separate hit count.
+                demo_hit = (
+                    event.get("is_demo") is True and type(cache_read) is int and cache_read > 0
+                )
+                cache_hits = event.get("cache_hits", int(demo_hit))
+                latency = event.get("latency_ms", 0)
+                counters = (input_tokens, output_tokens, cache_read, cache_hits, latency)
+                if any(type(value) is not int or value < 0 for value in counters):
+                    continue
+                events.append(
+                    ModelStats(
+                        model,
+                        requests=1,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                        cache_hits=cache_hits,
+                        cache_read_tokens=cache_read,
+                        total_latency_ms=latency,
+                    )
+                )
+    except OSError:
+        events.clear()
+    return events
+
+
 class ModelAnalyzer:
     """Aggregate compression events by model."""
 
-    def __init__(self, log_path: Optional[str] = None):
+    def __init__(self, log_path: Optional[str | Path] = None):
         self.log_path = log_path or default_log_path()
         self.stats_by_model: Dict[str, ModelStats] = {}
 
     def load_from_file(self, limit: int = 1000) -> Dict[str, ModelStats]:
-        """Load and aggregate events from the stats JSONL file."""
-        cs = CompressionStats(log_path=self.log_path)
-        events = cs.read_events(limit=limit)
-
-        self.stats_by_model = defaultdict(lambda: ModelStats(""))
-
-        for event in events:
-            model = event.get("model", "unknown")
-
-            if model not in self.stats_by_model:
-                self.stats_by_model[model] = ModelStats(model)
-
-            stats = self.stats_by_model[model]
-            status = event.get("status", "ok")
-
-            if status == "ok":
-                stats.requests += 1
-                stats.input_tokens += event.get("input_tokens", 0)
-                stats.output_tokens += event.get("output_tokens", 0)
-                stats.cache_hits += event.get("cache_hits", 0)
-                stats.cache_read_tokens += event.get("cache_read_tokens", 0)
-                stats.total_latency_ms += event.get("latency_ms", 0)
-            else:
-                stats.errors += 1
+        """Load and aggregate the latest requests from the active stats JSONL file."""
+        self.stats_by_model = {}
+        for event in _read_model_events(Path(self.log_path), limit):
+            stats = self.stats_by_model.setdefault(event.model_name, ModelStats(event.model_name))
+            stats.requests += event.requests
+            stats.input_tokens += event.input_tokens
+            stats.output_tokens += event.output_tokens
+            stats.cache_hits += event.cache_hits
+            stats.cache_read_tokens += event.cache_read_tokens
+            stats.total_latency_ms += event.total_latency_ms
+            stats.errors += event.errors
 
         return dict(self.stats_by_model)
 
