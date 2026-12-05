@@ -1477,6 +1477,111 @@ def test_dated_alias_of_a_skipped_row_is_not_priced_as_its_undated_neighbour(
         assert catalog.compute_cost("gpt-4o-20240513", 1000, 1000, 0).pricing_version == "unknown"
 
 
+@pytest.mark.parametrize("order", ["readable-row-first", "skipped-row-first"])
+@pytest.mark.parametrize(("field", "value"), _SKIPPING_RATES)
+def test_longest_prefix_tie_goes_to_the_earlier_row_as_on_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object, order: str
+) -> None:
+    readable = {"provider": "anthropic", "tier": 3, "input": 5, "output": 25}
+    skipped = _skipped_row(field, value, [])
+    if order == "readable-row-first":
+        models = {"claude-opus-4-5": readable, "claude-opus-4-1": skipped}
+    else:
+        models = {"claude-opus-4-1": skipped, "claude-opus-4-5": readable}
+    _registry_obj, catalogs = _collision_readers(tmp_path, monkeypatch, models)
+    for catalog in catalogs:
+        # Both ids are 15 characters long and start with "claude-opus", so the
+        # earlier row decides; a skipped row gives no price.
+        expected = catalog.models["claude-opus-4-5"] if order == "readable-row-first" else None
+        for request in ("claude-opus-4", "claude-opus-latest"):
+            assert catalog.get_model(request) is expected, request
+        assert catalog.get_model("claude-opus-4-5-20251101") is catalog.models["claude-opus-4-5"]
+
+
+@pytest.mark.parametrize("order", ["readable-row-first", "skipped-row-first"])
+@pytest.mark.parametrize(("field", "value"), _SKIPPING_RATES)
+def test_alias_keeps_its_price_when_a_skipped_row_has_it_as_its_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object, order: str
+) -> None:
+    readable = {**_GPT_4O, "aliases": ["gpt-4o-latest"]}
+    skipped = _skipped_row(field, value, [])
+    if order == "readable-row-first":
+        models = {"gpt-4o": readable, "gpt-4o-latest": skipped}
+    else:
+        models = {"gpt-4o-latest": skipped, "gpt-4o": readable}
+    _registry_obj, catalogs = _collision_readers(tmp_path, monkeypatch, models)
+    for catalog in catalogs:
+        for request in ("gpt-4o-latest", "gpt-4o-latest-20250101"):
+            assert catalog.get_model(request) is catalog.models["gpt-4o"], request
+        # A longer name matches ids only, and the skipped row's id is the longest.
+        assert catalog.get_model("gpt-4o-latest-preview") is None
+        assert catalog.get_model("gpt-4o-20240806") is catalog.models["gpt-4o"]
+
+
+@pytest.mark.parametrize(
+    ("aliases", "taken"),
+    [
+        (None, False),
+        (5, False),
+        (1.5, False),
+        (True, False),
+        ("gpt-5-latest", False),
+        ({"gpt-5-latest": 1}, False),
+        ({}, False),
+        ([], False),
+        ([None, 5, "", ["gpt-5-latest"], {"gpt-5-latest": 1}], False),
+        ([5, "gpt-5-latest"], True),
+    ],
+    ids=[
+        "null",
+        "int",
+        "float",
+        "bool",
+        "text",
+        "object",
+        "empty-object",
+        "empty-list",
+        "invalid-entries",
+        "mixed",
+    ],
+)
+def test_aliases_of_a_skipped_row_are_read_as_in_the_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, aliases: object, taken: bool
+) -> None:
+    models: dict[str, object] = {
+        "gpt-5": _GPT_5,
+        "openai-next": {
+            "provider": "openai",
+            "tier": 4,
+            "input": -1,
+            "output": 15,
+            "aliases": aliases,
+        },
+    }
+    registry, catalogs = _collision_readers(tmp_path, monkeypatch, models)
+    # The registry keeps the row as written and reads only its usable aliases.
+    assert registry.resolve("gpt-5-latest").model_id == ("openai-next" if taken else "gpt-5")
+    for catalog in catalogs:
+        expected = None if taken else catalog.models["gpt-5"]
+        for request in ("gpt-5-latest", "gpt-5-latest-20250101"):
+            assert catalog.get_model(request) is expected, request
+        assert catalog.aliases == ({} if taken else {"gpt-5-latest": "gpt-5"})
+        assert catalog.get_model("gpt-5-2025-08-07") is catalog.models["gpt-5"]
+
+
+def test_catalog_built_from_records_matches_their_ids_by_prefix() -> None:
+    from tokenpak.telemetry.pricing import ModelPricing, PricingCatalog
+
+    record = ModelPricing("gpt-4o", "openai", 2.5e-6, 1e-5, None, None)
+    catalog = PricingCatalog("v1", {"gpt-4o": record})
+    assert catalog.get_model("gpt-4o-2024-08-06") is record
+    # A record added to a loaded catalog is matched too, after the file's rows.
+    loaded = PricingCatalog.from_dict({"models": {"gpt-3.5-turbo": _TURBO}})
+    loaded.models["gpt-4o"] = record
+    assert loaded.get_model("gpt-4o-audio-preview") is record
+    assert loaded.get_model("gpt-3.5-turbo-0125") is loaded.models["gpt-3.5-turbo"]
+
+
 def _collision_pricing_module(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
 ) -> None:
@@ -1533,6 +1638,54 @@ def test_pricing_callers_give_no_price_to_names_that_only_a_skipped_row_holds(
         assert compute_baseline_cost(request, 1_000_000) == 0.0, request
         provenance = _catalog_provenance(_seed_turns("gpt-4o", request), as_of)
         assert provenance.freshness == PriceFreshness.UNKNOWN, request
+
+
+def _backfill_baseline_costs(
+    tmp_path: Path, requests: list[str]
+) -> tuple[dict[str, int], dict[str, float]]:
+    """Backfill one trace of 1M input tokens per request through ``TelemetryDB``."""
+    from tokenpak.telemetry.storage import TelemetryDB
+
+    db = TelemetryDB(tmp_path / "backfill.db")
+    conn = db._conn
+    for index, model in enumerate(requests):
+        trace = f"trace-{index}"
+        conn.execute("INSERT INTO tp_costs (trace_id, cost_total) VALUES (?, 0.0)", (trace,))
+        conn.execute("INSERT INTO tp_events (trace_id, model) VALUES (?, ?)", (trace, model))
+        conn.execute("INSERT INTO tp_usage (trace_id, input_billed) VALUES (?, 1000000)", (trace,))
+    conn.commit()
+    counts = db.backfill_baseline_costs()
+    costs = {
+        model: conn.execute(
+            "SELECT baseline_cost FROM tp_costs WHERE trace_id = ?", (f"trace-{index}",)
+        ).fetchone()[0]
+        for index, model in enumerate(requests)
+    }
+    return counts, costs
+
+
+@pytest.mark.parametrize(("field", "value"), _NAMED_SKIPPING_RATES)
+def test_baseline_backfill_keeps_valid_prices_beside_a_skipped_row_that_claims_their_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    _collision_pricing_module(tmp_path, monkeypatch, field, value)
+    requests = [*_GPT_4O_REQUESTS, *_GPT_5_REQUESTS]
+    counts, costs = _backfill_baseline_costs(tmp_path, requests)
+    assert counts == {"eligible": len(requests), "updated": len(requests), "skipped": 0}
+    assert costs == pytest.approx(
+        {**dict.fromkeys(_GPT_4O_REQUESTS, 2.5), **dict.fromkeys(_GPT_5_REQUESTS, 1.25)}
+    )
+
+
+@pytest.mark.parametrize(("field", "value"), _NAMED_SKIPPING_RATES)
+def test_baseline_backfill_skips_names_that_only_a_skipped_row_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    _collision_pricing_module(tmp_path, monkeypatch, field, value)
+    requests = ["chatgpt-4o-latest", "chatgpt-4o-alias", "openai-next", "next-only-20250101"]
+    counts, costs = _backfill_baseline_costs(tmp_path, requests)
+    assert counts == {"eligible": 4, "updated": 0, "skipped": 4}
+    assert costs == dict.fromkeys(requests, 0.0)
 
 
 def _collision_pricing_endpoint_models(
