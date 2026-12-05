@@ -284,7 +284,7 @@ def _route_state() -> tuple[str, str | None]:
 def _update_state() -> tuple[str, str | None]:
     """Resolve "is an update available?" from the CACHED L1 check only.
 
-    Reuses the L1 update-check cache (``_cli_core._read_update_cache``) — it does
+    Reuses the L1 update-check cache (``_update_cache._read_update_cache``) — it does
     NOT issue a fresh blocking network probe (truth-over-polish + zero added
     latency in doctor). Returns ``(state, latest)`` where ``state`` is:
 
@@ -307,11 +307,11 @@ def _update_state() -> tuple[str, str | None]:
     except Exception:
         pass
     try:
-        from tokenpak import _cli_core
+        from tokenpak import _update_cache
 
-        if _cli_core._update_nudge_opted_out():
+        if _update_cache._update_nudge_opted_out():
             return ("unknown", None)
-        _checked_at, cached_latest = _cli_core._read_update_cache()
+        _checked_at, cached_latest = _update_cache._read_update_cache()
         if not cached_latest:
             # No cached value (never run a launcher, or last check failed).
             return ("unknown", None)
