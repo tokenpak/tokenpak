@@ -44,6 +44,7 @@ def test_pre_commit_uses_shared_runner():
                 "name": f"ruff {name}",
                 "language": "system",
                 "entry": f"{COMMAND} {command}",
+                "require_serial": True,
                 "types_or": ["python", "pyi"],
             },
         )
@@ -93,6 +94,10 @@ def test_runner_passes_dev_pin_to_ruff(tmp_path, monkeypatch, args, uvx):
         ]
         assert len(checks) == (1 if args else 2)
         assert all(command[:4] == [install[0], "-I", "-m", "ruff"] for command in checks)
+    if args:
+        command, filename = args
+        flags = ["--fix", "--exit-non-zero-on-fix"] if command == "check" else []
+        assert calls[-1][4:] == [command, "--force-exclude", *flags, "--", filename]
 
 
 def test_project_has_exact_dev_pin():
