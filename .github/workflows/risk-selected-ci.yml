@@ -620,15 +620,21 @@ jobs:
       - name: Verify committed build matches a fresh build
         if: ${{ matrix.package-directory == 'sdk' }}
         run: |
-          changes="$(git status --porcelain --ignored --untracked-files=all -- dist)"
+          # The whole repository, so build output that tsconfig sends outside dist
+          # is compared too; only the installed dependencies are left out.
+          changes="$(git status --porcelain --ignored --untracked-files=all -- ':(top)' ':(top,exclude)sdk/node_modules')"
           entries="$(git ls-files --stage --full-name -- dist)"
-          not_files="$(printf '%s\n' "$entries" | awk 'NF && $1 != "100644" && $1 != "100755"')"
+          # git status does not look inside a gitlink, so dist must hold plain files.
+          not_files="$(printf '%s\n' "$entries" | awk '$1 != "100644"')"
+          if [ -z "$entries" ]; then
+            not_files="(sdk/dist has no committed files)"
+          fi
           if [ -n "$changes" ]; then
-            echo "Files in sdk/dist that differ from a fresh build:"
+            echo "Files that differ from a fresh build:"
             printf '%s\n' "$changes"
           fi
           if [ -n "$not_files" ]; then
-            echo "Entries in sdk/dist that git does not track as regular files:"
+            echo "Committed entries in sdk/dist that are not plain files (mode 100644):"
             printf '%s\n' "$not_files"
           fi
           if [ -n "$changes$not_files" ]; then
