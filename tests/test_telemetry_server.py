@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import json
 import time
+from collections import UserDict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -772,6 +774,122 @@ def test_ingest_serving_app_preserves_normal_responses(capsule_client):
     )
     assert response.status_code == 422
     assert response.json() == {"detail": [detail]}
+
+
+@pytest.fixture(params=["capsule", "telemetry/ingest"])
+def post_telemetry_validation_error(request, capsule_client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from fastapi import routing
+
+    path = f"/v1/{request.param}"
+    body = {"budget_tokens": 100} if request.param == "capsule" else {"events": [{}]}
+
+    def post(details):
+        reject_request = AsyncMock(side_effect=RequestValidationError(details))
+        monkeypatch.setattr(routing, "solve_dependencies", reject_request)
+        response = capsule_client.post(path, json=body)
+        reject_request.assert_awaited_once()
+        assert reject_request.await_args.kwargs["request"].url.path == path
+        return response
+
+    return post
+
+
+class _NonMappingWithItems:
+    def items(self):
+        return {"msg": "Synthetic error"}.items()
+
+
+class _UnprojectableMapping(UserDict):
+    def items(self):
+        raise RuntimeError("Synthetic projection failure")
+
+
+class _HashableValidationRecord(dict):
+    __hash__ = object.__hash__
+
+
+class _TextWithValidationRecords(str):
+    def __iter__(self):
+        yield {"msg": "Synthetic error"}
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        pytest.param(None, id="null"),
+        pytest.param([], id="list"),
+        pytest.param((), id="tuple"),
+        pytest.param("text", id="text"),
+        pytest.param(0, id="integer"),
+        pytest.param(False, id="boolean"),
+        pytest.param(0.5, id="float"),
+        pytest.param(object(), id="opaque"),
+        pytest.param(b"valid", id="bytes"),
+        pytest.param(b"\xff", id="invalid-utf8"),
+        pytest.param(1j, id="complex"),
+        pytest.param({0}, id="set"),
+        pytest.param(frozenset({0}), id="frozenset"),
+        pytest.param(range(1), id="range"),
+        pytest.param(date(2026, 1, 1), id="date"),
+        pytest.param(Decimal("0.5"), id="decimal"),
+        pytest.param(SimpleNamespace(value=0), id="object-with-attributes"),
+        pytest.param(_NonMappingWithItems(), id="non-mapping-with-items"),
+        pytest.param(_UnprojectableMapping(msg="Synthetic error"), id="unprojectable-mapping"),
+    ],
+)
+def test_telemetry_validation_retry_rejects_unusable_records(
+    post_telemetry_validation_error, record
+):
+    response = post_telemetry_validation_error([{"input": float("nan")}, record])
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {
+        "detail": [{"loc": ["body"], "type": "value_error", "msg": "Invalid request body"}]
+    }
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        pytest.param("\ud800", id="text"),
+        pytest.param(b"\xff", id="bytes"),
+        pytest.param(_TextWithValidationRecords("\ud800"), id="text-with-records"),
+        pytest.param({"input": float("nan")}, id="mapping"),
+        pytest.param(float("inf"), id="scalar"),
+        pytest.param({_HashableValidationRecord(input=float("nan"))}, id="unordered"),
+    ],
+)
+def test_telemetry_validation_retry_rejects_unusable_containers(
+    post_telemetry_validation_error, details
+):
+    response = post_telemetry_validation_error(details)
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {
+        "detail": [{"loc": ["body"], "type": "value_error", "msg": "Invalid request body"}]
+    }
+
+
+@pytest.mark.parametrize(
+    ("details", "expected"),
+    [
+        ([], []),
+        ("renderable text", "renderable text"),
+        ([{"input": 0}, None], [{"input": 0}, None]),
+        ([{"input": float("nan"), "msg": "Invalid input"}], [{"msg": "Invalid input"}]),
+        ((UserDict(input=float("inf"), msg="Invalid input"),), [{"msg": "Invalid input"}]),
+    ],
+    ids=["empty", "renderable-text", "renderable-mixed", "list-retry", "tuple-mapping-retry"],
+)
+def test_telemetry_validation_retry_preserves_renderable_detail(
+    post_telemetry_validation_error, details, expected
+):
+    response = post_telemetry_validation_error(details)
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {"detail": expected}
 
 
 class TestCapsuleEndpoint:
