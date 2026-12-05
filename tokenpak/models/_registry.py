@@ -26,6 +26,8 @@ _SEED_CATALOG_PATH = Path(__file__).parent / "data" / "seed_catalog.json"
 
 # Strip trailing date suffixes like -20261015 or -20241022
 _DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
+# A savings quote can use either snapshot date format, with consistent separators.
+_SNAPSHOT_SUFFIX_RE = re.compile(r"-([0-9]{4})(-?)([0-9]{2})\2([0-9]{2})\Z")
 
 # Long-context tier marker, e.g. "claude-fable-5[1m]" — the provider's
 # 1M-input-token tier of the base model.
@@ -65,6 +67,19 @@ def _is_catalog_rate(value: object) -> bool:
 
 def _utc_today() -> date:
     return datetime.now(timezone.utc).date()
+
+
+def _snapshot_base(model: str) -> str:
+    """Strip a valid calendar snapshot suffix from a model identifier."""
+    match = _SNAPSHOT_SUFFIX_RE.search(model)
+    if match is None:
+        return model
+    year, _separator, month, day = match.groups()
+    try:
+        date(int(year), int(month), int(day))
+    except ValueError:
+        return model
+    return model[: match.start()]
 
 
 def _is_lower_rate(candidate: float, current: float) -> bool:
@@ -262,6 +277,9 @@ class ModelRegistry:
         A match in steps 1-4 on a catalog row that could not be read goes on
         to step 5, so the model is never resolved to a neighbouring row.
         """
+        return self._resolve(model, require_source_match=False)
+
+    def _resolve(self, model: str, *, require_source_match: bool) -> ModelInfo:
         self._ensure_loaded()
 
         if not model:
@@ -278,7 +296,9 @@ class ModelRegistry:
                 return self._models[canonical]
 
             # 3. Strip date suffix
-            stripped = _DATE_SUFFIX_RE.sub("", model)
+            stripped = (
+                _snapshot_base(model) if require_source_match else _DATE_SUFFIX_RE.sub("", model)
+            )
             if stripped != model and model not in self._skipped:
                 if stripped in self._models:
                     return self._models[stripped]
@@ -296,7 +316,9 @@ class ModelRegistry:
             # A longer match on a row that could not be read wins over them.
             if any(model.startswith(mid) and len(mid) > best_len for mid in self._skipped):
                 best_match = None
-            if best_match is not None:
+            if best_match is not None and (
+                not require_source_match or model[best_len:] == _LONG_CONTEXT_SUFFIX
+            ):
                 return best_match
 
         # 5. Family pattern match (no lock needed — families are immutable)
@@ -460,9 +482,10 @@ class ModelRegistry:
         """Find a cheaper model in the same provider, return (model_id, savings_fraction).
 
         Uses tier ordering: frontier→premium→mid→budget.
-        Returns None if no cheaper alternative is known.
+        Uses source rates from exact rows, aliases, or supported variants.
+        Returns None if the source rates or a cheaper alternative are unavailable.
         """
-        info = self.resolve(model)
+        info = self._resolve(model, require_source_match=True)
         source_tier = info._ranking_tier()
         if (
             source_tier is None
