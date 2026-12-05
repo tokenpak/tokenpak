@@ -12,6 +12,7 @@ import stat
 import sys
 import time
 from codecs import BOM_UTF8
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -708,6 +709,31 @@ def test_doctor_split_then_migrated_info_then_newer_legacy_warning(homes, capsys
     row = _boundary(capsys)
     assert row["status"] == "warn" and "after migration" in row["message"]
     assert "tokenpak home migrate" in row.get("detail", "")
+
+
+@pytest.mark.parametrize(("later_ns", "expected"), [(0, "pass"), (100, "warn")])
+def test_doctor_compares_new_receipt_to_same_and_later_filesystem_ticks(
+    homes, capsys, monkeypatch, later_ns, expected
+):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    tick = 1_700_000_000_000_000_100
+    monkeypatch.setattr(home_migrate.time, "time", lambda: tick / 1_000_000_000)
+    monkeypatch.setattr(home_migrate.time, "time_ns", lambda: tick)
+    assert run(apply=True) == 0
+
+    config = legacy / "config.yaml"
+    config.write_text("a: 1\nb: 2\n", encoding="utf-8")
+    mtime_ns = tick + later_ns
+    os.utime(config, ns=(mtime_ns, mtime_ns))
+    assert config.stat().st_mtime_ns == mtime_ns
+    row = _boundary_row(capsys)
+    assert row["status"] == expected, row
+    assert (_doctor_row(capsys, "home_config") is not None) == (expected == "warn")
+    receipt = _paths.read_migration_receipt(preserve_decimal_text=True)
+    assert Decimal(receipt["epoch"]) == Decimal("1700000000.000000100")
 
 
 def _config_fixture(legacy, canonical, legacy_text, canonical_text):
