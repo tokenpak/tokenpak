@@ -30,6 +30,7 @@ Rules, in one place:
 
 from __future__ import annotations
 
+import errno
 import filecmp
 import hashlib
 import json
@@ -130,11 +131,21 @@ def _private_mode(path: Path) -> int:
         return 0o600
 
 
-def _mkdirs(path: Path, stop: Path) -> None:
+def _write_stat(path: Path) -> Optional[os.stat_result]:
+    """Inspect a destination without treating a broken link as a vacant name."""
+    try:
+        return path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        if os.path.lexists(path):
+            raise FileNotFoundError(errno.ENOENT, "destination is a dangling link", path)
+        return None
+
+
+def _mkdirs(path: Path) -> None:
     """Create *path* and any missing parents with mode 0700."""
     todo: list[Path] = []
     cur = path
-    while not cur.exists():
+    while _write_stat(cur) is None:
         todo.append(cur)
         cur = cur.parent
     for d in reversed(todo):
@@ -197,11 +208,12 @@ def _sizes(src: Path) -> tuple[int, int]:
 
 def _backup(dest: Path, ctx: _Ctx) -> None:
     """Back up *dest* (once) before it is modified. Apply mode only."""
-    if not ctx.apply or dest in ctx.backed_up or not dest.exists():
+    if not ctx.apply or dest in ctx.backed_up or _write_stat(dest) is None:
         return
     rel = dest.relative_to(ctx.canonical)
     target = ctx.backup_root / rel
-    _mkdirs(target.parent, ctx.canonical)
+    _mkdirs(target.parent)
+    _write_stat(target)
     if _is_sqlite(dest):
         src = sqlite3.connect(str(dest), timeout=1.0)
         try:
@@ -432,7 +444,7 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
         return Item(rel, CONFLICT, f"legacy database is unreadable ({error})")
     if not dest.exists():
         if ctx.apply:
-            _mkdirs(dest.parent, ctx.canonical)
+            _mkdirs(dest.parent)
             tmp = dest.with_name(f".{dest.name}.migrate-tmp")
             reader = sqlite3.connect(str(snap))
             try:
@@ -504,7 +516,7 @@ def _json_equal(a: Path, b: Path) -> bool:
 def _copy_file(src: Path, dest: Path, ctx: _Ctx, *, force_private: bool = False) -> None:
     if not ctx.apply:
         return
-    _mkdirs(dest.parent, ctx.canonical)
+    _mkdirs(dest.parent)
     tmp = dest.with_name(f".{dest.name}.migrate-tmp")
     shutil.copyfile(src, tmp)
     os.chmod(tmp, 0o600 if force_private else _private_mode(src))
@@ -916,7 +928,7 @@ def _process_link(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
             return Item(rel, SKIP_IDENTICAL, f"same link -> {target}")
         return Item(rel, CONFLICT, "canonical already has a different entry here; link not created")
     if ctx.apply:
-        _mkdirs(dest.parent, ctx.canonical)
+        _mkdirs(dest.parent)
         os.symlink(target, dest)
     return Item(rel, LINK, f"-> {target}{note}")
 
@@ -1001,14 +1013,23 @@ def _locked_targets(canonical: Path) -> list[str]:
     found: list[str] = []
     for name in sorted(_paths.product_state_names()):
         top = canonical / name
-        files = [top] if top.is_file() else list(top.rglob("*")) if top.is_dir() else []
+        mode = _probe_mode(top)
+        files = top.rglob("*") if stat.S_ISDIR(mode) else (top,)
         for path in files:
-            if path.is_file() and _is_sqlite(path):
+            if stat.S_ISREG(mode if path == top else _probe_mode(path)) and _is_sqlite(path):
                 try:
                     _check_unlocked(path)
                 except _Busy:
                     found.append(str(path.relative_to(canonical)))
     return found
+
+
+def _probe_mode(path: Path) -> int:
+    """Keep missing and dangling paths out of the lock probe, while surfacing access errors."""
+    try:
+        return path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
 
 
 # --------------------------------------------------------------------------
@@ -1037,7 +1058,13 @@ def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Op
         ctx = _Ctx(legacy, canonical, apply, Path(scratch), stamp)
         for entry in sorted(legacy.iterdir(), key=lambda p: p.name):
             if entry.name in state:
-                _process(entry, canonical / entry.name, entry.name, ctx)
+                try:
+                    _process(entry, canonical / entry.name, entry.name, ctx)
+                except OSError as error:
+                    if not apply:
+                        raise
+                    ctx.items.append(Item(entry.name, CONFLICT, f"migration stopped: {error}"))
+                    break
             elif entry.name.endswith(_LEGACY_SUFFIX) or _is_sidecar(entry.name, state):
                 continue
             else:
@@ -1133,6 +1160,7 @@ def run(args: Any) -> int:
         return EXIT_OK
 
     notes: list[str] = []
+    probe_error = None
     blocked_root = _is_dangling(canonical)
     if blocked_root:
         items = [Item(".", CONFLICT, "canonical home is a dangling link or junction")]
@@ -1140,6 +1168,9 @@ def run(args: Any) -> int:
     elif apply:
         try:
             reasons = busy_reasons(legacy, canonical)
+        except PermissionError as error:
+            probe_error = error
+            reasons = []
         except Exception as error:  # a failed probe must not read as "idle"
             reasons = [f"the idle check could not complete ({error})"]
         if reasons:
@@ -1175,7 +1206,10 @@ def run(args: Any) -> int:
         except Exception:
             notes = []
 
-    if not blocked_root:
+    if probe_error is not None:
+        items = [Item(".", CONFLICT, f"the idle check could not complete: {probe_error}")]
+        backup_dir = None
+    elif not blocked_root:
         try:
             items, backup_dir = build(legacy, canonical, apply=apply)
         except _Busy as error:
