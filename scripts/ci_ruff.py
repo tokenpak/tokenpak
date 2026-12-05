@@ -12,7 +12,10 @@ from pathlib import Path
 try:
     import tomllib
 except ModuleNotFoundError:
-    import tomli as tomllib
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKS = (
@@ -33,8 +36,15 @@ def run_checks(command, checks):
 
 
 def ruff_pin(project_file):
-    with project_file.open("rb") as source:
-        dev = tomllib.load(source)["project"]["optional-dependencies"]["dev"]
+    try:
+        with project_file.open("rb") as source:
+            dev = tomllib.load(source)["project"]["optional-dependencies"]["dev"]
+    except (OSError, ValueError, KeyError, TypeError):
+        sys.exit(
+            "Expected a readable pyproject.toml with a dev extra containing one exact Ruff pin."
+        )
+    if not isinstance(dev, list) or not all(isinstance(item, str) for item in dev):
+        sys.exit("Expected a list of dependency strings in the pyproject.toml dev extra.")
     requirements = [
         requirement for requirement in dev if re.match(r"(?i)^ruff\b(?![-.])", requirement.strip())
     ]
@@ -50,6 +60,27 @@ def main():
     args = parser.parse_args()
     if args.hook and not args.files:
         parser.error("a hook requires at least one file")
+    try:
+        for filename in args.files:
+            filename.encode("utf-8")
+    except UnicodeEncodeError:
+        parser.error("files must contain UTF-8 encodable paths")
+
+    # A standalone Python 3.10 interpreter need not have the project's deps.
+    # Bootstrap the TOML reader outside that interpreter, then retry unchanged.
+    if tomllib is None:
+        with tempfile.TemporaryDirectory(prefix="tokenpak-tomli-") as directory:
+            subprocess.run([sys.executable, "-m", "venv", directory], check=True, cwd=ROOT)
+            bin_dir = Path(directory) / ("Scripts" if os.name == "nt" else "bin")
+            python = bin_dir / ("python.exe" if os.name == "nt" else "python")
+            subprocess.run(
+                [str(python), "-m", "pip", "install", "--disable-pip-version-check", "tomli"],
+                check=True,
+                cwd=ROOT,
+            )
+            return subprocess.run(
+                [str(python), "-I", str(Path(__file__).resolve()), *sys.argv[1:]], cwd=ROOT
+            ).returncode
 
     checks = CHECKS
     if args.hook == "check":
