@@ -6,15 +6,17 @@
 repos:
 
   # ── Python linting & formatting (Ruff) ────────────────────────────────────
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.4.4
+  - repo: local
     hooks:
       - id: ruff
         name: ruff lint
-        args: [--fix, --exit-non-zero-on-fix]
+        language: system
+        entry: python scripts/ci_ruff.py check
         types_or: [python, pyi]
       - id: ruff-format
         name: ruff format
+        language: system
+        entry: python scripts/ci_ruff.py format
         types_or: [python, pyi]
 
   # ── General file hygiene ────────────────────────────────────────────────
