@@ -14,12 +14,15 @@ Covers all acceptance criteria:
 from __future__ import annotations
 
 import argparse
+import csv
 import os
+import signal
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -74,6 +77,144 @@ def _post_json(url: str, payload: dict, timeout: float = 5.0) -> dict:
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
+
+
+def _process_table() -> dict[int, tuple[int, str]]:
+    """Map live PIDs to (parent PID on Windows, group ID on POSIX) and start time."""
+    if os.name == "nt":
+        result = subprocess.check_output(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; "
+                "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | "
+                "Select-Object ProcessId,ParentProcessId,"
+                "@{Name='Started';Expression={$_.CreationDate.Ticks}} | "
+                "ConvertTo-Csv -NoTypeInformation",
+            ],
+            text=True,
+            timeout=5,
+        )
+        return {
+            int(row["ProcessId"]): (int(row["ParentProcessId"]), row["Started"])
+            for row in csv.DictReader(result.splitlines())
+        }
+
+    if sys.platform.startswith("linux"):
+        processes = {}
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                stat = (entry / "stat").read_bytes()
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            # comm can contain spaces and parentheses. The state follows the last ')'.
+            fields = stat.rsplit(b")", 1)[1].split()
+            if fields[0] not in (b"Z", b"X"):
+                processes[int(entry.name)] = (int(fields[2]), fields[19].decode("ascii"))
+        return processes
+
+    result = subprocess.check_output(
+        ["ps", "-axo", "pid=,pgid=,stat=,lstart="], text=True, timeout=5
+    )
+    processes = {}
+    for line in result.splitlines():
+        pid, group, status, started = line.split(maxsplit=3)
+        if not status.startswith("Z"):
+            processes[int(pid)] = (int(group), started)
+    return processes
+
+
+def _remember_tree(proc, tracked, processes=None):
+    if processes is None:
+        processes = _process_table()
+    if os.name != "nt":
+        tracked.update(
+            (pid, started) for pid, (group, started) in processes.items() if group == proc.pid
+        )
+        return
+
+    if proc.poll() is None and proc.pid in processes:
+        tracked[proc.pid] = processes[proc.pid][1]
+    # Walk descendants of the supervisor and previously recorded members. A
+    # parent PID alone is insufficient once Windows has reused it.
+    previous_size = -1
+    while previous_size != len(tracked):
+        previous_size = len(tracked)
+        for pid, (parent, started) in processes.items():
+            parent_started = tracked.get(parent)
+            if (
+                pid not in tracked
+                and parent_started
+                and int(started) >= int(parent_started)
+                and (parent not in processes or processes[parent][1] == parent_started)
+            ):
+                tracked[pid] = started
+
+
+def _live_pids(proc, tracked):
+    processes = _process_table()
+    if os.name != "nt":
+        _remember_tree(proc, tracked, processes)
+    alive = {
+        pid for pid, started in tracked.items() if pid in processes and processes[pid][1] == started
+    }
+    if proc.poll() is None:
+        alive.add(proc.pid)
+    return sorted(alive)
+
+
+def _wait_for_tree(proc, tracked, deadline):
+    while True:
+        alive = _live_pids(proc, tracked)
+        if not alive or time.monotonic() >= deadline:
+            return alive
+        time.sleep(0.1)
+
+
+def _signal_group(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _taskkill(pids, *, tree=False):
+    command = ["taskkill.exe", "/F"]
+    if tree:
+        command.append("/T")
+    for pid in pids:
+        command.extend(("/PID", str(pid)))
+    try:
+        subprocess.run(
+            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False
+        )
+    except subprocess.TimeoutExpired:
+        # Liveness checks handle a partial kill or a process that already exited.
+        pass
+
+
+def _stop_tree(proc, tracked):
+    deadline = time.monotonic() + 15
+    if os.name == "nt":
+        if proc.poll() is None:
+            _taskkill([proc.pid], tree=True)
+            if proc.poll() is None:
+                proc.kill()
+        # The supervisor may already be gone, or taskkill may have missed a child.
+        _remember_tree(proc, tracked)
+        alive = _live_pids(proc, tracked)
+        if alive:
+            _taskkill(alive)
+    elif _live_pids(proc, tracked):
+        _signal_group(proc, signal.SIGTERM)
+        if _wait_for_tree(proc, tracked, time.monotonic() + 5):
+            _signal_group(proc, signal.SIGKILL)
+    alive = _wait_for_tree(proc, tracked, deadline)
+    assert not alive, f"Server tree still has live PIDs: {alive}"
 
 
 # ---------------------------------------------------------------------------
@@ -202,9 +343,14 @@ class TestWorkerLifecycle:
     """
 
     @pytest.fixture
-    def serve_proc(self, tmp_path):
+    def serve_proc(self):
         """Start `tokenpak serve --workers 2` as a subprocess, yield it, then terminate."""
         port = free_port()
+        group_options = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+            if os.name == "nt"
+            else {"start_new_session": True}
+        )
         proc = subprocess.Popen(
             [
                 sys.executable,
@@ -216,29 +362,39 @@ class TestWorkerLifecycle:
                 "--workers",
                 "2",
             ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **group_options,
         )
-        up = _wait_up(port)
-        yield proc, port
-        proc.terminate()
+        tracked = {}
         try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            _wait_up(port)
+            _remember_tree(proc, tracked)
+            yield proc, port, tracked
+        finally:
+            try:
+                _remember_tree(proc, tracked)
+            finally:
+                _stop_tree(proc, tracked)
 
     @pytest.mark.integration
     def test_server_starts_and_responds(self, serve_proc):
         """AC1 + AC3: Server starts with --workers 2 and responds to /health."""
-        proc, port = serve_proc
+        proc, port, _ = serve_proc
         assert proc.poll() is None, "Server process should still be running"
         data = _get(f"http://127.0.0.1:{port}/health")
         assert data.get("status") == "ok"
 
     @pytest.mark.integration
     def test_graceful_shutdown(self, serve_proc):
-        """AC4: SIGTERM causes all workers to exit cleanly (returncode 0 or -15)."""
-        proc, port = serve_proc
+        """AC4: The server and its workers exit, gracefully on POSIX."""
+        proc, _, tracked = serve_proc
+        _remember_tree(proc, tracked)
+        if os.name == "nt":
+            _stop_tree(proc, tracked)
+            return
+
+        deadline = time.monotonic() + 15
         proc.terminate()
         try:
             rc = proc.wait(timeout=15)
@@ -246,11 +402,13 @@ class TestWorkerLifecycle:
             assert rc in (0, -15), f"Unexpected return code: {rc}"
         except subprocess.TimeoutExpired:
             pytest.fail("Server did not shut down within 15 seconds after SIGTERM")
+        alive = _wait_for_tree(proc, tracked, deadline)
+        assert not alive, f"Server tree still has live PIDs after SIGTERM: {alive}"
 
     @pytest.mark.integration
     def test_ingest_works_under_workers(self, serve_proc):
         """AC1 + AC5: POST /ingest succeeds with multi-worker server."""
-        proc, port = serve_proc
+        proc, port, _ = serve_proc
         payload = {
             "model": "claude-haiku",
             "tokens": 100,
