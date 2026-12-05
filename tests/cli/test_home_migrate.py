@@ -282,6 +282,60 @@ def test_locked_target_db_is_busy(homes, monkeypatch):
 _real_busy_reasons = home_migrate.busy_reasons
 
 
+@pytest.mark.parametrize("probe", ["idle", "active", "denied", "active-and-denied"])
+def test_dry_run_and_doctor_report_migration_idle_check(homes, monkeypatch, capsys, probe):
+    from tokenpak.cli.commands import update_apply
+    from tokenpak.cli.commands.doctor import run_doctor
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    database = canonical / "monitor.db"
+    make_db(database, "CREATE TABLE requests (id INTEGER)")
+    monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
+    monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
+    monkeypatch.setattr(
+        update_apply, "busy_reason", lambda: "recent request" if "active" in probe else None
+    )
+    check_unlocked = home_migrate._check_unlocked
+
+    def check(path):
+        if path == database and "denied" in probe:
+            raise PermissionError("write lock probe denied")
+        check_unlocked(path)
+
+    monkeypatch.setattr(home_migrate, "_check_unlocked", check)
+    before = tree_hash(legacy.parent)
+    assert run(as_json=True) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["outcome"] == "planned" and report["items"]
+    assert report["busy"] == (["the proxy is in use (recent request)"] if "active" in probe else [])
+    assert report.get("idle_check_error") == (
+        f"{database}: write lock probe denied" if probe == "denied" else None
+    )
+    assert run() == 0
+    output = capsys.readouterr().out
+    assert ("idle check could not complete" in output) == (probe == "denied")
+    assert ("the proxy is in use" in output) == ("active" in probe)
+    if probe == "denied":
+        assert f"{database}: write lock probe denied" in output
+
+    row = _doctor_row(capsys, "home_migration_idle")
+    run_doctor()
+    output = capsys.readouterr().out
+    if probe == "idle":
+        assert row is None
+    else:
+        assert row["status"] == "warn"
+        expected = (
+            f"idle check could not complete: {database}: write lock probe denied"
+            if probe == "denied"
+            else "TokenPak is in use: the proxy is in use (recent request)"
+        )
+        assert expected in row["message"]
+        assert expected in output
+    assert tree_hash(legacy.parent) == before
+
+
 def test_idempotent_rerun_and_legacy_byte_identical(homes, capsys):
     legacy, canonical = homes
     (legacy / "config.yaml").write_text("a: 1\n")
@@ -1208,9 +1262,12 @@ def _filesystem_failure_receipt(capsys, obstacle, path):
     assert report["outcome"] == "incomplete"
     assert report["receipt"] == "written"
     [entry] = report["unresolved"]
-    # OSError formats the filename with repr(), escaping Windows backslashes.
-    filename = repr(str(path))[1:-1] if os.name == "nt" else str(path)
-    assert obstacle in entry["detail"] and filename in entry["detail"]
+    if obstacle == "dangling link":
+        assert entry["detail"].endswith(f"destination is a dangling link: {path}")
+    else:
+        # OS errors can format the filename with repr(), escaping Windows backslashes.
+        filename = repr(str(path))[1:-1] if os.name == "nt" else str(path)
+        assert obstacle in entry["detail"] and filename in entry["detail"]
     assert entry["legacy_copy"] is None
     receipt = _paths.read_migration_receipt()
     assert receipt["status"] == "incomplete"
@@ -1223,6 +1280,53 @@ def _filesystem_failure_receipt(capsys, obstacle, path):
     row = _boundary_row(capsys)
     assert row["status"] == "warn" and "migration incomplete" in row["message"]
     return report
+
+
+def test_dangling_destination_error_renders_path_as_text(tmp_path, monkeypatch):
+    path = tmp_path / "owner's backup"
+    monkeypatch.setattr(os.path, "lexists", lambda candidate: candidate == path)
+    with pytest.raises(FileNotFoundError) as error:
+        home_migrate._write_stat(path)
+    assert str(error.value).endswith(f"destination is a dangling link: {path}")
+
+
+def test_apply_keeps_receipt_with_sqlite_lock_and_denied_child_stat(homes, monkeypatch, capsys):
+    from tokenpak import _paths
+    from tokenpak.cli.commands import update_apply
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    _old_receipt(legacy, canonical, {"COPY": 1})
+    locked = canonical / "monitor.db"
+    denied = canonical / "companion" / "denied.db"
+    make_db(locked, "CREATE TABLE requests (id INTEGER)")
+    make_db(denied, "CREATE TABLE records (id INTEGER)")
+    before = tree_hash(legacy.parent)
+    denied_mode = denied.stat().st_mode
+    receipt = _paths.migration_receipt_path()
+    previous_receipt = receipt.read_bytes()
+    monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
+    monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
+    monkeypatch.setattr(update_apply, "sample", lambda: {"up": False})
+    original_stat = Path.stat
+
+    def check_stat(path, *args, **kwargs):
+        if path == denied:
+            raise PermissionError("child stat denied")
+        return original_stat(path, *args, **kwargs)
+
+    connection = sqlite3.connect(locked)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "stat", check_stat)
+            assert run(apply=True, as_json=True) == EXIT_BUSY
+        assert "monitor.db is locked by another connection" in capsys.readouterr().err
+        assert receipt.read_bytes() == previous_receipt
+    finally:
+        connection.close()
+    assert tree_hash(legacy.parent) == before
+    assert denied.stat().st_mode == denied_mode
 
 
 @pytest.mark.parametrize("link_part", ["backups", "archive", "file"])

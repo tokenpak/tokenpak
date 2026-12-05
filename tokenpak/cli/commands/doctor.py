@@ -943,6 +943,26 @@ def run_doctor(
             f"~/.tpk/ boundary    {tokenpak_dir}",
         )
 
+    if _paths.has_legacy() and not os.environ.get(_paths.ENV_VAR, "").strip():
+        from tokenpak.cli.commands.home_migrate import _is_dangling, _preview_idle_check
+
+        legacy = _paths.legacy_home()
+        canonical = _paths.canonical_home()
+        if not _is_dangling(canonical):
+            activity, idle_check_error = _preview_idle_check(legacy, canonical)
+            if idle_check_error:
+                _record(
+                    "home_migration_idle",
+                    "warn",
+                    f"Home migration idle check could not complete: {idle_check_error}",
+                )
+            elif activity:
+                _record(
+                    "home_migration_idle",
+                    "warn",
+                    f"Home migration: TokenPak is in use: {'; '.join(activity)}",
+                )
+
     # Name legacy-only settings unless migration already ran and the legacy
     # file has not changed since (the user may have removed a setting on purpose).
     if not _paths.is_legacy_active() and not os.environ.get(_paths.ENV_VAR, "").strip():

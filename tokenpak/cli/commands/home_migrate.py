@@ -145,7 +145,7 @@ def _write_stat(path: Path) -> Optional[os.stat_result]:
         return path.stat()
     except (FileNotFoundError, NotADirectoryError):
         if os.path.lexists(path):
-            raise FileNotFoundError(errno.ENOENT, "destination is a dangling link", path)
+            raise FileNotFoundError(errno.ENOENT, f"destination is a dangling link: {path}")
         return None
 
 
@@ -1041,6 +1041,16 @@ def busy_reasons(legacy: Path, canonical: Path, *, wait: bool = True) -> list[st
     return reasons
 
 
+def _preview_idle_check(legacy: Path, canonical: Path) -> tuple[list[str], Optional[str]]:
+    """Report activity or an unverifiable idle check without waiting for the proxy."""
+    try:
+        return busy_reasons(legacy, canonical, wait=False), None
+    except _IdleProbeError as error:
+        return [], str(error)
+    except Exception as error:
+        return [], f"{legacy} -> {canonical}: {error}"
+
+
 def _locked_targets(canonical: Path, errors: list[str]) -> Iterator[str]:
     """Existing canonical state databases that cannot take a write lock now."""
     from tokenpak import _paths
@@ -1190,6 +1200,7 @@ def run(args: Any) -> int:
         return EXIT_OK
 
     notes: list[str] = []
+    idle_check_error = None
     probe_error = None
     blocked_root = _is_dangling(canonical)
     if blocked_root:
@@ -1231,10 +1242,7 @@ def run(args: Any) -> int:
             )
             return EXIT_FAILURE
     else:
-        try:
-            notes = busy_reasons(legacy, canonical, wait=False)
-        except Exception:
-            notes = []
+        notes, idle_check_error = _preview_idle_check(legacy, canonical)
 
     if probe_error is not None:
         items = [Item(".", CONFLICT, f"the idle check could not complete: {probe_error}")]
@@ -1292,6 +1300,7 @@ def run(args: Any) -> int:
                     "items": [i.as_dict() for i in items],
                     "summary": counts,
                     "busy": notes,
+                    **({"idle_check_error": idle_check_error} if idle_check_error else {}),
                     "outcome": outcome,
                     "unresolved": [_unresolved_entry(i) for i in unresolved],
                     "receipt": receipt,
@@ -1320,6 +1329,8 @@ def run(args: Any) -> int:
             )
         for note in notes:
             print(f"\nNote: --apply would be refused right now: {note}.")
+        if idle_check_error:
+            print(f"\nNote: the idle check could not complete: {idle_check_error}")
         print("\nRe-run with --apply to write these changes.")
         return code
 
