@@ -19,16 +19,25 @@ telemetry — the goal is validating the detector against real Claude Code
 traffic, not guaranteeing 100% coverage across every restart edge case. LRU
 cap of 100 sessions prevents unbounded memory growth; oldest session is evicted
 when the cap is reached.
+
+The cache holds a compact signature of each session's last request (the
+UTF-8 encoded tools, system, thinking and tool_choice values and whether images
+are present), not the raw body, so each request body is parsed once rather
+than the previous body being parsed again on every POST. Entries are also
+bounded by total size: ``TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES`` (default
+32 MiB) evicts the least recently used sessions first.
 """
 
 from __future__ import annotations
 
 import collections
 import json
+import os
 import sqlite3
+import sys
 import threading
 from contextlib import closing
-from typing import Any, List, NamedTuple, Optional
+from typing import Any, List, NamedTuple, Optional, Union
 
 # ---------------------------------------------------------------------------
 # Event representation
@@ -42,36 +51,85 @@ class CacheInvalidatorEvent(NamedTuple):
 
 
 # ---------------------------------------------------------------------------
-# In-memory LRU session body cache
-# Cap: 100 sessions. Oldest session evicted on overflow.
+# In-memory LRU session cache
+# Caps: 100 sessions and TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES of entries.
 # ---------------------------------------------------------------------------
+
+DEFAULT_CACHE_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _cache_max_bytes() -> int:
+    raw = os.environ.get("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", "")
+    try:
+        value = int(raw) if raw else DEFAULT_CACHE_MAX_BYTES
+    except ValueError:
+        return DEFAULT_CACHE_MAX_BYTES
+    return max(0, value)
+
+
+class _BodySignature(NamedTuple):
+    """The request fields the detector compares, in canonical form."""
+
+    tools: bytes
+    system: bytes
+    thinking: bytes
+    tool_choice: bytes
+    has_images: bool
+
+    @property
+    def nbytes(self) -> int:
+        # Bytes have a stable size. SQLite can cache an additional UTF-8
+        # representation on a str when binding it as an event value.
+        return (
+            sys.getsizeof(self.tools)
+            + sys.getsizeof(self.system)
+            + sys.getsizeof(self.thinking)
+            + sys.getsizeof(self.tool_choice)
+        )
 
 
 class _SessionBodyCache:
-    """Thread-safe in-memory LRU cache of last-seen request body per session_id."""
+    """Thread-safe in-memory LRU cache of the last request seen per session_id.
 
-    def __init__(self, maxsize: int = 100):
-        self._maxsize = maxsize
-        self._cache: collections.OrderedDict[str, bytes] = collections.OrderedDict()
+    Bounded by entry count (``maxsize``) and by total entry size
+    (``max_bytes``); the least recently used session is evicted first, and an
+    entry larger than ``max_bytes`` on its own is not kept.
+    """
+
+    def __init__(self, maxsize: int = 100, max_bytes: Optional[int] = None):
+        self._maxsize = max(0, maxsize)
+        self._max_bytes = _cache_max_bytes() if max_bytes is None else max(0, max_bytes)
+        self._bytes = 0
+        self._cache: collections.OrderedDict[str, _BodySignature] = collections.OrderedDict()
         self._lock = threading.Lock()
 
-    def get(self, session_id: str) -> Optional[bytes]:
-        """Return the previously stored body for session_id, or None."""
+    def get(self, session_id: str) -> Optional[_BodySignature]:
+        """Return the stored entry for session_id, or None."""
         with self._lock:
             if session_id not in self._cache:
                 return None
             self._cache.move_to_end(session_id)
             return self._cache[session_id]
 
-    def put(self, session_id: str, body: bytes) -> None:
-        """Store body for session_id, evicting the oldest entry if at capacity."""
+    def put(self, session_id: str, signature: Optional[_BodySignature]) -> None:
+        """Replace the last request's signature if it fits the cache."""
+        size = signature.nbytes if signature is not None else 0
         with self._lock:
-            if session_id in self._cache:
-                self._cache.move_to_end(session_id)
-            else:
-                if len(self._cache) >= self._maxsize:
-                    self._cache.popitem(last=False)  # evict LRU (oldest)
-            self._cache[session_id] = body
+            previous = self._cache.pop(session_id, None)
+            if previous is not None:
+                self._bytes -= previous.nbytes
+            if signature is None or size > self._max_bytes:
+                return
+            self._cache[session_id] = signature
+            self._bytes += size
+            while self._bytes > self._max_bytes or len(self._cache) > self._maxsize:
+                _, evicted = self._cache.popitem(last=False)
+                self._bytes -= evicted.nbytes
+
+    @property
+    def nbytes(self) -> int:
+        with self._lock:
+            return self._bytes
 
     def __len__(self) -> int:
         with self._lock:
@@ -134,6 +192,62 @@ def _has_images(messages: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _canonical_json_bytes(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogatepass")
+
+
+def _body_signature(body: Union[bytes, str]) -> Optional[_BodySignature]:
+    """Parse a request body once into the fields the detector compares.
+
+    Returns None when the body is not a JSON object.
+    """
+    try:
+        parsed = json.loads(body)
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return _BodySignature(
+        tools=_canonical_tools(parsed.get("tools", [])).encode("utf-8", "surrogatepass"),
+        system=_canonical_json_bytes(parsed.get("system", "")),
+        thinking=_canonical_json_bytes(parsed.get("thinking")),
+        tool_choice=_canonical_json_bytes(parsed.get("tool_choice")),
+        has_images=_has_images(parsed.get("messages", [])),
+    )
+
+
+def _diff_signatures(
+    prev: _BodySignature,
+    curr: _BodySignature,
+) -> List[CacheInvalidatorEvent]:
+    """Events for the cache-relevant fields that differ between two requests."""
+    events: List[CacheInvalidatorEvent] = []
+    for event_type, before, after in (
+        ("tools_changed", prev.tools, curr.tools),
+        ("system_changed", prev.system, curr.system),
+        ("thinking_mode_changed", prev.thinking, curr.thinking),
+        ("tool_choice_changed", prev.tool_choice, curr.tool_choice),
+    ):
+        if before != after:
+            events.append(
+                CacheInvalidatorEvent(
+                    event_type,
+                    before.decode("utf-8", "surrogatepass"),
+                    after.decode("utf-8", "surrogatepass"),
+                )
+            )
+    # ── image_mode_changed ─────────────────────────────────────────────────
+    if prev.has_images != curr.has_images:
+        events.append(
+            CacheInvalidatorEvent(
+                "image_mode_changed",
+                "has_images" if prev.has_images else "no_images",
+                "has_images" if curr.has_images else "no_images",
+            )
+        )
+    return events
+
+
 def _detect_cache_invalidators(
     prev_body: bytes,
     curr_body: bytes,
@@ -152,67 +266,17 @@ def _detect_cache_invalidators(
         thinking_mode_changed   — thinking presence/absence or budget_tokens changed
         tool_choice_changed     — tool_choice differs
         image_mode_changed      — image content blocks added or removed
+
+    The proxy keeps each session's signature (``_body_signature``) and calls
+    ``_diff_signatures`` directly, so it parses each body only once.
     """
-    events: List[CacheInvalidatorEvent] = []
-
-    try:
-        prev = json.loads(prev_body)
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
-        return events
-    try:
-        curr = json.loads(curr_body)
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
-        return events
-
-    # ── tools_changed ──────────────────────────────────────────────────────
-    prev_tools = _canonical_tools(prev.get("tools", []))
-    curr_tools = _canonical_tools(curr.get("tools", []))
-    if prev_tools != curr_tools:
-        events.append(CacheInvalidatorEvent("tools_changed", prev_tools, curr_tools))
-
-    # ── system_changed ─────────────────────────────────────────────────────
-    prev_system = json.dumps(prev.get("system", ""), sort_keys=True, ensure_ascii=False)
-    curr_system = json.dumps(curr.get("system", ""), sort_keys=True, ensure_ascii=False)
-    if prev_system != curr_system:
-        events.append(CacheInvalidatorEvent("system_changed", prev_system, curr_system))
-
-    # ── thinking_mode_changed ──────────────────────────────────────────────
-    prev_thinking = prev.get("thinking")
-    curr_thinking = curr.get("thinking")
-    prev_thinking_str = (
-        json.dumps(prev_thinking, sort_keys=True, ensure_ascii=False)
-        if prev_thinking is not None
-        else "null"
-    )
-    curr_thinking_str = (
-        json.dumps(curr_thinking, sort_keys=True, ensure_ascii=False)
-        if curr_thinking is not None
-        else "null"
-    )
-    if prev_thinking_str != curr_thinking_str:
-        events.append(
-            CacheInvalidatorEvent("thinking_mode_changed", prev_thinking_str, curr_thinking_str)
-        )
-
-    # ── tool_choice_changed ────────────────────────────────────────────────
-    prev_tc = json.dumps(prev.get("tool_choice"), sort_keys=True, ensure_ascii=False)
-    curr_tc = json.dumps(curr.get("tool_choice"), sort_keys=True, ensure_ascii=False)
-    if prev_tc != curr_tc:
-        events.append(CacheInvalidatorEvent("tool_choice_changed", prev_tc, curr_tc))
-
-    # ── image_mode_changed ─────────────────────────────────────────────────
-    prev_has_images = _has_images(prev.get("messages", []))
-    curr_has_images = _has_images(curr.get("messages", []))
-    if prev_has_images != curr_has_images:
-        events.append(
-            CacheInvalidatorEvent(
-                "image_mode_changed",
-                "has_images" if prev_has_images else "no_images",
-                "has_images" if curr_has_images else "no_images",
-            )
-        )
-
-    return events
+    prev = _body_signature(prev_body)
+    if prev is None:
+        return []
+    curr = _body_signature(curr_body)
+    if curr is None:
+        return []
+    return _diff_signatures(prev, curr)
 
 
 # ---------------------------------------------------------------------------

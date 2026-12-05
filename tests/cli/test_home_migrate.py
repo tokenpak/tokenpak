@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 from codecs import BOM_UTF8
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -134,6 +137,15 @@ def test_dry_run_changes_nothing(homes, capsys):
     assert "CONFLICT" in out and "COPY" in out
 
 
+def _assert_private_mode(path, expected):
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if os.name == "nt":
+        # Windows chmod only controls the read-only attribute.
+        assert mode & stat.S_IWRITE == expected & stat.S_IWRITE
+    else:
+        assert mode == expected
+
+
 def test_copy_into_empty_canonical_private_dirs(homes):
     legacy, canonical = homes
     (legacy / "config.yaml").write_text("a: 1\n")
@@ -141,7 +153,7 @@ def test_copy_into_empty_canonical_private_dirs(homes):
     assert run(apply=True) == 0
     assert (canonical / "config.yaml").read_text() == "a: 1\n"
     assert count(canonical / "companion" / "journal.db", "entries") == 1
-    assert stat.S_IMODE((canonical / "companion").stat().st_mode) == 0o700
+    _assert_private_mode(canonical / "companion", 0o700)
 
 
 def test_journal_merge_dedupes_by_content_hash_not_id(homes):
@@ -212,7 +224,7 @@ def test_license_rules_and_mode(homes):
     (legacy / "license.json").write_text('{"k": "legacy"}')
     os.chmod(legacy / "license.json", 0o644)
     assert run(apply=True) == 0
-    assert stat.S_IMODE((canonical / "license.json").stat().st_mode) == 0o600
+    _assert_private_mode(canonical / "license.json", 0o600)
     # canonical wins when both exist and differ
     (legacy / "license.json").write_text('{"k": "newer-legacy"}')
     assert run(apply=True) == 0
@@ -551,17 +563,17 @@ def test_symlink_is_recreated_not_followed(homes, tmp_path, capsys):
         "CREATE TABLE requests (a TEXT PRIMARY KEY);",
         [("INSERT INTO requests VALUES ('x')", ())],
     )
-    (legacy / "monitor.db").symlink_to(live)
-    before = (tree_hash(live.parent), os.readlink(legacy / "monitor.db"))
+    _make_symlink(legacy / "monitor.db", live)
+    before = (tree_hash(live.parent), _readlink(legacy / "monitor.db"))
     items = _items(capsys)
     assert items["monitor.db"]["action"] == "LINK"
     assert not canonical.exists()  # dry run
     assert run(apply=True) == 0
     link = canonical / "monitor.db"
-    assert link.is_symlink() and os.readlink(link) == str(live)
+    assert link.is_symlink() and _readlink(link) == str(live)
     assert (
         tree_hash(live.parent),
-        os.readlink(legacy / "monitor.db"),
+        _readlink(legacy / "monitor.db"),
     ) == before  # nothing read through
     capsys.readouterr()
     items = _items(capsys)
@@ -570,16 +582,16 @@ def test_symlink_is_recreated_not_followed(homes, tmp_path, capsys):
 
 def test_symlink_conflict_with_different_entry(homes, tmp_path, capsys):
     legacy, canonical = homes
-    (legacy / "monitor.db").symlink_to(tmp_path / "a.db")
+    _make_symlink(legacy / "monitor.db", tmp_path / "a.db")
     canonical.mkdir()
-    (canonical / "monitor.db").symlink_to(tmp_path / "b.db")
-    (legacy / "telemetry.db").symlink_to(tmp_path / "a.db")
+    _make_symlink(canonical / "monitor.db", tmp_path / "b.db")
+    _make_symlink(legacy / "telemetry.db", tmp_path / "a.db")
     (canonical / "telemetry.db").write_bytes(b"plain file")
     items = _items(capsys)
     assert items["monitor.db"]["action"] == "CONFLICT"
     assert items["telemetry.db"]["action"] == "CONFLICT"
     assert run(apply=True) == EXIT_FAILURE
-    assert os.readlink(canonical / "monitor.db") == str(tmp_path / "b.db")
+    assert _readlink(canonical / "monitor.db") == str(tmp_path / "b.db")
     assert (canonical / "telemetry.db").read_bytes() == b"plain file"
 
 
@@ -588,10 +600,10 @@ def test_relative_symlink_inside_home_stays_relative(homes, capsys):
     cap = legacy / "companion" / "capsules"
     cap.mkdir(parents=True)
     (cap / "abc.md").write_text("capsule")
-    (cap / "active.md").symlink_to("abc.md")
+    _make_symlink(cap / "active.md", "abc.md")
     assert run(apply=True) == 0
     link = canonical / "companion" / "capsules" / "active.md"
-    assert os.readlink(link) == "abc.md"
+    assert _readlink(link) == "abc.md"
     assert link.resolve() == (canonical / "companion" / "capsules" / "abc.md").resolve()
     assert "stays inside the home" in capsys.readouterr().out
     items = _items(capsys)
@@ -601,9 +613,9 @@ def test_relative_symlink_inside_home_stays_relative(homes, capsys):
 def test_relative_symlink_escaping_home_becomes_absolute(homes, tmp_path):
     legacy, canonical = homes
     (tmp_path / "outside.db").write_bytes(b"x")
-    (legacy / "monitor.db").symlink_to("../outside.db")
+    _make_symlink(legacy / "monitor.db", "../outside.db")
     assert run(apply=True) == 0
-    assert os.readlink(canonical / "monitor.db") == str(tmp_path / "outside.db")
+    assert _readlink(canonical / "monitor.db") == str(tmp_path / "outside.db")
 
 
 FTS = """
@@ -690,7 +702,7 @@ def test_receipt_written_only_on_successful_apply(homes, monkeypatch):
     receipt = _paths.read_migration_receipt()
     assert receipt and receipt["source"] == str(legacy) and receipt["summary"]
     assert receipt["status"] == "complete" and receipt["unresolved"] == []
-    assert stat.S_IMODE(_paths.migration_receipt_path().stat().st_mode) == 0o600
+    _assert_private_mode(_paths.migration_receipt_path(), 0o600)
     assert _paths.is_migrated_home() and _paths.is_split_home()
 
 
@@ -708,6 +720,31 @@ def test_doctor_split_then_migrated_info_then_newer_legacy_warning(homes, capsys
     row = _boundary(capsys)
     assert row["status"] == "warn" and "after migration" in row["message"]
     assert "tokenpak home migrate" in row.get("detail", "")
+
+
+@pytest.mark.parametrize(("later_ns", "expected"), [(0, "pass"), (100, "warn")])
+def test_doctor_compares_new_receipt_to_same_and_later_filesystem_ticks(
+    homes, capsys, monkeypatch, later_ns, expected
+):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    tick = 1_700_000_000_000_000_100
+    monkeypatch.setattr(home_migrate.time, "time", lambda: tick / 1_000_000_000)
+    monkeypatch.setattr(home_migrate.time, "time_ns", lambda: tick)
+    assert run(apply=True) == 0
+
+    config = legacy / "config.yaml"
+    config.write_text("a: 1\nb: 2\n", encoding="utf-8")
+    mtime_ns = tick + later_ns
+    os.utime(config, ns=(mtime_ns, mtime_ns))
+    assert config.stat().st_mtime_ns == mtime_ns
+    row = _boundary_row(capsys)
+    assert row["status"] == expected, row
+    assert (_doctor_row(capsys, "home_config") is not None) == (expected == "warn")
+    receipt = _paths.read_migration_receipt(preserve_decimal_text=True)
+    assert Decimal(receipt["epoch"]) == Decimal("1700000000.000000100")
 
 
 def _config_fixture(legacy, canonical, legacy_text, canonical_text):
@@ -1079,7 +1116,7 @@ def test_incomplete_apply_records_receipt_and_doctor_warns(homes, capsys):
     assert receipt["status"] == "incomplete" and receipt["summary"]["CONFLICT"] == 1
     assert [u["path"] for u in receipt["unresolved"]] == ["execution_ledger.db"]
     assert receipt["unresolved"][0]["legacy_copy"] is None
-    assert stat.S_IMODE(_paths.migration_receipt_path().stat().st_mode) == 0o600
+    _assert_private_mode(_paths.migration_receipt_path(), 0o600)
     assert _paths.is_split_home() and _paths.is_migration_incomplete()
     assert not _paths.is_migrated_home()
     row = _boundary_row(capsys)
@@ -1147,6 +1184,499 @@ def test_apply_that_stops_midway_leaves_no_success_receipt(homes, monkeypatch, c
     assert not _paths.migration_receipt_path().exists()
     row = _boundary_row(capsys)
     assert row["status"] == "warn" and "split home" in row["message"]
+
+
+def _make_symlink(path, target, *, target_is_directory=False):
+    try:
+        path.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+            pytest.skip("requires Windows symbolic link creation privilege (WinError 1314)")
+        raise
+
+
+def _readlink(path):
+    target = os.readlink(path)
+    # Windows reports absolute NTFS link targets using the extended path prefix.
+    return target.removeprefix("\\\\?\\") if os.name == "nt" else target
+
+
+def _filesystem_failure_receipt(capsys, obstacle, path):
+    from tokenpak import _paths
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["outcome"] == "incomplete"
+    assert report["receipt"] == "written"
+    [entry] = report["unresolved"]
+    # OSError formats the filename with repr(), escaping Windows backslashes.
+    filename = repr(str(path))[1:-1] if os.name == "nt" else str(path)
+    assert obstacle in entry["detail"] and filename in entry["detail"]
+    assert entry["legacy_copy"] is None
+    receipt = _paths.read_migration_receipt()
+    assert receipt["status"] == "incomplete"
+    assert receipt["unresolved"] == report["unresolved"]
+    assert _paths.legacy_written_since_migration() == []
+    assert _paths.migration_unresolved(receipt) == 1
+    assert not _paths.migration_receipt_complete(receipt)
+    assert _paths.is_migration_incomplete()
+    assert not _paths.is_migrated_home()
+    row = _boundary_row(capsys)
+    assert row["status"] == "warn" and "migration incomplete" in row["message"]
+    return report
+
+
+@pytest.mark.parametrize("link_part", ["backups", "archive", "file"])
+def test_dangling_backup_link_retains_partial_apply_and_records_failure(
+    homes, tmp_path, monkeypatch, capsys, link_part
+):
+    legacy, canonical = homes
+    canonical.mkdir()
+    fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
+    monkeypatch.setattr(home_migrate.time, "gmtime", lambda *_: fixed)
+    archive = canonical / "backups" / "home-migrate-20260102T030405Z"
+    active = canonical / "requests.jsonl"
+    (legacy / "config.yaml").write_bytes(b"settings: keep\n")
+    (legacy / active.name).write_bytes(b'{"id":"old"}\n')
+    active.write_bytes(b'{"id":"new"}\n')
+    before = tree_hash(legacy)
+    _old_receipt(legacy, canonical, {"COPY": 1})
+    link = {"backups": archive.parent, "archive": archive, "file": archive / active.name}[link_part]
+    link.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "missing"
+    _make_symlink(link, target, target_is_directory=link_part != "file")
+    assert Path(_readlink(link)) == target and not target.exists()
+
+    assert run(apply=True, as_json=True) == EXIT_FAILURE
+    assert Path(_readlink(link)) == target and not target.exists()
+    assert tree_hash(legacy) == before
+    assert active.read_bytes() == b'{"id":"new"}\n'
+    assert (canonical / "config.yaml").read_bytes() == b"settings: keep\n"
+    report = _filesystem_failure_receipt(capsys, "dangling link", link)
+    assert report["summary"] == {"COPY": 1, "CONFLICT": 1}
+
+
+@pytest.mark.parametrize("kind", ["file", "config", "virtual_db"])
+def test_dangling_side_copy_link_records_failure_without_writing_through(
+    homes, tmp_path, capsys, kind
+):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    if kind == "virtual_db":
+        rel = "companion/recall.db"
+        _fts_db(legacy / rel, ["legacy"])
+        _fts_db(canonical / rel, ["canonical"])
+    else:
+        rel = "fleet.yaml" if kind == "file" else "config.yaml"
+        (legacy / rel).write_bytes(b"value: legacy\nextra: present\n")
+        (canonical / rel).write_bytes(b"value: canonical\n")
+    before_legacy = tree_hash(legacy)
+    before_active = (canonical / rel).read_bytes()
+    side = canonical / (rel + ".legacy")
+    target = tmp_path / "missing-side"
+    _make_symlink(side, target)
+    assert Path(_readlink(side)) == target and not target.exists()
+
+    assert run(apply=True, as_json=True) == EXIT_FAILURE
+    assert Path(_readlink(side)) == target and not target.exists()
+    assert tree_hash(legacy) == before_legacy
+    assert (canonical / rel).read_bytes() == before_active
+    _filesystem_failure_receipt(capsys, "dangling link", side)
+    assert _paths.read_migration_receipt(preserve_decimal_text=True)["status"] == "incomplete"
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="requires Linux permission checks as a non-root user",
+)
+@pytest.mark.parametrize("use_backup", [False, True], ids=["idle-probe", "backup"])
+def test_permission_denied_link_reports_access_error_and_incomplete_receipt(
+    homes, tmp_path, monkeypatch, capsys, use_backup
+):
+    legacy, canonical = homes
+    canonical.mkdir()
+    (legacy / "requests.jsonl").write_bytes(b'{"id":"old"}\n')
+    (legacy / "config.yaml").write_bytes(b"settings: keep\n")
+    active = canonical / "requests.jsonl"
+    restricted = tmp_path / "restricted"
+    restricted.mkdir()
+    target = restricted / ("archive" if use_backup else "requests.jsonl")
+    if use_backup:
+        target.mkdir()
+        active.write_bytes(b'{"id":"new"}\n')
+        link = canonical / "backups"
+    else:
+        target.write_bytes(b'{"id":"new"}\n')
+        link = active
+    _make_symlink(link, target, target_is_directory=use_backup)
+    assert Path(_readlink(link)) == target and target.exists()
+    before = tree_hash(legacy)
+    monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
+    restricted.chmod(0)
+    try:
+        with pytest.raises(PermissionError) as denied:
+            link.stat()
+        assert denied.value.errno == errno.EACCES
+        assert run(apply=True, as_json=True) == EXIT_FAILURE
+        assert Path(_readlink(link)) == target
+        with pytest.raises(PermissionError) as still_denied:
+            link.stat()
+        assert still_denied.value.errno == errno.EACCES
+    finally:
+        restricted.chmod(0o700)
+    assert tree_hash(legacy) == before
+    assert active.read_bytes() == b'{"id":"new"}\n'
+    if use_backup:
+        assert list(target.iterdir()) == []
+        assert (canonical / "config.yaml").read_bytes() == b"settings: keep\n"
+    else:
+        assert not (canonical / "config.yaml").exists()
+    report = _filesystem_failure_receipt(capsys, "Permission denied", link)
+    assert report["unresolved"][0]["path"] == (active.name if use_backup else ".")
+
+
+def test_working_backup_and_active_links_write_through(homes, tmp_path, capsys):
+    legacy, canonical = homes
+    canonical.mkdir()
+    backup_target = tmp_path / "archive"
+    backup_target.mkdir()
+    backups = canonical / "backups"
+    _make_symlink(backups, backup_target, target_is_directory=True)
+    active_target = tmp_path / "active"
+    active_target.write_bytes(b'{"id":"new"}\n')
+    active = canonical / "requests.jsonl"
+    _make_symlink(active, active_target)
+    (legacy / active.name).write_bytes(b'{"id":"old"}\n')
+    before = tree_hash(legacy)
+
+    assert run(apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "complete"
+    assert Path(_readlink(backups)) == backup_target and Path(_readlink(active)) == active_target
+    [saved] = backup_target.glob("home-migrate-*/requests.jsonl")
+    assert saved.read_bytes() == b'{"id":"new"}\n'
+    assert active_target.read_bytes() == b'{"id":"new"}\n{"id":"old"}\n'
+    assert tree_hash(legacy) == before
+
+
+def test_dangling_backup_reports_when_incomplete_receipt_cannot_be_written(homes, tmp_path, capsys):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    (legacy / "requests.jsonl").write_bytes(b'{"id":"old"}\n')
+    active = canonical / "requests.jsonl"
+    active.write_bytes(b'{"id":"new"}\n')
+    link = canonical / "backups"
+    target = tmp_path / "missing"
+    _make_symlink(link, target, target_is_directory=True)
+    _old_receipt(legacy, canonical, {"COPY": 1})
+    (canonical / ".home-migrated.json.tmp").mkdir()
+
+    assert run(apply=True, as_json=True) == EXIT_FAILURE
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["outcome"] == "incomplete" and report["receipt"] == "failed"
+    assert "dangling link" in report["unresolved"][0]["detail"]
+    assert "could not write the migration receipt" in output.err
+    assert _paths.read_migration_receipt() is None
+    assert Path(_readlink(link)) == target and not target.exists()
+    assert active.read_bytes() == b'{"id":"new"}\n'
+    assert (legacy / active.name).read_bytes() == b'{"id":"old"}\n'
+
+
+@pytest.fixture
+def real_linux_idle_check(homes, monkeypatch):
+    if sys.platform != "linux" or os.geteuid() == 0:
+        pytest.skip("requires non-root Linux filesystem permissions")
+    from tokenpak.cli.commands import update_apply
+
+    monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
+    monkeypatch.setattr(update_apply, "sample", lambda: {"up": False})
+    return homes
+
+
+@pytest.mark.parametrize(
+    "activity", ["proxy", "open-file", "early-lock", "later-lock", "nested-lock"]
+)
+def test_apply_keeps_complete_receipt_when_activity_coexists_with_denied_stat(
+    real_linux_idle_check, tmp_path, monkeypatch, capsys, activity
+):
+    from tokenpak import _paths
+    from tokenpak.cli.commands import update_apply
+
+    legacy, canonical = real_linux_idle_check
+    canonical.mkdir()
+    (legacy / "config.yaml").write_text("setting: legacy\n")
+    denied = tmp_path / "restricted"
+    denied.mkdir()
+    target = denied / "requests.jsonl"
+    target.write_text('{"id":"mine"}\n')
+    if activity == "nested-lock":
+        link = canonical / "companion" / "nested" / "a-denied.db"
+        link.parent.mkdir(parents=True)
+    else:
+        link = canonical / target.name
+    _make_symlink(link, target)
+    _old_receipt(legacy, canonical, {"COPY": 1})
+    receipt_path = _paths.migration_receipt_path()
+    previous_receipt = receipt_path.read_bytes()
+    child = connection = None
+    try:
+        if activity == "proxy":
+            monkeypatch.setattr(
+                update_apply,
+                "sample",
+                lambda: {"up": True, "health": {"in_flight_requests": 1}},
+            )
+            reason = "1 request in flight"
+        elif activity == "open-file":
+            db = canonical / "companion" / "recall.db"
+            make_db(db, "CREATE TABLE example (id INTEGER)")
+            child = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; f = open(sys.argv[1], 'rb'); print('open', flush=True); "
+                    "sys.stdin.read()",
+                    str(db),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            assert child.stdout.readline().strip() == "open"
+            assert str(db) in home_migrate._open_by_others([legacy, canonical])
+            reason = f"has {db} open"
+        else:
+            rel = {
+                "early-lock": "budget.db",
+                "later-lock": "telemetry.db",
+                "nested-lock": "companion/nested/z-held.db",
+            }[activity]
+            db = canonical / rel
+            assert Path(rel).parts[0] in _paths.product_state_names()
+            make_db(db, "CREATE TABLE example (id INTEGER)")
+            connection = sqlite3.connect(db)
+            connection.execute("BEGIN IMMEDIATE")
+            with (
+                sqlite3.connect(db, timeout=0) as rival,
+                pytest.raises(sqlite3.OperationalError, match="database is locked"),
+            ):
+                rival.execute("BEGIN IMMEDIATE")
+            reason = f"{rel} is locked by another connection"
+        before = tree_hash(legacy), tree_hash(canonical)
+        denied.chmod(0)
+        with pytest.raises(PermissionError) as denied_stat:
+            link.stat()
+        assert denied_stat.value.errno == errno.EACCES
+        code = run(apply=True, as_json=True)
+        output = capsys.readouterr()
+        denied.chmod(0o700)
+        assert (tree_hash(legacy), tree_hash(canonical)) == before
+        assert receipt_path.read_bytes() == previous_receipt
+        assert Path(_readlink(link)) == target
+        assert code == EXIT_BUSY
+        assert reason in output.err
+        assert "TokenPak is in use" in output.err and not output.out
+    finally:
+        denied.chmod(0o700)
+        if connection is not None:
+            connection.close()
+        if child is not None:
+            child.communicate(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "obstacle", ["state-directory", "nested-directory", "header", "invalid-db", "read-only-wal"]
+)
+def test_apply_records_idle_check_failures_without_migrating(
+    real_linux_idle_check, capsys, obstacle
+):
+    legacy, canonical = real_linux_idle_check
+    (legacy / "config.yaml").write_text("setting: legacy\n")
+    state = canonical / "companion"
+    nested = state / "nested"
+    db = nested / "recall.db"
+    make_db(db, "CREATE TABLE example (id INTEGER)")
+    if obstacle == "invalid-db":
+        db.write_bytes(b"SQLite format 3\0" + bytes(4096))
+    elif obstacle == "read-only-wal":
+        writer = sqlite3.connect(db)
+        try:
+            assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        finally:
+            writer.close()
+    _old_receipt(legacy, canonical, {"COPY": 1})
+    before_legacy = tree_hash(legacy)
+    before_db = db.read_bytes()
+    blocked = {
+        "state-directory": state,
+        "nested-directory": nested,
+        "read-only-wal": nested,
+    }.get(obstacle, db)
+    previous_mode = stat.S_IMODE(blocked.stat().st_mode)
+    try:
+        if obstacle == "invalid-db":
+            with (
+                sqlite3.connect(db) as conn,
+                pytest.raises(sqlite3.DatabaseError, match="file is not a database"),
+            ):
+                conn.execute("BEGIN IMMEDIATE")
+            detail = "file is not a database"
+        elif obstacle == "read-only-wal":
+            blocked.chmod(0o500)
+            with (
+                sqlite3.connect(db) as conn,
+                pytest.raises(sqlite3.OperationalError, match="readonly database"),
+            ):
+                conn.execute("BEGIN IMMEDIATE")
+            detail = "readonly database"
+        else:
+            blocked.chmod(0o100 if blocked.is_dir() else 0)
+            with pytest.raises(PermissionError) as exc:
+                if obstacle == "header":
+                    db.read_bytes()
+                else:
+                    list(blocked.iterdir())
+            assert exc.value.errno == errno.EACCES
+            detail = "Permission denied"
+        code = run(apply=True, as_json=True)
+    finally:
+        blocked.chmod(previous_mode)
+    assert code == EXIT_FAILURE
+    assert tree_hash(legacy) == before_legacy and db.read_bytes() == before_db
+    assert not (canonical / "config.yaml").exists()
+    _filesystem_failure_receipt(capsys, detail, db if obstacle == "read-only-wal" else blocked)
+
+
+def test_idle_probe_skips_missing_dangling_and_readable_non_databases(
+    real_linux_idle_check, tmp_path
+):
+    legacy, canonical = real_linux_idle_check
+    (legacy / "config.yaml").write_text("setting: legacy\n")
+    nested = canonical / "companion" / "nested"
+    nested.mkdir(parents=True)
+    _make_symlink(nested / "dangling.db", tmp_path / "missing")
+    (nested / "empty.db").touch()
+    (nested / "prefix.db").write_bytes(b"SQLite format 3")
+    (nested / "plain.db").write_bytes(b"plain text\n")
+    assert run(apply=True) == 0
+    assert (canonical / "config.yaml").read_text() == "setting: legacy\n"
+    assert Path(_readlink(nested / "dangling.db")) == tmp_path / "missing"
+
+
+@pytest.mark.parametrize("kind", ["jsonl", "sqlite", "side"])
+@pytest.mark.parametrize("linked", [False, True], ids=["directory", "directory-link"])
+def test_archive_leaf_directory_preserves_existing_archive_and_both_homes(
+    homes, tmp_path, monkeypatch, capsys, kind, linked
+):
+    legacy, canonical = homes
+    canonical.mkdir()
+    fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
+    monkeypatch.setattr(home_migrate.time, "gmtime", lambda *_: fixed)
+    if kind == "sqlite":
+        rel = "telemetry.db"
+        ddl = "CREATE TABLE example (id INTEGER PRIMARY KEY)"
+        insert = "INSERT INTO example VALUES (?)"
+        make_db(legacy / rel, ddl, [(insert, (1,))])
+        make_db(canonical / rel, ddl, [(insert, (2,))])
+    elif kind == "side":
+        rel = "fleet.yaml.legacy"
+        (legacy / "fleet.yaml").write_text("mine: legacy\n")
+        (canonical / "fleet.yaml").write_text("mine: canonical\n")
+        (canonical / rel).write_text("mine: earlier side copy\n")
+    else:
+        rel = "requests.jsonl"
+        (legacy / rel).write_bytes(b'{"id":"old"}\n')
+        (canonical / rel).write_bytes(b'{"id":"new"}\n')
+    archive = canonical / "backups" / "home-migrate-20260102T030405Z"
+    archive.mkdir(parents=True)
+    leaf = archive / rel
+    directory = tmp_path / "occupied" if linked else leaf
+    directory.mkdir(mode=0o700)
+    (directory / rel).write_bytes(b"earlier archive bytes\n")
+    if linked:
+        _make_symlink(leaf, directory, target_is_directory=True)
+    before = tree_hash(legacy), (canonical / rel).read_bytes(), tree_hash(directory)
+    mode = stat.S_IMODE(directory.stat().st_mode)
+    try:
+        code = run(apply=True, as_json=True)
+        after_mode = stat.S_IMODE(directory.stat().st_mode)
+    finally:
+        directory.chmod(mode)
+    assert code == EXIT_FAILURE
+    assert after_mode == mode
+    assert (tree_hash(legacy), (canonical / rel).read_bytes(), tree_hash(directory)) == before
+    assert leaf.is_dir()
+    if linked:
+        assert Path(_readlink(leaf)) == directory
+    _filesystem_failure_receipt(capsys, "backup destination must be a regular file", leaf)
+
+
+def test_working_archive_file_link_receives_backup(homes, tmp_path, monkeypatch):
+    legacy, canonical = homes
+    canonical.mkdir()
+    fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
+    monkeypatch.setattr(home_migrate.time, "gmtime", lambda *_: fixed)
+    active = canonical / "requests.jsonl"
+    active.write_bytes(b'{"id":"new"}\n')
+    (legacy / active.name).write_bytes(b'{"id":"old"}\n')
+    leaf = canonical / "backups" / "home-migrate-20260102T030405Z" / active.name
+    leaf.parent.mkdir(parents=True)
+    target = tmp_path / "archive"
+    target.write_bytes(b'{"id":"earlier"}\n')
+    _make_symlink(leaf, target)
+    assert run(apply=True) == 0
+    assert Path(_readlink(leaf)) == target
+    assert target.read_bytes() == b'{"id":"new"}\n'
+    assert active.read_bytes() == b'{"id":"new"}\n{"id":"old"}\n'
+
+
+@pytest.mark.parametrize("obstacle", ["side", "backup", "source-directory"])
+def test_recursive_apply_failure_names_child_and_retains_prior_copy(
+    real_linux_idle_check, tmp_path, capsys, obstacle
+):
+    from tokenpak import _paths
+
+    legacy, canonical = real_linux_idle_check
+    source = legacy / "companion"
+    dest = canonical / "companion"
+    source.mkdir()
+    dest.mkdir(parents=True)
+    (source / "a.txt").write_text("copied earlier\n")
+    name = "b"
+    if obstacle == "source-directory":
+        failing = source / name
+        failing.mkdir()
+        failing.chmod(0o100)
+        with pytest.raises(PermissionError) as denied:
+            list(failing.iterdir())
+        assert denied.value.errno == errno.EACCES
+    else:
+        name = "b.txt" if obstacle == "side" else "b.jsonl"
+        (source / name).write_text("legacy b\n")
+        (dest / name).write_text("canonical b\n")
+        failing = dest / (name + ".legacy") if obstacle == "side" else canonical / "backups"
+        _make_symlink(failing, tmp_path / "missing", target_is_directory=obstacle != "side")
+    try:
+        assert run(apply=True) == EXIT_FAILURE
+    finally:
+        if obstacle == "source-directory":
+            failing.chmod(0o700)
+    output = capsys.readouterr()
+    rel = f"companion/{name}"
+    assert "companion/a.txt" in output.out
+    assert rel in output.err and str(failing) in output.err
+    assert (dest / "a.txt").read_text() == (source / "a.txt").read_text()
+    if obstacle != "source-directory":
+        assert (dest / name).read_text() == "canonical b\n"
+        assert (source / name).read_text() == "legacy b\n"
+        assert Path(_readlink(failing)) == tmp_path / "missing"
+    receipt = _paths.read_migration_receipt()
+    assert receipt["status"] == "incomplete"
+    assert receipt["summary"] == {"COPY": 1, "CONFLICT": 1}
+    assert [entry["path"] for entry in receipt["unresolved"]] == [rel]
 
 
 def test_busy_refusal_leaves_an_earlier_receipt_alone(homes, monkeypatch):
@@ -1732,14 +2262,14 @@ def test_config_symlink_is_kept_as_that_link(homes, tmp_path, capsys, through_di
     target = _managed_config(tmp_path, "base: 1\n")
     (legacy / "config.yaml").write_text("base: 1\nmissing: added\n")
     canonical.mkdir()
-    link = "../managed/dest.yaml"
+    link = str(Path("../managed/dest.yaml"))
     if through_directory_link:  # the link reaches the managed file through a linked directory
-        os.symlink(str(target.parent), tmp_path / "linked-dir")
+        _make_symlink(tmp_path / "linked-dir", target.parent, target_is_directory=True)
         link = str(tmp_path / "linked-dir" / "dest.yaml")
-    os.symlink(link, canonical / "config.yaml")
+    _make_symlink(canonical / "config.yaml", link)
     codes, outcomes, items = _apply_config_twice(capsys, legacy, canonical)
     assert codes == [EXIT_FAILURE, EXIT_FAILURE] and outcomes == ["incomplete", "incomplete"]
-    assert os.readlink(canonical / "config.yaml") == link  # still the same link
+    assert _readlink(canonical / "config.yaml") == link  # still the same link
     assert target.read_text() == "base: 1\n"  # and nothing written through it
     assert (canonical / "config.yaml.legacy").read_text() == "base: 1\nmissing: added\n"
     assert "canonical is a link" in items[0]["detail"]
@@ -1750,10 +2280,10 @@ def test_config_symlink_to_a_directory_is_kept(homes, tmp_path, capsys):
     (legacy / "config.yaml").write_text("base: 1\n")
     canonical.mkdir()
     (tmp_path / "a-directory").mkdir()
-    os.symlink(str(tmp_path / "a-directory"), canonical / "config.yaml")
+    _make_symlink(canonical / "config.yaml", tmp_path / "a-directory", target_is_directory=True)
     codes, outcomes, items = _apply_config_twice(capsys, legacy, canonical)
     assert codes == [EXIT_FAILURE, EXIT_FAILURE] and outcomes == ["incomplete", "incomplete"]
-    assert os.readlink(canonical / "config.yaml") == str(tmp_path / "a-directory")
+    assert _readlink(canonical / "config.yaml") == str(tmp_path / "a-directory")
     assert items[0]["action"] == "CONFLICT"
 
 
@@ -1776,12 +2306,12 @@ def test_canonical_home_link_stays_a_link_and_takes_the_merge(homes, tmp_path, c
     legacy, canonical = homes
     real = tmp_path / "real-home"
     real.mkdir()
-    os.symlink(str(real), canonical)
+    _make_symlink(canonical, real, target_is_directory=True)
     (legacy / "config.yaml").write_text("base: 1\nmissing: added\n")
     (real / "config.yaml").write_text("base: 1\n")
     codes, outcomes, _ = _apply_config_twice(capsys, legacy, canonical)
     assert codes == [0, 0] and outcomes == ["complete", "complete"]
-    assert os.readlink(canonical) == str(real)
+    assert _readlink(canonical) == str(real)
     assert yaml.safe_load((real / "config.yaml").read_text()) == {"base": 1, "missing": "added"}
 
 
@@ -1794,14 +2324,14 @@ def test_broken_destination_link_is_never_replaced(homes, tmp_path, capsys, name
         (legacy / name).write_text("base: 1\nmissing: added\n")
     canonical.mkdir()
     gone = str(tmp_path / "gone" / name)
-    os.symlink(gone, canonical / name)
+    _make_symlink(canonical / name, gone)
     for _ in range(2):
         assert run(apply=True, as_json=True) == EXIT_FAILURE
         report = json.loads(capsys.readouterr().out)
         assert report["outcome"] == "incomplete"
         entry = {u["path"]: u for u in report["unresolved"]}[name]
         assert "broken symbolic link" in entry["detail"]
-        assert os.readlink(canonical / name) == gone and not os.path.lexists(gone)
+        assert _readlink(canonical / name) == gone and not os.path.lexists(gone)
     side = canonical / f"{name}.legacy"
     if name.endswith(".db"):
         assert not side.exists()  # nothing copied; the legacy home keeps the only copy

@@ -18,7 +18,7 @@ import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Mapping, Optional
 
 from tokenpak.telemetry.elo import DEFAULT_ELO_PATH, EloRatings
 
@@ -68,43 +68,94 @@ class RoutingDecision:
 # ---------------------------------------------------------------------------
 
 
-def _load_tiers(tiers_path: str = DEFAULT_TIERS_PATH) -> Dict[str, int]:
+# Cost tiers: 1=cheapest, 2=mid, 3=premium, 4=frontier. Kept here, not
+# imported from the registry, so the legacy map still works without it.
+_TIERS = (1, 2, 3, 4)
+# The tier of a model that the map does not list.
+_UNLISTED_TIER = 2
+
+
+def _load_tiers(tiers_path: str = DEFAULT_TIERS_PATH) -> Dict[str, Optional[int]]:
     """Load model cost tiers from the dynamic model registry.
 
-    Falls back to reading model_tiers.json if the registry is unavailable.
+    Falls back to the static JSON file if the registry is unavailable.
+    A model listed without a tier from 1 to 4 keeps its entry (``None`` from
+    the registry, the value as written from the file), so the rankings can
+    tell it from a model that is not listed.
     """
     try:
-        from tokenpak.models import get_all_tiers
+        from tokenpak.models import get_registry
 
-        return get_all_tiers()
+        return get_registry().get_ranking_tiers()
     except ImportError:
         try:
-            return json.loads(Path(tiers_path).read_text())
+            tiers = json.loads(Path(tiers_path).read_text())
         except (FileNotFoundError, json.JSONDecodeError, OSError):
             return {}
+        # Rankings check each value; a file that is not an object has no tiers.
+        return tiers if isinstance(tiers, dict) else {}
+
+
+def _valid_tier(value: object) -> Optional[int]:
+    """Return *value* when it is a tier from 1 to 4, else ``None``."""
+    # bool is an int subclass, and 2.0 or "2" are not tiers.
+    return value if type(value) is int and value in _TIERS else None
+
+
+def _ranking_tier(model: str, tiers: Mapping[str, object]) -> Optional[int]:
+    """Return the tier that ranks *model*, or ``None`` when it must not rank.
+
+    The exact name decides first, then the name without a provider prefix
+    (e.g. "anthropic/claude-sonnet-4-6"). A model listed without a tier from
+    1 to 4 has no ranking; a model that is not listed ranks as tier 2.
+    """
+    if model in tiers:
+        return _valid_tier(tiers[model])
+    short = model.split("/")[-1]
+    if short in tiers:
+        return _valid_tier(tiers[short])
+    return _UNLISTED_TIER
+
+
+def _ranked(model: str, tiers: Mapping[str, object], lower: bool) -> List[str]:
+    current_tier = _ranking_tier(model, tiers)
+    if current_tier is None:
+        return []
+    candidates = []
+    for m, value in tiers.items():
+        t = _valid_tier(value)
+        if t is None or not isinstance(m, str) or m.startswith("_"):
+            continue
+        if (t < current_tier) if lower else (t > current_tier):
+            candidates.append((m, t))
+    return [m for m, _ in sorted(candidates, key=lambda x: x[1], reverse=not lower)]
 
 
 def get_tier(model: str, tiers: Dict[str, int]) -> int:
-    """Return tier for a model; strip provider prefix if needed. Default: 2."""
-    if model in tiers:
-        return tiers[model]
-    # Try stripping provider prefix (e.g. "anthropic/claude-sonnet-4-6")
-    short = model.split("/")[-1]
-    return tiers.get(short, 2)
+    """Return tier for a model; strip provider prefix if needed.
+
+    Default: 2, also for a model listed without a tier from 1 to 4.
+    """
+    tier = _ranking_tier(model, tiers)
+    return _UNLISTED_TIER if tier is None else tier
 
 
 def cheaper_models(model: str, tiers: Dict[str, int]) -> List[str]:
-    """Return all known models with a lower tier than the given model, sorted cheapest first."""
-    current_tier = get_tier(model, tiers)
-    candidates = [(m, t) for m, t in tiers.items() if not m.startswith("_") and t < current_tier]
-    return [m for m, _ in sorted(candidates, key=lambda x: x[1])]
+    """Return all known models with a lower tier than the given model, sorted cheapest first.
+
+    A model that is not listed ranks as tier 2. A model listed without a tier
+    from 1 to 4 has no cheaper models and is never returned.
+    """
+    return _ranked(model, tiers, lower=True)
 
 
 def more_capable_models(model: str, tiers: Dict[str, int]) -> List[str]:
-    """Return all known models with a higher tier, sorted most capable first."""
-    current_tier = get_tier(model, tiers)
-    candidates = [(m, t) for m, t in tiers.items() if not m.startswith("_") and t > current_tier]
-    return [m for m, _ in sorted(candidates, key=lambda x: x[1], reverse=True)]
+    """Return all known models with a higher tier, sorted most capable first.
+
+    A model that is not listed ranks as tier 2. A model listed without a tier
+    from 1 to 4 has no more capable models and is never returned.
+    """
+    return _ranked(model, tiers, lower=False)
 
 
 # ---------------------------------------------------------------------------

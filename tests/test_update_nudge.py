@@ -13,8 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from tokenpak import _cli_core
+from tokenpak import _cli_core, _update_cache
 from tokenpak.core import _update_check
+from tokenpak.core.runtime import update_pending
 
 
 class _TTY:
@@ -29,7 +30,7 @@ class _NotTTY:
 
 def _cache_at(monkeypatch, tmp_path):
     path = tmp_path / "update_check.json"
-    monkeypatch.setattr(_cli_core, "_update_cache_path", lambda: path)
+    monkeypatch.setattr(_update_cache, "_update_cache_path", lambda: path)
     return path
 
 
@@ -39,7 +40,7 @@ def _consented(monkeypatch):
 
 def _hold_update_cache_lock(cache_path, entered, release):
     """Spawn-safe helper proving the lock excludes a distinct process."""
-    _cli_core._update_cache_path = lambda: Path(cache_path)
+    _update_cache._update_cache_path = lambda: Path(cache_path)
     with _cli_core._update_cache_lock():
         entered.set()
         if not release.wait(timeout=10):
@@ -48,9 +49,17 @@ def _hold_update_cache_lock(cache_path, entered, release):
 
 def _acquire_update_cache_lock(cache_path, entered):
     """Spawn-safe contender for the cross-process lock test."""
-    _cli_core._update_cache_path = lambda: Path(cache_path)
+    _update_cache._update_cache_path = lambda: Path(cache_path)
     with _cli_core._update_cache_lock():
         entered.set()
+
+
+def test_cli_core_uses_shared_update_cache():
+    assert _cli_core._update_nudge_opted_out is _update_cache._update_nudge_opted_out
+    assert _cli_core._update_cache_lock is _update_cache._update_cache_lock
+    assert _cli_core._read_update_cache_state is _update_cache._read_update_cache_state
+    assert _cli_core._read_update_cache is _update_cache._read_update_cache
+    assert not hasattr(_cli_core, "_update_cache_path")
 
 
 def test_update_cache_write_is_atomic_private_and_backward_compatible(monkeypatch, tmp_path):
@@ -480,12 +489,22 @@ def test_update_check_preference_flags_never_touch_network(monkeypatch, tmp_path
 def test_direct_check_does_not_enable_automatic_checks(monkeypatch, tmp_path):
     path = _cache_at(monkeypatch, tmp_path)
     assert _cli_core._set_automatic_update_checks(False)
-    monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", lambda timeout: "999.0.0")
+    consent_before = json.loads(path.read_text())["automatic_checks"]
+    assert consent_before is False
+    monkeypatch.setattr(update_pending, "detect", update_pending.PendingUpdate)
+    lookups = []
+
+    def latest(timeout):
+        lookups.append(timeout)
+        return "999.0.0"
+
+    monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", latest)
 
     args = _cli_core.build_parser().parse_args(["update", "--check"])
     _cli_core.cmd_update(args)
 
-    assert json.loads(path.read_text())["automatic_checks"] is False
+    assert lookups == [5]
+    assert json.loads(path.read_text())["automatic_checks"] is consent_before
 
 
 def test_windows_cache_lock_path_uses_msvcrt(monkeypatch, tmp_path):
@@ -499,8 +518,8 @@ def test_windows_cache_lock_path_uses_msvcrt(monkeypatch, tmp_path):
     lock_path = tmp_path / "update_check.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        _cli_core._lock_update_cache_fd(fd, platform_name="nt")
-        _cli_core._unlock_update_cache_fd(fd, platform_name="nt")
+        _update_cache._lock_update_cache_fd(fd, platform_name="nt")
+        _update_cache._unlock_update_cache_fd(fd, platform_name="nt")
     finally:
         os.close(fd)
 

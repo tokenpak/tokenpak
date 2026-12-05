@@ -65,9 +65,9 @@ def pytest_addoption(parser):
 # consistent.
 #
 # Scope and limits:
-#   - HOME (+ USERPROFILE) only. ``TOKENPAK_HOME`` is deliberately NOT set:
-#     several suites monkeypatch ``Path.home()`` and rely on the documented
-#     env-var-absent resolution order.
+#   - Remove the runner's ``TOKENPAK_`` variables except test switches.
+#     Leave ``TOKENPAK_HOME`` unset so suites that monkeypatch ``Path.home()``
+#     exercise the documented fallback order.
 #   - Tests that monkeypatch HOME / ``Path.home()`` themselves still win:
 #     per-test patches override this process-scoped value.
 # ---------------------------------------------------------------------------
@@ -89,9 +89,93 @@ if _shm.is_dir() and _os.access(_shm, _os.W_OK):
 else:
     _FAKE_HOME = _Path(_tempfile.mkdtemp(prefix="tokenpak-test-home-"))
 _atexit.register(_shutil.rmtree, _FAKE_HOME, ignore_errors=True)
+
+# Pytest's own temporary folders (``tmp_path``, ``tmp_path_factory``) go to
+# memory as well: SQLite commits there do not force small writes to disk.
+# Wait for pytest_configure so pytest has resolved --basetemp from the CLI,
+# PYTEST_ADDOPTS and its supported configuration files. A runner's basetemp
+# or PYTEST_DEBUG_TEMPROOT (even empty) prevents creating an automatic root.
+# TMPDIR is not such an override; use PYTEST_DEBUG_TEMPROOT=$TMPDIR or
+# --basetemp when /dev/shm is too small or crowded for the run.
+#
+# Each run owns only the fresh root it creates. Normal exit removes it,
+# including read-only test folders. An abrupt kill can leave that root;
+# later runs never sweep it, since it may now hold retained artifacts.
+# Children inherit the root and do not own it. Without a writable /dev/shm
+# that allows running programs, pytest uses its usual system temp folder.
+_TEMP_ROOT_ENV = "PYTEST_DEBUG_TEMPROOT"
+_TEMP_ROOT_PREFIX = "tokenpak-pytest-root-"
+
+
+def _remove_temp_root(root, owner_pid, identity):
+    """Remove only this process's original root, without following links."""
+    if _os.getpid() != owner_pid:
+        # A forked child that runs exit handlers must leave its parent's root.
+        return
+
+    def still_owned():
+        try:
+            info = _os.lstat(root)
+        except OSError:
+            return False
+        return (info.st_dev, info.st_ino) == identity and not _os.path.islink(root)
+
+    if not still_owned():
+        return
+    _shutil.rmtree(root, ignore_errors=True)
+    if not still_owned():
+        return
+    try:
+        _os.chmod(root, 0o700)
+    except OSError:
+        pass
+    for dirpath, dirnames, _filenames in _os.walk(root):
+        for name in dirnames:
+            path = _os.path.join(dirpath, name)
+            # A link can point outside the root; only the root's own folders change.
+            if not _os.path.islink(path):
+                try:
+                    _os.chmod(path, 0o700)
+                except OSError:
+                    pass
+    _shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    """Create a fresh automatic root only after pytest resolves runner overrides."""
+    # The inherited environment also makes nested pytest runs non-owners.
+    if config.option.basetemp is not None or _TEMP_ROOT_ENV in _os.environ:
+        return
+    if not (_shm.is_dir() and _os.access(_shm, _os.W_OK)):
+        return
+    try:
+        if _os.statvfs(_shm).f_flag & getattr(_os, "ST_NOEXEC", 0):
+            return
+        root = _tempfile.mkdtemp(prefix=f"{_TEMP_ROOT_PREFIX}{_os.getpid()}-", dir=_shm)
+    except (AttributeError, OSError):
+        return
+    try:
+        info = _os.lstat(root)
+    except OSError:
+        # Identity could not be established. Leave the root alone and let
+        # pytest use its normal destination, without installing cleanup.
+        return
+    _os.environ[_TEMP_ROOT_ENV] = root
+    _atexit.register(_remove_temp_root, root, _os.getpid(), (info.st_dev, info.st_ino))
+
+
 _os.environ["HOME"] = str(_FAKE_HOME)
 # Windows equivalent — harmless elsewhere.
 _os.environ["USERPROFILE"] = str(_FAKE_HOME)
+for _name in tuple(_os.environ):
+    if (
+        _name.startswith("TOKENPAK_")
+        and not _name.startswith("TOKENPAK_TEST_")
+        and _name not in {"TOKENPAK_SNAPSHOT_GEN", "TOKENPAK_RENDER_PROBE"}
+    ):
+        del _os.environ[_name]
+
 # Keep read-mostly tool/model caches warm: libraries honouring XDG
 # (huggingface, torch, ...) would otherwise re-download into the fake
 # home. Only set when the runner has not chosen its own location.
