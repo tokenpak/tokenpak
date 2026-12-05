@@ -526,21 +526,24 @@ def test_review_429_representation(exchange, stream, representation):
         assert result["headers"]["content-length"] == str(len(body))
 
 
+ENCODING_CASES = [
+    (None, None, b"", False),
+    (None, "", b"\xff\x00", True),
+    ("", None, b"busy", False),
+    ("identity", "text/plain; charset=iso-8859-1", b"busy", True),
+    ("GZip", None, b"busy", True),
+    ("gzip, deflate", None, b"busy", False),
+    ("unsupported, gzip", None, b"\xff\x00", True),
+    ("first-unknown, second-unknown", "application/octet-stream", b"\xff\x00", False),
+    ("deflate", "application/problem+json", b"null", True),
+    ("gzip", None, b"", False),
+]
+
+
 @pytest.mark.parametrize("stream", [True, False])
 @pytest.mark.parametrize(
     "encoding,content_type,body,chunked",
-    [
-        (None, None, b"", False),
-        (None, "", b"\xff\x00", True),
-        ("", None, b"busy", False),
-        ("identity", "text/plain; charset=iso-8859-1", b"busy", True),
-        ("GZip", None, b"busy", True),
-        ("gzip, deflate", None, b"busy", False),
-        ("unsupported, gzip", None, b"\xff\x00", True),
-        ("first-unknown, second-unknown", "application/octet-stream", b"\xff\x00", False),
-        ("deflate", "application/problem+json", b"null", True),
-        ("gzip", None, b"", False),
-    ],
+    ENCODING_CASES,
 )
 def test_codex_429_encoding_chains_and_framing(
     exchange, stream, encoding, content_type, body, chunked
@@ -644,3 +647,117 @@ def test_existing_retry_suppression_still_applies(monkeypatch, mode):
     assert not policy.retry_for_exception(
         httpx.ConnectError("fixture"), 0, stream_started=mode == "stream_started"
     ).should_retry
+
+
+@pytest.mark.parametrize("exchange", ["async"], indirect=True)
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("representation", ["gzip", "untyped"])
+def test_review_non_codex_429_representation(exchange, stream, representation):
+    body = b'{"error":{"code":"rate_limit_exceeded"}}'
+    headers = {"Retry-After": "60"}
+    if representation == "gzip":
+        headers.update({"Content-Encoding": "gzip", "Content-Type": "application/json"})
+    result = exchange(
+        [(429, headers, gzip.compress(body) if representation == "gzip" else body)],
+        stream=stream,
+        target="https://api.openai.com/v1/responses",
+    )
+    assert (result["status"], result["attempts"], result["waits"], result["body"]) == (
+        429,
+        3,
+        [60, 60],
+        body,
+    )
+    assert result["headers"].get("content-type") == headers.get("Content-Type")
+    assert "content-encoding" not in result["headers"]
+
+
+@pytest.mark.parametrize("exchange", ["sync"], indirect=True)
+@pytest.mark.parametrize("stream", [True, False])
+def test_review_success_unsupported_encoding(exchange, stream):
+    body = b"opaque bytes"
+    result = exchange([(200, {"Content-Encoding": "unsupported"}, body)], stream=stream)
+    assert (result["status"], result["attempts"], result["waits"], result["body"]) == (
+        200,
+        1,
+        [],
+        body,
+    )
+    assert result["headers"].get("content-encoding") == "unsupported"
+
+
+@pytest.mark.parametrize("exchange,status", [("async", 429), ("sync", 200)], indirect=["exchange"])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("encoding,content_type,body,chunked", ENCODING_CASES)
+def test_non_codex_encoding_chains_and_framing(
+    exchange, status, stream, encoding, content_type, body, chunked
+):
+    headers = {"Retry-After": "60"}
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    if encoding is not None:
+        headers["Content-Encoding"] = encoding
+    if chunked:
+        headers["Transfer-Encoding"] = "chunked"
+    wire_body = body
+    remaining = []
+    for coding in (encoding or "").split(","):
+        coding = coding.strip()
+        if coding.lower() == "gzip":
+            wire_body = gzip.compress(wire_body)
+        elif coding == "deflate":
+            wire_body = zlib.compress(wire_body)
+        elif coding and coding != "identity":
+            remaining.append(coding)
+    result = exchange(
+        [(status, headers, wire_body)],
+        stream=stream,
+        target="https://api.openai.com/v1/responses",
+    )
+    raw_stream = status == 200 and stream
+    assert (result["status"], result["attempts"], result["waits"]) == (
+        (429, 3, [60, 60]) if status == 429 else (200, 1, [])
+    )
+    assert result["body"] == (wire_body if raw_stream else body)
+    expected_type = "text/event-stream" if raw_stream and content_type is None else content_type
+    assert result["headers"].get("content-type") == expected_type
+    assert result["headers"].get("content-encoding") == (
+        encoding if raw_stream else (", ".join(remaining) or None)
+    )
+    if "content-length" in result["headers"]:
+        assert result["headers"]["content-length"] == str(len(result["body"]))
+
+
+@pytest.mark.parametrize("exchange,status", [("async", 429), ("sync", 200)], indirect=["exchange"])
+@pytest.mark.parametrize("stream", [True, False])
+def test_non_codex_unavailable_decoder_preserves_encoding(exchange, status, stream, monkeypatch):
+    from httpx._decoders import SUPPORTED_DECODERS
+
+    monkeypatch.delitem(SUPPORTED_DECODERS, "gzip")
+    body = gzip.compress(b"busy")
+    result = exchange(
+        [(status, {"Content-Encoding": "gzip"}, body)],
+        stream=stream,
+        target="https://api.openai.com/v1/responses",
+    )
+    assert (result["status"], result["attempts"], result["waits"]) == (
+        (429, 3, [0.2, 0.4]) if status == 429 else (200, 1, [])
+    )
+    assert result["body"] == body
+    assert result["headers"].get("content-encoding") == "gzip"
+
+
+@pytest.mark.parametrize("exchange", ["sync"], indirect=True)
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("status", [400, 429, 500])
+def test_non_codex_errors_keep_normalized_envelope(exchange, stream, status):
+    result = exchange(
+        [(status, {"Content-Encoding": "unsupported", "Content-Type": "text/plain"}, b"busy")],
+        stream=stream,
+        target="https://api.openai.com/v1/responses",
+    )
+    assert result["status"] == status
+    assert result["attempts"] == (3 if status == 429 else 1)
+    assert "content-encoding" not in result["headers"]
+    assert result["headers"]["content-type"] == "application/json"
+    assert isinstance(json.loads(result["body"])["error"], dict)

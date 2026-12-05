@@ -640,7 +640,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                 if k.lower()
                 not in ("content-length", "transfer-encoding", "connection", "keep-alive")
             }
-            preserve_rate_limit = retry_policy.preserve_rate_limit_response(upstream.status_code)
+            preserve_rate_limit = upstream.status_code == 429
             if preserve_rate_limit:
                 # aiter_bytes removes only codings available in this HTTPX install.
                 remaining_encodings = ", ".join(
@@ -818,7 +818,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                 if k.lower()
                 not in ("content-length", "transfer-encoding", "connection", "keep-alive")
             }
-            if retry_policy.preserve_rate_limit_response(resp.status_code):
+            if resp.status_code == 429:
                 # resp.content has already passed through HTTPX's decoders.
                 remaining_encodings = ", ".join(
                     coding
