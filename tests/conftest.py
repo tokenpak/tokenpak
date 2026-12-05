@@ -152,7 +152,7 @@ def pytest_configure(config):
         if _os.statvfs(_shm).f_flag & getattr(_os, "ST_NOEXEC", 0):
             return
         root = _tempfile.mkdtemp(prefix=f"{_TEMP_ROOT_PREFIX}{_os.getpid()}-", dir=_shm)
-    except OSError:
+    except (AttributeError, OSError):
         return
     try:
         info = _os.lstat(root)

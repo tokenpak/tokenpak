@@ -52,7 +52,7 @@ def _shm_usable() -> bool:
         return False
     try:
         return not os.statvfs(SHM).f_flag & getattr(os, "ST_NOEXEC", 0)
-    except OSError:
+    except (AttributeError, OSError):
         return False
 
 
@@ -763,6 +763,12 @@ FAILED_STATVFS_PLUGIN = """
     os.statvfs = statvfs
 """
 
+NO_STATVFS_PLUGIN = """
+    import os
+    if hasattr(os, "statvfs"):
+        del os.statvfs
+"""
+
 FAILED_MKDTEMP_PLUGIN = """
     import errno
     import os
@@ -788,6 +794,7 @@ FAILED_MKDTEMP_PLUGIN = """
         READ_ONLY_SHM_PLUGIN,
         NOEXEC_SHM_PLUGIN,
         FAILED_STATVFS_PLUGIN,
+        NO_STATVFS_PLUGIN,
         FAILED_MKDTEMP_PLUGIN.replace("{code}", "ENOSPC"),
         FAILED_MKDTEMP_PLUGIN.replace("{code}", "EACCES"),
     ],
@@ -796,6 +803,7 @@ FAILED_MKDTEMP_PLUGIN = """
         "read-only-dev-shm",
         "noexec-dev-shm",
         "statvfs-fails",
+        "no-statvfs",
         "root-not-made-ENOSPC",
         "root-not-made-EACCES",
     ],
