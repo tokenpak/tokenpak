@@ -1,0 +1,43 @@
+name: Latest dependency releases
+'on':
+  schedule:
+  - cron: 37 9 * * *
+  workflow_dispatch: null
+permissions:
+  contents: read
+jobs:
+  latest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+        - '3.10'
+        - '3.13'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: ${{ matrix.python-version }}
+    - name: Install latest dependency releases
+      run: python -m pip install -e ".[dev]"
+    - name: List installed versions
+      run: python -m pip list
+    - name: Run full applicable Python suite
+      run: |
+        python -m pytest tests/ -q --tb=short \
+          --continue-on-collection-errors \
+          -m "not integration and not chaos and not slow and not needs_fast_host"
+    - name: Run integration, chaos, and slow partitions
+      env:
+        TOKENPAK_TEST_MODE: '1'
+      run: |
+        python -m pytest tests/ -q --tb=short \
+          --continue-on-collection-errors \
+          -m "(integration or chaos or slow) and not needs_fast_host"
+    - name: Explain dependency test failure
+      if: ${{ failure() }}
+      run: echo 'A test failed with the newest dependency releases. The list of installed versions is in this run. The fix is a code change or a version limit in pyproject.toml.' >> "$GITHUB_STEP_SUMMARY"
