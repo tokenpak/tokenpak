@@ -88,6 +88,66 @@ if _shm.is_dir() and _os.access(_shm, _os.W_OK):
 else:
     _FAKE_HOME = _Path(_tempfile.mkdtemp(prefix="tokenpak-test-home-"))
 _atexit.register(_shutil.rmtree, _FAKE_HOME, ignore_errors=True)
+
+# Pytest's own temporary folders (``tmp_path``, ``tmp_path_factory``) go to
+# memory as well. Many tests create SQLite files there and commit with forced
+# syncs; in the system temporary folder each of those is a small synchronous
+# disk write, which slows the suite and adds load to a busy disk. When
+# /dev/shm is a writable folder, this run gets its own root there through
+# PYTEST_DEBUG_TEMPROOT, which pytest reads when it makes its first test
+# folder. Each test still gets its own folder below that root, and the root is
+# removed at exit like the fake home above.
+#
+# The runner's choice wins: when PYTEST_DEBUG_TEMPROOT is in the environment
+# (even empty) or --basetemp is given (see ``pytest_configure`` below), nothing
+# is set or removed here and pytest uses the runner's place. Use one of them
+# to keep the folders of a failed run. Without a writable /dev/shm, or when no
+# folder can be made there, pytest uses the system temporary folder as before.
+_TEMP_ROOT_ENV = "PYTEST_DEBUG_TEMPROOT"
+_OWN_TEMP_ROOT = None
+
+
+def _remove_temp_root(root, owner_pid):
+    """Remove this run's temporary root, also folders a test left read-only."""
+    if _os.getpid() != owner_pid:
+        # A forked child that runs exit handlers must leave its parent's root.
+        return
+    _shutil.rmtree(root, ignore_errors=True)
+    if not _os.path.lexists(root):
+        return
+    for dirpath, dirnames, _filenames in _os.walk(root):
+        for name in dirnames:
+            path = _os.path.join(dirpath, name)
+            # A link can point outside the root; only the root's own folders change.
+            if not _os.path.islink(path):
+                try:
+                    _os.chmod(path, 0o700)
+                except OSError:
+                    pass
+    _shutil.rmtree(root, ignore_errors=True)
+
+
+if _TEMP_ROOT_ENV not in _os.environ and _shm.is_dir() and _os.access(_shm, _os.W_OK):
+    try:
+        _OWN_TEMP_ROOT = _tempfile.mkdtemp(prefix=f"tokenpak-pytest-root-{_os.getpid()}-", dir=_shm)
+    except OSError:
+        _OWN_TEMP_ROOT = None
+    else:
+        _os.environ[_TEMP_ROOT_ENV] = _OWN_TEMP_ROOT
+        _atexit.register(_remove_temp_root, _OWN_TEMP_ROOT, _os.getpid())
+
+
+def pytest_configure(config):
+    """With the runner's --basetemp, drop this run's unused temporary root."""
+    global _OWN_TEMP_ROOT
+    if _OWN_TEMP_ROOT is None or config.option.basetemp is None:
+        return
+    if _os.environ.get(_TEMP_ROOT_ENV) == _OWN_TEMP_ROOT:
+        del _os.environ[_TEMP_ROOT_ENV]
+    _remove_temp_root(_OWN_TEMP_ROOT, _os.getpid())
+    _OWN_TEMP_ROOT = None
+
+
 _os.environ["HOME"] = str(_FAKE_HOME)
 # Windows equivalent — harmless elsewhere.
 _os.environ["USERPROFILE"] = str(_FAKE_HOME)
