@@ -39,6 +39,7 @@ REPORT_ENV = "TOKENPAK_TEST_TEMP_ROOT_REPORT"
 ACTION_ENV = "TOKENPAK_TEST_TEMP_ROOT_ACTION"
 RELEASE_ENV = "TOKENPAK_TEST_TEMP_ROOT_RELEASE"
 OUTSIDE_ENV = "TOKENPAK_TEST_TEMP_ROOT_OUTSIDE"
+ROOTS_ENV = "TOKENPAK_TEST_TEMP_ROOT_CREATED"
 TEMP_ROOT_ENV = "PYTEST_DEBUG_TEMPROOT"
 SHM = Path("/dev/shm")
 ROOT_PREFIX = "tokenpak-pytest-root-"
@@ -81,6 +82,7 @@ def _force_remove(path: Path) -> None:
         return
     if not path.exists():
         return
+    path.chmod(0o700)
     for dirpath, dirnames, _ in os.walk(path):
         for name in dirnames:
             child = os.path.join(dirpath, name)
@@ -98,6 +100,12 @@ def _backdate(path: str | Path) -> None:
     os.utime(path, (then, then))
 
 
+def _record_child_root(path: Path) -> None:
+    info = path.lstat()
+    with Path(os.environ[ROOTS_ENV]).open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps([str(path), info.st_dev, info.st_ino]) + "\n")
+
+
 def test_child_reports_temp_root(tmp_path):
     """Child side of the cases below: report this run's temporary root."""
     report = os.environ.get(REPORT_ENV)
@@ -110,6 +118,10 @@ def test_child_reports_temp_root(tmp_path):
         "env_present": TEMP_ROOT_ENV in os.environ,
         "env": os.environ.get(TEMP_ROOT_ENV),
         "own_roots": _own_roots(os.getpid()),
+        "created_roots": [
+            json.loads(line)[0]
+            for line in Path(os.environ[ROOTS_ENV]).read_text(encoding="utf-8").splitlines()
+        ],
         "gettempdir": tempfile.gettempdir(),
         "home": os.environ.get("HOME"),
     }
@@ -175,17 +187,22 @@ def test_child_reports_temp_root(tmp_path):
             def rmtree(path, *args, **kwargs):
                 if os.fspath(path) == str(root) and not root.is_symlink():
                     root.rename(moved)
+                    _record_child_root(moved)
                     root.symlink_to(os.environ[OUTSIDE_ENV], target_is_directory=True)
+                    _record_child_root(root)
                     return
                 return original_rmtree(path, *args, **kwargs)
 
             shutil.rmtree = rmtree
         else:
             root.rename(moved)
+            _record_child_root(moved)
             if action == "replace-root-link":
                 root.symlink_to(os.environ[OUTSIDE_ENV], target_is_directory=True)
+                _record_child_root(root)
             elif action == "replace-root-folder":
                 root.mkdir()
+                _record_child_root(root)
                 (root / "keep.txt").write_text("replacement\n")
     partial = Path(report + ".part")
     partial.write_text(json.dumps(result), encoding="utf-8")
@@ -197,14 +214,28 @@ def test_child_reports_temp_root(tmp_path):
             time.sleep(0.05)
 
 
+def _cleanup_child_roots(reports: list[Path]) -> None:
+    """Clean only recorded creations, never older roots with a reused PID."""
+    for report in reports:
+        if not report.is_file():
+            continue
+        for line in report.read_text(encoding="utf-8").splitlines():
+            name, device, inode = json.loads(line)
+            path = Path(name)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if (info.st_dev, info.st_ino) == (device, inode):
+                _force_remove(path)
+
+
 @pytest.fixture
-def child_pids():
-    """Pids of the child runs of a case; a root that one left is removed after the case."""
-    pids: list[int] = []
-    yield pids
-    for pid in pids:
-        for leftover in _own_roots(pid):
-            _force_remove(Path(leftover))
+def child_roots():
+    """Exact roots created by child runs; clean leftovers after each case."""
+    reports: list[Path] = []
+    yield reports
+    _cleanup_child_roots(reports)
 
 
 @pytest.fixture
@@ -218,7 +249,7 @@ def planted():
 
 def _start_child(
     workdir: Path,
-    child_pids: list[int],
+    child_roots: list[Path],
     *,
     env: dict[str, str] | None = None,
     args: tuple[str, ...] = (),
@@ -228,6 +259,7 @@ def _start_child(
 ) -> tuple[subprocess.Popen, Path]:
     workdir.mkdir(parents=True, exist_ok=True)
     report = workdir / "report.json"
+    roots_report = workdir / "created-roots.jsonl"
     child_env = {
         key: value
         for key, value in os.environ.items()
@@ -235,16 +267,46 @@ def _start_child(
         if key not in {TEMP_ROOT_ENV, "PYTEST_ADDOPTS", "PYTEST_PLUGINS"}
     }
     child_env[REPORT_ENV] = str(report)
+    child_env[ROOTS_ENV] = str(roots_report)
     if action:
         child_env[ACTION_ENV] = action
-    if plugin is not None:
-        plugin_dir = workdir / "plugin"
-        plugin_dir.mkdir()
-        (plugin_dir / f"{PLUGIN}.py").write_text(textwrap.dedent(plugin), encoding="utf-8")
-        child_env["PYTHONPATH"] = os.pathsep.join(
-            part for part in (str(plugin_dir), child_env.get("PYTHONPATH")) if part
-        )
-        args = ("-p", PLUGIN, *args)
+    bootstrap = f"""
+        import json
+        import os
+        import tempfile
+
+        _root_lstat = os.lstat
+        _roots_report = {str(roots_report)!r}
+        try:
+            with open(_roots_report, "a", encoding="utf-8"):
+                pass
+        except OSError as error:
+            raise RuntimeError("cannot record child temp roots") from error
+    """
+    tracker = f"""
+        _root_mkdtemp = tempfile.mkdtemp
+
+        def tracked_mkdtemp(*args, **kwargs):
+            path = _root_mkdtemp(*args, **kwargs)
+            if kwargs.get("prefix", "").startswith({ROOT_PREFIX!r}):
+                try:
+                    info = _root_lstat(path)
+                    with open(_roots_report, "a", encoding="utf-8") as handle:
+                        handle.write(json.dumps([path, info.st_dev, info.st_ino]) + "\\n")
+                except OSError as error:
+                    raise RuntimeError("cannot record child temp roots") from error
+            return path
+
+        tempfile.mkdtemp = tracked_mkdtemp
+    """
+    plugin = "\n".join(textwrap.dedent(part) for part in (bootstrap, plugin or "", tracker))
+    plugin_dir = workdir / "plugin"
+    plugin_dir.mkdir()
+    (plugin_dir / f"{PLUGIN}.py").write_text(textwrap.dedent(plugin), encoding="utf-8")
+    child_env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(plugin_dir), child_env.get("PYTHONPATH")) if part
+    )
+    args = ("-p", PLUGIN, *args)
     child_env.update(env or {})
     proc = subprocess.Popen(
         [
@@ -270,7 +332,7 @@ def _start_child(
         stderr=subprocess.PIPE,
         text=True,
     )
-    child_pids.append(proc.pid)
+    child_roots.append(roots_report)
     return proc, report
 
 
@@ -300,18 +362,98 @@ def _wait_for_report(proc: subprocess.Popen, report: Path) -> dict:
     return json.loads(report.read_text(encoding="utf-8"))
 
 
-def _run_child(workdir: Path, child_pids: list[int], **kwargs) -> dict:
-    return _finish_child(*_start_child(workdir, child_pids, **kwargs))
+def _run_child(workdir: Path, child_roots: list[Path], **kwargs) -> dict:
+    return _finish_child(*_start_child(workdir, child_roots, **kwargs))
 
 
-def test_child_report_write_failure_is_not_silenced(tmp_path, child_pids):
+def test_child_report_write_failure_is_not_silenced(tmp_path, child_roots):
     blocked = tmp_path / "report.json.part"
     blocked.mkdir()
-    proc, _ = _start_child(tmp_path, child_pids)
+    proc, _ = _start_child(tmp_path, child_roots)
     with proc:
         out, err = proc.communicate(timeout=100)
     assert proc.returncode == 1, out + err
     assert "IsADirectoryError" in out or "PermissionError" in out
+
+
+@needs_shm
+@pytest.mark.parametrize("phase", ["initial", "append"])
+def test_child_root_record_write_failure_is_not_silenced(tmp_path, child_roots, phase):
+    record = tmp_path / "created-roots.jsonl"
+    created = tmp_path / "known-creation"
+    existing = set(SHM.glob(f"{ROOT_PREFIX}*"))
+    plugin = None
+    if phase == "initial":
+        record.mkdir()
+    else:
+        plugin = f"""
+            from pathlib import Path
+            _before_record_failure = tempfile.mkdtemp
+            def create_then_block_record(*args, **kwargs):
+                path = _before_record_failure(*args, **kwargs)
+                if kwargs.get("prefix", "").startswith({ROOT_PREFIX!r}):
+                    Path({str(created)!r}).write_text(path, encoding="utf-8")
+                    Path(_roots_report).unlink()
+                    Path(_roots_report).mkdir()
+                return path
+            tempfile.mkdtemp = create_then_block_record
+
+            def pytest_configure(config):
+                tempfile.mkdtemp(prefix=f"{ROOT_PREFIX}{{os.getpid()}}-record-probe-", dir={str(SHM)!r})
+        """
+    proc, _ = _start_child(tmp_path, child_roots, plugin=plugin)
+    try:
+        with proc:
+            out, err = proc.communicate(timeout=100)
+        assert proc.returncode != 0, out + err
+        assert "cannot record child temp roots" in out + err
+        if phase == "initial":
+            assert not (set(map(Path, _own_roots(proc.pid))) - existing)
+    finally:
+        if created.is_file():
+            _force_remove(Path(created.read_text(encoding="utf-8")))
+
+
+@needs_shm
+def test_child_cleanup_keeps_a_retained_root_with_reused_pid(tmp_path, child_roots):
+    retained_report = tmp_path / "retained-path"
+    plugin = f"""
+        from pathlib import Path
+        retained = Path(tempfile.mkdtemp(prefix=f"{ROOT_PREFIX}{{os.getpid()}}-retained-", dir={str(SHM)!r}))
+        (retained / "keep.txt").write_text("retained")
+        Path({str(retained_report)!r}).write_text(str(retained), encoding="utf-8")
+    """
+    try:
+        _run_child(tmp_path / "child", child_roots, plugin=plugin)
+        retained = Path(retained_report.read_text(encoding="utf-8"))
+        _cleanup_child_roots(child_roots)
+        assert (retained / "keep.txt").read_text() == "retained"
+    finally:
+        if retained_report.is_file():
+            _force_remove(Path(retained_report.read_text(encoding="utf-8")))
+
+
+@pytest.mark.parametrize("replacement", [False, True], ids=["read-only", "replacement"])
+def test_child_cleanup_uses_recorded_identity(tmp_path, replacement):
+    root = tmp_path / "created"
+    root.mkdir()
+    info = root.lstat()
+    report = tmp_path / "created-roots.jsonl"
+    report.write_text(json.dumps([str(root), info.st_dev, info.st_ino]) + "\n", encoding="utf-8")
+    if replacement:
+        root.rename(tmp_path / "original")
+        root.mkdir()
+    (root / "keep.txt").write_text("data")
+    root.chmod(0o500)
+    try:
+        _cleanup_child_roots([report])
+        if replacement:
+            assert (root / "keep.txt").read_text() == "data"
+        else:
+            assert not root.exists()
+    finally:
+        if root.exists():
+            root.chmod(0o700)
 
 
 def _assert_system_temp(result: dict) -> None:
@@ -321,12 +463,13 @@ def _assert_system_temp(result: dict) -> None:
 
 
 @pytest.mark.parametrize("console", [False, True], ids=["module", "console"])
-def test_tmp_path_is_in_memory_when_dev_shm_is_usable(tmp_path, child_pids, console):
-    result = _run_child(tmp_path, child_pids, console=console)
+def test_tmp_path_is_in_memory_when_dev_shm_is_usable(tmp_path, child_roots, console):
+    result = _run_child(tmp_path, child_roots, console=console)
     if not SHM_USABLE:
         _assert_system_temp(result)
         return
     root = result["env"]
+    assert result["created_roots"] == [root]
     assert result["own_roots"] == [root]
     assert Path(root).parent == SHM
     assert _under(result["tmp_path"], root)
@@ -337,8 +480,8 @@ def test_tmp_path_is_in_memory_when_dev_shm_is_usable(tmp_path, child_pids, cons
 
 @needs_shm
 @not_as_root
-def test_root_is_removed_when_a_test_left_read_only_folders(tmp_path, child_pids):
-    result = _run_child(tmp_path, child_pids, action="read-only")
+def test_root_is_removed_when_a_test_left_read_only_folders(tmp_path, child_roots):
+    result = _run_child(tmp_path, child_roots, action="read-only")
     assert result["own_roots"] == [result["env"]]
     assert not os.path.lexists(result["env"])
 
@@ -346,7 +489,7 @@ def test_root_is_removed_when_a_test_left_read_only_folders(tmp_path, child_pids
 @needs_shm
 @not_as_root
 @pytest.mark.parametrize("refused", [False, True], ids=["writable-again", "chmod-refused"])
-def test_cleanup_of_a_read_only_root(tmp_path, child_pids, refused):
+def test_cleanup_of_a_read_only_root(tmp_path, child_roots, refused):
     plugin = """
         import os
         _chmod = os.chmod
@@ -357,7 +500,7 @@ def test_cleanup_of_a_read_only_root(tmp_path, child_pids, refused):
         os.chmod = chmod
     """
     result = _run_child(
-        tmp_path, child_pids, action="read-only-root", plugin=plugin if refused else None
+        tmp_path, child_roots, action="read-only-root", plugin=plugin if refused else None
     )
     root = Path(result["env"])
     if refused:
@@ -369,7 +512,7 @@ def test_cleanup_of_a_read_only_root(tmp_path, child_pids, refused):
 
 @needs_shm
 @not_as_root
-def test_cleanup_leaves_folders_outside_the_root(tmp_path, child_pids):
+def test_cleanup_leaves_folders_outside_the_root(tmp_path, child_roots):
     outside = tmp_path / "outside"
     (outside / "inner").mkdir(parents=True)
     (outside / "inner" / "keep.txt").write_text("keep\n")
@@ -377,7 +520,7 @@ def test_cleanup_leaves_folders_outside_the_root(tmp_path, child_pids):
     (outside / "inner").chmod(0o550)
     try:
         result = _run_child(
-            tmp_path / "child", child_pids, action="link", env={OUTSIDE_ENV: str(outside)}
+            tmp_path / "child", child_roots, action="link", env={OUTSIDE_ENV: str(outside)}
         )
         assert not os.path.lexists(result["env"])
         assert stat.S_IMODE(outside.stat().st_mode) == 0o750
@@ -406,8 +549,8 @@ REFUSED_CHMOD_PLUGIN = """
 
 @needs_shm
 @not_as_root
-def test_cleanup_goes_on_after_a_folder_it_cannot_open(tmp_path, child_pids):
-    result = _run_child(tmp_path, child_pids, action="chmod-fails", plugin=REFUSED_CHMOD_PLUGIN)
+def test_cleanup_goes_on_after_a_folder_it_cannot_open(tmp_path, child_roots):
+    result = _run_child(tmp_path, child_roots, action="chmod-fails", plugin=REFUSED_CHMOD_PLUGIN)
     # The folder that stayed read-only is left; everything else is removed.
     assert (Path(result["tmp_path"]) / "locked-a" / "state.db").is_file()
     assert not os.path.lexists(result["locked_b"])
@@ -415,15 +558,15 @@ def test_cleanup_goes_on_after_a_folder_it_cannot_open(tmp_path, child_pids):
 
 @needs_shm
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-def test_forked_child_leaves_the_root_of_its_parent(tmp_path, child_pids):
-    result = _run_child(tmp_path, child_pids, action="fork")
+def test_forked_child_leaves_the_root_of_its_parent(tmp_path, child_roots):
+    result = _run_child(tmp_path, child_roots, action="fork")
     assert result["root_kept_after_fork"] is True
     assert not os.path.lexists(result["env"])
 
 
 @needs_shm
-def test_nested_run_with_basetemp_leaves_the_outer_root(tmp_path, child_pids):
-    result = _run_child(tmp_path, child_pids, action="nested")
+def test_nested_run_with_basetemp_leaves_the_outer_root(tmp_path, child_roots):
+    result = _run_child(tmp_path, child_roots, action="nested")
     assert result["nested_exit"] == 0
     assert result["root_kept_after_nested"] is True
     assert result["env_after_nested"] == result["env"]
@@ -434,13 +577,13 @@ def test_nested_run_with_basetemp_leaves_the_outer_root(tmp_path, child_pids):
 @pytest.mark.parametrize(
     "action", ["replace-root-link", "replace-root-folder", "remove-root", "replace-during-cleanup"]
 )
-def test_cleanup_keeps_a_replacement_at_its_original_path(tmp_path, child_pids, action):
+def test_cleanup_keeps_a_replacement_at_its_original_path(tmp_path, child_roots, action):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "keep.txt").write_text("outside\n")
     (outside / "inner").mkdir(mode=0o550)
     result = _run_child(
-        tmp_path / "child", child_pids, action=action, env={OUTSIDE_ENV: str(outside)}
+        tmp_path / "child", child_roots, action=action, env={OUTSIDE_ENV: str(outside)}
     )
     root = Path(result["env"])
     if action in {"replace-root-link", "replace-during-cleanup"}:
@@ -455,9 +598,9 @@ def test_cleanup_keeps_a_replacement_at_its_original_path(tmp_path, child_pids, 
 
 
 @needs_shm
-def test_root_of_a_killed_run_is_kept_by_the_next_run(tmp_path, child_pids):
+def test_root_of_a_killed_run_is_kept_by_the_next_run(tmp_path, child_roots):
     proc, report = _start_child(
-        tmp_path / "killed", child_pids, action="wait", env={RELEASE_ENV: str(tmp_path / "never")}
+        tmp_path / "killed", child_roots, action="wait", env={RELEASE_ENV: str(tmp_path / "never")}
     )
     killed = _wait_for_report(proc, report)
     try:
@@ -466,23 +609,25 @@ def test_root_of_a_killed_run_is_kept_by_the_next_run(tmp_path, child_pids):
         root = killed["env"]
         # No exit handler ran, so the root is still there.
         assert os.path.isdir(root)
-        following = _run_child(tmp_path / "next", child_pids)
+        following = _run_child(tmp_path / "next", child_roots)
         assert (Path(killed["tmp_path"]) / "marker.txt").is_file()
         assert following["own_roots"] == [following["env"]]
     finally:
         _force_remove(Path(killed["home"]))
+    _cleanup_child_roots(child_roots)
+    assert not os.path.lexists(root)
 
 
 @needs_shm
-def test_root_of_a_running_run_is_kept(tmp_path, child_pids):
+def test_root_of_a_running_run_is_kept(tmp_path, child_roots):
     release = tmp_path / "release"
     proc, report = _start_child(
-        tmp_path / "running", child_pids, action="wait", env={RELEASE_ENV: str(release)}
+        tmp_path / "running", child_roots, action="wait", env={RELEASE_ENV: str(release)}
     )
     try:
         running = _wait_for_report(proc, report)
         root = running["env"]
-        other = _run_child(tmp_path / "other", child_pids)
+        other = _run_child(tmp_path / "other", child_roots)
         assert os.path.isdir(root)
         # The other run passed over the held root and still went to memory.
         assert other["own_roots"] == [other["env"]]
@@ -508,7 +653,7 @@ def _plant(planted: list[Path]) -> Path:
 
 @needs_shm
 @not_as_root
-def test_next_run_leaves_a_link_named_like_a_root(tmp_path, child_pids, planted):
+def test_next_run_leaves_a_link_named_like_a_root(tmp_path, child_roots, planted):
     target = tmp_path / "target"
     (target / "inner").mkdir(parents=True)
     (target / LOCK_NAME).touch()
@@ -518,7 +663,7 @@ def test_next_run_leaves_a_link_named_like_a_root(tmp_path, child_pids, planted)
     link.symlink_to(target, target_is_directory=True)
     planted.append(link)
     try:
-        result = _run_child(tmp_path / "child", child_pids)
+        result = _run_child(tmp_path / "child", child_roots)
         assert result["own_roots"] == [result["env"]]
         assert link.is_symlink()
         assert (target / LOCK_NAME).is_file()
@@ -528,13 +673,13 @@ def test_next_run_leaves_a_link_named_like_a_root(tmp_path, child_pids, planted)
 
 
 @pytest.mark.parametrize("with_basetemp", [False, True], ids=["env", "env-and-basetemp"])
-def test_runner_temp_root_is_used_and_kept(tmp_path, child_pids, with_basetemp):
+def test_runner_temp_root_is_used_and_kept(tmp_path, child_roots, with_basetemp):
     runner_root = tmp_path / "runner-root"
     runner_root.mkdir()
     basetemp = tmp_path / "runner-basetemp"
     args = (f"--basetemp={basetemp}",) if with_basetemp else ()
     result = _run_child(
-        tmp_path / "child", child_pids, env={TEMP_ROOT_ENV: str(runner_root)}, args=args
+        tmp_path / "child", child_roots, env={TEMP_ROOT_ENV: str(runner_root)}, args=args
     )
     assert result["env"] == str(runner_root)
     assert result["own_roots"] == []
@@ -561,7 +706,7 @@ def test_runner_temp_root_is_used_and_kept(tmp_path, child_pids, with_basetemp):
         "pytest.toml",
     ],
 )
-def test_runner_basetemp_is_used_and_kept(tmp_path, child_pids, form):
+def test_runner_basetemp_is_used_and_kept(tmp_path, child_roots, form):
     basetemp = tmp_path / "runner basetemp"
     option = f"--basetemp={basetemp}"
     attempts = tmp_path / "automatic-root-attempts"
@@ -593,7 +738,7 @@ def test_runner_basetemp_is_used_and_kept(tmp_path, child_pids, form):
             section = "tool:pytest" if form == "setup.cfg" else "pytest"
             config.write_text(f"[{section}]\naddopts = {shlex.quote(option)}\n", encoding="utf-8")
         args = ("-c", str(config))
-    result = _run_child(tmp_path / "child", child_pids, args=args, env=env, plugin=plugin)
+    result = _run_child(tmp_path / "child", child_roots, args=args, env=env, plugin=plugin)
     child_tmp = Path(result["tmp_path"])
     assert _under(child_tmp, basetemp)
     assert (child_tmp / "marker.txt").is_file()
@@ -605,7 +750,7 @@ def test_runner_basetemp_is_used_and_kept(tmp_path, child_pids, form):
 
 @needs_shm
 @pytest.mark.parametrize("override", ["default", "env", "basetemp", "addopts", "config"])
-def test_retained_old_root_survives_subsequent_runs(tmp_path, child_pids, planted, override):
+def test_retained_old_root_survives_subsequent_runs(tmp_path, child_roots, planted, override):
     retained = _plant(planted)
     sentinel = retained / "pytest-of-someone" / "locked" / "state.db"
     args = ()
@@ -624,12 +769,12 @@ def test_retained_old_root_survives_subsequent_runs(tmp_path, child_pids, plante
             config = tmp_path / "pytest.ini"
             config.write_text(f"[pytest]\naddopts = {option}\n", encoding="utf-8")
             args = ("-c", str(config))
-    result = _run_child(tmp_path / "first", child_pids, args=args, env=env)
+    result = _run_child(tmp_path / "first", child_roots, args=args, env=env)
     assert sentinel.read_bytes() == b"x"
     kept_marker = Path(result["tmp_path"]) / "marker.txt"
     if override != "default":
         assert kept_marker.is_file()
-    following = _run_child(tmp_path / "next", child_pids)
+    following = _run_child(tmp_path / "next", child_roots)
     assert sentinel.read_bytes() == b"x"
     if override != "default":
         assert kept_marker.is_file()
@@ -639,7 +784,7 @@ def test_retained_old_root_survives_subsequent_runs(tmp_path, child_pids, plante
         _assert_system_temp(following)
 
 
-def test_basetemp_keeps_a_value_another_plugin_set(tmp_path, child_pids):
+def test_basetemp_keeps_a_value_another_plugin_set(tmp_path, child_roots):
     other = tmp_path / "other-root"
     other.mkdir()
     plugin = f"""
@@ -654,15 +799,15 @@ def test_basetemp_keeps_a_value_another_plugin_set(tmp_path, child_pids):
     """
     basetemp = tmp_path / "runner-basetemp"
     result = _run_child(
-        tmp_path / "child", child_pids, args=(f"--basetemp={basetemp}",), plugin=plugin
+        tmp_path / "child", child_roots, args=(f"--basetemp={basetemp}",), plugin=plugin
     )
     assert result["env"] == str(other)
     assert result["own_roots"] == []
     assert _under(result["tmp_path"], basetemp)
 
 
-def test_blank_runner_value_is_left_to_pytest(tmp_path, child_pids):
-    result = _run_child(tmp_path, child_pids, env={TEMP_ROOT_ENV: ""})
+def test_blank_runner_value_is_left_to_pytest(tmp_path, child_roots):
+    result = _run_child(tmp_path, child_roots, env={TEMP_ROOT_ENV: ""})
     assert result["env_present"] is True
     assert result["env"] == ""
     assert result["own_roots"] == []
@@ -672,12 +817,12 @@ def test_blank_runner_value_is_left_to_pytest(tmp_path, child_pids):
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX byte paths")
 @pytest.mark.parametrize("override", ["env", "basetemp"])
-def test_runner_byte_path_is_used_and_kept(tmp_path, child_pids, override):
+def test_runner_byte_path_is_used_and_kept(tmp_path, child_roots, override):
     root = tmp_path / "runner-\udcff"
     root.mkdir()
     result = _run_child(
         tmp_path / "child",
-        child_pids,
+        child_roots,
         env={TEMP_ROOT_ENV: str(root)} if override == "env" else {},
         args=(f"--basetemp={root}",) if override == "basetemp" else (),
     )
@@ -687,7 +832,7 @@ def test_runner_byte_path_is_used_and_kept(tmp_path, child_pids, override):
 
 
 @needs_shm
-def test_identity_failure_uses_system_temp_without_removing_unknown_root(tmp_path, child_pids):
+def test_identity_failure_uses_system_temp_without_removing_unknown_root(tmp_path, child_roots):
     plugin = """
         import os
         _lstat = os.lstat
@@ -697,7 +842,7 @@ def test_identity_failure_uses_system_temp_without_removing_unknown_root(tmp_pat
             return _lstat(path, *args, **kwargs)
         os.lstat = lstat
     """
-    result = _run_child(tmp_path, child_pids, plugin=plugin)
+    result = _run_child(tmp_path, child_roots, plugin=plugin)
     assert not result["env_present"]
     assert _under(result["tmp_path"], result["gettempdir"])
     assert len(result["own_roots"]) == 1
@@ -815,7 +960,7 @@ FAILED_MKDTEMP_PLUGIN = """
     ],
 )
 @pytest.mark.parametrize("console", [False, True], ids=["module", "console"])
-def test_system_temp_folder_without_a_usable_dev_shm(tmp_path, child_pids, plugin, console):
-    result = _run_child(tmp_path, child_pids, plugin=plugin, console=console)
+def test_system_temp_folder_without_a_usable_dev_shm(tmp_path, child_roots, plugin, console):
+    result = _run_child(tmp_path, child_roots, plugin=plugin, console=console)
     # A root that could not be completed is not left behind either.
     _assert_system_temp(result)
