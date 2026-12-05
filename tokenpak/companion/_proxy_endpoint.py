@@ -40,6 +40,15 @@ DEFAULT_PROXY_PORT = 8766
 _T = TypeVar("_T")
 
 
+def health_is_live(payload: object) -> bool:
+    """Accept a versioned proxy health response that can start a session."""
+    return (
+        isinstance(payload, dict)
+        and payload.get("status") in ("ok", "degraded")
+        and bool(payload.get("version"))
+    )
+
+
 def _environ(environ: Mapping[str, str] | None) -> Mapping[str, str]:
     return os.environ if environ is None else environ
 
