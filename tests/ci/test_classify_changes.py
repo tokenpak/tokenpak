@@ -33,6 +33,7 @@ from scripts.ci.classify_changes import (
         ("sdk/src/index.ts", "javascript_sdk"),
         ("packages/tokenpak-js/src/index.ts", "javascript_sdk"),
         (".github/workflows/ci.yml", "workflow_release"),
+        (".github/gate-inventory/ci.yml.sha256", "workflow_release"),
         ("scripts/ci/classify_changes.py", "workflow_release"),
         ("tests/ci/test_classify_changes.py", "workflow_release"),
         ("tests/telemetry/test_storage.py", "migration_storage"),
