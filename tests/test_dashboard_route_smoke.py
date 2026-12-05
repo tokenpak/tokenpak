@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -205,10 +205,12 @@ def test_vault_ingest_unrenderable_validation(post_vault_entry, tmp_path, entry,
 
 @pytest.mark.parametrize("failure", ["surrogate", "non-finite", "invalid-key", "cycle", "missing"])
 def test_vault_ingest_unrenderable_metadata(vault_client, monkeypatch, failure):
+    from fastapi import routing
     from fastapi.exceptions import RequestValidationError
 
+    from tokenpak.vault.ingest.api import ingest_single
+
     client, path = vault_client
-    route = next(route for route in client.app.routes if route.path == path)
 
     error = {
         "type": "value_error",
@@ -228,12 +230,13 @@ def test_vault_ingest_unrenderable_metadata(vault_client, monkeypatch, failure):
     else:
         del error["msg"]
 
-    def reject_body(*args, **kwargs):
-        raise RequestValidationError([error])
-
-    monkeypatch.setattr(route.dependant.body_params[0], "validate", reject_body)
+    # Inject after routing so this also works with lazily included routers.
+    reject_request = AsyncMock(side_effect=RequestValidationError([error]))
+    monkeypatch.setattr(routing, "solve_dependencies", reject_request)
     response = client.post(path, json={"model": "synthetic", "tokens": 0, "cost": 0})
 
+    reject_request.assert_awaited_once()
+    assert reject_request.await_args.kwargs["dependant"].call is ingest_single
     assert response.status_code == 422, response.text
     assert response.json() == {
         "detail": [{"loc": [], "type": "value_error", "msg": "Invalid request"}]

@@ -24,6 +24,7 @@ import json
 import time
 import uuid
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -120,11 +121,12 @@ def test_query_export_default_validation(query_client, value):
     "failure", ["surrogate", "non-finite", "invalid-key", "cycle", "missing", "input-only"]
 )
 def test_query_entries_validation_rendering(query_client, monkeypatch, failure):
+    from fastapi import routing
     from fastapi.exceptions import RequestValidationError
 
+    from tokenpak.telemetry.query.api import query_entries
+
     path = "/query/entries"
-    route = next(route for route in query_client.app.routes if route.path == path)
-    limit = next(param for param in route.dependant.query_params if param.name == "limit")
 
     error = {
         "type": "value_error",
@@ -144,14 +146,15 @@ def test_query_entries_validation_rendering(query_client, monkeypatch, failure):
     elif failure == "missing":
         del error["msg"]
 
-    def reject_limit(*args, **kwargs):
-        raise RequestValidationError([error])
-
-    monkeypatch.setattr(limit, "validate", reject_limit)
+    # Inject after routing so this also works with lazily included routers.
+    reject_request = AsyncMock(side_effect=RequestValidationError([error]))
+    monkeypatch.setattr(routing, "solve_dependencies", reject_request)
     response = query_client.get(
         path, params={"start_date": "2026-01-01", "end_date": "2026-01-01", "limit": 1}
     )
 
+    reject_request.assert_awaited_once()
+    assert reject_request.await_args.kwargs["dependant"].call is query_entries
     assert response.status_code == 422, response.text
     expected = {"loc": [], "type": "value_error", "msg": "Invalid request"}
     if failure == "input-only":
