@@ -610,8 +610,37 @@ jobs:
         run: test -f package.json && test -f package-lock.json
       - name: Frozen dependency install
         run: npm ci
+      - name: Remove committed build before rebuilding
+        if: ${{ matrix.package-directory == 'sdk' }}
+        # Not `npm run clean` (`rm -rf dist/`): a package script change cannot keep
+        # stale files, and a committed dist symlink is removed, not followed.
+        run: rm -rf dist
       - name: Build and typecheck
         run: npm run build
+      - name: Verify committed build matches a fresh build
+        if: ${{ matrix.package-directory == 'sdk' }}
+        run: |
+          # The whole repository, so build output that tsconfig sends outside dist
+          # is compared too; only the installed dependencies are left out.
+          changes="$(git status --porcelain --ignored --untracked-files=all -- ':(top)' ':(top,exclude)sdk/node_modules')"
+          entries="$(git ls-files --stage --full-name -- dist)"
+          # git status does not look inside a gitlink, so dist must hold plain files.
+          not_files="$(printf '%s\n' "$entries" | awk '$1 != "100644"')"
+          if [ -z "$entries" ]; then
+            not_files="(sdk/dist has no committed files)"
+          fi
+          if [ -n "$changes" ]; then
+            echo "Files that differ from a fresh build:"
+            printf '%s\n' "$changes"
+          fi
+          if [ -n "$not_files" ]; then
+            echo "Committed entries in sdk/dist that are not plain files (mode 100644):"
+            printf '%s\n' "$not_files"
+          fi
+          if [ -n "$changes$not_files" ]; then
+            echo "::error::sdk/dist does not match a fresh build of sdk/src; run \`npm run build\` in \`sdk/\` and commit \`sdk/dist\`."
+            exit 1
+          fi
       - name: Run SDK tests
         run: npm test -- --runInBand
       - name: Audit production and development dependencies
