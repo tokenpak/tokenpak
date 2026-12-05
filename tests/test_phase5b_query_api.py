@@ -24,6 +24,7 @@ import json
 import time
 import uuid
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -116,6 +117,51 @@ def test_query_export_default_validation(query_client, value):
     }
 
 
+@pytest.mark.parametrize(
+    "failure", ["surrogate", "non-finite", "invalid-key", "cycle", "missing", "input-only"]
+)
+def test_query_entries_validation_rendering(query_client, monkeypatch, failure):
+    from fastapi import routing
+    from fastapi.exceptions import RequestValidationError
+
+    from tokenpak.telemetry.query.api import query_entries
+
+    path = "/query/entries"
+
+    error = {
+        "type": "value_error",
+        "loc": ("query", "limit"),
+        "msg": "Synthetic error",
+        "input": float("nan"),
+    }
+    if failure == "surrogate":
+        error["msg"] = "\ud800"
+    elif failure == "non-finite":
+        error["loc"] = ("query", float("inf"))
+    elif failure == "invalid-key":
+        error["ctx"] = {("key",): 1}
+    elif failure == "cycle":
+        error["ctx"] = cycle = {}
+        cycle["self"] = cycle
+    elif failure == "missing":
+        del error["msg"]
+
+    # Inject after routing so this also works with lazily included routers.
+    reject_request = AsyncMock(side_effect=RequestValidationError([error]))
+    monkeypatch.setattr(routing, "solve_dependencies", reject_request)
+    response = query_client.get(
+        path, params={"start_date": "2026-01-01", "end_date": "2026-01-01", "limit": 1}
+    )
+
+    reject_request.assert_awaited_once()
+    assert reject_request.await_args.kwargs["dependant"].call is query_entries
+    assert response.status_code == 422, response.text
+    expected = {"loc": [], "type": "value_error", "msg": "Invalid request"}
+    if failure == "input-only":
+        expected = {"loc": ["query", "limit"], "type": "value_error", "msg": "Synthetic error"}
+    assert response.json() == {"detail": [expected]}
+
+
 def test_query_export_preserves_success_and_http_errors(query_client):
     date = "2026-01-01"
     response = query_client.post("/query/export", json={"start_date": date, "end_date": date})
@@ -139,6 +185,10 @@ def test_query_export_preserves_success_and_http_errors(query_client):
     response = query_client.post("/query/export", json={"start_date": "invalid", "end_date": date})
     assert response.status_code == 400
     assert response.json()["detail"].startswith("Invalid date format:")
+
+    response = query_client.get("/query/entries", params={"start_date": date, "end_date": date})
+    assert response.status_code == 200
+    assert response.json()["entries"] == [{"id": "synthetic-entry"}]
 
     response = query_client.get(
         "/query/entries", params={"start_date": date, "end_date": date, "limit": 0}
