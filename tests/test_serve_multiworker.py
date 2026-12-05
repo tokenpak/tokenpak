@@ -14,7 +14,7 @@ Covers all acceptance criteria:
 from __future__ import annotations
 
 import argparse
-import csv
+import ctypes
 import os
 import signal
 import subprocess
@@ -22,6 +22,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from ctypes import wintypes
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -79,31 +82,9 @@ def _post_json(url: str, payload: dict, timeout: float = 5.0) -> dict:
         return json.loads(r.read())
 
 
-def _process_table() -> dict[int, tuple[int, str]]:
-    """Map live PIDs to (parent PID on Windows, group ID on POSIX) and start time."""
-    if os.name == "nt":
-        result = subprocess.check_output(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "$ErrorActionPreference = 'Stop'; "
-                "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | "
-                "Select-Object ProcessId,ParentProcessId,"
-                "@{Name='Started';Expression={$_.CreationDate.Ticks}} | "
-                "ConvertTo-Csv -NoTypeInformation",
-            ],
-            text=True,
-            timeout=5,
-        )
-        return {
-            int(row["ProcessId"]): (int(row["ParentProcessId"]), row["Started"])
-            for row in csv.DictReader(result.splitlines())
-        }
-
+def _process_group(group_id):
     if sys.platform.startswith("linux"):
-        processes = {}
+        alive = []
         for entry in Path("/proc").iterdir():
             if not entry.name.isdecimal():
                 continue
@@ -113,63 +94,22 @@ def _process_table() -> dict[int, tuple[int, str]]:
                 continue
             # comm can contain spaces and parentheses. The state follows the last ')'.
             fields = stat.rsplit(b")", 1)[1].split()
-            if fields[0] not in (b"Z", b"X"):
-                processes[int(entry.name)] = (int(fields[2]), fields[19].decode("ascii"))
-        return processes
+            if fields[0] not in (b"Z", b"X") and int(fields[2]) == group_id:
+                alive.append(int(entry.name))
+        return sorted(alive)
 
-    result = subprocess.check_output(
-        ["ps", "-axo", "pid=,pgid=,stat=,lstart="], text=True, timeout=5
+    result = subprocess.check_output(["ps", "-axo", "pid=,pgid=,stat="], text=True, timeout=5)
+    return sorted(
+        int(pid)
+        for pid, group, status in (line.split() for line in result.splitlines())
+        if int(group) == group_id and not status.startswith("Z")
     )
-    processes = {}
-    for line in result.splitlines():
-        pid, group, status, started = line.split(maxsplit=3)
-        if not status.startswith("Z"):
-            processes[int(pid)] = (int(group), started)
-    return processes
 
 
-def _remember_tree(proc, tracked, processes=None):
-    if processes is None:
-        processes = _process_table()
-    if os.name != "nt":
-        tracked.update(
-            (pid, started) for pid, (group, started) in processes.items() if group == proc.pid
-        )
-        return
-
-    if proc.poll() is None and proc.pid in processes:
-        tracked[proc.pid] = processes[proc.pid][1]
-    # Walk descendants of the supervisor and previously recorded members. A
-    # parent PID alone is insufficient once Windows has reused it.
-    previous_size = -1
-    while previous_size != len(tracked):
-        previous_size = len(tracked)
-        for pid, (parent, started) in processes.items():
-            parent_started = tracked.get(parent)
-            if (
-                pid not in tracked
-                and parent_started
-                and int(started) >= int(parent_started)
-                and (parent not in processes or processes[parent][1] == parent_started)
-            ):
-                tracked[pid] = started
-
-
-def _live_pids(proc, tracked):
-    processes = _process_table()
-    if os.name != "nt":
-        _remember_tree(proc, tracked, processes)
-    alive = {
-        pid for pid, started in tracked.items() if pid in processes and processes[pid][1] == started
-    }
-    if proc.poll() is None:
-        alive.add(proc.pid)
-    return sorted(alive)
-
-
-def _wait_for_tree(proc, tracked, deadline):
+def _wait_for_tree(proc, live_pids, deadline):
     while True:
-        alive = _live_pids(proc, tracked)
+        proc.poll()
+        alive = live_pids()
         if not alive or time.monotonic() >= deadline:
             return alive
         time.sleep(0.1)
@@ -182,39 +122,138 @@ def _signal_group(proc, sig):
         pass
 
 
-def _taskkill(pids, *, tree=False):
-    command = ["taskkill.exe", "/F"]
-    if tree:
-        command.append("/T")
-    for pid in pids:
-        command.extend(("/PID", str(pid)))
-    try:
-        subprocess.run(
-            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False
-        )
-    except subprocess.TimeoutExpired:
-        # Liveness checks handle a partial kill or a process that already exited.
-        pass
-
-
-def _stop_tree(proc, tracked):
+def _stop_posix_tree(proc, live_pids):
     deadline = time.monotonic() + 15
-    if os.name == "nt":
-        if proc.poll() is None:
-            _taskkill([proc.pid], tree=True)
-            if proc.poll() is None:
-                proc.kill()
-        # The supervisor may already be gone, or taskkill may have missed a child.
-        _remember_tree(proc, tracked)
-        alive = _live_pids(proc, tracked)
-        if alive:
-            _taskkill(alive)
-    elif _live_pids(proc, tracked):
+    if proc.poll() is None or live_pids():
         _signal_group(proc, signal.SIGTERM)
-        if _wait_for_tree(proc, tracked, time.monotonic() + 5):
+        if _wait_for_tree(proc, live_pids, time.monotonic() + 5):
             _signal_group(proc, signal.SIGKILL)
-    alive = _wait_for_tree(proc, tracked, deadline)
+    alive = _wait_for_tree(proc, live_pids, deadline)
     assert not alive, f"Server tree still has live PIDs: {alive}"
+
+
+class _WindowsJob:
+    """Keep kernel-verified membership even when the supervisor exits."""
+
+    def __init__(self):
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._create = kernel.CreateJobObjectW
+        self._create.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        self._create.restype = wintypes.HANDLE
+        self._assign = kernel.AssignProcessToJobObject
+        self._assign.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        self._assign.restype = wintypes.BOOL
+        self._query = kernel.QueryInformationJobObject
+        self._query.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+        )
+        self._query.restype = wintypes.BOOL
+        self._terminate = kernel.TerminateJobObject
+        self._terminate.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        self._terminate.restype = wintypes.BOOL
+        self._close = kernel.CloseHandle
+        self._close.argtypes = (wintypes.HANDLE,)
+        self._close.restype = wintypes.BOOL
+
+        self.handle = self._create(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def assign(self, proc):
+        # The Popen handle identifies this process even if its PID has been reused.
+        if not self._assign(self.handle, int(proc._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def live_pids(self):
+        capacity = 16
+        while True:
+            # JOBOBJECT_BASIC_PROCESS_ID_LIST contains two DWORDs and a ULONG_PTR array.
+            class ProcessIdList(ctypes.Structure):
+                _fields_ = [
+                    ("assigned", wintypes.DWORD),
+                    ("listed", wintypes.DWORD),
+                    ("pids", ctypes.c_size_t * capacity),
+                ]
+
+            members = ProcessIdList()
+            if self._query(
+                self.handle,
+                3,  # JobObjectBasicProcessIdList
+                ctypes.byref(members),
+                ctypes.sizeof(members),
+                None,
+            ):
+                return sorted(members.pids[: members.listed])
+            error = ctypes.get_last_error()
+            if error != 234:  # ERROR_MORE_DATA
+                raise ctypes.WinError(error)
+            capacity = max(capacity * 2, members.assigned)
+
+    def terminate(self):
+        if not self._terminate(self.handle, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def close(self):
+        try:
+            self.terminate()
+        finally:
+            self._close(self.handle)
+
+
+def _stop_windows_tree(proc, job):
+    deadline = time.monotonic() + 15
+    try:
+        if proc.poll() is None:
+            subprocess.run(
+                ["taskkill.exe", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        # The job reaches members even after every ancestor has exited.
+        job.terminate()
+    alive = _wait_for_tree(proc, job.live_pids, deadline)
+    assert not alive, f"Server tree still has live PIDs: {alive}"
+
+
+@contextmanager
+def _windows_server(command):
+    # The launcher cannot spawn the supervisor until it is inside the job.
+    launcher = (
+        "import subprocess, sys\n"
+        "if sys.stdin.buffer.read(1) == b'1':\n"
+        "    sys.exit(subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL))\n"
+    )
+    job = _WindowsJob()
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", launcher, *command],
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            job.assign(proc)
+            proc.stdin.write(b"1")
+            proc.stdin.close()
+            yield proc, job
+        finally:
+            try:
+                # EOF releases an unassigned launcher without starting the server.
+                proc.stdin.close()
+            finally:
+                _stop_windows_tree(proc, job)
+    finally:
+        job.close()
 
 
 # ---------------------------------------------------------------------------
@@ -346,36 +385,25 @@ class TestWorkerLifecycle:
     def serve_proc(self):
         """Start `tokenpak serve --workers 2` as a subprocess, yield it, then terminate."""
         port = free_port()
-        group_options = (
-            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-            if os.name == "nt"
-            else {"start_new_session": True}
-        )
+        command = [sys.executable, "-m", "tokenpak", "serve", "--port", str(port), "--workers", "2"]
+        if os.name == "nt":
+            with _windows_server(command) as (proc, job):
+                _wait_up(port)
+                yield proc, port, job
+            return
+
         proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "tokenpak",
-                "serve",
-                "--port",
-                str(port),
-                "--workers",
-                "2",
-            ],
+            command,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            **group_options,
+            start_new_session=True,
         )
-        tracked = {}
+        live_pids = partial(_process_group, proc.pid)
         try:
             _wait_up(port)
-            _remember_tree(proc, tracked)
-            yield proc, port, tracked
+            yield proc, port, live_pids
         finally:
-            try:
-                _remember_tree(proc, tracked)
-            finally:
-                _stop_tree(proc, tracked)
+            _stop_posix_tree(proc, live_pids)
 
     @pytest.mark.integration
     def test_server_starts_and_responds(self, serve_proc):
@@ -388,10 +416,9 @@ class TestWorkerLifecycle:
     @pytest.mark.integration
     def test_graceful_shutdown(self, serve_proc):
         """AC4: The server and its workers exit, gracefully on POSIX."""
-        proc, _, tracked = serve_proc
-        _remember_tree(proc, tracked)
+        proc, _, tree = serve_proc
         if os.name == "nt":
-            _stop_tree(proc, tracked)
+            _stop_windows_tree(proc, tree)
             return
 
         deadline = time.monotonic() + 15
@@ -402,8 +429,22 @@ class TestWorkerLifecycle:
             assert rc in (0, -15), f"Unexpected return code: {rc}"
         except subprocess.TimeoutExpired:
             pytest.fail("Server did not shut down within 15 seconds after SIGTERM")
-        alive = _wait_for_tree(proc, tracked, deadline)
+        alive = _wait_for_tree(proc, tree, deadline)
         assert not alive, f"Server tree still has live PIDs after SIGTERM: {alive}"
+
+    @pytest.mark.integration
+    @pytest.mark.skipif(os.name != "nt", reason="Windows job membership")
+    def test_supervisor_exits_before_first_inventory(self):
+        # The supervisor starts a long-lived worker and exits before readiness
+        # is checked or any process list is taken.
+        supervisor = (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)', "
+            "'--multiprocessing-fork'])"
+        )
+        with _windows_server([sys.executable, "-c", supervisor]) as (proc, job):
+            assert proc.wait(timeout=10) == 0
+            assert len(job.live_pids()) == 1
 
     @pytest.mark.integration
     def test_ingest_works_under_workers(self, serve_proc):
