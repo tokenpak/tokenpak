@@ -2,8 +2,10 @@
 """Migration through real directory symlinks and NTFS junctions."""
 
 import argparse
+import errno
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -14,7 +16,7 @@ import pytest
 from tokenpak import _paths
 from tokenpak.cli.commands import home_migrate
 from tokenpak.cli.commands.home_cmd import cmd_home_migrate
-from tokenpak.cli.exit_codes import EXIT_FAILURE
+from tokenpak.cli.exit_codes import EXIT_BUSY, EXIT_FAILURE
 
 
 @pytest.fixture
@@ -64,7 +66,7 @@ def migrate_cli(homes, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     env = {
-        **os.environ,
+        **{key: value for key, value in os.environ.items() if not key.startswith("TOKENPAK_")},
         "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
         "TOKENPAK_PORT": "0",
     }
@@ -81,6 +83,26 @@ def migrate_cli(homes, tmp_path, monkeypatch):
         )
 
     return run
+
+
+@pytest.fixture(params=["file-symlink", "directory-symlink", "junction"])
+def staging_link(request, directory_symlink):
+    if request.param == "directory-symlink":
+        return directory_symlink
+    if request.param == "junction":
+        if os.name != "nt":
+            pytest.skip("NTFS junctions require Windows")
+        return make_junction
+
+    def make_file_link(link, target):
+        try:
+            link.symlink_to(target)
+        except OSError as error:
+            if os.name == "nt" and error.winerror == 1314:
+                pytest.skip("Windows symlink creation requires additional privileges")
+            raise
+
+    return make_file_link
 
 
 @pytest.mark.parametrize("apply", [False, True])
@@ -261,6 +283,184 @@ def test_apply_reports_dangling_directory_link(homes, migrate_cli, relative, chi
         assert sentinel.read_bytes() == data
     elif child == "link":
         assert sentinel.readlink() == Path("legacy-only")
+
+
+@pytest.mark.parametrize("location", ["home", "entry", "legacy-entry"])
+@pytest.mark.parametrize("problem", ["loop", "file-target"])
+def test_invalid_state_link(homes, migrate_cli, directory_link, location, problem):
+    legacy, canonical = homes
+    if problem == "file-target" and directory_link is not make_junction:
+        pytest.skip("a junction requires a directory target")
+    root = location == "home"
+    source = legacy / "config.json"
+    if not root:
+        canonical.mkdir()
+        (canonical / "canonical-only").write_bytes(b"canonical data")
+    link = (
+        canonical if root else (source if location == "legacy-entry" else canonical / source.name)
+    )
+    if source != link:
+        source.write_bytes(b'{"legacy": true}')
+    target = canonical.with_name("target")
+    if problem == "loop":
+        directory_link(link, link)
+    else:
+        target.mkdir()
+        directory_link(link, target)
+        target.rmdir()
+        target.write_bytes(b"junction target is a file")
+    before = link.readlink()
+    with pytest.raises(OSError) as raised:
+        link.stat()
+    if os.name == "nt":
+        assert raised.value.winerror == (1921 if problem == "loop" else 267)
+    elif problem == "loop":
+        assert raised.value.errno == errno.ELOOP
+    receipt = canonical / _paths.MIGRATION_RECEIPT
+    receipt_bytes = b'{"status":"complete"}\n'
+    if not root:
+        receipt.write_bytes(receipt_bytes)
+    for mode in ("--dry-run", "--apply", "--apply"):
+        result = migrate_cli(mode)
+        assert result.returncode == (0 if mode == "--dry-run" else EXIT_FAILURE), result.stderr
+        assert result.stderr == ""
+        report = json.loads(result.stdout)
+        assert report["summary"] == {"CONFLICT": 1}
+        assert report["receipt"] is None
+        assert report["items"][0]["path"] == ("." if root else "config.json")
+        assert ("loop" if problem == "loop" else "not a directory") in report["items"][0]["detail"]
+        assert link.readlink() == before
+        if source != link:
+            assert source.read_bytes() == b'{"legacy": true}'
+        if problem == "file-target":
+            assert target.read_bytes() == b"junction target is a file"
+        if not root:
+            assert receipt.read_bytes() == receipt_bytes
+            assert (canonical / "canonical-only").read_bytes() == b"canonical data"
+
+
+@pytest.mark.parametrize("stage", ["copy", "receipt", "sqlite", "side-copy", "yaml", "virtual"])
+def test_dangling_staging_link(homes, migrate_cli, staging_link, stage):
+    legacy, canonical = homes
+    canonical.mkdir()
+    (canonical / "canonical-only").write_bytes(b"canonical data")
+    name = {
+        "copy": "config.json",
+        "receipt": "config.json",
+        "sqlite": "telemetry.db",
+        "side-copy": "config.json",
+        "yaml": "config.yaml",
+        "virtual": "telemetry.db",
+    }[stage]
+    source = legacy / name
+    dest = canonical / name
+    if stage in {"sqlite", "virtual"}:
+        paths = [source, dest] if stage == "virtual" else [source]
+        for index, path in enumerate(paths):
+            db = sqlite3.connect(path)
+            try:
+                if stage == "virtual":
+                    db.execute("CREATE VIRTUAL TABLE records USING fts5(value)")
+                else:
+                    db.execute("CREATE TABLE records (value)")
+                db.execute("INSERT INTO records VALUES (?)", (index,))
+                db.commit()
+            finally:
+                db.close()
+    elif stage == "yaml":
+        source.write_bytes(b"key: keep\nnew_key: add\n")
+        dest.write_bytes(b"key: keep\n")
+    else:
+        source.write_bytes(b'{"legacy": true}')
+        if stage == "side-copy":
+            dest.write_bytes(b'{"canonical": true}')
+    prior_source = source.read_bytes()
+    prior_dest = dest.read_bytes() if dest.exists() else None
+    receipt = canonical / _paths.MIGRATION_RECEIPT
+    prior_receipt = b'{"status":"complete"}\n'
+    receipt.write_bytes(prior_receipt)
+    if stage == "receipt":
+        staging = receipt.with_name(f".{receipt.name}.tmp")
+    else:
+        suffix = ".legacy" if stage in {"side-copy", "virtual"} else ""
+        staging = dest.with_name(f".{dest.name}{suffix}.migrate-tmp")
+    target = canonical.with_name("missing")
+    target.mkdir()
+    staging_link(staging, target)
+    target.rmdir()
+    before = staging.readlink()
+    with pytest.raises(FileNotFoundError) as raised:
+        staging.stat()
+    if os.name == "nt":
+        assert raised.value.winerror == 2
+
+    for mode in ("--dry-run", "--apply", "--apply"):
+        result = migrate_cli(mode)
+        assert result.returncode == (0 if mode == "--dry-run" else EXIT_FAILURE), result.stderr
+        assert result.stderr == ""
+        report = json.loads(result.stdout)
+        assert report["summary"] == {"CONFLICT": 1}
+        assert report["receipt"] is None
+        assert report["items"][0]["path"] == staging.name
+        assert "dangling" in report["items"][0]["detail"]
+        assert staging.readlink() == before
+        assert not target.exists()
+        assert source.read_bytes() == prior_source
+        assert (dest.read_bytes() if dest.exists() else None) == prior_dest
+        assert receipt.read_bytes() == prior_receipt
+        assert (canonical / "canonical-only").read_bytes() == b"canonical data"
+        assert not (canonical / "backups").exists()
+
+
+def test_absent_destination_and_staging_paths(homes, migrate_cli):
+    legacy, canonical = homes
+    source = legacy / "config.json"
+    source.write_bytes(b'{"legacy": true}')
+
+    for mode, outcome in (("--dry-run", "planned"), ("--apply", "complete")):
+        result = migrate_cli(mode)
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        assert report["summary"] == {"COPY": 1}
+        assert report["outcome"] == outcome
+        assert canonical.exists() == (mode == "--apply")
+
+    assert (canonical / source.name).read_bytes() == source.read_bytes() == b'{"legacy": true}'
+
+
+@pytest.mark.parametrize("temporary_name", [".config.json.migrate-tmp", ".home-migrated.json.tmp"])
+def test_denied_staging_probe_preserves_receipt(homes, temporary_name, monkeypatch, capsys):
+    legacy, canonical = homes
+    canonical.mkdir()
+    source = legacy / "config.json"
+    source.write_bytes(b'{"legacy": true}')
+    receipt = canonical / _paths.MIGRATION_RECEIPT
+    prior = b'{"status":"complete"}\n'
+    receipt.write_bytes(prior)
+    staging = canonical / temporary_name
+    original_stat = Path.stat
+
+    def stat_path(path, *args, **kwargs):
+        if path == staging:
+            raise PermissionError(errno.EACCES, "probe denied", str(path))
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_path)
+    for apply in (False, True, True):
+        code = cmd_home_migrate(argparse.Namespace(apply=apply, as_json=True))
+        assert code == (EXIT_FAILURE if apply else 0)
+        report = json.loads(capsys.readouterr().out)
+        assert report["items"][0]["path"] == temporary_name
+        assert "probe denied" in report["items"][0]["detail"]
+        assert report["receipt"] is None
+        assert receipt.read_bytes() == prior
+        assert not (canonical / source.name).exists()
+        assert source.read_bytes() == b'{"legacy": true}'
+
+    monkeypatch.setattr(home_migrate, "busy_reasons", lambda *args, **kwargs: ["SQLite is locked"])
+    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == EXIT_BUSY
+    assert "SQLite is locked" in capsys.readouterr().err
+    assert receipt.read_bytes() == prior
 
 
 @pytest.mark.parametrize("has_receipt", [False, True], ids=["no-receipt", "existing-receipt"])
