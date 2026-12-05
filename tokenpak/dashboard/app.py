@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, FastAPI, Form, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 
@@ -773,9 +774,11 @@ def create_dashboard_app() -> FastAPI:
 def create_combined_app() -> FastAPI:
     """Ingest + Query + Dashboard on port 17888."""
     from tokenpak.telemetry.query.api import router as query_router
+    from tokenpak.vault.ingest.api import _handle_ingest_validation_error
     from tokenpak.vault.ingest.api import router as ingest_router
 
     app = FastAPI(title="TokenPak API + Dashboard", version="5.3.0")
+    app.add_exception_handler(RequestValidationError, _handle_ingest_validation_error)
     app.include_router(ingest_router)
     app.include_router(query_router)
     app.include_router(router)
