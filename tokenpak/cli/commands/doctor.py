@@ -20,12 +20,14 @@ __all__ = (
 import importlib.util
 import json
 import os
+import re
 import socket
 import sqlite3
 import sys
 import time
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from os import PathLike
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
@@ -696,6 +698,20 @@ def _custom_provider_counts() -> tuple[int | None, int | None, str]:
         return None, None, f"custom-provider registration inspection failed: {exc}"
 
 
+def _migration_receipt_date(receipt: dict[str, Any]) -> str:
+    date = receipt.get("migrated_at_utc")
+    # Migration receipts have used this UTC format since they were introduced.
+    if not isinstance(date, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", date
+    ):
+        return "an earlier run"
+    try:
+        datetime.strptime(date, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return "an earlier run"
+    return date
+
+
 def run_doctor(
     fix: bool = False,
     output_json: bool = False,
@@ -809,11 +825,21 @@ def run_doctor(
     # reads currently resolve to.
     if _paths.is_migration_incomplete():
         receipt = _paths.read_migration_receipt() or {}
-        when = str(receipt.get("migrated_at_utc", "an earlier run"))
+        when = _migration_receipt_date(receipt)
         left = _paths.migration_unresolved(receipt)
         listed = receipt.get("unresolved")
         entries = listed if isinstance(listed, list) else []
-        names = [str(e["path"]) for e in entries if isinstance(e, dict) and e.get("path")]
+        names = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            path = entry.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            # Receipt JSON can contain escaped NULs or lone surrogates.
+            if re.search(r"[\x00\ud800-\udfff]", path):
+                continue
+            names.append(path)
         example = f" (for example {', '.join(names[:3])})" if names else ""
         count = f"{left} unresolved" if left else "items unresolved"
         _record(
@@ -840,7 +866,7 @@ def run_doctor(
         )
     elif _paths.is_migrated_home():
         receipt = _paths.read_migration_receipt() or {}
-        when = str(receipt.get("migrated_at_utc", "an earlier run"))
+        when = _migration_receipt_date(receipt)
         newer = _paths.legacy_written_since_migration()
         if newer is None:
             _record(

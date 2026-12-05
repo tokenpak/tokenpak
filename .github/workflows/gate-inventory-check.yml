@@ -1,11 +1,6 @@
 name: Gate inventory check
-# Change-control for the CI gate surface: any change under .github/workflows/**
-# must ship WITH a matching .github/gate-inventory.yml update in the same PR,
-# and the PR body must state the gate delta (added/removed/modified gates).
-# Motivation: a 2026-07 trunk re-anchor silently dropped five CI gates and no
-# merge-time machinery noticed the removal itself. This job makes silent gate
-# drops mechanically impossible: workflow-file drift vs the committed manifest
-# fails the check until the manifest (and therefore the visible diff) says so.
+# Workflow changes require matching entries in .github/gate-inventory/
+# and a gate delta (added, removed or modified) in the PR description.
 
 on:
   pull_request:
@@ -25,34 +20,58 @@ jobs:
       - name: Verify manifest coverage and checksums
         run: |
           set -euo pipefail
-          MANIFEST=.github/gate-inventory.yml
-          if [[ ! -f "$MANIFEST" ]]; then
-            echo "::error::$MANIFEST is missing — the CI gate surface must be inventoried (gate change-control)."
+          shopt -s nullglob dotglob
+          inventory=.github/gate-inventory
+          if [[ ! -d "$inventory" ]]; then
+            echo "::error::Inventory directory $inventory is missing."
             exit 1
           fi
+          if [[ ! -d .github/workflows ]]; then
+            echo "::error::Workflow directory .github/workflows is missing."
+            exit 1
+          fi
+          workflows=(.github/workflows/*.{yml,yaml})
           fail=0
-          # 1) Every workflow file must be listed with a matching sha256.
-          for f in .github/workflows/*.yml; do
-            name=$(basename "$f")
-            want=$(grep -E "^  ${name}: " "$MANIFEST" | awk '{print $2}' || true)
-            have=$(sha256sum "$f" | awk '{print $1}')
-            if [[ -z "$want" ]]; then
-              echo "::error::workflow $name is NOT in $MANIFEST — add it and state the gate delta in the PR body."
+          for workflow in "${workflows[@]}"; do
+            entry="$inventory/${workflow##*/}.sha256"
+            if [[ ! -f "$entry" || -L "$entry" ]]; then
+              echo "::error::Missing inventory entry $entry for $workflow — add it and state the gate delta in the PR body."
               fail=1
-            elif [[ "$want" != "$have" ]]; then
-              echo "::error::workflow $name changed but $MANIFEST was not updated (sha mismatch) — update the manifest and state the delta in the PR body."
+              continue
+            fi
+            actual="$(sha256sum < "$workflow")"
+            if ! cmp -s "$entry" <(printf '%s  %s\n' "${actual%% *}" "$workflow"); then
+              echo "::error::Hash mismatch or invalid entry in $entry for $workflow — update it and state the gate delta in the PR body."
               fail=1
             fi
           done
-          # 2) Every listed workflow must still exist (deletions must be stated too).
-          grep -E '^  [A-Za-z0-9._-]+\.yml: ' "$MANIFEST" | awk -F': ' '{print $1}' | tr -d ' ' | while read -r listed; do
-            if [[ ! -f ".github/workflows/$listed" ]]; then
-              echo "::error::$listed is listed in $MANIFEST but the workflow file is gone — record the removal (delete its manifest line) and state the delta in the PR body."
-              exit 9
-            fi
-          done || fail=1
+          for entry in "$inventory"/*; do
+            case "${entry##*/}" in
+              README.md)
+                if [[ -f "$entry" && ! -L "$entry" ]]; then
+                  continue
+                fi
+                ;;
+              *.yml.sha256|*.yaml.sha256)
+                workflow=".github/workflows/${entry##*/}"
+                workflow="${workflow%.sha256}"
+                if [[ -f "$workflow" ]]; then
+                  continue
+                fi
+                echo "::error::Inventory entry $entry has no workflow — delete it and state the gate delta in the PR body."
+                fail=1
+                continue
+                ;;
+            esac
+            echo "::error::Unexpected inventory file $entry."
+            fail=1
+          done
+          if (( ${#workflows[@]} == 0 )); then
+            echo "::error::No .yml or .yaml workflows found in .github/workflows."
+            exit 1
+          fi
           if [[ $fail -ne 0 ]]; then
-            echo "::error::Gate-inventory change-control failed. Same-PR manifest update + PR-body delta statement required."
+            echo "::error::Gate-inventory change-control failed. Same-PR entry update and PR-body delta statement required."
             exit 1
           fi
           echo "Gate inventory matches the workflow surface."
