@@ -71,13 +71,22 @@ with any other entry, get a 400.
 Usage with Starlette::
 
     from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
     from starlette.routing import Route
     from tokenpak.sdk.integrations.litellm import ProxyHandler
 
     handler = ProxyHandler(default_model="gpt-4", budget=8000)
 
+    async def tokenpak_endpoint(request):
+        result = await handler.handle(request)
+        if isinstance(result, dict):
+            return JSONResponse(result, status_code=result["error"]["status"])
+        payload = result.model_dump(mode="json")
+        payload["tokenpak_stats"] = result.tokenpak_stats
+        return JSONResponse(payload)
+
     app = Starlette(routes=[
-        Route("/tokenpak", handler.handle, methods=["POST"]),
+        Route("/tokenpak", tokenpak_endpoint, methods=["POST"]),
     ])
 """
 
@@ -113,7 +122,7 @@ _PACK_ENTRY_SHAPE = "a Block object; send JSON packs as an object with a 'blocks
 
 
 class ProxyHandler:
-    """ASGI-compatible handler for the ``/tokenpak`` proxy endpoint.
+    """Request handler for the ``/tokenpak`` proxy endpoint.
 
     Args:
         default_model: Fallback model if request doesn't specify one.
@@ -135,9 +144,10 @@ class ProxyHandler:
         self.litellm_kwargs = litellm_kwargs
 
     async def handle(self, request: Any) -> Any:
-        """Starlette-compatible request handler.
+        """Return a LiteLLM response object or an error dict for a Starlette request.
 
-        Can also be called with a plain dict for testing::
+        Wrap the result in an HTTP response when mounting a route. The input can
+        also be a plain dict::
 
             response = await handler.handle({"model": "gpt-4", "tokenpak": {...}})
         """

@@ -1,4 +1,4 @@
-"""Unit tests for tokenpak/benchmark.py — deep coverage.
+"""Unit tests for tokenpak/orchestration/benchmark.py — deep coverage.
 
 Covers:
 - BUILTIN_SAMPLES structure validation
@@ -20,7 +20,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "tokenpak"))
 
-from tokenpak.benchmark import (
+from tokenpak.orchestration.benchmark import (
     BUILTIN_SAMPLES,
     run_compression_benchmark,
     benchmark_tokenization,
@@ -97,7 +97,7 @@ class TestRunCompressionBenchmark:
 
     def test_samples_mode_uses_builtin_samples(self, capsys):
         """use_samples=True should run on built-in samples."""
-        with patch("tokenpak.benchmark._run_single_compression_test") as mock_test:
+        with patch("tokenpak.orchestration.benchmark._run_single_compression_test") as mock_test:
             mock_test.return_value = {
                 "name": "test",
                 "filename": "test.py",
@@ -119,7 +119,7 @@ class TestRunCompressionBenchmark:
         test_file = tmp_path / "test.py"
         test_file.write_text("print('hello')")
 
-        with patch("tokenpak.benchmark._run_single_compression_test") as mock_test:
+        with patch("tokenpak.orchestration.benchmark._run_single_compression_test") as mock_test:
             mock_test.return_value = {
                 "name": "test.py",
                 "filename": str(test_file),
@@ -153,7 +153,7 @@ class TestRunCompressionBenchmark:
 
     def test_json_output_format(self, capsys):
         """as_json=True should output valid JSON."""
-        with patch("tokenpak.benchmark._run_single_compression_test") as mock_test:
+        with patch("tokenpak.orchestration.benchmark._run_single_compression_test") as mock_test:
             mock_test.return_value = {
                 "name": "test",
                 "filename": "test.py",
@@ -176,7 +176,7 @@ class TestRunCompressionBenchmark:
 
     def test_json_output_has_summary_fields(self, capsys):
         """JSON output should include all summary fields."""
-        with patch("tokenpak.benchmark._run_single_compression_test") as mock_test:
+        with patch("tokenpak.orchestration.benchmark._run_single_compression_test") as mock_test:
             mock_test.return_value = {
                 "name": "test",
                 "filename": "test.py",
@@ -202,7 +202,7 @@ class TestRunCompressionBenchmark:
 
     def test_human_readable_output_has_header(self, capsys):
         """Human-readable output should include header."""
-        with patch("tokenpak.benchmark._run_single_compression_test") as mock_test:
+        with patch("tokenpak.orchestration.benchmark._run_single_compression_test") as mock_test:
             mock_test.return_value = {
                 "name": "test",
                 "filename": "test.py",
@@ -238,9 +238,9 @@ class TestBenchmarkTokenization:
 
     def test_returns_expected_keys(self):
         """Result should have cold/warm cache metrics."""
-        with patch("tokenpak.benchmark.clear_cache"), \
-             patch("tokenpak.benchmark.count_tokens") as mock_count, \
-             patch("tokenpak.benchmark.cache_info") as mock_info:
+        with patch("tokenpak.orchestration.benchmark.clear_cache"), \
+             patch("tokenpak.orchestration.benchmark.count_tokens") as mock_count, \
+             patch("tokenpak.orchestration.benchmark.cache_info") as mock_info:
             mock_count.return_value = 10
             mock_info.return_value = "CacheInfo(hits=5, misses=3)"
 
@@ -253,9 +253,9 @@ class TestBenchmarkTokenization:
 
     def test_cache_speedup_calculated(self):
         """Cache speedup should be cold/warm ratio."""
-        with patch("tokenpak.benchmark.clear_cache"), \
-             patch("tokenpak.benchmark.count_tokens") as mock_count, \
-             patch("tokenpak.benchmark.cache_info") as mock_info:
+        with patch("tokenpak.orchestration.benchmark.clear_cache"), \
+             patch("tokenpak.orchestration.benchmark.count_tokens") as mock_count, \
+             patch("tokenpak.orchestration.benchmark.cache_info") as mock_info:
             mock_count.return_value = 10
             mock_info.return_value = "CacheInfo()"
 
@@ -266,9 +266,9 @@ class TestBenchmarkTokenization:
 
     def test_multiple_texts_processed(self):
         """Should process all texts in list."""
-        with patch("tokenpak.benchmark.clear_cache"), \
-             patch("tokenpak.benchmark.count_tokens") as mock_count, \
-             patch("tokenpak.benchmark.cache_info") as mock_info:
+        with patch("tokenpak.orchestration.benchmark.clear_cache"), \
+             patch("tokenpak.orchestration.benchmark.count_tokens") as mock_count, \
+             patch("tokenpak.orchestration.benchmark.cache_info") as mock_info:
             mock_count.return_value = 10
             mock_info.return_value = "CacheInfo()"
             texts = ["text1", "text2", "text3"]
@@ -299,7 +299,7 @@ class TestBenchmarkProcessing:
             (str(md_file), "text", 7),
         ]
 
-        with patch("tokenpak.benchmark.get_processor") as mock_proc:
+        with patch("tokenpak.orchestration.benchmark.get_processor") as mock_proc:
             mock_processor = MagicMock()
             mock_processor.process.return_value = "processed"
             mock_proc.return_value = mock_processor
@@ -316,7 +316,7 @@ class TestBenchmarkProcessing:
 
         files = [(str(test_file), "unknown_type", 4)]
 
-        with patch("tokenpak.benchmark.get_processor") as mock_proc:
+        with patch("tokenpak.orchestration.benchmark.get_processor") as mock_proc:
             mock_proc.return_value = None
 
             result = benchmark_processing(files, iterations=1)
@@ -330,7 +330,7 @@ class TestBenchmarkProcessing:
 
         files = [(str(test_file), "code", 5)]
 
-        with patch("tokenpak.benchmark.get_processor") as mock_proc:
+        with patch("tokenpak.orchestration.benchmark.get_processor") as mock_proc:
             mock_processor = MagicMock()
             mock_processor.process.return_value = "x = 1"
             mock_proc.return_value = mock_processor
@@ -356,9 +356,9 @@ class TestBenchmarkIndexingBaseline:
         test_file = tmp_path / "test.py"
         test_file.write_text("x = 1")
 
-        with patch("tokenpak.benchmark.walk_directory") as mock_walk, \
-             patch("tokenpak.benchmark.get_processor") as mock_proc, \
-             patch("tokenpak.benchmark.count_tokens_uncached") as mock_count:
+        with patch("tokenpak.orchestration.benchmark.walk_directory") as mock_walk, \
+             patch("tokenpak.orchestration.benchmark.get_processor") as mock_proc, \
+             patch("tokenpak.orchestration.benchmark.count_tokens_uncached") as mock_count:
             mock_walk.return_value = [(str(test_file), "code", 5)]
             mock_processor = MagicMock()
             mock_processor.process.return_value = "x = 1"
@@ -374,7 +374,7 @@ class TestBenchmarkIndexingBaseline:
 
     def test_handles_empty_directory(self, tmp_path):
         """Should handle directories with no processable files."""
-        with patch("tokenpak.benchmark.walk_directory") as mock_walk:
+        with patch("tokenpak.orchestration.benchmark.walk_directory") as mock_walk:
             mock_walk.return_value = []
 
             result = benchmark_indexing_baseline(str(tmp_path), iterations=1)
@@ -395,10 +395,10 @@ class TestBenchmarkIndexingOptimized:
         test_file = tmp_path / "test.py"
         test_file.write_text("y = 2")
 
-        with patch("tokenpak.benchmark.walk_directory") as mock_walk, \
-             patch("tokenpak.benchmark.get_processor") as mock_proc, \
-             patch("tokenpak.benchmark.count_tokens") as mock_count, \
-             patch("tokenpak.benchmark.BlockRegistry") as mock_registry_cls:
+        with patch("tokenpak.orchestration.benchmark.walk_directory") as mock_walk, \
+             patch("tokenpak.orchestration.benchmark.get_processor") as mock_proc, \
+             patch("tokenpak.orchestration.benchmark.count_tokens") as mock_count, \
+             patch("tokenpak.orchestration.benchmark.BlockRegistry") as mock_registry_cls:
             mock_walk.return_value = [(str(test_file), "code", 5)]
             mock_processor = MagicMock()
             mock_processor.process.return_value = "y = 2"
@@ -422,10 +422,10 @@ class TestBenchmarkIndexingOptimized:
         test_file = tmp_path / "test.py"
         test_file.write_text("z = 3")
 
-        with patch("tokenpak.benchmark.walk_directory") as mock_walk, \
-             patch("tokenpak.benchmark.get_processor") as mock_proc, \
-             patch("tokenpak.benchmark.count_tokens") as mock_count, \
-             patch("tokenpak.benchmark.BlockRegistry") as mock_registry_cls:
+        with patch("tokenpak.orchestration.benchmark.walk_directory") as mock_walk, \
+             patch("tokenpak.orchestration.benchmark.get_processor") as mock_proc, \
+             patch("tokenpak.orchestration.benchmark.count_tokens") as mock_count, \
+             patch("tokenpak.orchestration.benchmark.BlockRegistry") as mock_registry_cls:
             mock_walk.return_value = [(str(test_file), "code", 5)]
             mock_processor = MagicMock()
             mock_processor.process.return_value = "z = 3"
@@ -504,13 +504,13 @@ class TestRunBenchmark:
         test_file = tmp_path / "test.py"
         test_file.write_text("import os\nprint('hello')")
 
-        with patch("tokenpak.benchmark.walk_directory") as mock_walk, \
-             patch("tokenpak.benchmark.get_processor") as mock_proc, \
-             patch("tokenpak.benchmark.count_tokens") as mock_count, \
-             patch("tokenpak.benchmark.count_tokens_uncached") as mock_count_uncached, \
-             patch("tokenpak.benchmark.clear_cache"), \
-             patch("tokenpak.benchmark.cache_info") as mock_info, \
-             patch("tokenpak.benchmark.BlockRegistry") as mock_registry_cls:
+        with patch("tokenpak.orchestration.benchmark.walk_directory") as mock_walk, \
+             patch("tokenpak.orchestration.benchmark.get_processor") as mock_proc, \
+             patch("tokenpak.orchestration.benchmark.count_tokens") as mock_count, \
+             patch("tokenpak.orchestration.benchmark.count_tokens_uncached") as mock_count_uncached, \
+             patch("tokenpak.orchestration.benchmark.clear_cache"), \
+             patch("tokenpak.orchestration.benchmark.cache_info") as mock_info, \
+             patch("tokenpak.orchestration.benchmark.BlockRegistry") as mock_registry_cls:
 
             mock_walk.return_value = [(str(test_file), "code", 20)]
             mock_processor = MagicMock()
@@ -537,13 +537,13 @@ class TestRunBenchmark:
         test_file = tmp_path / "test.py"
         test_file.write_text("x = 1")
 
-        with patch("tokenpak.benchmark.walk_directory") as mock_walk, \
-             patch("tokenpak.benchmark.get_processor") as mock_proc, \
-             patch("tokenpak.benchmark.count_tokens") as mock_count, \
-             patch("tokenpak.benchmark.count_tokens_uncached") as mock_count_uncached, \
-             patch("tokenpak.benchmark.clear_cache"), \
-             patch("tokenpak.benchmark.cache_info") as mock_info, \
-             patch("tokenpak.benchmark.BlockRegistry") as mock_registry_cls:
+        with patch("tokenpak.orchestration.benchmark.walk_directory") as mock_walk, \
+             patch("tokenpak.orchestration.benchmark.get_processor") as mock_proc, \
+             patch("tokenpak.orchestration.benchmark.count_tokens") as mock_count, \
+             patch("tokenpak.orchestration.benchmark.count_tokens_uncached") as mock_count_uncached, \
+             patch("tokenpak.orchestration.benchmark.clear_cache"), \
+             patch("tokenpak.orchestration.benchmark.cache_info") as mock_info, \
+             patch("tokenpak.orchestration.benchmark.BlockRegistry") as mock_registry_cls:
 
             mock_walk.return_value = [(str(test_file), "code", 5)]
             mock_processor = MagicMock()
@@ -570,13 +570,13 @@ class TestRunBenchmark:
         test_file = tmp_path / "test.py"
         test_file.write_text("a = 1")
 
-        with patch("tokenpak.benchmark.walk_directory") as mock_walk, \
-             patch("tokenpak.benchmark.get_processor") as mock_proc, \
-             patch("tokenpak.benchmark.count_tokens") as mock_count, \
-             patch("tokenpak.benchmark.count_tokens_uncached") as mock_count_uncached, \
-             patch("tokenpak.benchmark.clear_cache"), \
-             patch("tokenpak.benchmark.cache_info") as mock_info, \
-             patch("tokenpak.benchmark.BlockRegistry") as mock_registry_cls:
+        with patch("tokenpak.orchestration.benchmark.walk_directory") as mock_walk, \
+             patch("tokenpak.orchestration.benchmark.get_processor") as mock_proc, \
+             patch("tokenpak.orchestration.benchmark.count_tokens") as mock_count, \
+             patch("tokenpak.orchestration.benchmark.count_tokens_uncached") as mock_count_uncached, \
+             patch("tokenpak.orchestration.benchmark.clear_cache"), \
+             patch("tokenpak.orchestration.benchmark.cache_info") as mock_info, \
+             patch("tokenpak.orchestration.benchmark.BlockRegistry") as mock_registry_cls:
 
             mock_walk.return_value = [(str(test_file), "code", 5)]
             mock_processor = MagicMock()
@@ -608,9 +608,9 @@ class TestEdgeCases:
 
     def test_benchmark_tokenization_single_text(self):
         """Should handle single text input."""
-        with patch("tokenpak.benchmark.clear_cache"), \
-             patch("tokenpak.benchmark.count_tokens") as mock_count, \
-             patch("tokenpak.benchmark.cache_info") as mock_info:
+        with patch("tokenpak.orchestration.benchmark.clear_cache"), \
+             patch("tokenpak.orchestration.benchmark.count_tokens") as mock_count, \
+             patch("tokenpak.orchestration.benchmark.cache_info") as mock_info:
             mock_count.return_value = 5
             mock_info.return_value = "CacheInfo()"
 
