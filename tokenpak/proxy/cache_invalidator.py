@@ -26,6 +26,36 @@ are present), not the raw body, so each request body is parsed once rather
 than the previous body being parsed again on every POST. Entries are also
 bounded by total size: ``TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES`` (default
 32 MiB) evicts the least recently used sessions first.
+
+``TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES`` is read once, when the detector first
+runs: on the first model request with a body outside transparent mode. It
+takes a whole number of bytes as Python's ``int()`` reads it, so surrounding
+spaces, a sign and ``_`` between digits are accepted. An unset or blank value,
+or one that ``int()`` cannot read (such as ``1.5``, ``1e6``, or a number,
+negative ones included, with more digits than Python's integer string limit,
+4300 by default), uses the default. ``0`` or a negative value that ``int()``
+reads keeps no signatures, and so does a budget smaller than one signature
+(the smallest, for ``{}``, is 144 bytes on CPython). Requests are still
+served as usual, but detection is off and no ``cache_invalidator_events``
+rows are written. A single signature larger than the budget is not kept
+either: its session then has no signature, and the session's next request is
+not compared.
+
+A request body that is not a JSON object (an array, a string, a number,
+``true``, ``false`` or ``null``), or that the detector cannot read as UTF-8
+JSON (not JSON, bytes that are not valid UTF-8 such as UTF-16 text or
+encoded surrogates, nesting deeper than the JSON parser allows, or an
+integer over the digit limit), has no signature. A UTF-8 byte order mark is
+ignored, as ``json.loads`` ignores it. A body without a signature leaves the
+session's last signature in place, so the next request is compared with the
+last request that had one, and it still counts as the session's most recent
+use for eviction. A non-object body has none of the compared fields, and
+JSON exchanged between systems is UTF-8 (RFC 8259), so neither is a request
+a provider can serve or one that changed the prompt cache; clearing the
+signature instead would hide a change made by the next request. For an
+object the detector cannot read, a change it made is logged at the next
+readable request; false positives are acceptable in this log-only phase,
+false negatives are not. An empty body skips the detector.
 """
 
 from __future__ import annotations
@@ -59,6 +89,12 @@ DEFAULT_CACHE_MAX_BYTES = 32 * 1024 * 1024
 
 
 def _cache_max_bytes() -> int:
+    """The entry byte budget from ``TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES``.
+
+    Unset, blank or unreadable values give ``DEFAULT_CACHE_MAX_BYTES``. Zero
+    and negative values that ``int()`` reads give 0, which disables the cache
+    (module docstring).
+    """
     raw = os.environ.get("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", "")
     try:
         value = int(raw) if raw else DEFAULT_CACHE_MAX_BYTES
@@ -91,9 +127,13 @@ class _BodySignature(NamedTuple):
 class _SessionBodyCache:
     """Thread-safe in-memory LRU cache of the last request seen per session_id.
 
-    Bounded by entry count (``maxsize``) and by total entry size
-    (``max_bytes``); the least recently used session is evicted first, and an
-    entry larger than ``max_bytes`` on its own is not kept.
+    Bounded by entry count (``maxsize``, 100 sessions by default) and by
+    total entry size (``max_bytes``); the least recently used session is
+    evicted first, and an entry larger than ``max_bytes`` on its own is not
+    kept. Replacing a stored session's entry does not add a session; a larger
+    replacement can still evict other sessions to stay within ``max_bytes``.
+    A ``maxsize`` or ``max_bytes`` of 0 or less keeps nothing: ``put`` stores
+    no entry, ``get`` returns None, and the cache stays empty.
     """
 
     def __init__(self, maxsize: int = 100, max_bytes: Optional[int] = None):
@@ -141,7 +181,10 @@ _SESSION_CACHE_LOCK = threading.Lock()
 
 
 def _get_session_cache() -> _SessionBodyCache:
-    """Return the module-level singleton session body cache."""
+    """Return the module-level singleton session body cache.
+
+    It holds up to 100 sessions within the byte budget read on creation.
+    """
     global _SESSION_CACHE
     if _SESSION_CACHE is None:
         with _SESSION_CACHE_LOCK:
@@ -199,11 +242,17 @@ def _canonical_json_bytes(value: Any) -> bytes:
 def _body_signature(body: Union[bytes, str]) -> Optional[_BodySignature]:
     """Parse a request body once into the fields the detector compares.
 
-    Returns None when the body is not a JSON object.
+    Returns None when the body is not a JSON object or cannot be read as
+    UTF-8 JSON, including JSON nested too deeply to parse.
     """
     try:
-        parsed = json.loads(body)
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        # json.loads(bytes) would also accept UTF-16, UTF-32 and surrogates
+        # encoded as UTF-8; a provider reads UTF-8 JSON, so decode strictly.
+        text = body if isinstance(body, str) else bytes(body).decode("utf-8-sig")
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        # ValueError covers invalid UTF-8, invalid JSON and integers over
+        # Python's digit limit.
         return None
     if not isinstance(parsed, dict):
         return None
