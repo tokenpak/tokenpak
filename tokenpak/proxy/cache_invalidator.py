@@ -63,7 +63,6 @@ from __future__ import annotations
 import collections
 import json
 import os
-import re
 import sqlite3
 import sys
 import threading
@@ -333,23 +332,6 @@ def _detect_cache_invalidators(
 # DB write helper
 # ---------------------------------------------------------------------------
 
-_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
-
-
-def _storable_json(value: str) -> str:
-    """Return JSON text with each lone surrogate written as its JSON escape.
-
-    A request can carry a lone surrogate through a JSON escape such as
-    ``\\ud800``. It has no UTF-8 form, so SQLite refuses the text and the
-    whole event write would fail. The escape reads back as the same value:
-    signatures come from UTF-8 bodies, where ``json.loads`` joins an escaped
-    surrogate pair into one character, so no high and low surrogate stand
-    next to each other here. Text without a lone surrogate is unchanged.
-    """
-    if _LONE_SURROGATE.search(value):
-        return _LONE_SURROGATE.sub(lambda match: f"\\u{ord(match.group()):04x}", value)
-    return value
-
 
 def _write_cache_invalidator_events(
     db_path: str,
@@ -360,10 +342,6 @@ def _write_cache_invalidator_events(
     """Write detected cache invalidator events to the cache_invalidator_events table.
 
     Fail-open: exceptions are swallowed so a DB write failure never breaks a request.
-    The session id is written as given. One with a lone surrogate (only the
-    model name of a request without a session header can give one) fails the
-    write, as any other SQLite error does, because no text spelling of it
-    would stay apart from a session id that spells the escape literally.
     """
     if not events:
         return
@@ -378,8 +356,8 @@ def _write_cache_invalidator_events(
                         request_id,
                         session_id,
                         event.event_type,
-                        _storable_json(event.before_value),
-                        _storable_json(event.after_value),
+                        event.before_value,
+                        event.after_value,
                     ),
                 )
             conn.commit()
