@@ -144,12 +144,13 @@ def vault_client(request, monkeypatch, tmp_path):
 
         app = create_combined_app()
     else:
+        uvicorn = pytest.importorskip("uvicorn", reason="CLI serving requires the [serve] extra")
         from tokenpak._cli_core import cmd_serve
 
         launch = Mock()
         monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
         monkeypatch.setenv("TOKENPAK_TELEMETRY_DB", ":memory:")
-        monkeypatch.setattr("uvicorn.run", launch)
+        monkeypatch.setattr(uvicorn, "run", launch)
         cmd_serve(SimpleNamespace(port=8766, telemetry=True, workers=1))
         launch.assert_called_once()
         app = launch.call_args.args[0]
