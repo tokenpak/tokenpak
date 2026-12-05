@@ -9,7 +9,13 @@ Detects per-session request changes that would invalidate Claude's prompt cache:
   - image_mode_changed
 
 Records events in cache_invalidator_events table. Log-only in Phase 2.
-Phase 3 will consume these events to take corrective action.
+Phase 3 will consume these events to take corrective action. Event values are
+JSON text, stored as computed. A value holding a lone surrogate (a JSON
+escape such as ``\\ud800`` in the request), which SQLite cannot store, is
+stored with each such surrogate written as its JSON escape and reported with a
+warning naming the event type and column; the request's other events are
+written as usual. A session id holding one is reported and that request's
+events are not written (``_write_cache_invalidator_events``).
 
 Design decision: in-memory LRU keyed on session_id (cap=100 sessions).
 Rationale: storing full request bodies in the requests table would require a
@@ -75,12 +81,16 @@ from __future__ import annotations
 
 import collections
 import json
+import logging
 import os
+import re
 import sqlite3
 import sys
 import threading
 from contextlib import closing
 from typing import Any, List, NamedTuple, Optional, Union
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Event representation
@@ -358,33 +368,88 @@ def _detect_cache_invalidators(
 # ---------------------------------------------------------------------------
 
 
+# A UTF-16 surrogate on its own: text that UTF-8, and so SQLite, cannot encode.
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _storable_event_value(event_type: str, column: str, value: str) -> Optional[str]:
+    """Return an event value as SQLite can store it, or None if it cannot be kept.
+
+    The compared values are JSON text (``json.dumps`` with ``sort_keys`` and
+    ``ensure_ascii=False``). A request can carry a lone surrogate through a
+    JSON escape such as ``\\ud800``, and SQLite refuses text holding one. Such
+    a value is stored with each lone surrogate written as its JSON escape and
+    reported, naming the event type and column: ``json.loads`` reads it as the
+    same value, and JSON text writes a literal backslash as ``\\\\``, so a
+    value that spells the escape literally is stored differently. A value
+    that would not read back the same (two surrogates that the escapes would
+    join into one character, or text that is not JSON) is reported and not
+    stored. Any other value is stored unchanged.
+    """
+    if not _LONE_SURROGATE.search(value):
+        return value
+    stored = _LONE_SURROGATE.sub(lambda match: f"\\u{ord(match.group()):04x}", value)
+    try:
+        same = json.dumps(json.loads(stored), sort_keys=True, ensure_ascii=False) == value
+    except (ValueError, RecursionError):
+        same = False
+    if same:
+        logger.warning(
+            "cache_invalidator_events: %s %s holds a lone surrogate, which UTF-8 "
+            "cannot encode; stored with JSON escapes",
+            event_type,
+            column,
+        )
+        return stored
+    logger.warning(
+        "cache_invalidator_events: %s %s holds a lone surrogate that JSON escapes "
+        "cannot keep apart; event not written",
+        event_type,
+        column,
+    )
+    return None
+
+
 def _write_cache_invalidator_events(
     db_path: str,
     request_id: Any,
-    session_id: str,
+    session_id: Optional[str],
     events: List[CacheInvalidatorEvent],
 ) -> None:
     """Write detected cache invalidator events to the cache_invalidator_events table.
 
     Fail-open: exceptions are swallowed so a DB write failure never breaks a request.
+    Values holding a lone surrogate go through ``_storable_event_value``, so
+    one such value no longer loses the request's other events. A session id
+    holding one is reported and the request's events are not written: a
+    session id is plain text, and no spelling of the surrogate would stay
+    apart from a session id that spells its escape literally.
     """
     if not events:
         return
+    if isinstance(session_id, str) and _LONE_SURROGATE.search(session_id):
+        logger.warning(
+            "cache_invalidator_events: session_id holds a lone surrogate, which "
+            "UTF-8 cannot encode; %d event(s) not written",
+            len(events),
+        )
+        return
+    rows = []
+    for event in events:
+        before = _storable_event_value(event.event_type, "before_value", event.before_value)
+        after = _storable_event_value(event.event_type, "after_value", event.after_value)
+        if before is not None and after is not None:
+            rows.append((request_id, session_id, event.event_type, before, after))
+    if not rows:
+        return
     try:
         with closing(sqlite3.connect(str(db_path))) as conn:
-            for event in events:
-                conn.execute(
-                    "INSERT INTO cache_invalidator_events "
-                    "(request_id, session_id, timestamp, event_type, before_value, after_value) "
-                    "VALUES (?, ?, datetime('now'), ?, ?, ?)",
-                    (
-                        request_id,
-                        session_id,
-                        event.event_type,
-                        event.before_value,
-                        event.after_value,
-                    ),
-                )
+            conn.executemany(
+                "INSERT INTO cache_invalidator_events "
+                "(request_id, session_id, timestamp, event_type, before_value, after_value) "
+                "VALUES (?, ?, datetime('now'), ?, ?, ?)",
+                rows,
+            )
             conn.commit()
     except Exception:
         pass  # fail-open: never break a request over telemetry writes
