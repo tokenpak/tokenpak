@@ -40,6 +40,16 @@ DEFAULT_PROXY_PORT = 8766
 _T = TypeVar("_T")
 
 
+def health_is_live(payload: object) -> bool:
+    """Accept an ok/degraded JSON object with a nonblank string version."""
+    return (
+        isinstance(payload, dict)
+        and payload.get("status") in ("ok", "degraded")
+        and isinstance(payload.get("version"), str)
+        and bool(payload["version"].strip())
+    )
+
+
 def _environ(environ: Mapping[str, str] | None) -> Mapping[str, str]:
     return os.environ if environ is None else environ
 
