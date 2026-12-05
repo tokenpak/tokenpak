@@ -635,6 +635,125 @@ class TestCapsuleEndpoint:
         assert capsule["actual_tokens"] == 0
         assert capsule["headroom_tokens"] == 100
         assert capsule["segments_included"] == capsule["segments_dropped"] == []
+        assert capsule["session_id"] == capsule["agent_id"] == ""
+        assert capsule["retrieval_chunks"] == []
+        assert capsule["coverage_score"] == 0.0
+
+    @pytest.mark.parametrize("value", ["", "résumé 雪 \U0001f600"])
+    def test_capsule_preserves_utf8_metadata(self, value):
+        response = _make_client().post(
+            "/v1/capsule",
+            json={
+                "budget_tokens": 100,
+                "segments": [{"content": "hello world"}],
+                "session_id": value,
+                "agent_id": value,
+                "retrieval_chunks": ["first", value, ""],
+            },
+        )
+        assert response.status_code == 200, response.text
+        capsule = response.json()["capsule"]
+        assert capsule["content"] == "hello world"
+        assert capsule["session_id"] == capsule["agent_id"] == value
+        assert capsule["retrieval_chunks"] == ["first", value, ""]
+
+    @pytest.mark.parametrize("field", ["session_id", "agent_id", "retrieval_chunks"])
+    @pytest.mark.parametrize("codepoint", [0xD800, 0xDC00], ids=["high", "low"])
+    def test_capsule_rejects_lone_surrogates(self, field, codepoint):
+        value = "prefix" + chr(codepoint) + "suffix"
+        field_value = ["valid", "", value] if field == "retrieval_chunks" else value
+        response = _make_client().post(
+            "/v1/capsule",
+            content=json.dumps({"budget_tokens": 100, field: field_value}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 422, response.text
+        [error] = response.json()["detail"]
+        location = ["body", field]
+        if field == "retrieval_chunks":
+            location.append(2)
+        assert error["loc"] == location
+        assert "UTF-8" in error["msg"]
+        assert "input" not in error
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (0, 0.0),
+            (-1.25, -1.25),
+            (2, 2.0),
+            (True, 1.0),
+            (False, 0.0),
+            (" 0 ", 0.0),
+            ("-0", -0.0),
+            ("1e2", 100.0),
+            (1e308, 1e308),
+        ],
+    )
+    def test_capsule_preserves_finite_coverage(self, value, expected):
+        response = _make_client().post(
+            "/v1/capsule", json={"budget_tokens": 100, "coverage_score": value}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["capsule"]["coverage_score"] == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e999",
+            "-1e999",
+            '"NaN"',
+            '"Infinity"',
+            '"-Infinity"',
+            '"1e999"',
+            '"-1e999"',
+        ],
+    )
+    def test_capsule_rejects_nonfinite_coverage(self, value):
+        response = _make_client().post(
+            "/v1/capsule",
+            content='{"budget_tokens":100,"coverage_score":' + value + "}",
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 422, response.text
+        [error] = response.json()["detail"]
+        assert error["loc"] == ["body", "coverage_score"]
+        assert error["type"] == "finite_number"
+        if value.startswith('"'):
+            assert error["input"] == json.loads(value)
+        else:
+            assert "input" not in error
+
+    @pytest.mark.parametrize(
+        "field", ["session_id", "agent_id", "retrieval_chunks", "coverage_score"]
+    )
+    @pytest.mark.parametrize("value", [None, {}, [], pytest.param(10**400, id="large-integer")])
+    def test_capsule_preserves_schema_validation_errors(self, field, value):
+        response = _make_client().post("/v1/capsule", json={"budget_tokens": 100, field: value})
+        if field == "retrieval_chunks" and value == []:
+            assert response.status_code == 200, response.text
+            assert response.json()["capsule"][field] == []
+        else:
+            assert response.status_code == 422, response.text
+            [error] = response.json()["detail"]
+            assert error["loc"] == ["body", field]
+            assert error["input"] == value
+
+    def test_capsule_combines_errors_with_unrenderable_inputs(self):
+        response = _make_client().post(
+            "/v1/capsule",
+            content=r'{"session_id":"\ud800","coverage_score":1e999}',
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 422, response.text
+        assert {tuple(error["loc"]) for error in response.json()["detail"]} == {
+            ("body", "budget_tokens"),
+            ("body", "session_id"),
+            ("body", "coverage_score"),
+        }
 
     def test_capsule_with_segments(self):
         client = _make_client()
