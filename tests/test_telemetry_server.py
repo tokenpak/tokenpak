@@ -15,8 +15,10 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
+from datetime import datetime
 
 import pytest
 
@@ -608,10 +610,14 @@ class TestCapsuleEndpoint:
         response = _make_client().post("/v1/capsule", json={"budget_tokens": 120000})
         assert response.status_code == status, response.text
         if status == 200:
-            assert response.json()["capsule"]["token_count"] == count
+            assert response.json() == {
+                "status": "ok",
+                "capsule": {"token_count": count, "created_at": "2026-01-01T00:00:00"},
+            }
         else:
             detail = response.json()["detail"]
             assert detail["error"] == "capsule_validation_failed"
+            assert detail["warnings"] == []
             assert detail["budget_limit"] == 120000
             if count == 120001:
                 assert detail["budget_used"] == count
@@ -623,20 +629,78 @@ class TestCapsuleEndpoint:
     def test_capsule_minimal_body(self):
         client = _make_client()
         r = client.post("/v1/capsule", json={"budget_tokens": 100})
-        # May succeed or fail depending on CapsuleBuilder — not a crash
-        assert r.status_code in (200, 422, 500)
+        assert r.status_code == 200, r.text
+        capsule = r.json()["capsule"]
+        assert capsule["content"] == ""
+        assert capsule["actual_tokens"] == 0
+        assert capsule["headroom_tokens"] == 100
+        assert capsule["segments_included"] == capsule["segments_dropped"] == []
 
     def test_capsule_with_segments(self):
         client = _make_client()
         r = client.post(
             "/v1/capsule",
             json={
-                "budget_tokens": 1000,
-                "segments": [{"type": "text", "content": "hello world", "tokens": 5}],
+                "budget_tokens": 4,
+                "segments": [
+                    {"type": "text", "content": "hello world", "tokens": 5},
+                    {"content": "too large to fit"},
+                    {"content": "next"},
+                ],
                 "session_id": "test-sess",
+                "agent_id": "test-agent",
+                "coverage_score": 0.75,
+                "retrieval_chunks": ["test-chunk"],
             },
         )
-        assert r.status_code in (200, 422, 500)
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert set(data) == {"status", "capsule"}
+        assert data["status"] == "ok"
+        capsule = data["capsule"]
+        assert capsule["content"] == "hello world\nnext"
+        assert capsule["capsule_id"]
+        assert datetime.fromisoformat(capsule["created_at"]).utcoffset().total_seconds() == 0
+        assert capsule["session_id"] == "test-sess"
+        assert capsule["agent_id"] == "test-agent"
+        assert capsule["coverage_score"] == 0.75
+        assert capsule["retrieval_chunks"] == ["test-chunk"]
+        assert capsule["budget_tokens"] == capsule["actual_tokens"] == 4
+        assert capsule["headroom_tokens"] == 0
+        assert capsule["raw_tokens_before"] == 7
+        assert capsule["segments_included"] == ["0", "2"]
+        assert capsule["segments_dropped"] == ["1"]
+        assert capsule["drop_reason"] == {"1": "budget"}
+
+    def test_capsule_with_nontext_segments(self):
+        unsupported = (None, 0, -1, 1.5, True, [], {}, float("nan"), float("inf"), 10**400)
+        segments = [{}, *({"content": value} for value in unsupported)]
+        segments.extend([{"content": ""}, {"content": "0"}])
+        r = _make_client().post(
+            "/v1/capsule",
+            content=json.dumps({"budget_tokens": 10**400, "segments": segments}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert r.status_code == 200, r.text
+        capsule = r.json()["capsule"]
+        assert capsule["content"] == "\n0"
+        assert capsule["segments_included"] == ["11", "12"]
+        assert capsule["drop_reason"] == {str(index): "invalid_content" for index in range(11)}
+        assert capsule["headroom_tokens"] == 10**400 - 2
+
+    def test_capsule_real_usage_above_gate_cap_rejects(self):
+        r = _make_client().post(
+            "/v1/capsule",
+            json={"budget_tokens": 120001, "segments": [{"content": "text" * 120001}]},
+        )
+        assert r.status_code == 422, r.text[:300]
+        assert r.json()["detail"] == {
+            "error": "capsule_validation_failed",
+            "errors": ["token budget exceeded: 120001 > 120000"],
+            "warnings": [],
+            "budget_used": 120001,
+            "budget_limit": 120000,
+        }
 
     def test_capsule_missing_budget_rejects(self):
         client = _make_client()
