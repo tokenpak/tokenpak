@@ -83,9 +83,20 @@ class Colors:
         return Colors._wrap(Colors.RED, "❌", text, "  ")
 
 
+def _proxy_port() -> int:
+    """The proxy port: ``TOKENPAK_PORT``, or 8766 when that is not an integer.
+
+    The same rule as the home migration idle check, which samples the proxy
+    through ``update_apply``. The env conflict check reports a non-default value.
+    """
+    from tokenpak.cli.commands.update_apply import _port
+
+    return _port()
+
+
 def _proxy_get(path: str, port: int | None = None, timeout: int = 3) -> dict[str, Any] | None:
     """Fetch JSON from running proxy. Returns None if unreachable."""
-    port = port or int(os.environ.get("TOKENPAK_PORT", "8766"))
+    port = port or _proxy_port()
     try:
         resp = urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout)
         payload = json.loads(resp.read())
@@ -798,7 +809,7 @@ def run_doctor(
     # cannot disagree about whether this install has been set up.
     pre_setup = not _paths.is_configured()
 
-    from tokenpak.cli.commands.home_migrate import _shown
+    from tokenpak.cli.commands.home_migrate import _shown, _shown_tree
 
     def _record(
         name: str,
@@ -839,6 +850,14 @@ def run_doctor(
     # so the operator sees the boundary state up front. A recorded incomplete
     # migration comes first: it is a fact about unresolved data, whichever home
     # reads currently resolve to.
+    # The boundary check and the idle check below share one scan of the legacy tree.
+    written_since: list[list[str] | None] = []
+
+    def _written_since_migration() -> list[str] | None:
+        if not written_since:
+            written_since.append(_paths.legacy_written_since_migration())
+        return written_since[0]
+
     if _paths.is_migration_incomplete():
         receipt = _paths.read_migration_receipt() or {}
         when = _migration_receipt_date(receipt)
@@ -883,7 +902,7 @@ def run_doctor(
     elif _paths.is_migrated_home():
         receipt = _paths.read_migration_receipt() or {}
         when = _migration_receipt_date(receipt)
-        newer = _paths.legacy_written_since_migration()
+        newer = _written_since_migration()
         if newer is None:
             _record(
                 "home_boundary",
@@ -957,7 +976,7 @@ def run_doctor(
         and not os.environ.get(_paths.ENV_VAR, "").strip()
         and not (
             _paths.migration_receipt_complete(_paths.read_migration_receipt())
-            and _paths.legacy_written_since_migration() == []
+            and _written_since_migration() == []
         )
     ):
         from tokenpak.cli.commands.home_migrate import _is_dangling, _preview_idle_check
@@ -1078,7 +1097,7 @@ def run_doctor(
         )
 
     # === Check 1: Canonical proxy health ========================================
-    proxy_port = int(os.environ.get("TOKENPAK_PORT", "8766"))
+    proxy_port = _proxy_port()
     health = _proxy_get("/health", port=proxy_port)
     if health is not None:
         health_valid, health_reason = _validate_canonical_health(health)
@@ -1659,7 +1678,7 @@ def run_doctor(
         )
         if verbose and not output_json:
             for issue in env_issues:
-                print(f"         → {issue}")
+                print(f"         → {_shown(issue)}")
     else:
         _record(
             "env_conflicts",
@@ -1931,7 +1950,7 @@ def run_doctor(
             for d in missing_dirs:
                 d.mkdir(parents=True, exist_ok=True)
                 if not output_json:
-                    print(f"  ✓ Created {d}")
+                    print(f"  ✓ Created {_shown(d)}")
     else:
         _record("required_dirs", "pass", "Required dirs       all present")
 
@@ -2157,15 +2176,15 @@ def run_doctor(
         for result in cc_results:
             if result["status"] == "pass":
                 if not output_json:
-                    print(Colors.ok(result["message"]))
+                    print(Colors.ok(_shown(result["message"])))
             else:
                 if not output_json:
-                    print(Colors.fail(result["message"]))
+                    print(Colors.fail(_shown(result["message"])))
                     if result.get("remediation"):
-                        print(f"         → {result['remediation']}")
+                        print(f"         → {_shown(result['remediation'])}")
                 counts["fail"] += 1
             if verbose and result.get("detail") and not output_json:
-                for line in result["detail"].splitlines():
+                for line in _shown(result["detail"]).splitlines():
                     print(f"         {line}")
             if output_json:
                 checks.append(
@@ -2189,7 +2208,7 @@ def run_doctor(
             "checks": checks,
             "exit_code": exit_code,
         }
-        print(json.dumps(output, indent=2))
+        print(json.dumps(_shown_tree(output), indent=2))
         return exit_code
 
     # === Summary (human) ========================================================
@@ -2221,12 +2240,12 @@ def run_doctor(
                 if fix_type == "reset config" and fix_path.exists():
                     backup = Path(str(fix_path) + ".backup")
                     fix_path.rename(backup)
-                    print(f"  ✓ Backed up invalid config → {backup}")
+                    print(f"  ✓ Backed up invalid config → {_shown(backup)}")
                 tokenpak_dir.mkdir(parents=True, exist_ok=True)
                 default_cfg = {"version": "1.0", "port": 8766, "compress": True}
                 with open(fix_path, "w") as default_config_handle:
                     json.dump(default_cfg, default_config_handle, indent=2)
-                print(f"  ✓ Created {fix_path}")
+                print(f"  ✓ Created {_shown(fix_path)}")
 
     # Exit code: 2=errors, 1=warnings, 0=all pass
     if counts["fail"] > 0:

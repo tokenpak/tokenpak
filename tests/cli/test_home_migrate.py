@@ -3273,3 +3273,115 @@ def test_shown_escapes_every_lone_surrogate_and_keeps_valid_unicode(text, shown)
     home_migrate._emit(text, file=stream)
     stream.flush()
     assert stream.buffer.getvalue().decode("utf-8") == shown + "\n"
+
+
+def _strict_doctor(home: Path, cwd: Path, *args: str, **env_extra: str):
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("TOKENPAK_") and key != "ANTHROPIC_BASE_URL"
+    }
+    env.update(
+        HOME=str(home),
+        PYTHONIOENCODING="utf-8:strict",
+        PYTHONUTF8="0",
+        TOKENPAK_PORT="1",  # nothing listens here
+    )
+    env.update(env_extra)
+    result = subprocess.run(
+        [sys.executable, "-m", "tokenpak", "doctor", *args],
+        capture_output=True,
+        env=env,
+        cwd=cwd,
+        timeout=120,
+    )
+    assert b"Traceback" not in result.stderr, (args, result.stderr.decode(errors="replace"))
+    output = result.stdout.decode("utf-8")
+    _assert_no_surrogates(output)
+    return output
+
+
+def test_doctor_writes_every_line_on_a_strict_utf8_stream(tmp_path, byte_names):
+    # Doctor prints paths and setting values outside its check rows too: the
+    # --fix receipts, the --verbose env issues and the Claude Code results.
+    home = _undecodable(tmp_path, b"home-\xff")
+    canonical = home / ".tpk"
+    canonical.mkdir(parents=True)
+    shown = home_migrate._shown(str(canonical))
+    assert "\\xff" in shown
+
+    output = _strict_doctor(home, tmp_path, "--fix")
+    assert f"Created {shown}/cache" in output
+    assert (canonical / "cache").is_dir()
+
+    config = canonical / "config.yaml"
+    config.write_text("a: [\n")
+    output = _strict_doctor(home, tmp_path, "--fix")
+    assert f"Backed up invalid config → {shown}/config.yaml.backup" in output
+    assert f"Created {shown}/config.yaml" in output
+    assert (canonical / "config.yaml.backup").read_text() == "a: [\n"
+    assert json.loads(config.read_text())["port"] == 8766
+
+    output = _strict_doctor(home, tmp_path, "--verbose", TOKENPAK_PORT="1\udcff")
+    assert "→ TOKENPAK_PORT=1\\xff (non-default; expected 8766)" in output
+
+    url = "http://127.0.0.1:1/\udcff"
+    output = _strict_doctor(home, tmp_path, "--claude-code", "--verbose", ANTHROPIC_BASE_URL=url)
+    assert "Claude Code" in output
+    output = _strict_doctor(home, tmp_path, "--claude-code", "--json", ANTHROPIC_BASE_URL=url)
+    report = json.loads(output)
+    assert any("\\xff" in json.dumps(check, ensure_ascii=False) for check in report["checks"])
+
+
+@pytest.mark.parametrize(
+    "value, port, shown",
+    [
+        (None, 8766, None),
+        ("", 8766, None),
+        ("8767", 8767, "8767"),
+        (" 8766 ", 8766, " 8766 "),
+        ("abc", 8766, "abc"),
+        ("1.5", 8766, "1.5"),
+        ("-1", -1, "-1"),
+        ("1\udcff", 8766, "1\\xff"),
+        ("1" + "0" * 400, 10**400, "1" + "0" * 400),
+    ],
+    ids=["unset", "empty", "set", "spaces", "text", "fraction", "negative", "undecodable", "huge"],
+)
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_doctor_reads_every_proxy_port_setting(
+    homes, monkeypatch, capsys, value, port, shown, as_json
+):
+    # A TOKENPAK_PORT that is not an integer stops neither Doctor nor its proxy
+    # probe: the probe uses 8766, as the migration idle check does, and the env
+    # check reports the setting.
+    from tokenpak.cli.commands import doctor
+
+    if value is None:
+        monkeypatch.delenv("TOKENPAK_PORT", raising=False)
+    else:
+        monkeypatch.setenv("TOKENPAK_PORT", value)
+    asked: list[str] = []
+
+    def refuse(url, *args, **kwargs):
+        asked.append(url)
+        raise OSError("no proxy in this test")
+
+    monkeypatch.setattr(doctor.urllib.request, "urlopen", refuse)
+    code = doctor.run_doctor(verbose=True, output_json=as_json)
+    assert code in (0, 1, 2)
+    output = capsys.readouterr().out
+    _assert_no_surrogates(output)
+    assert f"http://127.0.0.1:{port}/health" in asked
+    if as_json:
+        checks = {check["check"]: check for check in json.loads(output)["checks"]}
+        assert f"port {port}" in checks["proxy_health"]["message"]
+        env_row = checks.get("env_conflicts")
+        env_text = env_row["detail"] if env_row else ""
+    else:
+        assert f"port {port}" in output
+        env_text = output
+    if shown is None:
+        assert "TOKENPAK_PORT=" not in env_text
+    else:
+        assert f"TOKENPAK_PORT={shown} (non-default" in env_text
