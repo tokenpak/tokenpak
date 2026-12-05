@@ -1245,7 +1245,7 @@ def _summary(items: list[Item]) -> dict[str, int]:
 @contextmanager
 def _migration_lock() -> Iterator[None]:
     """Serialize applies for a profile, even when its canonical home is absent."""
-    path = Path.home() / ".tokenpak-home-migrate.lock"
+    path = Path.home() / ".tpk-home-migrate.lock"
     try:
         try:
             entry = path.lstat()
