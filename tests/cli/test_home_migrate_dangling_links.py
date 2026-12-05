@@ -463,6 +463,86 @@ def test_denied_staging_probe_preserves_receipt(homes, temporary_name, monkeypat
     assert receipt.read_bytes() == prior
 
 
+def test_apply_holds_lock_across_state_and_receipt_writes(homes, migrate_cli, monkeypatch, capsys):
+    legacy, canonical = homes
+    canonical.mkdir()
+    source = legacy / "config.json"
+    source.write_bytes(b'{"legacy": true}')
+    dest = canonical / source.name
+    receipt = canonical / _paths.MIGRATION_RECEIPT
+    original_replace = os.replace
+    refused = []
+
+    def replace(src, dst):
+        if Path(dst) in (dest, receipt):
+            before = Path(src).read_bytes()
+            result = migrate_cli("--apply")
+            refused.append(result)
+            assert Path(src).read_bytes() == before
+            assert not receipt.exists()
+        original_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "complete"
+    assert len(refused) == 2
+    for result in refused:
+        assert result.returncode == EXIT_BUSY, result.stderr
+        assert "migration lock" in result.stderr
+    assert dest.read_bytes() == source.read_bytes() == b'{"legacy": true}'
+    assert _paths.read_migration_receipt()["status"] == "complete"
+    assert migrate_cli("--apply").returncode == 0
+
+
+def test_apply_cannot_list_legacy_before_writing(homes, monkeypatch, capsys):
+    legacy, canonical = homes
+    canonical.mkdir()
+    source = legacy / "config.json"
+    source.write_bytes(b'{"legacy": true}')
+    receipt = canonical / _paths.MIGRATION_RECEIPT
+    prior = b'{"status":"complete"}\n'
+    receipt.write_bytes(prior)
+    original_iterdir = Path.iterdir
+
+    def iterdir(path):
+        if path == legacy:
+            raise PermissionError(errno.EACCES, "listing denied", str(path))
+        return original_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == EXIT_FAILURE
+    error = capsys.readouterr().err
+    assert "listing denied" in error
+    assert ".tokenpak" in error
+    assert not (canonical / source.name).exists()
+    assert receipt.read_bytes() == prior
+    assert source.read_bytes() == b'{"legacy": true}'
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_apply_refuses_link_at_migration_lock(homes, migrate_cli, directory_link, dangling):
+    legacy, canonical = homes
+    source = legacy / "config.json"
+    source.write_bytes(b'{"legacy": true}')
+    lock = canonical.parent / ".tokenpak-home-migrate.lock"
+    target = canonical.with_name("lock-target")
+    target.mkdir()
+    directory_link(lock, target)
+    if dangling:
+        target.rmdir()
+    before = lock.readlink()
+
+    dry_run = migrate_cli("--dry-run")
+    assert dry_run.returncode == 0
+    result = migrate_cli("--apply")
+    assert result.returncode == EXIT_BUSY
+    assert lock.name in result.stderr
+    assert lock.readlink() == before
+    assert target.exists() is not dangling
+    assert not canonical.exists()
+    assert source.read_bytes() == b'{"legacy": true}'
+
+
 @pytest.mark.parametrize("has_receipt", [False, True], ids=["no-receipt", "existing-receipt"])
 def test_dry_run_preserves_dangling_directory_link(
     homes, directory_symlink, migrate_cli, has_receipt

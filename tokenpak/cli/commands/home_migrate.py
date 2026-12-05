@@ -43,6 +43,7 @@ import sys
 import tempfile
 import time
 from codecs import BOM_UTF8
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -963,11 +964,18 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
         side = dest.with_name(dest.name + _LEGACY_SUFFIX)
         side_name = side.name
         detail += f"; canonical kept for {_preview(differ)}, legacy copy beside it as {side.name}"
-        if not (side.exists() and filecmp.cmp(src, side, shallow=False)):
-            _copy_staging_path(side, ctx)
-            if ctx.apply:
+        if ctx.apply:
+            if not (side.exists() and filecmp.cmp(src, side, shallow=False)):
+                _copy_staging_path(side, ctx)
                 _backup(side, ctx)
                 _copy_file(src, side, ctx)
+        else:
+            try:
+                _copy_staging_path(side, ctx)
+            except _UnsafeLink:
+                # An identical side copy doesn't need its staging path.
+                if not (side.exists() and filecmp.cmp(src, side, shallow=False)):
+                    raise
     tmp = _copy_staging_path(dest, ctx)
     if ctx.apply:
         _backup(dest, ctx)
@@ -1012,6 +1020,9 @@ def _process(src: Path, dest: Path, rel: str, ctx: _Ctx) -> None:
         ctx.items.append(error.item)
         if ctx.apply:
             raise _ApplyStopped from error
+    except _Busy:
+        if not ctx.checking_links:
+            raise
     except (OSError, sqlite3.Error) as error:
         if ctx.checking_links:
             # A failed read of one entry must not hide another entry's unsafe link.
@@ -1231,8 +1242,56 @@ def _summary(items: list[Item]) -> dict[str, int]:
     return counts
 
 
+@contextmanager
+def _migration_lock() -> Iterator[None]:
+    """Serialize applies for a profile, even when its canonical home is absent."""
+    path = Path.home() / ".tokenpak-home-migrate.lock"
+    try:
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            entry = None
+        if entry is not None and (
+            not stat.S_ISREG(entry.st_mode) or getattr(entry, "st_reparse_tag", 0)
+        ):
+            raise OSError(errno.EINVAL, "migration lock must be a regular file", path)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as error:
+        raise _Busy(f"cannot open migration lock at {path} ({error})") from error
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            locking = getattr(msvcrt, "locking")
+            locking(fd, getattr(msvcrt, "LK_NBLCK"), 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        os.close(fd)
+        raise _Busy(f"cannot acquire migration lock at {path} ({error})") from error
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
 def run(args: Any) -> int:
     """Entry point for ``tokenpak home migrate``."""
+    from tokenpak import _paths
+
+    if not getattr(args, "apply", False) or os.environ.get(_paths.ENV_VAR, "").strip():
+        return _run(args)
+    try:
+        with _migration_lock():
+            return _run(args)
+    except _Busy as error:
+        print(f"TokenPak home migration is busy. {error}", file=sys.stderr)
+        return EXIT_BUSY
+
+
+def _run(args: Any) -> int:
     from tokenpak import _paths
 
     apply = bool(getattr(args, "apply", False))
@@ -1310,9 +1369,12 @@ def run(args: Any) -> int:
         # Identify conflicts before invalidating the old receipt or writing any state.
         try:
             plan, _ = _build(legacy, canonical, apply=False, checking_links=True)
-        except (OSError, sqlite3.Error, _Busy):
-            # Apply retains its usual error handling for other filesystem failures.
-            pass
+        except (OSError, sqlite3.Error) as error:
+            print(
+                f"Could not inspect migration paths ({error}). Nothing was changed.",
+                file=sys.stderr,
+            )
+            return EXIT_FAILURE
         else:
             blocked.extend(item for item in plan if isinstance(item, _LinkConflict))
 
