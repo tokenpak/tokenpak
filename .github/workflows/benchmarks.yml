@@ -123,14 +123,26 @@ jobs:
           set -o pipefail
           if [ -f "baseline/benchmark.json" ]; then
             echo "Comparing against baseline..."
+            status=0
             pytest tests/benchmarks/ \
               --benchmark-json=benchmark.json \
               --benchmark-compare=baseline/benchmark.json \
               --benchmark-compare-fail=mean:5% \
-              --no-header -q 2>&1 | tail -20 || {
-                echo "⚠️  Regression detected vs baseline (>5% mean latency increase)"
-                exit 1
-              }
+              --no-header -q 2>&1 | tee regression_output.txt | tail -20 || status=$?
+            if [ "$status" -ne 0 ]; then
+              # pytest exits 1 for a regression and for a failed test, so the
+              # message comes from what pytest-benchmark printed.
+              if grep -q -e 'requires valid --benchmark-compare' regression_output.txt; then
+                sed -n -e '/Failed to load/p' regression_output.txt
+                echo "::error::Could not load baseline/benchmark.json, so no regression comparison ran (exit $status)"
+              elif grep -q -e '^Performance has regressed:' regression_output.txt; then
+                sed -n -e '/^Performance has regressed:/,/^---/p' regression_output.txt
+                echo "::error::Regression detected vs baseline (>5% mean latency increase)"
+              else
+                echo "::error::The baseline comparison run failed without a regression report (exit $status); see the pytest output above"
+              fi
+              exit 1
+            fi
           else
             echo "No baseline found — skipping regression comparison"
           fi
