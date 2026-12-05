@@ -405,9 +405,8 @@ def legacy_written_since_migration(
                 for child in sorted(path.iterdir()):
                     visit(child, f"{rel}/{child.name}")
             elif not path.name.endswith(".log"):
-                # Compare the filesystem's reported precision with the receipt
-                # text. Float seconds can collapse distinct mtimes near the cutoff.
-                if Decimal(path.stat().st_mtime_ns).scaleb(-9) > since:
+                # Construct exact seconds without arithmetic in the active decimal context.
+                if Decimal(f"{path.stat().st_mtime_ns}e-9") > since:
                     newer.append(rel)
         except OSError:
             return
