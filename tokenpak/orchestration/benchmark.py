@@ -883,8 +883,17 @@ jobs:
           pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Run tests with coverage
+        id: pytest
         run: |
           pytest tests/ --cov=src --cov-report=xml --cov-report=term-missing
+
+      - name: Preserve failed coverage report
+        if: ${{ failure() && !cancelled() && steps.pytest.outcome == 'failure' && hashFiles('coverage.xml') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-python-${{ matrix.python-version }}
+          path: coverage.xml
+          if-no-files-found: ignore
 
       - name: Upload coverage report
         uses: codecov/codecov-action@v3
