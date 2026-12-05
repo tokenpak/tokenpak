@@ -67,6 +67,17 @@ def _utc_today() -> date:
     return datetime.now(timezone.utc).date()
 
 
+def _is_supported_prefix_variant(suffix: str) -> bool:
+    """Recognize the long-context marker and hyphenated snapshot dates."""
+    if suffix == _LONG_CONTEXT_SUFFIX:
+        return True
+    try:
+        snapshot = date.fromisoformat(suffix[1:])
+    except ValueError:
+        return False
+    return suffix == f"-{snapshot.isoformat()}"
+
+
 def _is_lower_rate(candidate: float, current: float) -> bool:
     # Bound both rates via the larger rate before using floating-point arithmetic.
     return (
@@ -262,6 +273,9 @@ class ModelRegistry:
         A match in steps 1-4 on a catalog row that could not be read goes on
         to step 5, so the model is never resolved to a neighbouring row.
         """
+        return self._resolve(model, require_source_match=False)
+
+    def _resolve(self, model: str, *, require_source_match: bool) -> ModelInfo:
         self._ensure_loaded()
 
         if not model:
@@ -296,7 +310,9 @@ class ModelRegistry:
             # A longer match on a row that could not be read wins over them.
             if any(model.startswith(mid) and len(mid) > best_len for mid in self._skipped):
                 best_match = None
-            if best_match is not None:
+            if best_match is not None and (
+                not require_source_match or _is_supported_prefix_variant(model[best_len:])
+            ):
                 return best_match
 
         # 5. Family pattern match (no lock needed — families are immutable)
@@ -460,9 +476,10 @@ class ModelRegistry:
         """Find a cheaper model in the same provider, return (model_id, savings_fraction).
 
         Uses tier ordering: frontier→premium→mid→budget.
-        Returns None if no cheaper alternative is known.
+        Uses source rates from exact rows, aliases, or supported variants.
+        Returns None if the source rates or a cheaper alternative are unavailable.
         """
-        info = self.resolve(model)
+        info = self._resolve(model, require_source_match=True)
         source_tier = info._ranking_tier()
         if (
             source_tier is None
