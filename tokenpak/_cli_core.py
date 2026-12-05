@@ -4560,14 +4560,31 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
     stats = cast(StatsPayload | None, _proxy_get("/stats"))
     cache = cast(CachePayload | None, _proxy_get("/cache-stats"))
     cbs = _json_object(health.get("circuit_breakers")) if health else {}
-    providers = {
-        name: state
-        for name, state in _json_object(cbs.get("providers")).items()
-        if isinstance(state, dict) and not any("\ud800" <= char <= "\udfff" for char in name)
-    }
-    active_providers = sorted(name for name in providers if name)
+    providers = {}
+    for name, record in _json_object(cbs.get("providers")).items():
+        state = _json_object(record).get("state")
+        if (
+            name
+            and not any("\ud800" <= char <= "\udfff" for char in name)
+            and isinstance(state, str)
+            and state in {"closed", "open", "half_open"}
+        ):
+            providers[name] = state
+    active_providers = sorted(providers)
 
     if mode == OutputMode.RAW:
+        # The health decoder accepts non-finite constants. Render them as
+        # unavailable throughout the decoded object, including unknown fields.
+        pending = [health] if health is not None else []
+        while pending:
+            container = pending.pop()
+            keys = range(len(container)) if isinstance(container, list) else container
+            for key in keys:
+                value = container[key]
+                if isinstance(value, (dict, list)):
+                    pending.append(value)
+                elif isinstance(value, float) and not math.isfinite(value):
+                    container[key] = None
         print(
             fmt.raw(
                 {
@@ -4786,7 +4803,7 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
         # Circuit breakers
         if providers:
             cb_parts = [
-                f"{provider} {'🔴' if state.get('state') == 'open' else '✅'}"
+                f"{provider} {'🔴' if state == 'open' else '✅'}"
                 for provider, state in providers.items()
             ]
             print(f"  Circuits:        {' | '.join(cb_parts)}")
