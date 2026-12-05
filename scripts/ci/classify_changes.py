@@ -173,7 +173,7 @@ def _is_workflow_release_surface(path: str) -> bool:
     name = PurePosixPath(lower).name
     return (
         lower.startswith(".github/workflows/")
-        or lower == ".github/gate-inventory.yml"
+        or lower.startswith(".github/gate-inventory/")
         or lower.startswith(("scripts/ci/", "tests/ci/"))
         or lower.startswith("tests/release_gate/")
         or lower.startswith("tests/release_check/")
