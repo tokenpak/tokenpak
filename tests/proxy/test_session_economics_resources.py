@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import socket
@@ -14,6 +15,164 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+
+@pytest.fixture
+def body_handler(monkeypatch):
+    from tokenpak.proxy import forecast_endpoint, server
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr("tokenpak._paths.monitor_db", lambda **_: "unused.db")
+    evaluations = []
+
+    def evaluate(*args, **kwargs):
+        evaluations.append((args, kwargs))
+        return SimpleNamespace(to_json=lambda: '{"ok":true}')
+
+    monkeypatch.setattr(forecast_endpoint, "_build_session_economics_response", evaluate)
+    handler = server._ProxyHandler.__new__(server._ProxyHandler)
+    monkeypatch.setattr(
+        server._ProxyHandler,
+        "_ps",
+        SimpleNamespace(_session_economics_slots=threading.BoundedSemaphore(1)),
+    )
+    connection = SimpleNamespace(timeout=7.0)
+    connection.gettimeout = lambda: connection.timeout
+    connection.settimeout = lambda value: setattr(connection, "timeout", value)
+    handler.connection = connection
+    handler.headers = {"Content-Length": "2", "x-claude-code-session-id": "s"}
+    handler.rfile = io.BytesIO(b"{}")
+    handler.wfile = io.BytesIO()
+    handler.responses = []
+    handler.send_response = handler.responses.append
+    handler.send_header = lambda *_: None
+    handler.end_headers = lambda: None
+    return handler, clock, evaluations
+
+
+@pytest.mark.parametrize("delivery", ["drip", "at_deadline", "late_complete", "between_reads"])
+def test_total_body_deadline_releases_slot_for_next_request(body_handler, delivery):
+    handler, clock, evaluations = body_handler
+    reads = []
+
+    class Reader:
+        remaining = b"{  }"
+
+        def read1(self, size):
+            reads.append(handler.connection.gettimeout())
+            delay = 2.0 if delivery == "drip" else 5.0 if delivery == "at_deadline" else 6.0
+            if delivery == "between_reads":
+                delay = 0.0
+            if delivery == "drip" and delay > handler.connection.gettimeout():
+                clock.now += handler.connection.gettimeout()
+                raise TimeoutError("remaining deadline elapsed")
+            clock.now += delay
+            count = 1 if delivery in ("drip", "between_reads") else size
+            chunk, self.remaining = self.remaining[:count], self.remaining[count:]
+            return chunk
+
+        def read(self, size):
+            # Buffered read may perform several receives; every receive arrives
+            # before the idle timeout, even though the complete body is late.
+            clock.now += 8.0
+            return self.remaining[:size]
+
+    handler.headers["Content-Length"] = "4"
+    handler.rfile = Reader()
+    if delivery == "between_reads":
+        from tokenpak.proxy import server
+
+        ticks = iter([100.0, 100.0, 101.0, 106.0])
+        server.time.monotonic = lambda: next(ticks, 106.0)
+    with pytest.raises(TimeoutError):
+        handler._handle_session_economics()
+    assert evaluations == []
+    assert handler.connection.gettimeout() == 7.0
+    assert handler._ps._session_economics_slots.acquire(False)
+    handler._ps._session_economics_slots.release()
+    if delivery == "drip":
+        assert reads == [5.0, 3.0, 1.0]
+        assert clock.now == 105.0
+    if delivery == "between_reads":
+        server.time.monotonic = lambda: clock.now
+        assert len(reads) == 1
+    handler.headers["Content-Length"] = "2"
+    handler.rfile = io.BytesIO(b"{}")
+    handler._handle_session_economics()
+    assert handler.responses == [200]
+    assert json.loads(handler.wfile.getvalue()) == {"ok": True}
+    assert len(evaluations) == 1
+    assert handler.connection.gettimeout() == 7.0
+
+
+@pytest.mark.parametrize(
+    "length,body,status",
+    [
+        ("2", b"{}", 200),
+        ("20", b"{}", 200),  # EOF after valid JSON keeps the existing contract.
+        ("2", b"{", 400),
+        ("2", b"", 400),
+        ("1", b"\xff", 400),
+        ("0", b"ignored", 200),
+        ("-0", b"ignored", 200),
+        (" 0 ", b"ignored", 200),
+        ("-1", b"ignored", 200),
+        (None, b"ignored", 400),
+        ("missing", b"ignored", 200),
+        ("1.5", b"ignored", 400),
+        ("NaN", b"ignored", 400),
+        ("Infinity", b"ignored", 400),
+        ([], b"ignored", 400),
+        ({}, b"ignored", 400),
+    ],
+)
+def test_body_read_preserves_responses(body_handler, length, body, status):
+    handler, _, evaluations = body_handler
+    if length == "missing":
+        del handler.headers["Content-Length"]
+    else:
+        handler.headers["Content-Length"] = length
+    handler.rfile = io.BytesIO(body)
+    handler._handle_session_economics()
+    assert handler.responses == [status]
+    assert len(evaluations) == (status == 200)
+    payload = json.loads(handler.wfile.getvalue())
+    if status == 400:
+        assert payload["error"]["type"] == "invalid_request_error"
+    else:
+        assert payload == {"ok": True}
+
+
+def test_fragmented_body_within_deadline_preserves_evaluation_timeout(body_handler, monkeypatch):
+    from tokenpak.proxy import forecast_endpoint
+
+    handler, clock, _ = body_handler
+    body_timeouts = []
+
+    class Reader(io.BytesIO):
+        def read1(self, size):
+            body_timeouts.append(handler.connection.gettimeout())
+            clock.now += 2.4
+            return super().read1(min(1, size))
+
+        def read(self, size):
+            body_timeouts.append(handler.connection.gettimeout())
+            clock.now += 4.8
+            return super().read(size)
+
+    def evaluate(*args, **kwargs):
+        # The body budget must not become a SQL or response-write deadline.
+        assert handler.connection.gettimeout() == body_timeouts[0]
+        clock.now += 10
+        return SimpleNamespace(to_json=lambda: '{"ok":true}')
+
+    monkeypatch.setattr(forecast_endpoint, "_build_session_economics_response", evaluate)
+    handler.rfile = Reader(b"{}")
+    handler._handle_session_economics()
+    assert handler.responses == [200]
+    assert clock.now == pytest.approx(114.8)
+    assert handler.connection.gettimeout() == 7.0
 
 
 @pytest.mark.parametrize(

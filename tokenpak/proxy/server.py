@@ -3905,7 +3905,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         try:
             previous_timeout = self.connection.gettimeout()
             # A caller that never finishes sending its body must not own the
-            # sole evaluation slot indefinitely. This does not time out SQL.
+            # sole evaluation slot indefinitely. The body reader below also
+            # bounds total elapsed time; this socket timeout does not time out SQL.
             self.connection.settimeout(5.0)
             try:
                 self._handle_admitted_session_economics()
@@ -3944,7 +3945,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             _send_err("Content-Length must be an integer")
             return
-        raw_body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+        raw_body = bytearray()
+        if content_length > 0:
+            deadline = time.monotonic() + 5.0
+            while len(raw_body) < content_length:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("session-economics body deadline exceeded")
+                self.connection.settimeout(remaining)
+                # read() can receive indefinitely while a peer trickles bytes.
+                # read1() performs at most one raw read, letting us recompute
+                # the remaining total budget before the next socket operation.
+                chunk = self.rfile.read1(content_length - len(raw_body))
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("session-economics body deadline exceeded")
+                if not chunk:
+                    break
+                raw_body.extend(chunk)
+            self.connection.settimeout(5.0)
+        else:
+            raw_body.extend(b"{}")
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
