@@ -1640,10 +1640,11 @@ def _read_retention_receipts(root_fd: int) -> tuple[dict[str, object], ...]:
             continue
         try:
             record = json.loads(line)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise HomeInUseError(f"invalid retention receipt at line {line_number}") from exc
         if not isinstance(record, dict):
             raise HomeInUseError(f"invalid retention receipt at line {line_number}")
+        action = record.get("action")
         quarantine = record.get("quarantine")
         home = record.get("home")
         device = record.get("device")
@@ -1653,7 +1654,8 @@ def _read_retention_receipts(root_fd: int) -> tuple[dict[str, object], ...]:
         reason = record.get("reason")
         if (
             record.get("schema") != "tokenpak.codex.retention.v1"
-            or record.get("action") not in {"planned", "completed"}
+            or not isinstance(action, str)
+            or action not in {"planned", "completed"}
             or not isinstance(quarantine, str)
             or _RETENTION_QUARANTINE_RE.fullmatch(quarantine) is None
             or not isinstance(home, str)
