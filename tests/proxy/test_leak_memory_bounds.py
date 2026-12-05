@@ -209,12 +209,14 @@ def _running_proxy(tmp_path, monkeypatch, stub_upstream) -> Iterator[int]:
     ] == process_breakers
 
 
-def _post_messages(port: int, body: bytes, headers: dict[str, str]) -> int:
+def _post_messages(
+    port: int, body: bytes, headers: dict[str, str], *, path: str = "/v1/messages"
+) -> int:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     try:
         conn.request(
             "POST",
-            "/v1/messages",
+            path,
             body=body,
             headers={
                 "Content-Type": "application/json",
@@ -719,25 +721,55 @@ def test_proxy_compares_across_a_request_that_is_not_a_json_object(
 
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/messages",
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1beta/models/gemini-test:generateContent",
+        "/v1beta/models/gemini-test:streamGenerateContent",
+    ],
+)
+@pytest.mark.parametrize(
     "session_header",
     ["X-Claude-Code-Session-Id", "X-TokenPak-Session", "session-id", "thread-id", None],
     ids=["claude-code", "tokenpak", "codex-session", "codex-thread", "model-fallback"],
 )
 def test_proxy_session_routes_compare_across_a_non_object_request(
-    tmp_path, monkeypatch, stub_upstream, session_header: str | None
+    tmp_path, monkeypatch, stub_upstream, session_header: str | None, path: str
 ) -> None:
-    """Each session route keeps the signature across a non-object request.
+    """Each model route preserves the signature and enforces the byte cap."""
+    from tokenpak.proxy import cache_invalidator
 
-    Without a session header the session is the request's model, and a body
-    that is not an object has none, so it is keyed apart from the valid ones.
-    """
+    if path != "/v1/messages":
+        path = f"http://127.0.0.1:{stub_upstream.server_port}{path}"
     model = "claude-route-check"
     first, changed = _request(model=model), _request(model=model, system="after")
     headers = {session_header: "route-session"} if session_header else {}
     session = "route-session" if session_header else model
+    other_model = "claude-route-other"
+    other = _request(model=other_model)
+    other_headers = {session_header: "other-session"} if session_header else {}
+    other_session = "other-session" if session_header else other_model
+    first_sig = cache_invalidator._body_signature(first)
+    changed_sig = cache_invalidator._body_signature(changed)
+    other_sig = cache_invalidator._body_signature(other)
+    assert first_sig is not None and changed_sig is not None and other_sig is not None
+    budget = max(first_sig.nbytes, changed_sig.nbytes, other_sig.nbytes)
+    monkeypatch.setenv("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", str(budget))
+
     with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
-        for body in (first, b"[1, 2]", b"null", changed):
-            assert _post_messages(port, body, headers) == 200
+        assert _post_messages(port, first, headers, path=path) == 200
+        cache = cache_invalidator._get_session_cache()
+        for body in (b"[1, 2]", b"null"):
+            assert _post_messages(port, body, headers, path=path) == 200
+            assert cache.get(session) == first_sig
+        assert _post_messages(port, changed, headers, path=path) == 200
+        assert cache.get(session) == changed_sig
+        assert _post_messages(port, other, other_headers, path=path) == 200
+        assert cache.get(session) is None
+        assert cache.get(other_session) == other_sig
+        assert cache.nbytes == other_sig.nbytes <= budget
     assert _events(tmp_path / "monitor.db") == _expected_events(session, first, changed)
 
 
@@ -1112,7 +1144,7 @@ def test_integer_past_float_range_is_compared_exactly() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Zero and negative budgets
+# Configured budgets
 # ---------------------------------------------------------------------------
 
 DEFAULT_BYTES = 32 * 1024 * 1024
@@ -1133,16 +1165,24 @@ DEFAULT_BYTES = 32 * 1024 * 1024
         ("9" * 5000, DEFAULT_BYTES),
         ("-" + "9" * 5000, DEFAULT_BYTES),
         ("2048", 2048),
-        (" 2048 ", 2048),
-        ("+2048", 2048),
-        ("2_048", 2048),
-        ("1" + "0" * 400, 10**400),
-        ("0", 0),
-        ("-0", 0),
-        (" 0 ", 0),
-        ("-1", 0),
-        ("-2048", 0),
-        ("-" + "9" * 400, 0),
+        ("1", 1),
+        ("1073741824", 1 << 30),
+        ("1073741825", DEFAULT_BYTES),
+        (" 2048", DEFAULT_BYTES),
+        ("2048 ", DEFAULT_BYTES),
+        ("2048\n", DEFAULT_BYTES),
+        ("+2048", DEFAULT_BYTES),
+        ("02048", DEFAULT_BYTES),
+        ("2_048", DEFAULT_BYTES),
+        ("\u0662048", DEFAULT_BYTES),
+        ("2\u066048", DEFAULT_BYTES),
+        ("1" + "0" * 400, DEFAULT_BYTES),
+        ("0", DEFAULT_BYTES),
+        ("-0", DEFAULT_BYTES),
+        (" 0 ", DEFAULT_BYTES),
+        ("-1", DEFAULT_BYTES),
+        ("-2048", DEFAULT_BYTES),
+        ("-" + "9" * 400, DEFAULT_BYTES),
     ],
 )
 def test_budget_setting_values(monkeypatch, raw: str | None, expected: int) -> None:
@@ -1220,8 +1260,8 @@ def test_larger_replacement_evicts_other_sessions_to_fit_the_byte_budget() -> No
 
 
 @pytest.mark.timeout(180)
-@pytest.mark.parametrize("raw", [None, "0", "-0", "-1"], ids=["default", "0", "-0", "-1"])
-def test_proxy_serves_requests_and_logs_nothing_when_the_budget_disables_the_cache(
+@pytest.mark.parametrize("raw", [None, "0", "-0", "-1", "1"], ids=["unset", "0", "-0", "-1", "1"])
+def test_proxy_uses_the_default_budget_for_invalid_settings(
     tmp_path, monkeypatch, stub_upstream, raw: str | None
 ) -> None:
     from tokenpak.proxy import cache_invalidator
@@ -1237,7 +1277,7 @@ def test_proxy_serves_requests_and_logs_nothing_when_the_budget_disables_the_cac
         held = cache.get("budget")
         size = len(cache)
     assert stub_upstream.request_count == 3
-    if raw is None:
+    if raw != "1":
         assert held == cache_invalidator._body_signature(FIRST) and size == 1
         assert _events(tmp_path / "monitor.db") == (
             _expected_events("budget", FIRST, CHANGED) + _expected_events("budget", CHANGED, FIRST)
