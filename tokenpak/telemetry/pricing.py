@@ -410,11 +410,15 @@ class PricingCatalog:
         return None
 
     def _prefix_keys(self) -> Iterator[str]:
-        """Yield the ids for the prefix match in the order base walked them.
+        """Yield the ids for the prefix match, in the order the first match wins.
 
-        That is the order of ``models``, with the id of each skipped row at its
-        place in the catalog file: before the first later file row, and before
-        any record added to ``models`` after loading.
+        These are the ids of ``models`` in their order, with the id of each row
+        skipped when the catalog was read placed before the first later row of
+        the catalog file and before any record that is not a file row. For a
+        catalog that is read and not changed, that is the order of the file, as
+        base walked it. The rows skipped when the catalog was read stay skipped
+        if ``models`` is changed later; a record set under a skipped id is a
+        readable row at that id's place.
         """
         pending = sorted(self._skipped, key=self._row_index.__getitem__)
         next_skipped = 0
