@@ -34,6 +34,16 @@ def keep_workflow(workflow: Path, entry: Path) -> None:
     )
 
 
+def replace_with_symlink(path: Path, target: Path) -> None:
+    path.rename(target)
+    try:
+        path.symlink_to(target)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+        pytest.skip("Creating symlinks requires Windows Developer Mode or symlink privilege")
+
+
 def test_workflows_have_matching_inventory_entries() -> None:
     autocrlf = False
     if os.name == "nt":
@@ -124,6 +134,49 @@ def test_local_inventory_checks(inventory_checkout: tuple[Path, Path]) -> None:
         assert_workflow_entries(workflow.parent, entry.parent)
 
 
+def test_local_inventory_rejects_symlinked_entry(
+    tmp_path: Path, inventory_checkout: tuple[Path, Path]
+) -> None:
+    workflow, entry = inventory_checkout
+    replace_with_symlink(entry, tmp_path / "matching-entry")
+    with pytest.raises(AssertionError, match="Missing inventory entry"):
+        assert_workflow_entries(workflow.parent, entry.parent)
+    with pytest.raises(AssertionError, match="Unexpected inventory file"):
+        assert_inventory_entries(workflow.parent, entry.parent)
+
+
+def test_local_inventory_checks_hidden_workflows(inventory_checkout: tuple[Path, Path]) -> None:
+    workflow, entry = inventory_checkout
+    hidden_workflow = workflow.with_name(f".{workflow.name}")
+    hidden_entry = entry.with_name(f".{entry.name}")
+    hidden_workflow.write_bytes(workflow.read_bytes())
+    with pytest.raises(
+        AssertionError, match=rf"Missing inventory entry.*{re.escape(hidden_entry.name)}"
+    ):
+        assert_workflow_entries(workflow.parent, entry.parent)
+
+    hidden_entry.write_bytes(entry.read_bytes().replace(b"/sample.", b"/.sample."))
+    assert_workflow_entries(workflow.parent, entry.parent)
+    hidden_workflow.unlink()
+    with pytest.raises(AssertionError, match=rf"{re.escape(hidden_entry.name)} has no workflow"):
+        assert_inventory_entries(workflow.parent, entry.parent)
+
+
+@pytest.mark.parametrize("kind", ["directory", "symlink"])
+def test_local_inventory_requires_regular_readme(
+    tmp_path: Path, inventory_checkout: tuple[Path, Path], kind: str
+) -> None:
+    workflow, entry = inventory_checkout
+    readme = entry.with_name("README.md")
+    if kind == "directory":
+        readme.unlink()
+        readme.mkdir()
+    else:
+        replace_with_symlink(readme, tmp_path / "readme-target")
+    with pytest.raises(AssertionError, match="Unexpected inventory file.*README[.]md"):
+        assert_inventory_entries(workflow.parent, entry.parent)
+
+
 def test_git_checkout_conversion(inventory_checkout: tuple[Path, Path], tmp_path: Path) -> None:
     workflow, entry = inventory_checkout
 
@@ -200,6 +253,11 @@ def inventory_command(request: pytest.FixtureRequest) -> tuple[str, bool]:
         "no-newline",
         "extra-line",
         "orphan",
+        "hidden-workflow",
+        "hidden-orphan",
+        "symlink-entry",
+        "directory-readme",
+        "symlink-readme",
         "unexpected",
         "hidden",
         "directory",
@@ -214,6 +272,7 @@ def test_workflow_inventory_step(
     workflow, entry = inventory_checkout
     line = entry.read_bytes()
     command, standalone = inventory_command
+    standalone_cases = {"unexpected", "hidden", "directory", "directory-readme", "symlink-readme"}
     rejected = entry
     if case == "missing-inventory":
         shutil.rmtree(entry.parent)
@@ -236,6 +295,22 @@ def test_workflow_inventory_step(
     elif case == "orphan":
         keep_workflow(workflow, entry)
         workflow.unlink()
+    elif case == "hidden-workflow":
+        hidden = workflow.with_name(f".{workflow.name}")
+        hidden.write_bytes(workflow.read_bytes())
+        rejected = entry.with_name(f".{entry.name}")
+    elif case == "hidden-orphan":
+        rejected = entry.with_name(f".{entry.name}")
+        rejected.write_bytes(line.replace(b"/sample.", b"/.sample."))
+    elif case == "symlink-entry":
+        replace_with_symlink(entry, tmp_path / "matching-entry")
+    elif case in {"directory-readme", "symlink-readme"}:
+        rejected = entry.with_name("README.md")
+        if case == "directory-readme":
+            rejected.unlink()
+            rejected.mkdir()
+        else:
+            replace_with_symlink(rejected, tmp_path / "readme-target")
     elif case in {"unexpected", "hidden", "directory"}:
         rejected = (
             entry.parent
@@ -268,9 +343,7 @@ def test_workflow_inventory_step(
         capture_output=True,
         check=False,
     )
-    if case in {"valid", "matching-crlf-workflow"} or (
-        not standalone and case in {"unexpected", "hidden", "directory"}
-    ):
+    if case in {"valid", "matching-crlf-workflow"} or (not standalone and case in standalone_cases):
         assert result.returncode == 0, result
     else:
         assert result.returncode == 1, result
@@ -281,12 +354,12 @@ def test_workflow_inventory_step(
             assert b"Workflow directory" in result.stdout
         elif case == "empty-workflows":
             assert b"No .yml or .yaml workflows" in result.stdout
-        elif case in {"missing", "missing-inventory"}:
+        elif case in {"missing", "missing-inventory", "symlink-entry", "hidden-workflow"}:
             assert b"Missing inventory entry" in result.stdout
-        elif case == "orphan":
+        elif case in {"orphan", "hidden-orphan"}:
             assert b"has no workflow" in result.stdout
             assert b"No .yml or .yaml workflows" not in result.stdout
-        elif case in {"unexpected", "hidden", "directory"}:
+        elif case in standalone_cases:
             assert b"Unexpected inventory file" in result.stdout
         else:
             assert b"Hash mismatch or invalid entry" in result.stdout
