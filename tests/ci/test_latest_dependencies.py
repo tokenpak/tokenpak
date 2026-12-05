@@ -68,10 +68,15 @@ def _expected():
 
 def _assert_workflow(workflow):
     candidate = copy.deepcopy(workflow)
-    steps = candidate["jobs"]["latest"]["steps"]
-    for index, action in enumerate(("actions/checkout", "actions/setup-python")):
-        assert re.fullmatch(re.escape(action) + r"@[0-9a-fA-F]{40}", steps[index]["uses"])
-        steps[index]["uses"] = action + "@" + "0" * 40
+    try:
+        steps = candidate["jobs"]["latest"]["steps"]
+        for index, action in enumerate(("actions/checkout", "actions/setup-python")):
+            assert re.fullmatch(re.escape(action) + r"@[0-9a-fA-F]{40}", steps[index]["uses"])
+            steps[index]["uses"] = action + "@" + "0" * 40
+    except (KeyError, IndexError, TypeError) as exc:
+        raise AssertionError(
+            "Workflow must have the expected mapping, steps, and action strings"
+        ) from exc
     assert candidate == _expected()
 
 
@@ -188,3 +193,78 @@ def test_omitted_test_paths_are_rejected(index):
     step["run"] = step["run"].replace("tests/", "")
     with pytest.raises(AssertionError):
         _assert_workflow(workflow)
+
+
+def _nodes(value, path=()):
+    yield path, value
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield from _nodes(child, (*path, key))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from _nodes(child, (*path, index))
+
+
+def _replace(workflow, path, replacement):
+    if not path:
+        return replacement
+    target = workflow
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = replacement
+    return workflow
+
+
+def test_every_field_rejects_malformed_shapes():
+    original = _load(WORKFLOW)
+    invalid = [
+        None,
+        [],
+        {},
+        "unknown",
+        "",
+        "0",
+        0,
+        -1,
+        0.5,
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        10**400,
+        object(),
+    ]
+    for path, _ in _nodes(original):
+        for value in invalid:
+            candidate = _replace(copy.deepcopy(original), path, value)
+            with pytest.raises(AssertionError):
+                _assert_workflow(candidate)
+
+
+def test_every_field_is_required_and_unknown_keys_are_rejected():
+    original = _load(WORKFLOW)
+    for path, value in _nodes(original):
+        if isinstance(value, dict):
+            for key in value:
+                replacement = copy.deepcopy(value)
+                del replacement[key]
+                with pytest.raises(AssertionError):
+                    _assert_workflow(_replace(copy.deepcopy(original), path, replacement))
+            replacement = copy.deepcopy(value)
+            replacement["unexpected"] = "value"
+            with pytest.raises(AssertionError):
+                _assert_workflow(_replace(copy.deepcopy(original), path, replacement))
+        elif isinstance(value, list):
+            for index in range(len(value)):
+                replacement = copy.deepcopy(value)
+                del replacement[index]
+                with pytest.raises(AssertionError):
+                    _assert_workflow(_replace(copy.deepcopy(original), path, replacement))
+
+
+def test_action_updates_accept_any_full_sha():
+    workflow = _load(WORKFLOW)
+    for step in workflow["jobs"]["latest"]["steps"][:2]:
+        step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
+    _assert_workflow(workflow)
