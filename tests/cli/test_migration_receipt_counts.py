@@ -372,6 +372,13 @@ def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_json
                 ("unpadded", "2026-1-01T00:00:00Z"),
                 ("space-separator", "2026-10-01 00:00:00Z"),
                 ("lowercase", "2026-10-01t00:00:00z"),
+                ("lowercase-t", "2026-10-01t00:00:00Z"),
+                ("lowercase-z", "2026-10-01T00:00:00z"),
+                ("non-ascii-year", "202\u0666-10-01T00:00:00Z"),
+                ("non-ascii-day", "2026-10-1\u0661T00:00:00Z"),
+                ("non-ascii-hour", "2026-10-01T0\u0660:00:00Z"),
+                ("non-ascii-minute", "2026-10-01T00:0\u0660:00Z"),
+                ("non-ascii-second", "2026-10-01T00:00:0\u0660Z"),
                 ("trailing-newline", "2026-10-01T00:00:00Z\n"),
             ]
         ],
