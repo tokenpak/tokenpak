@@ -11,44 +11,54 @@ def test_config_isolation_between_tests(tmp_path):
     (tmp_path / "test_config.py").write_text(
         """
 import os
+import sys
 
 import pytest
 
-from tokenpak.core.config_loader import config_load_error, load_config
+
+@pytest.fixture
+def config_loader():
+    from tokenpak.core import config_loader
+
+    return config_loader
 
 
 def test_no_inherited_override():
     assert "TOKENPAK_CONFIG" not in os.environ
 
 
-def test_load_first_config(tmp_path):
+def test_loader_is_not_imported():
+    assert "tokenpak.core.config_loader" not in sys.modules
+
+
+def test_load_first_config(tmp_path, config_loader):
     path = tmp_path / "config.yaml"
     path.write_text("value: first", encoding="utf-8")
     os.environ["TOKENPAK_CONFIG"] = str(path)
-    assert load_config() == {"value": "first"}
+    assert config_loader.load_config() == {"value": "first"}
 
 
 def test_no_leaked_override():
     assert "TOKENPAK_CONFIG" not in os.environ
 
 
-def test_load_second_config(tmp_path, monkeypatch):
+def test_load_second_config(tmp_path, monkeypatch, config_loader):
     path = tmp_path / "config.yaml"
     path.write_text("value: second", encoding="utf-8")
     monkeypatch.setenv("TOKENPAK_CONFIG", str(path))
-    assert load_config() == {"value": "second"}
-    assert config_load_error() is None
+    assert config_loader.load_config() == {"value": "second"}
+    assert config_loader.config_load_error() is None
 
 
-def test_load_invalid_config(tmp_path):
+def test_load_invalid_config(tmp_path, config_loader):
     path = tmp_path / "config.yaml"
     path.write_text("value: [", encoding="utf-8")
-    assert load_config(str(path)) == {}
-    assert config_load_error()[0] == path
+    assert config_loader.load_config(str(path)) == {}
+    assert config_loader.config_load_error()[0] == path
 
 
-def test_no_stale_error():
-    assert config_load_error() is None
+def test_no_stale_error(config_loader):
+    assert config_loader.config_load_error() is None
 
 
 @pytest.fixture(scope="class")
@@ -61,14 +71,14 @@ def config_override(tmp_path_factory):
 
 
 class TestSharedOverride:
-    def test_can_change_override(self, config_override):
+    def test_can_change_override(self, config_override, config_loader):
         assert os.environ["TOKENPAK_CONFIG"] == config_override
-        assert load_config() == {"value": "shared"}
+        assert config_loader.load_config() == {"value": "shared"}
         os.environ.pop("TOKENPAK_CONFIG")
 
-    def test_override_restored(self, config_override):
+    def test_override_restored(self, config_override, config_loader):
         assert os.environ["TOKENPAK_CONFIG"] == config_override
-        assert load_config() == {"value": "shared"}
+        assert config_loader.load_config() == {"value": "shared"}
 """,
         encoding="utf-8",
     )
@@ -79,6 +89,7 @@ class TestSharedOverride:
         "TOKENPAK_CONFIG": str(tmp_path / "inherited.yaml"),
     }
     env.pop("PYTEST_ADDOPTS", None)
+    env.pop("PYTEST_PLUGINS", None)
     # Explicit node IDs fix the order of the producer and consumer tests.
     result = subprocess.run(
         [
@@ -87,6 +98,7 @@ class TestSharedOverride:
             "pytest",
             "-q",
             "test_config.py::test_no_inherited_override",
+            "test_config.py::test_loader_is_not_imported",
             "test_config.py::test_load_first_config",
             "test_config.py::test_no_leaked_override",
             "test_config.py::test_load_second_config",
