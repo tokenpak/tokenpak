@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -1173,6 +1174,195 @@ def test_apply_that_stops_midway_leaves_no_success_receipt(homes, monkeypatch, c
     assert not _paths.migration_receipt_path().exists()
     row = _boundary_row(capsys)
     assert row["status"] == "warn" and "split home" in row["message"]
+
+
+def _failure_link(path, target):
+    try:
+        path.symlink_to(target)
+    except (NotImplementedError, OSError) as error:
+        pytest.skip(f"cannot create symbolic link: {error}")
+
+
+def _filesystem_failure_receipt(capsys, obstacle, path):
+    from tokenpak import _paths
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["outcome"] == "incomplete"
+    assert report["receipt"] == "written"
+    [entry] = report["unresolved"]
+    assert obstacle in entry["detail"] and str(path) in entry["detail"]
+    assert entry["legacy_copy"] is None
+    receipt = _paths.read_migration_receipt()
+    assert receipt["status"] == "incomplete"
+    assert receipt["unresolved"] == report["unresolved"]
+    assert _paths.legacy_written_since_migration() == []
+    assert _paths.migration_unresolved(receipt) == 1
+    assert not _paths.migration_receipt_complete(receipt)
+    assert _paths.is_migration_incomplete()
+    assert not _paths.is_migrated_home()
+    row = _boundary_row(capsys)
+    assert row["status"] == "warn" and "migration incomplete" in row["message"]
+    return report
+
+
+@pytest.mark.parametrize("link_part", ["backups", "archive", "file"])
+def test_dangling_backup_link_retains_partial_apply_and_records_failure(
+    homes, tmp_path, monkeypatch, capsys, link_part
+):
+    legacy, canonical = homes
+    canonical.mkdir()
+    fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
+    monkeypatch.setattr(home_migrate.time, "gmtime", lambda *_: fixed)
+    archive = canonical / "backups" / "home-migrate-20260102T030405Z"
+    active = canonical / "requests.jsonl"
+    (legacy / "config.yaml").write_bytes(b"settings: keep\n")
+    (legacy / active.name).write_bytes(b'{"id":"old"}\n')
+    active.write_bytes(b'{"id":"new"}\n')
+    before = tree_hash(legacy)
+    _old_receipt(legacy, canonical, {"COPY": 1})
+    link = {"backups": archive.parent, "archive": archive, "file": archive / active.name}[link_part]
+    link.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "missing"
+    _failure_link(link, target)
+    assert link.readlink() == target and not target.exists()
+
+    assert run(apply=True, as_json=True) == EXIT_FAILURE
+    assert link.readlink() == target and not target.exists()
+    assert tree_hash(legacy) == before
+    assert active.read_bytes() == b'{"id":"new"}\n'
+    assert (canonical / "config.yaml").read_bytes() == b"settings: keep\n"
+    report = _filesystem_failure_receipt(capsys, "dangling link", link)
+    assert report["summary"] == {"COPY": 1, "CONFLICT": 1}
+
+
+@pytest.mark.parametrize("kind", ["file", "config", "virtual_db"])
+def test_dangling_side_copy_link_records_failure_without_writing_through(
+    homes, tmp_path, capsys, kind
+):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    if kind == "virtual_db":
+        rel = "companion/recall.db"
+        _fts_db(legacy / rel, ["legacy"])
+        _fts_db(canonical / rel, ["canonical"])
+    else:
+        rel = "fleet.yaml" if kind == "file" else "config.yaml"
+        (legacy / rel).write_bytes(b"value: legacy\nextra: present\n")
+        (canonical / rel).write_bytes(b"value: canonical\n")
+    before_legacy = tree_hash(legacy)
+    before_active = (canonical / rel).read_bytes()
+    side = canonical / (rel + ".legacy")
+    target = tmp_path / "missing-side"
+    _failure_link(side, target)
+    assert side.readlink() == target and not target.exists()
+
+    assert run(apply=True, as_json=True) == EXIT_FAILURE
+    assert side.readlink() == target and not target.exists()
+    assert tree_hash(legacy) == before_legacy
+    assert (canonical / rel).read_bytes() == before_active
+    _filesystem_failure_receipt(capsys, "dangling link", side)
+    assert _paths.read_migration_receipt(preserve_decimal_text=True)["status"] == "incomplete"
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="requires Linux permission checks as a non-root user",
+)
+@pytest.mark.parametrize("use_backup", [False, True], ids=["idle-probe", "backup"])
+def test_permission_denied_link_reports_access_error_and_incomplete_receipt(
+    homes, tmp_path, monkeypatch, capsys, use_backup
+):
+    legacy, canonical = homes
+    canonical.mkdir()
+    (legacy / "requests.jsonl").write_bytes(b'{"id":"old"}\n')
+    (legacy / "config.yaml").write_bytes(b"settings: keep\n")
+    active = canonical / "requests.jsonl"
+    restricted = tmp_path / "restricted"
+    restricted.mkdir()
+    target = restricted / ("archive" if use_backup else "requests.jsonl")
+    if use_backup:
+        target.mkdir()
+        active.write_bytes(b'{"id":"new"}\n')
+        link = canonical / "backups"
+    else:
+        target.write_bytes(b'{"id":"new"}\n')
+        link = active
+    _failure_link(link, target)
+    assert link.readlink() == target and target.exists()
+    before = tree_hash(legacy)
+    monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
+    restricted.chmod(0)
+    try:
+        with pytest.raises(PermissionError) as denied:
+            link.stat()
+        assert denied.value.errno == errno.EACCES
+        assert run(apply=True, as_json=True) == EXIT_FAILURE
+        assert link.readlink() == target
+        with pytest.raises(PermissionError) as still_denied:
+            link.stat()
+        assert still_denied.value.errno == errno.EACCES
+    finally:
+        restricted.chmod(0o700)
+    assert tree_hash(legacy) == before
+    assert active.read_bytes() == b'{"id":"new"}\n'
+    if use_backup:
+        assert list(target.iterdir()) == []
+        assert (canonical / "config.yaml").read_bytes() == b"settings: keep\n"
+    else:
+        assert not (canonical / "config.yaml").exists()
+    report = _filesystem_failure_receipt(capsys, "Permission denied", link)
+    assert report["unresolved"][0]["path"] == (active.name if use_backup else ".")
+
+
+def test_working_backup_and_active_links_write_through(homes, tmp_path, capsys):
+    legacy, canonical = homes
+    canonical.mkdir()
+    backup_target = tmp_path / "archive"
+    backup_target.mkdir()
+    backups = canonical / "backups"
+    _failure_link(backups, backup_target)
+    active_target = tmp_path / "active"
+    active_target.write_bytes(b'{"id":"new"}\n')
+    active = canonical / "requests.jsonl"
+    _failure_link(active, active_target)
+    (legacy / active.name).write_bytes(b'{"id":"old"}\n')
+    before = tree_hash(legacy)
+
+    assert run(apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "complete"
+    assert backups.readlink() == backup_target and active.readlink() == active_target
+    [saved] = backup_target.glob("home-migrate-*/requests.jsonl")
+    assert saved.read_bytes() == b'{"id":"new"}\n'
+    assert active_target.read_bytes() == b'{"id":"new"}\n{"id":"old"}\n'
+    assert tree_hash(legacy) == before
+
+
+def test_dangling_backup_reports_when_incomplete_receipt_cannot_be_written(homes, tmp_path, capsys):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    (legacy / "requests.jsonl").write_bytes(b'{"id":"old"}\n')
+    active = canonical / "requests.jsonl"
+    active.write_bytes(b'{"id":"new"}\n')
+    link = canonical / "backups"
+    target = tmp_path / "missing"
+    _failure_link(link, target)
+    _old_receipt(legacy, canonical, {"COPY": 1})
+    (canonical / ".home-migrated.json.tmp").mkdir()
+
+    assert run(apply=True, as_json=True) == EXIT_FAILURE
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["outcome"] == "incomplete" and report["receipt"] == "failed"
+    assert "dangling link" in report["unresolved"][0]["detail"]
+    assert "could not write the migration receipt" in output.err
+    assert _paths.read_migration_receipt() is None
+    assert link.readlink() == target and not target.exists()
+    assert active.read_bytes() == b'{"id":"new"}\n'
+    assert (legacy / active.name).read_bytes() == b'{"id":"old"}\n'
 
 
 def test_busy_refusal_leaves_an_earlier_receipt_alone(homes, monkeypatch):
