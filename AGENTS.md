@@ -12,14 +12,16 @@ Other contributors follow step 5 of "Submitting Changes" in `CONTRIBUTING.md`, w
 
 A `Changelog:` line starts with `Changelog:`, with no indentation, list marker or emphasis before it, and has one of two forms:
 
-- `Changelog: <section>: <entry>`, where `<section>` is an accepted heading spelled and capitalized as listed and `<entry>` is not empty. The entry has no control character, invisible character (such as the joiner inside some emoji), space other than an ASCII space, or `�`, because the commands print each of these as `�`. Each entry stays on one line. Write one line for each entry, so a pull request with changes in two sections writes two lines.
+- `Changelog: <section>: <entry>`, where `<section>` is an accepted heading spelled and capitalized as listed and `<entry>` is not empty. Each entry stays on one line. Write one line for each entry, so a pull request with changes in two sections writes two lines.
 - `Changelog: none`, alone or followed by a reason in parentheses and an optional final period, such as `Changelog: none (tests only)`. A pull request with a `none` line has no entry lines.
+
+A `Changelog:` line of either form has no control or format character, line or paragraph separator, invisible character (such as the joiner inside some emoji), space other than an ASCII space, or `�`, because the commands print each of these as `�`.
 
 The accepted section headings are `Added`, `Fixed`, `Changed`, `Compatibility`, `Known issues` and `Security`, in the order a release lists them. Releases since 1.28.0 use only these headings, releases since 1.29.0 list them in this order, and they include the four that `CONTRIBUTING.md` names. Older releases in `CHANGELOG.md` also use headings such as `Removed` and `Dependencies`, which are not accepted for new entries. A removal or deprecation goes under `Changed`, or under `Compatibility` when it can break an existing use.
 
 ### Release preparation
 
-The `release: prepare X.Y.Z` pull request collects entries with the commands below. Paste the block at a bash or dash prompt in a checkout of the repository. It runs the commands in a new bash process, without `BASH_ENV`, `SHELLOPTS`, `BASHOPTS`, `POSIXLY_CORRECT`, inherited shell functions or `~/.jq`, so `set -e` stops them at the first failed command even when the block is the condition of `if`, `||`, `&&` or `!`. `dash` starts that process and passes on only the environment variables whose names are valid shell names, so no inherited shell function (a `BASH_FUNC_` variable) reaches it. `--norc` keeps it from reading `/etc/bash.bashrc` and `~/.bashrc`, which bash otherwise reads for a command run over SSH. The commands still use the programs on your `PATH`, such as `dash`, `bash`, `git`, `gh`, `jq`, `sort` and `comm`, with your git and gh configuration, and the shell where you paste the block runs `env` and `cat` with its own functions and aliases, so run them in an environment you trust. They read Git and GitHub only; they do not tag or publish. They stop with an error when a command fails or cannot write its file, when the nearest tag on `main` is not the latest release or has a character other than an ASCII letter, a digit, `.`, `_`, `+` or `-` in its name, when the merge commit of a listed pull request is not in the checkout, when `origin/main` after the fetch differs from `main` on GitHub, when the list of merged pull requests is not one JSON list, reaches `--limit` or names a pull request or merge commit twice, when a listed pull request lacks a number from 1 to 999999999 that jq prints as plain digits, a text title, a description that is text or null, or a merge commit with a full commit ID, when GitHub's list of pull requests for a commit in output (2) is not a list of records that each have such a number, or when GitHub's record of a pull request that output (2) marks lacks that number, a text title or a description that is text or null, so an empty section of output means that nothing was found. Printed titles, commit subjects and description lines show each control character, invisible character and space other than an ASCII space as `�`. When the commands stop with an error, they delete their directory. They were checked in bash 5.2.21 with git 2.43.0, gh 2.45.0, jq 1.7.1 (`jq --version` prints `jq-1.7`) and GNU coreutils 9.4 on Ubuntu 24.04, pasted at a bash 5.2.21 or dash 0.5.12 prompt. Other versions have not been checked.
+The `release: prepare X.Y.Z` pull request collects entries with the commands below. Paste the block at a bash or dash prompt in a checkout of the repository. It runs the commands in a new bash process, without `BASH_ENV`, `SHELLOPTS`, `BASHOPTS`, `POSIXLY_CORRECT`, inherited shell functions or `~/.jq`, so `set -e` stops them at the first failed command even when the block is the condition of `if`, `||`, `&&` or `!`. `dash` starts that process and passes on only the environment variables whose names are valid shell names, so no inherited shell function (a `BASH_FUNC_` variable) reaches it. `--norc` keeps it from reading `/etc/bash.bashrc` and `~/.bashrc`, which bash otherwise reads for a command run over SSH. The commands still use the programs on your `PATH`, such as `dash`, `bash`, `git`, `gh`, `jq`, `sort` and `comm`, with your git and gh configuration, and the shell where you paste the block runs `env` and `cat` with its own functions and aliases, so run them in an environment you trust. They read Git and GitHub only; they do not tag or publish. They stop with an error when a command fails or cannot write its file, when the nearest tag on `main` is not the latest release or has a character other than an ASCII letter, a digit, `.`, `_`, `+` or `-` in its name, when the merge commit of a listed pull request is not in the checkout, when `origin/main` after the fetch differs from `main` on GitHub, when the list of merged pull requests is not one JSON list, reaches `--limit` or names a pull request or merge commit twice, when a listed pull request lacks a number from 1 to 999999999 that jq prints as plain digits, a text title, a description that is text or null, or a merge commit with a full commit ID, when GitHub's list of pull requests for a commit in output (2) is not a list of records that each have such a number, or when GitHub's record of a pull request that output (2) marks lacks that number, a text title or a description that is text or null, so an empty section of output means that nothing was found. Printed titles, commit subjects and description lines show each control or format character, line or paragraph separator, invisible character and space other than an ASCII space as `�`. When the commands stop with an error, they delete their directory. They were checked in bash 5.2.21 with git 2.43.0, gh 2.45.0, jq 1.7.1 (`jq --version` prints `jq-1.7`) and GNU coreutils 9.4 on Ubuntu 24.04, pasted at a bash 5.2.21 or dash 0.5.12 prompt. Other versions have not been checked.
 
 ```bash
 env -u BASH_ENV -u SHELLOPTS -u BASHOPTS -u POSIXLY_CORRECT dash -c 'exec bash --norc -c "$1"' dash "$(cat <<'EOF'
@@ -35,12 +37,13 @@ MAIN=$(git rev-parse origin/main)
 LATEST=$(gh release view -R tokenpak/tokenpak --json tagName --jq .tagName)
 REMOTE=$(gh api repos/tokenpak/tokenpak/commits/main --jq .sha)
 [ "$TAG" = "$LATEST" ] || { echo "nearest tag $TAG is not the latest release $LATEST" >&2; exit 1; }
+T="refs/tags/$TAG"
 [ "$MAIN" = "$REMOTE" ] || { echo "origin/main $MAIN is not main on GitHub ($REMOTE); run again" >&2; exit 1; }
-TAGC=$(git rev-parse "$TAG^{commit}")
+TAGC=$(git rev-parse "$T^{commit}")
 D=$(mktemp -d)
 trap 'rc=$?; [ "$rc" -eq 0 ] || rm -rf -- "$D"' EXIT
 echo "tag $TAG $TAGC, main $MAIN, files in $D"
-SINCE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d "$TAG")
+SINCE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d "$T")
 gh pr list -R tokenpak/tokenpak --state merged --base main --search "merged:>=$SINCE" \
   --limit 300 --json number,title,body,mergeCommit > "$D/prs.json"
 [ "$(jq -r type "$D/prs.json")" = array ] || { echo "gh pr list did not return one list" >&2; exit 1; }
@@ -53,7 +56,7 @@ BAD=$(jq -r '.[] | select(((.number | type) == "number" and (.number | tostring 
 [ -z "$BAD" ] || { echo "listed pull requests that cannot be read: $BAD" >&2; exit 1; }
 jq -e '(map(.number) | unique | length) == length and (map(.mergeCommit.oid) | unique | length) == length' \
   "$D/prs.json" > /dev/null || { echo "gh pr list named a pull request or merge commit twice; run again" >&2; exit 1; }
-git rev-list --first-parent "$TAG..$MAIN" | sort > "$D/range.txt"
+git rev-list --first-parent "$T..$MAIN" | sort > "$D/range.txt"
 jq -r '.[].mergeCommit.oid' "$D/prs.json" | sort > "$D/merged.txt"
 jq --rawfile r "$D/range.txt" '($r | split("\n")) as $s | [.[] | select(.mergeCommit.oid | IN($s[]))]' \
   "$D/prs.json" > "$D/release.json"
@@ -84,7 +87,7 @@ jq -s --slurpfile r "$D/release.json" '$r[0] + .' "$D/linked.json" > "$D/descrip
 echo "== (3) listed pull requests that are neither in the release nor in $TAG"
 comm -23 "$D/merged.txt" "$D/range.txt" | while read -r c; do
   git cat-file -e "$c^{commit}" || { echo "merge commit $c of a listed pull request is not in this checkout; run again" >&2; exit 1; }
-  rc=0; git merge-base --is-ancestor "$c" "$TAG" || rc=$?
+  rc=0; git merge-base --is-ancestor "$c" "$T" || rc=$?
   [ "$rc" -le 1 ] || exit "$rc"
   [ "$rc" -eq 0 ] ||
     jq -r --arg c "$c" "$SHOW"'.[] | select(.mergeCommit.oid == $c) | "#\(.number)\t\(.title | shown)"' "$D/prs.json"
@@ -99,12 +102,12 @@ echo "== (5) pull requests with no Changelog: line"
 jq -r "$SHOW"'.[] | select((.body // "") | gsub("\r\n?"; "\n") | split("\n") | any(startswith("Changelog:")) | not)
   | "#\(.number)\t\(.title | shown)"' "$D/descriptions.json"
 echo "== (6) pull requests that edited CHANGELOG.md"
-git log --first-parent --format='%h %s' "$TAG..$MAIN" -- CHANGELOG.md | jq -Rr "$SHOW"'shown'
+git log --first-parent --format='%h %s' "$T..$MAIN" -- CHANGELOG.md | jq -Rr "$SHOW"'shown'
 echo "== (7) changeset files changed in the release"
-git log --first-parent --format='%h %s' --name-status "$TAG..$MAIN" -- .changeset |
+git log --first-parent --format='%h %s' --name-status "$T..$MAIN" -- .changeset |
   jq -Rr "$SHOW"'gsub("\t"; " ") | shown'
 echo "== (8) commits whose message mentions a revert"
-git log --format='%h %s' -i --grep='revert' --grep='back out' "$TAG..$MAIN" | jq -Rr "$SHOW"'shown'
+git log --format='%h %s' -i --grep='revert' --grep='back out' "$T..$MAIN" | jq -Rr "$SHOW"'shown'
 echo "== (9) other lines that mention a change log, in pull requests that have a Changelog: line"
 jq -r --arg re "$RE" "$SHOW"'.[] | .number as $n | ((.body // "") | gsub("\r\n?"; "\n") | split("\n")) as $l
   | select(any($l[]; startswith("Changelog:"))) | range($l | length) as $i
