@@ -134,25 +134,43 @@ def test_signature_diff_matches_the_body_detector(
 def _running_proxy(tmp_path, monkeypatch, stub_upstream) -> Iterator[int]:
     """A real in-process ProxyServer in front of the stub upstream; yields its port.
 
-    The proxy records degradation events in one tracker for the whole process,
-    and ``/health`` reports ``degraded`` for 10 minutes after one. A body that
-    is not a JSON object, sent on a route other than Claude Code's, makes the
-    compression hook fail and records such an event. Each run here gets its
-    own tracker, so it cannot mark the proxies of later tests as degraded, and
-    the process tracker must be unchanged when the run ends.
+    The proxy shares state with every other test in the process, so each run
+    gets its own and leaves the process's as it found it:
+
+    - Degradation events go to one tracker, and ``/health`` reports
+      ``degraded`` for 10 minutes after one. A body that is not a JSON object,
+      sent on a route other than Claude Code's, makes the compression hook fail
+      and records such an event.
+    - The circuit breaker and rate-limit registries keep a breaker for each
+      upstream host, here ``127.0.0.1``; an open one from another test would
+      refuse these requests.
+    - Events are written to ``config.MONITOR_DB``, which follows
+      ``TOKENPAK_DB`` on each read unless a value is set on the module. Undoing
+      ``monkeypatch.setattr`` of it in another test leaves one set there.
     """
     from tests.proxy._proxy_subprocess import free_port
-    from tokenpak.proxy import cache_invalidator, degradation, router
+    from tokenpak.proxy import cache_invalidator, circuit_breaker, degradation, router
+    from tokenpak.proxy import config as proxy_config
     from tokenpak.proxy import server as server_module
     from tokenpak.proxy.monitor import Monitor
     from tokenpak.proxy.server import ProxyServer
 
     process_tracker = degradation.get_degradation_tracker()
     process_events = process_tracker.get_recent(limit=degradation.DegradationTracker._MAX_EVENTS)
+    process_registries = (circuit_breaker._registry, circuit_breaker._rl_registry)
+    process_breakers = [
+        None if registry is None else sorted(registry.all_statuses())
+        for registry in process_registries
+    ]
     monkeypatch.setattr(degradation, "_tracker", degradation.DegradationTracker())
+    monkeypatch.setattr(circuit_breaker, "_registry", circuit_breaker.CircuitBreakerRegistry())
+    monkeypatch.setattr(
+        circuit_breaker, "_rl_registry", circuit_breaker.RateLimitCircuitBreakerRegistry()
+    )
     db = tmp_path / "monitor.db"
     Monitor(str(db))
     monkeypatch.setenv("TOKENPAK_DB", str(db))
+    monkeypatch.delitem(vars(proxy_config), "MONITOR_DB", raising=False)
     monkeypatch.setenv("TOKENPAK_CAPSULE_BUILDER", "0")
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
     monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "0")
@@ -180,6 +198,12 @@ def _running_proxy(tmp_path, monkeypatch, stub_upstream) -> Iterator[int]:
         process_tracker.get_recent(limit=degradation.DegradationTracker._MAX_EVENTS)
         == process_events
     )
+    run_registries = (circuit_breaker._registry, circuit_breaker._rl_registry)
+    assert all(run is not process for run, process in zip(run_registries, process_registries))
+    assert [
+        None if registry is None else sorted(registry.all_statuses())
+        for registry in process_registries
+    ] == process_breakers
 
 
 def _post_messages(port: int, body: bytes, headers: dict[str, str]) -> int:
@@ -746,6 +770,49 @@ def test_proxy_compares_a_request_sent_in_utf16_or_utf32(
     assert _events(tmp_path / "monitor.db") == (
         _expected_events("encoded", FIRST, CHANGED) + _expected_events("encoded", CHANGED, FIRST)
     )
+
+
+@pytest.mark.timeout(180)
+def test_proxy_run_writes_events_to_its_own_db_when_the_db_path_was_left_set(
+    tmp_path, monkeypatch, stub_upstream
+) -> None:
+    """Undoing ``monkeypatch.setattr(config, "MONITOR_DB", ...)`` leaves a path set."""
+    from tokenpak.proxy import config as proxy_config
+
+    elsewhere = tmp_path / "elsewhere" / "monitor.db"
+    monkeypatch.setitem(vars(proxy_config), "MONITOR_DB", str(elsewhere))
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    with _running_proxy(run_dir, monkeypatch, stub_upstream) as port:
+        for body in (FIRST, CHANGED):
+            assert _post_messages(port, body, {"X-Claude-Code-Session-Id": "left-set"}) == 200
+    assert _events(run_dir / "monitor.db") == _expected_events("left-set", FIRST, CHANGED)
+    assert not elsewhere.parent.exists()
+
+
+@pytest.mark.timeout(180)
+def test_proxy_run_uses_its_own_breakers_and_keeps_open_ones(
+    tmp_path, monkeypatch, stub_upstream
+) -> None:
+    """Open breakers for the stub's host, left by another test, neither refuse nor change."""
+    from tokenpak.proxy import circuit_breaker
+
+    breakers = circuit_breaker.CircuitBreakerRegistry()
+    assert breakers.enabled
+    for _ in range(100):
+        breakers.record_failure("127.0.0.1")
+    rate_limits = circuit_breaker.RateLimitCircuitBreakerRegistry(threshold=1)
+    rate_limits.record_429("127.0.0.1")
+    assert breakers.get_state("127.0.0.1") == circuit_breaker.CircuitState.OPEN
+    assert rate_limits.is_open("127.0.0.1")
+    monkeypatch.setattr(circuit_breaker, "_registry", breakers)
+    monkeypatch.setattr(circuit_breaker, "_rl_registry", rate_limits)
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        assert _post_messages(port, FIRST, {"X-Claude-Code-Session-Id": "breakers"}) == 200
+    assert stub_upstream.request_count == 1
+    assert breakers.get_state("127.0.0.1") == circuit_breaker.CircuitState.OPEN
+    assert rate_limits.is_open("127.0.0.1")
+    assert sorted(breakers.all_statuses()) == sorted(rate_limits.all_statuses()) == ["127.0.0.1"]
 
 
 # A missing field means what its default means in the request: no tools, no
