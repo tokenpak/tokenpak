@@ -67,7 +67,8 @@ def make_db(path: Path, ddl: str, rows: list[tuple[str, tuple]] = ()):
 
 
 @pytest.mark.parametrize("kind", ["jsonl", "sqlite", "side"])
-def test_same_second_applies_preserve_archives(homes, monkeypatch, kind):
+@pytest.mark.parametrize("previous_version", [False, True], ids=["current", "older"])
+def test_same_second_applies_preserve_archives(homes, monkeypatch, kind, previous_version):
     legacy, canonical = homes
     canonical.mkdir()
     fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
@@ -97,6 +98,9 @@ def test_same_second_applies_preserve_archives(homes, monkeypatch, kind):
     expected_code = EXIT_FAILURE if kind == "side" else 0
     assert run(apply=True) == expected_code
     [first] = list(canonical.glob(f"backups/home-migrate-*/{rel}"))
+    marker = first.parent / ".claimed"
+    if previous_version and marker.is_dir():
+        marker.rmdir()
     first_bytes = first.read_bytes()
     if kind == "sqlite":
         with sqlite3.connect(source) as conn:
@@ -126,6 +130,7 @@ def test_same_second_applies_preserve_archives(homes, monkeypatch, kind):
         "telemetry.db",
         "companion/z.txt",
         "fleet.yaml.legacy",
+        "config.yaml.legacy",
         "telemetry.db.legacy",
         "companion/.z.txt.migrate-tmp",
         ".home-migrated.json.tmp",
@@ -154,6 +159,9 @@ def test_apply_rejects_special_destination_before_mutation(homes, tmp_path, rel,
     elif rel == "fleet.yaml.legacy":
         (legacy / "fleet.yaml").write_bytes(b"mine: legacy\n")
         (canonical / "fleet.yaml").write_bytes(b"mine: canonical\n")
+    elif rel == "config.yaml.legacy":
+        (legacy / "config.yaml").write_bytes(b"mine: legacy\nextra: true\n")
+        (canonical / "config.yaml").write_bytes(b"mine: canonical\n")
     elif rel == "companion/.z.txt.migrate-tmp":
         source.with_name("z.txt").write_bytes(b"legacy\n")
     elif not rel.startswith("."):
@@ -195,6 +203,85 @@ def test_apply_rejects_special_destination_before_mutation(homes, tmp_path, rel,
         assert str(destination) in proc.stderr
         assert "unsupported migration destination" in proc.stderr
         assert (tree_hash(legacy), tree_hash(canonical), destination.lstat().st_mode) == before
+
+        if kind == "fifo" and rel in {
+            "requests.jsonl",
+            "license.json",
+            "config.yaml",
+            "telemetry.db",
+            "fleet.yaml.legacy",
+            "telemetry.db.legacy",
+        }:
+            cmd = proc.args[:-1] + [proc.args[-1].replace("apply=True", "apply=False")]
+            plan = subprocess.run(
+                cmd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=5
+            )
+            assert plan.returncode == EXIT_FAILURE, (plan.stdout, plan.stderr)
+            assert "unsupported migration destination" in plan.stderr
+            assert (tree_hash(legacy), tree_hash(canonical), destination.lstat().st_mode) == before
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
+@pytest.mark.parametrize("operation", ["claim", "suffix"])
+def test_archive_permission_error(homes, monkeypatch, capsys, busy, operation):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    active = canonical / "requests.jsonl"
+    active.write_bytes(b'{"id":1}\n')
+    (legacy / active.name).write_bytes(b'{"id":2}\n')
+    fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
+    monkeypatch.setattr(home_migrate.time, "gmtime", lambda *_: fixed)
+    claim = canonical / "backups" / "home-migrate-20260102T030405Z" / ".claimed"
+    if operation == "claim":
+        failed = claim
+        real_mkdir = Path.mkdir
+
+        def deny_claim(path, *args, **kwargs):
+            if path == claim:
+                raise PermissionError(errno.EACCES, "permission denied", str(path))
+            return real_mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", deny_claim)
+    else:
+        claim.mkdir(parents=True)
+        (claim.parent / active.name).write_bytes(b"earlier archive\n")
+        failed = claim.parent.with_name(claim.parent.name + "-denied")
+        real_mkdtemp = home_migrate.tempfile.mkdtemp
+
+        def deny_suffix(*args, **kwargs):
+            if kwargs.get("prefix") == f"{claim.parent.name}-":
+                raise PermissionError(errno.EACCES, "permission denied", str(failed))
+            return real_mkdtemp(*args, **kwargs)
+
+        monkeypatch.setattr(home_migrate.tempfile, "mkdtemp", deny_suffix)
+    receipt = _paths.migration_receipt_path()
+    receipt.write_bytes(b"previous receipt\n")
+    if busy:
+        lock_path = canonical / "telemetry.db"
+        make_db(lock_path, "CREATE TABLE sample (body TEXT)")
+        monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
+        monkeypatch.setattr(home_migrate, "_open_by_others", lambda _: [])
+        holder = sqlite3.connect(lock_path)
+        try:
+            holder.execute("BEGIN IMMEDIATE")
+            assert run(apply=True, as_json=True) == EXIT_BUSY
+            assert receipt.read_bytes() == b"previous receipt\n"
+            assert "telemetry.db is locked" in capsys.readouterr().err
+            assert not failed.exists()
+        finally:
+            holder.close()
+    else:
+        assert run(apply=True, as_json=True) == EXIT_FAILURE
+        report = json.loads(capsys.readouterr().out)
+        assert report["outcome"] == "incomplete"
+        assert repr(str(failed)) in report["items"][0]["detail"]
+        assert _paths.read_migration_receipt()["status"] == "incomplete"
+    assert active.read_bytes() == b'{"id":1}\n'
+    assert (legacy / active.name).read_bytes() == b'{"id":2}\n'
+    if operation == "suffix":
+        assert (claim.parent / active.name).read_bytes() == b"earlier archive\n"
 
 
 def count(path: Path, table: str) -> int:
@@ -1762,6 +1849,14 @@ def test_working_archive_file_link_receives_backup(homes, tmp_path, monkeypatch)
     assert Path(_readlink(leaf)) == target
     assert target.read_bytes() == b'{"id":"new"}\n'
     assert active.read_bytes() == b'{"id":"new"}\n{"id":"old"}\n'
+
+    before_second = active.read_bytes()
+    (legacy / active.name).write_bytes(b'{"id":"second"}\n')
+    assert run(apply=True) == 0
+    [second] = set(canonical.glob(f"backups/home-migrate-*/{active.name}")) - {leaf}
+    assert second.read_bytes() == before_second
+    assert Path(_readlink(leaf)) == target
+    assert target.read_bytes() == b'{"id":"new"}\n'
 
 
 @pytest.mark.parametrize("obstacle", ["side", "backup", "source-directory"])
