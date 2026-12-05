@@ -255,6 +255,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
     """
     try:
         from tokenpak.cli.commands.install import (
+            _INSTALLED_BASE_URL_KEY,
             MODE_PROFILE_MAP,
             ClaudeSettingsError,
             _atomic_write_settings,
@@ -289,6 +290,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
         profile = MODE_PROFILE_MAP.get(mode, "balanced")
 
         env["ANTHROPIC_BASE_URL"] = proxy_url
+        env[_INSTALLED_BASE_URL_KEY] = proxy_url
         env["TOKENPAK_PROFILE"] = profile
         settings_p = _settings_path()
         # An empty snapshot keeps uninstall and revert within this routing cycle.
@@ -1430,7 +1432,7 @@ def run_integrate(args: argparse.Namespace) -> int:
 def _is_no_tui() -> bool:
     """Return True when --no-tui was stripped from argv."""
     try:
-        from tokenpak._cli_core import _no_tui
+        from tokenpak._interactive import _no_tui
 
         return _no_tui()
     except Exception:
@@ -1447,7 +1449,7 @@ def _is_interactive() -> bool:
     that import is unavailable.
     """
     try:
-        from tokenpak._cli_core import _interactive_menu_allowed
+        from tokenpak._interactive import _interactive_menu_allowed
 
         return _interactive_menu_allowed()
     except Exception:

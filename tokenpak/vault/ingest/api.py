@@ -17,11 +17,16 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Optional, cast
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, field_validator
 
 from tokenpak import _paths
@@ -114,7 +119,37 @@ class ErrorResponse(BaseModel):
 # Router
 # ---------------------------------------------------------------------------
 
-router = APIRouter(tags=["ingest"])
+
+class _IngestRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        route_handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                return await route_handler(request)
+            except RequestValidationError as exc:
+                try:
+                    try:
+                        return await request_validation_exception_handler(request, exc)
+                    except ValueError:
+                        # Retry with the standard fields when JSON cannot echo the input.
+                        detail = [
+                            {key: error[key] for key in ("loc", "msg", "type")}
+                            for error in exc.errors()
+                        ]
+                        return JSONResponse(status_code=422, content={"detail": detail})
+                except (KeyError, TypeError, ValueError, RecursionError):
+                    return JSONResponse(
+                        status_code=422,
+                        content={
+                            "detail": [{"loc": [], "type": "value_error", "msg": "Invalid request"}]
+                        },
+                    )
+
+        return handle
+
+
+router = APIRouter(tags=["ingest"], route_class=_IngestRoute)
 
 
 @router.post("/ingest", response_model=IngestResponse)

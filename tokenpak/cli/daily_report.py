@@ -15,6 +15,7 @@ __all__ = (
 
 
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -140,27 +141,30 @@ def _calculate_data() -> DailySavingsData:
 
     # Uptime and request counters are canonical top-level /health fields.
     uptime_value = health.get("uptime_seconds")
-    if not isinstance(uptime_value, (int, float)) or isinstance(uptime_value, bool):
-        uptime_h: int | Literal["unknown"] = "unknown"
-        uptime_m: int | Literal["unknown"] = "unknown"
-    else:
-        uptime_s = max(0.0, float(uptime_value))
+    uptime_h: int | Literal["unknown"] = "unknown"
+    uptime_m: int | Literal["unknown"] = "unknown"
+    uptime_s = None
+    if isinstance(uptime_value, (int, float)) and not isinstance(uptime_value, bool):
+        try:
+            uptime_s = float(uptime_value)
+        except OverflowError:
+            pass
+    if uptime_s is not None and math.isfinite(uptime_s):
+        uptime_s = max(0.0, uptime_s)
         uptime_h = int(uptime_s // 3600)
         uptime_m = int((uptime_s % 3600) // 60)
 
     # Requests and errors
-    requests_value = health.get("requests_total")
-    errors_value = health.get("requests_errors")
-    requests: int | Literal["unknown"] = (
-        int(requests_value)
-        if isinstance(requests_value, (int, float)) and not isinstance(requests_value, bool)
-        else "unknown"
-    )
-    errors: int | Literal["unknown"] = (
-        int(errors_value)
-        if isinstance(errors_value, (int, float)) and not isinstance(errors_value, bool)
-        else "unknown"
-    )
+    def health_count(key: str) -> int | Literal["unknown"]:
+        value = health.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, float) and math.isfinite(value):
+            return int(value)
+        return "unknown"
+
+    requests = health_count("requests_total")
+    errors = health_count("requests_errors")
 
     # Token counters live in the /stats session object, not /health.
     stats_session_value = stats.get("session")

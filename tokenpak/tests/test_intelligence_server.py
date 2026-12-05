@@ -27,6 +27,8 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 # ---------------------------------------------------------------------------
 # _cors_origins
 # ---------------------------------------------------------------------------
@@ -487,6 +489,74 @@ class TestBudgetEndpoint(unittest.TestCase):
     def test_model_reflected_in_response(self):
         resp = self._post({"content": "hello world", "model": "gpt-4o", "target_tokens": 8000})
         self.assertEqual(resp.json()["model"], "gpt-4o")
+
+
+@pytest.mark.parametrize("path", ["/v1/compress", "/v1/budget"])
+@pytest.mark.parametrize(
+    "unrenderable",
+    [float("nan"), float("inf"), -float("inf"), "\ud800", object(), {("key",): 1}, None],
+    ids=[
+        "nan",
+        "positive-infinity",
+        "negative-infinity",
+        "surrogate",
+        "object",
+        "tuple-key",
+        "cycle",
+    ],
+)
+def test_unrenderable_validation_error_returns_422(path, unrenderable, monkeypatch):
+    from fastapi.exceptions import RequestValidationError
+
+    client, key = _make_test_client()
+
+    metadata = {"input": {"nested": [unrenderable]}}
+    if unrenderable is None:
+        cycle = []
+        cycle.append(cycle)
+        metadata = {"ctx": {"cycle": cycle}}
+
+    async def raise_validation_error(**kwargs):
+        raise RequestValidationError(
+            [
+                {
+                    "loc": ("body", "content"),
+                    "type": "string_type",
+                    "msg": "Synthetic validation failure",
+                    **metadata,
+                }
+            ]
+        )
+
+    route = next(route for route in client.app.routes if route.path == path)
+    monkeypatch.setattr(route.dependant, "call", raise_validation_error)
+    response = client.post(path, json={"content": "example"}, headers={"X-TokenPak-Key": key})
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {
+        "detail": [{"loc": [], "msg": "Invalid request", "type": "value_error"}]
+    }
+
+
+@pytest.mark.parametrize("path", ["/v1/compress", "/v1/budget"])
+def test_renderable_validation_error_preserves_default_body(path):
+    client, key = _make_test_client()
+    invalid_body = {"content": []}
+
+    assert client.post(path, json=invalid_body).status_code == 401
+    response = client.post(path, json=invalid_body, headers={"X-TokenPak-Key": key})
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": [
+            {
+                "loc": ["body", "content"],
+                "msg": "Input should be a valid string",
+                "type": "string_type",
+                "input": [],
+            }
+        ]
+    }
 
 
 if __name__ == "__main__":

@@ -15,6 +15,36 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 
+def test_litellm_object_fields_reach_wire_formatter():
+    from types import SimpleNamespace
+
+    from tokenpak.compression.wire import make_slice_id
+    from tokenpak.sdk.integrations.litellm.formatter import compile_pack
+
+    legacy = SimpleNamespace(path="docs/legacy", content="  legacy content  ", slice_id=None)
+    current = SimpleNamespace(
+        path="docs/current",
+        compressed_content="  compressed text  ",
+        compressed_tokens=1.5,
+        quality_score=0.925,
+        file_type="markdown",
+        slice_id="s_current",
+    )
+    message = compile_pack([legacy, current], compaction="none")[0]["content"]
+    assert "BUDGET: {max:8000, used:5}" in message
+    slice_id = make_slice_id("legacy content", "docs/legacy")
+    assert (
+        f"[REF: docs/legacy] [TYPE: text] [QUALITY: 1.00] [TOKENS: 4] [SLICE: {slice_id}]"
+        in message
+    )
+    assert (
+        "[REF: docs/current] [TYPE: markdown] [QUALITY: 0.93] [TOKENS: 1] [SLICE: s_current]"
+        in message
+    )
+    assert "\nlegacy content\n" in message
+    assert "\ncompressed text\n" in message
+
+
 def _make_body(system=None, messages=None, model="claude-sonnet-4-6") -> bytes:
     """Build a minimal Anthropic request body."""
     body: dict = {"model": model, "max_tokens": 1024}

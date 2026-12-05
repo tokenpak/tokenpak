@@ -15,6 +15,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TypeVar, cast, overload
 
+from tokenpak.core.validation_gate import _configured_validation_gate_cap
+
 ConfigDict = dict[str, object]
 ValueCaster = Callable[..., object]
 _T = TypeVar("_T")
@@ -337,8 +339,8 @@ def get_all() -> ConfigDict:
 
     # Budget
     result["budget.total_tokens"] = get("budget.total_tokens", 12000, "TOKENPAK_BUDGET_TOTAL", int)
-    result["budget.validation_gate_cap"] = get(
-        "budget.validation_gate_cap", 120000, "TOKENPAK_VALIDATION_GATE_BUDGET_CAP", int
+    result["budget.validation_gate_cap"] = _configured_validation_gate_cap(
+        get("budget.validation_gate_cap", 120000, "TOKENPAK_VALIDATION_GATE_BUDGET_CAP")
     )
 
     # Capsule

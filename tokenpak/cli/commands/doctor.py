@@ -19,16 +19,21 @@ __all__ = (
 
 import importlib.util
 import json
+import math
 import os
+import re
 import socket
 import sqlite3
 import sys
 import time
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from os import PathLike
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
+
+from tokenpak.cli.cli_doctor import _vault_index_block_count
 
 from ._loopback_url import same_endpoint
 
@@ -118,7 +123,8 @@ def _validate_canonical_health(payload: dict[str, Any]) -> tuple[bool, str]:
 
     if set(payload) != _CANONICAL_HEALTH_FIELDS:
         return False, "top-level health fields do not match the canonical contract"
-    if payload.get("status") not in {"ok", "degraded", "shutting_down"}:
+    status = payload.get("status")
+    if not isinstance(status, str) or status not in {"ok", "degraded", "shutting_down"}:
         return False, "health status is missing or unknown"
     if not isinstance(payload.get("version"), str) or not payload["version"]:
         return False, "health version is missing or malformed"
@@ -126,13 +132,22 @@ def _validate_canonical_health(payload: dict[str, Any]) -> tuple[bool, str]:
         return False, "health timestamp is missing or malformed"
     for field in ("uptime_seconds", "requests_total", "requests_errors", "in_flight_requests"):
         value = payload.get(field)
-        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or value < 0
+            or (isinstance(value, float) and not math.isfinite(value))
+        ):
             return False, f"health {field} is missing or malformed"
     pid_value = payload.get("pid")
     if not isinstance(pid_value, int) or isinstance(pid_value, bool) or pid_value <= 0:
         return False, "health pid is missing or malformed"
     compression = payload.get("compression_ratio_avg")
-    if not isinstance(compression, (int, float)) or isinstance(compression, bool):
+    if (
+        not isinstance(compression, (int, float))
+        or isinstance(compression, bool)
+        or (isinstance(compression, float) and not math.isfinite(compression))
+    ):
         return False, "health compression_ratio_avg is missing or malformed"
     for field in ("is_degraded", "is_shutting_down"):
         if not isinstance(payload.get(field), bool):
@@ -284,7 +299,7 @@ def _route_state() -> tuple[str, str | None]:
 def _update_state() -> tuple[str, str | None]:
     """Resolve "is an update available?" from the CACHED L1 check only.
 
-    Reuses the L1 update-check cache (``_cli_core._read_update_cache``) — it does
+    Reuses the L1 update-check cache (``_update_cache._read_update_cache``) — it does
     NOT issue a fresh blocking network probe (truth-over-polish + zero added
     latency in doctor). Returns ``(state, latest)`` where ``state`` is:
 
@@ -307,11 +322,11 @@ def _update_state() -> tuple[str, str | None]:
     except Exception:
         pass
     try:
-        from tokenpak import _cli_core
+        from tokenpak import _update_cache
 
-        if _cli_core._update_nudge_opted_out():
+        if _update_cache._update_nudge_opted_out():
             return ("unknown", None)
-        _checked_at, cached_latest = _cli_core._read_update_cache()
+        _checked_at, cached_latest = _update_cache._read_update_cache()
         if not cached_latest:
             # No cached value (never run a launcher, or last check failed).
             return ("unknown", None)
@@ -694,6 +709,20 @@ def _custom_provider_counts() -> tuple[int | None, int | None, str]:
         return None, None, f"custom-provider registration inspection failed: {exc}"
 
 
+def _migration_receipt_date(receipt: dict[str, Any]) -> str:
+    date = receipt.get("migrated_at_utc")
+    # Migration receipts have used this UTC format since they were introduced.
+    if not isinstance(date, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", date
+    ):
+        return "an earlier run"
+    try:
+        datetime.strptime(date, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return "an earlier run"
+    return date
+
+
 def run_doctor(
     fix: bool = False,
     output_json: bool = False,
@@ -807,11 +836,21 @@ def run_doctor(
     # reads currently resolve to.
     if _paths.is_migration_incomplete():
         receipt = _paths.read_migration_receipt() or {}
-        when = str(receipt.get("migrated_at_utc", "an earlier run"))
+        when = _migration_receipt_date(receipt)
         left = _paths.migration_unresolved(receipt)
         listed = receipt.get("unresolved")
         entries = listed if isinstance(listed, list) else []
-        names = [str(e["path"]) for e in entries if isinstance(e, dict) and e.get("path")]
+        names = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            path = entry.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            # Receipt JSON can contain escaped NULs or lone surrogates.
+            if re.search(r"[\x00\ud800-\udfff]", path):
+                continue
+            names.append(path)
         example = f" (for example {', '.join(names[:3])})" if names else ""
         count = f"{left} unresolved" if left else "items unresolved"
         _record(
@@ -838,9 +877,20 @@ def run_doctor(
         )
     elif _paths.is_migrated_home():
         receipt = _paths.read_migration_receipt() or {}
-        when = str(receipt.get("migrated_at_utc", "an earlier run"))
+        when = _migration_receipt_date(receipt)
         newer = _paths.legacy_written_since_migration()
-        if newer:
+        if newer is None:
+            _record(
+                "home_boundary",
+                "warn",
+                "~/.tpk/ boundary    could not check for later legacy writes",
+                detail=(
+                    "The migration receipt needs a valid timestamp to check for later writes. "
+                    f"{_paths.legacy_home()} may still hold newer data. Keep it. "
+                    "Run `tokenpak home migrate` to review the dry-run plan."
+                ),
+            )
+        elif newer:
             _record(
                 "home_boundary",
                 "warn",
@@ -907,7 +957,8 @@ def run_doctor(
         config_name = _paths.CONFIG_CANONICAL
         if shadowed and (
             not _paths.is_migrated_home()
-            or config_name in _paths.legacy_written_since_migration(limit=1000)
+            or (config_writes := _paths.legacy_written_since_migration(config_only=True)) is None
+            or config_name in config_writes
         ):
             names = ", ".join(shadowed[:5]) + (
                 f" and {len(shadowed) - 5} more" if len(shadowed) > 5 else ""
@@ -998,15 +1049,12 @@ def run_doctor(
         requests_total = health.get("requests_total")
         requests_errors = health.get("requests_errors")
         is_degraded = health.get("is_degraded")
-        requests_text = str(requests_total) if requests_total is not None else "unavailable"
-        errors_text = str(requests_errors) if requests_errors is not None else "unavailable"
-
         if health_valid:
             _record(
                 "proxy_health",
                 "pass",
                 f"Proxy reachable     port {proxy_port} — status={status}, "
-                f"{requests_text} reqs, {errors_text} errors",
+                f"{requests_total} reqs, {requests_errors} errors",
                 detail=(
                     f"status={status} requests_total={requests_total} "
                     f"requests_errors={requests_errors} is_degraded={is_degraded}"
@@ -1296,38 +1344,34 @@ def run_doctor(
     # Vault state is not part of canonical /health. Read the durable index
     # directly so absent telemetry cannot become a false zero or disabled state.
     index_path = tokenpak_dir / "index.json"
-    if index_path.exists():
-        try:
-            data = json.loads(index_path.read_text())
-            block_count = len(data.get("blocks", []))
-            age_hours = (time.time() - os.path.getmtime(index_path)) / 3600
-            if block_count > 0:
-                status = "warn" if age_hours > 24 else "pass"
-                age_note = (
-                    f"stale ({age_hours:.1f}h)" if age_hours > 24 else f"{age_hours:.1f}h old"
-                )
-                _record(
-                    "vault_index",
-                    status,
-                    f"Vault index         {index_path} — {block_count:,} blocks, {age_note}",
-                )
-            else:
-                _record(
-                    "vault_index",
-                    "warn",
-                    f"Vault index         {index_path} — 0 blocks (run: tokenpak index)",
-                )
-        except json.JSONDecodeError:
+    try:
+        block_count = _vault_index_block_count(index_path)
+        if block_count is None:
             _record(
                 "vault_index",
-                "fail",
-                f"Vault index         {index_path} — invalid JSON",
+                "warn",
+                "Vault index         not found (run: tokenpak index <path>)",
             )
-    else:
+        elif block_count > 0:
+            age_hours = (time.time() - os.path.getmtime(index_path)) / 3600
+            status = "warn" if age_hours > 24 else "pass"
+            age_note = f"stale ({age_hours:.1f}h)" if age_hours > 24 else f"{age_hours:.1f}h old"
+            _record(
+                "vault_index",
+                status,
+                f"Vault index         {index_path} — {block_count:,} blocks, {age_note}",
+            )
+        else:
+            _record(
+                "vault_index",
+                "warn",
+                f"Vault index         {index_path} — 0 blocks (run: tokenpak index)",
+            )
+    except (OSError, ValueError):
         _record(
             "vault_index",
-            "warn",
-            "Vault index         not found (run: tokenpak index <path>)",
+            "fail",
+            f"Vault index         {index_path} — invalid JSON",
         )
 
     # === Check 7b: Registered vault paths staleness ============================

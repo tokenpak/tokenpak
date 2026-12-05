@@ -37,6 +37,8 @@ import time
 from typing import Any, List, Optional
 
 from fastapi import FastAPI, Query, Request, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
@@ -335,6 +337,18 @@ def create_app(
             model=body.model,
             request_id=request_id,
         )
+
+    @app.exception_handler(RequestValidationError)
+    async def _invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+        try:
+            return await request_validation_exception_handler(request, exc)
+        except (TypeError, ValueError, RecursionError):
+            # Validation details can contain values that cannot be encoded as JSON.
+            # Use fixed metadata so the fallback never echoes the offending values.
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                content={"detail": [{"loc": [], "msg": "Invalid request", "type": "value_error"}]},
+            )
 
     # ── Global exception handler ───────────────────────────────
     @app.exception_handler(Exception)

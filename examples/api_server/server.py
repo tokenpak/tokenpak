@@ -8,7 +8,8 @@ Problem: Every token sent to the LLM API costs money. Verbose inputs waste budge
 Solution: Intercept requests, compress content with TokenPak, forward to LLM.
 
 Expected savings: varies by input; measure in your own workflow.
-Setup: pip install tokenpak fastapi uvicorn httpx
+Setup (verified with Python 3.11.14 on Windows 11 build 26300):
+    python -m pip install tokenpak fastapi uvicorn httpx "opentelemetry-api<1.46"
 """
 
 import sys
@@ -19,11 +20,15 @@ from typing import Optional
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from tokenpak import HeuristicEngine, CacheManager
-from tokenpak.engines.base import CompactionHints
+from tokenpak import HeuristicEngine
+from tokenpak.cache.volatile_cache import VolatileCache
+from tokenpak.compression.engines.base import CompactionHints
 
 
 # ---------------------------------------------------------------------------
@@ -37,15 +42,31 @@ app = FastAPI(
 )
 
 engine = HeuristicEngine()
-cache = CacheManager(default_ttl=300)  # Cache compressed results for 5 min
+cache = VolatileCache(ttl=300)  # Cache compressed results for 5 min
 
 # Track stats
 stats = {"requests": 0, "tokens_saved": 0, "cache_hits": 0}
 
 
+@app.exception_handler(RequestValidationError)
+async def handle_request_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except (TypeError, ValueError, RecursionError):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": [
+                    {"loc": ["body"], "msg": "Request validation failed", "type": "value_error"}
+                ]
+            },
+        )
+
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
+
 
 class CompressRequest(BaseModel):
     text: str
@@ -73,6 +94,7 @@ class ConversationCompressRequest(BaseModel):
 # Routes
 # ---------------------------------------------------------------------------
 
+
 @app.get("/health")
 def health():
     """Health check endpoint."""
@@ -95,8 +117,8 @@ def compress_text(req: CompressRequest):
     # Check cache
     cache_key = hashlib.sha256(req.text.encode()).hexdigest()[:16]
     if req.cache:
-        hit, cached = cache.get(cache_key)
-        if hit:
+        cached = cache.get(cache_key)
+        if cached is not None:
             compressed = cached
             cache_hit = True
             stats["cache_hits"] += 1
@@ -108,7 +130,7 @@ def compress_text(req: CompressRequest):
         compressed = engine.compact(req.text, hints)
 
         if req.cache:
-            cache.set(cache_key, compressed, ttl=300)
+            cache.set(cache_key, compressed)
 
     elapsed_ms = (time.perf_counter() - start) * 1000
 
@@ -185,6 +207,7 @@ def get_stats():
 
 if __name__ == "__main__":
     import uvicorn
+
     print("Starting TokenPak compression server on http://localhost:8000")
     print("API docs: http://localhost:8000/docs")
     uvicorn.run(app, host="0.0.0.0", port=8000)
