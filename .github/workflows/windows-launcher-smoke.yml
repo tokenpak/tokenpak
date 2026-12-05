@@ -51,8 +51,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git rev-parse HEAD | Out-File dist/source-sha.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Install wheel and smoke-test dependencies into disposable environment
-        id: smoke_setup
+      - name: Install wheel into disposable environment
+        id: runtime_setup
         run: |
           $venv = Join-Path $env:RUNNER_TEMP 'launcher smoke venv'
           python -m venv $venv
@@ -68,12 +68,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $python -m pip freeze --all | Out-File dist/installed-packages.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python -m pip install --report dist/smoke-install.json pytest==8.3.5
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python -m pip check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python -m pip freeze --all | Out-File dist/smoke-packages.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise native launchers outside the source checkout
         run: |
           $smoke = Join-Path $env:RUNNER_TEMP 'packaged launcher smoke'
@@ -83,6 +77,17 @@ jobs:
           $log = Join-Path $env:GITHUB_WORKSPACE 'dist/windows-launcher-smoke.log'
           Set-Location $smoke
           & $python -I -X utf8 test_windows_packaged_launchers.py 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install smoke-test dependencies
+        id: smoke_setup
+        if: ${{ !cancelled() && steps.runtime_setup.outcome == 'success' }}
+        run: |
+          $python = Join-Path $env:RUNNER_TEMP 'launcher smoke venv/Scripts/python.exe'
+          & $python -m pip install --report dist/smoke-install.json pytest==8.3.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip freeze --all | Out-File dist/smoke-packages.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify unknown-command help exits nonzero
         if: ${{ !cancelled() && steps.smoke_setup.outcome == 'success' }}
