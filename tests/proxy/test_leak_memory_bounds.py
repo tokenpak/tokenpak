@@ -132,13 +132,24 @@ def test_signature_diff_matches_the_body_detector(
 
 @contextlib.contextmanager
 def _running_proxy(tmp_path, monkeypatch, stub_upstream) -> Iterator[int]:
-    """A real in-process ProxyServer in front of the stub upstream; yields its port."""
+    """A real in-process ProxyServer in front of the stub upstream; yields its port.
+
+    The proxy records degradation events in one tracker for the whole process,
+    and ``/health`` reports ``degraded`` for 10 minutes after one. A body that
+    is not a JSON object, sent on a route other than Claude Code's, makes the
+    compression hook fail and records such an event. Each run here gets its
+    own tracker, so it cannot mark the proxies of later tests as degraded, and
+    the process tracker must be unchanged when the run ends.
+    """
     from tests.proxy._proxy_subprocess import free_port
-    from tokenpak.proxy import cache_invalidator, router
+    from tokenpak.proxy import cache_invalidator, degradation, router
     from tokenpak.proxy import server as server_module
     from tokenpak.proxy.monitor import Monitor
     from tokenpak.proxy.server import ProxyServer
 
+    process_tracker = degradation.get_degradation_tracker()
+    process_events = process_tracker.get_recent(limit=degradation.DegradationTracker._MAX_EVENTS)
+    monkeypatch.setattr(degradation, "_tracker", degradation.DegradationTracker())
     db = tmp_path / "monitor.db"
     Monitor(str(db))
     monkeypatch.setenv("TOKENPAK_DB", str(db))
@@ -164,6 +175,11 @@ def _running_proxy(tmp_path, monkeypatch, stub_upstream) -> Iterator[int]:
         yield int(proxy._server.server_address[1])
     finally:
         proxy.stop()
+    assert degradation.get_degradation_tracker() is not process_tracker
+    assert (
+        process_tracker.get_recent(limit=degradation.DegradationTracker._MAX_EVENTS)
+        == process_events
+    )
 
 
 def _post_messages(port: int, body: bytes, headers: dict[str, str]) -> int:
