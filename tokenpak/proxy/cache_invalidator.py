@@ -26,6 +26,27 @@ are present), not the raw body, so each request body is parsed once rather
 than the previous body being parsed again on every POST. Entries are also
 bounded by total size: ``TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES`` (default
 32 MiB) evicts the least recently used sessions first.
+
+``TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES`` is read once, when the proxy creates
+the cache for its first model request. It takes a whole number of bytes as
+Python's ``int()`` reads it, so surrounding spaces, a sign and ``_`` between
+digits are accepted. An unset or blank value, or one that ``int()`` cannot
+read (such as ``1.5``, ``1e6`` or a number over Python's 4300-digit limit),
+uses the default. ``0`` or a negative value keeps no signatures: requests
+are still forwarded unchanged, but detection is off and no
+``cache_invalidator_events`` rows are written.
+
+A request body that is not a JSON object (an array, a string, a number,
+``true``, ``false`` or ``null``), or that the detector cannot read (not JSON,
+invalid UTF-8, nested deeper than the JSON parser allows, or holding an
+integer over the digit limit), has no signature. It leaves the session's last
+signature in place, so the next request is compared with the last request
+that had one. A non-object body has none of the compared fields and is not a
+request a provider can serve, so it cannot have changed the prompt cache;
+clearing the signature instead would hide a change made by the next request.
+For an object the detector cannot read, a change it made is logged at the
+next readable request; false positives are acceptable in this log-only
+phase, false negatives are not.
 """
 
 from __future__ import annotations
@@ -33,6 +54,7 @@ from __future__ import annotations
 import collections
 import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -59,6 +81,11 @@ DEFAULT_CACHE_MAX_BYTES = 32 * 1024 * 1024
 
 
 def _cache_max_bytes() -> int:
+    """The entry byte budget from ``TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES``.
+
+    Unset, blank or unreadable values give ``DEFAULT_CACHE_MAX_BYTES``. Zero
+    and negative values give 0, which disables the cache (module docstring).
+    """
     raw = os.environ.get("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", "")
     try:
         value = int(raw) if raw else DEFAULT_CACHE_MAX_BYTES
@@ -91,9 +118,12 @@ class _BodySignature(NamedTuple):
 class _SessionBodyCache:
     """Thread-safe in-memory LRU cache of the last request seen per session_id.
 
-    Bounded by entry count (``maxsize``) and by total entry size
-    (``max_bytes``); the least recently used session is evicted first, and an
-    entry larger than ``max_bytes`` on its own is not kept.
+    Bounded by entry count (``maxsize``, 100 sessions by default) and by
+    total entry size (``max_bytes``); the least recently used session is
+    evicted first, and an entry larger than ``max_bytes`` on its own is not
+    kept. Replacing a stored session's entry evicts nothing else. A
+    ``maxsize`` or ``max_bytes`` of 0 or less keeps nothing: ``put`` stores
+    no entry, ``get`` returns None, and the cache stays empty.
     """
 
     def __init__(self, maxsize: int = 100, max_bytes: Optional[int] = None):
@@ -141,7 +171,10 @@ _SESSION_CACHE_LOCK = threading.Lock()
 
 
 def _get_session_cache() -> _SessionBodyCache:
-    """Return the module-level singleton session body cache."""
+    """Return the module-level singleton session body cache.
+
+    It holds up to 100 sessions within the byte budget read on creation.
+    """
     global _SESSION_CACHE
     if _SESSION_CACHE is None:
         with _SESSION_CACHE_LOCK:
@@ -199,21 +232,22 @@ def _canonical_json_bytes(value: Any) -> bytes:
 def _body_signature(body: Union[bytes, str]) -> Optional[_BodySignature]:
     """Parse a request body once into the fields the detector compares.
 
-    Returns None when the body is not a JSON object.
+    Returns None when the body is not a JSON object or cannot be read,
+    including JSON nested too deeply to parse or encode.
     """
     try:
         parsed = json.loads(body)
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        if not isinstance(parsed, dict):
+            return None
+        return _BodySignature(
+            tools=_canonical_tools(parsed.get("tools", [])).encode("utf-8", "surrogatepass"),
+            system=_canonical_json_bytes(parsed.get("system", "")),
+            thinking=_canonical_json_bytes(parsed.get("thinking")),
+            tool_choice=_canonical_json_bytes(parsed.get("tool_choice")),
+            has_images=_has_images(parsed.get("messages", [])),
+        )
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None
-    if not isinstance(parsed, dict):
-        return None
-    return _BodySignature(
-        tools=_canonical_tools(parsed.get("tools", [])).encode("utf-8", "surrogatepass"),
-        system=_canonical_json_bytes(parsed.get("system", "")),
-        thinking=_canonical_json_bytes(parsed.get("thinking")),
-        tool_choice=_canonical_json_bytes(parsed.get("tool_choice")),
-        has_images=_has_images(parsed.get("messages", [])),
-    )
 
 
 def _diff_signatures(
@@ -283,6 +317,22 @@ def _detect_cache_invalidators(
 # DB write helper
 # ---------------------------------------------------------------------------
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _storable_text(value: Any) -> Any:
+    """Return ``value`` with each lone surrogate written as its JSON escape.
+
+    A request can carry a lone surrogate through a JSON escape such as
+    ``\\ud800``. It has no UTF-8 form, so SQLite refuses the text and the
+    whole event write would fail. In an event value, which is JSON, the
+    escape is the same value; a session id gets the same spelling. Text
+    without a lone surrogate, and values that are not text, are unchanged.
+    """
+    if isinstance(value, str) and _LONE_SURROGATE.search(value):
+        return _LONE_SURROGATE.sub(lambda match: f"\\u{ord(match.group()):04x}", value)
+    return value
+
 
 def _write_cache_invalidator_events(
     db_path: str,
@@ -305,10 +355,10 @@ def _write_cache_invalidator_events(
                     "VALUES (?, ?, datetime('now'), ?, ?, ?)",
                     (
                         request_id,
-                        session_id,
+                        _storable_text(session_id),
                         event.event_type,
-                        event.before_value,
-                        event.after_value,
+                        _storable_text(event.before_value),
+                        _storable_text(event.after_value),
                     ),
                 )
             conn.commit()

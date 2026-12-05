@@ -308,3 +308,503 @@ def test_unicode_event_write_preserves_cache_budget(tmp_path) -> None:
     assert cache.nbytes == sum(sys.getsizeof(field) for field in after[:4]) <= budget
     cache.put("second", None)
     assert cache.nbytes == 0
+
+
+# ---------------------------------------------------------------------------
+# Default session limit
+# ---------------------------------------------------------------------------
+
+
+def _small_signatures(count: int) -> list:
+    """Distinct signatures of small requests, far below the byte budget together."""
+    from tokenpak.proxy.cache_invalidator import _body_signature
+
+    signatures = [_body_signature(_body([f"tool-{i}"], system=f"system-{i}")) for i in range(count)]
+    assert all(signature is not None for signature in signatures)
+    return signatures
+
+
+def _entries(cache: object, sessions: list[str]) -> list:
+    """Each session's entry. Read oldest first, the reads keep the eviction order."""
+    return [cache.get(session) for session in sessions]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("source", ["constructor", "proxy-singleton"])
+def test_default_cache_keeps_100_small_sessions_and_evicts_the_oldest_at_101(
+    monkeypatch, source: str
+) -> None:
+    from tokenpak.proxy import cache_invalidator
+
+    monkeypatch.delenv("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", raising=False)
+    monkeypatch.setattr(cache_invalidator, "_SESSION_CACHE", None)
+    if source == "constructor":
+        cache = cache_invalidator._SessionBodyCache()
+    else:
+        cache = cache_invalidator._get_session_cache()
+    signatures = _small_signatures(101)
+    sessions = [f"session-{i}" for i in range(101)]
+
+    for session, signature in zip(sessions[:100], signatures[:100]):
+        cache.put(session, signature)
+    assert len(cache) == 100
+    assert _entries(cache, sessions[:100]) == signatures[:100]
+    held = sum(signature.nbytes for signature in signatures[:100])
+    assert cache.nbytes == held
+    # The byte budget stays out of reach, so only the session limit can evict.
+    assert held + signatures[100].nbytes < cache_invalidator.DEFAULT_CACHE_MAX_BYTES // 100
+
+    cache.put(sessions[100], signatures[100])
+    assert len(cache) == 100
+    assert cache.get(sessions[0]) is None
+    assert _entries(cache, sessions[1:]) == signatures[1:]
+    assert cache.nbytes == held - signatures[0].nbytes + signatures[100].nbytes
+
+
+def test_default_session_limit_evicts_the_least_recently_used_session(monkeypatch) -> None:
+    from tokenpak.proxy.cache_invalidator import _SessionBodyCache
+
+    monkeypatch.delenv("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", raising=False)
+    cache = _SessionBodyCache()
+    signatures = _small_signatures(102)
+    for i in range(100):
+        cache.put(f"session-{i}", signatures[i])
+
+    # Replacing a stored session's signature evicts nothing.
+    cache.put("session-50", signatures[101])
+    assert len(cache) == 100
+    assert cache.get("session-0") == signatures[0]  # now the most recently used
+    cache.put("session-100", signatures[100])
+    assert len(cache) == 100
+    assert cache.get("session-1") is None
+    assert cache.get("session-0") == signatures[0]
+    assert cache.get("session-50") == signatures[101]
+    assert cache.get("session-100") == signatures[100]
+
+
+def _events(db: object) -> list[tuple[str, str, str, str]]:
+    import sqlite3
+
+    with contextlib.closing(sqlite3.connect(str(db))) as conn:
+        return conn.execute(
+            "SELECT session_id, event_type, before_value, after_value "
+            "FROM cache_invalidator_events ORDER BY id"
+        ).fetchall()
+
+
+def _expected_events(session: str, prev: bytes, curr: bytes) -> list[tuple[str, str, str, str]]:
+    from tokenpak.proxy.cache_invalidator import _body_signature, _diff_signatures
+
+    p, c = _body_signature(prev), _body_signature(curr)
+    assert p is not None and c is not None
+    return [(session, e.event_type, e.before_value, e.after_value) for e in _diff_signatures(p, c)]
+
+
+@pytest.mark.timeout(180)
+def test_proxy_default_session_limit_keeps_the_100_most_recent_sessions(
+    tmp_path, monkeypatch, stub_upstream
+) -> None:
+    from tokenpak.proxy import cache_invalidator
+
+    monkeypatch.delenv("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", raising=False)
+    sessions = [f"limit-{i}" for i in range(101)]
+    bodies = [_body([f"tool-{i}"], system=f"system-{i}") for i in range(101)]
+    changed = [_body([f"tool-{i}"], system=f"changed-{i}") for i in range(2)]
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        for session, body in zip(sessions[:100], bodies[:100]):
+            assert _post_messages(port, body, {"X-Claude-Code-Session-Id": session}) == 200
+        cache = cache_invalidator._get_session_cache()
+        assert len(cache) == 100
+        held = cache.nbytes
+        assert held < cache_invalidator.DEFAULT_CACHE_MAX_BYTES // 100
+
+        assert _post_messages(port, bodies[100], {"X-Claude-Code-Session-Id": sessions[100]}) == 200
+        assert len(cache) == 100
+        assert cache.get(sessions[0]) is None
+        expected = [cache_invalidator._body_signature(body) for body in bodies[1:]]
+        assert _entries(cache, sessions[1:]) == expected
+
+        # The oldest survivor is still compared; the evicted session starts over.
+        for session, body in ((sessions[1], changed[1]), (sessions[0], changed[0])):
+            assert _post_messages(port, body, {"X-Claude-Code-Session-Id": session}) == 200
+    assert _events(tmp_path / "monitor.db") == _expected_events(sessions[1], bodies[1], changed[1])
+
+
+# ---------------------------------------------------------------------------
+# A request that is not a JSON object between two valid requests
+# ---------------------------------------------------------------------------
+
+# Bodies that parse as JSON but not as an object, one for each JSON value type.
+NON_OBJECT_BODIES = {
+    "array-empty": b"[]",
+    "array": b"[1, 2]",
+    "array-of-a-request": b"[" + _body(["read"]) + b"]",
+    "string": b'"text"',
+    "string-empty": b'""',
+    "string-lone-surrogate": b'"\\ud800"',
+    "zero": b"0",
+    "negative": b"-1",
+    "fraction": b"1.5",
+    "float-overflow": b"1e400",
+    "true": b"true",
+    "false": b"false",
+    "null": b"null",
+    "nan": b"NaN",
+    "infinity": b"Infinity",
+    "negative-infinity": b"-Infinity",
+    "array-too-deep": b"[" * 100_000 + b"]" * 100_000,
+}
+# Bodies the detector cannot read at all.
+UNREADABLE_BODIES = {
+    "not-json": b"not json",
+    "whitespace": b"   ",
+    "truncated-object": b'{"system": "a"',
+    "trailing-data": b'{"system": "a"} x',
+    "invalid-utf8": b'{"system": "\xff"}',
+    "integer-over-digit-limit": b"1" * 5000,
+    "object-integer-over-digit-limit": b'{"system": ' + b"1" * 5000 + b"}",
+    "object-too-deep": b'{"system": ' + b"[" * 100_000 + b"]" * 100_000 + b"}",
+}
+NO_SIGNATURE_BODIES = {**NON_OBJECT_BODIES, **UNREADABLE_BODIES}
+
+
+def _request(**fields: object) -> bytes:
+    request: dict[str, object] = {
+        "model": "claude-opus-4-8",
+        "system": "before",
+        "tools": [{"name": "read", "input_schema": {"type": "object"}}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+    }
+    request.update(fields)
+    return json.dumps(request).encode()
+
+
+FIRST = _request()
+# Same signature as FIRST: only the message text differs.
+EQUIVALENT = _request(messages=[{"role": "user", "content": "another question"}])
+# Every compared field differs from FIRST.
+CHANGED = _request(
+    system="after",
+    tools=[
+        {"name": "read", "input_schema": {"type": "object"}},
+        {"name": "write", "input_schema": {"type": "object"}},
+    ],
+    thinking={"type": "enabled", "budget_tokens": 2048},
+    tool_choice={"type": "any"},
+    messages=[
+        {
+            "role": "user",
+            "content": [{"type": "image", "source": {"type": "base64", "data": "AA=="}}],
+        }
+    ],
+)
+
+
+@pytest.mark.parametrize("body", list(NO_SIGNATURE_BODIES.values()), ids=list(NO_SIGNATURE_BODIES))
+def test_body_without_an_object_has_no_signature(body: bytes) -> None:
+    from tokenpak.proxy.cache_invalidator import _body_signature, _detect_cache_invalidators
+
+    assert _body_signature(body) is None
+    assert _detect_cache_invalidators(FIRST, body) == []
+    assert _detect_cache_invalidators(body, CHANGED) == []
+
+
+def test_changed_request_differs_in_every_compared_field() -> None:
+    assert [event[1] for event in _expected_events("s", FIRST, CHANGED)] == [
+        "tools_changed",
+        "system_changed",
+        "thinking_mode_changed",
+        "tool_choice_changed",
+        "image_mode_changed",
+    ]
+    assert _expected_events("s", FIRST, EQUIVALENT) == []
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("outcome", ["equivalent", "changed"])
+def test_proxy_compares_across_a_request_that_is_not_a_json_object(
+    tmp_path, monkeypatch, stub_upstream, outcome: str
+) -> None:
+    """A request without a signature leaves the session's last signature in place.
+
+    The detector compares the cache-relevant fields of a session's requests. A
+    body that is not a JSON object has none of those fields and is not a
+    request a provider can serve, so the next valid request is compared with
+    the last valid one. A changed request then logs each change and an
+    equivalent request logs none. Each body without a signature sits between
+    the two valid requests of its own session.
+    """
+    from tokenpak.proxy import cache_invalidator
+
+    last = CHANGED if outcome == "changed" else EQUIVALENT
+    expected: list[tuple[str, str, str, str]] = []
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        for name, middle in NO_SIGNATURE_BODIES.items():
+            session = f"{name}-{outcome}"
+            headers = {"X-Claude-Code-Session-Id": session}
+            for body in (FIRST, middle, last):
+                assert _post_messages(port, body, headers) == 200, (session, body[:40])
+            entry = cache_invalidator._get_session_cache().get(session)
+            assert entry == cache_invalidator._body_signature(last), session
+            expected += _expected_events(session, FIRST, last)
+        assert stub_upstream.request_count == 3 * len(NO_SIGNATURE_BODIES)
+    assert len(expected) == (5 if outcome == "changed" else 0) * len(NO_SIGNATURE_BODIES)
+    assert _events(tmp_path / "monitor.db") == expected
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize(
+    "session_header",
+    ["X-Claude-Code-Session-Id", "X-TokenPak-Session", "session-id", "thread-id", None],
+    ids=["claude-code", "tokenpak", "codex-session", "codex-thread", "model-fallback"],
+)
+def test_proxy_session_routes_compare_across_a_non_object_request(
+    tmp_path, monkeypatch, stub_upstream, session_header: str | None
+) -> None:
+    """Each session route keeps the signature across a non-object request.
+
+    Without a session header the session is the request's model, and a body
+    that is not an object has none, so it is keyed apart from the valid ones.
+    """
+    model = "claude-route-check"
+    first, changed = _request(model=model), _request(model=model, system="after")
+    headers = {session_header: "route-session"} if session_header else {}
+    session = "route-session" if session_header else model
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        for body in (first, b"[1, 2]", b"null", changed):
+            assert _post_messages(port, body, headers) == 200
+    assert _events(tmp_path / "monitor.db") == _expected_events(session, first, changed)
+
+
+# A missing field means what its default means in the request: no tools, no
+# system prompt, no thinking, no tool_choice and no images.
+MISSING_FIELDS = {
+    "tools": ([], [{"name": "read"}], "tools_changed"),
+    "system": ("", "sys", "system_changed"),
+    "thinking": (None, {"type": "enabled", "budget_tokens": 1024}, "thinking_mode_changed"),
+    "tool_choice": (None, {"type": "auto"}, "tool_choice_changed"),
+    "messages": (
+        [],
+        [{"role": "user", "content": [{"type": "image", "source": {}}]}],
+        "image_mode_changed",
+    ),
+}
+
+
+@pytest.mark.parametrize("field", list(MISSING_FIELDS))
+def test_missing_field_compares_as_its_default_on_each_side(field: str) -> None:
+    from tokenpak.proxy.cache_invalidator import _body_signature, _diff_signatures
+
+    default, other, event_type = MISSING_FIELDS[field]
+    missing = json.dumps({"model": "m"}).encode()
+    with_default = json.dumps({"model": "m", field: default}).encode()
+    with_other = json.dumps({"model": "m", field: other}).encode()
+
+    def types(prev: bytes, curr: bytes) -> list[str]:
+        p, c = _body_signature(prev), _body_signature(curr)
+        assert p is not None and c is not None
+        return [event.event_type for event in _diff_signatures(p, c)]
+
+    assert types(missing, missing) == []
+    assert types(missing, with_default) == types(with_default, missing) == []
+    assert types(missing, with_other) == types(with_other, missing) == [event_type]
+
+
+def test_integer_past_float_range_is_compared_exactly() -> None:
+    from tokenpak.proxy.cache_invalidator import _body_signature, _diff_signatures
+
+    def thinking(budget: int) -> bytes:
+        return b'{"thinking": {"budget_tokens": %d}}' % budget
+
+    big = _body_signature(thinking(10**400))
+    bigger = _body_signature(thinking(10**400 + 1))
+    assert big is not None and bigger is not None
+    assert _diff_signatures(big, _body_signature(thinking(10**400))) == []
+    events = _diff_signatures(big, bigger)
+    assert [event.event_type for event in events] == ["thinking_mode_changed"]
+    assert json.loads(events[0].after_value) == {"budget_tokens": 10**400 + 1}
+
+
+# ---------------------------------------------------------------------------
+# Event values that UTF-8 cannot encode
+# ---------------------------------------------------------------------------
+
+
+def test_event_write_keeps_values_with_lone_surrogates(tmp_path) -> None:
+    import sqlite3
+
+    from tokenpak.proxy.cache_invalidator import (
+        _body_signature,
+        _diff_signatures,
+        _write_cache_invalidator_events,
+    )
+
+    before = _body_signature(_request(system="plain"))
+    after = _body_signature(
+        _request(system="\ud800 and \udfff", tools=[{"name": "\udc80"}])  # JSON escapes
+    )
+    assert before is not None and after is not None
+    events = _diff_signatures(before, after)
+    db = str(tmp_path / "monitor.db")
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "CREATE TABLE cache_invalidator_events "
+            "(id INTEGER PRIMARY KEY, request_id, session_id, timestamp, event_type, "
+            "before_value, after_value)"
+        )
+        conn.commit()
+    _write_cache_invalidator_events(db, None, "session-\udc80", events)
+    rows = _events(db)
+    assert [row[1] for row in rows] == ["tools_changed", "system_changed"]
+    assert {row[0] for row in rows} == {"session-\\udc80"}
+    assert rows[1][2:] == ('"plain"', '"\\ud800 and \\udfff"')
+    # Each value is still the JSON of the request field.
+    assert json.loads(rows[0][3]) == [{"name": "\udc80"}]
+    assert json.loads(rows[1][3]) == "\ud800 and \udfff"
+
+
+@pytest.mark.parametrize("session_id", [7, None, "plain"], ids=["integer", "null", "text"])
+def test_event_write_keeps_other_session_ids_unchanged(tmp_path, session_id: object) -> None:
+    """Without a session header the session is the request's model, any JSON value."""
+    import sqlite3
+
+    from tokenpak.proxy.cache_invalidator import (
+        _body_signature,
+        _diff_signatures,
+        _write_cache_invalidator_events,
+    )
+
+    before, after = _body_signature(_request()), _body_signature(_request(system="after"))
+    assert before is not None and after is not None
+    db = str(tmp_path / "monitor.db")
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "CREATE TABLE cache_invalidator_events "
+            "(id INTEGER PRIMARY KEY, request_id, session_id, timestamp, event_type, "
+            "before_value, after_value)"
+        )
+        conn.commit()
+    _write_cache_invalidator_events(db, None, session_id, _diff_signatures(before, after))  # type: ignore[arg-type]
+    assert _events(db) == [(session_id, "system_changed", '"before"', '"after"')]
+
+
+@pytest.mark.timeout(180)
+def test_proxy_logs_a_change_to_a_value_with_a_lone_surrogate(
+    tmp_path, monkeypatch, stub_upstream
+) -> None:
+    first = _request()
+    changed = b'{"system": "\\ud800", "tools": [{"name": "\\udfff"}]}'
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        for body in (first, changed):
+            assert _post_messages(port, body, {"X-Claude-Code-Session-Id": "surrogate"}) == 200
+    rows = _events(tmp_path / "monitor.db")
+    assert [row[1] for row in rows] == ["tools_changed", "system_changed"]
+    assert rows[1] == ("surrogate", "system_changed", '"before"', '"\\ud800"')
+    assert json.loads(rows[0][3]) == [{"name": "\udfff"}]
+
+
+# ---------------------------------------------------------------------------
+# Zero and negative budgets
+# ---------------------------------------------------------------------------
+
+DEFAULT_BYTES = 32 * 1024 * 1024
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (None, DEFAULT_BYTES),
+        ("", DEFAULT_BYTES),
+        ("   ", DEFAULT_BYTES),
+        ("abc", DEFAULT_BYTES),
+        ("1.5", DEFAULT_BYTES),
+        ("1e6", DEFAULT_BYTES),
+        ("0x10", DEFAULT_BYTES),
+        ("NaN", DEFAULT_BYTES),
+        ("inf", DEFAULT_BYTES),
+        ("9" * 5000, DEFAULT_BYTES),
+        ("-" + "9" * 5000, DEFAULT_BYTES),
+        ("2048", 2048),
+        (" 2048 ", 2048),
+        ("+2048", 2048),
+        ("2_048", 2048),
+        ("1" + "0" * 400, 10**400),
+        ("0", 0),
+        ("-0", 0),
+        (" 0 ", 0),
+        ("-1", 0),
+        ("-2048", 0),
+        ("-" + "9" * 400, 0),
+    ],
+)
+def test_budget_setting_values(monkeypatch, raw: str | None, expected: int) -> None:
+    from tokenpak.proxy.cache_invalidator import (
+        DEFAULT_CACHE_MAX_BYTES,
+        _cache_max_bytes,
+        _SessionBodyCache,
+    )
+
+    assert DEFAULT_CACHE_MAX_BYTES == DEFAULT_BYTES
+    if raw is None:
+        monkeypatch.delenv("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", raising=False)
+    else:
+        monkeypatch.setenv("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", raw)
+    assert _cache_max_bytes() == expected
+
+    cache = _SessionBodyCache()
+    small = _small_signatures(1)[0]
+    cache.put("session", small)
+    assert cache.get("session") == (small if expected >= small.nbytes else None)
+    assert len(cache) == (1 if expected >= small.nbytes else 0)
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"max_bytes": 0},
+        {"max_bytes": -1},
+        {"max_bytes": -(10**400)},
+        {"maxsize": 0},
+        {"maxsize": -1},
+        {"maxsize": 0, "max_bytes": 0},
+    ],
+    ids=["bytes-0", "bytes-negative", "bytes-huge-negative", "size-0", "size-negative", "both-0"],
+)
+def test_nonpositive_limit_disables_the_cache(limits: dict[str, int]) -> None:
+    from tokenpak.proxy.cache_invalidator import _SessionBodyCache
+
+    cache = _SessionBodyCache(**limits)
+    small = _small_signatures(1)[0]
+    for _ in range(2):
+        cache.put("session", small)
+        assert cache.get("session") is None
+        assert len(cache) == 0 and cache.nbytes == 0
+    cache.put("session", None)
+    assert len(cache) == 0 and cache.nbytes == 0
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("raw", [None, "0", "-0", "-1"], ids=["default", "0", "-0", "-1"])
+def test_proxy_serves_requests_and_logs_nothing_when_the_budget_disables_the_cache(
+    tmp_path, monkeypatch, stub_upstream, raw: str | None
+) -> None:
+    from tokenpak.proxy import cache_invalidator
+
+    if raw is None:
+        monkeypatch.delenv("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", raising=False)
+    else:
+        monkeypatch.setenv("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", raw)
+    with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
+        for body in (FIRST, CHANGED, FIRST):
+            assert _post_messages(port, body, {"X-Claude-Code-Session-Id": "budget"}) == 200
+        cache = cache_invalidator._get_session_cache()
+        held = cache.get("budget")
+        size = len(cache)
+    assert stub_upstream.request_count == 3
+    if raw is None:
+        assert held == cache_invalidator._body_signature(FIRST) and size == 1
+        assert _events(tmp_path / "monitor.db") == (
+            _expected_events("budget", FIRST, CHANGED) + _expected_events("budget", CHANGED, FIRST)
+        )
+    else:
+        assert held is None and size == 0
+        assert _events(tmp_path / "monitor.db") == []
