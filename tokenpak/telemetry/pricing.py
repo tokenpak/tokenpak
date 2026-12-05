@@ -32,7 +32,7 @@ import os
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from tokenpak.models._registry import _catalog_aliases, _is_catalog_rate
 from tokenpak.telemetry.models import Cost
@@ -79,7 +79,7 @@ def _catalog_meta(meta: object, source: object) -> tuple[str, Optional[str]]:
 
 def _parse_models(
     models_raw: object, source: object
-) -> tuple[dict[str, "ModelPricing"], dict[str, str], set[str], set[str], dict[str, None]]:
+) -> tuple[dict[str, "ModelPricing"], dict[str, str], set[str], set[str], dict[str, int]]:
     """Parse the catalog ``models`` object into pricing records and aliases.
 
     A row that is not an object is skipped, and only non-empty string entries
@@ -91,10 +91,11 @@ def _parse_models(
     later row is skipped.
 
     Returns the pricing records, the aliases of readable rows, the ids and the
-    aliases of skipped rows, and every row id in catalog order. Lookups give
-    the ids and aliases of skipped rows no price, not a neighbour's. They match
-    the ids and aliases of readable rows first, so a name that a readable row
-    also holds keeps that row's price (see :meth:`PricingCatalog._resolve_model`).
+    aliases of skipped rows, and the place of every row id in the catalog.
+    Lookups give the ids and aliases of skipped rows no price, not a
+    neighbour's. They match the ids and aliases of readable rows first, so a
+    name that a readable row also holds keeps that row's price (see
+    :meth:`PricingCatalog._resolve_model`).
     """
     if not isinstance(models_raw, dict):
         raise ValueError(f"Pricing catalog at {source}: 'models' is not an object.")
@@ -131,7 +132,7 @@ def _parse_models(
             logger.warning("Model %s: invalid alias", model_id)
         for alias in row_aliases:
             aliases[alias] = model_id
-    return models, aliases, skipped, skipped_aliases, dict.fromkeys(models_raw)
+    return models, aliases, skipped, skipped_aliases, {mid: i for i, mid in enumerate(models_raw)}
 
 
 class ModelPricing:
@@ -242,8 +243,8 @@ class PricingCatalog:
         # holds them (see :func:`_parse_models`).
         self._skipped: set[str] = set()
         self._skipped_aliases: set[str] = set()
-        # Every row id of the catalog file in its order, readable or skipped.
-        self._row_ids: dict[str, None] = {}
+        # The place of every row id in the catalog file, readable or skipped.
+        self._row_index: dict[str, int] = {}
 
     # ------------------------------------------------------------------
     # Constructors
@@ -292,10 +293,10 @@ class PricingCatalog:
         cls, version: str, updated: Optional[str], models_raw: object, source: object
     ) -> "PricingCatalog":
         """Build a catalog from its ``models`` object (see :func:`_parse_models`)."""
-        models, aliases, skipped, skipped_aliases, row_ids = _parse_models(models_raw, source)
+        models, aliases, skipped, skipped_aliases, row_index = _parse_models(models_raw, source)
         catalog = cls(version=version, models=models, updated=updated, aliases=aliases)
         catalog._skipped, catalog._skipped_aliases = skipped, skipped_aliases
-        catalog._row_ids = row_ids
+        catalog._row_index = row_index
         return catalog
 
     def check_staleness(self) -> None:
@@ -344,12 +345,13 @@ class PricingCatalog:
         2. Strip date suffix (e.g. ``-20250514``) and retry
         3. Longest prefix match from catalog keys
 
-        Aliases match in steps 1 and 2 only; step 3 compares catalog ids, and
-        of the longest matches the first in catalog order wins. In steps 1 and
-        2 the id of a readable row comes first, then its alias, then the id or
-        alias of a row that could not be read (see :func:`_parse_models`). When
-        the match that decides is such a row (its id in any step, or its alias
-        in steps 1 and 2), the model has no price, not a neighbour's.
+        Aliases match in steps 1 and 2 only; step 3 compares the ids of
+        ``models`` and of rows that could not be read, and the first of the
+        longest matches wins (see :meth:`_prefix_keys` for the order). In steps
+        1 and 2 the id of a readable row comes first, then its alias, then the
+        id or alias of a row that could not be read (see :func:`_parse_models`).
+        When the match that decides is such a row (its id in any step, or its
+        alias in steps 1 and 2), the model has no price, not a neighbour's.
 
         Parameters
         ----------
@@ -384,12 +386,10 @@ class PricingCatalog:
         # 3. Longest prefix match
         # Try models where either model starts with catalog key
         # or catalog key starts with model's base prefix. Only ids take part,
-        # readable or skipped, in catalog order so that the first of the longest
-        # matches wins as on base; aliases never do.
+        # also those of skipped rows; aliases never do.
         matches: list[str] = []
         model_parts = model.split("-")
-        added = (key for key in self.models if key not in self._row_ids)
-        for key in (*self._row_ids, *added):
+        for key in self._prefix_keys():
             # catalog key is prefix of model
             if model.startswith(key):
                 matches.append(key)
@@ -401,13 +401,32 @@ class PricingCatalog:
 
         if matches:
             resolved = max(matches, key=len)
-            if resolved in self._skipped:
+            if resolved not in self.models:
                 return self._unpriced(model)
             logger.debug("Fuzzy match: %s -> %s (prefix match)", model, resolved)
             return resolved
 
         logger.warning("Unknown model: %s (no pricing available)", model)
         return None
+
+    def _prefix_keys(self) -> Iterator[str]:
+        """Yield the ids for the prefix match in the order base walked them.
+
+        That is the order of ``models``, with the id of each skipped row at its
+        place in the catalog file: before the first later file row, and before
+        any record added to ``models`` after loading.
+        """
+        pending = sorted(self._skipped, key=self._row_index.__getitem__)
+        next_skipped = 0
+        for key in self.models:
+            place = self._row_index.get(key)
+            while next_skipped < len(pending) and (
+                place is None or self._row_index[pending[next_skipped]] < place
+            ):
+                yield pending[next_skipped]
+                next_skipped += 1
+            yield key
+        yield from pending[next_skipped:]
 
     @staticmethod
     def _unpriced(model: str) -> None:

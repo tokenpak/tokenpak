@@ -1569,17 +1569,68 @@ def test_aliases_of_a_skipped_row_are_read_as_in_the_registry(
         assert catalog.get_model("gpt-5-2025-08-07") is catalog.models["gpt-5"]
 
 
-def test_catalog_built_from_records_matches_their_ids_by_prefix() -> None:
+@pytest.mark.parametrize(
+    ("change", "request_name", "expected"),
+    [
+        ("built-from-records", "gpt-4o-2024-08-06", "record"),
+        ("record-added", "gpt-4o-audio-preview", "record"),
+        ("row-deleted", "gpt-4o-mini-2024-07-18", "gpt-4o"),
+        ("models-replaced", "gpt-4o-mini-2024-07-18", "record"),
+        ("record-added-in-a-tie", "claude-opus-4", "claude-opus-4-5"),
+        ("record-added-under-a-skipped-id", "gpt-4o-mini-2024-07-18", "record"),
+        ("record-added-under-a-skipped-id-in-a-tie", "claude-opus-4", "record"),
+        ("models-replaced-in-another-order", "claude-opus-4", "claude-opus-4-5"),
+        ("record-added-in-a-tie-with-a-skipped-row", "claude-opus-4", None),
+    ],
+)
+def test_records_changed_after_loading_are_matched_by_prefix_as_on_base(
+    change: str, request_name: str, expected: str | None
+) -> None:
     from tokenpak.telemetry.pricing import ModelPricing, PricingCatalog
 
-    record = ModelPricing("gpt-4o", "openai", 2.5e-6, 1e-5, None, None)
-    catalog = PricingCatalog("v1", {"gpt-4o": record})
-    assert catalog.get_model("gpt-4o-2024-08-06") is record
-    # A record added to a loaded catalog is matched too, after the file's rows.
-    loaded = PricingCatalog.from_dict({"models": {"gpt-3.5-turbo": _TURBO}})
-    loaded.models["gpt-4o"] = record
-    assert loaded.get_model("gpt-4o-audio-preview") is record
-    assert loaded.get_model("gpt-3.5-turbo-0125") is loaded.models["gpt-3.5-turbo"]
+    record = ModelPricing("added", "openai", 1.5e-5, 7.5e-5, None, None)
+    claude = {"provider": "anthropic", "input": 5, "output": 25}
+    if change == "built-from-records":
+        catalog = PricingCatalog("v1", {"gpt-4o": record})
+    elif change == "record-added":
+        catalog = PricingCatalog.from_dict({"models": {"gpt-3.5-turbo": _TURBO}})
+        catalog.models["gpt-4o"] = record
+    elif change == "row-deleted":
+        mini = {"provider": "openai", "input": 0.15, "output": 0.6}
+        catalog = PricingCatalog.from_dict({"models": {"gpt-4o": _GPT_4O, "gpt-4o-mini": mini}})
+        del catalog.models["gpt-4o-mini"]
+    elif change == "models-replaced":
+        catalog = PricingCatalog.from_dict({"models": {"gpt-4o": _GPT_4O, "gpt-4o-mini": _TURBO}})
+        catalog.models = {"gpt-4o": record}
+    elif change == "record-added-in-a-tie":
+        # The file's row comes before the record, so it wins the tie in length.
+        catalog = PricingCatalog.from_dict({"models": {"claude-opus-4-5": claude}})
+        catalog.models["claude-opus-4-1"] = record
+    elif change == "record-added-under-a-skipped-id":
+        skipped = _skipped_row("input", -1, [])
+        catalog = PricingCatalog.from_dict({"models": {"gpt-4o": _GPT_4O, "gpt-4o-mini": skipped}})
+        catalog.models["gpt-4o-mini"] = record
+    elif change == "record-added-under-a-skipped-id-in-a-tie":
+        # The record takes the skipped row's place in the file, before claude-opus-4-5.
+        skipped = _skipped_row("input", -1, [])
+        rows = {"claude-opus-4-1": skipped, "claude-opus-4-5": claude}
+        catalog = PricingCatalog.from_dict({"models": rows})
+        catalog.models["claude-opus-4-1"] = record
+    elif change == "models-replaced-in-another-order":
+        rows = {"claude-opus-4-1": claude, "claude-opus-4-5": claude}
+        catalog = PricingCatalog.from_dict({"models": rows})
+        catalog.models = {"claude-opus-4-5": record, "claude-opus-4-1": record}
+    else:
+        skipped = _skipped_row("input", -1, [])
+        catalog = PricingCatalog.from_dict({"models": {"claude-opus-4-1": skipped}})
+        catalog.models["claude-opus-4-5"] = record
+    priced = catalog.get_model(request_name)
+    if expected is None:
+        assert priced is None
+    else:
+        assert priced is (record if expected == "record" else catalog.models[expected])
+    cost = catalog.compute_cost(request_name, 1000, 1000, 0)
+    assert cost.pricing_version == ("unknown" if expected is None else catalog.version)
 
 
 def _collision_pricing_module(
