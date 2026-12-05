@@ -612,16 +612,26 @@ jobs:
         run: npm ci
       - name: Remove committed build before rebuilding
         if: ${{ matrix.package-directory == 'sdk' }}
-        run: npm run clean
+        # Not `npm run clean` (`rm -rf dist/`): a package script change cannot keep
+        # stale files, and a committed dist symlink is removed, not followed.
+        run: rm -rf dist
       - name: Build and typecheck
         run: npm run build
       - name: Verify committed build matches a fresh build
         if: ${{ matrix.package-directory == 'sdk' }}
         run: |
           changes="$(git status --porcelain --ignored --untracked-files=all -- dist)"
+          entries="$(git ls-files --stage --full-name -- dist)"
+          not_files="$(printf '%s\n' "$entries" | awk 'NF && $1 != "100644" && $1 != "100755"')"
           if [ -n "$changes" ]; then
             echo "Files in sdk/dist that differ from a fresh build:"
             printf '%s\n' "$changes"
+          fi
+          if [ -n "$not_files" ]; then
+            echo "Entries in sdk/dist that git does not track as regular files:"
+            printf '%s\n' "$not_files"
+          fi
+          if [ -n "$changes$not_files" ]; then
             echo '::error::sdk/dist does not match a fresh build of sdk/src; run `npm run build` in `sdk/` and commit `sdk/dist`.'
             exit 1
           fi
