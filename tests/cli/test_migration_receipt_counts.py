@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from decimal import localcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,22 @@ from tests.cli.test_home_migrate import _boundary_row, _doctor_row, _old_receipt
 from tests.cli.test_home_migrate import homes as homes
 from tokenpak import _paths
 from tokenpak.core import config_loader
+
+
+def test_doctor_warns_for_deeply_nested_migration_receipt(homes, capsys):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    depth = sys.getrecursionlimit() + 1
+    nested = "[" * depth + "0" + "]" * depth
+    _paths.migration_receipt_path().write_text(
+        '{"status":"complete","summary":{},"extra":' + nested + "}", encoding="utf-8"
+    )
+
+    row = _boundary_row(capsys)
+    assert row["status"] == "warn"
+    assert "split home: both homes hold state" in row["message"]
+    assert not _paths.is_migrated_home()
+    assert _paths.legacy_written_since_migration() is None
 
 
 @pytest.fixture
