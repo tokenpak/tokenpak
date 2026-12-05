@@ -2,16 +2,28 @@
 
 from pathlib import Path
 
+import pytest
 import yaml
 
-WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/integration.yml"
+WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 REPORT = "coverage-combined.xml"
 
 
+@pytest.mark.parametrize("filename", ["ci.yml", "integration.yml"])
+def test_workflow_has_no_codecov_uploads(filename: str) -> None:
+    workflow = yaml.load((WORKFLOWS / filename).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    for job_id, job in workflow["jobs"].items():
+        for step in job.get("steps", []):
+            action, _, _ = step.get("uses", "").partition("@")
+            assert action.lower() != "codecov/codecov-action", (filename, job_id, step)
+
+
 def test_coverage_gate_preserves_the_report_on_failure() -> None:
-    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    workflow = yaml.load(
+        (WORKFLOWS / "integration.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
     gate = workflow["jobs"]["coverage-gate"]
-    checkout, setup, install, coverage, codecov, artifact = gate["steps"]
+    checkout, setup, install, coverage, artifact = gate["steps"]
     assert artifact == {
         "name": "Preserve failed combined coverage report",
         "if": (
@@ -24,7 +36,6 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
     for action, step in (
         ("actions/checkout", checkout),
         ("actions/setup-python", setup),
-        ("codecov/codecov-action", codecov),
         ("actions/upload-artifact", artifact),
     ):
         name, _, sha = step["uses"].partition("@")
@@ -59,14 +70,4 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
             "  --cov-precision=12 \\\n"
             "  --cov-fail-under=56\n"
         ),
-    }
-    assert codecov == {
-        "name": "Upload combined coverage",
-        "uses": codecov["uses"],
-        "with": {
-            "files": REPORT,
-            "flags": "combined",
-            "fail_ci_if_error": "false",
-            "use_oidc": "true",
-        },
     }
