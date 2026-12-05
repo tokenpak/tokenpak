@@ -6,8 +6,10 @@ import json
 import os
 import re
 import socket
+from codecs import BOM_UTF8
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -94,7 +96,13 @@ def load_requests(
     if not p.exists():
         return []
     rows: List[Dict[str, Any]] = []
-    for line in p.read_text().splitlines():
+    with p.open("rb") as raw:
+        # Consume only the file signature and retain the default text decoder.
+        if raw.peek(len(BOM_UTF8)).startswith(BOM_UTF8):
+            raw.read(len(BOM_UTF8))
+        with TextIOWrapper(raw) as stream:
+            lines = stream.read().splitlines()
+    for line in lines:
         line = line.strip()
         if not line:
             continue

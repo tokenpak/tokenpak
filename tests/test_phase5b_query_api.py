@@ -47,6 +47,107 @@ from tokenpak.telemetry.models import Cost, Segment, TelemetryEvent, Usage
 from tokenpak.telemetry.server import create_app
 from tokenpak.telemetry.storage import TelemetryDB
 
+
+@pytest.fixture(params=["standalone", "vault", "dashboard"])
+def query_client(request, monkeypatch, tmp_path):
+    from tokenpak.dashboard.app import create_combined_app
+    from tokenpak.telemetry.query import api
+    from tokenpak.vault.ingest.api import create_ingest_app
+
+    factory = {
+        "standalone": api.create_query_app,
+        "vault": create_ingest_app,
+        "dashboard": create_combined_app,
+    }[request.param]
+    monkeypatch.setattr(api, "_store", api.EntryStore(tmp_path))
+    (tmp_path / "2026-01-01.jsonl").write_text('{"id":"synthetic-entry"}\n', encoding="utf-8")
+    with TestClient(factory(), raise_server_exceptions=False) as client:
+        yield client
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("start_date", "NaN"),
+        ("end_date", "Infinity"),
+        ("start_date", "-Infinity"),
+        ("end_date", '{"nested":[1e400]}'),
+        ("start_date", r'["\ud800"]'),
+        ("end_date", r'{"\udfff":false}'),
+    ],
+)
+def test_query_export_unrenderable_validation(query_client, field, value):
+    other_field = "end_date" if field == "start_date" else "start_date"
+    response = query_client.post(
+        "/query/export",
+        content=f'{{"{field}":{value},"{other_field}":"2026-01-01"}}',
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {
+        "detail": [
+            {"loc": ["body", field], "msg": "Input should be a valid string", "type": "string_type"}
+        ]
+    }
+
+
+@pytest.mark.parametrize("value", [None, 0, -7, 0.5, True, [], {}, 10**400])
+def test_query_export_default_validation(query_client, value):
+    response = query_client.post("/query/export", json={"start_date": value})
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": [
+            {
+                "loc": ["body", "start_date"],
+                "msg": "Input should be a valid string",
+                "type": "string_type",
+                "input": value,
+            },
+            {
+                "loc": ["body", "end_date"],
+                "msg": "Field required",
+                "type": "missing",
+                "input": {"start_date": value},
+            },
+        ]
+    }
+
+
+def test_query_export_preserves_success_and_http_errors(query_client):
+    date = "2026-01-01"
+    response = query_client.post("/query/export", json={"start_date": date, "end_date": date})
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/csv; charset=utf-8"
+    assert response.headers["content-disposition"] == (
+        'attachment; filename="tokenpak-export-2026-01-01-to-2026-01-01.csv"'
+    )
+    assert response.text.splitlines() == [
+        "id,timestamp,agent,model,provider,tokens,cost,session_id",
+        "synthetic-entry,,,,,,,",
+    ]
+
+    response = query_client.post(
+        "/query/export", json={"start_date": "2026-01-02", "end_date": "2026-01-02"}
+    )
+    assert response.status_code == 404
+    assert response.json() == {"detail": "No entries found for date range"}
+
+    response = query_client.post("/query/export", json={"start_date": "invalid", "end_date": date})
+    assert response.status_code == 400
+    assert response.json()["detail"].startswith("Invalid date format:")
+
+    response = query_client.get(
+        "/query/entries", params={"start_date": date, "end_date": date, "limit": 0}
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["query", "limit"]
+    assert response.json()["detail"][0]["input"] == "0"
+
+
 # ---------------------------------------------------------------------------
 # Test data constants
 # ---------------------------------------------------------------------------

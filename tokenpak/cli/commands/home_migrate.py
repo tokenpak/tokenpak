@@ -41,6 +41,7 @@ import stat
 import sys
 import tempfile
 import time
+from codecs import BOM_UTF8
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -580,14 +581,20 @@ def _keep_beside(
     return Item(rel, CONFLICT, detail, side=side.name)
 
 
+def _jsonl_record_key(line: str) -> str:
+    # Keep whitespace-only lines distinct from empty lines and from one another.
+    return line.rstrip(" \t") or line
+
+
 def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     """Append legacy lines the canonical file lacks (append-only record files)."""
-    have = set(dest.read_text(encoding="utf-8", errors="replace").splitlines())
-    new = [
-        line
-        for line in src.read_text(encoding="utf-8", errors="replace").splitlines()
-        if line and line not in have
-    ]
+    # read_text normalizes CRLF and CR to LF. Other Unicode separators can be
+    # part of the record itself. Ignore a file-leading BOM and compare without
+    # trailing JSON whitespace, retaining the original text for new records.
+    canonical = dest.read_text(encoding="utf-8-sig", errors="replace").split("\n")
+    legacy = src.read_text(encoding="utf-8-sig", errors="replace").split("\n")
+    have = {_jsonl_record_key(line) for line in canonical}
+    new = [line for line in legacy if line and _jsonl_record_key(line) not in have]
     if not new:
         return Item(rel, SKIP_IDENTICAL, "0 new lines")
     if ctx.apply:
@@ -597,7 +604,7 @@ def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
         ending = re.search(rb"\r\n|\r|\n", existing)
         newline = ending.group() if ending else b"\n"
         with open(dest, "ab") as handle:
-            if existing and not existing.endswith((b"\r", b"\n")):
+            if existing not in (b"", BOM_UTF8) and not existing.endswith((b"\r", b"\n")):
                 handle.write(newline)
             handle.write(newline.join(line.encode("utf-8") for line in new) + newline)
     return Item(rel, MERGE, f"{len(new)} new {_plural(len(new), 'line')}", len(new))
@@ -1353,10 +1360,11 @@ def _write_receipt(
     """
     from tokenpak import __version__, _paths
 
-    now = time.time()
+    now_ns = time.time_ns()
     body = {
-        "migrated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-        "epoch": now,
+        "migrated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ns // 10**9)),
+        # Decimal seconds as text preserve every nanosecond through JSON readers.
+        "epoch": f"{now_ns}e-9",
         "source": str(legacy),
         "target": str(canonical),
         "summary": counts,

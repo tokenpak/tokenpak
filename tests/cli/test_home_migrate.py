@@ -11,6 +11,8 @@ import sqlite3
 import stat
 import sys
 import time
+from codecs import BOM_UTF8
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -343,6 +345,124 @@ def test_jsonl_merge_preserves_line_endings(homes, original, separator, newline)
     assert source.read_bytes() == legacy_bytes
 
 
+@pytest.mark.parametrize(
+    ("original", "legacy_text", "appended"),
+    [
+        pytest.param(
+            '{"s":"a\u2028z"}\n',
+            '{"s":"a\u2028z"}\n{"s":"a\u2028y"}\n',
+            '{"s":"a\u2028y"}\n',
+            id="unicode-line-separator",
+        ),
+        pytest.param(
+            '{"s":"a\u0085z"}\n',
+            '{"s":"a\u0085z"}\n{"s":"a\u0085y"}\n',
+            '{"s":"a\u0085y"}\n',
+            id="unicode-next-line",
+        ),
+        pytest.param('\ufeff{"i":1}\n', '{"i":1}\n{"i":2}\n', '{"i":2}\n', id="canonical-bom"),
+        pytest.param(
+            '{"i":1}\n', '\ufeff{"i":1}\n{"i":2}\n', '{"i":2}\n', id="legacy-bom-duplicate"
+        ),
+        pytest.param(
+            '{"i":1}\n', '\ufeff{"s":"\ufeff"}\n', '{"s":"\ufeff"}\n', id="legacy-bom-new"
+        ),
+        pytest.param(
+            '{"i":1} \t\r\n', '{"i":1}\n{"i":2}\n', '{"i":2}\r\n', id="canonical-trailing-space"
+        ),
+        pytest.param(
+            '{"i":1}\n', '{"i":1} \t\n{"i":2} \t\n', '{"i":2} \t\n', id="legacy-trailing-space"
+        ),
+        pytest.param('{"i":1}\n', '\ufeff{"i":1}\t\n', "", id="duplicate-only"),
+        pytest.param(
+            '{"i":1}\n',
+            ' {"i":1}\n{"i": 1}\n{"i": 1}\n',
+            ' {"i":1}\n{"i": 1}\n{"i": 1}\n',
+            id="other-whitespace-and-legacy-multiplicity",
+        ),
+    ],
+)
+def test_jsonl_merge_preserves_physical_records(homes, original, legacy_text, appended):
+    legacy, canonical = homes
+    canonical.mkdir()
+    target = canonical / "requests.jsonl"
+    source = legacy / target.name
+    original_bytes = original.encode("utf-8")
+    legacy_bytes = legacy_text.encode("utf-8")
+    target.write_bytes(original_bytes)
+    source.write_bytes(legacy_bytes)
+
+    assert run() == 0
+    assert target.read_bytes() == original_bytes
+    assert not (canonical / "backups").exists()
+
+    expected_text = original + appended
+    expected = expected_text.encode("utf-8")
+    for _ in range(2):
+        assert run(apply=True) == 0
+        actual = target.read_bytes()
+        assert actual.startswith(original_bytes)
+        assert source.read_bytes() == legacy_bytes
+        backups = list(canonical.glob("backups/home-migrate-*/requests.jsonl"))
+        assert [backup.read_bytes() for backup in backups] == ([original_bytes] if appended else [])
+        records = [json.loads(line) for line in actual.decode("utf-8-sig").split("\n") if line]
+        assert records == [
+            json.loads(line) for line in expected_text.removeprefix("\ufeff").split("\n") if line
+        ]
+        assert actual == expected
+
+
+@pytest.mark.parametrize(
+    ("original", "separator"),
+    [
+        pytest.param(b"", b"", id="empty"),
+        pytest.param(BOM_UTF8, b"", id="bom-only"),
+        pytest.param(b'{"i":0}', b"\n", id="unterminated"),
+        pytest.param(BOM_UTF8 + b'{"i":0}', b"\n", id="bom-and-unterminated"),
+    ],
+)
+@pytest.mark.parametrize(
+    "legacy_prefix", [pytest.param(b"", id="plain-legacy"), pytest.param(BOM_UTF8, id="bom-legacy")]
+)
+def test_jsonl_merge_preserves_bom_prefix(homes, original, separator, legacy_prefix):
+    legacy, canonical = homes
+    canonical.mkdir()
+    target = canonical / "requests.jsonl"
+    source = legacy / target.name
+    record = b'{"i":1}\n'
+    target.write_bytes(original)
+    source.write_bytes(legacy_prefix + record)
+
+    assert run() == 0
+    assert target.read_bytes() == original
+    assert not (canonical / "backups").exists()
+
+    for _ in range(2):
+        assert run(apply=True) == 0
+        actual = target.read_bytes()
+        backups = list(canonical.glob("backups/home-migrate-*/requests.jsonl"))
+        assert [backup.read_bytes() for backup in backups] == [original]
+        assert source.read_bytes() == legacy_prefix + record
+        *lines, terminator = actual.decode("utf-8-sig").split("\n")
+        assert terminator == ""
+        expected_rows = [{"i": 0}, {"i": 1}] if separator else [{"i": 1}]
+        assert [json.loads(line) for line in lines] == expected_rows
+        assert actual == original + separator + record
+
+
+def test_jsonl_merge_preserves_opaque_lines(homes):
+    legacy, canonical = homes
+    canonical.mkdir()
+    target = canonical / "requests.jsonl"
+    target.write_bytes(b'{"i":1}\n\n')
+    (legacy / target.name).write_bytes(b'{"i":1}\n \n\t\ninvalid\xff\n')
+
+    assert run(apply=True) == 0
+    assert target.read_bytes() == b'{"i":1}\n\n \n\t\ninvalid\xef\xbf\xbd\n'
+    assert run(apply=True) == 0
+    assert target.read_bytes() == b'{"i":1}\n\n \n\t\ninvalid\xef\xbf\xbd\n'
+
+
 def test_wal_db_with_uncheckpointed_rows_is_merged(homes):
     legacy, canonical = homes
     path = legacy / "companion" / "journal.db"
@@ -589,6 +709,31 @@ def test_doctor_split_then_migrated_info_then_newer_legacy_warning(homes, capsys
     row = _boundary(capsys)
     assert row["status"] == "warn" and "after migration" in row["message"]
     assert "tokenpak home migrate" in row.get("detail", "")
+
+
+@pytest.mark.parametrize(("later_ns", "expected"), [(0, "pass"), (100, "warn")])
+def test_doctor_compares_new_receipt_to_same_and_later_filesystem_ticks(
+    homes, capsys, monkeypatch, later_ns, expected
+):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    tick = 1_700_000_000_000_000_100
+    monkeypatch.setattr(home_migrate.time, "time", lambda: tick / 1_000_000_000)
+    monkeypatch.setattr(home_migrate.time, "time_ns", lambda: tick)
+    assert run(apply=True) == 0
+
+    config = legacy / "config.yaml"
+    config.write_text("a: 1\nb: 2\n", encoding="utf-8")
+    mtime_ns = tick + later_ns
+    os.utime(config, ns=(mtime_ns, mtime_ns))
+    assert config.stat().st_mtime_ns == mtime_ns
+    row = _boundary_row(capsys)
+    assert row["status"] == expected, row
+    assert (_doctor_row(capsys, "home_config") is not None) == (expected == "warn")
+    receipt = _paths.read_migration_receipt(preserve_decimal_text=True)
+    assert Decimal(receipt["epoch"]) == Decimal("1700000000.000000100")
 
 
 def _config_fixture(legacy, canonical, legacy_text, canonical_text):

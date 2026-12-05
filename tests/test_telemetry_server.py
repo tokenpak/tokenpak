@@ -19,6 +19,7 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +30,8 @@ pytest.importorskip(
     reason="fastapi not installed (optional dep — install via tokenpak[serve] or [telemetry])",
 )
 
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from tokenpak.companion.capsules import CapsuleBuilder
@@ -208,6 +211,43 @@ class TestIngestEndpoint:
             headers={"Content-Type": "application/json"},
         )
         assert r.status_code == 422
+
+    @pytest.mark.parametrize(
+        ("body", "location"),
+        [
+            (b'{"events":NaN}', ["body", "events"]),
+            (b'{"events":Infinity}', ["body", "events"]),
+            (b'{"events":-Infinity}', ["body", "events"]),
+            (b'{"events":[1e999]}', ["body", "events", 0]),
+            (rb'{"events":"\ud800"}', ["body", "events"]),
+            (rb'{"events":{"\udfff":0}}', ["body", "events"]),
+            (rb'{"events":[{"usage":[NaN,"\ud800"]}]}', ["body", "events", 0, "usage"]),
+        ],
+    )
+    def test_ingest_renders_validation_error_without_unrenderable_input(self, body, location):
+        response = _make_client().post(
+            "/v1/telemetry/ingest", content=body, headers={"Content-Type": "application/json"}
+        )
+        assert response.status_code == 422, response.text
+        (error,) = response.json()["detail"]
+        assert error["loc"] == location
+        assert error["type"]
+        assert error["msg"]
+        assert "input" not in error
+
+    def test_ingest_preserves_renderable_validation_error(self):
+        response = _make_client().post("/v1/telemetry/ingest", json={"events": {}})
+        assert response.status_code == 422
+        assert response.json() == {
+            "detail": [
+                {
+                    "type": "list_type",
+                    "loc": ["body", "events"],
+                    "msg": "Input should be a valid list",
+                    "input": {},
+                }
+            ]
+        }
 
     def test_ingest_minimal_event(self):
         """Events can be minimal — all fields optional except structure."""
@@ -583,6 +623,115 @@ class TestAlertSettings:
 # ---------------------------------------------------------------------------
 # /v1/capsule
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(params=["factory", "serve"])
+def capsule_client(request, monkeypatch):
+    if request.param == "factory":
+        return _make_client()
+
+    import uvicorn
+
+    from tokenpak import _cli_core
+    from tokenpak.telemetry import server
+
+    clients = []
+
+    def capture_app(app, **kwargs):
+        assert "post" in app.openapi()["paths"].get("/ingest", {})
+        clients.append(TestClient(app, raise_server_exceptions=False))
+
+    monkeypatch.setattr(
+        server, "create_app", lambda: create_app(db_path=":memory:", storage=_make_storage())
+    )
+    monkeypatch.setattr(uvicorn, "run", capture_app)
+    _cli_core.cmd_serve(SimpleNamespace(telemetry=True, port=8766))
+    return clients[0]
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"ctx": {"nested": [float("nan")]}},
+        {"ctx": {"nested": [float("inf")]}},
+        {"ctx": {"nested": [float("-inf")]}},
+        {"loc": ("body", "\ud800")},
+        {"msg": "\ud800"},
+        {"type": "\ud800"},
+        {"ctx": {"unsupported": object()}},
+        {"ctx": {("tuple",): "key"}},
+        None,
+    ],
+    ids=["nan", "inf", "negative-inf", "location", "message", "type", "object", "key", "cycle"],
+)
+def test_capsule_returns_422_when_validation_metadata_cannot_render(
+    capsule_client, monkeypatch, metadata
+):
+    if metadata is None:
+        cycle = []
+        cycle.append(cycle)
+        metadata = {"ctx": {"cycle": cycle}}
+
+    def reject_body(*args, **kwargs):
+        error = {
+            "type": "value_error",
+            "loc": ("body", "budget_tokens"),
+            "msg": "Synthetic validation error",
+            "input": 100,
+        }
+        raise RequestValidationError([error | metadata])
+
+    route = next(
+        route
+        for route in capsule_client.app.routes
+        if isinstance(route, APIRoute) and route.path == "/v1/capsule"
+    )
+    monkeypatch.setattr(route.dependant.body_params[0], "validate", reject_body)
+
+    response = capsule_client.post("/v1/capsule", json={"budget_tokens": 100})
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {
+        "detail": [{"loc": ["body"], "type": "value_error", "msg": "Invalid request body"}]
+    }
+
+
+def test_capsule_serving_app_preserves_normal_responses(capsule_client):
+    response = capsule_client.post("/v1/capsule", json={})
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": [
+            {
+                "loc": ["body", "budget_tokens"],
+                "type": "missing",
+                "msg": "Field required",
+                "input": {},
+            }
+        ]
+    }
+
+    response = capsule_client.post("/v1/capsule", json={"budget_tokens": 100})
+    assert response.status_code == 200
+    assert response.json()["capsule"]["headroom_tokens"] == 100
+
+
+def test_capsule_fallback_does_not_handle_ingest_metadata_errors(capsule_client, monkeypatch):
+    def reject_body(*args, **kwargs):
+        raise RequestValidationError(
+            [{"type": "value_error", "loc": ("body", "events"), "msg": "\ud800"}]
+        )
+
+    path = "/v1/telemetry/ingest"
+    route = next(
+        route
+        for route in capsule_client.app.routes
+        if isinstance(route, APIRoute) and route.path == path
+    )
+    monkeypatch.setattr(route.dependant.body_params[0], "validate", reject_body)
+
+    response = capsule_client.post(path, json={"events": [{}]})
+    assert response.status_code == 500
+    assert response.text == "Internal Server Error"
 
 
 class TestCapsuleEndpoint:
