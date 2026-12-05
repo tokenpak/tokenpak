@@ -26,8 +26,13 @@ jobs:
             echo "::error::Inventory directory $inventory is missing."
             exit 1
           fi
+          if [[ ! -d .github/workflows ]]; then
+            echo "::error::Workflow directory .github/workflows is missing."
+            exit 1
+          fi
+          workflows=(.github/workflows/*.{yml,yaml})
           fail=0
-          for workflow in .github/workflows/*.{yml,yaml}; do
+          for workflow in "${workflows[@]}"; do
             entry="$inventory/${workflow##*/}.sha256"
             if [[ ! -f "$entry" || -L "$entry" ]]; then
               echo "::error::Missing inventory entry $entry for $workflow — add it and state the gate delta in the PR body."
@@ -61,6 +66,10 @@ jobs:
             echo "::error::Unexpected inventory file $entry."
             fail=1
           done
+          if (( ${#workflows[@]} == 0 )); then
+            echo "::error::No .yml or .yaml workflows found in .github/workflows."
+            exit 1
+          fi
           if [[ $fail -ne 0 ]]; then
             echo "::error::Gate-inventory change-control failed. Same-PR entry update and PR-body delta statement required."
             exit 1
