@@ -660,7 +660,12 @@ jobs:
           set -euo pipefail
           shopt -s nullglob dotglob
           inventory=.github/gate-inventory
-          for workflow in .github/workflows/*.{yml,yaml}; do
+          if [[ ! -d .github/workflows ]]; then
+            echo "::error::Workflow directory .github/workflows is missing."
+            exit 1
+          fi
+          workflows=(.github/workflows/*.{yml,yaml})
+          for workflow in "${workflows[@]}"; do
             entry="$inventory/${workflow##*/}.sha256"
             if [[ ! -f "$entry" || -L "$entry" ]]; then
               echo "::error::Missing inventory entry $entry for $workflow."
@@ -679,6 +684,10 @@ jobs:
               exit 1
             fi
           done
+          if (( ${#workflows[@]} == 0 )); then
+            echo "::error::No .yml or .yaml workflows found in .github/workflows."
+            exit 1
+          fi
       - name: Run workflow and release guard tests
         run: |
           python -m pytest tests/release_gate/ tests/release_check/ tests/ci/ \

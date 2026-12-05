@@ -3,20 +3,11 @@
 # This EXTENDS the default gitleaks ruleset (useDefault = true) — it does NOT
 # replace or weaken it. Every built-in secret rule stays active everywhere.
 #
-# The only customization is a single, narrowly-scoped allowlist for the CI
-# workflow inventory entries. Each `.github/gate-inventory/*.sha256` file stores
-# a workflow digest in sha256sum output form. The allowlist avoids treating these
-# digests as credentials. The Gate inventory check verifies each entry against
-# the corresponding workflow, and the inventory README is scanned normally.
-
 [extend]
 useDefault = true
 
 [allowlist]
-description = "CI workflow inventory entries contain verified SHA-256 workflow digests."
-paths = [
-  '''(^|/)\.github/gate-inventory/[^/]+\.sha256$''',
-]
+description = "Public digest for a locked wheel."
 regexes = [
   # Public sha256 digest for a locked wheel. Its hexadecimal prefix happens
   # to match the Square-token heuristic; allow only this exact digest.
