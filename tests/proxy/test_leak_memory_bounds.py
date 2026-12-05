@@ -933,11 +933,47 @@ def test_value_that_json_escapes_would_change_is_reported_and_siblings_are_writt
         ("s", "image_mode_changed", "no_images", "has_images")
     ]
     assert _cache_invalidator_warnings(caplog) == [
-        "cache_invalidator_events: system_changed after_value holds a lone surrogate that JSON "
-        "escapes cannot keep apart; event not written",
-        "cache_invalidator_events: tool_choice_changed after_value holds a lone surrogate that JSON "
-        "escapes cannot keep apart; event not written",
+        f"cache_invalidator_events: {kind} after_value holds a lone surrogate and would not read "
+        "back the same with JSON escapes; event not written"
+        for kind in ("system_changed", "tool_choice_changed")
     ]
+
+
+def test_value_too_deep_to_read_back_is_reported_and_siblings_are_written(tmp_path, caplog) -> None:
+    from tokenpak.proxy.cache_invalidator import CacheInvalidatorEvent
+
+    caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
+    deep = "[" * 100_000 + json.dumps(LONE_SURROGATE, ensure_ascii=False) + "]" * 100_000
+    events = [
+        CacheInvalidatorEvent("system_changed", '"a"', deep),
+        CacheInvalidatorEvent("image_mode_changed", "no_images", "has_images"),
+    ]
+    assert _write_and_read(tmp_path, "s", events) == [
+        ("s", "image_mode_changed", "no_images", "has_images")
+    ]
+    assert _cache_invalidator_warnings(caplog) == [
+        "cache_invalidator_events: system_changed after_value holds a lone surrogate and would not "
+        "read back the same with JSON escapes; event not written"
+    ]
+
+
+def test_values_that_are_not_text_are_written_as_before(tmp_path, caplog) -> None:
+    """SQLite binds None, bytes and numbers as it did; no caller passes them, nothing is reported."""
+    from tokenpak.proxy.cache_invalidator import CacheInvalidatorEvent
+
+    caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
+    events = [
+        CacheInvalidatorEvent("system_changed", None, b"x"),  # type: ignore[arg-type]
+        CacheInvalidatorEvent("thinking_mode_changed", 5, 1.5),  # type: ignore[arg-type]
+        CacheInvalidatorEvent("image_mode_changed", "no_images", "has_images"),
+    ]
+    assert _write_and_read(tmp_path, "s", events) == [
+        ("s", "system_changed", None, b"x"),
+        # The columns have TEXT affinity, so SQLite stores numbers as text.
+        ("s", "thinking_mode_changed", "5", "1.5"),
+        ("s", "image_mode_changed", "no_images", "has_images"),
+    ]
+    assert _cache_invalidator_warnings(caplog) == []
 
 
 def test_ordinary_values_and_a_missing_session_id_are_written_as_before(tmp_path, caplog) -> None:

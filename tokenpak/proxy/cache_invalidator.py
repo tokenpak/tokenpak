@@ -370,10 +370,12 @@ def _detect_cache_invalidators(
 
 # A UTF-16 surrogate on its own: text that UTF-8, and so SQLite, cannot encode.
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+# Returned by _storable_event_value for a value that cannot be kept.
+_NOT_STORABLE = object()
 
 
-def _storable_event_value(event_type: str, column: str, value: str) -> Optional[str]:
-    """Return an event value as SQLite can store it, or None if it cannot be kept.
+def _storable_event_value(event_type: str, column: str, value: Any) -> Any:
+    """Return an event value as SQLite can store it, or ``_NOT_STORABLE``.
 
     The compared values are JSON text (``json.dumps`` with ``sort_keys`` and
     ``ensure_ascii=False``). A request can carry a lone surrogate through a
@@ -384,9 +386,10 @@ def _storable_event_value(event_type: str, column: str, value: str) -> Optional[
     value that spells the escape literally is stored differently. A value
     that would not read back the same (two surrogates that the escapes would
     join into one character, or text that is not JSON) is reported and not
-    stored. Any other value is stored unchanged.
+    stored. Any other value, also one that is not a str (SQLite binds it as
+    before), is stored unchanged.
     """
-    if not _LONE_SURROGATE.search(value):
+    if not isinstance(value, str) or not _LONE_SURROGATE.search(value):
         return value
     stored = _LONE_SURROGATE.sub(lambda match: f"\\u{ord(match.group()):04x}", value)
     try:
@@ -402,12 +405,12 @@ def _storable_event_value(event_type: str, column: str, value: str) -> Optional[
         )
         return stored
     logger.warning(
-        "cache_invalidator_events: %s %s holds a lone surrogate that JSON escapes "
-        "cannot keep apart; event not written",
+        "cache_invalidator_events: %s %s holds a lone surrogate and would not read "
+        "back the same with JSON escapes; event not written",
         event_type,
         column,
     )
-    return None
+    return _NOT_STORABLE
 
 
 def _write_cache_invalidator_events(
@@ -434,15 +437,15 @@ def _write_cache_invalidator_events(
             len(events),
         )
         return
-    rows = []
-    for event in events:
-        before = _storable_event_value(event.event_type, "before_value", event.before_value)
-        after = _storable_event_value(event.event_type, "after_value", event.after_value)
-        if before is not None and after is not None:
-            rows.append((request_id, session_id, event.event_type, before, after))
-    if not rows:
-        return
     try:
+        rows = []
+        for event in events:
+            before = _storable_event_value(event.event_type, "before_value", event.before_value)
+            after = _storable_event_value(event.event_type, "after_value", event.after_value)
+            if before is not _NOT_STORABLE and after is not _NOT_STORABLE:
+                rows.append((request_id, session_id, event.event_type, before, after))
+        if not rows:
+            return
         with closing(sqlite3.connect(str(db_path))) as conn:
             conn.executemany(
                 "INSERT INTO cache_invalidator_events "
