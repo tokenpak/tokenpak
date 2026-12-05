@@ -4,8 +4,29 @@
 import json
 import socket
 import sys
+from pathlib import Path as _Path
 
 from tokenpak import _paths
+
+
+def _vault_index_block_count(index_path: _Path) -> int | None:
+    """Return the block count, or None when the index is absent."""
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, RecursionError) as exc:
+        raise ValueError("Unreadable vault index") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError("Vault index must be an object")
+    blocks = data.get("blocks", {})
+    if not isinstance(blocks, (dict, list)):
+        raise ValueError("Vault blocks must be an object or list")
+    records = blocks.values() if isinstance(blocks, dict) else blocks
+    if not all(isinstance(record, dict) for record in records):
+        raise ValueError("Vault block records must be objects")
+    return len(blocks)
 
 
 class Colors:
@@ -65,27 +86,21 @@ def cmd_doctor(args):
 
     # Check 3: Vault index
     index_path = _paths.write_home() / "index.json"
-    if index_path.exists():
-        try:
-            with open(index_path) as f:
-                data = json.load(f)
-                block_count = len(data.get("blocks", []))
-            if block_count > 0:
-                print(Colors.ok(f"Vault index         {index_path} — {block_count} blocks"))
-                results["pass"] += 1
-            else:
-                print(
-                    Colors.warn(
-                        f"Vault index         {index_path} — 0 blocks (run: tokenpak index)"
-                    )
-                )
-                results["warn"] += 1
-        except json.JSONDecodeError:
-            print(Colors.fail(f"Vault index         {index_path} — invalid JSON"))
-            results["fail"] += 1
+    try:
+        block_count = _vault_index_block_count(index_path)
+    except ValueError:
+        print(Colors.fail(f"Vault index         {index_path} — invalid JSON"))
+        results["fail"] += 1
     else:
-        print(Colors.warn(f"Vault index         {index_path} — not found"))
-        results["warn"] += 1
+        if block_count is None:
+            print(Colors.warn(f"Vault index         {index_path} — not found"))
+            results["warn"] += 1
+        elif block_count:
+            print(Colors.ok(f"Vault index         {index_path} — {block_count} blocks"))
+            results["pass"] += 1
+        else:
+            print(Colors.warn(f"Vault index         {index_path} — 0 blocks (run: tokenpak index)"))
+            results["warn"] += 1
 
     # Check 4: Proxy port
     import os as _os
