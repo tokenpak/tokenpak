@@ -223,7 +223,10 @@ class ProxyWatchdog:
             )
             if result.returncode == 0:
                 data = json.loads(result.stdout)
-                return data.get("status") in ("ok", "degraded")
+                # curl (without --fail) also returns the body of HTTP 503.
+                # Descriptor pressure means unhealthy, not a missing process;
+                # restarting here would kill a live proxy and its requests.
+                return data.get("status") in ("ok", "degraded", "unhealthy")
         except (subprocess.TimeoutExpired, json.JSONDecodeError, Exception):
             pass
         return False

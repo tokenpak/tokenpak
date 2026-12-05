@@ -406,6 +406,7 @@ def _proxy_base_url() -> str:
 
 def _proxy_get(path: str, port: Optional[int] = None) -> JsonObject | None:
     """Fetch JSON from running proxy. Returns None if unreachable."""
+    import urllib.error
     import urllib.request as _urlreq
 
     port = port or int(os.environ.get("TOKENPAK_PORT", "8766"))
@@ -413,6 +414,13 @@ def _proxy_get(path: str, port: Optional[int] = None) -> JsonObject | None:
         resp = _urlreq.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2)
         payload = json.loads(resp.read())
         return cast(JsonObject, payload) if isinstance(payload, dict) else None
+    except urllib.error.HTTPError as error:
+        if error.code == 503 and path == "/health":
+            from tokenpak.core.runtime.lifecycle import _unhealthy_payload
+
+            return _unhealthy_payload(error)
+        error.close()
+        return None
     except Exception:
         return None
 
