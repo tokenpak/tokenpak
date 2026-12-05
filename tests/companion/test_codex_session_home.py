@@ -1824,6 +1824,36 @@ def test_malformed_quarantine_reason_is_preserved_as_invalid_receipt(
     assert any("invalid retention receipt" in error for error in result.errors)
 
 
+def test_deeply_nested_quarantine_receipt_is_preserved_as_invalid(
+    homes: tuple[Path, Path],
+) -> None:
+    _source, tokenpak_home = homes
+    opened = sh._open_managed_sessions_root(tokenpak_home, create=True)
+    assert opened is not None
+    root, root_fd = opened
+    os.close(root_fd)
+    quarantine = root / f"{sh._RETENTION_QUARANTINE_PREFIX}{uuid.uuid4().hex}"
+    quarantine.mkdir(mode=0o700)
+    marker = quarantine / "keep.txt"
+    marker.write_text("preserve", encoding="utf-8")
+
+    # Newer CPython decoders can exceed sys.getrecursionlimit() before raising.
+    depth = 100_000
+    line = b'{"extra":' + b"[" * depth + b"0" + b"]" * depth + b"}"
+    with pytest.raises(RecursionError):
+        json.loads(line)
+    receipt = root / sh._RETENTION_RECEIPT_NAME
+    receipt.write_bytes(line + b"\n")
+    receipt.chmod(0o600)
+
+    result = sh.cleanup_isolated_homes(tokenpak_home, remove_all_orphans=True)
+
+    assert result.removed == ()
+    assert marker.read_text(encoding="utf-8") == "preserve"
+    assert receipt.read_bytes() == line + b"\n"
+    assert result.errors[0] == "invalid retention receipt at line 1"
+
+
 def test_incomplete_retention_inventory_preserves_all_ordinary_homes(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:

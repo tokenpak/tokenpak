@@ -1640,7 +1640,7 @@ def _read_retention_receipts(root_fd: int) -> tuple[dict[str, object], ...]:
             continue
         try:
             record = json.loads(line)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise HomeInUseError(f"invalid retention receipt at line {line_number}") from exc
         if not isinstance(record, dict):
             raise HomeInUseError(f"invalid retention receipt at line {line_number}")
