@@ -215,7 +215,8 @@ def _replace(workflow, path, replacement):
     return workflow
 
 
-def test_every_field_rejects_malformed_shapes():
+@pytest.mark.parametrize("path", [path for path, _ in _nodes(_load(WORKFLOW))])
+def test_every_field_rejects_malformed_shapes(path):
     original = _load(WORKFLOW)
     invalid = [
         None,
@@ -235,11 +236,10 @@ def test_every_field_rejects_malformed_shapes():
         10**400,
         object(),
     ]
-    for path, _ in _nodes(original):
-        for value in invalid:
-            candidate = _replace(copy.deepcopy(original), path, value)
-            with pytest.raises(AssertionError):
-                _assert_workflow(candidate)
+    for value in invalid:
+        candidate = _replace(copy.deepcopy(original), path, value)
+        with pytest.raises(AssertionError):
+            _assert_workflow(candidate)
 
 
 def test_every_field_is_required_and_unknown_keys_are_rejected():
