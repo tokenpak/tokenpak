@@ -136,7 +136,7 @@ def main() -> int:
         def answered() -> bool:
             with urlopen(url + "/health", timeout=timeout) as response:
                 data = json.load(response)
-            return data.get("status") == "ok" and bool(data.get("version"))
+            return _endpoint.health_is_live(data)
 
         def healthy() -> bool:
             # Bounded in wall-clock time, not only per network operation.
