@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import hashlib
+import io
 import json
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -296,14 +299,16 @@ def test_dry_run_and_doctor_report_migration_idle_check(homes, monkeypatch, caps
     monkeypatch.setattr(
         update_apply, "busy_reason", lambda: "recent request" if "active" in probe else None
     )
-    check_unlocked = home_migrate._check_unlocked
+    check_no_writer = home_migrate._check_no_writer
 
     def check(path):
         if path == database and "denied" in probe:
             raise PermissionError("write lock probe denied")
-        check_unlocked(path)
+        check_no_writer(path)
 
-    monkeypatch.setattr(home_migrate, "_check_unlocked", check)
+    # The dry run and Doctor read locks without opening a database.
+    monkeypatch.setattr(home_migrate, "_check_no_writer", check)
+    monkeypatch.setattr(home_migrate, "_check_unlocked", None)
     before = tree_hash(legacy.parent)
     assert run(as_json=True) == 0
     report = json.loads(capsys.readouterr().out)
@@ -1496,7 +1501,7 @@ def real_linux_idle_check(homes, monkeypatch):
     from tokenpak.cli.commands import update_apply
 
     monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
-    monkeypatch.setattr(update_apply, "sample", lambda: {"up": False})
+    monkeypatch.setattr(update_apply, "sample", lambda port=None: {"up": False})
     return homes
 
 
@@ -2478,3 +2483,793 @@ def test_config_merge_follows_the_canonical_config_name(homes, monkeypatch, caps
     assert run(apply=True) == 0
     assert yaml.safe_load((canonical / "fleet.yaml").read_text()) == {"who": "me", "extra": 1}
     assert not (canonical / "fleet.yaml.legacy").exists()
+
+
+# --------------------------------------------------------------------------
+# Dry run and Doctor: activity is read from locks and changes no file
+# --------------------------------------------------------------------------
+
+# Statements a second process runs and then holds; writers hold a write lock.
+_HOLDS = {
+    "none": None,
+    "reader": "BEGIN; SELECT count(*) FROM t",
+    "immediate": "BEGIN IMMEDIATE",
+    "exclusive": "BEGIN EXCLUSIVE",
+    "exclusive-mode": "PRAGMA locking_mode=EXCLUSIVE; BEGIN; INSERT INTO t VALUES ('x'); COMMIT",
+}
+_WRITERS = {"immediate", "exclusive", "exclusive-mode"}
+
+_HOLDER = """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+for statement in sys.argv[2].split("; "):
+    conn.execute(statement).fetchall()
+print("held", flush=True)
+sys.stdin.read()
+"""
+
+# A WAL writer that dies without closing: its -wal keeps committed frames and
+# its -shm stays, so a connection that closes last would checkpoint and delete them.
+_DEAD_WAL_WRITER = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("PRAGMA wal_autocheckpoint=0")
+conn.execute("CREATE TABLE t (a TEXT)")
+for i in range(50):
+    conn.execute("INSERT INTO t VALUES (?)", (str(i) * 50,))
+os._exit(0)
+"""
+
+
+@contextlib.contextmanager
+def _held(db: Path, holds: str | None):
+    """Another process holds *holds* on *db* until the block ends."""
+    if holds is None:
+        yield
+        return
+    child = subprocess.Popen(
+        [sys.executable, "-c", _HOLDER, os.fsencode(db), holds],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "held"
+        yield
+    finally:
+        child.communicate(timeout=10)
+        assert child.returncode == 0
+
+
+def _dead_wal_writer(db: Path) -> None:
+    db.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([sys.executable, "-c", _DEAD_WAL_WRITER, os.fsencode(db)], check=True)
+    assert Path(f"{db}-wal").stat().st_size > 0 and Path(f"{db}-shm").exists()
+
+
+def _closed_wal_db(db: Path) -> None:
+    """A WAL database whose last connection closed: no -wal and no -shm on disk."""
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        conn.execute("CREATE TABLE t (a TEXT)")
+        conn.commit()
+    assert not Path(f"{db}-wal").exists() and not Path(f"{db}-shm").exists()
+
+
+def _sqlite_files(*databases: Path) -> dict[str, tuple[int, str] | None]:
+    """Presence, size and digest of each database and its -wal, -shm and -journal."""
+    files = {}
+    for db in databases:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = Path(f"{db}{suffix}")
+            if path.exists():
+                data = path.read_bytes()
+                files[str(path)] = (len(data), hashlib.sha256(data).hexdigest())
+            else:
+                files[str(path)] = None
+    return files
+
+
+@pytest.mark.parametrize("holds", list(_HOLDS))
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_dry_run_and_doctor_read_real_write_locks_and_change_no_database(
+    real_linux_idle_check, monkeypatch, capsys, journal, holds
+):
+    from tokenpak.cli.commands.doctor import run_doctor
+
+    legacy, canonical = real_linux_idle_check
+    _split_fixture(legacy, canonical)
+    # Only the lock reading is under test: another process has these files open.
+    monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
+    held = canonical / "companion" / "journal.db"
+    if journal == "wal":
+        _dead_wal_writer(held)
+    else:
+        make_db(held, "CREATE TABLE t (a TEXT)")
+    quiet = canonical / "usage.db"
+    _closed_wal_db(quiet)
+    busy = holds in _WRITERS
+    message = "companion/journal.db is locked by another connection"
+    with _held(held, _HOLDS[holds]):
+        before = _sqlite_files(held, quiet)
+        assert run(as_json=True) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["outcome"] == "planned"
+        assert report["busy"] == ([message] if busy else [])
+        assert "idle_check_error" not in report, report.get("idle_check_error")
+        assert _sqlite_files(held, quiet) == before
+        assert run() == 0
+        assert (message in capsys.readouterr().out) == busy
+        assert _sqlite_files(held, quiet) == before
+        row = _doctor_row(capsys, "home_migration_idle")
+        assert _sqlite_files(held, quiet) == before
+        run_doctor()
+        output = capsys.readouterr().out
+        assert _sqlite_files(held, quiet) == before
+        if busy:
+            assert row["status"] == "warn"
+            assert row["message"] == f"Home migration: TokenPak is in use: {message}"
+            assert message in output
+            # The probe released only its own test lock: the writer still holds its lock.
+            with pytest.raises(home_migrate._Busy):
+                home_migrate._check_unlocked(held)
+        else:
+            assert row is None and "home_migration_idle" not in output
+            assert "TokenPak is in use" not in output
+
+
+@pytest.mark.parametrize(
+    ("state", "probed"),
+    [
+        ("pending", True),
+        ("incomplete", True),
+        ("complete", False),
+        ("legacy-written-after", True),
+        ("unreadable-epoch", True),
+        ("overridden", False),
+        ("dangling", False),
+    ],
+)
+def test_doctor_checks_migration_activity_only_while_a_migration_is_due(
+    homes, tmp_path, monkeypatch, capsys, state, probed
+):
+    from tokenpak import _paths
+    from tokenpak.cli.commands import update_apply
+    from tokenpak.cli.commands.doctor import run_doctor
+
+    legacy, canonical = homes
+    if state == "dangling":
+        (legacy / "config.yaml").write_text("a: 1\n")
+        _make_symlink(canonical, tmp_path / "missing", target_is_directory=True)
+    elif state == "incomplete":
+        _schema_conflict(legacy, canonical)
+        assert run(apply=True) == EXIT_FAILURE
+        assert _paths.is_migration_incomplete()
+    else:
+        _split_fixture(legacy, canonical)
+        if state in ("complete", "legacy-written-after", "unreadable-epoch"):
+            assert run(apply=True) == 0
+            assert _paths.is_migrated_home()
+    if state == "legacy-written-after":
+        future = os.path.getmtime(canonical / "home-migrated.json") + 100
+        os.utime(legacy / "config.yaml", (future, future))
+        assert _paths.legacy_written_since_migration() == ["config.yaml"]
+    elif state == "unreadable-epoch":
+        receipt = _paths.read_migration_receipt()
+        receipt["epoch"] = "soon"
+        _paths.migration_receipt_path().write_text(json.dumps(receipt))
+        assert _paths.migration_receipt_complete(_paths.read_migration_receipt())
+        assert _paths.legacy_written_since_migration() is None
+    elif state == "overridden":
+        custom = tmp_path / "custom"
+        custom.mkdir()
+        monkeypatch.setenv("TOKENPAK_HOME", str(custom))
+    capsys.readouterr()
+    monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
+    monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
+    results = {}
+    for active in (False, True):
+        reason = "recent request" if active else None
+        monkeypatch.setattr(update_apply, "busy_reason", lambda reason=reason: reason)
+        code = run_doctor(output_json=True)
+        out = capsys.readouterr().out
+        data = json.loads(out[out.index("{") :])
+        rows = [c for c in data["checks"] if c["check"] == "home_migration_idle"]
+        results[active] = code, data["exit_code"], data["summary"], rows
+    assert results[False][3] == []
+    if probed:
+        [row] = results[True][3]
+        assert row["status"] == "warn"
+        assert row["message"] == (
+            "Home migration: TokenPak is in use: the proxy is in use (recent request)"
+        )
+    else:
+        # Ordinary use of a finished migration, a custom home or a dangling
+        # canonical link changes no Doctor row, count or exit code.
+        assert results[True] == results[False]
+
+
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _assert_no_surrogates(value):
+    if isinstance(value, str):
+        assert not _LONE_SURROGATE.search(value), ascii(value)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _assert_no_surrogates(key)
+            _assert_no_surrogates(item)
+    elif isinstance(value, list):
+        for item in value:
+            _assert_no_surrogates(item)
+
+
+def _undecodable(parent: Path, name: bytes) -> Path:
+    """*parent* / *name*, where *name* holds bytes that are not UTF-8."""
+    return Path(os.fsdecode(os.path.join(os.fsencode(parent), name)))
+
+
+@pytest.fixture
+def byte_names():
+    # Other platforms do not keep filename bytes that are not UTF-8.
+    if sys.platform != "linux":
+        pytest.skip("requires Linux filenames that are not UTF-8")
+
+
+def test_undecodable_denied_entry_reads_escaped_in_every_output(
+    real_linux_idle_check, byte_names, capsys
+):
+    from tokenpak import _paths
+    from tokenpak.cli.commands.doctor import run_doctor
+
+    legacy, canonical = real_linux_idle_check
+    (legacy / "config.yaml").write_text("a: 1\n")
+    companion = canonical / "companion"
+    companion.mkdir(parents=True)
+    denied = _undecodable(companion, b"\xff-denied")
+    denied.mkdir()
+    shown = f"{companion}/\\xff-denied"
+    problem = f"{shown}: [Errno 13] Permission denied"
+    denied.chmod(0)
+    try:
+        # pytest's capture encodes strictly as UTF-8, as a UTF-8 terminal may.
+        assert run() == 0
+        output = capsys.readouterr().out
+        assert "idle check could not complete" in output and problem in output
+        assert run(as_json=True) == 0
+        report = json.loads(capsys.readouterr().out)
+        _assert_no_surrogates(report)
+        assert report["outcome"] == "planned" and report["busy"] == []
+        assert report["idle_check_error"].startswith(problem)
+
+        run_doctor()
+        output = capsys.readouterr().out
+        assert f"Home migration idle check could not complete: {problem}" in output
+        row = _doctor_row(capsys, "home_migration_idle")
+        _assert_no_surrogates(row)
+        assert row["status"] == "warn" and problem in row["message"]
+
+        assert run(apply=True) == EXIT_FAILURE
+        output = capsys.readouterr().out
+        assert shown in output and not _LONE_SURROGATE.search(output)
+        receipt = _paths.read_migration_receipt()
+        assert receipt["status"] == "incomplete"
+        assert [entry["path"] for entry in receipt["unresolved"]] == ["."]
+        assert os.fsdecode(b"\xff-denied") in receipt["unresolved"][0]["detail"]
+        # The migration is incomplete, so Doctor checks again and shows the name escaped.
+        run_doctor()
+        output = capsys.readouterr().out
+        assert "migration incomplete" in output and not _LONE_SURROGATE.search(output)
+        assert f"Home migration idle check could not complete: {problem}" in output
+        row = _doctor_row(capsys, "home_migration_idle")
+        _assert_no_surrogates(row)
+        assert row["status"] == "warn" and problem in row["message"]
+    finally:
+        denied.chmod(0o700)
+    assert os.listdir(os.fsencode(companion)) == [b"\xff-denied"]
+    assert not (canonical / "config.yaml").exists()
+
+
+def test_plan_shows_undecodable_names_escaped_and_unicode_names_unchanged(
+    homes, byte_names, capsys
+):
+    legacy, canonical = homes
+    (legacy / "config.yaml").write_text("a: 1\n")
+    companion = legacy / "companion"
+    companion.mkdir()
+    _undecodable(companion, b"notes-\xfd.jsonl").write_text('{"id":1}\n')
+    (companion / "café-日本.jsonl").write_text('{"id":2}\n')
+    _undecodable(legacy, b"note-\xfe.txt").write_text("x\n")
+    (legacy / "résumé-日本.txt").write_text("y\n")
+    names = {
+        "companion/notes-\\xfd.jsonl",
+        "companion/café-日本.jsonl",
+        "note-\\xfe.txt",
+        "résumé-日本.txt",
+    }
+    before = tree_hash(legacy)
+    assert run() == 0
+    output = capsys.readouterr().out
+    assert all(name in output for name in names) and not _LONE_SURROGATE.search(output)
+    assert run(as_json=True) == 0
+    report = json.loads(capsys.readouterr().out)
+    _assert_no_surrogates(report)
+    assert names <= {item["path"] for item in report["items"]}
+    assert not canonical.exists()
+
+    assert run(apply=True) == 0
+    output = capsys.readouterr().out
+    assert all(name in output for name in names) and not _LONE_SURROGATE.search(output)
+    # The files copied keep their real names; the legacy home is untouched.
+    assert sorted(os.listdir(os.fsencode(canonical / "companion"))) == sorted(
+        [b"notes-\xfd.jsonl", "café-日本.jsonl".encode()]
+    )
+    assert _undecodable(canonical / "companion", b"notes-\xfd.jsonl").read_text() == '{"id":1}\n'
+    assert not _undecodable(canonical, b"note-\xfe.txt").exists()
+    assert tree_hash(legacy) == before
+
+
+@pytest.mark.parametrize("held_name", [b"held.db", b"held-\xfe.db"], ids=["ascii", "undecodable"])
+def test_busy_apply_with_a_denied_undecodable_entry_keeps_the_earlier_receipt(
+    real_linux_idle_check, byte_names, capsys, held_name
+):
+    from tokenpak import _paths
+
+    legacy, canonical = real_linux_idle_check
+    _split_fixture(legacy, canonical)
+    assert run(apply=True) == 0
+    capsys.readouterr()
+    receipt = _paths.migration_receipt_path()
+    previous = receipt.read_bytes()
+    assert json.loads(previous)["status"] == "complete"
+    companion = canonical / "companion"
+    held = _undecodable(companion, held_name)
+    make_db(held, "CREATE TABLE t (a TEXT)")
+    denied = _undecodable(companion, b"\xff-denied")
+    denied.mkdir()
+    (legacy / "config.yaml").write_text("a: 2\n")
+    before = tree_hash(legacy), tree_hash(canonical)
+    with _held(held, "BEGIN IMMEDIATE"):
+        denied.chmod(0)
+        try:
+            code = run(apply=True)
+            output = capsys.readouterr()
+        finally:
+            denied.chmod(0o700)
+    assert code == EXIT_BUSY
+    assert receipt.read_bytes() == previous
+    assert (tree_hash(legacy), tree_hash(canonical)) == before
+    shown = "companion/" + held_name.decode("ascii", "backslashreplace")
+    assert f"{shown} is locked by another connection" in output.err
+    assert "TokenPak is in use. Nothing was changed." in output.err and not output.out
+    assert not _LONE_SURROGATE.search(output.err)
+
+
+def test_cli_text_output_survives_undecodable_names_on_a_strict_utf8_stream(tmp_path, byte_names):
+    if os.geteuid() == 0:
+        pytest.skip("requires non-root filesystem permissions")
+    home = tmp_path / "home"
+    legacy, canonical = home / ".tokenpak", home / ".tpk"
+    legacy.mkdir(parents=True)
+    (legacy / "config.yaml").write_text("a: 1\n")
+    _undecodable(legacy, b"note-\xfe.txt").write_text("x\n")
+    (canonical / "companion").mkdir(parents=True)
+    denied = _undecodable(canonical / "companion", b"\xff-denied")
+    denied.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("TOKENPAK_")}
+    env.update(
+        HOME=str(home),
+        PYTHONIOENCODING="utf-8:strict",
+        PYTHONUTF8="0",
+        TOKENPAK_PORT="1",  # nothing listens here
+    )
+    denied.chmod(0)
+    try:
+        results = {
+            command: subprocess.run(
+                [sys.executable, "-m", "tokenpak", *command.split()],
+                capture_output=True,
+                env=env,
+                cwd=tmp_path,
+                timeout=120,
+            )
+            for command in ("home migrate", "doctor")
+        }
+    finally:
+        denied.chmod(0o700)
+    for command, result in results.items():
+        assert b"Traceback" not in result.stderr, (command, result.stderr.decode(errors="replace"))
+        assert result.returncode == 0, (command, result.stderr.decode(errors="replace"))
+        output = result.stdout.decode("utf-8")
+        assert f"{canonical}/companion/\\xff-denied: [Errno 13] Permission denied" in output
+    assert "note-\\xfe.txt" in results["home migrate"].stdout.decode("utf-8")
+
+
+def test_preview_without_a_lock_reader_says_so_and_apply_still_checks(homes, monkeypatch, capsys):
+    from tokenpak.cli.commands import update_apply
+    from tokenpak.cli.commands.doctor import run_doctor
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    database = canonical / "monitor.db"
+    make_db(database, "CREATE TABLE requests (id INTEGER)")
+    monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
+    monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
+    monkeypatch.setattr(update_apply, "busy_reason", lambda: None)
+    monkeypatch.setattr(update_apply, "sample", lambda: {"up": False})
+    problem = (
+        f"{database}: this platform cannot check for a SQLite write lock without opening "
+        "the database"
+    )
+    before = tree_hash(canonical)
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "fcntl", None)
+        patch.setitem(sys.modules, "msvcrt", None)
+        assert run(as_json=True) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["idle_check_error"] == problem and report["busy"] == []
+        run_doctor()
+        assert f"Home migration idle check could not complete: {problem}" in capsys.readouterr().out
+        assert tree_hash(canonical) == before
+        # --apply opens the database to take the write lock, so it still checks.
+        assert run(apply=True) == 0
+    assert "idle check" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("holds", ["none", "reader", "immediate", "exclusive"])
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_windows_lock_reader_asks_only_for_bytes_readers_do_not_hold(
+    tmp_path, monkeypatch, journal, holds
+):
+    if sys.platform != "linux":
+        pytest.skip("emulates Windows byte locks with POSIX record locks")
+    import fcntl
+    import types
+
+    events = []
+
+    def locking(fd, mode, length):
+        # Stands in for msvcrt.locking, which works from the file position.
+        start = os.lseek(fd, 0, os.SEEK_CUR)
+        if mode == fake.LK_UNLCK:
+            fcntl.lockf(fd, fcntl.LOCK_UN, length, start)
+            events.append(("unlocked", start, length))
+            return
+        assert mode == fake.LK_NBLCK
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, length, start)
+        except OSError:
+            events.append(("refused", start, length))
+            raise OSError(errno.EACCES, "Permission denied") from None
+        events.append(("locked", start, length))
+
+    fake = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=locking)
+    db = tmp_path / "state.db"
+    if journal == "wal":
+        _closed_wal_db(db)
+    else:
+        make_db(db, "CREATE TABLE t (a TEXT)")
+    busy = holds in _WRITERS
+    with _held(db, _HOLDS[holds]):
+        before = _sqlite_files(db)
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, "fcntl", None)
+            patch.setitem(sys.modules, "msvcrt", fake)
+            with pytest.raises(home_migrate._Busy) if busy else contextlib.nullcontext():
+                home_migrate._check_no_writer(db)
+        assert _sqlite_files(db) == before
+    # PENDING and RESERVED of the database, then the WAL writer byte of its -shm.
+    ranges = [(start, length) for _, start, length in events]
+    expected = [(0x40000000, 2)] + ([(120, 1)] if journal == "wal" and holds != "none" else [])
+    assert sorted(set(ranges)) == sorted(expected)
+    assert any(event == "refused" for event, _, _ in events) == busy
+    # Every lock taken is released at once.
+    for index, (event, start, length) in enumerate(events):
+        if event == "locked":
+            assert events[index + 1] == ("unlocked", start, length)
+
+
+@pytest.mark.parametrize("sidecar", ["directory", "fifo", "dangling", "denied"])
+def test_preview_lock_reader_handles_unusual_shm_files(
+    real_linux_idle_check, tmp_path, monkeypatch, capsys, sidecar
+):
+    legacy, canonical = real_linux_idle_check
+    _split_fixture(legacy, canonical)
+    monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
+    db = canonical / "usage.db"
+    _closed_wal_db(db)
+    shm = Path(f"{db}-shm")
+    if sidecar == "directory":
+        shm.mkdir()
+    elif sidecar == "fifo":
+        os.mkfifo(shm)
+    elif sidecar == "dangling":
+        _make_symlink(shm, tmp_path / "missing")
+    else:
+        shm.write_bytes(bytes(32768))
+        shm.chmod(0)
+    try:
+        assert run(as_json=True) == 0
+        report = json.loads(capsys.readouterr().out)
+    finally:
+        if sidecar == "denied":
+            shm.chmod(0o600)
+    assert report["busy"] == []
+    if sidecar == "denied":
+        assert report["idle_check_error"] == f"{db}: [Errno 13] Permission denied: '{shm}'"
+    else:
+        assert "idle_check_error" not in report, report.get("idle_check_error")
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_preview_lock_reader_follows_a_linked_database(
+    real_linux_idle_check, tmp_path, monkeypatch, journal
+):
+    legacy, canonical = real_linux_idle_check
+    canonical.mkdir()
+    target = tmp_path / "elsewhere" / "usage.db"
+    if journal == "wal":
+        _closed_wal_db(target)
+    else:
+        make_db(target, "CREATE TABLE t (a TEXT)")
+    link = canonical / "usage.db"
+    _make_symlink(link, target)
+    monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
+    with _held(target, "BEGIN IMMEDIATE"):
+        before = _sqlite_files(target, link)
+        assert home_migrate.busy_reasons(legacy, canonical, wait=False, read_only=True) == [
+            "usage.db is locked by another connection"
+        ]
+        assert _sqlite_files(target, link) == before
+    assert home_migrate.busy_reasons(legacy, canonical, wait=False, read_only=True) == []
+
+
+# Reads the files in another process: opening them here would drop this process's locks.
+_DIGESTS = """
+import hashlib, json, os, sys
+files = {}
+for db in sys.argv[1:]:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        path = db + suffix
+        if os.path.exists(path):
+            with open(path, "rb") as handle:
+                data = handle.read()
+            files[path] = [len(data), hashlib.sha256(data).hexdigest()]
+        else:
+            files[path] = None
+print(json.dumps(files))
+"""
+
+# Whether the locks of a connection in the test process still hold: a rollback
+# journal reader's SHARED lock refuses an exclusive lock, and a WAL connection's
+# SHARED lock keeps another connection that closes from deleting -wal and -shm.
+_LOCKS_HOLD = """
+import os, sqlite3, sys
+db, journal = sys.argv[1], sys.argv[2]
+conn = sqlite3.connect(db, timeout=0, isolation_level=None)
+if journal == "delete":
+    try:
+        conn.execute("BEGIN EXCLUSIVE")
+    except sqlite3.OperationalError as error:
+        print(error)
+    else:
+        conn.execute("ROLLBACK")
+        print("exclusive lock taken")
+else:
+    conn.execute("SELECT count(*) FROM t").fetchone()
+    conn.close()
+    kept = os.path.exists(db + "-wal") and os.path.exists(db + "-shm")
+    print("kept" if kept else "deleted")
+"""
+
+
+def _elsewhere(script: str, *args: object) -> str:
+    argv = [sys.executable, "-c", script, *(os.fsencode(a) for a in args)]
+    return subprocess.run(argv, capture_output=True, check=True, text=True).stdout.strip()
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("holds", [None, "BEGIN IMMEDIATE"])
+def test_cli_probe_reads_locks_with_no_home_file_open_in_its_process(
+    real_linux_idle_check, tmp_path, holds
+):
+    # One-shot commands run the probe before Doctor or the dry run open a home
+    # database, so the probe reads the locks and reports no unverifiable file.
+    import tokenpak
+
+    legacy, canonical = real_linux_idle_check
+    _split_fixture(legacy, canonical)
+    journal = canonical / "companion" / "journal.db"
+    _dead_wal_writer(journal)
+    quiet = canonical / "usage.db"
+    _closed_wal_db(quiet)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}
+    root = str(Path(tokenpak.__file__).resolve().parents[1])
+    env.update(HOME=str(tmp_path), TOKENPAK_PORT="1", PYTHONIOENCODING="utf-8")
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [root, env.get("PYTHONPATH")]))
+    busy = [
+        f"a running process has {os.path.realpath(journal)} open (a companion session is active)",
+        "companion/journal.db is locked by another connection",
+    ]
+
+    def cli(*argv):
+        done = subprocess.run(
+            [sys.executable, "-m", "tokenpak", *argv],
+            capture_output=True,
+            cwd=tmp_path,
+            env=env,
+            text=True,
+            timeout=150,
+        )
+        assert "already open in this process" not in done.stdout + done.stderr
+        return done
+
+    with _held(journal, holds):
+        before = _elsewhere(_DIGESTS, journal, quiet)
+        plan = cli("home", "migrate", "--json")
+        assert plan.returncode == 0, plan.stderr
+        report = json.loads(plan.stdout)
+        assert report["busy"] == (busy if holds else [])
+        assert "idle_check_error" not in report, report.get("idle_check_error")
+        assert _elsewhere(_DIGESTS, journal, quiet) == before
+        doctor = cli("doctor", "--json")
+        checks = json.loads(doctor.stdout[doctor.stdout.index("{") :])["checks"]
+        rows = checks.values() if isinstance(checks, dict) else checks
+        row = next((c for c in rows if c.get("check") == "home_migration_idle"), None)
+        if holds:
+            assert row["status"] == "warn", row
+            assert row["message"] == f"Home migration: TokenPak is in use: {'; '.join(busy)}"
+        else:
+            assert row is None, row
+        assert _elsewhere(_DIGESTS, journal, quiet) == before
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_preview_lock_reader_keeps_the_locks_this_process_holds(
+    real_linux_idle_check, monkeypatch, capsys, journal
+):
+    # Closing any descriptor of a file drops every POSIX lock this process holds
+    # on it. A connection this process already has open, such as one an earlier
+    # operation left open in `tokenpak exec`, keeps its locks: the probe reports
+    # that database as unverifiable instead of opening it.
+    legacy, canonical = real_linux_idle_check
+    _split_fixture(legacy, canonical)
+    monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
+    db = canonical / "companion" / "journal.db"
+    if journal == "wal":
+        _closed_wal_db(db)
+    else:
+        make_db(db, "CREATE TABLE t (a TEXT)")
+    probe = home_migrate._preview_idle_check
+    checked = []
+
+    def watched(*args):
+        before = _elsewhere(_DIGESTS, db)
+        result = probe(*args)
+        checked.append((_elsewhere(_DIGESTS, db) == before, _elsewhere(_LOCKS_HOLD, db, journal)))
+        return result
+
+    monkeypatch.setattr(home_migrate, "_preview_idle_check", watched)
+    held = sqlite3.connect(db, isolation_level=None)
+    try:
+        if journal == "delete":
+            held.execute("BEGIN")
+        held.execute("SELECT count(*) FROM t").fetchone()
+        assert run(as_json=True) == 0
+        report = json.loads(capsys.readouterr().out)
+        row = _doctor_row(capsys, "home_migration_idle")
+        assert run() == 0
+        output = capsys.readouterr().out
+        assert held.execute("SELECT count(*) FROM t").fetchone() == (0,)
+    finally:
+        held.close()
+    expected = "database is locked" if journal == "delete" else "kept"
+    assert checked == [(True, expected)] * 3
+    problem = (
+        f"{db}: {db} is already open in this process, and reading it would release "
+        "this process's SQLite locks on it"
+    )
+    assert report["busy"] == []
+    assert report["idle_check_error"] == problem
+    assert row["status"] == "warn"
+    assert row["message"] == f"Home migration idle check could not complete: {problem}"
+    assert problem in output
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("listing", ["/proc/self/fd", "/dev/fd", None])
+def test_preview_lock_reader_lists_this_process_files_or_reports_it_cannot(
+    real_linux_idle_check, monkeypatch, listing, held
+):
+    legacy, canonical = real_linux_idle_check
+    _split_fixture(legacy, canonical)
+    monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
+    db = canonical / "usage.db"
+    make_db(db, "CREATE TABLE t (a TEXT)")
+    listdir = os.listdir
+    listed = []
+
+    def only(path="."):
+        if path in ("/proc/self/fd", "/dev/fd"):
+            if path != listing:
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+            listed.append(path)
+        return listdir(path)
+
+    monkeypatch.setattr(os, "listdir", only)
+    fd = os.open(db, os.O_RDONLY) if held else None
+    try:
+        result = home_migrate._preview_idle_check(legacy, canonical)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if listing is None:
+        problem = "cannot list the files this process has open (no /proc/self/fd or /dev/fd)"
+        assert result == ([], f"{db}: {problem}")
+    elif held:
+        problem = (
+            f"{db} is already open in this process, and reading it would release "
+            "this process's SQLite locks on it"
+        )
+        assert result == ([], f"{db}: {problem}")
+        assert set(listed) == {listing}
+    else:
+        assert result == ([], None)
+        assert set(listed) == {listing}
+
+
+@pytest.mark.parametrize("content", ["old-schema", "no-requests-table"])
+def test_doctor_closes_monitor_db_when_its_queries_fail(homes, capsys, content):
+    # A connection left for the garbage collector keeps a descriptor of
+    # monitor.db in this process, so a later probe here could not read its lock.
+    import gc
+
+    from tokenpak.cli.commands.doctor import run_doctor
+
+    if not hasattr(os, "fork"):
+        pytest.skip("lists this process's descriptors through /proc/self/fd or /dev/fd")
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    db = canonical / "monitor.db"
+    if content == "old-schema":
+        make_db(db, "CREATE TABLE requests (id INTEGER)")
+    else:
+        make_db(db, "CREATE TABLE other (id INTEGER)")
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        run_doctor()
+        output = capsys.readouterr().out
+        held = home_migrate._open_here()
+    finally:
+        if enabled:
+            gc.enable()
+    assert "could not" in output
+    info = db.stat()
+    assert (info.st_dev, info.st_ino) not in held
+
+
+@pytest.mark.parametrize(
+    "text, shown",
+    [
+        ("plain/\u00e9/\U0001f600", "plain/\u00e9/\U0001f600"),
+        ("a\udc80b", "a\\x80b"),
+        ("a\udcffb", "a\\xffb"),
+        ("a\udc7fb", "a\\udc7fb"),
+        ("a\ud800b", "a\\ud800b"),
+        ("a\udfffb", "a\\udfffb"),
+    ],
+)
+def test_shown_escapes_every_lone_surrogate_and_keeps_valid_unicode(text, shown):
+    # Undecodable POSIX filename bytes arrive as U+DC80..U+DCFF; a Windows name
+    # can hold any unpaired UTF-16 surrogate, which Python keeps as it is.
+    assert home_migrate._shown(text) == shown
+    tree = home_migrate._shown_tree({text: [text, 1, None, True, 2.5]})
+    assert tree == {shown: [shown, 1, None, True, 2.5]}
+    json.dumps(tree, ensure_ascii=False).encode("utf-8")
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="strict")
+    home_migrate._emit(text, file=stream)
+    stream.flush()
+    assert stream.buffer.getvalue().decode("utf-8") == shown + "\n"
