@@ -1,7 +1,7 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-04T06:18:59Z",
-  "package_version": "1.31.1",
+  "generated_at": "2026-12-06T20:15:07Z",
+  "package_version": "1.32.0",
   "symbols": [
     {
       "module": "tokenpak",
@@ -9150,6 +9150,10 @@
     {
       "module": "tokenpak.proxy.cache_invalidator",
       "name": "CacheInvalidatorEvent"
+    },
+    {
+      "module": "tokenpak.proxy.cache_invalidator",
+      "name": "DEFAULT_CACHE_MAX_BYTES"
     },
     {
       "module": "tokenpak.proxy.cache_pipeline",
