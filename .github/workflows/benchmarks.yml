@@ -126,14 +126,26 @@ jobs:
             # The comparison runs only with a baseline that pytest-benchmark
             # reads as intended: a JSON object with a machine_info object and
             # a non-empty benchmarks list, each benchmark an object with a
-            # unique UTF-8 fullname and stats whose timings are finite numbers
-            # of 0 or more (mean above 0), with whole rounds and iterations of
-            # 1 or more and a text outliers field. Anything else stops here.
+            # unique UTF-8 fullname without control characters and stats that
+            # hold only the keys pytest-benchmark writes, each of its type:
+            # timings that are finite numbers of 0 or more (mean above 0),
+            # whole counts (rounds and iterations 1 or more), outliers as
+            # "<count>;<count>" and data as a list of timings. pytest-benchmark
+            # copies every stats key into its report, so any other key or
+            # value stops here.
             checked=0
             python - baseline/benchmark.json <<'PY' || checked=$?
           import json
           import math
+          import re
           import sys
+          import unicodedata
+
+          TIMINGS = ("min", "max", "mean", "stddev", "median", "iqr")
+          OPTIONAL_TIMINGS = ("q1", "q3", "ld15iqr", "hd15iqr", "ops", "total")
+          COUNTS = {"rounds": 1, "iterations": 1, "iqr_outliers": 0, "stddev_outliers": 0}
+          REQUIRED = {*TIMINGS, "rounds", "iterations", "outliers"}
+          KEYS = {*TIMINGS, *OPTIONAL_TIMINGS, *COUNTS, "outliers", "data"}
 
 
           def number(value, whole=False):
@@ -146,11 +158,18 @@ jobs:
                   return False
 
 
+          def timing(value):
+              return number(value) and value >= 0
+
+
           def problem(path):
+              # A file that cannot be opened or read is not caught here: the
+              # check then exits 1 and the step reports that it could not run.
+              with open(path, "rb") as handle:
+                  raw = handle.read()
               try:
-                  with open(path, "rb") as handle:
-                      data = json.loads(handle.read().decode("utf-8"))
-              except (OSError, UnicodeDecodeError, ValueError, RecursionError) as error:
+                  data = json.loads(raw.decode("utf-8"))
+              except (ValueError, RecursionError) as error:  # UnicodeDecodeError is a ValueError
                   return f"it is not UTF-8 JSON ({error})"
               if not isinstance(data, dict) or not isinstance(data.get("machine_info"), dict):
                   return "it has no machine_info object"
@@ -166,25 +185,33 @@ jobs:
                       name.encode("utf-8")
                   except UnicodeEncodeError:
                       return f"benchmark {index} has a fullname that is not UTF-8 text"
+                  if any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in name):
+                      return f"benchmark {index} has a fullname with a control character"
                   if name in names:
                       return f"{name} appears twice"
                   names.add(name)
                   stats = bench.get("stats")
                   if not isinstance(stats, dict):
                       return f"{name} has no stats"
-                  timings = ["min", "max", "mean", "stddev", "median", "iqr"]
-                  if "ops" in stats:
-                      timings.append("ops")
-                  for key in timings:
-                      if not number(stats.get(key)) or stats[key] < 0:
+                  if set(stats) - KEYS:
+                      return f"{name} stats has keys pytest-benchmark does not write: {sorted(set(stats) - KEYS)!a}"
+                  if REQUIRED - set(stats):
+                      return f"{name} stats lacks {sorted(REQUIRED - set(stats))}"
+                  for key in (*TIMINGS, *OPTIONAL_TIMINGS):
+                      if key in stats and not timing(stats[key]):
                           return f"{name} stats.{key} is not a finite number of 0 or more"
                   if stats["mean"] <= 0:
                       return f"{name} stats.mean is not above 0"
-                  for key in ("rounds", "iterations"):
-                      if not number(stats.get(key), whole=True) or stats[key] < 1:
-                          return f"{name} stats.{key} is not a whole number of 1 or more"
-                  if not isinstance(stats.get("outliers"), str):
-                      return f"{name} stats.outliers is not text"
+                  for key, least in COUNTS.items():
+                      if key in stats and (not number(stats[key], whole=True) or stats[key] < least):
+                          return f"{name} stats.{key} is not a whole number of {least} or more"
+                  outliers = stats["outliers"]
+                  if not isinstance(outliers, str) or not re.fullmatch(r"[0-9]+;[0-9]+", outliers, re.ASCII):
+                      return f"{name} stats.outliers is not <count>;<count>"
+                  if "data" in stats and not (
+                      isinstance(stats["data"], list) and all(timing(value) for value in stats["data"])
+                  ):
+                      return f"{name} stats.data is not a list of finite numbers of 0 or more"
               return None
 
 
@@ -235,6 +262,20 @@ jobs:
               fi
               exit 1
             fi
+            # pytest-benchmark compares only the benchmarks that the baseline
+            # has, and says nothing about the others.
+            python - baseline/benchmark.json benchmark.json <<'PY'
+          import json
+          import sys
+
+          names = []
+          for path in sys.argv[1:]:
+              with open(path, encoding="utf-8") as handle:
+                  names.append([bench["fullname"] for bench in json.load(handle)["benchmarks"]])
+          for name in names[1]:
+              if name not in names[0]:
+                  print(f"::notice::{name!a} has no baseline entry, so it was not compared")
+          PY
           else
             echo "No baseline found — skipping regression comparison"
           fi
