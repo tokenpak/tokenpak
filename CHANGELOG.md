@@ -168,6 +168,16 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - Dependabot groups weekly minor and patch updates and eligible security updates per configuration block, with a five-day version-update cooldown. ([#567](https://github.com/tokenpak/tokenpak/pull/567))
 
+### Known issues
+
+- Back up both homes independently before running `tokenpak home migrate --apply`.
+  Run applies one at a time and avoid starting two in the same UTC second, because
+  a later apply can overwrite an earlier migration backup. Check that existing
+  migration destinations and their symlink targets are regular files where files
+  are expected. Special files such as FIFOs or sockets can cause apply to hang or
+  fail and may leave the migration receipt invalidated. These limitations remain
+  open in [#646](https://github.com/tokenpak/tokenpak/pull/646).
+
 ### Security
 
 - Updated the Accelerate disclosure for the 1.15.0 lockfile pin. ([#594](https://github.com/tokenpak/tokenpak/pull/594))
