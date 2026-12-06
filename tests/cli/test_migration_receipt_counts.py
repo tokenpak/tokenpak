@@ -562,8 +562,7 @@ def test_doctor_displays_fix_output_paths_in_strict_utf8(surrogate_home, mode, s
 
 
 def test_doctor_verbose_shows_valid_unicode_env_conflict_verbatim(homes, monkeypatch):
-    # TOKENPAK_PORT must parse as an integer, so it cannot carry a surrogate; valid
-    # non-ASCII digits stay verbatim in the verbose "\u2192" line.
+    # Valid non-ASCII digits stay verbatim in the verbose "\u2192" line.
     monkeypatch.setenv("TOKENPAK_PORT", "\uff18\uff10\uff18\uff10")
 
     code, text, _ = _doctor_strict_utf8("verbose")
@@ -784,6 +783,27 @@ def test_stream_json_display_preserves_fields(monkeypatch, value, shown, field, 
     assert parsed == expected
     assert result[field] == value  # formatting must not mutate diagnostic data
     assert code == (0 if passed else 2)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_doctor_port_display_uses_shared_escape(homes, monkeypatch, mode):
+    from tokenpak.cli.commands import doctor
+
+    # Current main falls back to port 8766 for an invalid integer while still
+    # displaying the original setting. A POSIX environment can hold byte 0xff.
+    if os.name != "posix":
+        pytest.skip("requires POSIX surrogateescape environment values")
+    monkeypatch.setenv("TOKENPAK_PORT", "caf\u00e9-\udcff")
+    assert doctor._proxy_port() == 8766
+    code, text, parsed = _doctor_strict_utf8(mode)
+    _expect_in_mode(
+        mode,
+        parsed,
+        text,
+        "env_conflicts",
+        detail="TOKENPAK_PORT=caf\u00e9-\\xff (non-default; expected 8766)",
+    )
+    assert code in (1, 2)
 
 
 @pytest.mark.parametrize(("value", "shown"), DISPLAY_VALUES)
