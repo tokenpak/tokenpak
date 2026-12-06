@@ -111,6 +111,7 @@ jobs:
           echo "✅ All compile-time thresholds passed"
 
       - name: Generate benchmark report
+        id: report
         run: |
           python scripts/generate_benchmarks_report.py
           test -f docs/BENCHMARKS.md
@@ -281,8 +282,11 @@ jobs:
           fi
 
       # ── Post benchmark results as PR comment ─────────────────────────
+      # A failed comparison still refreshes the comment, as it did before
+      # the comparison step could fail.
       - name: Format PR comment
-        if: github.event_name == 'pull_request'
+        id: comment
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.report.outcome == 'success' }}
         run: |
           COMPARE_FLAG=()
           if [ -f "baseline/benchmark.json" ]; then
@@ -292,7 +296,7 @@ jobs:
           cat pr_comment.md
 
       - name: Post comment on PR
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.comment.outcome == 'success' }}
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
         with:
           header: tokenpak-benchmarks
