@@ -93,10 +93,12 @@ jobs:
         continue-on-error: true
 
       # ── Run benchmark suite ───────────────────────────────────────────
+      # The compile and comparison steps record the exit status of their
+      # pytest run as an output and keep running the later steps as before.
+      # The last step of the job fails it when either run failed.
       - name: Run compile benchmarks
         id: compile
         run: |
-          set -o pipefail
           pytest tests/benchmarks/ \
             -v \
             --benchmark-json=benchmark.json \
@@ -104,23 +106,17 @@ jobs:
             --benchmark-sort=mean \
             --tb=short \
             2>&1 | tee benchmark_output.txt
+          status=${PIPESTATUS[0]}
+          echo "--- BENCHMARK EXIT CODE: $status ---"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
 
       # ── Enforce thresholds (hard gate) ───────────────────────────────
-      # The compile and comparison steps fail the job when their pytest run
-      # fails. The later steps run in the same cases as when those failures
-      # were masked: the threshold check after any compile run, and the
-      # report, the comparison, the PR comment and the main-branch baseline
-      # after a passing threshold check.
       - name: Check latency thresholds
-        id: thresholds
-        if: ${{ !cancelled() && steps.compile.outcome != 'skipped' }}
         run: |
           python scripts/check_benchmark_thresholds.py benchmark.json
           echo "✅ All compile-time thresholds passed"
 
       - name: Generate benchmark report
-        id: report
-        if: ${{ !cancelled() && steps.thresholds.outcome == 'success' }}
         run: |
           python scripts/generate_benchmarks_report.py
           test -f docs/BENCHMARKS.md
@@ -128,41 +124,37 @@ jobs:
 
       # ── Regression detection (compare to baseline) ───────────────────
       - name: Regression detection vs baseline
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.report.outcome == 'success' }}
+        id: comparison
+        if: github.event_name == 'pull_request'
         run: |
-          set -o pipefail
           if [ -f "baseline/benchmark.json" ]; then
             echo "Comparing against baseline..."
-            if ! : > regression_output.txt; then
-              echo "::error::Could not write regression_output.txt, so no regression comparison ran"
-              exit 1
-            fi
             status=0
-            pytest tests/benchmarks/ \
+            output=$(pytest tests/benchmarks/ \
               --benchmark-json=benchmark.json \
               --benchmark-compare=baseline/benchmark.json \
               --benchmark-compare-fail=mean:5% \
-              --no-header -q 2>&1 | tee regression_output.txt | tail -20 || status=$?
+              --no-header -q 2>&1) || status=$?
+            printf '%s\n' "$output" | tail -20
             if [ "$status" -ne 0 ]; then
               # pytest exits 1 for a regression and for a failed test, and
               # pytest-benchmark names a regression in its output.
               echo "::group::Full output of the comparison run"
-              cat regression_output.txt
+              printf '%s\n' "$output"
               echo "::endgroup::"
-              if grep -q -e 'Performance has regressed:' regression_output.txt; then
+              if grep -q -e 'Performance has regressed:' <<< "$output"; then
                 echo "::error::Regression detected vs baseline (>5% mean latency increase)"
               fi
               echo "::error::The baseline comparison run (pytest tests/benchmarks/ --benchmark-compare=baseline/benchmark.json) failed with exit $status; see its output above"
-              exit 1
             fi
+            echo "status=$status" >> "$GITHUB_OUTPUT"
           else
             echo "No baseline found — skipping regression comparison"
           fi
 
       # ── Post benchmark results as PR comment ─────────────────────────
       - name: Format PR comment
-        id: comment
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.report.outcome == 'success' }}
+        if: github.event_name == 'pull_request'
         run: |
           COMPARE_FLAG=()
           if [ -f "baseline/benchmark.json" ]; then
@@ -172,7 +164,7 @@ jobs:
           cat pr_comment.md
 
       - name: Post comment on PR
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.comment.outcome == 'success' }}
+        if: github.event_name == 'pull_request'
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
         with:
           header: tokenpak-benchmarks
@@ -193,8 +185,25 @@ jobs:
       # Save as new baseline when merging to main
       - name: Save baseline (main branch only)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && steps.report.outcome == 'success' }}
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
         with:
           name: benchmark-baseline
           path: benchmark.json
           overwrite: true
+
+      - name: Fail on a failed benchmark run
+        if: ${{ !cancelled() }}
+        env:
+          COMPILE_STATUS: ${{ steps.compile.outputs.status }}
+          COMPARISON_STATUS: ${{ steps.comparison.outputs.status }}
+        run: |
+          failed=0
+          if [ "${COMPILE_STATUS:-0}" != 0 ]; then
+            echo "::error::Run compile benchmarks: pytest tests/benchmarks/ failed with exit $COMPILE_STATUS"
+            failed=1
+          fi
+          if [ "${COMPARISON_STATUS:-0}" != 0 ]; then
+            echo "::error::Regression detection vs baseline: the baseline comparison run failed with exit $COMPARISON_STATUS"
+            failed=1
+          fi
+          exit "$failed"
