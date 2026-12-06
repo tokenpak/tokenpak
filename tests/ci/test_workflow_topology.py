@@ -1360,7 +1360,12 @@ python3 -m scripts.release_gate.trust_conformance \\
   --scope public --mode enforcing --json | tee trust-conformance.json
 """
 # Steps after each gate that keep running when the gate step fails.
-BENCHMARK_FOLLOW_UP = ("Format PR comment", "Post comment on PR", "Upload benchmark results")
+BENCHMARK_FOLLOW_UP = (
+    "Format PR comment",
+    "Post comment on PR",
+    "Upload benchmark results",
+    "Save baseline (main branch only)",
+)
 TRUST_FOLLOW_UP = ("Install gitleaks", "Scan incoming commits for secrets", "Upload trust evidence")
 # The changes job step whose output names the commit that the trust gate checks out.
 RANGE_RUN = """set -euo pipefail
@@ -1466,26 +1471,31 @@ def _assert_benchmark_gate_topology(workflow: dict) -> None:
             },
             "continue-on-error": "true",
         },
-        {"name": COMPILE_STEP, "run": COMPILE_RUN},
+        {"name": COMPILE_STEP, "id": "compile", "run": COMPILE_RUN},
         {
             "name": "Check latency thresholds",
+            "id": "thresholds",
+            "if": "${{ !cancelled() && steps.compile.outcome != 'skipped' }}",
             "run": "python scripts/check_benchmark_thresholds.py benchmark.json\n"
             'echo "✅ All compile-time thresholds passed"\n',
         },
         {
             "name": "Generate benchmark report",
             "id": "report",
+            "if": "${{ !cancelled() && steps.thresholds.outcome == 'success' }}",
             "run": "python scripts/generate_benchmarks_report.py\n"
             "test -f docs/BENCHMARKS.md\n"
             "test -f artifacts/benchmark-summary.json\n",
         },
         {
             "name": REGRESSION_STEP,
-            "if": "github.event_name == 'pull_request'",
+            "if": "${{ !cancelled() && github.event_name == 'pull_request'"
+            " && steps.report.outcome == 'success' }}",
             "run": REGRESSION_RUN,
         },
     ], "benchmark gate job context changed: steps"
-    # A failed gate step still refreshes the PR comment and uploads the results.
+    # After a failed gate step the PR comment, the uploads and the main-branch baseline
+    # run in the same cases as when its failure was masked.
     names = [step.get("name") for step in steps]
     assert [name for name in names[checked:] if name in BENCHMARK_FOLLOW_UP] == list(
         BENCHMARK_FOLLOW_UP
@@ -1493,6 +1503,7 @@ def _assert_benchmark_gate_topology(workflow: dict) -> None:
     later = {name: steps[names.index(name)] for name in BENCHMARK_FOLLOW_UP}
     comment = _assert_action(later["Post comment on PR"], "marocchino/sticky-pull-request-comment")
     upload = _assert_action(later["Upload benchmark results"], "actions/upload-artifact")
+    save = _assert_action(later["Save baseline (main branch only)"], "actions/upload-artifact")
     assert later == {
         "Format PR comment": {
             "name": "Format PR comment",
@@ -1525,6 +1536,13 @@ def _assert_benchmark_gate_topology(workflow: dict) -> None:
                 "artifacts/benchmark-summary.json\n"
                 "docs/BENCHMARKS.md\n",
             },
+        },
+        "Save baseline (main branch only)": {
+            "name": "Save baseline (main branch only)",
+            "uses": save,
+            "if": "${{ !cancelled() && (github.ref == 'refs/heads/main'"
+            " || github.ref == 'refs/heads/develop') && steps.report.outcome == 'success' }}",
+            "with": {"name": "benchmark-baseline", "path": "benchmark.json", "overwrite": "true"},
         },
     }, "benchmark gate job context changed: later steps"
 
@@ -1639,6 +1657,9 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
 
     # The commit that the gate checks out: the changes job's head output, from its range step.
     changes = workflow["jobs"]["changes"]
+    assert changes["outputs"]["base"] == "${{ steps.range.outputs.base }}", (
+        "trust gate job context changed: base output"
+    )
     assert changes["outputs"]["head"] == "${{ steps.range.outputs.head }}", (
         "trust gate job context changed: head output"
     )
@@ -2078,6 +2099,44 @@ BASE_COMMENT_IF = "github.event_name == 'pull_request'"
                 head="${{ steps.range.outputs.base }}"
             ),
             id="head-output-names-the-base",
+        ),
+        pytest.param(
+            "trust",
+            lambda w: w["jobs"]["changes"]["outputs"].update(
+                base="${{ steps.range.outputs.head }}"
+            ),
+            id="base-output-names-the-head",
+        ),
+        pytest.param(
+            "benchmark",
+            lambda w: _set_key(w, "benchmark", "Check latency thresholds", "if", None),
+            id="thresholds-skipped-after-a-failed-compile",
+        ),
+        pytest.param(
+            "benchmark",
+            lambda w: _set_key(w, "benchmark", "Generate benchmark report", "if", None),
+            id="report-skipped-after-a-failed-compile",
+        ),
+        pytest.param(
+            "benchmark",
+            lambda w: _set_key(w, "benchmark", REGRESSION_STEP, "if", BASE_COMMENT_IF),
+            id="comparison-skipped-after-a-failed-compile",
+        ),
+        pytest.param(
+            "benchmark",
+            lambda w: _set_key(
+                w,
+                "benchmark",
+                "Save baseline (main branch only)",
+                "if",
+                "github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'",
+            ),
+            id="baseline-save-skipped-after-a-failed-compile",
+        ),
+        pytest.param(
+            "benchmark",
+            lambda w: _set_key(w, "benchmark", COMPILE_STEP, "id", None),
+            id="compile-id-dropped",
         ),
         pytest.param(
             "trust",
