@@ -971,8 +971,10 @@ def run_doctor(
     # pending or incomplete migration needs that answer. A finished one (a
     # complete receipt and no legacy writes since, as the boundary check reads
     # them) keeps the legacy home as a backup, so ordinary use is not a problem.
+    # A legacy path that is not a directory leaves `home migrate` nothing to
+    # migrate, so it needs no answer either.
     if (
-        _paths.has_legacy()
+        _paths.legacy_home().is_dir()
         and not os.environ.get(_paths.ENV_VAR, "").strip()
         and not (
             _paths.migration_receipt_complete(_paths.read_migration_receipt())
