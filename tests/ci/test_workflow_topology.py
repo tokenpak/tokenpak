@@ -1201,14 +1201,26 @@ if [ -f "baseline/benchmark.json" ]; then
   # The comparison runs only with a baseline that pytest-benchmark
   # reads as intended: a JSON object with a machine_info object and
   # a non-empty benchmarks list, each benchmark an object with a
-  # unique UTF-8 fullname and stats whose timings are finite numbers
-  # of 0 or more (mean above 0), with whole rounds and iterations of
-  # 1 or more and a text outliers field. Anything else stops here.
+  # unique UTF-8 fullname without control characters and stats that
+  # hold only the keys pytest-benchmark writes, each of its type:
+  # timings that are finite numbers of 0 or more (mean above 0),
+  # whole counts (rounds and iterations 1 or more), outliers as
+  # "<count>;<count>" and data as a list of timings. pytest-benchmark
+  # copies every stats key into its report, so any other key or
+  # value stops here.
   checked=0
   python - baseline/benchmark.json <<'PY' || checked=$?
 import json
 import math
+import re
 import sys
+import unicodedata
+
+TIMINGS = ("min", "max", "mean", "stddev", "median", "iqr")
+OPTIONAL_TIMINGS = ("q1", "q3", "ld15iqr", "hd15iqr", "ops", "total")
+COUNTS = {"rounds": 1, "iterations": 1, "iqr_outliers": 0, "stddev_outliers": 0}
+REQUIRED = {*TIMINGS, "rounds", "iterations", "outliers"}
+KEYS = {*TIMINGS, *OPTIONAL_TIMINGS, *COUNTS, "outliers", "data"}
 
 
 def number(value, whole=False):
@@ -1221,11 +1233,18 @@ def number(value, whole=False):
         return False
 
 
+def timing(value):
+    return number(value) and value >= 0
+
+
 def problem(path):
+    # A file that cannot be opened or read is not caught here: the
+    # check then exits 1 and the step reports that it could not run.
+    with open(path, "rb") as handle:
+        raw = handle.read()
     try:
-        with open(path, "rb") as handle:
-            data = json.loads(handle.read().decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as error:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as error:  # UnicodeDecodeError is a ValueError
         return f"it is not UTF-8 JSON ({error})"
     if not isinstance(data, dict) or not isinstance(data.get("machine_info"), dict):
         return "it has no machine_info object"
@@ -1241,25 +1260,33 @@ def problem(path):
             name.encode("utf-8")
         except UnicodeEncodeError:
             return f"benchmark {index} has a fullname that is not UTF-8 text"
+        if any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in name):
+            return f"benchmark {index} has a fullname with a control character"
         if name in names:
             return f"{name} appears twice"
         names.add(name)
         stats = bench.get("stats")
         if not isinstance(stats, dict):
             return f"{name} has no stats"
-        timings = ["min", "max", "mean", "stddev", "median", "iqr"]
-        if "ops" in stats:
-            timings.append("ops")
-        for key in timings:
-            if not number(stats.get(key)) or stats[key] < 0:
+        if set(stats) - KEYS:
+            return f"{name} stats has keys pytest-benchmark does not write: {sorted(set(stats) - KEYS)!a}"
+        if REQUIRED - set(stats):
+            return f"{name} stats lacks {sorted(REQUIRED - set(stats))}"
+        for key in (*TIMINGS, *OPTIONAL_TIMINGS):
+            if key in stats and not timing(stats[key]):
                 return f"{name} stats.{key} is not a finite number of 0 or more"
         if stats["mean"] <= 0:
             return f"{name} stats.mean is not above 0"
-        for key in ("rounds", "iterations"):
-            if not number(stats.get(key), whole=True) or stats[key] < 1:
-                return f"{name} stats.{key} is not a whole number of 1 or more"
-        if not isinstance(stats.get("outliers"), str):
-            return f"{name} stats.outliers is not text"
+        for key, least in COUNTS.items():
+            if key in stats and (not number(stats[key], whole=True) or stats[key] < least):
+                return f"{name} stats.{key} is not a whole number of {least} or more"
+        outliers = stats["outliers"]
+        if not isinstance(outliers, str) or not re.fullmatch(r"[0-9]+;[0-9]+", outliers, re.ASCII):
+            return f"{name} stats.outliers is not <count>;<count>"
+        if "data" in stats and not (
+            isinstance(stats["data"], list) and all(timing(value) for value in stats["data"])
+        ):
+            return f"{name} stats.data is not a list of finite numbers of 0 or more"
     return None
 
 
@@ -1310,6 +1337,20 @@ PY
     fi
     exit 1
   fi
+  # pytest-benchmark compares only the benchmarks that the baseline
+  # has, and says nothing about the others.
+  python - baseline/benchmark.json benchmark.json <<'PY'
+import json
+import sys
+
+names = []
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8") as handle:
+        names.append([bench["fullname"] for bench in json.load(handle)["benchmarks"]])
+for name in names[1]:
+    if name not in names[0]:
+        print(f"::notice::{name!a} has no baseline entry, so it was not compared")
+PY
 else
   echo "No baseline found — skipping regression comparison"
 fi
@@ -1615,8 +1656,8 @@ GATE_RUN_MUTATIONS = [
     pytest.param(
         "benchmark",
         "regression",
-        "    exit 1\n  fi\nelse\n",
-        "    exit 0\n  fi\nelse\n",
+        "    exit 1\n  fi\n  # pytest-benchmark compares",
+        "    exit 0\n  fi\n  # pytest-benchmark compares",
         id="regression-exit-zero",
     ),
     pytest.param("benchmark", "regression", "mean:5%", "mean:10%", id="regression-threshold"),
@@ -1688,6 +1729,36 @@ GATE_RUN_MUTATIONS = [
         "if false; then",
         id="regression-ignores-baseline-check",
     ),
+    pytest.param(
+        "benchmark",
+        "compile",
+        "pytest tests/benchmarks/ \\\n",
+        "pytest tests/benchmarks/test_compile_probe.py \\\n",
+        id="compile-narrowed-path",
+    ),
+    pytest.param(
+        "benchmark",
+        "regression",
+        "pytest tests/benchmarks/ \\\n",
+        "pytest tests/benchmarks/test_compile_probe.py \\\n",
+        id="regression-narrowed-path",
+    ),
+    pytest.param(
+        "benchmark",
+        "regression",
+        '[ -f "baseline/benchmark.json" ]',
+        '[ -f "baseline/other.json" ]',
+        id="regression-baseline-path",
+    ),
+    pytest.param("benchmark", "regression", "mean:5%", "min:5%", id="regression-min-field"),
+    pytest.param(
+        "benchmark",
+        "regression",
+        "    --color=no",
+        "    --collect-only --color=no",
+        id="regression-collect-only",
+    ),
+    pytest.param("trust", "trust", "--scope public", "--scope staging", id="trust-scope"),
     pytest.param("trust", "trust", "set -o pipefail\n", "", id="trust-no-pipefail"),
     pytest.param(
         "trust",
@@ -1789,21 +1860,25 @@ def test_benchmark_runs_read_only_the_configuration_the_probes_copy() -> None:
 
 
 def test_code_run_before_the_gates_does_not_write_step_environment() -> None:
-    # The earlier steps of both gate jobs install the package and run scripts
-    # from the repository. A write to GITHUB_ENV or GITHUB_PATH there would
-    # change the environment or the commands of the checked steps.
+    # The earlier steps of both gate jobs install the package, run scripts
+    # from the repository and, in the compile step, the benchmark tests with
+    # their conftest files. A write to GITHUB_ENV or GITHUB_PATH there would
+    # change the environment or the commands of the checked steps. This finds
+    # the names as written; a name built at run time is not found.
+    files = [
+        path
+        for top in ("scripts", "tokenpak", "tests/benchmarks")
+        for path in (ROOT / top).rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    ]
+    files += [ROOT / name for name in ("pyproject.toml", "tests/__init__.py", "tests/conftest.py")]
     offenders = [
         path.relative_to(ROOT).as_posix()
-        for top in ("scripts", "tokenpak")
-        for path in (ROOT / top).rglob("*")
-        if path.is_file()
-        and "__pycache__" not in path.parts
-        and (b"GITHUB_ENV" in path.read_bytes() or b"GITHUB_PATH" in path.read_bytes())
+        for path in files
+        if b"GITHUB_ENV" in path.read_bytes() or b"GITHUB_PATH" in path.read_bytes()
     ]
-    pyproject = (ROOT / "pyproject.toml").read_bytes()
 
     assert offenders == []
-    assert b"GITHUB_ENV" not in pyproject and b"GITHUB_PATH" not in pyproject
 
 
 # A benchmark whose timer is its own clock: each round lasts exactly
@@ -1976,11 +2051,13 @@ def baseline_json(tmp_path_factory: pytest.TempPathFactory) -> bytes:
     return (root / "out.json").read_bytes()
 
 
-@pytest.mark.parametrize("case", ["clean", "failed", "unwritable-output"])
+@pytest.mark.parametrize("case", ["clean", "failed", "unwritable-output", "unwritable-json"])
 def test_compile_benchmark_step_fails_the_job_on_a_failed_pytest(tmp_path: Path, case: str) -> None:
     root = _gate_tree(tmp_path)
     if case == "unwritable-output":
         (root / "benchmark_output.txt").mkdir()
+    if case == "unwritable-json":
+        (root / "benchmark.json").mkdir()
     result = _run_gate_step(
         _benchmarks_workflow(),
         "benchmark",
@@ -1996,6 +2073,10 @@ def test_compile_benchmark_step_fails_the_job_on_a_failed_pytest(tmp_path: Path,
         assert "1 passed" in result.output
         return
     saved = (root / "benchmark_output.txt").read_text(encoding="utf-8", errors="replace")
+    if case == "unwritable-json":
+        assert result.returncode != 0 and result.conclusion == "failure", result.output
+        assert "benchmark.json" in saved
+        return
     if case == "failed":
         assert (result.returncode, result.conclusion) == (1, "failure"), result.output
         assert failed_line in result.output and failed_line in saved
@@ -2044,6 +2125,8 @@ def test_trust_conformance_step_fails_the_job_on_enforcing_errors(
     assert '"mode": "enforcing"' in result.output
 
 
+PROBE_NAME = "tests/benchmarks/test_gate_probe.py::test_probe"
+NOT_COMPARED = "has no baseline entry, so it was not compared"
 REGRESSED = "Field 'mean' has failed PercentageRegressionCheck: 6.000000000 > 5.000000000"
 GROUP = "::group::Full output of the comparison run"
 
@@ -2072,8 +2155,18 @@ GROUP = "::group::Full output of the comparison run"
             "renamed",
             {"PROBE_DURATION": "106"},
             "success",
-            [],
+            [f"::notice::'{PROBE_NAME}' has no baseline entry, so it was not compared"],
             id="benchmark-not-in-baseline",
+        ),
+        pytest.param(
+            "valid",
+            {"PROBE_EXTRA_FILE": "test_gate_probe_é.py"},
+            "success",
+            [
+                "::notice::'tests/benchmarks/test_gate_probe_\\xe9.py::test_probe'"
+                " has no baseline entry, so it was not compared"
+            ],
+            id="benchmark-with-non-ascii-path-not-in-baseline",
         ),
         pytest.param(
             "valid",
@@ -2158,6 +2251,13 @@ GROUP = "::group::Full output of the comparison run"
             [WRITE_ERROR],
             id="unwritable-output-with-regression",
         ),
+        pytest.param(
+            "valid",
+            {"PROBE_OUTPUT": "unwritable-json"},
+            "failure",
+            [RUN_ERROR],
+            id="unwritable-benchmark-json",
+        ),
     ],
 )
 def test_regression_step_reports_each_outcome(
@@ -2178,8 +2278,14 @@ def test_regression_step_reports_each_outcome(
         content = b"{not json" if baseline == "not-json" else json.dumps(data).encode()
         (root / "baseline").mkdir()
         (root / "baseline" / "benchmark.json").write_bytes(content)
+    if "PROBE_EXTRA_FILE" in values:
+        (root / "tests" / "benchmarks" / values["PROBE_EXTRA_FILE"]).write_text(
+            PROBE_BENCHMARK, encoding="utf-8"
+        )
     if values.get("PROBE_OUTPUT") == "unwritable":
         (root / "regression_output.txt").mkdir()
+    if values.get("PROBE_OUTPUT") == "unwritable-json":
+        (root / "benchmark.json").mkdir()
 
     result = _run_gate_step(_benchmarks_workflow(), "benchmark", REGRESSION_STEP, root, **values)
 
@@ -2187,18 +2293,18 @@ def test_regression_step_reports_each_outcome(
     assert result.returncode == (0 if conclusion == "success" else 1), result.output
     for text in expected:
         assert text in result.output, (text, result.output)
-    for text in ALL_ERRORS:
+    for text in (*ALL_ERRORS, NOT_COMPARED):
         if not any(text in shown for shown in expected):
             assert text not in result.output, (text, result.output)
     ran = (
         baseline is not None
-        and "PROBE_OUTPUT" not in values
+        and values.get("PROBE_OUTPUT") != "unwritable"
         and values.get("PROBE_BASELINE_CHECK_EXIT", "0") == "0"
     )
     # A missing baseline, a broken check or an unwritable output skips the comparison run,
     # which writes benchmark.json; the full output is shown when it fails.
     if not ran:
-        assert not (root / "benchmark.json").exists()
+        assert not (root / "benchmark.json").is_file()
     elif conclusion == "success":
         assert (root / "benchmark.json").is_file()
     assert (GROUP in result.output) == (ran and conclusion == "failure")
@@ -2264,9 +2370,23 @@ REJECTED_BASELINES = [
     ("fullname-empty", _set(_bench, "fullname", ""), "benchmark 0 has no fullname"),
     ("fullname-number", _set(_bench, "fullname", 5), "benchmark 0 has no fullname"),
     ("fullname-surrogate", _set(_bench, "fullname", "probe\ud800"), "is not UTF-8 text"),
+    ("fullname-newline", _set(_bench, "fullname", "probe\n::notice::forged"), "control character"),
+    ("fullname-return", _set(_bench, "fullname", "probe\r::notice::forged"), "control character"),
+    ("fullname-line-separator", _set(_bench, "fullname", "probe x"), "control character"),
     ("stats-missing", _drop(_bench, "stats"), "has no stats"),
     ("stats-list", _set(_bench, "stats", []), "has no stats"),
-    ("mean-missing", _drop(_stats, "mean"), "stats.mean is not a finite number of 0 or more"),
+    (
+        "stats-name",
+        _set(_stats, "name", 5),
+        "stats has keys pytest-benchmark does not write: ['name']",
+    ),
+    ("stats-group", _set(_stats, "group", "g"), "stats has keys pytest-benchmark does not write"),
+    (
+        "stats-non-ascii-key",
+        _set(_stats, "naïve", 1),
+        "stats has keys pytest-benchmark does not write: ['na\\xefve']",
+    ),
+    ("mean-missing", _drop(_stats, "mean"), "stats lacks ['mean']"),
     ("mean-null", _set(_stats, "mean", None), "stats.mean is not a finite number of 0 or more"),
     ("mean-text", _set(_stats, "mean", "100"), "stats.mean is not a finite number of 0 or more"),
     ("mean-boolean", _set(_stats, "mean", True), "stats.mean is not a finite number of 0 or more"),
@@ -2276,25 +2396,62 @@ REJECTED_BASELINES = [
     ("mean-negative", _set(_stats, "mean", -1.0), "stats.mean is not a finite number of 0 or more"),
     ("mean-zero", _set(_stats, "mean", 0), "stats.mean is not above 0"),
     ("mean-object", _set(_stats, "mean", {"value": 100}), "stats.mean is not a finite number"),
-    ("min-missing", _drop(_stats, "min"), "stats.min is not a finite number"),
-    ("max-missing", _drop(_stats, "max"), "stats.max is not a finite number"),
+    ("min-missing", _drop(_stats, "min"), "stats lacks ['min']"),
+    ("max-missing", _drop(_stats, "max"), "stats lacks ['max']"),
     ("stddev-negative", _set(_stats, "stddev", -0.5), "stats.stddev is not a finite number"),
-    ("median-missing", _drop(_stats, "median"), "stats.median is not a finite number"),
-    ("iqr-missing", _drop(_stats, "iqr"), "stats.iqr is not a finite number"),
+    ("median-missing", _drop(_stats, "median"), "stats lacks ['median']"),
+    ("iqr-missing", _drop(_stats, "iqr"), "stats lacks ['iqr']"),
     ("ops-text", _set(_stats, "ops", "fast"), "stats.ops is not a finite number"),
+    ("q1-negative", _set(_stats, "q1", -1), "stats.q1 is not a finite number of 0 or more"),
+    ("total-nan", _set(_stats, "total", float("nan")), "stats.total is not a finite number"),
     ("rounds-zero", _set(_stats, "rounds", 0), "stats.rounds is not a whole number of 1 or more"),
     ("rounds-fraction", _set(_stats, "rounds", 1.5), "stats.rounds is not a whole number"),
     ("rounds-boolean", _set(_stats, "rounds", True), "stats.rounds is not a whole number"),
     ("rounds-text", _set(_stats, "rounds", "5"), "stats.rounds is not a whole number"),
-    ("iterations-missing", _drop(_stats, "iterations"), "stats.iterations is not a whole number"),
-    ("outliers-missing", _drop(_stats, "outliers"), "stats.outliers is not text"),
-    ("outliers-number", _set(_stats, "outliers", 3), "stats.outliers is not text"),
+    ("rounds-missing", _drop(_stats, "rounds"), "stats lacks ['rounds']"),
+    ("iterations-missing", _drop(_stats, "iterations"), "stats lacks ['iterations']"),
+    (
+        "iterations-zero",
+        _set(_stats, "iterations", 0),
+        "stats.iterations is not a whole number of 1",
+    ),
+    (
+        "iqr-outliers-fraction",
+        _set(_stats, "iqr_outliers", 1.5),
+        "stats.iqr_outliers is not a whole number of 0 or more",
+    ),
+    (
+        "stddev-outliers-negative",
+        _set(_stats, "stddev_outliers", -1),
+        "stats.stddev_outliers is not a whole number of 0 or more",
+    ),
+    ("outliers-missing", _drop(_stats, "outliers"), "stats lacks ['outliers']"),
+    ("outliers-number", _set(_stats, "outliers", 3), "stats.outliers is not <count>;<count>"),
+    ("outliers-words", _set(_stats, "outliers", "many"), "stats.outliers is not <count>;<count>"),
+    (
+        "outliers-newline",
+        _set(_stats, "outliers", "0;0\n::notice::forged"),
+        "stats.outliers is not <count>;<count>",
+    ),
+    ("data-text", _set(_stats, "data", "fast"), "stats.data is not a list of finite numbers"),
+    (
+        "data-nan",
+        _set(_stats, "data", [float("nan")]),
+        "stats.data is not a list of finite numbers",
+    ),
+    ("data-negative", _set(_stats, "data", [-1.0]), "stats.data is not a list of finite numbers"),
+    ("data-empty-object", _set(_stats, "data", {}), "stats.data is not a list of finite numbers"),
+    ("data-empty-text", _set(_stats, "data", ""), "stats.data is not a list of finite numbers"),
+    ("deeply-nested", b"[" * 200000 + b"]" * 200000, "it is not UTF-8 JSON"),
     ("duplicate", "duplicate", "appears twice"),
 ]
 
 # Shapes that the check accepts, each compared as pytest-benchmark compares it.
 ACCEPTED_BASELINES = [
     ("ops-missing", _drop(_stats, "ops")),
+    ("data-missing", _drop(_stats, "data")),
+    ("data-empty", _set(_stats, "data", [])),
+    ("optional-timings-missing", "optional"),
     ("integer-timings", _set(_stats, "mean", 100)),
     ("fractional-mean", _set(_stats, "mean", 100.5)),
     ("zero-stddev", _set(_stats, "stddev", 0)),
@@ -2311,6 +2468,10 @@ def _baseline_bytes(baseline_json: bytes, shape: object) -> bytes:
         return b"\xef\xbb\xbf" + baseline_json
     if shape == "duplicate":
         data["benchmarks"].append(data["benchmarks"][0])
+    elif shape == "optional":
+        for key in ("q1", "q3", "ld15iqr", "hd15iqr", "ops", "total", "iqr_outliers"):
+            del data["benchmarks"][0]["stats"][key]
+        del data["benchmarks"][0]["stats"]["stddev_outliers"]
     elif shape == "extra":
         data["benchmarks"].append({**data["benchmarks"][0], "fullname": "tests/other.py::test"})
     elif isinstance(shape, tuple):
@@ -2338,6 +2499,30 @@ def test_regression_step_refuses_a_malformed_baseline(
     assert ", so no regression comparison ran" in result.output
     assert CHECK_ERROR not in result.output, result.output
     assert not (root / "benchmark.json").exists() and not (root / "regression_output.txt").exists()
+    # Text from the baseline never starts a workflow command line of its own.
+    assert not [line for line in result.output.splitlines() if line.startswith("::notice::")]
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="needs a user that file modes can stop"
+)
+def test_regression_step_reports_an_unreadable_baseline_as_an_unrun_check(
+    tmp_path: Path, baseline_json: bytes
+) -> None:
+    root = _gate_tree(tmp_path)
+    (root / "baseline").mkdir()
+    baseline = root / "baseline" / "benchmark.json"
+    baseline.write_bytes(baseline_json)
+    baseline.chmod(0)
+    try:
+        result = _run_gate_step(_benchmarks_workflow(), "benchmark", REGRESSION_STEP, root)
+    finally:
+        baseline.chmod(0o644)
+
+    assert (result.returncode, result.conclusion) == (1, "failure"), result.output
+    assert CHECK_ERROR + " (exit 1), so no regression comparison ran" in result.output
+    assert BASELINE_ERROR + ":" not in result.output
+    assert not (root / "benchmark.json").exists()
 
 
 @pytest.mark.parametrize(
@@ -2356,6 +2541,7 @@ def test_regression_step_compares_with_each_accepted_baseline(
     )
 
     assert BASELINE_ERROR not in result.output, result.output
+    assert NOT_COMPARED not in result.output, result.output
     if duration == "100":
         assert (result.returncode, result.conclusion) == (0, "success"), result.output
     else:
