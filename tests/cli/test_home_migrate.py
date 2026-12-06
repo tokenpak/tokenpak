@@ -2629,7 +2629,9 @@ def test_dry_run_and_doctor_read_real_write_locks_and_change_no_database(
         ("legacy-written-after", True),
         ("unreadable-epoch", True),
         ("overridden", False),
+        ("blank-override", True),
         ("dangling", False),
+        ("legacy-file", False),
     ],
 )
 def test_doctor_checks_migration_activity_only_while_a_migration_is_due(
@@ -2643,6 +2645,14 @@ def test_doctor_checks_migration_activity_only_while_a_migration_is_due(
     if state == "dangling":
         (legacy / "config.yaml").write_text("a: 1\n")
         _make_symlink(canonical, tmp_path / "missing", target_is_directory=True)
+    elif state == "legacy-file":
+        # `home migrate` has nothing to migrate when ~/.tokenpak is not a directory.
+        legacy.rmdir()
+        legacy.write_text("not a home\n")
+        canonical.mkdir()
+        (canonical / "config.yaml").write_text("a: 1\n")
+        assert run(as_json=True) == 0
+        assert json.loads(capsys.readouterr().out)["message"] == "nothing to migrate"
     elif state == "incomplete":
         _schema_conflict(legacy, canonical)
         assert run(apply=True) == EXIT_FAILURE
@@ -2666,6 +2676,10 @@ def test_doctor_checks_migration_activity_only_while_a_migration_is_due(
         custom = tmp_path / "custom"
         custom.mkdir()
         monkeypatch.setenv("TOKENPAK_HOME", str(custom))
+    elif state == "blank-override":
+        # A blank TOKENPAK_HOME is unset, as every home lookup reads it.
+        monkeypatch.setenv("TOKENPAK_HOME", "  ")
+        assert _paths.is_split_home()
     capsys.readouterr()
     monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
     monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
@@ -2686,9 +2700,39 @@ def test_doctor_checks_migration_activity_only_while_a_migration_is_due(
             "Home migration: TokenPak is in use: the proxy is in use (recent request)"
         )
     else:
-        # Ordinary use of a finished migration, a custom home or a dangling
-        # canonical link changes no Doctor row, count or exit code.
+        # Ordinary use of a finished migration, a custom home, a dangling
+        # canonical link or a legacy path that is not a directory changes no
+        # Doctor row, count or exit code.
         assert results[True] == results[False]
+
+
+def test_unexpected_idle_probe_error_is_reported_with_both_homes(homes, monkeypatch, capsys):
+    # A probe failure of any kind leaves the dry run its plan and reports the
+    # check as unverifiable, with the homes it was checking.
+    from tokenpak.cli.commands.doctor import run_doctor
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    (legacy / "settings.yaml").write_text("b: 2\n")
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("probe failed")
+
+    monkeypatch.setattr(home_migrate, "busy_reasons", broken)
+    problem = f"{legacy} -> {canonical}: probe failed"
+    before = tree_hash(legacy), tree_hash(canonical)
+    assert run(as_json=True) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["outcome"] == "planned" and report["busy"] == []
+    assert report["idle_check_error"] == problem
+    assert run() == 0
+    assert f"Note: the idle check could not complete: {problem}" in capsys.readouterr().out
+    row = _doctor_row(capsys, "home_migration_idle")
+    assert row["status"] == "warn"
+    assert row["message"] == f"Home migration idle check could not complete: {problem}"
+    run_doctor()
+    assert f"Home migration idle check could not complete: {problem}" in capsys.readouterr().out
+    assert (tree_hash(legacy), tree_hash(canonical)) == before
 
 
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
@@ -2971,7 +3015,56 @@ def test_windows_lock_reader_asks_only_for_bytes_readers_do_not_hold(
             assert events[index + 1] == ("unlocked", start, length)
 
 
-@pytest.mark.parametrize("sidecar", ["directory", "fifo", "dangling", "denied"])
+# Holds a POSIX write lock on bytes of a file (argv: path, start, length) until stdin closes.
+_BYTE_LOCK_HOLDER = """
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_NONBLOCK)
+fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, int(sys.argv[3]), int(sys.argv[2]))
+print("held", flush=True)
+sys.stdin.read()
+"""
+
+# Prints whether another process holds a lock on bytes of a file (argv: path, start, length).
+_BYTE_LOCK_READER = """
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_NONBLOCK)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, int(sys.argv[3]), int(sys.argv[2]))
+except OSError:
+    print("held")
+else:
+    print("free")
+"""
+
+
+@contextlib.contextmanager
+def _byte_lock_held(path: Path, start: int, length: int):
+    """Another process holds a POSIX write lock on bytes of *path* until the block ends."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", _BYTE_LOCK_HOLDER, os.fsencode(path), str(start), str(length)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert child.stdout.readline() == b"held\n"
+        yield
+    finally:
+        child.stdin.close()
+        child.wait(timeout=60)
+
+
+def _byte_lock_state(path: Path, start: int, length: int) -> str:
+    result = subprocess.run(
+        [sys.executable, "-c", _BYTE_LOCK_READER, os.fsencode(path), str(start), str(length)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+@pytest.mark.parametrize("sidecar", ["directory", "fifo", "locked-fifo", "dangling", "denied"])
 def test_preview_lock_reader_handles_unusual_shm_files(
     real_linux_idle_check, tmp_path, monkeypatch, capsys, sidecar
 ):
@@ -2983,7 +3076,7 @@ def test_preview_lock_reader_handles_unusual_shm_files(
     shm = Path(f"{db}-shm")
     if sidecar == "directory":
         shm.mkdir()
-    elif sidecar == "fifo":
+    elif sidecar in ("fifo", "locked-fifo"):
         os.mkfifo(shm)
     elif sidecar == "dangling":
         _make_symlink(shm, tmp_path / "missing")
@@ -2991,8 +3084,12 @@ def test_preview_lock_reader_handles_unusual_shm_files(
         shm.write_bytes(bytes(32768))
         shm.chmod(0)
     try:
-        assert run(as_json=True) == 0
-        report = json.loads(capsys.readouterr().out)
+        # SQLite cannot use a -shm that is not a regular file, so a lock on its
+        # WAL writer byte is not a SQLite writer.
+        held = sidecar == "locked-fifo"
+        with _byte_lock_held(shm, 120, 1) if held else contextlib.nullcontext():
+            assert run(as_json=True) == 0
+            report = json.loads(capsys.readouterr().out)
     finally:
         if sidecar == "denied":
             shm.chmod(0o600)
@@ -3001,6 +3098,62 @@ def test_preview_lock_reader_handles_unusual_shm_files(
         assert report["idle_check_error"] == f"{db}: [Errno 13] Permission denied: '{shm}'"
     else:
         assert "idle_check_error" not in report, report.get("idle_check_error")
+
+
+@pytest.mark.parametrize("held_here", ["database", "shm"])
+def test_lock_reader_keeps_locks_this_process_holds_on_its_own_files(tmp_path, held_here):
+    # Reading a lock opens and closes a descriptor, and closing any descriptor
+    # of a file drops every POSIX lock this process holds on it. The reader
+    # refuses a database or -shm that this process has open, whoever calls it.
+    if sys.platform != "linux":
+        pytest.skip("lists this process's descriptors through /proc/self/fd")
+    import fcntl
+
+    db = tmp_path / "state.db"
+    make_db(db, "CREATE TABLE t (a TEXT)")
+    shm = Path(f"{db}-shm")
+    if held_here == "database":
+        # BEGIN IMMEDIATE holds SQLite's RESERVED byte.
+        target, start = db, 0x40000001
+        holder = sqlite3.connect(db, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        release = holder.close
+    else:
+        # This process holds the WAL writer byte of a -shm without the database open.
+        target, start = shm, 120
+        shm.write_bytes(bytes(32768))
+        fd = os.open(shm, os.O_RDWR)
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, start)
+
+        def release():
+            os.close(fd)
+
+    def files():
+        # Reading a file here would drop the locks this test holds, so compare stat only.
+        found = {}
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                info = os.stat(f"{db}{suffix}")
+            except FileNotFoundError:
+                found[suffix] = None
+            else:
+                found[suffix] = (info.st_size, info.st_mtime_ns)
+        return found
+
+    try:
+        assert _byte_lock_state(target, start, 1) == "held"
+        before = files()
+        with pytest.raises(OSError) as caught:
+            home_migrate._check_no_writer(db)
+        assert str(caught.value) == (
+            f"{target} is already open in this process, and reading it would release "
+            "this process's SQLite locks on it"
+        )
+        assert files() == before
+        assert _byte_lock_state(target, start, 1) == "held"
+    finally:
+        release()
+    assert _byte_lock_state(target, start, 1) == "free"
 
 
 @pytest.mark.parametrize("journal", ["delete", "wal"])
@@ -3220,7 +3373,7 @@ def test_preview_lock_reader_lists_this_process_files_or_reports_it_cannot(
         assert set(listed) == {listing}
 
 
-@pytest.mark.parametrize("content", ["old-schema", "no-requests-table"])
+@pytest.mark.parametrize("content", ["old-schema", "no-requests-table", "bad-side-tables"])
 def test_doctor_closes_monitor_db_when_its_queries_fail(homes, capsys, content):
     # A connection left for the garbage collector keeps a descriptor of
     # monitor.db in this process, so a later probe here could not read its lock.
@@ -3235,6 +3388,13 @@ def test_doctor_closes_monitor_db_when_its_queries_fail(homes, capsys, content):
     db = canonical / "monitor.db"
     if content == "old-schema":
         make_db(db, "CREATE TABLE requests (id INTEGER)")
+    elif content == "bad-side-tables":
+        # The schema and budget checks find their tables but cannot read them.
+        make_db(
+            db,
+            "CREATE TABLE requests (id INTEGER); CREATE TABLE schema_version (x);"
+            " CREATE TABLE budget_alerts (x);",
+        )
     else:
         make_db(db, "CREATE TABLE other (id INTEGER)")
     enabled = gc.isenabled()
@@ -3247,6 +3407,9 @@ def test_doctor_closes_monitor_db_when_its_queries_fail(homes, capsys, content):
         if enabled:
             gc.enable()
     assert "could not" in output
+    if content == "bad-side-tables":
+        assert "DB schema version   could not check:" in output
+        assert "Budget controller   could not check:" in output
     info = db.stat()
     assert (info.st_dev, info.st_ino) not in held
 
@@ -3301,6 +3464,46 @@ def _strict_doctor(home: Path, cwd: Path, *args: str, **env_extra: str):
     return output
 
 
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_doctor_escapes_every_claude_code_result_field(homes, monkeypatch, capsys, as_json):
+    # The Claude Code checks build their message, remediation and detail from
+    # settings and paths; Doctor escapes each field it prints, whichever one
+    # carries an undecodable name.
+    from tokenpak.cli.commands import doctor, doctor_claude_code
+
+    def checks(output_json=False, verbose=False):
+        return 1, [
+            {"check": "cc_pass", "status": "pass", "message": "passed \udcfd", "detail": ""},
+            {
+                "check": "cc_\udcff",
+                "status": "fail",
+                "message": "message \udcff",
+                "remediation": "remediation \udcfe",
+                "detail": "detail \udc80\nsecond \ud800",
+            },
+        ]
+
+    monkeypatch.setattr(doctor_claude_code, "run_claude_code_checks", checks)
+    doctor.run_doctor(output_json=as_json, verbose=True, claude_code=True)
+    output = capsys.readouterr().out
+    _assert_no_surrogates(output)
+    if as_json:
+        report = json.loads(output)
+        _assert_no_surrogates(report)
+        (row,) = [check for check in report["checks"] if check["check"] == "cc_\\xff"]
+        assert row["status"] == "fail"
+        assert row["message"] == "message \\xff"
+        assert row["detail"] == "detail \\x80\nsecond \\ud800"
+        (row,) = [check for check in report["checks"] if check["check"] == "cc_pass"]
+        assert row["message"] == "passed \\xfd"
+    else:
+        assert "passed \\xfd" in output
+        assert "message \\xff" in output
+        assert "→ remediation \\xfe" in output
+        assert "detail \\x80" in output
+        assert "second \\ud800" in output
+
+
 def test_doctor_writes_every_line_on_a_strict_utf8_stream(tmp_path, byte_names):
     # Doctor prints paths and setting values outside its check rows too: the
     # --fix receipts, the --verbose env issues and the Claude Code results.
@@ -3330,6 +3533,7 @@ def test_doctor_writes_every_line_on_a_strict_utf8_stream(tmp_path, byte_names):
     assert "Claude Code" in output
     output = _strict_doctor(home, tmp_path, "--claude-code", "--json", ANTHROPIC_BASE_URL=url)
     report = json.loads(output)
+    _assert_no_surrogates(report)
     assert any("\\xff" in json.dumps(check, ensure_ascii=False) for check in report["checks"])
 
 
@@ -3372,7 +3576,10 @@ def test_doctor_reads_every_proxy_port_setting(
     assert code in (0, 1, 2)
     output = capsys.readouterr().out
     _assert_no_surrogates(output)
+    # Both proxy probes use the port: the health check and the degradation
+    # check, whose error handler would hide a crash in reading the setting.
     assert f"http://127.0.0.1:{port}/health" in asked
+    assert f"http://127.0.0.1:{port}/degradation" in asked
     if as_json:
         checks = {check["check"]: check for check in json.loads(output)["checks"]}
         assert f"port {port}" in checks["proxy_health"]["message"]
