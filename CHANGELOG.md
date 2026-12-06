@@ -132,6 +132,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - Full status handles malformed proxy health and concurrency fields without crashing. ([#665](https://github.com/tokenpak/tokenpak/pull/665))
 
+- Home migration dry runs and Doctor report unverifiable idle checks without opening databases, show undecodable file names escaped, and Doctor accepts any TOKENPAK_PORT value. ([#660](https://github.com/tokenpak/tokenpak/pull/660))
+
 - Home migration carries legacy-only YAML settings into the canonical home while preserving canonical values, reports unresolved conflicts as incomplete, and tells you to keep the legacy data. ([#376](https://github.com/tokenpak/tokenpak/pull/376))
 
 - Claude Code integrate, install and setup preserve unreadable or malformed settings and report the error before writing. ([#386](https://github.com/tokenpak/tokenpak/pull/386))
