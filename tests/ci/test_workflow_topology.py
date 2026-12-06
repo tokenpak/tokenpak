@@ -1359,6 +1359,49 @@ TRUST_RUN = """set -o pipefail
 python3 -m scripts.release_gate.trust_conformance \\
   --scope public --mode enforcing --json | tee trust-conformance.json
 """
+# Steps after each gate that keep running when the gate step fails.
+BENCHMARK_FOLLOW_UP = ("Format PR comment", "Post comment on PR", "Upload benchmark results")
+TRUST_FOLLOW_UP = ("Install gitleaks", "Scan incoming commits for secrets", "Upload trust evidence")
+# The changes job step whose output names the commit that the trust gate checks out.
+RANGE_RUN = """set -euo pipefail
+event="${{ github.event_name }}"
+head="${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
+if [[ "$event" == "pull_request" ]]; then
+  # A PR base tip can advance without being present in the feature
+  # head.  The merge base is the exact ancestor that owns the PR
+  # delta; comparing the two tips would also pull unrelated base-side
+  # commits into classification and trust scans.
+  base_tip="${{ github.event.pull_request.base.sha }}"
+  base="$(git merge-base "$base_tip" "$head")"
+elif [[ "$event" == "push" ]]; then
+  base="${{ github.event.before }}"
+  if [[ -z "$base" || "$base" == "0000000000000000000000000000000000000000" ]]; then
+    base="$(git rev-parse "${head}^")"
+  fi
+else
+  # Manual dispatches must name their exact audit range.  Guessing a
+  # base (or using base == head) would make the enforcing delta
+  # public-safety, license, and secret scans silently inspect zero
+  # incoming commits.
+  base="${{ inputs.base_sha }}"
+  if [[ -z "$base" || "$base" == "$head" ]]; then
+    echo "manual dispatch requires base_sha to name a distinct ancestor of $head" >&2
+    exit 1
+  fi
+  if [[ ! "$base" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    echo "manual dispatch base_sha must be one full commit SHA" >&2
+    exit 1
+  fi
+fi
+git cat-file -e "${base}^{commit}"
+git cat-file -e "${head}^{commit}"
+if ! git merge-base --is-ancestor "$base" "$head"; then
+  echo "comparison base $base is not an ancestor of head $head" >&2
+  exit 1
+fi
+echo "base=$base" >> "$GITHUB_OUTPUT"
+echo "head=$head" >> "$GITHUB_OUTPUT"
+"""
 REGRESSION_ERROR = "::error::Regression detected vs baseline (>5% mean latency increase)"
 BASELINE_ERROR = "::error::Could not load baseline/benchmark.json"
 TEST_ERROR = "::error::Benchmark tests failed during the baseline comparison"
@@ -1431,6 +1474,7 @@ def _assert_benchmark_gate_topology(workflow: dict) -> None:
         },
         {
             "name": "Generate benchmark report",
+            "id": "report",
             "run": "python scripts/generate_benchmarks_report.py\n"
             "test -f docs/BENCHMARKS.md\n"
             "test -f artifacts/benchmark-summary.json\n",
@@ -1441,6 +1485,48 @@ def _assert_benchmark_gate_topology(workflow: dict) -> None:
             "run": REGRESSION_RUN,
         },
     ], "benchmark gate job context changed: steps"
+    # A failed gate step still refreshes the PR comment and uploads the results.
+    names = [step.get("name") for step in steps]
+    assert [name for name in names[checked:] if name in BENCHMARK_FOLLOW_UP] == list(
+        BENCHMARK_FOLLOW_UP
+    ), "benchmark gate job context changed: later steps"
+    later = {name: steps[names.index(name)] for name in BENCHMARK_FOLLOW_UP}
+    comment = _assert_action(later["Post comment on PR"], "marocchino/sticky-pull-request-comment")
+    upload = _assert_action(later["Upload benchmark results"], "actions/upload-artifact")
+    assert later == {
+        "Format PR comment": {
+            "name": "Format PR comment",
+            "id": "comment",
+            "if": "${{ !cancelled() && github.event_name == 'pull_request'"
+            " && steps.report.outcome == 'success' }}",
+            "run": "COMPARE_FLAG=()\n"
+            'if [ -f "baseline/benchmark.json" ]; then\n'
+            "  COMPARE_FLAG=(--compare baseline/benchmark.json)\n"
+            "fi\n"
+            'python scripts/benchmark_comment.py benchmark.json "${COMPARE_FLAG[@]}"'
+            " > pr_comment.md\n"
+            "cat pr_comment.md\n",
+        },
+        "Post comment on PR": {
+            "name": "Post comment on PR",
+            "if": "${{ !cancelled() && github.event_name == 'pull_request'"
+            " && steps.comment.outcome == 'success' }}",
+            "uses": comment,
+            "with": {"header": "tokenpak-benchmarks", "path": "pr_comment.md"},
+        },
+        "Upload benchmark results": {
+            "name": "Upload benchmark results",
+            "uses": upload,
+            "if": "always()",
+            "with": {
+                "name": "benchmark-results",
+                "path": "benchmark.json\n"
+                "benchmark_output.txt\n"
+                "artifacts/benchmark-summary.json\n"
+                "docs/BENCHMARKS.md\n",
+            },
+        },
+    }, "benchmark gate job context changed: later steps"
 
 
 def _assert_trust_gate_topology(workflow: dict) -> None:
@@ -1504,8 +1590,82 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
             "  --ledger decisions/ledger/license.md \\\n"
             "  --annotation error\n",
         },
-        {"name": TRUST_STEP, "run": TRUST_RUN},
+        {"name": TRUST_STEP, "id": "trust_conformance", "run": TRUST_RUN},
     ], "trust gate job context changed: steps"
+    # A failed trust conformance run still gets the secret scan and the evidence upload.
+    names = [step.get("name") for step in steps]
+    assert names[checked : checked + len(TRUST_FOLLOW_UP)] == list(TRUST_FOLLOW_UP), (
+        "trust gate job context changed: later steps"
+    )
+    install, scan, evidence = steps[checked : checked + len(TRUST_FOLLOW_UP)]
+    assert install == {
+        "name": "Install gitleaks",
+        "id": "install_gitleaks",
+        "if": "${{ !cancelled() && steps.trust_conformance.outcome != 'skipped' }}",
+        "env": {
+            "GITLEAKS_VERSION": "8.18.4",
+            "GITLEAKS_SHA256": "ba6dbb656933921c775ee5a2d1c13a91046e7952e9d919f9bac4cec61d628e7d",
+        },
+        "run": "set -euo pipefail\n"
+        'url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}'
+        '/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"\n'
+        'curl -sSfL "$url" -o /tmp/gitleaks.tar.gz\n'
+        "printf '%s  %s\\n' \"$GITLEAKS_SHA256\" /tmp/gitleaks.tar.gz | sha256sum --check -\n"
+        "tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks\n"
+        "sudo install /tmp/gitleaks /usr/local/bin/gitleaks\n"
+        "gitleaks version\n",
+    }, "trust gate job context changed: later steps"
+    assert scan == {
+        "name": "Scan incoming commits for secrets",
+        "if": "${{ !cancelled() && steps.trust_conformance.outcome != 'skipped'"
+        " && steps.install_gitleaks.outcome == 'success' }}",
+        "run": "gitleaks detect \\\n"
+        "  --source . \\\n"
+        '  --log-opts="${{ needs.changes.outputs.base }}..${{ needs.changes.outputs.head }}" \\\n'
+        "  --redact --no-banner --exit-code 1 \\\n"
+        "  --report-format sarif --report-path gitleaks-report.sarif\n",
+    }, "trust gate job context changed: later steps"
+    assert evidence == {
+        "name": "Upload trust evidence",
+        "if": "always()",
+        "uses": _assert_action(evidence, "actions/upload-artifact"),
+        "with": {
+            "name": "risk-selected-trust-baseline",
+            "path": "trust-baseline.json\ntrust-conformance.json\ngitleaks-report.sarif\n",
+            "if-no-files-found": "warn",
+            "retention-days": "30",
+        },
+    }, "trust gate job context changed: later steps"
+
+    # The commit that the gate checks out: the changes job's head output, from its range step.
+    changes = workflow["jobs"]["changes"]
+    assert changes["outputs"]["head"] == "${{ steps.range.outputs.head }}", (
+        "trust gate job context changed: head output"
+    )
+    assert {key: value for key, value in changes.items() if key not in ("steps", "outputs")} == {
+        "name": "Changed-surface classifier",
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": "10",
+    }, "trust gate job context changed: changes job"
+    head = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
+    assert changes["steps"][:3] == [
+        {
+            "name": "Checkout exact change head",
+            "uses": _assert_action(changes["steps"][0], "actions/checkout"),
+            "with": {"fetch-depth": "0", "ref": head},
+        },
+        {
+            "name": "Set up Python",
+            "uses": _assert_action(changes["steps"][1], "actions/setup-python"),
+            "with": {"python-version": "3.11"},
+        },
+        {
+            "name": "Resolve exact comparison range",
+            "id": "range",
+            "shell": "bash",
+            "run": RANGE_RUN,
+        },
+    ], "trust gate job context changed: changes job steps"
 
 
 def test_benchmark_and_trust_gate_topology() -> None:
@@ -1811,6 +1971,148 @@ def test_gate_topology_rejects_weakened_commands(gate: str, level: str, old: str
 def test_gate_topology_rejects_added_moved_or_dropped_steps(gate: str, mutate) -> None:
     workflow = _benchmarks_workflow() if gate == "benchmark" else _workflow()
     mutate(workflow["jobs"]["benchmark" if gate == "benchmark" else "trust_baseline"]["steps"])
+    check = _assert_benchmark_gate_topology if gate == "benchmark" else _assert_trust_gate_topology
+
+    with pytest.raises(AssertionError, match="gate job context changed"):
+        check(workflow)
+
+
+def _named_step(workflow: dict, job: str, name: str) -> dict:
+    return next(step for step in workflow["jobs"][job]["steps"] if step.get("name") == name)
+
+
+def _set_key(workflow: dict, job: str, name: str, key: str, value: str | None) -> None:
+    step = _named_step(workflow, job, name)
+    if value is None:
+        del step[key]
+    else:
+        step[key] = value
+
+
+def _move_step(workflow: dict, job: str, name: str, before: str) -> None:
+    steps = workflow["jobs"][job]["steps"]
+    step = steps.pop(steps.index(_named_step(workflow, job, name)))
+    steps.insert(steps.index(_named_step(workflow, job, before)), step)
+
+
+BASE_COMMENT_IF = "github.event_name == 'pull_request'"
+
+
+@pytest.mark.parametrize(
+    ("gate", "mutate"),
+    [
+        pytest.param(
+            "benchmark",
+            lambda w: _set_key(w, "benchmark", "Format PR comment", "if", BASE_COMMENT_IF),
+            id="comment-skipped-after-a-failure",
+        ),
+        pytest.param(
+            "benchmark",
+            lambda w: _set_key(w, "benchmark", "Post comment on PR", "if", BASE_COMMENT_IF),
+            id="post-skipped-after-a-failure",
+        ),
+        pytest.param(
+            "benchmark",
+            lambda w: _set_key(w, "benchmark", "Format PR comment", "id", None),
+            id="comment-id-dropped",
+        ),
+        pytest.param(
+            "benchmark",
+            lambda w: _set_key(w, "benchmark", "Generate benchmark report", "id", None),
+            id="report-id-dropped",
+        ),
+        pytest.param(
+            "benchmark",
+            lambda w: _set_key(w, "benchmark", "Upload benchmark results", "if", "success()"),
+            id="upload-skipped-after-a-failure",
+        ),
+        pytest.param(
+            "benchmark",
+            lambda w: _move_step(w, "benchmark", "Format PR comment", REGRESSION_STEP),
+            id="comment-moved-before-the-gate",
+        ),
+        pytest.param(
+            "benchmark",
+            lambda w: w["jobs"]["benchmark"]["steps"].remove(
+                _named_step(w, "benchmark", "Post comment on PR")
+            ),
+            id="post-dropped",
+        ),
+        pytest.param(
+            "trust",
+            lambda w: _set_key(w, "trust_baseline", "Install gitleaks", "if", None),
+            id="gitleaks-install-skipped-after-a-failure",
+        ),
+        pytest.param(
+            "trust",
+            lambda w: _set_key(
+                w, "trust_baseline", "Scan incoming commits for secrets", "if", None
+            ),
+            id="gitleaks-scan-skipped-after-a-failure",
+        ),
+        pytest.param(
+            "trust",
+            lambda w: _set_key(
+                w, "trust_baseline", "Scan incoming commits for secrets", "if", "${{ always() }}"
+            ),
+            id="gitleaks-scan-after-a-failed-install",
+        ),
+        pytest.param(
+            "trust",
+            lambda w: _set_key(w, "trust_baseline", "Install gitleaks", "id", None),
+            id="gitleaks-install-id-dropped",
+        ),
+        pytest.param(
+            "trust",
+            lambda w: _set_key(w, "trust_baseline", "Upload trust evidence", "if", "success()"),
+            id="evidence-skipped-after-a-failure",
+        ),
+        pytest.param(
+            "trust",
+            lambda w: _move_step(w, "trust_baseline", "Install gitleaks", TRUST_STEP),
+            id="gitleaks-moved-before-the-gate",
+        ),
+        pytest.param(
+            "trust",
+            lambda w: w["jobs"]["changes"]["outputs"].update(
+                head="${{ steps.range.outputs.base }}"
+            ),
+            id="head-output-names-the-base",
+        ),
+        pytest.param(
+            "trust",
+            lambda w: _set_key(
+                w,
+                "changes",
+                "Resolve exact comparison range",
+                "run",
+                RANGE_RUN.replace('echo "head=$head"', 'echo "head=$base"'),
+            ),
+            id="range-head-is-the-base",
+        ),
+        pytest.param(
+            "trust",
+            lambda w: _set_key(
+                w,
+                "changes",
+                "Checkout exact change head",
+                "with",
+                {"fetch-depth": "0", "ref": "${{ github.event.pull_request.base.sha }}"},
+            ),
+            id="changes-checks-out-the-base",
+        ),
+        pytest.param(
+            "trust",
+            lambda w: w["jobs"]["changes"]["steps"].insert(
+                2, {"name": "Stub", "run": 'echo "head=0" >> "$GITHUB_OUTPUT"'}
+            ),
+            id="changes-step-added-before-range",
+        ),
+    ],
+)
+def test_gate_topology_pins_follow_up_steps_and_the_checked_commit(gate: str, mutate) -> None:
+    workflow = _benchmarks_workflow() if gate == "benchmark" else _workflow()
+    mutate(workflow)
     check = _assert_benchmark_gate_topology if gate == "benchmark" else _assert_trust_gate_topology
 
     with pytest.raises(AssertionError, match="gate job context changed"):
@@ -2312,6 +2614,12 @@ def test_regression_step_reports_each_outcome(
         # The whole run is in the log, not only the last 20 lines.
         saved = (root / "regression_output.txt").read_text(encoding="utf-8", errors="replace")
         assert saved.strip() in result.output
+        # The lines that explain each reported cause also follow the collapsed group.
+        after = result.output.split("::endgroup::", 1)[1]
+        if any(REGRESSION_ERROR in text for text in expected):
+            assert "Performance has regressed:" in after and REGRESSED in after, after
+        if any(text.startswith(BASELINE_ERROR + ", so") for text in expected):
+            assert "Failed to load" in after, after
     if baseline is not None:
         assert "Comparing against baseline..." in result.output
 
