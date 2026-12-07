@@ -42,6 +42,7 @@ import stat
 import sys
 import tempfile
 import time
+import uuid
 from codecs import BOM_UTF8
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -1642,18 +1643,27 @@ def _write_receipt(
     path = _paths.migration_receipt_path()
     affected = canonical
     tmp = None
+
+    def open_stage(_filename: str, flags: int) -> int:
+        nonlocal affected, tmp
+        for _ in range(10):
+            affected = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                fd = os.open(affected, flags, 0o600)
+            except FileExistsError:
+                pass
+            except PermissionError:
+                # Windows can report EACCES for an existing directory with O_EXCL.
+                if os.name != "nt" or not os.path.isdir(affected):
+                    raise
+            else:
+                tmp = affected
+                return fd
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), affected)
+
     try:
         canonical.mkdir(mode=0o700, parents=True, exist_ok=True)
-        affected = path.parent
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            dir=path.parent,
-            delete=False,
-        ) as stream:
-            tmp = affected = Path(stream.name)
+        with open(path, "x", encoding="utf-8", opener=open_stage) as stream:
             # Sample the filesystem clock when the staging file is created.
             # Linux file mtimes can lag the higher-resolution wall clock.
             cutoff_ns = fstat(stream.fileno()).st_mtime_ns
@@ -1665,7 +1675,13 @@ def _write_receipt(
         tmp = None
     except OSError as error:
         filename = os.fsdecode(error.filename) if error.filename is not None else affected
-        detail = error.strerror or str(error)
+        detail = error.strerror
+        if not detail:
+            if error.errno is not None:
+                detail = os.strerror(error.errno)
+            elif error.filename is None and len(error.args) == 1:
+                detail = str(error)
+            detail = detail or type(error).__name__
         message = f"{filename}: {detail}"
         if error.errno is not None:
             raise OSError(error.errno, message) from error

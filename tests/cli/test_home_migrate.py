@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
 import errno
 import hashlib
 import io
@@ -16,6 +17,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from codecs import BOM_UTF8
 from decimal import Decimal
 from pathlib import Path
@@ -1853,61 +1855,130 @@ def test_apply_preserves_old_receipt_staging_occupant(homes, tmp_path, occupant)
         assert staging.read_bytes() == (b"interrupted receipt" if occupant == "populated" else b"")
 
 
-def test_receipt_staging_collision_failure_and_retry(homes, monkeypatch, capsys):
+@pytest.mark.skipif(sys.platform != "win32", reason="requires a native Windows NTFS ACL")
+def test_apply_receipt_creation_denied_by_windows_acl(tmp_path):
+    home = tmp_path / "home"
+    legacy, canonical = home / ".tokenpak", home / ".tpk"
+    legacy.mkdir(parents=True)
+    canonical.mkdir()
+    for root in (legacy, canonical):
+        (root / "config.yaml").write_text("a: 1\n", encoding="utf-8")
+    occupied = canonical / ".home-migrated.json.other.tmp"
+    occupied.write_bytes(b"another attempt")
+    _, sid = next(
+        csv.reader([subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)])
+    )
+    env = {key: value for key, value in os.environ.items() if not key.startswith("TOKENPAK_")}
+    env.update(USERPROFILE=str(home), TOKENPAK_PORT="1", PYTHONIOENCODING="utf-8")
+    subprocess.run(["icacls", str(canonical), "/deny", f"*{sid}:(WD)"], check=True, timeout=10)
+    try:
+        with pytest.raises(PermissionError):
+            (canonical / "acl-probe").touch()
+        start = time.monotonic()
+        result = subprocess.run(
+            [sys.executable, "-m", "tokenpak", "home", "migrate", "--apply"],
+            cwd=Path(__file__).resolve().parents[2],
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+        print(f"Exit {result.returncode} in {time.monotonic() - start:.3f}s")
+        print(result.stdout, result.stderr, sep="\n")
+        assert result.returncode == EXIT_FAILURE
+        assert "Permission denied" in result.stderr
+        assert occupied.read_bytes() == b"another attempt"
+    finally:
+        subprocess.run(["icacls", str(canonical), "/remove:d", f"*{sid}"], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("include_link", [False, True], ids=["file-and-directory", "with-link"])
+def test_receipt_staging_collision_failure_and_retry(homes, monkeypatch, include_link):
     from tokenpak import _paths
 
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
     receipt = _paths.migration_receipt_path()
-    make_staging = home_migrate.tempfile.NamedTemporaryFile
-    get_names = home_migrate.tempfile._get_candidate_names
     replace = os.replace
+    occupied = canonical / f".{receipt.name}.occupied.tmp"
     failed = canonical / f".{receipt.name}.failed.tmp"
     retry = canonical / f".{receipt.name}.retry.tmp"
     directory = canonical / f".{receipt.name}.directory.tmp"
     link = canonical / f".{receipt.name}.link.tmp"
     target = canonical / "absent"
     directory.mkdir()
-    _make_symlink(link, target)
+    if include_link:
+        _make_symlink(link, target)
 
-    with make_staging(dir=canonical, prefix=f".{receipt.name}.", suffix=".tmp") as other:
-        occupied = Path(other.name)
-        other.write(b"another attempt")
-        other.flush()
-        occupied_name = occupied.name.removeprefix(f".{receipt.name}.").removesuffix(".tmp")
-        candidates = iter((occupied_name, "directory", "link", "failed", occupied_name, "retry"))
+    occupied.write_bytes(b"another attempt")
+    link_names = ("link",) if include_link else ()
+    candidates = iter(("occupied", "directory", *link_names, "failed", "occupied", "retry"))
+    monkeypatch.setattr(uuid, "uuid4", lambda: SimpleNamespace(hex=next(candidates)))
 
-        def create_staging(*args, **kwargs):
-            with monkeypatch.context() as patch:
-                patch.setattr(home_migrate.tempfile, "_get_candidate_names", lambda: candidates)
-                return make_staging(*args, **kwargs)
+    def interrupt_replace(source, dest):
+        if dest == receipt:
+            assert source == failed
+            raise KeyboardInterrupt
+        return replace(source, dest)
 
-        def fail_replace(source, dest):
-            if dest == receipt:
-                assert source == failed
-                raise OSError("injected receipt replacement failure")
-            return replace(source, dest)
-
-        monkeypatch.setattr(home_migrate.tempfile, "NamedTemporaryFile", create_staging)
-        with monkeypatch.context() as patch:
-            patch.setattr(os, "replace", fail_replace)
-            assert run(apply=True) == EXIT_FAILURE
-        assert f"{failed}: injected receipt replacement failure" in capsys.readouterr().err
-        assert not failed.exists()
-        assert _paths.read_migration_receipt() is None
-        assert run(apply=True) == 0
-        assert _paths.migration_receipt_complete(_paths.read_migration_receipt())
-        assert not retry.exists()
-        assert occupied.exists()
-        other.seek(0)
-        assert other.read() == b"another attempt"
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt_replace)
+        with pytest.raises(KeyboardInterrupt):
+            run(apply=True)
+    assert not failed.exists()
+    assert _paths.read_migration_receipt() is None
+    assert run(apply=True) == 0
+    assert _paths.migration_receipt_complete(_paths.read_migration_receipt())
+    assert not retry.exists()
+    assert occupied.read_bytes() == b"another attempt"
     assert directory.is_dir() and not list(directory.iterdir())
-    assert Path(_readlink(link)) == target
+    if include_link:
+        assert Path(_readlink(link)) == target
     assert not target.exists()
 
 
+@pytest.mark.timeout(5)
+def test_apply_bounds_receipt_staging_collisions(homes, monkeypatch, capsys):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    occupied = canonical / f".{_paths.migration_receipt_path().name}.occupied.tmp"
+    occupied.write_bytes(b"another attempt")
+    monkeypatch.setattr(uuid, "uuid4", lambda: SimpleNamespace(hex="occupied"))
+    assert run(apply=True) == EXIT_FAILURE
+    assert "File exists" in capsys.readouterr().err
+    assert occupied.read_bytes() == b"another attempt"
+    assert _paths.read_migration_receipt() is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows reports a directory collision as EACCES")
+def test_apply_does_not_retry_posix_permission_error(homes, monkeypatch, capsys):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    occupied = canonical / f".{_paths.migration_receipt_path().name}.occupied.tmp"
+    occupied.mkdir()
+    candidates = iter(("occupied", "retry"))
+    monkeypatch.setattr(uuid, "uuid4", lambda: SimpleNamespace(hex=next(candidates)))
+    open_file = os.open
+
+    def deny(filename, flags, *args, **kwargs):
+        if filename == occupied:
+            raise PermissionError(errno.EACCES, "Permission denied", filename)
+        return open_file(filename, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny)
+    assert run(apply=True) == EXIT_FAILURE
+    assert f"{occupied}: Permission denied" in capsys.readouterr().err
+    assert next(candidates) == "retry"
+    assert occupied.is_dir()
+
+
 @pytest.mark.parametrize(
-    "error_shape", ["message", "path", "errno", "errno_and_path", "errno_and_pathlike", "bytes"]
+    "error_shape",
+    ["message", "path", "errno", "errno_and_path", "errno_and_pathlike", "bytes", "empty_strerror"],
 )
 def test_receipt_write_diagnostic(homes, monkeypatch, capsys, error_shape):
     from tokenpak import _paths
@@ -1917,7 +1988,13 @@ def test_receipt_write_diagnostic(homes, monkeypatch, capsys, error_shape):
     receipt = _paths.migration_receipt_path()
     replace = os.replace
     attempted = []
-    detail = "injected receipt I/O failure"
+    original = OSError(errno.EIO, "", receipt)
+    write_receipt = home_migrate._write_receipt
+    detail = (
+        os.strerror(errno.EIO)
+        if error_shape == "empty_strerror"
+        else "injected receipt I/O failure"
+    )
 
     def fail_replace(source, dest):
         if dest != receipt:
@@ -1933,8 +2010,21 @@ def test_receipt_write_diagnostic(homes, monkeypatch, capsys, error_shape):
             raise OSError(errno.EIO, detail, str(source))
         if error_shape == "bytes":
             raise OSError(errno.EIO, detail, os.fsencode(source))
+        if error_shape == "empty_strerror":
+            original.filename = source
+            raise original
         raise OSError(errno.EIO, detail, source)
 
+    def check_error(*args, **kwargs):
+        try:
+            return write_receipt(*args, **kwargs)
+        except OSError as error:
+            if error_shape == "empty_strerror":
+                assert error.errno == errno.EIO
+                assert error.__cause__ is original
+            raise
+
+    monkeypatch.setattr(home_migrate, "_write_receipt", check_error)
     monkeypatch.setattr(os, "replace", fail_replace)
     assert run(apply=True) == EXIT_FAILURE
     (staging,) = attempted
