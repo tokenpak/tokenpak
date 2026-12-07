@@ -5,6 +5,9 @@ from contextlib import ExitStack
 from unittest.mock import Mock
 
 import pytest
+
+pytest.importorskip("fastapi", exc_type=ModuleNotFoundError)
+
 from fastapi.testclient import TestClient
 
 BASE_ENTRY = b'{"model":"m","tokens":1,"cost":0.5}'
