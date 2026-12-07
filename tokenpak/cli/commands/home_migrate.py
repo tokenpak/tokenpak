@@ -43,7 +43,9 @@ import sys
 import tempfile
 import time
 from codecs import BOM_UTF8
+from contextlib import suppress
 from dataclasses import dataclass, field
+from os import fstat
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -1630,8 +1632,6 @@ def _write_receipt(
     now_ns = time.time_ns()
     body = {
         "migrated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ns // 10**9)),
-        # Decimal seconds as text preserve every nanosecond through JSON readers.
-        "epoch": f"{now_ns}e-9",
         "source": str(legacy),
         "target": str(canonical),
         "summary": counts,
@@ -1642,9 +1642,23 @@ def _write_receipt(
     canonical.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = _paths.migration_receipt_path()
     tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            # Sample the filesystem clock when the staging file is created.
+            # Linux file mtimes can lag the higher-resolution wall clock.
+            cutoff_ns = fstat(stream.fileno()).st_mtime_ns
+            # Store exact decimal seconds in the format older readers understand.
+            body["epoch"] = f"{cutoff_ns}e-9"
+            stream.write(json.dumps(body, indent=2) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as error:
+        with suppress(OSError):
+            tmp.unlink()
+        if error.filename is None:
+            raise OSError(error.errno, error.strerror or str(error), tmp) from error
+        raise
 
 
 def add_arguments(parser: Any) -> None:
