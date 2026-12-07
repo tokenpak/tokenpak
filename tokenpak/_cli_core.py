@@ -1733,7 +1733,7 @@ def _cmd_reindex(args: CommandArgs) -> None:
         targets = list(cfg.paths)
         if not targets:
             print(
-                f"No registered vault paths in {cfg_path}.\n"
+                f"No registered vault paths in {_display_text(str(cfg_path))}.\n"
                 "Add one via `tokenpak vault add <path>` (paid) "
                 "or edit vault.yaml directly.",
                 file=sys.stderr,
@@ -1745,7 +1745,7 @@ def _cmd_reindex(args: CommandArgs) -> None:
         entry = cfg.find(requested)
         if entry is None:
             print(
-                f"Path not registered in {cfg_path}: {requested}\n"
+                f"Path not registered in {_display_text(str(cfg_path))}: {_display_text(requested)}\n"
                 "Register it before reindexing (`tokenpak vault add <path>` "
                 "in paid, or edit vault.yaml directly).",
                 file=sys.stderr,
@@ -1774,12 +1774,12 @@ def _cmd_reindex(args: CommandArgs) -> None:
     for entry in targets:
         target_path = entry.path
         if not Path(target_path).exists():
-            print(f"  ⚠ skipping (not found): {target_path}")
+            print(f"  ⚠ skipping (not found): {_display_text(target_path)}")
             vault_config.update_index_health(cfg, target_path, status="failed", duration_ms=0)
             any_failed = True
             continue
 
-        print(f"Reindexing: {target_path}")
+        print(f"Reindexing: {_display_text(target_path)}")
         # Reuse the existing _do_index path. Build a fresh argparse-like Namespace
         # so we don't mutate the caller's args.
         sub_args = argparse.Namespace(
@@ -1805,7 +1805,7 @@ def _cmd_reindex(args: CommandArgs) -> None:
                 status="failed",
                 duration_ms=duration_ms,
             )
-            print(f"  ✖ failed: {exc}", file=sys.stderr)
+            print(f"  ✖ failed: {_display_text(str(exc))}", file=sys.stderr)
             any_failed = True
 
     # Persist the updated health metadata.
@@ -1813,7 +1813,7 @@ def _cmd_reindex(args: CommandArgs) -> None:
 
     elapsed = time.perf_counter() - overall_start
     print(
-        f"\nReindex summary: {len(targets)} path(s) in {elapsed:.2f}s (index root: {registry_db})"
+        f"\nReindex summary: {len(targets)} path(s) in {elapsed:.2f}s (index root: {_display_text(str(registry_db))})"
     )
     if any_failed:
         sys.exit(1)
@@ -1844,7 +1844,9 @@ def cmd_index(args: CommandArgs) -> None:
 
         db_path = getattr(args, "db", os.path.join(os.getcwd(), ".tokenpak", "registry.db"))
         if not os.path.exists(db_path):
-            print(f"No index found at {db_path}. Run `tokenpak index <directory>` first.")
+            print(
+                f"No index found at {_display_text(str(db_path))}. Run `tokenpak index <directory>` first."
+            )
             return
         registry = BlockRegistry(db_path)
         stats = registry.get_stats()
@@ -1852,7 +1854,7 @@ def cmd_index(args: CommandArgs) -> None:
         sep = "────────────────────────────────────────"
         print("Vault Index Status")
         print(sep)
-        print(f"  Database:            {db_path}")
+        print(f"  Database:            {_display_text(str(db_path))}")
         print(f"  Total indexed files: {total}")
         if total == 0:
             print("  (no files indexed yet — run: tokenpak index <path>)")
