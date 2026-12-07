@@ -249,6 +249,32 @@ jobs:
             base="$(git rev-parse "$base_tip^{commit}")"
             # Exclude all target ancestors and include only merge resolution changes.
             merge_diff=" --remerge-diff"
+            # Remerge diffs cover two parents; reconstruct larger merges pairwise.
+            merges="$(git rev-list --min-parents=3 "$base..$head")"
+            for merge in $merges; do
+              parents="$(git show -s --format=%P "$merge")"
+              read -r -a parents <<< "$parents"
+              merged="${parents[0]}"
+              for parent in "${parents[@]:1}"; do
+                status=0
+                result="$(git merge-tree --write-tree --allow-unrelated-histories "$merged" "$parent")" || status=$?
+                # Exit 1 provides a conflict tree, just as a two-parent remerge does.
+                if [ "$status" -gt 1 ]; then
+                  echo "::error::Cannot reconstruct incoming merge $merge" >&2
+                  exit "$status"
+                fi
+                tree="${result%%$'\n'*}"
+                git cat-file -e "$tree^{tree}"
+                merged="$(git -c user.name=TokenPak -c user.email=hello@tokenpak.ai commit-tree "$tree" -p "$merged" -p "$parent" -m 'Secret scan automatic merge')"
+              done
+              # Detached synthetic roots must not exclude any original incoming parent.
+              expected="$(git -c user.name=TokenPak -c user.email=hello@tokenpak.ai commit-tree "$tree" -m 'Secret scan expected tree')"
+              actual="$(git rev-parse "$merge^{tree}")"
+              resolution="$(git -c user.name=TokenPak -c user.email=hello@tokenpak.ai commit-tree "$actual" -p "$expected" -m "Secret scan resolution for $merge")"
+              merge_diff="$merge_diff $expected..$resolution"
+            done
+            # Gitleaks can log a Git error yet return success; require patch generation.
+            git log -p --full-history "$base..$head" $merge_diff > /dev/null
           else
             base="${{ needs.changes.outputs.base }}"
             head="${{ needs.changes.outputs.head }}"
