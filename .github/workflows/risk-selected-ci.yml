@@ -238,10 +238,24 @@ jobs:
           gitleaks version
 
       - name: Scan incoming commits for secrets
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            head="${{ github.event.pull_request.head.sha }}"
+            base_tip="refs/remotes/origin/$BASE_REF"
+            if ! git show-ref --verify --quiet "$base_tip"; then
+              git fetch origin "refs/heads/$BASE_REF:$base_tip"
+            fi
+            base="$(git merge-base "$base_tip" "$head")"
+          else
+            base="${{ needs.changes.outputs.base }}"
+            head="${{ needs.changes.outputs.head }}"
+          fi
           gitleaks detect \
             --source . \
-            --log-opts="${{ needs.changes.outputs.base }}..${{ needs.changes.outputs.head }}" \
+            --log-opts="$base..$head" \
             --redact --no-banner --exit-code 1 \
             --report-format sarif --report-path gitleaks-report.sarif
 
