@@ -31,10 +31,9 @@ def test_slice_id_preserves_valid_unicode():
     assert block.slice_id == f"s_{digest}"
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX undecodable byte names")
 def test_slice_ids_distinguish_undecodable_names():
-    first = _block(os.fsdecode(b"a\xff"))
-    second = _block(os.fsdecode(b"a\xfe"))
+    first = _block("a\udcff")
+    second = _block("a\udcfe")
     assert first.slice_id != second.slice_id
 
 
@@ -151,9 +150,9 @@ def test_reindex_escapes_paths(tmp_path, monkeypatch, capsys, case, name):
 @pytest.mark.slow
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX undecodable byte names")
 @pytest.mark.parametrize("workers", [1, 2])
-@pytest.mark.parametrize("folder_name", ["input", os.fsdecode(b"in\xff")])
+@pytest.mark.parametrize("folder_name", [b"input", b"in\xff"])
 def test_index_undecodable_names(tmp_path, workers, folder_name):
-    folder = tmp_path / folder_name
+    folder = tmp_path / os.fsdecode(folder_name)
     filenames = [os.fsdecode(b"text\xff.txt"), os.fsdecode(b"text\xfe.txt"), "café.txt"]
     try:
         folder.mkdir()
