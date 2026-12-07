@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import io
 import json
 import os
+from contextlib import redirect_stdout
 from decimal import localcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ import pytest
 from tests.cli.test_home_migrate import _boundary_row, _doctor_row, _old_receipt, _split_fixture
 from tests.cli.test_home_migrate import homes as homes
 from tokenpak import _paths
+from tokenpak.cli.commands.doctor import run_doctor
 from tokenpak.core import config_loader
 
 
@@ -350,6 +353,227 @@ def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_json
             assert "config.yaml" in boundary["detail"]
 
 
+MODES = ["default", "verbose", "json"]
+
+
+def _doctor_strict_utf8(mode, *, fix=False, claude_code=False):
+    """Run Doctor into a strict UTF-8 stream; return (exit code, text, parsed JSON or None)."""
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="utf-8", errors="strict", write_through=True)
+    with redirect_stdout(out):
+        code = run_doctor(
+            fix=fix, verbose=mode == "verbose", output_json=mode == "json", claude_code=claude_code
+        )
+    out.flush()
+    text = raw.getvalue().decode("utf-8")
+    out.detach()
+    if mode != "json":
+        return code, text, None
+    parsed = json.loads(text)
+
+    def encodable(value):
+        if isinstance(value, str):
+            value.encode("utf-8")
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                encodable(key)
+                encodable(item)
+        elif isinstance(value, list):
+            for item in value:
+                encodable(item)
+
+    encodable(parsed)  # a strict consumer can re-encode every decoded string
+    return code, text, parsed
+
+
+def _check_row(parsed, name):
+    return next((c for c in parsed["checks"] if c["check"] == name), None)
+
+
+def _expect_in_mode(mode, parsed, text, row_name, *, message=None, detail=None):
+    """Assert exact rendered text for each mode; detail lines show only with --verbose or --json."""
+    if mode == "json":
+        row = _check_row(parsed, row_name)
+        assert row is not None
+        if message is not None:
+            assert message in row["message"]
+        if detail is not None:
+            assert detail in row["detail"]
+    else:
+        if message is not None:
+            assert message in text
+        if detail is not None:
+            assert (detail in text) == (mode == "verbose")
+
+
+@pytest.fixture
+def surrogate_home(tmp_path, monkeypatch):
+    """A home whose name has valid Unicode and a lone surrogate (POSIX undecodable byte)."""
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    home = tmp_path / "caf\u00e9-\udcff"
+    if os.name != "posix":
+        pytest.skip("this filesystem cannot create a name from an undecodable byte")
+    os.mkdir(home)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    from tokenpak.cli.commands import home_migrate
+
+    monkeypatch.setattr(home_migrate, "busy_reasons", lambda *a, **k: [])
+    return home
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_doctor_displays_legacy_filenames_in_strict_utf8(homes, monkeypatch, mode):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    _paths.migration_receipt_path().write_text('{"summary": {}, "epoch": 0}', encoding="utf-8")
+    valid_name = "artifacts/caf\u00e9.db"
+    undecodable_name = "artifacts/odd\udcff.db"
+    if os.name == "posix":
+        (legacy / "artifacts").mkdir()
+        (legacy / valid_name).touch()
+        with open(os.fsencode(legacy) + b"/artifacts/odd\xff.db", "wb"):
+            pass
+        newer = _paths.legacy_written_since_migration()
+        assert newer is not None
+        assert {valid_name, undecodable_name} <= set(newer[:3])
+    else:
+        # Windows cannot create a filename from an undecodable POSIX byte.
+        monkeypatch.setattr(
+            _paths, "legacy_written_since_migration", lambda: [valid_name, undecodable_name]
+        )
+
+    code, text, parsed = _doctor_strict_utf8(mode)
+
+    assert code in (1, 2)  # a warning (or a failure elsewhere): never a crash
+    _expect_in_mode(
+        mode,
+        parsed,
+        text,
+        "home_boundary",
+        message="legacy home written after migration",
+    )
+    if mode != "default":
+        detail = text if parsed is None else _check_row(parsed, "home_boundary")["detail"]
+        assert valid_name in detail
+        assert r"artifacts/odd\xff.db" in detail
+    if mode == "json":
+        assert _check_row(parsed, "home_boundary")["status"] == "warn"
+        assert parsed["exit_code"] == code
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_doctor_displays_legacy_yaml_keys_in_strict_utf8(homes, mode):
+    legacy, canonical = homes
+    (legacy / "config.yaml").write_text(
+        '"caf\\u00e9": 1\n"odd\\ud800": 2\na: 1\n', encoding="utf-8"
+    )
+    canonical.mkdir()
+    (canonical / "config.yaml").write_text("a: 1\n", encoding="utf-8")
+
+    code, text, parsed = _doctor_strict_utf8(mode)
+
+    assert code in (1, 2)
+    _expect_in_mode(
+        mode,
+        parsed,
+        text,
+        "home_config",
+        message="Ignored settings    2 only in ",
+        detail="Legacy-only settings: caf\u00e9, odd\\ud800.",
+    )
+    if mode == "json":
+        assert _check_row(parsed, "home_config")["status"] == "warn"
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("fixture", ["posix-undecodable", "portable-patch"])
+def test_doctor_displays_default_monitor_db_path_in_strict_utf8(
+    request, tmp_path, monkeypatch, mode, fixture
+):
+    if fixture == "posix-undecodable":
+        home = request.getfixturevalue("surrogate_home") / ".tpk"
+        home.mkdir()
+        expected_dir = str(home).replace("\udcff", "\\xff")
+    else:
+        # A filesystem that rejects the name still gets the same check from a patched home.
+        monkeypatch.delenv("TOKENPAK_DB", raising=False)
+        monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+        home = tmp_path / "caf\u00e9-\ud800"
+        monkeypatch.setattr(_paths, "home", lambda: home)
+        monkeypatch.setattr(_paths, "monitor_db", lambda *a, **k: None)
+        expected_dir = str(home).replace("\ud800", "\\ud800")
+
+    code, text, parsed = _doctor_strict_utf8(mode)
+
+    assert code in (1, 2)
+    expected = f"Monitor DB          not found \u2014 {expected_dir}/monitor.db"
+    assert "caf\u00e9-" in expected
+    _expect_in_mode(mode, parsed, text, "db_rowcount", message=expected)
+    if mode == "json":
+        assert _check_row(parsed, "db_rowcount")["status"] == "expected"  # before setup
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_doctor_displays_legacy_home_warning_path_in_strict_utf8(surrogate_home, mode):
+    legacy = surrogate_home / ".tokenpak"
+    legacy.mkdir()
+    (legacy / "config.yaml").write_text("a: 1\n", encoding="utf-8")
+
+    code, text, parsed = _doctor_strict_utf8(mode)
+
+    assert code in (1, 2)
+    expected_legacy = str(legacy).replace("\udcff", "\\xff")
+    _expect_in_mode(
+        mode,
+        parsed,
+        text,
+        "home_boundary",
+        message=f"~/.tpk/ boundary    legacy: {expected_legacy}",
+    )
+    if mode == "json":
+        assert _check_row(parsed, "home_boundary")["status"] == "warn"
+
+
+@pytest.mark.parametrize("mode", ["default", "verbose"])
+@pytest.mark.parametrize("scenario", ["create", "reset"])
+def test_doctor_displays_fix_output_paths_in_strict_utf8(surrogate_home, mode, scenario):
+    # Direct prints of paths: "Created <dir>", "Backed up invalid config", "Created <config>".
+    canonical = surrogate_home / ".tpk"
+    canonical.mkdir()
+    config = _paths.config_write_path()
+    if scenario == "reset":
+        config.write_text("a: [\n", encoding="utf-8")
+
+    code, text, _ = _doctor_strict_utf8(mode, fix=True)
+
+    def shown(path):
+        return str(path).replace("\udcff", "\\xff")
+
+    assert code == (2 if scenario == "reset" else 1)
+    assert f"  \u2713 Created {shown(canonical / 'cache')}" in text
+    assert f"  \u2713 Created {shown(config)}" in text
+    assert "caf\u00e9-\\xff" in text
+    if scenario == "reset":
+        assert f"  \u2713 Backed up invalid config \u2192 {shown(config)}.backup" in text
+        assert Path(str(config) + ".backup").read_text(encoding="utf-8") == "a: [\n"
+    assert (canonical / "cache").is_dir()
+
+
+def test_doctor_verbose_shows_valid_unicode_env_conflict_verbatim(homes, monkeypatch):
+    # Valid non-ASCII digits stay verbatim in the verbose "\u2192" line.
+    monkeypatch.setenv("TOKENPAK_PORT", "\uff18\uff10\uff18\uff10")
+
+    code, text, _ = _doctor_strict_utf8("verbose")
+
+    assert code in (1, 2)
+    assert (
+        "         \u2192 TOKENPAK_PORT=\uff18\uff10\uff18\uff10 (non-default; expected 8766)"
+        in text
+    )
+
+
 @pytest.mark.parametrize("state", ["complete", "legacy-written", "incomplete"])
 @pytest.mark.parametrize(
     ("date_fields", "expected"),
@@ -369,6 +593,7 @@ def test_doctor_checks_receipt_epoch_for_legacy_writes(homes, capsys, epoch_json
                 ("whitespace", " \t"),
                 ("numeric-text", "0"),
                 ("other-text", "legacy display date"),
+                ("lone-surrogate", "\ud800"),
                 ("zero", 0),
                 ("negative", -1),
                 ("fractional", 0.5),
@@ -512,3 +737,297 @@ def test_doctor_displays_first_three_valid_unresolved_paths(homes, capsys):
         "left items unresolved (for example data/caf\u00e9.db, 0,  state.json ), so"
         in row["detail"]
     )
+
+
+def _capture_output(call):
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="utf-8", errors="strict", write_through=True)
+    try:
+        with redirect_stdout(out):
+            code = call()
+        return code, raw.getvalue().decode("utf-8")
+    finally:
+        out.detach()
+
+
+DISPLAY_VALUES = [
+    pytest.param("caf\u00e9", "caf\u00e9", id="unicode"),
+    pytest.param("caf\u00e9-\udcff-\ud800", "caf\u00e9-\\xff-\\ud800", id="surrogates"),
+]
+
+
+@pytest.mark.parametrize(("value", "shown"), DISPLAY_VALUES)
+@pytest.mark.parametrize("field", ["check", "code", "trace_id", "reason"])
+@pytest.mark.parametrize("passed", [True, False])
+def test_stream_json_display_preserves_fields(monkeypatch, value, shown, field, passed):
+    from tokenpak.cli.commands.doctor import run_stream_check
+    from tokenpak.companion import stream
+
+    result = {
+        "check": "stream_guard",
+        "flagged": passed,
+        "code": "TPK_STREAM_TRUNCATED" if passed else None,
+        "trace_id": "trace-1",
+        "event_written": passed,
+        "reason": None,
+        "passed": passed,
+    }
+    result[field] = value
+    expected = {**result, field: shown}
+    monkeypatch.setattr(stream, "self_check", lambda: result)
+
+    code, text = _capture_output(lambda: run_stream_check(output_json=True))
+
+    parsed = json.loads(text)
+    json.dumps(parsed, ensure_ascii=False).encode("utf-8", "strict")
+    assert parsed == expected
+    assert result[field] == value  # formatting must not mutate diagnostic data
+    assert code == (0 if passed else 2)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_doctor_port_display_uses_shared_escape(homes, monkeypatch, mode):
+    from tokenpak.cli.commands import doctor
+
+    # Current main falls back to port 8766 for an invalid integer while still
+    # displaying the original setting. A POSIX environment can hold byte 0xff.
+    if os.name != "posix":
+        pytest.skip("requires POSIX surrogateescape environment values")
+    monkeypatch.setenv("TOKENPAK_PORT", "caf\u00e9-\udcff")
+    assert doctor._proxy_port() == 8766
+    code, text, parsed = _doctor_strict_utf8(mode)
+    _expect_in_mode(
+        mode,
+        parsed,
+        text,
+        "env_conflicts",
+        detail="TOKENPAK_PORT=caf\u00e9-\\xff (non-default; expected 8766)",
+    )
+    assert code in (1, 2)
+
+
+@pytest.mark.parametrize(("value", "shown"), DISPLAY_VALUES)
+@pytest.mark.parametrize("passed", [True, False])
+def test_stream_text_display_preserves_result(monkeypatch, value, shown, passed):
+    from tokenpak.cli.commands.doctor import run_stream_check
+    from tokenpak.companion import stream
+
+    monkeypatch.setattr(
+        stream, "self_check", lambda: {"passed": passed, "code": value, "flagged": passed}
+    )
+    code, text = _capture_output(run_stream_check)
+    assert shown in text
+    assert ("0 errors, 0 warnings." if passed else "1 error, 0 warnings.") in text
+    assert code == (0 if passed else 2)
+
+
+def test_stream_json_display_preserves_nested_values(monkeypatch):
+    from tokenpak.cli.commands.doctor import run_stream_check
+    from tokenpak.companion import stream
+
+    result = {
+        "passed": False,
+        "reason": {"\ud800": ["caf\u00e9-\udcff", None, False, 0, -1, 0.5, [], {}]},
+    }
+    monkeypatch.setattr(stream, "self_check", lambda: result)
+    code, text = _capture_output(lambda: run_stream_check(output_json=True))
+    parsed = json.loads(text)
+    json.dumps(parsed, ensure_ascii=False).encode("utf-8", "strict")
+    assert parsed == {
+        "passed": False,
+        "reason": {"\\ud800": ["caf\u00e9-\\xff", None, False, 0, -1, 0.5, [], {}]},
+    }
+    assert code == 2
+
+
+@pytest.mark.parametrize(("value", "shown"), DISPLAY_VALUES)
+@pytest.mark.parametrize("field", ["name", "host", "output"])
+@pytest.mark.parametrize("deploy", [False, True])
+def test_fleet_display_preserves_result(monkeypatch, value, shown, field, deploy):
+    from tokenpak.cli.commands import doctor
+
+    agent = {"name": "agent", "host": "host", "user": "user"}
+    result = {
+        "name": "agent",
+        "host": "host",
+        "success": False,
+        "output": "failure",
+        "errors": 2,
+        "warnings": 1,
+    }
+    result[field] = value
+    calls = []
+
+    def remote(actual, fix=False):
+        calls.append((actual, fix))
+        return result
+
+    monkeypatch.setattr(doctor, "load_fleet_config", lambda: {"agents": [agent]})
+    monkeypatch.setattr(doctor, "_run_remote_doctor", remote)
+    monkeypatch.setattr(doctor, "_deploy_doctor", lambda actual: result)
+    code, text = _capture_output(lambda: doctor.run_fleet_doctor(fix=True, deploy=deploy))
+
+    assert shown in text
+    assert "2 errors, 1w" in text
+    assert "Fleet: 2 total error(s), 1 total warning(s) across 1 agents" in text
+    assert ("Deploy failed" in text) == deploy
+    assert calls == [(agent, True)]
+    assert result[field] == value
+    assert code == 2
+
+
+@pytest.mark.parametrize(("value", "shown"), DISPLAY_VALUES)
+def test_lifecycle_display_preserves_update_version(homes, monkeypatch, value, shown):
+    from tokenpak.cli.commands import doctor
+
+    monkeypatch.setattr(doctor, "_update_state", lambda: ("available", value))
+    monkeypatch.setattr(doctor, "_route_state", lambda: ("unknown", None))
+    monkeypatch.setattr(doctor, "_proxy_state", lambda: "stopped")
+    monkeypatch.setattr(doctor, "_proxy_owned", lambda: None)
+    code, text = _capture_output(lambda: doctor.run_doctor(lifecycle=True))
+    assert f"{shown} available" in text
+    assert code == 0
+
+
+@pytest.mark.parametrize("mode", ["verbose", "json"])
+@pytest.mark.parametrize("status", ["pass", "fail"])
+def test_claude_display_preserves_fields(homes, monkeypatch, mode, status):
+    from tokenpak.cli.commands import doctor_claude_code
+
+    value = "caf\u00e9-\udcff-\ud800"
+    shown = "caf\u00e9-\\xff-\\ud800"
+    result = {
+        "check": value,
+        "message": value,
+        "detail": value,
+        "remediation": value,
+        "status": status,
+    }
+    monkeypatch.setattr(
+        doctor_claude_code,
+        "run_claude_code_checks",
+        lambda **kwargs: (int(status == "fail"), [result]),
+    )
+    code, text, parsed = _doctor_strict_utf8(mode, claude_code=True)
+    if parsed is not None:
+        row = _check_row(parsed, shown)
+        assert row == {"check": shown, "status": status, "message": shown, "detail": shown}
+        assert parsed["exit_code"] == code
+    else:
+        assert text.count(shown) >= (2 if status == "pass" else 3)
+    if status == "fail":
+        assert code == 2
+    assert result["message"] == value
+
+
+@pytest.mark.parametrize("caller", ["click", "argparse", "operation"])
+def test_doctor_production_callers_display_paths(surrogate_home, monkeypatch, caller):
+    from tokenpak import _cli_core
+    from tokenpak.cli.commands import doctor
+    from tokenpak.cli.commands.exec import _op_health_check
+
+    monkeypatch.setattr(doctor, "_proxy_get", lambda *args, **kwargs: None)
+    monkeypatch.setattr(doctor, "_proxy_state", lambda: "stopped")
+    monkeypatch.setattr(doctor, "_route_state", lambda: ("unknown", None))
+    monkeypatch.setattr(doctor, "_proxy_owned", lambda: None)
+    monkeypatch.setattr(doctor, "_update_state", lambda: ("unknown", None))
+
+    def call():
+        try:
+            if caller == "click":
+                return doctor.doctor_cmd.callback(
+                    fix=False,
+                    fleet=False,
+                    deploy=False,
+                    verbose=False,
+                    output_json=False,
+                    claude_code=False,
+                    stream=False,
+                    lifecycle=False,
+                )
+            if caller == "argparse":
+                _cli_core.cmd_doctor(SimpleNamespace())
+                return 0
+            return _op_health_check({}, dry_run=False)
+        except SystemExit as exc:
+            return exc.code
+
+    code, text = _capture_output(call)
+    assert "caf\u00e9-\\xff/.tpk/monitor.db" in text
+    assert code == (0 if caller == "argparse" else 1)
+
+
+@pytest.mark.parametrize(("errors", "warnings", "expected"), [(0, 0, 0), (0, 1, 1), (1, 0, 2)])
+@pytest.mark.parametrize("caller", ["click", "argparse"])
+def test_fleet_production_callers_preserve_exit_codes(
+    monkeypatch, errors, warnings, expected, caller
+):
+    from tokenpak import _cli_core
+    from tokenpak.cli.commands import doctor
+
+    agent = {"name": "caf\u00e9-\udcff-\ud800", "host": "host", "user": "user"}
+    result = {
+        **agent,
+        "success": not errors,
+        "output": "detail",
+        "errors": errors,
+        "warnings": warnings,
+    }
+    monkeypatch.setattr(doctor, "load_fleet_config", lambda: {"agents": [agent]})
+    monkeypatch.setattr(doctor, "_run_remote_doctor", lambda *args: result)
+    monkeypatch.setattr(doctor, "_deploy_doctor", lambda *args: result)
+
+    def call():
+        with pytest.raises(SystemExit) as exc:
+            if caller == "click":
+                doctor.doctor_cmd.callback(
+                    fix=False,
+                    fleet=True,
+                    deploy=True,
+                    verbose=False,
+                    output_json=False,
+                    claude_code=False,
+                    stream=False,
+                    lifecycle=False,
+                )
+            else:
+                _cli_core.cmd_doctor(SimpleNamespace(fleet=True, deploy=True))
+        return exc.value.code
+
+    code, text = _capture_output(call)
+    assert "caf\u00e9-\\xff-\\ud800" in text
+    assert code == expected
+
+
+@pytest.mark.parametrize("output_json", [False, True])
+@pytest.mark.parametrize("passed", [False, True])
+def test_stream_production_caller_preserves_exit_code(monkeypatch, output_json, passed):
+    from tokenpak.cli.commands import doctor
+    from tokenpak.companion import stream
+
+    monkeypatch.setattr(
+        stream, "self_check", lambda: {"passed": passed, "code": "caf\u00e9-\ud800"}
+    )
+
+    def call():
+        with pytest.raises(SystemExit) as exc:
+            doctor.doctor_cmd.callback(
+                fix=False,
+                fleet=False,
+                deploy=False,
+                verbose=False,
+                output_json=output_json,
+                claude_code=False,
+                stream=True,
+                lifecycle=False,
+            )
+        return exc.value.code
+
+    code, text = _capture_output(call)
+    if output_json:
+        result = json.loads(text)
+        json.dumps(result, ensure_ascii=False).encode("utf-8", "strict")
+        assert result == {"passed": passed, "code": "caf\u00e9-\\ud800"}
+    else:
+        assert "caf\u00e9-\\ud800" in text
+    assert code == (0 if passed else 2)

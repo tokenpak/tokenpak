@@ -93,7 +93,11 @@ jobs:
         continue-on-error: true
 
       # ── Run benchmark suite ───────────────────────────────────────────
+      # The compile and comparison steps record the exit status of their
+      # pytest run as an output and keep running the later steps as before.
+      # The last step of the job fails it when either run failed.
       - name: Run compile benchmarks
+        id: compile
         run: |
           pytest tests/benchmarks/ \
             -v \
@@ -102,7 +106,9 @@ jobs:
             --benchmark-sort=mean \
             --tb=short \
             2>&1 | tee benchmark_output.txt
-          echo "--- BENCHMARK EXIT CODE: $? ---"
+          status=${PIPESTATUS[0]}
+          echo "--- BENCHMARK EXIT CODE: $status ---"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
 
       # ── Enforce thresholds (hard gate) ───────────────────────────────
       - name: Check latency thresholds
@@ -118,18 +124,38 @@ jobs:
 
       # ── Regression detection (compare to baseline) ───────────────────
       - name: Regression detection vs baseline
+        id: comparison
         if: github.event_name == 'pull_request'
         run: |
           if [ -f "baseline/benchmark.json" ]; then
             echo "Comparing against baseline..."
-            pytest tests/benchmarks/ \
+            status=0
+            output=$(pytest tests/benchmarks/ \
               --benchmark-json=benchmark.json \
               --benchmark-compare=baseline/benchmark.json \
               --benchmark-compare-fail=mean:5% \
-              --no-header -q 2>&1 | tail -20 || {
-                echo "⚠️  Regression detected vs baseline (>5% mean latency increase)"
-                exit 1
-              }
+              --no-header -q 2>&1) || status=$?
+            printf '%s\n' "$output" | tail -20
+            if [ "$status" -eq 0 ] && grep -q -F -e "Can't compare. No benchmark files in" <<< "$output"; then
+              # pytest-benchmark warns when it cannot load the baseline, and
+              # exits 0 when no benchmark ran to compare with it.
+              echo "::group::Full output of the comparison run"
+              printf '%s\n' "$output"
+              echo "::endgroup::"
+              echo "::error::pytest-benchmark could not load baseline/benchmark.json and compared nothing, although its run exited 0; see its warning above"
+              status=1
+            elif [ "$status" -ne 0 ]; then
+              # pytest exits 1 for a regression and for a failed test, and
+              # pytest-benchmark names a regression in its output.
+              echo "::group::Full output of the comparison run"
+              printf '%s\n' "$output"
+              echo "::endgroup::"
+              if grep -q -e 'Performance has regressed:' <<< "$output"; then
+                echo "::error::Regression detected vs baseline (>5% mean latency increase)"
+              fi
+              echo "::error::The baseline comparison run (pytest tests/benchmarks/ --benchmark-compare=baseline/benchmark.json) failed with exit $status; see its output above"
+            fi
+            echo "status=$status" >> "$GITHUB_OUTPUT"
           else
             echo "No baseline found — skipping regression comparison"
           fi
@@ -172,3 +198,20 @@ jobs:
           name: benchmark-baseline
           path: benchmark.json
           overwrite: true
+
+      - name: Fail on a failed benchmark run
+        if: ${{ !cancelled() }}
+        env:
+          COMPILE_STATUS: ${{ steps.compile.outputs.status }}
+          COMPARISON_STATUS: ${{ steps.comparison.outputs.status }}
+        run: |
+          failed=0
+          if [ "${COMPILE_STATUS:-0}" != 0 ]; then
+            echo "::error::Run compile benchmarks: pytest tests/benchmarks/ failed with exit $COMPILE_STATUS"
+            failed=1
+          fi
+          if [ "${COMPARISON_STATUS:-0}" != 0 ]; then
+            echo "::error::Regression detection vs baseline recorded status $COMPARISON_STATUS; see the errors in that step"
+            failed=1
+          fi
+          exit "$failed"

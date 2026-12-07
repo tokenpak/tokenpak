@@ -2,7 +2,7 @@
 title: Integration coverage baseline
 rung: 5
 audience: Developers evaluating the integration test surface and coverage gaps.
-updated: 2026-12-02
+updated: 2026-12-06
 status: current
 ---
 
@@ -69,15 +69,61 @@ supplies this baseline.
 The approximately 21.619 percentage point difference between the displayed
 percentages is **not a regression measurement**: selection, source, dependencies
 and denominator differ. The historical receipt does not pin an exact source SHA
-in the issue. A current combined-suite result remains unmeasured here.
+in the issue. The minimum-version combined-suite run below is a separate
+measurement with the full extras installed.
 
 The integration job has no per-job 80% requirement. The separate Coverage Gate
-installs `.[dev,full]` and runs `pytest tests/ -q --tb=short --cov=tokenpak
---cov-report=xml:coverage-combined.xml --cov-report=term-missing
---cov-fail-under=80`. That step remains advisory through
-`continue-on-error: true`; threshold breaches remain visible. This document
-does not lower the floor, remove the threshold, change advisory behavior or
-change release policy. The release workflow is a separate gate.
+installs `.[dev,full]` and enforces a **56%** combined-suite floor. Its retained
+check name, `Coverage Gate (≥80%)`, is historical; the step is no longer
+advisory and has no `continue-on-error`. The release workflow is a separate gate.
+
+The `dev` extra requires **pytest-cov 7.1.0 or newer**. Upstream
+[6.0.0 added `--cov-precision`, 6.1.0 fixed terminal-report precision, and
+7.1.0 fixed inconsistent total coverage across reporting settings](https://github.com/pytest-dev/pytest-cov/blob/v7.1.0/CHANGELOG.rst).
+The minimum includes all three changes because the gate combines XML and
+terminal reports and uses the resulting total to enforce the floor. `uv.lock`
+already resolves pytest-cov 7.1.0; its declared minimum matches `pyproject.toml`.
+
+The minimum-version verification uses Python 3.12.3 on Ubuntu 24.04.4 LTS
+(x86_64, kernel 7.0.0-38-generic), pytest 9.2.0 and coverage.py 7.18.0.
+Node is not used by this Python coverage command. This verification is limited
+to that environment; it does not qualify other Python or OS versions.
+Install the gate's full extras and pin the minimum in a fresh virtual
+environment with `pip install -e '.[dev,full]' 'pytest-cov==7.1.0'`.
+Confirm `pip show pytest-cov` reports 7.1.0 and `pip check` succeeds. Before
+running tests, clear inherited `TOKENPAK_` variables and point `TOKENPAK_HOME`,
+`TOKENPAK_ENTRIES_DIR`, `TOKENPAK_VAULT_INDEX`, `TOKENPAK_VAULT_INDEX_PATH` and
+`TOKENPAK_COMPANION_JOURNAL_DIR` into a fresh temporary directory; leave
+`TOKENPAK_COMPANION_MEMORY_DIRS` unset. The test conftest then isolates the home
+used during collection and execution.
+
+The current combined command, run from the checkout root in that environment, is:
+
+```bash
+pytest tests/ -q --tb=short --cov=tokenpak --cov-report=xml:coverage-combined.xml --cov-report=term-missing --cov-precision=12 --cov-fail-under=56
+```
+
+On 2026-12-06, at `16b26348e7cb4a3e24046a86eb9acb256c1a2ea0`
+(main `5e0b357f1b2a0d7921c55689d607f1d8df8bbe53` merged into this
+dependency/documentation branch), the command accepted all options and
+produced both reports. Terminal coverage was **59.522137007919%**:
+61,856 covered of 103,921 statements (42,065 missing). The XML reported
+the same covered/valid counts and `line-rate="0.5952"`.
+The 56% coverage requirement passed, and pytest exited **0**: 17,466 passed,
+331 skipped, 57 warnings and 13 subtests passed in 1,206.36 seconds.
+
+This refresh includes PR #639, which isolates
+`tests/test_update_pep668.py::test_explicit_update_returns_nonzero_on_package_manager_failure`
+from pending-update state. That test caused the earlier 2026-12-05 combined
+run to exit 1. The focused update suites now pass on both the merged main
+base and this branch (68 tests each), preserving pending-update behavior.
+An isolated pytest-cov 4.1.0 probe of the same command still exited 4 because
+`--cov-precision=12` was unrecognized.
+
+The frozen `dev` lockfile install also succeeded on Python 3.12.3 using
+`uv sync --frozen --python /usr/bin/python3 --extra dev` in a separate virtual
+environment. Both installations passed `pip check`; the lockfile resolved
+pytest-cov 7.1.0 without changing any resolved package version.
 
 ## Largest missing areas
 
@@ -99,6 +145,5 @@ lines in this selection; other suites may cover them.
 To reproduce the ranking, count each XML class's `lines/line` elements with
 `hits="0"` and sort descending. This is line coverage, not branch coverage,
 client compatibility qualification or end-to-end provider validation. Python
-3.10 and 3.11 were not run locally. Before choosing a threshold strategy for
-issue #161, measure the full-extra combined command separately and retain its
-collection errors, failures, skips and coverage denominator.
+3.10 and 3.11 were not run locally. The full-extra combined result above retains
+its exit status, skips and denominator separately from this integration-only ranking.
