@@ -30,6 +30,16 @@ def tmp_db(tmp_path, monkeypatch):
     return cfg, db
 
 
+@pytest.fixture
+def legacy_tmp_db(tmp_db, monkeypatch):
+    """Keep legacy 185K-token requests in a deterministic soft-block band."""
+    monkeypatch.setattr(
+        "tokenpak.proxy.spend_guard._context_window.get_model_max_context",
+        lambda model: 200_000,
+    )
+    return tmp_db
+
+
 def _opus_body(content: str | int = "hi", max_tokens: int = 4000) -> bytes:
     if isinstance(content, int):
         content = "x" * content
@@ -51,9 +61,18 @@ class TestSmallRequestForwards:
 
 
 class TestRunawayBlocks:
-    def test_runaway_blocks_then_replay(self, tmp_db):
-        cfg, _ = tmp_db
-        # 600K-token user message → blocks
+    @pytest.mark.parametrize(
+        ("chars", "kind"),
+        [(1_000, "forward"), (740_000, "block"), (800_000, "hard_block")],
+    )
+    def test_fixed_context_thresholds(self, legacy_tmp_db, chars, kind):
+        cfg, _ = legacy_tmp_db
+        out = evaluate(_opus_body(chars), "claude-opus-4-7", "sess-threshold", {}, config=cfg)
+        assert out.kind == kind
+
+    def test_runaway_blocks_then_replay(self, legacy_tmp_db):
+        cfg, _ = legacy_tmp_db
+        # 740K chars / 4 = 185K tokens: 90–100% of the fixed 200K context.
         runaway = _opus_body(740_000, max_tokens=4000)
         out_block = evaluate(runaway, "claude-opus-4-7", "sess-replay", {}, config=cfg)
         assert out_block.kind == "block"
@@ -64,8 +83,8 @@ class TestRunawayBlocks:
         # Body must be byte-identical to the original runaway request
         assert out_replay.body == runaway
 
-    def test_runaway_blocks_then_cancel(self, tmp_db):
-        cfg, _ = tmp_db
+    def test_runaway_blocks_then_cancel(self, legacy_tmp_db):
+        cfg, _ = legacy_tmp_db
         runaway = _opus_body(740_000, max_tokens=4000)
         out_block = evaluate(runaway, "claude-opus-4-7", "sess-cancel", {}, config=cfg)
         assert out_block.kind == "block"
@@ -76,8 +95,8 @@ class TestRunawayBlocks:
         out_after = evaluate(_opus_body("hello"), "claude-opus-4-7", "sess-cancel", {}, config=cfg)
         assert out_after.kind == "forward"
 
-    def test_ambiguous_re_prompts(self, tmp_db):
-        cfg, _ = tmp_db
+    def test_ambiguous_re_prompts(self, legacy_tmp_db):
+        cfg, _ = legacy_tmp_db
         runaway = _opus_body(740_000, max_tokens=4000)
         evaluate(runaway, "claude-opus-4-7", "sess-amb", {}, config=cfg)
         out = evaluate(
@@ -87,10 +106,10 @@ class TestRunawayBlocks:
 
 
 class TestTIPDirectivesE2E:
-    def test_tip_allow_once_bypasses(self, tmp_db):
-        cfg, _ = tmp_db
+    def test_tip_allow_once_bypasses(self, legacy_tmp_db):
+        cfg, _ = legacy_tmp_db
         # 740K chars / 4 ≈ 185K tokens → in [180K, 200K) → soft block
-        # under v1.5.2 defaults (90% ≤ projected_input < 100%). TIP
+        # under the fixed 200K context (90% ≤ projected_input < 100%). TIP
         # allow=once with sufficient ceiling clears the soft block.
         body = _opus_body("[TIP: allow=once max=$15] " + "x" * 740_000, max_tokens=4000)
         out = evaluate(body, "claude-opus-4-7", "sess-tip-allow", {}, config=cfg)
@@ -109,8 +128,8 @@ class TestTIPDirectivesE2E:
         assert payload["spend_guard"]["type"] == "tokenpak_spend_guard_estimate"
         assert "estimate" in payload["spend_guard"]
 
-    def test_tip_cancel_discards_pending(self, tmp_db):
-        cfg, _ = tmp_db
+    def test_tip_cancel_discards_pending(self, legacy_tmp_db):
+        cfg, _ = legacy_tmp_db
         runaway = _opus_body(740_000)
         evaluate(runaway, "claude-opus-4-7", "sess-tip-cancel", {}, config=cfg)
         out = evaluate(
@@ -136,28 +155,32 @@ class TestHardBlock:
 
 
 class TestAntiLoop:
-    def test_repeated_blocked_request_anti_loops(self, tmp_db):
-        cfg, _ = tmp_db
-        # Use a different session for each iteration's first block; same
-        # request_hash should hit the anti-loop cache. We verify by
-        # checking the audit log for 'anti_loop_hit' events.
+    def test_repeated_blocked_request_anti_loops(self, legacy_tmp_db):
+        cfg, _ = legacy_tmp_db
+        # The anti-loop cache is session-scoped. Cancel the hold so retries
+        # reach that cache instead of the pending-intent reprompt path.
         runaway = _opus_body(740_000, max_tokens=4000)
         # First call — blocks normally, stores pending.
-        evaluate(runaway, "claude-opus-4-7", "sess-loop-A", {}, config=cfg)
-        # Different session, same body — anti-loop kicks in.
+        first = evaluate(runaway, "claude-opus-4-7", "sess-loop-A", {}, config=cfg)
+        assert first.kind == "block"
+        cancelled = evaluate(_opus_body("no"), "claude-opus-4-7", "sess-loop-A", {}, config=cfg)
+        assert cancelled.kind == "cancel"
+        # Same session and body — anti-loop kicks in.
         for _ in range(3):
-            out = evaluate(runaway, "claude-opus-4-7", f"sess-loop-{_}", {}, config=cfg)
+            out = evaluate(runaway, "claude-opus-4-7", "sess-loop-A", {}, config=cfg)
             assert out.kind == "block"
+            assert out.audit_event == "anti_loop_hit"
         rows = query_recent(cfg.audit_db_path, limit=20)
         events = [r["event_type"] for r in rows]
         assert "anti_loop_hit" in events
 
 
 class TestConcurrentSessions:
-    def test_session_a_blocked_does_not_affect_session_b(self, tmp_db):
-        cfg, _ = tmp_db
+    def test_session_a_blocked_does_not_affect_session_b(self, legacy_tmp_db):
+        cfg, _ = legacy_tmp_db
         runaway = _opus_body(740_000, max_tokens=4000)
-        evaluate(runaway, "claude-opus-4-7", "sess-A", {}, config=cfg)
+        blocked = evaluate(runaway, "claude-opus-4-7", "sess-A", {}, config=cfg)
+        assert blocked.kind == "block"
         # Session B small request — must still pass.
         out = evaluate(_opus_body("hi"), "claude-opus-4-7", "sess-B", {}, config=cfg)
         assert out.kind == "forward"
@@ -174,15 +197,15 @@ class TestDisabled:
 
 
 class TestAuditTrail:
-    def test_block_writes_audit_row(self, tmp_db):
-        cfg, db = tmp_db
+    def test_block_writes_audit_row(self, legacy_tmp_db):
+        cfg, db = legacy_tmp_db
         runaway = _opus_body(740_000)
         evaluate(runaway, "claude-opus-4-7", "sess-audit", {}, config=cfg)
         rows = query_recent(db, session_id="sess-audit", limit=10)
         assert any(r["event_type"] == "block" for r in rows)
 
-    def test_replay_writes_audit_row(self, tmp_db):
-        cfg, db = tmp_db
+    def test_replay_writes_audit_row(self, legacy_tmp_db):
+        cfg, db = legacy_tmp_db
         runaway = _opus_body(740_000)
         evaluate(runaway, "claude-opus-4-7", "sess-audit2", {}, config=cfg)
         evaluate(_opus_body("yes"), "claude-opus-4-7", "sess-audit2", {}, config=cfg)
