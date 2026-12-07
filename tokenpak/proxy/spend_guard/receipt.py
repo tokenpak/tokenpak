@@ -72,7 +72,11 @@ class ProofField:
 
     @classmethod
     def known(cls, value: Any) -> "ProofField":
-        """A proven datum the runtime actually observed."""
+        """An observed datum, or unavailability for a non-finite scalar.
+
+        An observed container remains available; rendering replaces its
+        non-finite members with null without discarding its other evidence.
+        """
         if isinstance(value, float) and not math.isfinite(value):
             return cls.unavailable("value_not_finite")
         return cls(available=True, value=value)
@@ -240,7 +244,8 @@ def _field_from_record(record: Mapping[str, Any], *keys: str, missing_reason: st
     """Pull the first present (non-None) key from ``record`` as a proven field.
 
     A key present with a falsy value (``0``, ``0.0``, ``""``) is still *proven*;
-    absent, ``None``, and non-finite float values yield explicit unavailability.
+    absent and ``None`` values try the next key. An observed non-finite float
+    reports ``value_not_finite`` without substituting a lower-priority key.
     """
     for key in keys:
         value = record.get(key, _MISSING)

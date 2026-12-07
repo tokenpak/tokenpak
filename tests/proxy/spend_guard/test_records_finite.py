@@ -3,6 +3,7 @@
 
 import io
 import json
+import logging
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -18,12 +19,154 @@ from tokenpak.proxy import server as proxy_server
 from tokenpak.proxy.spend_guard import block_response
 from tokenpak.proxy.spend_guard.audit import query_recent, write_audit
 from tokenpak.proxy.spend_guard.contracts import PreflightDecision, RiskEstimate, TIPDirective
+from tokenpak.proxy.spend_guard.orchestrator import _audit
 from tokenpak.proxy.spend_guard.pending import PendingStore, reset_schema_cache_for_testing
 from tokenpak.proxy.spend_guard.receipt import ProofField, build_request_receipt, render_receipt
 from tokenpak.proxy.spend_guard.rolling_caps import CapBreach
 
 NONFINITE = (float("nan"), float("inf"), float("-inf"))
 UNAVAILABLE = {"available": False, "reason": "value_not_finite"}
+
+
+@pytest.mark.parametrize("column", ["projected_tokens", "projected_cost"])
+@pytest.mark.parametrize(
+    "value,tokens,cost,error_tokens,error_cost",
+    [
+        (None, 0, 0.0, None, None),
+        (0, 0, 0.0, None, None),
+        (-1, -1, -1.0, None, None),
+        (1.5, 1, 1.5, None, None),
+        (False, 0, 0.0, None, None),
+        (True, 1, 1.0, None, None),
+        (" 0 ", 0, 0.0, None, None),
+        ([], 0, 0.0, None, None),
+        ({}, 0, 0.0, None, None),
+        (float("nan"), None, None, "ValueError", "IntegrityError"),
+        (float("inf"), None, float("inf"), "OverflowError", None),
+        (float("-inf"), None, float("-inf"), "OverflowError", None),
+        (10**400, None, None, "OverflowError", "OverflowError"),
+        ("unknown", None, None, "ValueError", "ValueError"),
+        ("\ud800", None, None, "ValueError", "ValueError"),
+        ([1], None, None, "TypeError", "TypeError"),
+        ({"value": 1}, None, None, "TypeError", "TypeError"),
+        (object(), None, None, "TypeError", "TypeError"),
+    ],
+)
+def test_audit_sql_conversion_contract(
+    tmp_path, caplog, column, value, tokens, cost, error_tokens, error_cost
+):
+    """SQL refusal and accepted values stay independent of JSON normalization."""
+    path = str(tmp_path / "audit.db")
+    cfg = SimpleNamespace(audit_db_path=path)
+    _audit(cfg, "allow", "kept", projected_tokens=7, projected_cost=0.5)
+    with caplog.at_level(logging.DEBUG, logger="tokenpak.proxy.spend_guard.audit"):
+        _audit(
+            cfg,
+            "block",
+            "tested",
+            **{column: value},
+            tip=TIPDirective(max_tokens=3),
+            extra={"finite": 2},
+        )
+    rows = query_recent(path, session_id="tested")
+    expected, error = (tokens, error_tokens) if column == "projected_tokens" else (cost, error_cost)
+    if error:
+        assert rows == []
+        assert f"write failed: {error}:" in caplog.text
+    else:
+        (row,) = rows
+        sql_column = "projected_cost_usd" if column == "projected_cost" else column
+        assert row[sql_column] == expected
+        assert loads_strict(row["tip_directive_json"]) == {"max_tokens": 3}
+        assert loads_strict(row["extra_json"]) == {"finite": 2}
+        assert "write failed" not in caplog.text
+    (kept,) = query_recent(path, session_id="kept")
+    assert (kept["projected_tokens"], kept["projected_cost_usd"]) == (7, 0.5)
+
+
+ALIASES = [
+    ("id", "request_id", "request_id"),
+    ("estimated_cost", "cost", "cost.estimated_cost_usd"),
+    ("cache_read_tokens", "cache_read", "context.cache_read_tokens"),
+    ("would_have_saved", "saved_cost", "optimization.would_have_saved_tokens"),
+    ("agent_id", "agent", "trail.agent_id"),
+]
+
+
+def _receipt_field(output, path):
+    for key in path.split("."):
+        output = output[key]
+    return output
+
+
+@pytest.mark.parametrize("first,alternate,path", ALIASES)
+@pytest.mark.parametrize(
+    "row_kind", ["absent", "null", "zero", "text", "negative", "fractional", "bool", "empty"]
+)
+def test_receipt_alias_precedence_preserved(first, alternate, path, row_kind):
+    values = {
+        "null": None,
+        "zero": 0,
+        "text": " 0 ",
+        "negative": -1,
+        "fractional": 1.5,
+        "bool": False,
+        "empty": [],
+    }
+    row = {alternate: 7}
+    if row_kind != "absent":
+        row[first] = values[row_kind]
+    expected = 7 if row_kind in ("absent", "null") else values[row_kind]
+    output = loads_strict(render_receipt(build_request_receipt(row)))
+    assert _receipt_field(output, path) == {"available": True, "value": expected}
+
+
+@pytest.mark.parametrize("first,alternate,path", ALIASES)
+@pytest.mark.parametrize("value", NONFINITE)
+def test_receipt_nonfinite_first_alias_is_observed(first, alternate, path, value):
+    output = loads_strict(render_receipt(build_request_receipt({first: value, alternate: 7})))
+    assert _receipt_field(output, path) == UNAVAILABLE
+
+
+@pytest.mark.parametrize("value", NONFINITE)
+@pytest.mark.parametrize("slot", ["context_included", "context_dropped", "optimization_methods"])
+def test_receipt_observed_composites_remain_available(value, slot):
+    composite = [{"finite": 4, "nested": (value, {"value": value}), "empty": []}]
+    field = ProofField.known(composite)
+    assert field.available and field.value is composite
+    receipt = build_request_receipt({}, **{slot: composite})
+    section, key = {
+        "context_included": ("context", "included"),
+        "context_dropped": ("context", "dropped"),
+        "optimization_methods": ("optimization", "methods"),
+    }[slot]
+    output = loads_strict(render_receipt(receipt))
+    assert output[section][key] == {
+        "available": True,
+        "value": [{"finite": 4, "nested": [None, {"value": None}], "empty": []}],
+    }
+    assert composite[0]["nested"][0] is value
+
+
+@pytest.mark.parametrize(
+    "row,expected",
+    [
+        ({"cost": 7}, {"available": True, "value": 7}),
+        ({"estimated_cost": None, "cost": 7}, {"available": True, "value": 7}),
+        ({"estimated_cost": float("inf"), "cost": 7}, UNAVAILABLE),
+    ],
+)
+def test_receipt_alias_through_cli(monkeypatch, row, expected):
+    from tokenpak.cli import request_explorer
+    from tokenpak.cli.commands import debug
+    from tokenpak.proxy.spend_guard.receipt import ReceiptDebugPointer
+
+    monkeypatch.setattr(request_explorer, "get_request_by_id", lambda _: {"id": "1", **row})
+    monkeypatch.setattr(
+        debug, "_resolve_debug_pointer", lambda _: ReceiptDebugPointer(present=False)
+    )
+    output = loads_strict(debug._render_request_receipt("1"))
+    assert output["cost"]["estimated_cost_usd"] == expected
 
 
 def test_receipt_record():
@@ -88,10 +231,13 @@ def test_audit_json(tmp_path, column):
         path,
         event_type="block",
         session_id="session",
+        projected_tokens=7,
+        projected_cost=0.5,
         tip=TIPDirective(max_cost_usd=nan, max_tokens=inf, unknown_keys=[neg_inf]),
         extra={"values": NONFINITE, "original": b"data"},
     )
     (row,) = query_recent(path, session_id="session")
+    assert (row["projected_tokens"], row["projected_cost_usd"]) == (7, 0.5)
     expected = (
         {"max_cost_usd": None, "max_tokens": None, "unknown_keys": [None]}
         if column == "tip_directive_json"

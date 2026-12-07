@@ -94,7 +94,12 @@ def write_audit(
     tip: Any = None,  # TIPDirective | None
     extra: Optional[dict[str, Any]] = None,
 ) -> None:
-    """Insert one audit row. Best-effort — never raises into caller."""
+    """Insert one audit row. Best-effort — never raises into caller.
+
+    Strict JSON normalization applies to the TIP and extra payloads only.
+    Projected SQL values retain their existing conversions and insert refusal;
+    a failed insert is logged and does not write a substitute accounting row.
+    """
     try:
         path = _db_path(audit_db_path)
         conn = sqlite3.connect(str(path), timeout=5.0)
