@@ -1452,10 +1452,10 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
         "timeout-minutes": "15",
     }, "trust gate job context changed: job"
     steps = job["steps"]
-    assert len(steps) == 13, "trust gate job context changed: steps"
+    assert len(steps) == 14, "trust gate job context changed: steps"
     checkout = _assert_action(steps[0], "actions/checkout")
     setup = _assert_action(steps[1], "actions/setup-python")
-    evidence = _assert_action(steps[11], "actions/upload-artifact")
+    evidence = _assert_action(steps[12], "actions/upload-artifact")
     # The secret scan and the evidence upload keep their `if` conditions from
     # before the gate could fail, and the last step fails the job on a
     # recorded failure.
@@ -1467,6 +1467,10 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
         },
         {"name": "Set up Python", "uses": setup, "with": {"python-version": "3.11"}},
         {"name": "Install trust-test dependencies", "run": 'python -m pip install -e ".[dev]"'},
+        {
+            "name": "Verify PR template changelog test execution",
+            "run": "python tests/docs/observe_pr_template_changelog.py",
+        },
         {
             "name": "Structural identity, layout, and repository hygiene",
             "env": {"BRANCH_NAME": "${{ github.head_ref || github.ref_name }}"},

@@ -653,7 +653,7 @@ def test_heading_with_an_unsure_character_has_no_anchor_to_check(character, gith
     ],
 )
 def test_anchor_another_element_may_take_is_reported(tmp_path, target, reason):
-    (tmp_path / "AGENTS.md").write_text(target, encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text(target, encoding="utf-8", newline="")
     (link,) = repository_links(f"See [AGENTS.md]({_GOOD}).")
     problems = link_problems(link, tmp_path)
     if reason is None:
