@@ -245,17 +245,18 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             head="${{ github.event.pull_request.head.sha }}"
             base_tip="refs/remotes/origin/$BASE_REF"
-            if ! git show-ref --verify --quiet "$base_tip"; then
-              git fetch origin "refs/heads/$BASE_REF:$base_tip"
-            fi
-            base="$(git merge-base "$base_tip" "$head")"
+            git fetch --no-tags origin "+refs/heads/$BASE_REF:$base_tip"
+            base="$(git rev-parse "$base_tip^{commit}")"
+            # Exclude all target ancestors and include only merge resolution changes.
+            merge_diff=" --remerge-diff"
           else
             base="${{ needs.changes.outputs.base }}"
             head="${{ needs.changes.outputs.head }}"
+            merge_diff=""
           fi
           gitleaks detect \
             --source . \
-            --log-opts="$base..$head" \
+            --log-opts="$base..$head$merge_diff" \
             --redact --no-banner --exit-code 1 \
             --report-format sarif --report-path gitleaks-report.sarif
 
