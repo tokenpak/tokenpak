@@ -328,7 +328,7 @@ class VaultWatcher:
         watched = [str(Path(p).expanduser().resolve()) for p in self.config.watch_paths]
         print(f"[tokenpak] Watching {len(watched)} path(s) — press Ctrl+C to stop")
         for p in watched:
-            print(f"  → {p}")
+            print(f"  → {p.encode('utf-8', 'backslashreplace').decode('utf-8')}")
         print(f"  debounce: {self.config.debounce_ms}ms | recursive: {self.config.recursive}")
         print()
 
