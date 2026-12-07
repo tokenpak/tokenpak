@@ -19,6 +19,7 @@ import time
 from codecs import BOM_UTF8
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -781,7 +782,7 @@ def test_doctor_split_then_migrated_info_then_newer_legacy_warning(homes, capsys
     assert "tokenpak home migrate" in row.get("detail", "")
 
 
-@pytest.mark.parametrize(("later_ns", "expected"), [(0, "pass"), (100, "warn")])
+@pytest.mark.parametrize(("later_ns", "expected"), [(0, "pass"), (4_000_000, "warn")])
 def test_doctor_compares_new_receipt_to_same_and_later_filesystem_ticks(
     homes, capsys, monkeypatch, later_ns, expected
 ):
@@ -790,8 +791,11 @@ def test_doctor_compares_new_receipt_to_same_and_later_filesystem_ticks(
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
     tick = 1_700_000_000_000_000_100
-    monkeypatch.setattr(home_migrate.time, "time", lambda: tick / 1_000_000_000)
-    monkeypatch.setattr(home_migrate.time, "time_ns", lambda: tick)
+    # The clock used for filesystem mtimes can lag time.time_ns() on Linux.
+    monkeypatch.setattr(home_migrate.time, "time_ns", lambda: tick + 17_600_000)
+    monkeypatch.setattr(
+        home_migrate, "fstat", lambda fd: SimpleNamespace(st_mtime_ns=tick), raising=False
+    )
     assert run(apply=True) == 0
 
     config = legacy / "config.yaml"
@@ -1810,6 +1814,25 @@ def test_apply_refuses_when_the_earlier_receipt_cannot_be_cleared(homes, capsys)
     assert "could not clear the earlier migration receipt" in err
     assert "Nothing was changed" in err
     assert not (canonical / "fleet.yaml").exists()
+
+
+def test_apply_refuses_a_dangling_receipt_staging_link(homes, tmp_path, capsys):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    receipt = _paths.migration_receipt_path()
+    staging = canonical / f".{receipt.name}.tmp"
+    target = tmp_path / "missing-receipt"
+    _make_symlink(staging, target)
+
+    assert run(apply=True, as_json=True) == EXIT_FAILURE
+    output = capsys.readouterr()
+    assert json.loads(output.out)["receipt"] == "failed"
+    assert staging.name in output.err
+    assert Path(_readlink(staging)) == target
+    assert not target.exists()
+    assert not receipt.exists()
 
 
 def test_receipt_write_failure_is_reported_not_claimed_as_done(homes, monkeypatch, capsys):
