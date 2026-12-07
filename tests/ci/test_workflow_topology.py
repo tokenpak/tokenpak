@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -42,7 +43,377 @@ def _rehearsal_workflow() -> dict:
     )
 
 
-def _assert_rehearsal_build_topology(rehearsal: dict) -> None:
+# Fixed contracts, independent of either workflow: changing both must still fail.
+RELEASE_VERIFICATION_RUNS = {
+    "Verify package": "twine check dist/*",
+    "Assert dist/ purity (only .whl + .tar.gz)": "set -euo pipefail\n"
+    "shopt -s nullglob\n"
+    "extras=()\n"
+    "for f in dist/*; do\n"
+    '  base="$(basename "$f")"\n'
+    '  case "$base" in\n'
+    "    *.whl|*.tar.gz) ;;\n"
+    '    *) extras+=("$base") ;;\n'
+    "  esac\n"
+    "done\n"
+    'if [ "${#extras[@]}" -gt 0 ]; then\n'
+    '  echo "ERROR: dist/ contains non-distribution '
+    'files: ${extras[*]}" >&2\n'
+    '  echo "       PyPI publish would fail. See '
+    'dist-purity contract above." >&2\n'
+    "  exit 1\n"
+    "fi\n"
+    'echo "dist/ purity check OK:"\n'
+    "ls -la dist/\n",
+    "Assert sdist / wheel content purity (Std 30 §13.1 R9)": "set -euo pipefail\n"
+    "if unzip -l dist/*.whl | grep -E "
+    "'_internal/|tests/_internal/'; "
+    "then\n"
+    '  echo "::error::wheel contains '
+    "_internal/ paths — Std 30 §13.1 "
+    'violation"\n'
+    "  exit 1\n"
+    "fi\n"
+    "if tar -tzf dist/*.tar.gz | grep -E "
+    "'_internal/|tests/_internal/'; "
+    "then\n"
+    '  echo "::error::sdist contains '
+    "_internal/ paths — Std 30 §13.1 "
+    'violation"\n'
+    "  exit 1\n"
+    "fi\n"
+    'echo "✅  sdist + wheel content '
+    'purity: no _internal/ paths"\n',
+    "Verify byte-reproducibility across a different umask": "set -euo pipefail\n"
+    'scratch="$(mktemp -d)"\n'
+    'mkdir -p "$scratch/src"\n'
+    "# git archive gives a pristine copy "
+    "of the exact committed tree —\n"
+    "# no .git history, no leftover "
+    "build/ or dist/ from the step\n"
+    "# above — so this rebuild can't "
+    "accidentally reuse anything the\n"
+    "# first build produced.\n"
+    "git archive HEAD | tar -x -C "
+    '"$scratch/src"\n'
+    "(\n"
+    '  cd "$scratch/src"\n'
+    "  umask 002\n"
+    "  python -m build --no-isolation "
+    '--outdir "$scratch/dist"\n'
+    "  python "
+    "scripts/release_gate/normalize_sdist.py "
+    '"$scratch"/dist/*.tar.gz\n'
+    "  python "
+    "scripts/release_gate/normalize_wheel.py "
+    '"$scratch"/dist/*.whl\n'
+    ")\n"
+    "fail=0\n"
+    "for f in dist/*; do\n"
+    '  base="$(basename "$f")"\n'
+    '  other="$scratch/dist/$base"\n'
+    '  if [ ! -f "$other" ]; then\n'
+    '    echo "::error::reproducibility '
+    "check: $base not produced by the "
+    'umask-002 rebuild" >&2\n'
+    "    fail=1\n"
+    "    continue\n"
+    "  fi\n"
+    '  if ! cmp -s "$f" "$other"; then\n'
+    '    echo "::error::reproducibility '
+    "check: $base differs between umask "
+    "022 and umask 002 builds — "
+    "reproducible-build normalization "
+    'regressed" >&2\n'
+    "    fail=1\n"
+    "  fi\n"
+    "done\n"
+    'rm -rf "$scratch"\n'
+    'if [ "$fail" -ne 0 ]; then\n'
+    "  exit 1\n"
+    "fi\n"
+    'echo "✅  byte-identical across umask '
+    '022 and umask 002 rebuilds"\n',
+}
+
+REHEARSAL_PREREQUISITES = {
+    "preflight": {
+        "name": "Preflight — guard tag prefix",
+        "runs-on": "ubuntu-latest",
+        "outputs": {"rehearsal_tag": "${{ steps.tag.outputs.tag }}"},
+        "steps": [
+            {
+                "name": "Compute rehearsal tag",
+                "id": "tag",
+                "run": 'if [[ "${{ github.event_name }}" == "schedule" ]]; then\n'
+                '  TAG="rehearsal-$(date -u +%Y-%m-%d-%H%M)"\n'
+                "else\n"
+                '  TAG="${{ github.event.inputs.tag }}"\n'
+                '  if [[ "$TAG" == "rehearsal-AUTO" ]]; then\n'
+                '    TAG="rehearsal-$(date -u +%Y-%m-%d-%H%M)"\n'
+                "  fi\n"
+                "fi\n"
+                'if [[ ! "$TAG" =~ ^rehearsal- ]]; then\n'
+                "  echo \"::error::Tag $TAG does not start with 'rehearsal-' "
+                '— refusing"\n'
+                "  exit 1\n"
+                "fi\n"
+                'echo "tag=$TAG" >> "$GITHUB_OUTPUT"\n'
+                'echo "Rehearsal tag: $TAG"\n',
+            }
+        ],
+    },
+    "install-shape-matrix": {
+        "name": "Install-shape matrix (slim/dev/full)",
+        "needs": "preflight",
+        "runs-on": "ubuntu-latest",
+        "strategy": {
+            "fail-fast": "false",
+            "matrix": {
+                "shape": ["slim", "dev", "full"],
+                "python-version": ["3.10", "3.11", "3.12", "3.13"],
+            },
+        },
+        "steps": [
+            {"uses": "actions/checkout"},
+            {
+                "name": "Set up Python ${{ matrix.python-version }}",
+                "uses": "actions/setup-python",
+                "with": {"python-version": "${{ matrix.python-version }}"},
+            },
+            {
+                "name": "Install (shape=${{ matrix.shape }})",
+                "run": "python -m pip install --upgrade pip\n"
+                'case "${{ matrix.shape }}" in\n'
+                "  # slim has no test-runner deps; install pytest "
+                "+ plugins so the\n"
+                "  # pytest step below can run (PR #58 fix).\n"
+                "  slim) pip install . pytest pytest-asyncio "
+                "pytest-benchmark pytest-mock ;;\n"
+                '  dev)  pip install ".[dev]" ;;\n'
+                "  full) pip install "
+                '".[dev,retrieval,code-compression,intelligence,data,compression]" '
+                ";;\n"
+                "esac\n",
+            },
+            {
+                "name": "Pytest with --continue-on-collection-errors (Std 30 §4 R4)",
+                "id": "pytest",
+                "run": 'case "${{ matrix.shape }}" in\n'
+                '  slim) MARKERS="oss" ;;\n'
+                '  dev)  MARKERS="oss or optional" ;;\n'
+                '  full) MARKERS="oss or optional or internal" ;;\n'
+                "esac\n"
+                "# IMPORTANT: PIPESTATUS[0] captures pytest's exit "
+                "code, not tee's\n"
+                "# (tee always exits 0). $? after a pipe would "
+                "swallow test failures.\n"
+                "#\n"
+                "# Quarantine runner-sensitive perf/SLA tests "
+                "(needs_fast_host) from\n"
+                "# this install-shape matrix: wall-clock latency "
+                "assertions flake on\n"
+                "# shared hosted runners regardless of threshold. "
+                "This mirrors the\n"
+                "# marker quarantine already applied by every "
+                "other test workflow;\n"
+                "# the benchmarks keep their signal-bearing run in "
+                "the dedicated\n"
+                "# Performance Benchmarks workflow. Parens are "
+                "required so the\n"
+                "# exclusion distributes over the OR'd shape "
+                "markers.\n"
+                "set +e\n"
+                "pytest tests/ \\\n"
+                '  -m "($MARKERS) and not needs_fast_host" \\\n'
+                "  --continue-on-collection-errors \\\n"
+                "  --tb=short -q \\\n"
+                "  2>&1 | tee pytest-output.log\n"
+                "PYTEST_RC=${PIPESTATUS[0]}\n"
+                "set -e\n"
+                "# Count collection errors per Std 30 §4\n"
+                'COLLECT_ERRORS=$(grep -c "^ERROR collecting" '
+                "pytest-output.log || true)\n"
+                'echo "collection_errors=$COLLECT_ERRORS" >> '
+                '"$GITHUB_OUTPUT"\n'
+                'echo "pytest_rc=$PYTEST_RC" >> "$GITHUB_OUTPUT"\n'
+                'echo "Collection errors: $COLLECT_ERRORS  Pytest '
+                'RC: $PYTEST_RC"\n',
+            },
+            {
+                "name": "Gate on collection errors (Std 30 §4)",
+                "if": "steps.pytest.outputs.collection_errors != '0'",
+                "run": 'echo "::error::Collection errors detected '
+                "(count=${{ steps.pytest.outputs.collection_errors "
+                '}}). See Std 30 §4."\n'
+                "exit 1\n",
+            },
+            {
+                "name": "Gate on test failures",
+                "if": "steps.pytest.outputs.pytest_rc != '0' && "
+                "steps.pytest.outputs.collection_errors == '0'",
+                "run": 'echo "::error::pytest exited ${{ '
+                "steps.pytest.outputs.pytest_rc }} with no "
+                'collection errors — runtime failures."\n'
+                "exit 1\n",
+            },
+        ],
+    },
+    "release-gate-snapshots": {
+        "name": "Release-gate snapshot validation",
+        "needs": "preflight",
+        "runs-on": "ubuntu-latest",
+        "env": {"TOKENPAK_SNAPSHOT_GEN": "1"},
+        "steps": [
+            {"uses": "actions/checkout"},
+            {"uses": "actions/setup-python", "with": {"python-version": "3.12"}},
+            {
+                "name": "Install (all extras for canonical snapshot reproduction)",
+                "run": "python -m pip install --upgrade pip\n"
+                "pip install "
+                '".[dev,full,serve,telemetry,tokens,otel]"\n'
+                "# python-multipart is required by FastAPI "
+                "Form/UploadFile imports in\n"
+                "# vault/ingest/api and similar surfaces; "
+                "without it the canonical\n"
+                "# snapshot generation raises IMPORT_ERROR on "
+                "those modules and the\n"
+                "# api-snapshot-check fires phantom-removal "
+                "noise. It is not yet an\n"
+                "# advertised optional extra, so install it "
+                "explicitly here.\n"
+                "pip install python-multipart\n",
+            },
+            {"name": "api-snapshot-check (Std 30 §7 R7)", "run": "make api-snapshot-check"},
+            {"name": "workflow-steps-check (Std 30 §13.3 R11)", "run": "make workflow-steps-check"},
+            {"name": "telemetry-check (Std 30 §7 R7)", "run": "make telemetry-check"},
+            {"name": "taxonomy-check (Std 30 §5 R5)", "run": "make taxonomy-check"},
+        ],
+    },
+    "leak-scan": {
+        "name": "Public-leak scan (full shipped tree)",
+        "needs": "preflight",
+        "runs-on": "ubuntu-latest",
+        "steps": [
+            {"uses": "actions/checkout"},
+            {"uses": "actions/setup-python", "with": {"python-version": "3.12"}},
+            {
+                "name": "Build sdist + wheel for scanning",
+                "run": "umask 022\n"
+                "python -m pip install --upgrade pip\n"
+                "pip install build==1.6.0 setuptools==84.2.1\n"
+                'SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"\n'
+                "export SOURCE_DATE_EPOCH\n"
+                "python -m build --no-isolation\n",
+            },
+            {
+                "name": "Scan shipped artifact for public-leak patterns",
+                "run": "python scripts/release_gate/check_release_leaks.py --dist dist/",
+            },
+        ],
+    },
+}
+
+RELEASE_BUILD_PREFIX = {
+    "name": "Build Distribution",
+    "runs-on": "ubuntu-latest",
+    "needs": ["test", "chaos-tests", "release-gate-snapshots", "leak-scan"],
+    "if": "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}",
+    "steps": [
+        {"uses": "actions/checkout"},
+        {
+            "name": "Validate tag source on origin/main",
+            "run": "set -euo pipefail\n"
+            "git fetch origin main --depth=200\n"
+            'if git merge-base --is-ancestor "${{ github.sha }}" origin/main; then\n'
+            '  echo "::notice::Tag verified on origin/main"\n'
+            "else\n"
+            '  echo "::error::Tag ${{ github.ref }} (sha ${{ github.sha }}) is not '
+            "reachable from origin/main; refusing release. Releases must promote "
+            'through staging to public main before tagging."\n'
+            "  exit 1\n"
+            "fi\n",
+        },
+        {
+            "name": "Set up Python 3.12",
+            "uses": "actions/setup-python",
+            "with": {"python-version": "3.12"},
+        },
+        {
+            "name": "Install build tools",
+            "run": "pip install build==1.6.0 setuptools==84.2.1 twine==7.0.0",
+        },
+        {
+            "name": "Compute reproducible build timestamp",
+            "run": 'echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)" >> "$GITHUB_ENV"',
+        },
+        {"name": "Build wheel and sdist", "run": "umask 022\npython -m build --no-isolation\n"},
+        {
+            "name": "Normalize sdist for byte-reproducibility",
+            "run": "python scripts/release_gate/normalize_sdist.py dist/*.tar.gz",
+        },
+        {
+            "name": "Normalize wheel for byte-reproducibility",
+            "run": "python scripts/release_gate/normalize_wheel.py dist/*.whl",
+        },
+        {"name": "Verify package", "run": RELEASE_VERIFICATION_RUNS["Verify package"]},
+        {
+            "name": "Assert dist/ purity (only .whl + .tar.gz)",
+            "run": RELEASE_VERIFICATION_RUNS["Assert dist/ purity (only .whl + .tar.gz)"],
+        },
+        {
+            "name": "Assert sdist / wheel content purity (Std 30 §13.1 R9)",
+            "run": RELEASE_VERIFICATION_RUNS[
+                "Assert sdist / wheel content purity (Std 30 §13.1 R9)"
+            ],
+        },
+        {
+            "name": "Verify byte-reproducibility across a different umask",
+            "run": RELEASE_VERIFICATION_RUNS[
+                "Verify byte-reproducibility across a different umask"
+            ],
+        },
+    ],
+}
+
+RELEASE_CONTEXT = {
+    "name": "Release TokenPak",
+    "on": {"workflow_dispatch": "", "push": {"tags": ["v*"]}},
+    "concurrency": {
+        "group": "${{ github.workflow }}-${{ github.ref }}",
+        "cancel-in-progress": "true",
+    },
+    "permissions": {"contents": "write"},
+}
+
+
+def _assert_pinned_job(actual: dict, expected: dict, *, prefix: bool = False) -> None:
+    assert {key: value for key, value in actual.items() if key != "steps"} == {
+        key: value for key, value in expected.items() if key != "steps"
+    }
+    steps = actual["steps"]
+    if prefix:
+        steps = steps[: len(expected["steps"])]
+    assert len(steps) == len(expected["steps"])
+    for step, pinned in zip(steps, expected["steps"]):
+        pinned = dict(pinned)
+        if "uses" in pinned:
+            pinned["uses"] = _assert_action(step, pinned["uses"])
+        assert step == pinned
+
+
+def _release_workflow() -> dict:
+    return yaml.load(
+        (WORKFLOWS / "release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
+
+
+def _assert_release_build_checks(release: dict) -> None:
+    assert {key: value for key, value in release.items() if key != "jobs"} == RELEASE_CONTEXT
+    _assert_pinned_job(release["jobs"]["build"], RELEASE_BUILD_PREFIX, prefix=True)
+
+
+def _assert_rehearsal_build_topology(rehearsal: dict, release: dict | None = None) -> None:
     assert {key: value for key, value in rehearsal.items() if key != "jobs"} == {
         "name": "Release Rehearsal",
         "on": {
@@ -70,14 +441,9 @@ def _assert_rehearsal_build_topology(rehearsal: dict) -> None:
         "runs-on": "ubuntu-latest",
     }
 
-    release = yaml.load(
-        (WORKFLOWS / "release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
-    )
-    release_steps = {
-        step["name"]: step["run"]
-        for step in release["jobs"]["build"]["steps"]
-        if "name" in step and "run" in step
-    }
+    _assert_release_build_checks(_release_workflow() if release is None else release)
+    for name, expected in REHEARSAL_PREREQUISITES.items():
+        _assert_pinned_job(rehearsal["jobs"][name], expected)
     steps = job["steps"]
     assert steps == [
         {"uses": _assert_action(steps[0], "actions/checkout")},
@@ -102,18 +468,22 @@ def _assert_rehearsal_build_topology(rehearsal: dict) -> None:
             "name": "Normalize wheel for byte-reproducibility",
             "run": "python scripts/release_gate/normalize_wheel.py dist/*.whl",
         },
-        {"name": "Verify package", "run": "twine check dist/*"},
+        {"name": "Verify package", "run": RELEASE_VERIFICATION_RUNS["Verify package"]},
         {
             "name": "Assert dist/ purity (only .whl + .tar.gz)",
-            "run": release_steps["Assert dist/ purity (only .whl + .tar.gz)"],
+            "run": RELEASE_VERIFICATION_RUNS["Assert dist/ purity (only .whl + .tar.gz)"],
         },
         {
             "name": "Sdist / wheel purity (Std 30 §13.1 R9)",
-            "run": release_steps["Assert sdist / wheel content purity (Std 30 §13.1 R9)"],
+            "run": RELEASE_VERIFICATION_RUNS[
+                "Assert sdist / wheel content purity (Std 30 §13.1 R9)"
+            ],
         },
         {
             "name": "Verify byte-reproducibility across a different umask",
-            "run": release_steps["Verify byte-reproducibility across a different umask"],
+            "run": RELEASE_VERIFICATION_RUNS[
+                "Verify byte-reproducibility across a different umask"
+            ],
         },
         {
             "name": "Upload artifacts (rehearsal — never published)",
@@ -205,6 +575,379 @@ def test_rehearsal_rejects_an_extra_step_before_build_checks(premature_step: dic
     rehearsal["jobs"]["build-artifacts"]["steps"].insert(2, premature_step)
     with pytest.raises(AssertionError):
         _assert_rehearsal_build_topology(rehearsal)
+
+
+@pytest.fixture(scope="module")
+def release_workflow_pair() -> tuple[dict, dict]:
+    return _rehearsal_workflow(), _release_workflow()
+
+
+@pytest.mark.parametrize("target", ["rehearsal", "release", "both"])
+@pytest.mark.parametrize(
+    ("check", "old", "new"),
+    [
+        ("Verify package", "dist/*", "dist/*.whl"),
+        ("Verify package", "dist/*", "dist/* || true"),
+        ("Verify package", "dist/*", "dist/*; exit 0"),
+        ("Assert dist/ purity (only .whl + .tar.gz)", "exit 1", "exit 0"),
+        ("Assert sdist / wheel content purity (Std 30 §13.1 R9)", "exit 1", "exit 0"),
+        (
+            "Assert sdist / wheel content purity (Std 30 §13.1 R9)",
+            "'_internal/|tests/_internal/'",
+            "'tests/_internal/'",
+        ),
+        (
+            "Assert sdist / wheel content purity (Std 30 §13.1 R9)",
+            "exit 1",
+            "false || true",
+        ),
+        ("Verify byte-reproducibility across a different umask", "cmp -s", "test -f"),
+        ("Verify byte-reproducibility across a different umask", "umask 002", "umask 022"),
+        ("Verify byte-reproducibility across a different umask", "exit 1", "exit 0"),
+        ("Verify byte-reproducibility across a different umask", "dist/*;", "dist/*.whl;"),
+    ],
+)
+def test_rehearsal_rejects_coordinated_verification_mutations(
+    release_workflow_pair: tuple[dict, dict], target: str, check: str, old: str, new: str
+) -> None:
+    rehearsal, release = copy.deepcopy(release_workflow_pair)
+    for workflow, job, selected in (
+        (rehearsal, "build-artifacts", "rehearsal"),
+        (release, "build", "release"),
+    ):
+        if target not in (selected, "both"):
+            continue
+        name = (
+            check.replace("Assert sdist / wheel content", "Sdist / wheel")
+            if job == "build-artifacts"
+            else check
+        )
+        step = _named_step(workflow, job, name)
+        assert old in step["run"]
+        step["run"] = step["run"].replace(old, new)
+    with pytest.raises(AssertionError):
+        _assert_rehearsal_build_topology(rehearsal, release)
+
+
+@pytest.mark.parametrize("job_name", list(REHEARSAL_PREREQUISITES))
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("if", "false"),
+        ("continue-on-error", "true"),
+        ("env", {"PYTEST_ADDOPTS": "--ignore=tests/"}),
+        ("defaults", {"run": {"shell": "sh", "working-directory": "sdk"}}),
+        ("container", {"image": "python:3.12", "env": {"PYTEST_ADDOPTS": "-k nothing"}}),
+        ("concurrency", {"group": "global", "cancel-in-progress": "true"}),
+        ("runs-on", "windows-latest"),
+        ("strategy", {"matrix": {"shape": ["slim"]}}),
+        ("needs", []),
+        ("unexpected-key", "unexpected-value"),
+    ],
+)
+def test_rehearsal_rejects_prerequisite_job_overrides(
+    release_workflow_pair: tuple[dict, dict], job_name: str, key: str, value: object
+) -> None:
+    rehearsal, release = copy.deepcopy(release_workflow_pair)
+    rehearsal["jobs"][job_name][key] = value
+    with pytest.raises(AssertionError):
+        _assert_rehearsal_build_topology(rehearsal, release)
+
+
+PINNED_STEPS = (
+    [
+        ("rehearsal", job, index)
+        for job, contract in REHEARSAL_PREREQUISITES.items()
+        for index in range(len(contract["steps"]))
+    ]
+    + [("rehearsal", "build-artifacts", index) for index in range(12)]
+    + [("release", "build", index) for index in range(len(RELEASE_BUILD_PREFIX["steps"]))]
+)
+
+
+@pytest.mark.parametrize(("workflow_name", "job_name", "index"), PINNED_STEPS)
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("if", "false"),
+        ("continue-on-error", "true"),
+        ("env", {"PYTEST_ADDOPTS": "--no-cov"}),
+        ("shell", "sh"),
+        ("working-directory", "sdk"),
+        ("with", {"ref": "main", "python-version": "3.10"}),
+        ("unexpected-key", "unexpected-value"),
+    ],
+)
+def test_rehearsal_rejects_overrides_on_every_pinned_step(
+    release_workflow_pair: tuple[dict, dict],
+    workflow_name: str,
+    job_name: str,
+    index: int,
+    key: str,
+    value: object,
+) -> None:
+    rehearsal, release = copy.deepcopy(release_workflow_pair)
+    workflow = rehearsal if workflow_name == "rehearsal" else release
+    workflow["jobs"][job_name]["steps"][index][key] = value
+    with pytest.raises(AssertionError):
+        _assert_rehearsal_build_topology(rehearsal, release)
+
+
+@pytest.mark.parametrize(("workflow_name", "job_name", "index"), PINNED_STEPS)
+@pytest.mark.parametrize("mutation", ["drop", "move", "action", "environment", "path", "command"])
+def test_rehearsal_rejects_step_order_and_command_changes(
+    release_workflow_pair: tuple[dict, dict],
+    workflow_name: str,
+    job_name: str,
+    index: int,
+    mutation: str,
+) -> None:
+    rehearsal, release = copy.deepcopy(release_workflow_pair)
+    workflow = rehearsal if workflow_name == "rehearsal" else release
+    steps = workflow["jobs"][job_name]["steps"]
+    if mutation == "drop":
+        steps.pop(index)
+    elif mutation == "move":
+        # Moving the first step to the end also changes a one-step job by duplication.
+        step = steps.pop(index)
+        steps.insert(index + 1 if index + 1 < len(steps) else 0, step)
+        if (
+            steps
+            == (
+                release_workflow_pair[0 if workflow_name == "rehearsal" else 1]["jobs"][job_name][
+                    "steps"
+                ]
+            )
+        ):
+            steps.append(copy.deepcopy(step))
+    elif mutation == "action":
+        steps.insert(index, {"uses": "actions/checkout@" + "0" * 40})
+    elif mutation in ("environment", "path"):
+        destination = "GITHUB_ENV" if mutation == "environment" else "GITHUB_PATH"
+        steps.insert(index, {"run": f'echo "PYTEST_ADDOPTS=-k nothing" >> "${destination}"'})
+    elif "run" in steps[index]:
+        steps[index]["run"] += "\nexit 0\n"
+    else:
+        steps[index]["uses"] = "other/action@" + "0" * 40
+    with pytest.raises((AssertionError, IndexError)):
+        _assert_rehearsal_build_topology(rehearsal, release)
+
+
+@pytest.mark.parametrize(
+    "argument",
+    ["-k nothing", "-m none", "--deselect=tests/a.py", "--ignore=tests", "--no-cov", "--extra"],
+)
+def test_rehearsal_rejects_test_selection_and_extra_arguments(
+    release_workflow_pair: tuple[dict, dict], argument: str
+) -> None:
+    rehearsal, release = copy.deepcopy(release_workflow_pair)
+    step = rehearsal["jobs"]["install-shape-matrix"]["steps"][3]
+    step["run"] = step["run"].replace("pytest tests/", "pytest tests/ " + argument)
+    with pytest.raises(AssertionError):
+        _assert_rehearsal_build_topology(rehearsal, release)
+
+
+@pytest.mark.parametrize("workflow_name", ["rehearsal", "release"])
+def test_rehearsal_accepts_action_sha_updates(
+    release_workflow_pair: tuple[dict, dict], workflow_name: str
+) -> None:
+    rehearsal, release = copy.deepcopy(release_workflow_pair)
+    workflow = rehearsal if workflow_name == "rehearsal" else release
+    for job in workflow["jobs"].values():
+        for step in job.get("steps", []):
+            if "uses" in step:
+                step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
+    _assert_rehearsal_build_topology(rehearsal, release)
+
+
+def _contract_fields(value: object, path: tuple = ()) -> list[tuple]:
+    fields = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            fields.append((*path, key))
+            fields.extend(_contract_fields(child, (*path, key)))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            fields.extend(_contract_fields(child, (*path, index)))
+    return fields
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "path"),
+    [("release", path) for path in _contract_fields(RELEASE_CONTEXT)]
+    + [("release", ("jobs", "build", *path)) for path in _contract_fields(RELEASE_BUILD_PREFIX)]
+    + [
+        ("rehearsal", ("jobs", name, *path))
+        for name, contract in REHEARSAL_PREREQUISITES.items()
+        for path in _contract_fields(contract)
+    ],
+)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "missing",
+        "null",
+        "empty-list",
+        "unknown",
+        "object",
+        "zero",
+        "negative",
+        "fractional",
+        "boolean",
+        "number-text",
+        "nan",
+        "infinity",
+        "huge",
+        "surrogate",
+    ],
+)
+def test_rehearsal_pins_each_contract_field(
+    release_workflow_pair: tuple[dict, dict], workflow_name: str, path: tuple, shape: str
+) -> None:
+    rehearsal, release = copy.deepcopy(release_workflow_pair)
+    parent = rehearsal if workflow_name == "rehearsal" else release
+    for key in path[:-1]:
+        parent = parent[key]
+    if shape == "missing":
+        del parent[path[-1]]
+    else:
+        parent[path[-1]] = {
+            "null": None,
+            "empty-list": [],
+            "unknown": "unsupported-value",
+            "object": object(),
+            "zero": 0,
+            "negative": -1,
+            "fractional": 0.5,
+            "boolean": True,
+            "number-text": "0",
+            "nan": float("nan"),
+            "infinity": float("inf"),
+            "huge": 10**400,
+            "surrogate": "\ud800",
+        }[shape]
+    # Malformed workflow structures must fail the gate, including shapes
+    # that cannot be indexed as a job or a step at all.
+    with pytest.raises((AssertionError, KeyError, TypeError, AttributeError, IndexError)):
+        _assert_rehearsal_build_topology(rehearsal, release)
+
+
+@pytest.mark.parametrize("level", ["workflow", "job"])
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("env", {"PYTEST_ADDOPTS": "--no-cov"}),
+        ("defaults", {"run": {"shell": "sh"}}),
+        ("container", "python:3.12"),
+        ("if", "false"),
+        ("continue-on-error", "true"),
+        ("strategy", {"matrix": {"python": ["3.10"]}}),
+        ("concurrency", {"group": "global"}),
+    ],
+)
+def test_rehearsal_rejects_release_context_overrides(
+    release_workflow_pair: tuple[dict, dict], level: str, key: str, value: object
+) -> None:
+    rehearsal, release = copy.deepcopy(release_workflow_pair)
+    context = release if level == "workflow" else release["jobs"]["build"]
+    context[key] = value
+    with pytest.raises(AssertionError):
+        _assert_rehearsal_build_topology(rehearsal, release)
+
+
+@pytest.mark.parametrize("workflow_name", ["rehearsal", "release"])
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("equal", 0),
+        ("different-wheel", 1),
+        ("different-sdist", 1),
+        ("missing-wheel", 1),
+        ("missing-sdist", 1),
+        ("missing-temp", 1),
+        ("denied-temp", 1),
+        ("full-temp", 1),
+        ("denied-copy", 1),
+        ("failed-build", 1),
+        ("failed-normalization", 1),
+    ],
+)
+def test_rehearsal_rebuild_comparison_and_resource_failures(
+    tmp_path: Path,
+    release_workflow_pair: tuple[dict, dict],
+    workflow_name: str,
+    case: str,
+    expected: int,
+) -> None:
+    rehearsal, release = release_workflow_pair
+    workflow, job = (
+        (rehearsal, "build-artifacts") if workflow_name == "rehearsal" else (release, "build")
+    )
+    command = _named_step(workflow, job, "Verify byte-reproducibility across a different umask")[
+        "run"
+    ]
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    originals = {"example.whl": b"wheel", "example.tar.gz": b"sdist"}
+    for name, content in originals.items():
+        (dist / name).write_bytes(content)
+    scratch = tmp_path / "scratch"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    # Exercise the real shell comparison and failure propagation without
+    # building a package in each negative case. The build stub records umask.
+    commands = {
+        "mktemp": 'mkdir -p "$PROBE_SCRATCH"; printf "%s\\n" "$PROBE_SCRATCH"',
+        "git": "exit 0",
+        "tar": "cat >/dev/null",
+        "python": """if [ "$1" = "-m" ]; then
+  umask > "$PROBE_ROOT/build-umask"
+  mkdir -p "$PROBE_SCRATCH/dist"
+  printf wheel > "$PROBE_SCRATCH/dist/example.whl"
+  printf sdist > "$PROBE_SCRATCH/dist/example.tar.gz"
+  case "$PROBE_CASE" in
+    different-wheel) printf changed > "$PROBE_SCRATCH/dist/example.whl" ;;
+    different-sdist) printf changed > "$PROBE_SCRATCH/dist/example.tar.gz" ;;
+    missing-wheel) rm "$PROBE_SCRATCH/dist/example.whl" ;;
+    missing-sdist) rm "$PROBE_SCRATCH/dist/example.tar.gz" ;;
+    failed-build) exit 1 ;;
+  esac
+elif [ "$PROBE_CASE" = "failed-normalization" ]; then
+  exit 1
+fi
+""",
+    }
+    if case == "missing-temp":
+        commands["mktemp"] = 'echo "missing temporary directory" >&2; exit 1'
+    elif case in ("denied-temp", "full-temp"):
+        commands["mktemp"] = f'echo "{case}" >&2; exit 1'
+    elif case == "denied-copy":
+        commands["tar"] = 'echo "permission denied copying archive" >&2; exit 1'
+    for name, script in commands.items():
+        executable = bindir / name
+        executable.write_text("#!/bin/bash\nset -e\n" + script + "\n", encoding="utf-8")
+        executable.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-e", "-c", command],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
+            "PROBE_ROOT": str(tmp_path),
+            "PROBE_SCRATCH": str(scratch),
+            "PROBE_CASE": case,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert {p.name: p.read_bytes() for p in dist.iterdir()} == originals
+    if (tmp_path / "build-umask").exists():
+        assert (tmp_path / "build-umask").read_text().strip() == "0002"
+    if expected:
+        assert "byte-identical across" not in result.stdout
 
 
 def test_changes_job_exports_complete_classifier_contract() -> None:
