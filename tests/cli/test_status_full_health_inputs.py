@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.json_strict import loads_strict
 from tokenpak.cli.commands import savings, status
 
 MISSING = object()
@@ -233,11 +234,31 @@ def test_unreadable_health(serve, wire):
 
 
 def test_raw_preserves_payload(serve, capsys):
-    health = {"status": ["\ud800"], "uptime_seconds": float("inf"), "agent_concurrency": [1]}
+    health = {
+        "status": ["\ud800"],
+        "uptime_seconds": -1.25,
+        "agent_concurrency": [1],
+        "extra": {"values": [False, 0, 0.0, LARGE, "Infinity", None, [], {}]},
+    }
     serve(health)
     status.run_full(raw=True)
-    assert json.loads(capsys.readouterr().out) == {
+    payload = loads_strict(capsys.readouterr().out)
+    assert payload == {
         "health": health,
+        "session": {"errors": 0},
+        "degradation": None,
+    }
+    # Equality alone does not distinguish bool, int, and float.
+    assert json.dumps(payload["health"], sort_keys=True) == json.dumps(health, sort_keys=True)
+
+
+@pytest.mark.parametrize("value", NONFINITE, ids=["nan", "pos-inf", "neg-inf"])
+def test_raw_serializes_nonfinite_health_as_null(serve, capsys, value):
+    health = {"status": ["\ud800"], "uptime_seconds": value, "agent_concurrency": [1]}
+    serve(health)
+    status.run_full(raw=True)
+    assert loads_strict(capsys.readouterr().out) == {
+        "health": {**health, "uptime_seconds": None},
         "session": {"errors": 0},
         "degradation": None,
     }
