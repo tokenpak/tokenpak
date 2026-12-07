@@ -130,6 +130,13 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev]"
 
+      - name: Check matrix coverage contract
+        # The contract must report failures even when a repository pytest hook
+        # changes the suite exit status or repository config disables pytest.
+        run: python -m pytest -c /dev/null --noconftest -q tests/ci/test_integration_coverage_artifacts.py
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+
       - name: Check config schema version
         run: python scripts/check_schema_version.py
 
