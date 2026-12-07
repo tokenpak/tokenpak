@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import math
 import os
 import random
 import sqlite3
@@ -1844,6 +1845,28 @@ def _run_json(
 # ---------------------------------------------------------------------------
 
 
+def _is_health_measurement(value: object) -> bool:
+    """Accept nonnegative integers and finite nonnegative floats."""
+    if isinstance(value, int):
+        return not isinstance(value, bool) and value >= 0
+    return isinstance(value, float) and math.isfinite(value) and value >= 0
+
+
+def _has_full_status_concurrency(snapshot: dict) -> bool:
+    """Accept enabled snapshots with positive integer caps and optional counters."""
+    if snapshot.get("enabled") is not True:
+        return False
+    for field in ("effective_cap", "max_parallel_subagents"):
+        value = snapshot.get(field)
+        if type(value) is not int or value < 1:
+            return False
+    for field in ("in_flight", "queued", "rejected_queue_full", "rejected_wait_timeout"):
+        value = snapshot.get(field, 0)
+        if type(value) is not int or value < 0:
+            return False
+    return isinstance(snapshot.get("degraded_serial", False), bool)
+
+
 def run_full(
     proxy_base: str = PROXY_DEFAULT,
     raw: bool = False,
@@ -1878,10 +1901,14 @@ def run_full(
     is_degraded_value = health.get("is_degraded")
     is_degraded = is_degraded_value if isinstance(is_degraded_value, bool) else None
     health_status = health.get("status")
-    status_known = health_status in {"ok", "degraded", "shutting_down"}
+    status_known = isinstance(health_status, str) and health_status in {
+        "ok",
+        "degraded",
+        "shutting_down",
+    }
     uptime_value = health.get("uptime_seconds")
-    if isinstance(uptime_value, (int, float)) and not isinstance(uptime_value, bool):
-        uptime_s = max(0, int(uptime_value))
+    if _is_health_measurement(uptime_value):
+        uptime_s = int(uptime_value)
         uptime_h = uptime_s // 3600
         uptime_m = (uptime_s % 3600) // 60
         uptime_str = f"{uptime_h}h {uptime_m}m" if uptime_h else f"{uptime_m}m"
@@ -1936,8 +1963,8 @@ def run_full(
     else:
         print(f"{'⚠️  Health':<28}error count unknown")
 
-    agent_concurrency = health.get("agent_concurrency") or {}
-    if agent_concurrency.get("enabled"):
+    agent_concurrency = health.get("agent_concurrency")
+    if isinstance(agent_concurrency, dict) and _has_full_status_concurrency(agent_concurrency):
         cap = agent_concurrency.get("effective_cap")
         configured = agent_concurrency.get("max_parallel_subagents")
         cap_label = (
@@ -1948,11 +1975,17 @@ def run_full(
         busy = agent_concurrency.get("rejected_queue_full", 0) + agent_concurrency.get(
             "rejected_wait_timeout", 0
         )
-        icon = "⚠️ " if agent_concurrency.get("degraded_serial") else "✅ "
-        print(
-            f"{icon + ' Agent concurrency':<28}cap {cap_label} — {in_flight} in flight, "
-            f"{queued} queued, {busy} busy/refused"
-        )
+        try:
+            busy_text = str(busy)
+        except ValueError:
+            # The total can exceed Python's decimal digit limit even if both inputs fit.
+            pass
+        else:
+            icon = "⚠️ " if agent_concurrency.get("degraded_serial") else "✅ "
+            print(
+                f"{icon + ' Agent concurrency':<28}cap {cap_label} — {in_flight} in flight, "
+                f"{queued} queued, {busy_text} busy/refused"
+            )
     print()
 
     # Calculate and display savings summary
@@ -1992,7 +2025,7 @@ def run_full(
         print(f"{'Tokens (saved):':<28}{_count(tokens_saved)}")
         ratio_suffix = (
             f"  (ratio {compression_avg:.3f})"
-            if isinstance(compression_avg, (int, float)) and not isinstance(compression_avg, bool)
+            if _is_health_measurement(compression_avg) and compression_avg <= sys.float_info.max
             else ""
         )
         avg_text = f"{avg_savings:.1f}%" if avg_savings is not None else "unknown"
