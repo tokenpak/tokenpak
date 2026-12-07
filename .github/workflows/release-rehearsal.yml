@@ -200,7 +200,7 @@ jobs:
         # Pinned to match the production release build's toolchain.
         run: |
           pip install --upgrade pip
-          pip install build==1.6.0 setuptools==84.2.1
+          pip install build==1.6.0 setuptools==84.2.1 twine==7.0.0
       - name: Compute reproducible build timestamp
         # Derived from the checked-out commit, mirroring the production
         # release build. Exported via GITHUB_ENV so it also covers the
@@ -224,9 +224,36 @@ jobs:
         # mirroring the production release build. Payload is untouched, so
         # RECORD's content hashes stay valid.
         run: python scripts/release_gate/normalize_wheel.py dist/*.whl
-      - name: Sdist / wheel purity (Std 30 §13.1 R9)
+      - name: Verify package
+        run: twine check dist/*
+
+      - name: Assert dist/ purity (only .whl + .tar.gz)
         run: |
-          # Inclusion-direction guard: shipped artifacts MUST NOT contain _internal/ paths.
+          set -euo pipefail
+          shopt -s nullglob
+          extras=()
+          for f in dist/*; do
+            base="$(basename "$f")"
+            case "$base" in
+              *.whl|*.tar.gz) ;;
+              *) extras+=("$base") ;;
+            esac
+          done
+          if [ "${#extras[@]}" -gt 0 ]; then
+            echo "ERROR: dist/ contains non-distribution files: ${extras[*]}" >&2
+            echo "       PyPI publish would fail. See dist-purity contract above." >&2
+            exit 1
+          fi
+          echo "dist/ purity check OK:"
+          ls -la dist/
+
+      - name: Sdist / wheel purity (Std 30 §13.1 R9)
+        # Inclusion-direction guard: shipped artifacts MUST NOT contain
+        # _internal/ paths. Catches the failure mode that R6/R7 don't
+        # (those catch *removal* of public surfaces; this catches
+        # *inclusion* of private surfaces in the OSS distribution).
+        run: |
+          set -euo pipefail
           if unzip -l dist/*.whl | grep -E '_internal/|tests/_internal/'; then
             echo "::error::wheel contains _internal/ paths — Std 30 §13.1 violation"
             exit 1
@@ -235,7 +262,57 @@ jobs:
             echo "::error::sdist contains _internal/ paths — Std 30 §13.1 violation"
             exit 1
           fi
-          echo "✅  sdist + wheel purity: no _internal/ paths"
+          echo "✅  sdist + wheel content purity: no _internal/ paths"
+
+      - name: Verify byte-reproducibility across a different umask
+        # A same-machine, same-user rebuild proof cannot catch an
+        # owner/umask-derived divergence — both rebuilds inherit the same
+        # environment that produced the first artifact. This step rebuilds
+        # the exact same commit in a scratch directory under a deliberately
+        # different umask (002 instead of the job's 022), normalizes it the
+        # same way, and asserts the result is byte-identical to the
+        # artifacts already staged in dist/. This is what actually caught
+        # the v1.23.0 CI-runner-vs-local divergence in the first place — the
+        # two prior "independent" rebuilds that validated the original
+        # SOURCE_DATE_EPOCH fix both ran on the same machine under the same
+        # umask, so this check exists specifically to close that blind spot
+        # on every future release rather than relying on a one-off proof.
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          mkdir -p "$scratch/src"
+          # git archive gives a pristine copy of the exact committed tree —
+          # no .git history, no leftover build/ or dist/ from the step
+          # above — so this rebuild can't accidentally reuse anything the
+          # first build produced.
+          git archive HEAD | tar -x -C "$scratch/src"
+          (
+            cd "$scratch/src"
+            umask 002
+            python -m build --no-isolation --outdir "$scratch/dist"
+            python scripts/release_gate/normalize_sdist.py "$scratch"/dist/*.tar.gz
+            python scripts/release_gate/normalize_wheel.py "$scratch"/dist/*.whl
+          )
+          fail=0
+          for f in dist/*; do
+            base="$(basename "$f")"
+            other="$scratch/dist/$base"
+            if [ ! -f "$other" ]; then
+              echo "::error::reproducibility check: $base not produced by the umask-002 rebuild" >&2
+              fail=1
+              continue
+            fi
+            if ! cmp -s "$f" "$other"; then
+              echo "::error::reproducibility check: $base differs between umask 022 and umask 002 builds — reproducible-build normalization regressed" >&2
+              fail=1
+            fi
+          done
+          rm -rf "$scratch"
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "✅  byte-identical across umask 022 and umask 002 rebuilds"
+
       - name: Upload artifacts (rehearsal — never published)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

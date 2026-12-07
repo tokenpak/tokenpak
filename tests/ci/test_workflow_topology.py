@@ -36,6 +36,177 @@ def _commands(job: dict) -> str:
     return "\n".join(step.get("run", "") for step in job["steps"])
 
 
+def _rehearsal_workflow() -> dict:
+    return yaml.load(
+        (WORKFLOWS / "release-rehearsal.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
+
+
+def _assert_rehearsal_build_topology(rehearsal: dict) -> None:
+    assert {key: value for key, value in rehearsal.items() if key != "jobs"} == {
+        "name": "Release Rehearsal",
+        "on": {
+            "workflow_dispatch": {
+                "inputs": {
+                    "tag": {
+                        "description": "Throwaway tag (must start with rehearsal-)",
+                        "required": "true",
+                        "default": "rehearsal-AUTO",
+                    }
+                }
+            },
+            "schedule": [{"cron": "13 9 * * 1"}],
+        },
+        "concurrency": {
+            "group": "${{ github.workflow }}-${{ github.ref }}",
+            "cancel-in-progress": "true",
+        },
+        "permissions": {"contents": "read", "actions": "read"},
+    }
+    job = rehearsal["jobs"]["build-artifacts"]
+    assert {key: value for key, value in job.items() if key != "steps"} == {
+        "name": "Build sdist + wheel + sdist purity (R9)",
+        "needs": ["preflight", "install-shape-matrix", "release-gate-snapshots", "leak-scan"],
+        "runs-on": "ubuntu-latest",
+    }
+
+    release = yaml.load(
+        (WORKFLOWS / "release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
+    release_steps = {
+        step["name"]: step["run"]
+        for step in release["jobs"]["build"]["steps"]
+        if "name" in step and "run" in step
+    }
+    steps = job["steps"]
+    assert steps == [
+        {"uses": _assert_action(steps[0], "actions/checkout")},
+        {
+            "uses": _assert_action(steps[1], "actions/setup-python"),
+            "with": {"python-version": "3.12"},
+        },
+        {
+            "name": "Install build",
+            "run": "pip install --upgrade pip\npip install build==1.6.0 setuptools==84.2.1 twine==7.0.0\n",
+        },
+        {
+            "name": "Compute reproducible build timestamp",
+            "run": 'echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)" >> "$GITHUB_ENV"',
+        },
+        {"name": "Build sdist + wheel", "run": "umask 022\npython -m build --no-isolation\n"},
+        {
+            "name": "Normalize sdist for byte-reproducibility",
+            "run": "python scripts/release_gate/normalize_sdist.py dist/*.tar.gz",
+        },
+        {
+            "name": "Normalize wheel for byte-reproducibility",
+            "run": "python scripts/release_gate/normalize_wheel.py dist/*.whl",
+        },
+        {"name": "Verify package", "run": "twine check dist/*"},
+        {
+            "name": "Assert dist/ purity (only .whl + .tar.gz)",
+            "run": release_steps["Assert dist/ purity (only .whl + .tar.gz)"],
+        },
+        {
+            "name": "Sdist / wheel purity (Std 30 §13.1 R9)",
+            "run": release_steps["Assert sdist / wheel content purity (Std 30 §13.1 R9)"],
+        },
+        {
+            "name": "Verify byte-reproducibility across a different umask",
+            "run": release_steps["Verify byte-reproducibility across a different umask"],
+        },
+        {
+            "name": "Upload artifacts (rehearsal — never published)",
+            "uses": _assert_action(steps[-1], "actions/upload-artifact"),
+            "with": {
+                "name": "rehearsal-dist-${{ needs.preflight.outputs.rehearsal_tag }}",
+                "path": "dist/",
+            },
+        },
+    ]
+
+
+def test_rehearsal_runs_release_build_checks_before_upload() -> None:
+    _assert_rehearsal_build_topology(_rehearsal_workflow())
+
+
+@pytest.mark.parametrize(
+    ("step_name", "original", "weakened"),
+    [
+        ("Verify package", "twine check dist/*", "twine check dist/*.whl"),
+        ("Verify package", "twine check dist/*", "twine check dist/* || true"),
+        ("Assert dist/ purity (only .whl + .tar.gz)", "exit 1", "exit 0"),
+        ("Sdist / wheel purity (Std 30 §13.1 R9)", "exit 1", "exit 0"),
+        ("Verify byte-reproducibility across a different umask", "umask 002", "umask 022"),
+        ("Verify byte-reproducibility across a different umask", "cmp -s", "test -f"),
+    ],
+)
+def test_rehearsal_rejects_weakened_build_checks(
+    step_name: str, original: str, weakened: str
+) -> None:
+    rehearsal = _rehearsal_workflow()
+    step = _named_step(rehearsal, "build-artifacts", step_name)
+    assert original in step["run"]
+    step["run"] = step["run"].replace(original, weakened, 1)
+    with pytest.raises(AssertionError):
+        _assert_rehearsal_build_topology(rehearsal)
+
+
+@pytest.mark.parametrize(
+    ("target", "key", "value"),
+    [
+        ("workflow", "env", {"SOURCE_DATE_EPOCH": "0"}),
+        ("workflow", "defaults", {"run": {"shell": "sh"}}),
+        ("workflow", "on", {"workflow_dispatch": ""}),
+        ("workflow", "concurrency", {"cancel-in-progress": "true", "group": "global"}),
+        ("job", "env", {"SOURCE_DATE_EPOCH": "0"}),
+        ("job", "defaults", {"run": {"working-directory": "sdk"}}),
+        ("job", "if", "false"),
+        ("job", "runs-on", "windows-latest"),
+        ("job", "container", "python:3.12"),
+        ("job", "strategy", {"matrix": {"python": ["3.12"]}}),
+        ("job", "continue-on-error", "true"),
+        ("job", "concurrency", {"group": "global"}),
+        ("job", "needs", ["preflight"]),
+        ("step", "env", {"SOURCE_DATE_EPOCH": "0"}),
+        ("step", "if", "false"),
+        ("step", "continue-on-error", "true"),
+        ("step", "shell", "sh"),
+        ("step", "working-directory", "sdk"),
+        ("checkout", "with", {"ref": "main"}),
+        ("setup", "with", {"python-version": "3.12", "cache": "pip"}),
+    ],
+)
+def test_rehearsal_rejects_changed_build_context(target: str, key: str, value: object) -> None:
+    rehearsal = _rehearsal_workflow()
+    job = rehearsal["jobs"]["build-artifacts"]
+    contexts = {
+        "workflow": rehearsal,
+        "job": job,
+        "step": _named_step(rehearsal, "build-artifacts", "Verify package"),
+        "checkout": job["steps"][0],
+        "setup": job["steps"][1],
+    }
+    contexts[target][key] = value
+    with pytest.raises(AssertionError):
+        _assert_rehearsal_build_topology(rehearsal)
+
+
+@pytest.mark.parametrize(
+    "premature_step",
+    [
+        {"uses": "actions/checkout@" + "0" * 40},
+        {"run": 'echo "SOURCE_DATE_EPOCH=0" >> "$GITHUB_ENV"'},
+        {"run": 'echo "/tmp/wrapper" >> "$GITHUB_PATH"'},
+    ],
+)
+def test_rehearsal_rejects_an_extra_step_before_build_checks(premature_step: dict) -> None:
+    rehearsal = _rehearsal_workflow()
+    rehearsal["jobs"]["build-artifacts"]["steps"].insert(2, premature_step)
+    with pytest.raises(AssertionError):
+        _assert_rehearsal_build_topology(rehearsal)
+
+
 def test_changes_job_exports_complete_classifier_contract() -> None:
     jobs = _workflow()["jobs"]
     outputs = jobs["changes"]["outputs"]
