@@ -7885,6 +7885,8 @@ def _budget_tracker() -> "BudgetTracker":
 
 def cmd_cost(args: CommandArgs) -> None:
     """Show cost summary for a time period."""
+    from tokenpak import _json_output
+
     tracker = _budget_tracker()
     period = "monthly" if args.month else ("weekly" if args.week else "daily")
     as_json = getattr(args, "as_json", False)
@@ -7893,7 +7895,7 @@ def cmd_cost(args: CommandArgs) -> None:
         rows = tracker.by_model_summary(period=period)
         if as_json:
             print(
-                json.dumps(
+                _json_output.dumps(
                     {
                         "section": "cost",
                         "period": period,
@@ -7963,7 +7965,7 @@ def cmd_cost(args: CommandArgs) -> None:
 
     if as_json:
         print(
-            json.dumps(
+            _json_output.dumps(
                 {
                     "section": "cost",
                     "period": period,
