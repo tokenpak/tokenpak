@@ -297,8 +297,12 @@ def _check_proxy(verbose: bool, port: int) -> DiagResult:
         uptime = health.get("uptime_seconds")
         uptime_str = ""
         if uptime is not None:
-            h, m = divmod(int(uptime) // 60, 60)
-            uptime_str = f", up {h}h {m}m"
+            try:
+                h, m = divmod(int(uptime) // 60, 60)
+            except (TypeError, ValueError, OverflowError):
+                uptime = None
+            else:
+                uptime_str = f", up {h}h {m}m"
         requests_str = f", {requests_total} requests" if requests_total is not None else ""
         return DiagResult(
             "proxy",
