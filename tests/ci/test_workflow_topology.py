@@ -1213,7 +1213,15 @@ REGRESSION_RUN = """if [ -f "baseline/benchmark.json" ]; then
     --benchmark-compare-fail=mean:5% \\
     --no-header -q 2>&1) || status=$?
   printf '%s\\n' "$output" | tail -20
-  if [ "$status" -ne 0 ]; then
+  if [ "$status" -eq 0 ] && grep -q -F -e "Can't compare. No benchmark files in" <<< "$output"; then
+    # pytest-benchmark warns when it cannot load the baseline, and
+    # exits 0 when no benchmark ran to compare with it.
+    echo "::group::Full output of the comparison run"
+    printf '%s\\n' "$output"
+    echo "::endgroup::"
+    echo "::error::pytest-benchmark could not load baseline/benchmark.json and compared nothing, although its run exited 0; see its warning above"
+    status=1
+  elif [ "$status" -ne 0 ]; then
     # pytest exits 1 for a regression and for a failed test, and
     # pytest-benchmark names a regression in its output.
     echo "::group::Full output of the comparison run"
@@ -1239,7 +1247,7 @@ if [ "${COMPILE_STATUS:-0}" != 0 ]; then
   failed=1
 fi
 if [ "${COMPARISON_STATUS:-0}" != 0 ]; then
-  echo "::error::Regression detection vs baseline: the baseline comparison run failed with exit $COMPARISON_STATUS"
+  echo "::error::Regression detection vs baseline recorded status $COMPARISON_STATUS; see the errors in that step"
   failed=1
 fi
 exit "$failed"
@@ -1295,12 +1303,14 @@ RUN_ERROR = (
     " --benchmark-compare=baseline/benchmark.json) failed with exit"
 )
 COMPILE_FAILED = "::error::Run compile benchmarks: pytest tests/benchmarks/ failed with exit"
-COMPARISON_FAILED = (
-    "::error::Regression detection vs baseline: the baseline comparison run failed with exit"
+COMPARISON_FAILED = "::error::Regression detection vs baseline recorded status"
+UNLOADED = (
+    "::error::pytest-benchmark could not load baseline/benchmark.json and compared nothing,"
+    " although its run exited 0; see its warning above"
 )
 TRUST_FAILED = "::error::Trust conformance: the enforcing run failed with exit"
 SKIP_NOTE = "No baseline found — skipping regression comparison"
-ALL_ERRORS = (REGRESSION_ERROR, RUN_ERROR, COMPILE_FAILED, COMPARISON_FAILED)
+ALL_ERRORS = (REGRESSION_ERROR, RUN_ERROR, UNLOADED, COMPILE_FAILED, COMPARISON_FAILED)
 PULL_REQUEST = "github.event_name == 'pull_request'"
 NOT_CANCELLED = "${{ !cancelled() }}"
 
@@ -2188,6 +2198,8 @@ import pytest
 
 if os.environ.get("PROBE_IMPORT_ERROR") == "1":
     raise ImportError("probe import error requested")
+if os.environ.get("PROBE_SKIP") == "1":
+    pytest.skip("probe skip requested", allow_module_level=True)
 
 _clock = [0.0]
 
@@ -2504,6 +2516,7 @@ REGRESSED = "Field 'mean' has failed PercentageRegressionCheck: 6.000000000 > 5.
 GROUP = "::group::Full output of the comparison run\n"
 END_GROUP = "::endgroup::\n"
 LOAD_FAILURE = "--benchmark-compare-fail requires valid --benchmark-compare"
+CANT_COMPARE = "Can't compare. No benchmark files in"
 
 
 @pytest.mark.parametrize(
@@ -2552,6 +2565,16 @@ LOAD_FAILURE = "--benchmark-compare-fail requires valid --benchmark-compare"
             id="baseline-load-error-and-pytest-error",
         ),
         pytest.param("no-machine-info", {}, 3, ["INTERNALERROR"], id="internal-error"),
+        # With no benchmark run, pytest-benchmark warns about a baseline it
+        # cannot load and exits 0; the step records a failure.
+        pytest.param(
+            "not-json",
+            {"PROBE_SKIP": "1"},
+            1,
+            ["Failed to load", CANT_COMPARE, UNLOADED],
+            id="baseline-load-error-without-benchmarks",
+        ),
+        pytest.param("valid", {"PROBE_SKIP": "1"}, 0, [], id="no-benchmarks-valid-baseline"),
         pytest.param(
             "valid",
             {"PROBE_OUTPUT": "unwritable-json"},
@@ -2581,6 +2604,11 @@ def test_regression_step_reports_each_outcome(
         (root / "baseline" / "benchmark.json").write_bytes(content)
     if values.get("PROBE_OUTPUT") == "unwritable-json":
         (root / "benchmark.json").mkdir()
+    if values.get("PROBE_SKIP") == "1":
+        # The benchmarks skip, as a failed `importorskip` makes them, and another test passes.
+        (root / "tests" / "benchmarks" / "test_gate_plain.py").write_text(
+            "def test_plain():\n    pass\n", encoding="utf-8"
+        )
 
     result = _run_gate_steps(
         _benchmarks_workflow(), "benchmark", [REGRESSION_STEP, BENCHMARK_FINAL_STEP], root, **values
@@ -2600,7 +2628,9 @@ def test_regression_step_reports_each_outcome(
         assert result.outputs["comparison"] == {"status": str(status)}
         assert "Comparing against baseline..." in result.output
     if status:
-        expected = [*expected, f"{RUN_ERROR} {status};", f"{COMPARISON_FAILED} {status}"]
+        expected = [*expected, f"{COMPARISON_FAILED} {status};"]
+    if status and UNLOADED not in expected:
+        expected = [*expected, f"{RUN_ERROR} {status};"]
     for text in expected:
         assert text in result.output, (text, result.output)
     # Only a regression that pytest-benchmark reports is called one.
@@ -2618,7 +2648,9 @@ def test_regression_step_reports_each_outcome(
             if not text.startswith("::error::"):
                 assert text in full, (text, full)
     elif status == 0:
-        assert (root / "benchmark.json").is_file()
+        # pytest-benchmark writes no report when no benchmark ran.
+        assert (root / "benchmark.json").is_file() == (values.get("PROBE_SKIP") != "1")
+        assert CANT_COMPARE not in result.output
 
 
 def test_repository_configuration_does_not_narrow_the_benchmark_runs(tmp_path: Path) -> None:
