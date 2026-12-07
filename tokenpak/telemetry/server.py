@@ -14,6 +14,7 @@ import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from math import isfinite as _isfinite
 from typing import Annotated, Any, Optional
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
@@ -21,6 +22,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse as _JSONResponse
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, FiniteFloat
+from pydantic import model_validator as _model_validator
 
 
 def _require_utf8(value: str) -> str:
@@ -118,18 +120,50 @@ def parse_filter(filter_str: Optional[str]) -> dict[str, str]:
     return result
 
 
+def _validate_event_field(path: str, value: Any) -> None:
+    stack = [(path, value)]
+    while stack:
+        path, value = stack.pop()
+        if isinstance(value, str):
+            try:
+                _require_utf8(value)
+            except ValueError:
+                raise ValueError(f"{path} must be UTF-8 encodable") from None
+        elif isinstance(value, float) and not _isfinite(value):
+            raise ValueError(f"{path} must be a finite number")
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                try:
+                    _require_utf8(key)
+                except ValueError:
+                    label = f"{path} key" if path else "event key"
+                    raise ValueError(f"{label} must be UTF-8 encodable") from None
+                stack.append((f"{path}.{key}" if path else key, child))
+        elif isinstance(value, list):
+            stack.extend((f"{path}[{index}]", child) for index, child in enumerate(value))
+
+
 class TelemetryEvent(BaseModel):
     """A single inbound telemetry event from the TokenPak plugin."""
 
     model_config = ConfigDict(extra="allow")
-    provider: Optional[str] = None
-    model: Optional[str] = None
+    provider: Optional[_Utf8String] = None
+    model: Optional[_Utf8String] = None
     messages: Optional[list[dict[str, Any]]] = None
     usage: Optional[dict[str, Any]] = None
     response: Optional[dict[str, Any]] = None
-    timestamp: Optional[float] = None
-    session_id: Optional[str] = None
+    timestamp: Optional[FiniteFloat] = None
+    session_id: Optional[_Utf8String] = None
     raw: Optional[dict[str, Any]] = Field(default=None)
+
+    @_model_validator(mode="after")
+    def _validate_nested_fields(self) -> TelemetryEvent:
+        _validate_event_field("messages", self.messages)
+        _validate_event_field("usage", self.usage)
+        _validate_event_field("response", self.response)
+        _validate_event_field("raw", self.raw)
+        _validate_event_field("", self.model_extra)
+        return self
 
 
 class IngestRequest(BaseModel):

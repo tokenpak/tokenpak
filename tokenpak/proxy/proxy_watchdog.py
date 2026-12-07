@@ -223,7 +223,7 @@ class ProxyWatchdog:
             )
             if result.returncode == 0:
                 data = json.loads(result.stdout)
-                return data.get("status") in ("ok", "degraded")
+                return data.get("status") in ("ok", "degraded", "shutting_down")
         except (subprocess.TimeoutExpired, json.JSONDecodeError, Exception):
             pass
         return False
