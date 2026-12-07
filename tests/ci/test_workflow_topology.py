@@ -1204,39 +1204,6 @@ status=${PIPESTATUS[0]}
 echo "--- BENCHMARK EXIT CODE: $status ---"
 echo "status=$status" >> "$GITHUB_OUTPUT"
 """
-REGRESSION_RUN = """if [ -f "baseline/benchmark.json" ]; then
-  echo "Comparing against baseline..."
-  status=0
-  output=$(pytest tests/benchmarks/ \\
-    --benchmark-json=benchmark.json \\
-    --benchmark-compare=baseline/benchmark.json \\
-    --benchmark-compare-fail=mean:5% \\
-    --no-header -q 2>&1) || status=$?
-  printf '%s\\n' "$output" | tail -20
-  if [ "$status" -eq 0 ] && grep -q -F -e "Can't compare. No benchmark files in" <<< "$output"; then
-    # pytest-benchmark warns when it cannot load the baseline, and
-    # exits 0 when no benchmark ran to compare with it.
-    echo "::group::Full output of the comparison run"
-    printf '%s\\n' "$output"
-    echo "::endgroup::"
-    echo "::error::pytest-benchmark could not load baseline/benchmark.json and compared nothing, although its run exited 0; see its warning above"
-    status=1
-  elif [ "$status" -ne 0 ]; then
-    # pytest exits 1 for a regression and for a failed test, and
-    # pytest-benchmark names a regression in its output.
-    echo "::group::Full output of the comparison run"
-    printf '%s\\n' "$output"
-    echo "::endgroup::"
-    if grep -q -e 'Performance has regressed:' <<< "$output"; then
-      echo "::error::Regression detected vs baseline (>5% mean latency increase)"
-    fi
-    echo "::error::The baseline comparison run (pytest tests/benchmarks/ --benchmark-compare=baseline/benchmark.json) failed with exit $status; see its output above"
-  fi
-  echo "status=$status" >> "$GITHUB_OUTPUT"
-else
-  echo "No baseline found — skipping regression comparison"
-fi
-"""
 TRUST_RUN = """python3 -m scripts.release_gate.trust_conformance \\
   --scope public --mode enforcing --json | tee trust-conformance.json
 echo "status=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
@@ -1325,117 +1292,167 @@ def _assert_action(step: dict, action: str) -> str:
     return uses
 
 
-def _assert_benchmark_gate_topology(workflow: dict) -> None:
-    assert {key: value for key, value in workflow.items() if key != "jobs"} == {
-        "name": "Performance Benchmarks",
-        "on": {
-            "pull_request": {"branches": ["main", "develop"]},
-            "workflow_dispatch": "",
-            "schedule": [{"cron": "37 7 * * *"}],
-        },
-        "concurrency": {"group": "benchmarks-${{ github.ref }}", "cancel-in-progress": "true"},
-        "permissions": {"contents": "read", "pull-requests": "write"},
-    }, "benchmark gate job context changed: workflow"
+EXPECTED_BENCHMARK_WORKFLOW = {
+    "name": "Performance Benchmarks",
+    "on": {
+        "pull_request": {"branches": ["main", "develop"]},
+        "workflow_dispatch": "",
+        "schedule": [{"cron": "37 7 * * *"}],
+    },
+    "concurrency": {"group": "benchmarks-${{ github.ref }}", "cancel-in-progress": "true"},
+    "permissions": {"contents": "read", "actions": "read", "pull-requests": "write"},
+    "jobs": {
+        "benchmark": {
+            "name": "Compile Latency (Python 3.12)",
+            "runs-on": "ubuntu-latest",
+            "steps": [
+                {
+                    "uses": "actions/checkout",
+                    "with": {
+                        "ref": "${{ github.event.pull_request.head.sha || github.sha }}",
+                        "fetch-depth": "0",
+                    },
+                },
+                {
+                    "name": "Set up Python 3.12",
+                    "uses": "actions/setup-python",
+                    "with": {"python-version": "3.12"},
+                },
+                {
+                    "name": "Install dependencies",
+                    "id": "setup",
+                    "run": 'pip install -e ".[dev]"\npip install pytest-benchmark\n',
+                },
+                {
+                    "name": "Download baseline benchmarks",
+                    "if": "github.event_name == 'pull_request'",
+                    "env": {
+                        "GH_TOKEN": "${{ github.token }}",
+                        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+                    },
+                    "run": "python scripts/compare_compile_benchmarks.py fetch "
+                    '--base "$BASE_SHA" --output comparison-history',
+                },
+                {
+                    "name": "Run compile benchmarks",
+                    "id": "compile",
+                    "run": "pytest tests/benchmarks/ \\\n"
+                    "  -v \\\n"
+                    "  --benchmark-json=benchmark.json \\\n"
+                    "  --benchmark-min-rounds=50 \\\n"
+                    "  --benchmark-sort=mean \\\n"
+                    "  --tb=short \\\n"
+                    "  2>&1 | tee benchmark_output.txt\n"
+                    "status=${PIPESTATUS[0]}\n"
+                    'echo "--- BENCHMARK EXIT CODE: $status ---"\n'
+                    'echo "status=$status" >> "$GITHUB_OUTPUT"\n',
+                },
+                {
+                    "name": "Check latency thresholds",
+                    "if": "${{ !cancelled() && steps.setup.outcome == 'success' }}",
+                    "run": "python scripts/check_benchmark_thresholds.py "
+                    "benchmark.json\n"
+                    'echo "✅ All compile-time thresholds passed"\n',
+                },
+                {
+                    "name": "Generate benchmark report",
+                    "run": "python scripts/generate_benchmarks_report.py\n"
+                    "test -f docs/BENCHMARKS.md\n"
+                    "test -f artifacts/benchmark-summary.json\n",
+                },
+                {
+                    "name": "Regression detection vs baseline",
+                    "id": "comparison",
+                    "if": "${{ !cancelled() && steps.setup.outcome == 'success' }}",
+                    "env": {
+                        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+                        "HEAD_SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
+                    },
+                    "run": "status=0\n"
+                    "python scripts/compare_compile_benchmarks.py run "
+                    '--base "$BASE_SHA" --head "$HEAD_SHA" --output '
+                    "comparison || status=$?\n"
+                    'echo "status=$status" >> "$GITHUB_OUTPUT"\n',
+                },
+                {
+                    "name": "Format PR comment",
+                    "if": "github.event_name == 'pull_request'",
+                    "run": "python scripts/benchmark_comment.py benchmark.json "
+                    "> pr_comment.md\n"
+                    "cat pr_comment.md\n",
+                },
+                {
+                    "name": "Post comment on PR",
+                    "if": "github.event_name == 'pull_request'",
+                    "uses": "marocchino/sticky-pull-request-comment",
+                    "with": {"header": "tokenpak-benchmarks", "path": "pr_comment.md"},
+                },
+                {
+                    "name": "Upload benchmark results",
+                    "uses": "actions/upload-artifact",
+                    "if": "always()",
+                    "with": {
+                        "name": "benchmark-results",
+                        "path": "benchmark.json\n"
+                        "benchmark_output.txt\n"
+                        "artifacts/benchmark-summary.json\n"
+                        "docs/BENCHMARKS.md\n"
+                        "comparison/\n"
+                        "comparison-history/\n",
+                    },
+                },
+                {
+                    "name": "Save baseline (main branch only)",
+                    "uses": "actions/upload-artifact",
+                    "if": "${{ success() && steps.comparison.outputs.status == "
+                    "'0' && (github.ref == 'refs/heads/main' || "
+                    "github.ref == 'refs/heads/develop') }}",
+                    "with": {
+                        "name": "benchmark-baseline",
+                        "path": "comparison/reference.json",
+                        "if-no-files-found": "error",
+                        "overwrite": "true",
+                    },
+                },
+                {
+                    "name": "Fail on a failed benchmark run",
+                    "if": "${{ !cancelled() }}",
+                    "env": {
+                        "COMPILE_STATUS": "${{ steps.compile.outputs.status }}",
+                        "COMPARISON_STATUS": "${{ steps.comparison.outputs.status }}",
+                    },
+                    "run": "failed=0\n"
+                    'if [ "${COMPILE_STATUS:-0}" != 0 ]; then\n'
+                    '  echo "::error::Run compile benchmarks: pytest '
+                    "tests/benchmarks/ failed with exit "
+                    '$COMPILE_STATUS"\n'
+                    "  failed=1\n"
+                    "fi\n"
+                    'if [ "${COMPARISON_STATUS:-0}" != 0 ]; then\n'
+                    '  echo "::error::Regression detection vs baseline '
+                    "recorded status $COMPARISON_STATUS; see the errors "
+                    'in that step"\n'
+                    "  failed=1\n"
+                    "fi\n"
+                    'exit "$failed"\n',
+                },
+            ],
+        }
+    },
+}
 
-    job = workflow["jobs"]["benchmark"]
-    assert {key: value for key, value in job.items() if key != "steps"} == {
-        "name": "Compile Latency (Python 3.12)",
-        "runs-on": "ubuntu-latest",
-    }, "benchmark gate job context changed: job"
-    steps = job["steps"]
-    assert len(steps) == 13, "benchmark gate job context changed: steps"
-    uses = [
-        _assert_action(steps[index], action)
-        for index, action in (
-            (0, "actions/checkout"),
-            (1, "actions/setup-python"),
-            (3, "dawidd6/action-download-artifact"),
-            (9, "marocchino/sticky-pull-request-comment"),
-            (10, "actions/upload-artifact"),
-            (11, "actions/upload-artifact"),
-        )
-    ]
-    checkout, setup, download, comment, upload, save = uses
-    # The steps after the gates keep their `if` conditions from before the
-    # gates could fail, and the last step fails the job on a recorded failure.
-    assert steps == [
-        {"uses": checkout},
-        {"name": "Set up Python 3.12", "uses": setup, "with": {"python-version": "3.12"}},
-        {
-            "name": "Install dependencies",
-            "run": 'pip install -e ".[dev]"\npip install pytest-benchmark\n',
-        },
-        {
-            "name": "Download baseline benchmarks",
-            "uses": download,
-            "if": PULL_REQUEST,
-            "with": {
-                "name": "benchmark-baseline",
-                "branch": "${{ github.base_ref }}",
-                "workflow": "benchmarks.yml",
-                "if_no_artifact_found": "warn",
-                "path": "baseline/",
-            },
-            "continue-on-error": "true",
-        },
-        {"name": COMPILE_STEP, "id": "compile", "run": COMPILE_RUN},
-        {
-            "name": "Check latency thresholds",
-            "run": "python scripts/check_benchmark_thresholds.py benchmark.json\n"
-            'echo "✅ All compile-time thresholds passed"\n',
-        },
-        {
-            "name": "Generate benchmark report",
-            "run": "python scripts/generate_benchmarks_report.py\n"
-            "test -f docs/BENCHMARKS.md\n"
-            "test -f artifacts/benchmark-summary.json\n",
-        },
-        {"name": REGRESSION_STEP, "id": "comparison", "if": PULL_REQUEST, "run": REGRESSION_RUN},
-        {
-            "name": "Format PR comment",
-            "if": PULL_REQUEST,
-            "run": "COMPARE_FLAG=()\n"
-            'if [ -f "baseline/benchmark.json" ]; then\n'
-            "  COMPARE_FLAG=(--compare baseline/benchmark.json)\n"
-            "fi\n"
-            'python scripts/benchmark_comment.py benchmark.json "${COMPARE_FLAG[@]}"'
-            " > pr_comment.md\n"
-            "cat pr_comment.md\n",
-        },
-        {
-            "name": "Post comment on PR",
-            "if": PULL_REQUEST,
-            "uses": comment,
-            "with": {"header": "tokenpak-benchmarks", "path": "pr_comment.md"},
-        },
-        {
-            "name": "Upload benchmark results",
-            "uses": upload,
-            "if": "always()",
-            "with": {
-                "name": "benchmark-results",
-                "path": "benchmark.json\n"
-                "benchmark_output.txt\n"
-                "artifacts/benchmark-summary.json\n"
-                "docs/BENCHMARKS.md\n",
-            },
-        },
-        {
-            "name": "Save baseline (main branch only)",
-            "uses": save,
-            "if": "github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'",
-            "with": {"name": "benchmark-baseline", "path": "benchmark.json", "overwrite": "true"},
-        },
-        {
-            "name": BENCHMARK_FINAL_STEP,
-            "if": NOT_CANCELLED,
-            "env": {
-                "COMPILE_STATUS": "${{ steps.compile.outputs.status }}",
-                "COMPARISON_STATUS": "${{ steps.comparison.outputs.status }}",
-            },
-            "run": BENCHMARK_FINAL_RUN,
-        },
-    ], "benchmark gate job context changed: steps"
+
+def _assert_benchmark_gate_topology(workflow: dict) -> None:
+    import copy
+
+    actual = copy.deepcopy(workflow)
+    actual["jobs"] = {"benchmark": actual["jobs"]["benchmark"]}
+    for step in actual["jobs"]["benchmark"]["steps"]:
+        if "uses" in step:
+            action = step["uses"].split("@")[0]
+            _assert_action(step, action)
+            step["uses"] = action
+    assert actual == EXPECTED_BENCHMARK_WORKFLOW, "benchmark gate job context changed"
 
 
 def _assert_trust_gate_topology(workflow: dict) -> None:
@@ -1599,7 +1616,7 @@ def _gate_target(workflow: dict, gate: str, level: str) -> dict:
         "install": lambda: steps[2],
         "checkout-inputs": lambda: steps[0].setdefault("with", {}),
         "setup-inputs": lambda: steps[1]["with"],
-        "download-inputs": lambda: named["Download baseline benchmarks"]["with"],
+        "download-inputs": lambda: named["Download baseline benchmarks"]["env"],
     }
     return targets[level]()
 
@@ -1704,6 +1721,31 @@ def test_gate_topology_rejects_context_overrides(
 
 RECORD = 'echo "status=$status" >> "$GITHUB_OUTPUT"'
 GATE_RUN_MUTATIONS = [
+    pytest.param("benchmark", "regression", "|| status=$?", "|| true", id="comparison-masked"),
+    pytest.param("benchmark", "regression", "|| status=$?", "|| status=0", id="comparison-zero"),
+    pytest.param(
+        "benchmark",
+        "regression",
+        'echo "status=$status"',
+        'echo "status=0"',
+        id="comparison-output-zero",
+    ),
+    pytest.param(
+        "benchmark", "regression", '--base "$BASE_SHA"', "--base main", id="comparison-mutable-base"
+    ),
+    pytest.param(
+        "benchmark", "regression", '--head "$HEAD_SHA"', "--head main", id="comparison-mutable-head"
+    ),
+    pytest.param(
+        "benchmark", "regression", " run --base", " fetch --base", id="comparison-not-run"
+    ),
+    pytest.param(
+        "benchmark",
+        "regression",
+        "python scripts/",
+        "exit 0\npython scripts/",
+        id="comparison-exit-zero",
+    ),
     # A recorded status that is not the pytest exit status.
     pytest.param(
         "benchmark", "compile", "status=${PIPESTATUS[0]}", "status=$?", id="compile-tee-status"
@@ -1763,99 +1805,6 @@ GATE_RUN_MUTATIONS = [
         "pytest tests/benchmarks/ \\\n",
         "pytest tests/benchmarks/test_compile_probe.py \\\n",
         id="compile-narrowed-path",
-    ),
-    pytest.param("benchmark", "regression", "|| status=$?", "|| true", id="regression-or-true"),
-    pytest.param(
-        "benchmark", "regression", "|| status=$?", "|| status=0", id="regression-status-zero"
-    ),
-    pytest.param(
-        "benchmark",
-        "regression",
-        "  " + RECORD,
-        "  " + RECORD.replace("$status", "0"),
-        id="regression-records-zero",
-    ),
-    pytest.param(
-        "benchmark", "regression", "  " + RECORD + "\n", "  exit 0\n", id="regression-exit-zero"
-    ),
-    pytest.param("benchmark", "regression", "mean:5%", "mean:10%", id="regression-threshold"),
-    pytest.param(
-        "benchmark",
-        "regression",
-        "--benchmark-compare-fail=mean:5% \\\n",
-        "",
-        id="regression-no-compare-fail",
-    ),
-    pytest.param(
-        "benchmark",
-        "regression",
-        "    --no-header -q",
-        "    -k nothing --no-header -q",
-        id="regression-k",
-    ),
-    pytest.param(
-        "benchmark",
-        "regression",
-        "    --no-header -q",
-        "    --deselect tests/benchmarks --no-header -q",
-        id="regression-deselect",
-    ),
-    pytest.param(
-        "benchmark",
-        "regression",
-        "    --no-header -q",
-        "    --ignore=tests/benchmarks --no-header -q",
-        id="regression-ignore",
-    ),
-    pytest.param(
-        "benchmark",
-        "regression",
-        "    --no-header -q",
-        "    -m nothing --no-header -q",
-        id="regression-m",
-    ),
-    pytest.param(
-        "benchmark",
-        "regression",
-        "    --no-header -q",
-        "    --benchmark-disable --no-header -q",
-        id="regression-benchmark-disable",
-    ),
-    pytest.param(
-        "benchmark",
-        "regression",
-        "    --no-header -q",
-        "    --benchmark-skip --no-header -q",
-        id="regression-benchmark-skip",
-    ),
-    pytest.param(
-        "benchmark",
-        "regression",
-        "    --no-header -q",
-        "    -p no:benchmark --no-header -q",
-        id="regression-no-plugin",
-    ),
-    pytest.param(
-        "benchmark",
-        "regression",
-        "output=$(pytest tests/benchmarks/ \\\n",
-        "output=$(pytest tests/benchmarks/test_compile_probe.py \\\n",
-        id="regression-narrowed-path",
-    ),
-    pytest.param(
-        "benchmark",
-        "regression",
-        '[ -f "baseline/benchmark.json" ]',
-        '[ -f "baseline/other.json" ]',
-        id="regression-baseline-path",
-    ),
-    pytest.param("benchmark", "regression", "mean:5%", "min:5%", id="regression-min-field"),
-    pytest.param(
-        "benchmark",
-        "regression",
-        "    --no-header -q",
-        "    --collect-only --no-header -q",
-        id="regression-collect-only",
     ),
     pytest.param("benchmark", "final", 'exit "$failed"', "exit 0", id="final-exit-zero"),
     pytest.param(
@@ -2389,22 +2338,6 @@ def _run_gate_steps(
     return result
 
 
-@pytest.fixture(scope="module")
-def baseline_json(tmp_path_factory: pytest.TempPathFactory) -> bytes:
-    root = _gate_tree(tmp_path_factory.mktemp("baseline"))
-    process = subprocess.run(
-        [sys.executable, "-m", "pytest", "tests/benchmarks/", "-q", "--benchmark-json=out.json"],
-        cwd=root,
-        env=_probe_env(PROBE_DURATION="100"),
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-    return (root / "out.json").read_bytes()
-
-
 # A failed pytest run leaves the compile step passing, as before, so that the
 # later steps run in the same cases; the last step of the job fails it. Only
 # an unwritable log fails the compile step, as it did before.
@@ -2509,148 +2442,6 @@ def test_trust_conformance_step_fails_the_job_on_enforcing_errors(
         "WARN"
     ] * warnings
     assert '"mode": "enforcing"' in result.output
-
-
-FAILED_LINE = "FAILED tests/benchmarks/test_gate_probe.py::test_probe"
-REGRESSED = "Field 'mean' has failed PercentageRegressionCheck: 6.000000000 > 5.000000000"
-GROUP = "::group::Full output of the comparison run\n"
-END_GROUP = "::endgroup::\n"
-LOAD_FAILURE = "--benchmark-compare-fail requires valid --benchmark-compare"
-CANT_COMPARE = "Can't compare. No benchmark files in"
-
-
-@pytest.mark.parametrize(
-    ("baseline", "values", "status", "expected"),
-    [
-        pytest.param(None, {}, None, [SKIP_NOTE], id="missing-baseline"),
-        pytest.param("valid", {"PROBE_DURATION": "104"}, 0, [], id="below-5-percent"),
-        pytest.param("valid", {"PROBE_DURATION": "105"}, 0, [], id="exactly-5-percent"),
-        pytest.param(
-            "valid",
-            {"PROBE_DURATION": "106"},
-            1,
-            ["Performance has regressed:", REGRESSED, REGRESSION_ERROR],
-            id="above-5-percent",
-        ),
-        # pytest-benchmark compares only the benchmarks that the baseline has.
-        pytest.param("renamed", {"PROBE_DURATION": "106"}, 0, [], id="benchmark-not-in-baseline"),
-        pytest.param(
-            "valid",
-            {"PROBE_FAIL": "1"},
-            1,
-            [FAILED_LINE, "probe failure requested"],
-            id="pytest-error",
-        ),
-        pytest.param(
-            "valid",
-            {"PROBE_IMPORT_ERROR": "1"},
-            2,
-            ["ERROR tests/benchmarks/test_gate_probe.py"],
-            id="collection-error",
-        ),
-        pytest.param(
-            "valid",
-            {"PROBE_DURATION": "106", "PROBE_FAIL": "1"},
-            1,
-            [FAILED_LINE, REGRESSED, REGRESSION_ERROR],
-            id="regression-and-pytest-error",
-        ),
-        # pytest-benchmark's loader reports a baseline it cannot load and exits 4.
-        pytest.param("not-json", {}, 4, ["Failed to load", LOAD_FAILURE], id="baseline-load-error"),
-        pytest.param(
-            "not-json",
-            {"PROBE_FAIL": "1"},
-            4,
-            ["Failed to load", LOAD_FAILURE, FAILED_LINE],
-            id="baseline-load-error-and-pytest-error",
-        ),
-        pytest.param("no-machine-info", {}, 3, ["INTERNALERROR"], id="internal-error"),
-        # With no benchmark run, pytest-benchmark warns about a baseline it
-        # cannot load and exits 0; the step records a failure.
-        pytest.param(
-            "not-json",
-            {"PROBE_SKIP": "1"},
-            1,
-            ["Failed to load", CANT_COMPARE, UNLOADED],
-            id="baseline-load-error-without-benchmarks",
-        ),
-        pytest.param("valid", {"PROBE_SKIP": "1"}, 0, [], id="no-benchmarks-valid-baseline"),
-        pytest.param(
-            "valid",
-            {"PROBE_OUTPUT": "unwritable-json"},
-            1,
-            [],
-            id="unwritable-benchmark-json",
-        ),
-    ],
-)
-def test_regression_step_reports_each_outcome(
-    tmp_path: Path,
-    baseline_json: bytes,
-    baseline: str | None,
-    values: dict[str, str],
-    status: int | None,
-    expected: list[str],
-) -> None:
-    root = _gate_tree(tmp_path)
-    if baseline is not None:
-        data = json.loads(baseline_json)
-        if baseline == "renamed":
-            data["benchmarks"][0]["fullname"] += "_renamed"
-        if baseline == "no-machine-info":
-            data = {"benchmarks": []}
-        content = b"{not json" if baseline == "not-json" else json.dumps(data).encode()
-        (root / "baseline").mkdir()
-        (root / "baseline" / "benchmark.json").write_bytes(content)
-    if values.get("PROBE_OUTPUT") == "unwritable-json":
-        (root / "benchmark.json").mkdir()
-    if values.get("PROBE_SKIP") == "1":
-        # The benchmarks skip, as a failed `importorskip` makes them, and another test passes.
-        (root / "tests" / "benchmarks" / "test_gate_plain.py").write_text(
-            "def test_plain():\n    pass\n", encoding="utf-8"
-        )
-
-    result = _run_gate_steps(
-        _benchmarks_workflow(), "benchmark", [REGRESSION_STEP, BENCHMARK_FINAL_STEP], root, **values
-    )
-
-    # The comparison step passes, as before, so that the PR comment runs; the
-    # last step of the job fails it on a failed comparison run.
-    assert result.steps[REGRESSION_STEP] == "success", result.output
-    assert result.conclusion == ("success" if not status else "failure"), result.output
-    if status is None:
-        assert result.outputs.get("comparison", {}) == {}
-        assert not (root / "benchmark.json").exists()
-    elif status == 0:
-        assert result.outputs.get("comparison", {}) in ({}, {"status": "0"})
-        assert "Comparing against baseline..." in result.output
-    else:
-        assert result.outputs["comparison"] == {"status": str(status)}
-        assert "Comparing against baseline..." in result.output
-    if status:
-        expected = [*expected, f"{COMPARISON_FAILED} {status};"]
-    if status and UNLOADED not in expected:
-        expected = [*expected, f"{RUN_ERROR} {status};"]
-    for text in expected:
-        assert text in result.output, (text, result.output)
-    # Only a regression that pytest-benchmark reports is called one.
-    for text in ALL_ERRORS:
-        if not any(text in shown for shown in expected):
-            assert text not in result.output, (text, result.output)
-    assert (GROUP in result.output) == bool(status)
-    if status:
-        # The whole run is in the log, not only its last 20 lines.
-        shown, group = result.output.split(GROUP)
-        full = group.split(END_GROUP)[0]
-        last = shown.split("Comparing against baseline...\n")[1]
-        assert full.endswith(last) and len(full.splitlines()) >= len(last.splitlines())
-        for text in expected:
-            if not text.startswith("::error::"):
-                assert text in full, (text, full)
-    elif status == 0:
-        # pytest-benchmark writes no report when no benchmark ran.
-        assert (root / "benchmark.json").is_file() == (values.get("PROBE_SKIP") != "1")
-        assert CANT_COMPARE not in result.output
 
 
 def test_repository_configuration_does_not_narrow_the_benchmark_runs(tmp_path: Path) -> None:
