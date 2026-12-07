@@ -1639,12 +1639,21 @@ def _write_receipt(
         "status": "incomplete" if unresolved else "complete",
         "unresolved": [_unresolved_entry(i) for i in unresolved],
     }
-    canonical.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = _paths.migration_receipt_path()
-    tmp = path.with_name(f".{path.name}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    affected = canonical
+    tmp = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        canonical.mkdir(mode=0o700, parents=True, exist_ok=True)
+        affected = path.parent
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        ) as stream:
+            tmp = affected = Path(stream.name)
             # Sample the filesystem clock when the staging file is created.
             # Linux file mtimes can lag the higher-resolution wall clock.
             cutoff_ns = fstat(stream.fileno()).st_mtime_ns
@@ -1653,12 +1662,16 @@ def _write_receipt(
             stream.write(json.dumps(body, indent=2) + "\n")
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        tmp = None
     except OSError as error:
-        with suppress(OSError):
-            tmp.unlink()
-        if error.filename is None:
-            raise OSError(error.errno, error.strerror or str(error), tmp) from error
+        if error.errno is None or error.filename is None:
+            detail = error.strerror or str(error)
+            raise OSError(f"{error.filename or affected}: {detail}") from error
         raise
+    finally:
+        if tmp is not None:
+            with suppress(OSError):
+                tmp.unlink()
 
 
 def add_arguments(parser: Any) -> None:
