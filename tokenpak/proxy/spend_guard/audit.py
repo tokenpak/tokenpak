@@ -11,7 +11,6 @@ on the audit row, and any IO error is swallowed (logged at DEBUG).
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sqlite3
@@ -19,6 +18,8 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Optional
+
+from tokenpak import _json_output
 
 _log = logging.getLogger(__name__)
 
@@ -93,7 +94,12 @@ def write_audit(
     tip: Any = None,  # TIPDirective | None
     extra: Optional[dict[str, Any]] = None,
 ) -> None:
-    """Insert one audit row. Best-effort — never raises into caller."""
+    """Insert one audit row. Best-effort — never raises into caller.
+
+    Strict JSON normalization applies to the TIP and extra payloads only.
+    Projected SQL values retain their existing conversions and insert refusal;
+    a failed insert is logged and does not write a substitute accounting row.
+    """
     try:
         path = _db_path(audit_db_path)
         conn = sqlite3.connect(str(path), timeout=5.0)
@@ -102,7 +108,7 @@ def write_audit(
             tip_json = ""
             if tip is not None:
                 try:
-                    tip_json = json.dumps(
+                    tip_json = _json_output.dumps(
                         {k: v for k, v in asdict(tip).items() if v not in (None, False, "", [])}
                     )
                 except Exception:
@@ -110,7 +116,7 @@ def write_audit(
             extra_json = ""
             if extra:
                 try:
-                    extra_json = json.dumps(extra, default=str)
+                    extra_json = _json_output.dumps(extra, default=str)
                 except Exception:
                     extra_json = ""
             conn.execute(
