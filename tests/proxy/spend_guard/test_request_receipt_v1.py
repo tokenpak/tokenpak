@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
+import pytest
+
 from tokenpak.proxy.spend_guard.receipt import (
     SCHEMA_VERSION,
     ProofField,
@@ -167,6 +169,174 @@ def test_positive_savings_on_unknown_origin_is_unavailable():
     ).to_dict()
     assert d["optimization"]["would_have_saved_tokens"]["available"] is False
     assert d["optimization"]["would_have_saved_tokens"]["reason"] == "savings_not_proxy_attributed"
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (
+            {"would_have_saved": 10**400, "saved_cost": 1, "cache_origin": "proxy"},
+            {"available": True, "value": 10**400},
+        ),
+        ({"saved_cost": 10**400}, {"available": True, "value": 10**400}),
+        (
+            {"would_have_saved": 10**400, "cache_origin": "client"},
+            {"available": False, "reason": "savings_not_proxy_attributed"},
+        ),
+        (
+            {"would_have_saved": None, "saved_cost": -(10**400), "cache_origin": "client"},
+            {"available": True, "value": -(10**400)},
+        ),
+        (
+            {"would_have_saved": 0, "saved_cost": 10**400, "cache_origin": "client"},
+            {"available": True, "value": 0},
+        ),
+        ({"saved_cost": 0.5, "cache_origin": "proxy"}, {"available": True, "value": 0.5}),
+        (
+            {"would_have_saved": "0.5", "cache_origin": "client"},
+            {"available": False, "reason": "savings_not_proxy_attributed"},
+        ),
+        (
+            {"would_have_saved": "unparsed", "saved_cost": 1},
+            {"available": True, "value": "unparsed"},
+        ),
+        (
+            {"would_have_saved": True, "cache_origin": "client"},
+            {"available": False, "reason": "savings_not_proxy_attributed"},
+        ),
+        ({"would_have_saved": [], "saved_cost": 1}, {"available": True, "value": []}),
+        (
+            {"would_have_saved": None, "saved_cost": None},
+            {"available": False, "reason": "savings_not_recorded"},
+        ),
+    ],
+)
+def test_rendered_savings_keep_alias_precedence_and_attribution(row, expected):
+    receipt = build_request_receipt(row, clock=_clock)
+    assert (
+        json.loads(render_receipt(receipt))["optimization"]["would_have_saved_tokens"] == expected
+    )
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_rendered_nonfinite_savings_do_not_fall_back_to_alias(value):
+    receipt = build_request_receipt({"would_have_saved": value, "saved_cost": 1}, clock=_clock)
+    assert json.loads(render_receipt(receipt))["optimization"]["would_have_saved_tokens"] == {
+        "available": False,
+        "reason": "value_not_finite",
+    }
+
+
+@pytest.mark.parametrize("key", ["would_have_saved", "saved_cost"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        0,
+        -1,
+        1.5,
+        -0.5,
+        10**400,
+        -(10**400),
+        False,
+        True,
+        "0",
+        "-0",
+        " 0 ",
+        "1.5",
+        "unknown",
+        "\ud800",
+        b"1",
+        b"bad",
+        bytearray(b"0"),
+        [],
+        {},
+        object(),
+    ],
+)
+def test_savings_input_shapes_through_debug_renderer(monkeypatch, key, value):
+    """Recorded values retain their existing projection through the CLI caller."""
+    from tokenpak.cli import request_explorer
+    from tokenpak.cli.commands import debug
+
+    row = {"id": "shape", key: value, "cache_origin": "proxy"}
+    monkeypatch.setattr(request_explorer, "get_request_by_id", lambda _: row)
+    monkeypatch.setattr(debug, "_resolve_debug_pointer", lambda _: None)
+    rendered = debug._render_request_receipt("shape")
+    rendered.encode("utf-8")
+    expected = json.loads(json.dumps(value, default=str))
+    assert json.loads(rendered)["optimization"]["would_have_saved_tokens"] == {
+        "available": True,
+        "value": expected,
+    }
+
+
+@pytest.mark.parametrize("key", ["would_have_saved", "saved_cost"])
+@pytest.mark.parametrize("value", [None, float("nan"), float("inf"), float("-inf")])
+def test_savings_unavailable_shapes(key, value):
+    receipt = build_request_receipt({key: value}, clock=_clock)
+    expected = "savings_not_recorded" if value is None else "value_not_finite"
+    assert json.loads(render_receipt(receipt))["optimization"]["would_have_saved_tokens"] == {
+        "available": False,
+        "reason": expected,
+    }
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        None,
+        "proxy",
+        "client",
+        "unknown",
+        "\ud800",
+        [],
+        {},
+        object(),
+        0,
+        -1,
+        1.5,
+        True,
+        float("nan"),
+        float("inf"),
+        10**400,
+    ],
+)
+def test_savings_origin_shapes(origin):
+    receipt = build_request_receipt({"saved_cost": 1, "cache_origin": origin}, clock=_clock)
+    expected = (
+        {"available": True, "value": 1}
+        if origin is None or origin == "proxy"
+        else {"available": False, "reason": "savings_not_proxy_attributed"}
+    )
+    assert (
+        json.loads(render_receipt(receipt))["optimization"]["would_have_saved_tokens"] == expected
+    )
+
+
+@pytest.mark.parametrize("value", [0, False, "0", "-0", " 0 ", [], "\ud800"])
+def test_savings_present_primary_precedes_large_alias(value):
+    receipt = build_request_receipt({"would_have_saved": value, "saved_cost": 10**400})
+    assert json.loads(render_receipt(receipt))["optimization"]["would_have_saved_tokens"] == {
+        "available": True,
+        "value": value,
+    }
+
+
+@pytest.mark.parametrize("value", [10**400, -(10**400)])
+def test_debug_receipt_renders_oversized_savings_from_ledger(monkeypatch, tmp_path, value):
+    from tokenpak.cli import request_explorer
+    from tokenpak.cli.commands import debug
+
+    ledger = tmp_path / "requests.jsonl"
+    ledger.write_text(json.dumps({"id": "large-saving", "saved_cost": value}) + "\n")
+    monkeypatch.setattr(request_explorer, "REQUESTS_PATH", ledger)
+    monkeypatch.setattr(debug, "_resolve_debug_pointer", lambda _: None)
+
+    rendered = json.loads(debug._render_request_receipt("large-saving"))
+    assert rendered["optimization"]["would_have_saved_tokens"] == {
+        "available": True,
+        "value": value,
+    }
 
 
 def test_zero_savings_on_client_row_is_proven_zero():
