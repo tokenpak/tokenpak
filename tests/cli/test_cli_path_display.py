@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -29,6 +30,7 @@ _CASES = {
     "compress_existing": ("compress", "--file", "{file}", "--verbose"),
     "preview_missing": ("preview", "--file", "{file}"),
     "preview_invalid_json": ("preview", "--file", "{file}"),
+    "preview_existing_verbose": ("preview", "--file", "{file}", "--verbose"),
     "config_validate_corrupt": ("config", "validate"),
     "config_validate_modern": ("config", "validate"),
     "config_validate_modern_corrupt": ("config", "validate"),
@@ -76,6 +78,11 @@ def _prepare(root, name, case):
         path.parent.mkdir()
         if not case.endswith("missing"):
             path.write_text("{}" if case == "validate_existing" else "not json", encoding="utf-8")
+            if case == "preview_existing_verbose":
+                path.write_text(
+                    '[{"role": "user", "content": "A café with a quiet reading room."}]',
+                    encoding="utf-8",
+                )
     config = home / ".tpk"
     if case in {"config_doctor_quiet", "config_validate_corrupt"}:
         config.mkdir()
@@ -123,6 +130,14 @@ def test_cli_path_display(tmp_path, path_name, case):
     result = _run(home, args)
     _assert_clean(result)
     assert result.returncode == baseline.returncode, result.stdout + result.stderr
+    if case == "preview_existing_verbose":
+        assert baseline.returncode == result.returncode == 0
+        source = args[2].encode("utf-8", "backslashreplace").decode("utf-8")
+        content = Path(args[2]).read_bytes()
+        provenance = result.stdout.split("  Measurement provenance:\n", 1)[1].splitlines()
+        assert provenance[0] == f"    Input          {source} ({len(content):,} bytes)"
+        assert provenance[1] == f"    Input SHA-256  {hashlib.sha256(content).hexdigest()}"
+        assert [line.split()[0] for line in provenance[2:]] == ["Tokenizer", "Stages", "TokenPak"]
     expected = "café" if path_name == "café" else r"name\udcff"
     assert expected in result.stdout + result.stderr
 
@@ -151,6 +166,7 @@ def test_json_paths_round_trip(tmp_path, path_name, command):
     home.mkdir()
     result = _run(home, (*command, "--json"))
     _assert_clean(result)
+    assert result.returncode == 0
     data = json.loads(result.stdout)
     if command == ("home", "path"):
         actual = data["home"]
@@ -159,3 +175,44 @@ def test_json_paths_round_trip(tmp_path, path_name, command):
     else:
         actual = data["home"]["path"]
     assert actual == str(home / ".tpk")
+
+
+@pytest.mark.parametrize("mode", ["json", "raw"])
+@pytest.mark.parametrize("verbose", [False, True])
+def test_preview_machine_output_preserved(tmp_path, path_name, mode, verbose):
+    outputs = []
+    for directory, name in (("ascii", "plain"), ("named", path_name)):
+        home, args = _prepare(tmp_path / directory, name, "preview_existing_verbose")
+        path = Path(args[2])
+        content = path.read_bytes()
+        # --file must still win over a positional input, including in raw mode.
+        command = [*args[:-1], "ignored positional text", f"--{mode}"]
+        if verbose:
+            command.append("--verbose")
+        result = _run(home, command)
+        _assert_clean(result)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert path.read_bytes() == content
+        if mode == "json":
+            data = json.loads(result.stdout)
+            assert data["state"] == "measured"
+            provenance = data["provenance"]
+            assert provenance.pop("input_source") == str(path)
+            assert provenance["input_sha256"] == hashlib.sha256(content).hexdigest()
+            assert provenance["input_bytes"] == len(content)
+            assert data.pop("duration_ms") > 0
+            outputs.append(data)
+        else:
+            assert result.stdout.startswith("Input:     ")
+            assert "\nBlocks:\n" in result.stdout
+            assert "Measurement provenance" not in result.stdout
+            outputs.append(result.stdout)
+    assert outputs[0] == outputs[1]
+
+
+def test_compress_json_source_round_trip(tmp_path, path_name):
+    home, args = _prepare(tmp_path, path_name, "compress_existing")
+    result = _run(home, (*args, "--json"))
+    _assert_clean(result)
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["source"] == args[2]
