@@ -131,6 +131,11 @@ def compress(text: str, source: str = "<stdin>") -> CompressReport:
     return report
 
 
+def _display_text(text: str) -> str:
+    """Escape lone surrogates only at the human-readable output boundary."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _render_text(report: CompressReport, verbose: bool) -> str:
     lines: list[str] = [""]
     lines.append("  TOKENPAK compress")
@@ -160,7 +165,7 @@ def _render_text(report: CompressReport, verbose: bool) -> str:
         if len(report.compressed.splitlines()) > 200:
             lines.append("    … (truncated — full output available via --json)")
         lines.append("")
-    return "\n".join(lines)
+    return _display_text("\n".join(lines))
 
 
 def run_compress(args: argparse.Namespace) -> int:
