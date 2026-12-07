@@ -10,6 +10,7 @@ the requests table so the command is useful before the first cron run.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -208,6 +209,32 @@ def run_fleet(
 # ---------------------------------------------------------------------------
 
 
+def _rollup_cost(row: Dict[str, Any]) -> float:
+    value = row.get("estimated_cost", 0.0)
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+
+
+def _rollup_savings(row: Dict[str, Any], cost: float) -> tuple[Optional[int], Optional[float], str]:
+    """Keep token counts exact; unavailable rollup savings have no derived value."""
+    raw = row.get("would_have_saved", 0)
+    if raw is None or (isinstance(raw, float) and not math.isfinite(raw)):
+        return None, None, "n/a"
+    saved = int(raw)  # tokens avoided, not dollars
+    try:
+        usd = round(_would_have_saved_usd(row.get("model"), saved), 6)
+    except OverflowError:
+        # An exact integer count may be too large for the pricing arithmetic.
+        usd = None
+    try:
+        pct = _saved_pct(cost, saved, model=row.get("model"))
+    except OverflowError:
+        pct = "n/a"
+    return saved, usd, pct
+
+
 def _print_fleet_table(
     rows: List[Dict[str, Any]],
     since_days: int,
@@ -233,9 +260,8 @@ def _print_fleet_table(
         reqs = r.get("requests", 0)
         cr = r.get("cache_read_tokens", 0)
         cc = r.get("cache_creation_tokens", 0)
-        cost = float(r.get("estimated_cost", 0.0))
-        saved = int(r.get("would_have_saved", 0))  # tokens avoided, not dollars
-        pct = _saved_pct(cost, saved, model=r.get("model"))
+        cost = _rollup_cost(r)
+        _, _, pct = _rollup_savings(r, cost)
 
         print(
             fmt.format(
@@ -252,7 +278,7 @@ def _print_fleet_table(
 
     print("  " + "─" * 82)
     total_reqs = sum(r.get("requests", 0) for r in rows)
-    total_cost = sum(float(r.get("estimated_cost", 0.0)) for r in rows)
+    total_cost = sum(_rollup_cost(r) for r in rows)
     print(
         f"  {len(rows)} rows | {total_reqs:,} total requests | {_fmt_cost(total_cost)} total cost"
     )
@@ -273,8 +299,8 @@ def _print_fleet_json(
         "rows": [],
     }
     for r in rows:
-        cost = float(r.get("estimated_cost", 0.0))
-        saved = int(r.get("would_have_saved", 0))  # tokens avoided, not dollars
+        cost = _rollup_cost(r)
+        saved, saved_usd, saved_pct = _rollup_savings(r, cost)
         output["rows"].append(
             {
                 "date": r.get("date"),
@@ -289,8 +315,8 @@ def _print_fleet_json(
                 "estimated_cost": cost,
                 "would_have_saved": saved,
                 "would_have_saved_unit": "tokens",
-                "would_have_saved_usd": round(_would_have_saved_usd(r.get("model"), saved), 6),
-                "saved_pct": _saved_pct(cost, saved, model=r.get("model")),
+                "would_have_saved_usd": saved_usd,
+                "saved_pct": saved_pct,
             }
         )
     print(_json_output.dumps(output, indent=2, default=str))
