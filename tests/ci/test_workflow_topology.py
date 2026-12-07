@@ -78,6 +78,29 @@ def test_pull_request_range_uses_the_feature_heads_merge_base() -> None:
     assert 'base="$(git merge-base "$base_tip" "$head")"' in commands
 
 
+def test_windows_launcher_artifact_distinguishes_pr_head_from_build_source() -> None:
+    path = WORKFLOWS / "windows-launcher-smoke.yml"
+    workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["windows-launchers"]["steps"]
+    build = next(
+        step for step in steps if step.get("name") == "Build wheel from checked-out commit"
+    )
+    upload = next(
+        step for step in steps if step.get("name") == "Upload wheel and native execution evidence"
+    )
+
+    assert build["env"] == {"PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}"}
+    assert build["run"].endswith(
+        "git rev-parse HEAD | Out-File dist/source-sha.txt\n"
+        "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+        "if ($env:PR_HEAD_SHA) {\n"
+        "  $env:PR_HEAD_SHA | Out-File dist/pr-head-sha.txt\n"
+        "}\n"
+    )
+    assert steps.index(build) < steps.index(upload)
+    assert upload["with"]["path"] == "dist/"
+
+
 def test_trust_baseline_is_always_on_and_runs_canonical_baselines() -> None:
     job = _workflow()["jobs"]["trust_baseline"]
     commands = _commands(job)
