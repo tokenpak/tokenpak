@@ -3,6 +3,9 @@
 import json
 
 import pytest
+
+pytest.importorskip("fastapi", exc_type=ModuleNotFoundError)
+
 from fastapi.testclient import TestClient
 
 from tokenpak.telemetry.server import create_app
