@@ -17,7 +17,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, ClassVar, Optional
 
 from .. import _sqlite as _db
 
@@ -30,6 +30,7 @@ class JournalEntry:
     entry_type: str  # "auto", "user", "milestone", "cost", "capsule"
     content: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    _unavailable: ClassVar[dict[str, str] | None] = None
 
 
 @dataclass
@@ -246,26 +247,56 @@ class JournalStore:
 
         conn = self._connect()
         conn.row_factory = sqlite3.Row
+        # Fetch the three text fields as bytes so SQLite cannot abort the
+        # entire result when a writer stored malformed TEXT in one row.
+        query = """
+            SELECT timestamp, CAST(entry_type AS BLOB) AS entry_type,
+                   CAST(content AS BLOB) AS content, CAST(metadata_json AS BLOB) AS metadata_json,
+                   typeof(entry_type) AS entry_type_kind, typeof(content) AS content_kind,
+                   typeof(metadata_json) AS metadata_kind
+            FROM entries WHERE session_id = ?
+        """
+        params = (session_id, limit)
         if entry_type:
-            rows = conn.execute(
-                "SELECT * FROM entries WHERE session_id = ? AND entry_type = ? ORDER BY timestamp DESC LIMIT ?",
-                (session_id, entry_type, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM entries WHERE session_id = ? ORDER BY timestamp DESC LIMIT ?",
-                (session_id, limit),
-            ).fetchall()
-        conn.close()
-        return [
-            JournalEntry(
-                timestamp=r["timestamp"],
-                entry_type=r["entry_type"],
-                content=r["content"],
-                metadata=json.loads(r["metadata_json"]),
+            query += " AND entry_type = ?"
+            params = (session_id, entry_type, limit)
+        try:
+            encoding = conn.execute("PRAGMA encoding").fetchone()[0]
+            rows = conn.execute(query + " ORDER BY timestamp DESC LIMIT ?", params).fetchall()
+        finally:
+            conn.close()
+
+        entries = []
+        for row in rows:
+            unavailable = {}
+            text = {}
+            for name in ("entry_type", "content"):
+                try:
+                    codec = encoding if row[f"{name}_kind"] == "text" else "utf-8"
+                    text[name] = row[name].decode(codec)
+                except UnicodeDecodeError:
+                    text[name] = ""
+                    unavailable[name] = "invalid_text"
+            metadata = {}
+            try:
+                raw = row["metadata_json"]
+                if row["metadata_kind"] == "text":
+                    raw = raw.decode(encoding)
+                metadata = json.loads(raw)
+            except RecursionError:
+                unavailable["metadata"] = "too_deep"
+            except ValueError:
+                unavailable["metadata"] = "not_json"
+            entry = JournalEntry(
+                timestamp=row["timestamp"],
+                entry_type=text["entry_type"],
+                content=text["content"],
+                metadata=metadata,
             )
-            for r in rows
-        ]
+            if unavailable:
+                entry._unavailable = unavailable
+            entries.append(entry)
+        return entries
 
     def record_savings(
         self,
