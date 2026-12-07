@@ -19,7 +19,9 @@ import logging
 import os
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from math import isfinite as _isfinite
 from pathlib import Path
+from typing import Annotated as _Annotated
 from typing import Any, List, Optional, cast
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -27,7 +29,12 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from pydantic import AfterValidator as _AfterValidator
 from pydantic import BaseModel, Field, field_validator
+from pydantic import BeforeValidator as _BeforeValidator
+from pydantic import FiniteFloat as _FiniteFloat
+from pydantic import TypeAdapter as _TypeAdapter
+from pydantic import model_validator as _model_validator
 
 from tokenpak import _paths
 
@@ -78,19 +85,57 @@ def _write_entry(entry: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _require_utf8(value: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("Input must be UTF-8 encodable") from None
+    return value
+
+
+_Utf8String = _Annotated[str, _AfterValidator(_require_utf8)]
+
+# Keep the existing nonnegative check first, including its error for -Infinity.
+_nonnegative_cost = _TypeAdapter(_Annotated[float, Field(ge=0.0)])
+_EntryCost = _Annotated[_FiniteFloat, _BeforeValidator(_nonnegative_cost.validate_python)]
+
+
+def _validate_entry_field(path: str, value: Any) -> None:
+    stack = [(path, value)]
+    while stack:
+        path, value = stack.pop()
+        if isinstance(value, str):
+            try:
+                _require_utf8(value)
+            except ValueError:
+                raise ValueError(f"{path} must be UTF-8 encodable") from None
+        elif isinstance(value, float) and not _isfinite(value):
+            raise ValueError(f"{path} must be a finite number")
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                try:
+                    _require_utf8(key)
+                except ValueError:
+                    label = f"{path} key" if path else "entry key"
+                    raise ValueError(f"{label} must be UTF-8 encodable") from None
+                stack.append((f"{path}.{key}" if path else key, child))
+        elif isinstance(value, list):
+            stack.extend((f"{path}[{index}]", child) for index, child in enumerate(value))
+
+
 class Entry(BaseModel):
     """A single ingest entry from an agent."""
 
-    model: str = Field(..., description="Model name (e.g. claude-haiku)")
+    model: _Utf8String = Field(..., description="Model name (e.g. claude-haiku)")
     tokens: int = Field(..., ge=0, description="Total tokens used")
-    cost: float = Field(..., ge=0.0, description="Cost in USD")
-    timestamp: str = Field(
+    cost: _EntryCost = Field(..., ge=0.0, description="Cost in USD")
+    timestamp: _Utf8String = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat(),
         description="ISO 8601 timestamp",
     )
-    agent: Optional[str] = Field(None, description="Agent name (optional)")
-    provider: Optional[str] = Field(None, description="Provider (optional)")
-    session_id: Optional[str] = Field(None, description="Session id (optional)")
+    agent: Optional[_Utf8String] = Field(None, description="Agent name (optional)")
+    provider: Optional[_Utf8String] = Field(None, description="Provider (optional)")
+    session_id: Optional[_Utf8String] = Field(None, description="Session id (optional)")
     extra: Optional[dict[str, Any]] = Field(None, description="Additional metadata")
 
     @field_validator("timestamp")
@@ -103,6 +148,12 @@ class Entry(BaseModel):
         return v
 
     model_config = {"extra": "allow"}
+
+    @_model_validator(mode="after")
+    def _validate_nested_fields(self) -> Entry:
+        _validate_entry_field("extra", self.extra)
+        _validate_entry_field("", self.model_extra)
+        return self
 
 
 class IngestResponse(BaseModel):
