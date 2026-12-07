@@ -20,8 +20,9 @@ These tests pin that path:
   environment, collects the link tests, and they pass when run by node id. A
   conftest.py, pytest.ini, addopts, PYTEST_ADDOPTS or collection setting that
   deselects, skips or stops collecting them fails here, as long as it leaves
-  this module running. A setting that also drops this module, or a pull
-  request that only adds one, is beyond what a test can catch.
+  this module running. The always-on trust job runs the independent observer
+  directly after installation, so it also detects settings that drop both
+  modules. Subprocess fixtures exercise the observer and pin that job prefix.
 
 The workflow is read with PyYAML's BaseLoader, as tests/ci/test_workflow_topology.py
 reads it, except that a key repeated in one mapping is refused.
@@ -33,6 +34,7 @@ import copy
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -42,6 +44,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "risk-selected-ci.yml"
+OBSERVER = "tests/docs/observe_pr_template_changelog.py"
 LINK_TEST = "tests/docs/test_pr_template_changelog_links.py"
 # The files whose edits can move a changelog guidance link or its heading.
 GUIDANCE_SOURCES = (".github/PULL_REQUEST_TEMPLATE.md", "AGENTS.md", "CONTRIBUTING.md")
@@ -282,6 +285,32 @@ steps:
 )
 
 
+EXPECTED_TRUST_PREFIX = {
+    "name": "Always-on trust baseline",
+    "needs": "changes",
+    "if": "${{ always() }}",
+    "runs-on": "ubuntu-latest",
+    "timeout-minutes": "15",
+    "steps": [
+        {
+            "name": "Checkout exact change head",
+            "uses": "actions/checkout@<commit>",
+            "with": {"fetch-depth": "0", "ref": "${{ needs.changes.outputs.head || github.sha }}"},
+        },
+        {
+            "name": "Set up Python",
+            "uses": "actions/setup-python@<commit>",
+            "with": {"python-version": "3.11"},
+        },
+        {"name": "Install trust-test dependencies", "run": 'python -m pip install -e ".[dev]"'},
+        {
+            "name": "Verify PR template changelog test execution",
+            "run": f"python {OBSERVER}",
+        },
+    ],
+}
+
+
 def _without_pins(value):
     """*value* with each full-commit action pin replaced by a placeholder."""
     if isinstance(value, dict):
@@ -313,6 +342,11 @@ def workflow_problems(workflow: object) -> list[str]:
     changes = _without_pins(jobs.get("changes"))
     if changes != EXPECTED_CHANGES_JOB:
         problems.append(f"the changes job changed: {changes!r}")
+    trust = _without_pins(jobs.get("trust_baseline"))
+    if isinstance(trust, dict) and isinstance(trust.get("steps"), list):
+        trust["steps"] = trust["steps"][:4]
+    if trust != EXPECTED_TRUST_PREFIX:
+        problems.append(f"the trust_baseline prefix changed: {trust!r}")
     return problems
 
 
@@ -607,3 +641,277 @@ def test_each_way_to_drop_the_link_tests_is_reported(tmp_path, defeat):
     for name, text in files.items():
         (root / name).write_text(text, encoding="utf-8")
     assert run_problems(root, _stub_environment(**variables))
+
+
+def _observe(
+    root: Path, env: dict[str, str], *, source: str | None = None
+) -> subprocess.CompletedProcess:
+    if source is None:
+        shutil.copyfile(REPO_ROOT / OBSERVER, root / OBSERVER)
+    else:
+        (root / OBSERVER).write_text(source, encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, OBSERVER], cwd=root, env=env, capture_output=True, text=True, check=False
+    )
+
+
+def _assert_exit(result: subprocess.CompletedProcess, status: int, message: str = "") -> None:
+    output = result.stdout + result.stderr
+    assert result.returncode == status, output
+    assert message in output, output
+
+
+def test_one_line_conftest_is_a_zero_exit_gap_in_old_docs_command(tmp_path):
+    root = _stub_repo(tmp_path)
+    shutil.copyfile(REPO_ROOT / LINK_TEST, root / LINK_TEST)
+    shutil.copyfile(Path(__file__), root / "tests/docs/test_pr_template_changelog_ci.py")
+    exclusion = root / "tests/docs/conftest.py"
+    exclusion.write_text(
+        "collect_ignore_glob = ['test_pr_template_changelog*.py']\n", encoding="utf-8"
+    )
+    env = _stub_environment()
+    old = subprocess.run(
+        [sys.executable, "-m", "pytest", *CI_ARGS],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    _assert_exit(old, 0, "1 passed")
+    _assert_exit(_observe(root, env), 1, "selected []")
+    exclusion.unlink()
+    # Restore the real link inputs and keep an unrelated survivor in this reduced export.
+    (root / "tests/docs/test_pr_template_changelog_ci.py").unlink()
+    _copy_guidance(root)
+    _assert_exit(_observe(root, env), 0, "All required PR template changelog tests passed.")
+
+
+def _copy_guidance(root: Path) -> None:
+    (root / ".github").mkdir(exist_ok=True)
+    for name in GUIDANCE_SOURCES:
+        shutil.copyfile(REPO_ROOT / name, root / name)
+
+
+@pytest.mark.parametrize(
+    ("name", "heading", "fragment"),
+    [
+        ("AGENTS.md", "## Changelog entries", "#changelog-entries"),
+        ("CONTRIBUTING.md", "## Submitting Changes", "#submitting-changes"),
+    ],
+)
+@pytest.mark.parametrize("replacement", ["## Replacement heading", ""], ids=["rename", "remove"])
+def test_observer_preserves_each_real_heading_failure(
+    tmp_path, name, heading, fragment, replacement
+):
+    root = _stub_repo(tmp_path)
+    shutil.copyfile(REPO_ROOT / LINK_TEST, root / LINK_TEST)
+    _copy_guidance(root)
+    target = root / name
+    text = target.read_text(encoding="utf-8")
+    assert text.splitlines().count(heading) == 1
+    target.write_text(text.replace(f"\n{heading}\n", f"\n{replacement}\n"), encoding="utf-8")
+    env = _stub_environment()
+    _assert_exit(_observe(root, env), 1, f"has no heading with anchor {fragment}")
+    target.write_text(text, encoding="utf-8")
+    _assert_exit(_observe(root, env), 0, "All required PR template changelog tests passed.")
+
+
+@pytest.mark.parametrize("defeat", list(CONFIG_DEFEATS))
+def test_observer_checks_normal_pytest_configuration(tmp_path, defeat):
+    root = _stub_repo(tmp_path)
+    files, variables = CONFIG_DEFEATS[defeat]
+    for name, content in files.items():
+        (root / name).write_text(content, encoding="utf-8")
+    # Pytest collects the explicitly named benchmark file even if python_files
+    # excludes the docs module. A changed function pattern drops both.
+    no_tests = defeat == "pyproject-python-functions"
+    _assert_exit(
+        _observe(root, _stub_environment(**variables)),
+        5 if no_tests else 1,
+        "no tests ran" if no_tests else "PR template changelog execution evidence",
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "-k 'not changelog'",
+        "-m 'not anchor'",
+        f"--deselect {LINK_TEST}",
+        f"--ignore {LINK_TEST}",
+        "--collect-only",
+    ],
+)
+def test_observer_rejects_zero_exit_without_required_execution(tmp_path, options):
+    root = _stub_repo(tmp_path)
+    (root / LINK_TEST).write_text(
+        _STUB.replace("import pytest", "import pytest\n\npytestmark = pytest.mark.anchor"),
+        encoding="utf-8",
+    )
+    env = _stub_environment(PYTEST_ADDOPTS=options)
+    old = subprocess.run(
+        [sys.executable, "-m", "pytest", *CI_ARGS],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    _assert_exit(old, 0)
+    _assert_exit(_observe(root, env), 1, "PR template changelog execution evidence")
+
+
+def test_observer_arguments_match_the_docs_job(tmp_path):
+    root = _stub_repo(tmp_path)
+    (root / "conftest.py").write_text(
+        "def pytest_configure(config):\n"
+        f"    assert tuple(config.invocation_params.args) == {CI_ARGS!r}\n",
+        encoding="utf-8",
+    )
+    _assert_exit(_observe(root, _stub_environment()), 0)
+
+
+def test_observer_preserves_nonstandard_child_exit(tmp_path):
+    root = _stub_repo(tmp_path)
+    (root / "conftest.py").write_text(
+        "import pytest\n\n"
+        "def pytest_sessionstart(session):\n"
+        "    pytest.exit('fixture exit', returncode=17)\n",
+        encoding="utf-8",
+    )
+    _assert_exit(_observe(root, _stub_environment()), 17, "fixture exit")
+
+
+def test_observer_preserves_configured_coverage_failure(tmp_path):
+    root = _stub_repo(tmp_path)
+    (root / ".coveragerc").write_text("[report]\nfail_under = 100\n", encoding="utf-8")
+    (root / "untested.py").write_text("def untested():\n    return 1\n", encoding="utf-8")
+    env = _stub_environment(PYTEST_ADDOPTS="-p pytest_cov --cov=untested --cov-config=.coveragerc")
+    _assert_exit(_observe(root, env), 1, "Required test coverage of")
+    (root / ".coveragerc").unlink()
+    _assert_exit(_observe(root, env), 0)
+
+
+@pytest.mark.parametrize(
+    ("replacement", "message"),
+    [
+        ("return 0", "pytest.json"),
+        ("path.write_text('{')", "Expecting property name"),
+        ("path.write_text('null')", "invalid evidence structure"),
+        ("path.write_text('[[], {}]')", "selected []"),
+        (
+            "path.write_text(json.dumps([sorted(evidence.selected + [REQUIRED[0]]), evidence.reports]))",
+            "expected each required anchor test once",
+        ),
+        (
+            "path.write_text(json.dumps([sorted(evidence.selected), {}]))",
+            "invalid set of required anchor reports",
+        ),
+        (
+            "path.write_text(json.dumps([sorted(evidence.selected), evidence.reports])"
+            ".replace('{', '{\"duplicate\": 0, \"duplicate\": 1, ', 1))",
+            "duplicate evidence keys",
+        ),
+        (
+            "evidence.reports[REQUIRED[0]].append(PASS_REPORTS[1]); "
+            "path.write_text(json.dumps([sorted(evidence.selected), evidence.reports]))",
+            "did not pass setup, call and teardown exactly once",
+        ),
+        (
+            "evidence.reports[REQUIRED[0]][0][2] = 0; "
+            "path.write_text(json.dumps([sorted(evidence.selected), evidence.reports]))",
+            "did not pass setup, call and teardown exactly once",
+        ),
+        ("path.mkdir()", "pytest.json"),
+        ("raise PermissionError('evidence write denied')", "evidence write denied"),
+    ],
+)
+def test_observer_refuses_invalid_or_unavailable_evidence(tmp_path, replacement, message):
+    root = _stub_repo(tmp_path)
+    source = (REPO_ROOT / OBSERVER).read_text(encoding="utf-8")
+    write = (
+        'with path.open("x", encoding="utf-8") as stream:\n'
+        "        json.dump([sorted(evidence.selected), evidence.reports], stream)"
+    )
+    assert source.count(write) == 1
+    _assert_exit(
+        _observe(root, _stub_environment(), source=source.replace(write, replacement)), 1, message
+    )
+
+
+def test_observer_refuses_evidence_directory_creation_failure(tmp_path):
+    root = _stub_repo(tmp_path)
+    source = (REPO_ROOT / OBSERVER).read_text(encoding="utf-8")
+    setup = '    with TemporaryDirectory(prefix="changelog-evidence-") as directory:'
+    assert source.count(setup) == 1
+    source = source.replace(
+        setup, f"    raise PermissionError('evidence directory denied')\n{setup}"
+    )
+    _assert_exit(_observe(root, _stub_environment(), source=source), 1, "evidence directory denied")
+
+
+TRUST_JOB = ("jobs", "trust_baseline")
+TRUST_STEP = (*TRUST_JOB, "steps", 3)
+TRUST_DEFEATS = {
+    "command-or-true": _set(*TRUST_STEP, "run", value=f"python {OBSERVER} || true"),
+    "command-exit-zero": _set(*TRUST_STEP, "run", value=f"python {OBSERVER}; exit 0"),
+    "command-extra-argument": _set(*TRUST_STEP, "run", value=f"python {OBSERVER} --no-cov"),
+    "command-omitted": _set(*TRUST_STEP, "run", value="true"),
+    "step-env": _set(*TRUST_STEP, "env", value={"PYTEST_ADDOPTS": "--collect-only"}),
+    "step-if": _set(*TRUST_STEP, "if", value="${{ false }}"),
+    "step-shell": _set(*TRUST_STEP, "shell", value="bash {0} || true"),
+    "step-working-directory": _set(*TRUST_STEP, "working-directory", value="docs"),
+    "step-continue-on-error": _set(*TRUST_STEP, "continue-on-error", value="true"),
+    "observation-moved": _set(*TRUST_JOB, "steps", 2, value={"run": f"python {OBSERVER}"}),
+    "job-condition": _set(*TRUST_JOB, "if", value="${{ false }}"),
+    "job-env": _set(*TRUST_JOB, "env", value={"PYTEST_ADDOPTS": "--collect-only"}),
+    "job-defaults": _set(*TRUST_JOB, "defaults", value={"run": {"shell": "bash {0} || true"}}),
+    "job-continue-on-error": _set(*TRUST_JOB, "continue-on-error", value="true"),
+    "job-strategy": _set(*TRUST_JOB, "strategy", value={"matrix": {"python": ["3.12"]}}),
+    "job-container": _set(*TRUST_JOB, "container", value="python:3.12"),
+    "job-concurrency": _set(*TRUST_JOB, "concurrency", value="different-group"),
+    "job-runner": _set(*TRUST_JOB, "runs-on", value="windows-latest"),
+    "preceding-github-env": _set(
+        *TRUST_JOB, "steps", 2, "run", value='echo "PYTEST_ADDOPTS=--collect-only" >> "$GITHUB_ENV"'
+    ),
+    "preceding-github-path": _set(
+        *TRUST_JOB, "steps", 2, "run", value='echo bin >> "$GITHUB_PATH"'
+    ),
+    "preceding-action": _set(*TRUST_JOB, "steps", 2, "uses", value="actions/cache@" + "a" * 40),
+    "checkout-input": _set(*TRUST_JOB, "steps", 0, "with", "path", value="elsewhere"),
+    "setup-input": _set(*TRUST_JOB, "steps", 1, "with", "python-version", value="3.12"),
+    "action-by-tag": _set(*TRUST_JOB, "steps", 0, "uses", value="actions/checkout@v7"),
+}
+
+
+@pytest.mark.parametrize("defeat", list(TRUST_DEFEATS))
+def test_each_change_to_the_trust_prefix_is_reported(defeat):
+    workflow = load_workflow(WORKFLOW.read_text(encoding="utf-8"))
+    TRUST_DEFEATS[defeat](workflow)
+    assert any("trust_baseline prefix" in problem for problem in workflow_problems(workflow))
+
+
+def test_workflow_contract_through_observer(tmp_path):
+    root = _stub_repo(tmp_path)
+    workflow_path = root / WORKFLOW.relative_to(REPO_ROOT)
+    workflow_path.parent.mkdir(parents=True)
+    original = WORKFLOW.read_text(encoding="utf-8")
+    workflow_path.write_text(original, encoding="utf-8")
+    shutil.copyfile(Path(__file__), root / "tests/docs/workflow_contract.py")
+    (root / "tests/docs/test_workflow_contract.py").write_text(
+        "from workflow_contract import test_workflow_runs_the_docs_tests_unchanged\n",
+        encoding="utf-8",
+    )
+    env = _stub_environment()
+    _assert_exit(_observe(root, env), 0)
+    for name, mutate in [*WORKFLOW_DEFEATS.items(), *TRUST_DEFEATS.items()]:
+        workflow = load_workflow(original)
+        mutate(workflow)
+        workflow_path.write_text(yaml.safe_dump(workflow), encoding="utf-8")
+        try:
+            _assert_exit(_observe(root, env), 1, "test_workflow_runs_the_docs_tests_unchanged")
+        except AssertionError as error:
+            raise AssertionError(name) from error
+    workflow_path.write_text(original, encoding="utf-8")
+    _assert_exit(_observe(root, env), 0)

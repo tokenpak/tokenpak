@@ -178,6 +178,9 @@ jobs:
       - name: Install trust-test dependencies
         run: python -m pip install -e ".[dev]"
 
+      - name: Verify PR template changelog test execution
+        run: python tests/docs/observe_pr_template_changelog.py
+
       - name: Structural identity, layout, and repository hygiene
         env:
           BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
