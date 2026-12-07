@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -81,6 +83,152 @@ def test_registry_keeps_undecodable_and_literal_escape_paths_distinct(tmp_path):
         for path in paths:
             assert registry.get_block(path).path == path
             assert not registry.has_changed(path, "content")
+
+
+def _seed_registry(tmp_path, *paths):
+    db = str(tmp_path / "registry.db")
+    with BlockRegistry(db):
+        pass
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executemany(
+            """INSERT INTO blocks
+               (path, content_hash, file_type, raw_tokens, compressed_tokens,
+                compressed_content, processed_at, slice_id)
+               VALUES (?, ?, 'text', 1, 1, 'content', 0, ?)""",
+            [
+                (path, hashlib.sha256(b"content").hexdigest(), f"s_seed_{index}")
+                for index, path in enumerate(paths)
+            ],
+        )
+    return db
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["get", "list", "filtered_list", "search_hit", "search_miss", "search_error", "hash"],
+)
+def test_registry_preserves_legacy_blob_paths(tmp_path, operation):
+    paths = [b"a\xff", b"abc"]
+    db = _seed_registry(tmp_path, *paths)
+    with BlockRegistry(db) as registry:
+        if operation == "get":
+            assert [registry.get_block(path).path for path in paths] == paths
+        elif operation == "list":
+            assert [block.path for block in registry.list_blocks()] == sorted(paths)
+        elif operation == "filtered_list":
+            assert [block.path for block in registry.list_blocks("text")] == sorted(paths)
+        elif operation == "search_hit":
+            assert [block.path for block in registry.search("content")] == paths
+        elif operation == "search_miss":
+            assert registry.search(" ") == []
+        elif operation == "search_error":
+            with pytest.raises(TypeError):
+                registry.search("missing")
+        else:
+            for path in paths:
+                assert not registry.has_changed(path, "content")
+                assert registry.has_changed(path, "other")
+
+
+@pytest.mark.parametrize("method", ["add_block", "add_block_batch"])
+def test_registry_upserts_bytes_path(tmp_path, method):
+    path = b"a\xff"
+    db = str(tmp_path / "registry.db")
+    with BlockRegistry(db) as registry:
+        for version in (1, 2):
+            if method == "add_block":
+                stored = registry.add_block(_block(path))
+            else:
+                with registry.batch_transaction() as conn:
+                    stored = registry.add_block_batch(_block(path), conn)
+            assert stored.version == version
+    with BlockRegistry(db) as registry:
+        stored = registry.get_block(path)
+        assert stored.path == path
+        assert stored.version == 2
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT path, typeof(path) FROM blocks").fetchall() == [(path, "blob")]
+
+
+@pytest.mark.parametrize(
+    "stored_path, expected_path, storage_type",
+    [
+        ("abc", "abc", "text"),
+        (b"abc", b"abc", "blob"),
+        (b"a\xff", b"a\xff", "blob"),
+        (b"a\xed\xb3\xbf", "a\udcff", "blob"),
+        (b"a\xed\xa0\x80", "a\ud800", "blob"),
+    ],
+    ids=["text", "strict_utf8_blob", "opaque_blob", "low_surrogate_blob", "high_surrogate_blob"],
+)
+def test_registry_reads_sqlite_path_types(tmp_path, stored_path, expected_path, storage_type):
+    db = _seed_registry(tmp_path, stored_path)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT path, typeof(path) FROM blocks").fetchone() == (
+            stored_path,
+            storage_type,
+        )
+    with BlockRegistry(db) as registry:
+        assert registry.get_block(stored_path).path == expected_path
+        assert registry.get_block(expected_path).path == expected_path
+        assert [block.path for block in registry.list_blocks()] == [expected_path]
+        assert [block.path for block in registry.list_blocks("text")] == [expected_path]
+        assert [block.path for block in registry.search("content")] == [expected_path]
+        if isinstance(expected_path, str):
+            assert registry.search("missing") == []
+
+
+@pytest.mark.parametrize(
+    "path, expected_path",
+    [(0, "0"), (-1, "-1"), (1.5, "1.5"), (False, "0"), (float("inf"), "Inf")],
+)
+def test_registry_leaves_non_string_path_binding_to_sqlite(tmp_path, path, expected_path):
+    db = str(tmp_path / "registry.db")
+    with BlockRegistry(db) as registry:
+        registry.add_block(_block(path))
+        assert registry.get_block(path).path == expected_path
+
+
+@pytest.mark.parametrize("path", [None, float("nan")], ids=["null", "nan"])
+def test_registry_null_path_lookup_keeps_sqlite_behavior(tmp_path, path):
+    db = _seed_registry(tmp_path, path)
+    with BlockRegistry(db) as registry:
+        assert registry.get_block(path) is None
+        assert registry.has_changed(path, "content")
+        assert registry.list_blocks()[0].path is None
+
+
+@pytest.mark.parametrize(
+    "path", [[], {}, object(), 10**400], ids=["list", "mapping", "object", "integer"]
+)
+def test_registry_lets_sqlite_reject_unbindable_paths(tmp_path, path):
+    db = str(tmp_path / "registry.db")
+    with closing(sqlite3.connect(db)) as conn, pytest.raises((sqlite3.Error, OverflowError)) as exc:
+        conn.execute("SELECT ?", (path,))
+    with BlockRegistry(db) as registry:
+        with pytest.raises(type(exc.value)):
+            registry.has_changed(path, "content")
+
+
+@pytest.mark.parametrize(
+    "content, other, encoded",
+    [
+        ("café", "other", b"caf\xc3\xa9"),
+        ("\ud800", "\udcff", b"\xed\xa0\x80"),
+        ("\udcff", "\ud800", b"\xed\xb3\xbf"),
+    ],
+    ids=["valid", "high_surrogate", "low_surrogate"],
+)
+def test_registry_hashes_content_for_change_detection(tmp_path, content, other, encoded):
+    db = str(tmp_path / "registry.db")
+    block = _block("valid.txt")
+    block.content_hash = hashlib.sha256(encoded).hexdigest()
+    with BlockRegistry(db) as registry:
+        assert registry.has_changed(block.path, content)
+        registry.add_block(block)
+    with BlockRegistry(db) as registry:
+        assert not registry.has_changed(block.path, content)
+        assert registry.has_changed(block.path, other)
 
 
 @pytest.mark.parametrize("exists", [False, True])

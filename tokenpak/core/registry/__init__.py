@@ -214,7 +214,7 @@ class BlockRegistry:
 
     def has_changed(self, path: str, content: str) -> bool:
         """Check if file content has changed since last processing."""
-        new_hash = hashlib.sha256(content.encode()).hexdigest()
+        new_hash = hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()
         conn = self._get_connection()
         row = conn.execute(
             "SELECT content_hash FROM blocks WHERE path = ?", (self._path_parameter(path),)
@@ -226,7 +226,9 @@ class BlockRegistry:
 
     @staticmethod
     def _path_parameter(path: str) -> str | bytes:
-        """Keep Unicode paths as TEXT; preserve unencodable paths losslessly as BLOBs."""
+        """Bind strings as TEXT or surrogatepass BLOBs, and pass other values to SQLite."""
+        if not isinstance(path, str):
+            return path
         try:
             path.encode("utf-8")
         except UnicodeEncodeError:
@@ -236,8 +238,16 @@ class BlockRegistry:
     @staticmethod
     def _block_from_row(row: sqlite3.Row) -> Block:
         values = dict(row)
-        if isinstance(values["path"], bytes):
-            values["path"] = values["path"].decode("utf-8", "surrogatepass")
+        path = values["path"]
+        if isinstance(path, bytes):
+            try:
+                path.decode("utf-8")
+            except UnicodeDecodeError:
+                # Only reinterpret BLOBs in the form written by _path_parameter.
+                try:
+                    values["path"] = path.decode("utf-8", "surrogatepass")
+                except UnicodeDecodeError:
+                    pass
         return Block(**values)
 
     def add_block(self, block: Block) -> Block:
