@@ -892,26 +892,32 @@ def test_each_change_to_the_trust_prefix_is_reported(defeat):
     assert any("trust_baseline prefix" in problem for problem in workflow_problems(workflow))
 
 
-def test_workflow_contract_through_observer(tmp_path):
+@pytest.mark.parametrize(
+    ("mutation", "expected_exit"),
+    [
+        pytest.param(None, 0, id="unmodified"),
+        *(pytest.param(mutate, 1, id=f"docs-{name}") for name, mutate in WORKFLOW_DEFEATS.items()),
+        *(pytest.param(mutate, 1, id=f"trust-{name}") for name, mutate in TRUST_DEFEATS.items()),
+    ],
+)
+def test_workflow_contract_through_observer(tmp_path, mutation, expected_exit):
     root = _stub_repo(tmp_path)
     workflow_path = root / WORKFLOW.relative_to(REPO_ROOT)
     workflow_path.parent.mkdir(parents=True)
     original = WORKFLOW.read_text(encoding="utf-8")
+    if mutation is not None:
+        workflow = load_workflow(original)
+        mutation(workflow)
+        original = yaml.safe_dump(workflow)
     workflow_path.write_text(original, encoding="utf-8")
     shutil.copyfile(Path(__file__), root / "tests/docs/workflow_contract.py")
     (root / "tests/docs/test_workflow_contract.py").write_text(
         "from workflow_contract import test_workflow_runs_the_docs_tests_unchanged\n",
         encoding="utf-8",
     )
-    env = _stub_environment()
-    _assert_exit(_observe(root, env), 0)
-    for name, mutate in [*WORKFLOW_DEFEATS.items(), *TRUST_DEFEATS.items()]:
-        workflow = load_workflow(original)
-        mutate(workflow)
-        workflow_path.write_text(yaml.safe_dump(workflow), encoding="utf-8")
-        try:
-            _assert_exit(_observe(root, env), 1, "test_workflow_runs_the_docs_tests_unchanged")
-        except AssertionError as error:
-            raise AssertionError(name) from error
-    workflow_path.write_text(original, encoding="utf-8")
-    _assert_exit(_observe(root, env), 0)
+    message = (
+        "test_workflow_runs_the_docs_tests_unchanged"
+        if expected_exit
+        else "All required PR template changelog tests passed."
+    )
+    _assert_exit(_observe(root, _stub_environment()), expected_exit, message)
