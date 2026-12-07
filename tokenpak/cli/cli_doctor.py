@@ -126,10 +126,16 @@ def cmd_doctor(args):
         results["pass"] += 1
 
         # Circuit breakers
-        cbs = proxy_health.get("circuit_breakers", {})
-        providers = cbs.get("providers", {}) if isinstance(cbs, dict) else {}
+        cbs = proxy_health.get("circuit_breakers")
+        providers = cbs.get("providers") if isinstance(cbs, dict) else None
+        if not isinstance(providers, dict):
+            providers = {}
         for name, cb in providers.items():
-            state = cb.get("state", "unknown") if isinstance(cb, dict) else "unknown"
+            state = cb.get("state") if isinstance(cb, dict) else None
+            if not isinstance(state, str) or state not in {"closed", "open", "half_open"}:
+                continue
+            if not name or any("\ud800" <= char <= "\udfff" for char in name):
+                continue
             if state in ("open", "half_open"):
                 print(Colors.fail(f"Circuit breaker     {name} — {state.upper()}"))
                 results["fail"] += 1
