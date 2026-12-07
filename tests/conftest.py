@@ -198,14 +198,6 @@ def _isolate_user_home():
     yield _FAKE_HOME
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _isolate_config_override():
-    """Clear the inherited override before broader fixtures set their own."""
-    with pytest.MonkeyPatch.context() as patch:
-        patch.delenv("TOKENPAK_CONFIG", raising=False)
-        yield
-
-
 @pytest.fixture(autouse=True)
 def _isolate_config_cache():
     """Start with an empty cache and undo even direct changes to the override."""
