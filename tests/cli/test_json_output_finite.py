@@ -98,6 +98,39 @@ def test_raw_formatter(numbers):
     assert loads_strict(formatter.raw({"proxy": numbers})) == {"proxy": [None] * 3}
 
 
+@pytest.mark.parametrize(("opening", "closing"), [("[", "]"), ('{"nested":', "}")])
+@pytest.mark.parametrize(("leaf", "expected_leaf"), [("0", "0"), ("Infinity", "null")])
+def test_raw_formatter_preserves_deep_containers(opening, closing, leaf, expected_leaf):
+    from tokenpak._formatting import OutputFormatter, OutputMode
+
+    formatter = OutputFormatter("Status", mode=OutputMode.RAW)
+    payload = {"value": json.loads(opening * 650 + leaf + closing * 650)}
+    expected = {"value": json.loads(opening * 650 + expected_leaf + closing * 650)}
+    assert formatter.raw(payload) == json.dumps(expected, indent=2, sort_keys=True)
+
+
+@pytest.mark.parametrize("container", [dict, list], ids=["mapping", "array"])
+def test_raw_formatter_reports_circular_reference(container):
+    from tokenpak._formatting import OutputFormatter, OutputMode
+
+    formatter = OutputFormatter("Status", mode=OutputMode.RAW)
+    cycle = container()
+    if isinstance(cycle, dict):
+        cycle["cycle"] = cycle
+    else:
+        cycle.append(cycle)
+    with pytest.raises(ValueError, match="Circular reference detected"):
+        formatter.raw({"value": cycle})
+
+
+def test_raw_formatter_reports_unsupported_value():
+    from tokenpak._formatting import OutputFormatter, OutputMode
+
+    formatter = OutputFormatter("Status", mode=OutputMode.RAW)
+    with pytest.raises(TypeError, match="Object of type object is not JSON serializable"):
+        formatter.raw({"value": object()})
+
+
 @pytest.mark.parametrize("full", [False, True], ids=["json", "full-raw"])
 def test_status(monkeypatch, capsys, numbers, full):
     from tokenpak.cli.commands import status

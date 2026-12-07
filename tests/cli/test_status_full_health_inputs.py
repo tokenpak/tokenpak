@@ -252,6 +252,15 @@ def test_raw_preserves_payload(serve, capsys):
     assert json.dumps(payload["health"], sort_keys=True) == json.dumps(health, sort_keys=True)
 
 
+@pytest.mark.parametrize(("opening", "closing"), [("[", "]"), ('{"nested":', "}")])
+def test_raw_preserves_deep_health(serve, capsys, opening, closing):
+    health = {"value": json.loads(opening * 650 + "0" + closing * 650)}
+    serve(health)
+    status.run_full(raw=True)
+    expected = {"health": health, "session": {"errors": 0}, "degradation": None}
+    assert capsys.readouterr().out == json.dumps(expected, indent=2) + "\n"
+
+
 @pytest.mark.parametrize("value", NONFINITE, ids=["nan", "pos-inf", "neg-inf"])
 def test_raw_serializes_nonfinite_health_as_null(serve, capsys, value):
     health = {"status": ["\ud800"], "uptime_seconds": value, "agent_concurrency": [1]}
