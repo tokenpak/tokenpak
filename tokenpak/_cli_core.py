@@ -2667,6 +2667,11 @@ def cmd_explain(args: CommandArgs) -> None:
         print("\nTip: Set with TOKENPAK_PROFILE=<name> or use `tokenpak explain --profile <name>`")
 
 
+def _display_text(text: str) -> str:
+    """Escape lone surrogates only at the human-readable output boundary."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def cmd_preview(args: CommandArgs) -> int | None:
     """Preview compression result for input text (dry-run)."""
     import sys
@@ -2700,7 +2705,7 @@ def cmd_preview(args: CommandArgs) -> int | None:
             print(json.dumps(_err.to_json(), indent=2))
         else:
             for line in lines:
-                print(line)
+                print(_display_text(line))
         return EXIT_FAILURE
 
     # Get input text
@@ -2859,7 +2864,11 @@ def cmd_preview(args: CommandArgs) -> int | None:
         if args.verbose and prov:
             print()
             print("  Measurement provenance:")
-            print(f"    Input          {prov.input_source} ({prov.input_bytes:,} bytes)")
+            print(
+                _display_text(
+                    f"    Input          {prov.input_source} ({prov.input_bytes:,} bytes)"
+                )
+            )
             print(f"    Input SHA-256  {prov.input_sha256}")
             print(f"    Tokenizer      {prov.tokenizer}")
             print(f"    Stages run     {', '.join(prov.stages_run) or '(none)'}")
@@ -5749,9 +5758,9 @@ def _maybe_write_env_stub(*, force: bool) -> None:
 
     created, target = write_env_stub(_paths.home(), force=force)
     if created:
-        print(f"Created env template: {target} (placeholders only)")
+        print(_display_text(f"Created env template: {target} (placeholders only)"))
     else:
-        print(f"Env template already exists: {target} (use --force to overwrite)")
+        print(_display_text(f"Env template already exists: {target} (use --force to overwrite)"))
 
 
 def cmd_config(args: CommandArgs) -> None:
@@ -5766,8 +5775,8 @@ def cmd_config(args: CommandArgs) -> None:
         if args.json:
             print(json.dumps(cfg, indent=2))
         else:
-            print(f"Config: {config_path}")
-            print(f"Exists: {'yes' if config_path.exists() else 'no'}")
+            print(_display_text(f"Config: {config_path}"))
+            print(_display_text(f"Exists: {'yes' if config_path.exists() else 'no'}"))
             print()
             # Group by section
             sections: dict[str, list[tuple[str, object]]] = {}
@@ -5780,26 +5789,26 @@ def cmd_config(args: CommandArgs) -> None:
                 sections[section].append((display_key, v))
 
             for section, items in sorted(sections.items()):
-                print(f"  [{section}]")
+                print(_display_text(f"  [{section}]"))
                 for key, val in items:
-                    print(f"    {key:<30} = {val}")
+                    print(_display_text(f"    {key:<30} = {val}"))
                 print()
 
     elif subcmd == "init":
         if config_path.exists() and not getattr(args, "force", False):
-            print(f"Config already exists: {config_path}")
+            print(_display_text(f"Config already exists: {config_path}"))
             print("Use --force to overwrite.")
             if getattr(args, "with_env_stub", False):
                 _maybe_write_env_stub(force=getattr(args, "force", False))
             return
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(generate_default_yaml())
-        print(f"Created: {config_path}")
+        print(_display_text(f"Created: {config_path}"))
         if getattr(args, "with_env_stub", False):
             _maybe_write_env_stub(force=getattr(args, "force", False))
 
     elif subcmd == "path":
-        print(str(config_path))
+        print(_display_text(str(config_path)))
 
 
 def cmd_version(args: CommandArgs) -> None:
@@ -5807,53 +5816,59 @@ def cmd_version(args: CommandArgs) -> None:
     from tokenpak import __version__ as cli_ver
 
     # CLI version
-    print(f"TokenPak CLI     : {cli_ver}")
-    print(f"Proxy (expected) : {PROXY_VERSION}")
+    print(_display_text(f"TokenPak CLI     : {cli_ver}"))
+    print(_display_text(f"Proxy (expected) : {PROXY_VERSION}"))
 
     # Proxy version (live)
     proxy_info = _get_proxy_version()
     if "error" in proxy_info:
-        print(f"Proxy (running)  : ✗ not reachable ({proxy_info['error']})")
+        print(_display_text(f"Proxy (running)  : ✗ not reachable ({proxy_info['error']})"))
     else:
         uptime = proxy_info.get("uptime", 0)
         h, m = divmod(uptime // 60, 60)
         print(
-            f"Proxy (running)  : {proxy_info.get('version', '?')}  uptime={h}h{m:02d}m  python={proxy_info.get('pythonVersion', '?')}"
+            _display_text(
+                f"Proxy (running)  : {proxy_info.get('version', '?')}  uptime={h}h{m:02d}m  python={proxy_info.get('pythonVersion', '?')}"
+            )
         )
-        print(f"Proxy config hash: {proxy_info.get('configHash', '?')}")
+        print(_display_text(f"Proxy config hash: {proxy_info.get('configHash', '?')}"))
 
     # config.json meta
     try:
         cfg = _json_object(json.loads(_TOKENPAK_CFG.read_text()))
         meta = _json_object(cfg.get("meta"))
-        print(f"Config version   : {meta.get('configVersion', 'unknown')}")
-        print(f"Config hash      : {meta.get('configHash', 'unknown')}")
-        print(f"Last updated     : {meta.get('lastUpdated', 'unknown')}")
+        print(_display_text(f"Config version   : {meta.get('configVersion', 'unknown')}"))
+        print(_display_text(f"Config hash      : {meta.get('configHash', 'unknown')}"))
+        print(_display_text(f"Last updated     : {meta.get('lastUpdated', 'unknown')}"))
     except Exception as e:
-        print(f"Config           : ✗ could not read ({e})")
+        print(_display_text(f"Config           : ✗ could not read ({e})"))
 
     # Lock file drift check
     lock = _load_lock()
     if lock:
-        print(f"\nLock file        : {_LOCK_FILE}")
-        print(f"  Locked version : {lock.get('proxyVersion', '?')}")
-        print(f"  Locked hash    : {lock.get('configHash', '?')}")
-        print(f"  Locked by      : {lock.get('lockedBy', '?')} at {lock.get('lockedAt', '?')}")
+        print(_display_text(f"\nLock file        : {_LOCK_FILE}"))
+        print(_display_text(f"  Locked version : {lock.get('proxyVersion', '?')}"))
+        print(_display_text(f"  Locked hash    : {lock.get('configHash', '?')}"))
+        print(
+            _display_text(
+                f"  Locked by      : {lock.get('lockedBy', '?')} at {lock.get('lockedAt', '?')}"
+            )
+        )
         # Drift check
         try:
             cfg = _json_object(json.loads(_TOKENPAK_CFG.read_text()))
             current_hash = _compute_config_hash(cfg)
             if lock.get("configHash") and lock["configHash"] != current_hash:
                 print("\n  ⚠️  Config drift detected!")
-                print(f"  Lock hash    : {lock['configHash']}")
-                print(f"  Current hash : {current_hash}")
+                print(_display_text(f"  Lock hash    : {lock['configHash']}"))
+                print(_display_text(f"  Current hash : {current_hash}"))
                 print("  Run `tokenpak config sync` to reconcile.")
             else:
                 print("  ✓ Config matches lock file")
         except Exception:
             pass
     else:
-        print(f"\n  Lock file not found at {_LOCK_FILE}")
+        print(_display_text(f"\n  Lock file not found at {_LOCK_FILE}"))
 
 
 def _tokenpak_is_user_install() -> bool:
@@ -6516,8 +6531,12 @@ def cmd_config_validate(args: CommandArgs) -> int | None:
         # includes config.json, so probing with it would hand back the very file
         # that just failed to parse and report success on it.
         if _TOKENPAK_CFG.exists():
-            print(f"✗ The TokenPak meta config at {_TOKENPAK_CFG} exists but could not be read.")
-            print(f"  {exc}")
+            print(
+                _display_text(
+                    f"✗ The TokenPak meta config at {_TOKENPAK_CFG} exists but could not be read."
+                )
+            )
+            print(_display_text(f"  {exc}"))
             print("  This is a corrupt config, not a missing one — repair or remove the file.")
             return EXIT_CORRUPT_STATE
 
@@ -6543,15 +6562,15 @@ def cmd_config_validate(args: CommandArgs) -> int | None:
                 pass  # vanished between probe and read; fall through to the
                 # not-configured path below rather than claim either way.
             except Exception as _v_exc:
-                print(f"✗ The config at {_modern} could not be parsed: {_v_exc}")
+                print(_display_text(f"✗ The config at {_modern} could not be parsed: {_v_exc}"))
                 print("  This is a corrupt config, not a missing one — repair or remove the file.")
                 return EXIT_CORRUPT_STATE
             else:
                 print("✓ No legacy meta config to validate.")
-                print(f"  This install is configured at {_modern}.")
+                print(_display_text(f"  This install is configured at {_modern}."))
                 print("  To validate a proxy config file: tokenpak config validate --config <file>")
                 return EXIT_OK
-        print(f"✗ Could not read the TokenPak meta config at {_TOKENPAK_CFG}: {exc}")
+        print(_display_text(f"✗ Could not read the TokenPak meta config at {_TOKENPAK_CFG}: {exc}"))
         print("  This install has no configuration at all — run `tokenpak setup`.")
         print("  To validate a proxy config file instead: --config <file>")
         return EXIT_NOT_CONFIGURED
@@ -6572,7 +6591,7 @@ def cmd_config_validate(args: CommandArgs) -> int | None:
         if stored != computed:
             warnings.append(f"configHash mismatch: stored={stored}, computed={computed}")
         else:
-            print(f"  ✓ configHash valid ({stored})")
+            print(_display_text(f"  ✓ configHash valid ({stored})"))
 
     # Check lock file consistency
     lock = _load_lock()
@@ -6585,11 +6604,11 @@ def cmd_config_validate(args: CommandArgs) -> int | None:
     if errors:
         print("\n❌ Errors:")
         for e in errors:
-            print(f"   {e}")
+            print(_display_text(f"   {e}"))
     if warnings:
         print("\n⚠️  Warnings:")
         for w in warnings:
-            print(f"   {w}")
+            print(_display_text(f"   {w}"))
     if not errors and not warnings:
         print("✓ Config valid — all checks passed")
 
@@ -10493,17 +10512,17 @@ def cmd_validate(args: CommandArgs) -> None:
 
     # Human-readable output
     print("\nTokenPak Validator v1.0")
-    print(f"File : {args.file}")
+    print(_display_text(f"File : {args.file}"))
     print("─" * 50)
 
     if not result.issues:
         print("  ✓ No issues found.")
     else:
         for issue in result.issues:
-            print(str(issue))
+            print(_display_text(str(issue)))
 
     print("─" * 50)
-    print(f"{result.summary()}\n")
+    print(_display_text(f"{result.summary()}\n"))
 
     if not result.valid:
         _sys.exit(1)
