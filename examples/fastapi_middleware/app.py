@@ -7,7 +7,8 @@ Problem: LLM-facing FastAPI apps receive verbose user inputs that inflate token 
 Solution: Middleware intercepts requests and compresses prompt fields transparently.
 
 Expected savings: varies by input; measure in your own workflow.
-Setup: pip install tokenpak fastapi uvicorn
+Setup (verified with Python 3.11.14 on Windows 11 build 26300):
+    python -m pip install tokenpak fastapi uvicorn "opentelemetry-api<1.46"
 """
 
 import sys
@@ -19,12 +20,13 @@ from typing import Callable
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 
 from fastapi import FastAPI, Request, Response
-from fastapi.middleware.base import BaseHTTPMiddleware
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from tokenpak import HeuristicEngine
-from tokenpak.engines.base import CompactionHints
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +119,23 @@ app = FastAPI(title="TokenPak FastAPI Middleware Demo", version="1.0.0")
 
 # Attach middleware — runs on every request
 app.add_middleware(TokenPakMiddleware, compress_fields=["prompt", "content", "text", "query"])
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_request_validation_error(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except (TypeError, ValueError, RecursionError):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": [
+                    {"loc": ["body"], "msg": "Request validation failed", "type": "value_error"}
+                ]
+            },
+        )
 
 
 # ---------------------------------------------------------------------------

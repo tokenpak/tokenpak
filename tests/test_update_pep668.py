@@ -11,6 +11,7 @@ pip invocation happens (``subprocess.run`` is always mocked).
 import subprocess
 
 from tokenpak import _cli_core
+from tokenpak.core.runtime import update_pending
 
 PEP668_STDERR = (
     "error: externally-managed-environment\n\n"
@@ -121,6 +122,8 @@ def test_non_pep668_failure_surfaces_detail(monkeypatch):
 
 
 def test_explicit_update_returns_nonzero_on_package_manager_failure(monkeypatch):
+    # A staged or installed update would short-circuit before the package manager runs.
+    monkeypatch.setattr(update_pending, "detect", update_pending.PendingUpdate)
     monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", lambda timeout: "999.0.0")
     monkeypatch.setattr(_cli_core, "_get_proxy_version", lambda: {"error": "not running"})
     monkeypatch.setattr(

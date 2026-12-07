@@ -6,6 +6,8 @@ Tests for:
 - LlamaIndex × TokenPak
 """
 
+from importlib import import_module
+from importlib.util import find_spec
 from unittest.mock import patch
 
 import pytest
@@ -170,13 +172,17 @@ class TestFrameworkCombinations:
         assert CrewaiTokenPakAdapter is not None
         assert TokenPakCallback is not None
 
-    def test_llamaindex_with_litellm_routing(self):
+    def test_llamaindex_with_litellm_routing(self, monkeypatch):
         """Test LlamaIndex with LiteLLM provider routing + TokenPak."""
+        if find_spec("litellm") is None:
+            pytest.skip("litellm not installed")
+        monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+        litellm = import_module("litellm")
+
         try:
-            import litellm
             from llamaindex_tokenpak import TokenPakLLM
         except ImportError:
-            pytest.skip("Both not available")
+            pytest.skip("TokenPakLLM not available")
 
         assert litellm is not None
         assert TokenPakLLM is not None

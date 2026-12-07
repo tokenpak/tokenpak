@@ -29,6 +29,11 @@ _RELEASED_LARGE_REFACTOR_V151_SHA256 = (
 )
 
 
+def _released_large_refactor_body() -> bytes:
+    # Restore the released LF bytes after a Git checkout that uses CRLF.
+    return _RELEASED_LARGE_REFACTOR_V151.read_bytes().replace(b"\r\n", b"\n")
+
+
 def _large_refactor_only_bundle(monkeypatch, tmp_path: Path) -> Path:
     name = "tokenpak-large-refactor-mode"
     bundled = tmp_path / "bundled"
@@ -116,7 +121,7 @@ def test_uninstall_preserves_and_reports_customized_same_name_skill(monkeypatch,
 def test_upgrade_accepts_released_v151_large_refactor_body(monkeypatch, tmp_path: Path):
     name = "tokenpak-large-refactor-mode"
     bundled = _large_refactor_only_bundle(monkeypatch, tmp_path)
-    released_body = _RELEASED_LARGE_REFACTOR_V151.read_bytes()
+    released_body = _released_large_refactor_body()
     assert hashlib.sha256(released_body).hexdigest() == _RELEASED_LARGE_REFACTOR_V151_SHA256
     target = tmp_path / "agents" / "skills"
     installed = target / name
@@ -132,7 +137,7 @@ def test_upgrade_accepts_released_v151_large_refactor_body(monkeypatch, tmp_path
 def test_upgrade_preserves_modified_v151_large_refactor_body(monkeypatch, tmp_path: Path):
     name = "tokenpak-large-refactor-mode"
     _large_refactor_only_bundle(monkeypatch, tmp_path)
-    customized_body = _RELEASED_LARGE_REFACTOR_V151.read_bytes() + b"\n# local customization\n"
+    customized_body = _released_large_refactor_body() + b"\n# local customization\n"
     target = tmp_path / "agents" / "skills"
     installed = target / name
     installed.mkdir(parents=True)

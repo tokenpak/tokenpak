@@ -24,7 +24,7 @@ Visit http://localhost:8000/docs for the interactive API.
 
 ```python
 from fastapi import FastAPI
-from fastapi.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
 
 class TokenPakMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, compress_fields=None):

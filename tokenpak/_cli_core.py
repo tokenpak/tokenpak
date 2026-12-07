@@ -16,9 +16,8 @@ import os
 import socket
 import sys
 import time
-from collections.abc import Iterator, Sized
+from collections.abc import Sized
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
 from importlib.metadata import EntryPoint
 from pathlib import Path
 from typing import (
@@ -34,9 +33,16 @@ from typing import (
     cast,
 )
 
-from tokenpak import _paths
+from tokenpak import _interactive, _paths
 from tokenpak._formatting import OutputFormatter, OutputMode, resolve_mode
 from tokenpak._formatting import symbols as FS
+from tokenpak._interactive import _interactive_menu_allowed, _no_tui
+from tokenpak._update_cache import (
+    _read_update_cache,
+    _read_update_cache_state,
+    _update_cache_lock,
+    _update_nudge_opted_out,
+)
 
 CommandArgs = argparse.Namespace
 CommandHandler = Callable[[CommandArgs], object]
@@ -183,37 +189,6 @@ def _as_int(value: object, default: int = 0) -> int:
         except ValueError:
             pass
     return default
-
-
-# ── --no-tui global escape ────────────────────
-# Set true when --no-tui is present anywhere on the command line. Stripped
-# from sys.argv early in main() so per-subcommand parsers don't need to
-# know about it. Honored at every TTY entry point: bare `tokenpak`, `tokenpak
-# setup`, and `tokenpak integrate <X>` without `--apply`.
-_NO_TUI_FLAG = False
-
-
-def _no_tui() -> bool:
-    return _NO_TUI_FLAG
-
-
-def _interactive_menu_allowed() -> bool:
-    """Whether bare ``tokenpak`` may launch the interactive menu (spec F1/F2).
-
-    The menu runs ONLY when both streams are a TTY, ``--no-tui`` is absent,
-    ``TOKENPAK_NONINTERACTIVE`` is unset, CI is not detected, and ``TERM`` is
-    not ``dumb``. Every other case falls through to deterministic, exit-0
-    non-interactive output.
-    """
-    if _no_tui():
-        return False
-    if os.environ.get("TOKENPAK_NONINTERACTIVE"):
-        return False
-    if os.environ.get("CI"):
-        return False
-    if os.environ.get("TERM", "") == "dumb":
-        return False
-    return bool(sys.stdin.isatty() and sys.stdout.isatty())
 
 
 def _emit_bare_json() -> None:
@@ -2110,6 +2085,8 @@ def cmd_search(args: CommandArgs) -> None:
 
 def cmd_stats(args: CommandArgs) -> None:
     """Show compression telemetry stats (last 100 requests)."""
+    import math
+
     SEP = "─" * 45
 
     # Try to pull live stats from the running proxy
@@ -2130,16 +2107,27 @@ def cmd_stats(args: CommandArgs) -> None:
     file_stats = cs.get_stats()
 
     # Prefer live proxy data for request counts / uptime when available
-    if proxy_data:
-        requests_total = proxy_data.get("requests_total", file_stats["requests_total"])
-        requests_errors = proxy_data.get("requests_errors", file_stats["requests_errors"])
-        avg_ratio = proxy_data.get("compression_ratio_avg", file_stats["avg_ratio"])
-        uptime_s = proxy_data.get("uptime_seconds")
-    else:
-        requests_total = file_stats["requests_total"]
-        requests_errors = file_stats["requests_errors"]
-        avg_ratio = file_stats["avg_ratio"]
-        uptime_s = None
+    health = _json_object(proxy_data)
+
+    def health_count(key: str) -> int | float:
+        value = health.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, float) and math.isfinite(value):
+            return value
+        return file_stats[key]
+
+    requests_total = health_count("requests_total")
+    requests_errors = health_count("requests_errors")
+    avg_ratio = file_stats["avg_ratio"]
+    health_ratio = health.get("compression_ratio_avg")
+    if isinstance(health_ratio, (int, float)) and not isinstance(health_ratio, bool):
+        try:
+            if math.isfinite(float(health_ratio) * 100):
+                avg_ratio = health_ratio
+        except OverflowError:
+            pass
+    uptime_s = health.get("uptime_seconds")
 
     avg_latency = _as_float(file_stats.get("avg_latency_ms"))
 
@@ -2166,12 +2154,17 @@ def cmd_stats(args: CommandArgs) -> None:
         else _no_data("no requests observed")
     )
 
-    if uptime_s is not None:
-        h, rem = divmod(int(uptime_s), 3600)
+    uptime_str = "n/a (proxy not running)"
+    uptime_int = None
+    if isinstance(uptime_s, (int, float, str)) and not isinstance(uptime_s, bool):
+        try:
+            uptime_int = int(uptime_s)
+        except (ValueError, OverflowError):
+            pass
+    if uptime_int is not None:
+        h, rem = divmod(uptime_int, 3600)
         m = rem // 60
         uptime_str = f"{h}h {m:02d}m" if h else f"{m}m"
-    else:
-        uptime_str = "n/a (proxy not running)"
 
     if getattr(args, "raw", False):
         print(
@@ -4557,6 +4550,8 @@ def _get_cache_hit_rate(cache: CachePayload) -> float | None:
 
 def _cmd_status_legacy(args: CommandArgs) -> None:
     """Show system status — legacy technical output (now accessible via --full)."""
+    import math
+
     mode = resolve_mode(args)
     fmt = OutputFormatter("Status", mode=mode, minimal=getattr(args, "minimal", False))
 
@@ -4564,8 +4559,32 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
     health = cast(HealthPayload | None, _proxy_get("/health"))
     stats = cast(StatsPayload | None, _proxy_get("/stats"))
     cache = cast(CachePayload | None, _proxy_get("/cache-stats"))
+    cbs = _json_object(health.get("circuit_breakers")) if health else {}
+    providers = {}
+    for name, record in _json_object(cbs.get("providers")).items():
+        state = _json_object(record).get("state")
+        if (
+            name
+            and not any("\ud800" <= char <= "\udfff" for char in name)
+            and isinstance(state, str)
+            and state in {"closed", "open", "half_open"}
+        ):
+            providers[name] = state
+    active_providers = sorted(providers)
 
     if mode == OutputMode.RAW:
+        # The health decoder accepts non-finite constants. Render them as
+        # unavailable throughout the decoded object, including unknown fields.
+        pending = [health] if health is not None else []
+        while pending:
+            container = pending.pop()
+            keys = range(len(container)) if isinstance(container, list) else container
+            for key in keys:
+                value = container[key]
+                if isinstance(value, (dict, list)):
+                    pending.append(value)
+                elif isinstance(value, float) and not math.isfinite(value):
+                    container[key] = None
         print(
             fmt.raw(
                 {
@@ -4573,7 +4592,7 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
                     "proxy": health,
                     "stats": stats.get("session") if stats else None,
                     "cache": cache,
-                    "active_providers": _get_active_providers(health) if health else [],
+                    "active_providers": active_providers,
                     "cache_hit_rate": _get_cache_hit_rate(cache) if cache else None,
                 }
             )
@@ -4600,13 +4619,23 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
             return f"${float(value):.4f}" if value is not None else "unknown"
 
         uptime_value = health.get("uptime_seconds")
+        uptime_str = "unknown"
         if isinstance(uptime_value, (int, float)) and not isinstance(uptime_value, bool):
-            uptime_s = max(0.0, float(uptime_value))
-            h, rem = divmod(int(uptime_s), 3600)
-            m = rem // 60
-            uptime_str = f"{h}h {m:02d}m" if h else f"{m}m"
-        else:
-            uptime_str = "unknown"
+            try:
+                uptime_s = float(uptime_value)
+            except OverflowError:
+                pass
+            else:
+                if math.isfinite(uptime_s):
+                    h, rem = divmod(max(0, int(uptime_s)), 3600)
+                    m = rem // 60
+                    uptime_str = f"{h}h {m:02d}m" if h else f"{m}m"
+
+        def health_count(key: str) -> int | float | str:
+            value = _number(health, key)
+            if value is None or (isinstance(value, float) and not math.isfinite(value)):
+                return "unknown"
+            return value
 
         # Proxy status line
         print(
@@ -4617,13 +4646,12 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
             )
         )
         print(f"  Uptime:          {uptime_str}")
-        print(f"  Requests:        {health.get('requests_total', 'unknown')}")
-        print(f"  Errors:          {health.get('requests_errors', 'unknown')}")
+        print(f"  Requests:        {health_count('requests_total')}")
+        print(f"  Errors:          {health_count('requests_errors')}")
         print(f"  Compilation:     {(stats or {}).get('compilation_mode', 'unknown')}")
         print()
 
         # Active Providers (NEW)
-        active_providers = _get_active_providers(health)
         if active_providers:
             providers_str = ", ".join(active_providers)
             print(
@@ -4773,11 +4801,9 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
             pass
 
         # Circuit breakers
-        cbs = health.get("circuit_breakers", {})
-        providers = cbs.get("providers", {})
         if providers:
             cb_parts = [
-                f"{provider} {'🔴' if state.get('state') == 'open' else '✅'}"
+                f"{provider} {'🔴' if state == 'open' else '✅'}"
                 for provider, state in providers.items()
             ]
             print(f"  Circuits:        {' | '.join(cb_parts)}")
@@ -5846,7 +5872,6 @@ def _tokenpak_is_user_install() -> bool:
 
 # ── Update check (cached PyPI version; consumed by `doctor` + update nudge) ────
 
-_UPDATE_NUDGE_OPTOUT_ENV = "TOKENPAK_NO_UPDATE_CHECK"
 _UPDATE_NUDGE_TTL_SECONDS = 24 * 60 * 60
 _UPDATE_NUDGE_TIMEOUT_SECONDS = 1.5
 _KEEP_SKIPPED_VERSION = object()
@@ -5899,110 +5924,6 @@ def _update_nudge_suppressed(args: CommandArgs) -> bool:
     if getattr(args, "watch", False):
         return True
     return getattr(args, "trigger_cmd", None) in {"watch", "daemon"}
-
-
-def _update_nudge_opted_out() -> bool:
-    """True when ``TOKENPAK_NO_UPDATE_CHECK`` is set to a truthy value."""
-    return os.environ.get(_UPDATE_NUDGE_OPTOUT_ENV, "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-
-
-def _update_cache_path() -> Path:
-    """Path to the cached update-check result under the resolved TokenPak home."""
-    from tokenpak import _paths
-
-    return _paths.home() / "update_check.json"
-
-
-def _ensure_update_cache_parent(path: Path) -> None:
-    """Create and harden the TokenPak home for private update-check state."""
-    parent = path.parent
-    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        os.chmod(parent, 0o700)
-    except OSError:
-        pass
-
-
-def _lock_update_cache_fd(fd: int, platform_name: Optional[str] = None) -> None:
-    """Acquire an exclusive one-byte lock on POSIX or Windows."""
-    platform_name = os.name if platform_name is None else platform_name
-    if platform_name == "nt":
-        import msvcrt
-
-        if os.fstat(fd).st_size == 0:
-            os.write(fd, b"\0")
-            os.fsync(fd)
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt_api = cast(Any, msvcrt)
-        msvcrt_api.locking(fd, msvcrt_api.LK_LOCK, 1)
-        return
-
-    import fcntl
-
-    fcntl.flock(fd, fcntl.LOCK_EX)
-
-
-def _unlock_update_cache_fd(fd: int, platform_name: Optional[str] = None) -> None:
-    """Release a lock acquired by :func:`_lock_update_cache_fd`."""
-    platform_name = os.name if platform_name is None else platform_name
-    if platform_name == "nt":
-        import msvcrt
-
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt_api = cast(Any, msvcrt)
-        msvcrt_api.locking(fd, msvcrt_api.LK_UNLCK, 1)
-        return
-
-    import fcntl
-
-    fcntl.flock(fd, fcntl.LOCK_UN)
-
-
-@contextmanager
-def _update_cache_lock() -> Iterator[Path]:
-    """Serialize cache probes and read-modify-write updates across processes."""
-    path = _update_cache_path()
-    _ensure_update_cache_parent(path)
-    lock_path = path.with_suffix(".lock")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    locked = False
-    try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-        _lock_update_cache_fd(fd)
-        locked = True
-        yield path
-    finally:
-        try:
-            if locked:
-                _unlock_update_cache_fd(fd)
-        finally:
-            os.close(fd)
-
-
-def _read_update_cache_state(path: Optional[Path] = None) -> JsonObject:
-    """Return the complete update-check cache, or an empty mapping on failure."""
-    try:
-        cache_path = _update_cache_path() if path is None else path
-        return _json_object(json.loads(cache_path.read_text()))
-    except Exception:
-        return {}
-
-
-def _read_update_cache() -> Tuple[float, Optional[str]]:
-    """Return ``(checked_at_epoch, cached_latest_version)``.
-
-    Reads the cached result only — never issues a network probe. Returns
-    ``(0.0, None)`` on any failure (no cache yet, unreadable, malformed).
-    """
-    data = _read_update_cache_state()
-    latest = data.get("latest")
-    return _as_float(data.get("checked_at")), latest if isinstance(latest, str) else None
 
 
 def _write_update_cache_unlocked(
@@ -7116,11 +7037,10 @@ def _bare_help(
 
 
 def main() -> None:
-    global _NO_TUI_FLAG
     # Strip --no-tui from argv before any other parsing so per-subcommand
     # parsers don't need to know about it.
     if "--no-tui" in sys.argv:
-        _NO_TUI_FLAG = True
+        _interactive._set_no_tui()
         sys.argv = [a for a in sys.argv if a != "--no-tui"]
 
     parser = build_parser()

@@ -11,10 +11,18 @@ Handles four detection patterns:
 from __future__ import annotations
 
 import re
+from numbers import Real
 from typing import Any, Dict, List, Optional, Tuple
+
+from .formatter import _MAX_TOKEN_COUNT, _InvalidField
 
 # Regex to detect TOKPAK wire-format preamble
 _TOKPAK_PREAMBLE = re.compile(r"^TOKPAK:\d+", re.MULTILINE)
+_MAX_BUDGET = int(_MAX_TOKEN_COUNT)
+_BUDGET_SHAPE = (
+    "a real non-boolean whole number or integer text in the inclusive range "
+    f"0 through int({_MAX_TOKEN_COUNT!r})"
+)
 
 
 def parse_tokenpak_request(
@@ -63,9 +71,41 @@ def parse_tokenpak_request(
 
 
 def extract_budget_from_kwargs(kwargs: Dict[str, Any]) -> int:
-    """Extract token budget from LiteLLM kwargs (model context window heuristic)."""
-    budget = kwargs.get("tokenpak_budget") or kwargs.get("max_tokens") or 8000
-    return int(budget)
+    """Read an exact budget from tokenpak_budget, max_tokens, or 8000.
+
+    Missing, null, empty text and numeric zero select the next source.
+    Integer text, including zero, follows Python's int() string syntax.
+    Real values must be exactly whole and booleans are excluded. The
+    inclusive range is 0 through int(1.7976931348623157e+308).
+    """
+    budget = _read_budget(kwargs.get("tokenpak_budget"), "tokenpak_budget")
+    if budget is None:
+        budget = _read_budget(kwargs.get("max_tokens"), "max_tokens")
+    return 8000 if budget is None else budget
+
+
+def _read_budget(value: Any, field: str) -> Optional[int]:
+    """Read a request budget, returning None for the supported fallback values."""
+    if value is None or (isinstance(value, str) and not value):
+        return None
+    budget = _exact_budget(value, field)
+    if budget == 0 and not isinstance(value, str):
+        return None
+    return budget
+
+
+def _exact_budget(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (str, Real)):
+        raise _InvalidField(field, _BUDGET_SHAPE)
+    try:
+        number = int(value)
+    except (ValueError, OverflowError):
+        raise _InvalidField(field, _BUDGET_SHAPE) from None
+    # Use Python integers for the range check. A narrow real scalar can
+    # overflow while casting the bound for a comparison in its own type.
+    if not 0 <= number <= _MAX_BUDGET or (isinstance(value, Real) and value % 1 != 0):
+        raise _InvalidField(field, _BUDGET_SHAPE)
+    return number
 
 
 def extract_compaction_from_kwargs(kwargs: Dict[str, Any]) -> str:

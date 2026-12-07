@@ -15,7 +15,13 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import time
+from collections import UserDict
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,8 +32,11 @@ pytest.importorskip(
     reason="fastapi not installed (optional dep — install via tokenpak[serve] or [telemetry])",
 )
 
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+from tokenpak.companion.capsules import CapsuleBuilder
 from tokenpak.telemetry.server import create_app, parse_filter
 from tokenpak.telemetry.storage import TelemetryDB
 
@@ -204,6 +213,43 @@ class TestIngestEndpoint:
             headers={"Content-Type": "application/json"},
         )
         assert r.status_code == 422
+
+    @pytest.mark.parametrize(
+        ("body", "location"),
+        [
+            (b'{"events":NaN}', ["body", "events"]),
+            (b'{"events":Infinity}', ["body", "events"]),
+            (b'{"events":-Infinity}', ["body", "events"]),
+            (b'{"events":[1e999]}', ["body", "events", 0]),
+            (rb'{"events":"\ud800"}', ["body", "events"]),
+            (rb'{"events":{"\udfff":0}}', ["body", "events"]),
+            (rb'{"events":[{"usage":[NaN,"\ud800"]}]}', ["body", "events", 0, "usage"]),
+        ],
+    )
+    def test_ingest_renders_validation_error_without_unrenderable_input(self, body, location):
+        response = _make_client().post(
+            "/v1/telemetry/ingest", content=body, headers={"Content-Type": "application/json"}
+        )
+        assert response.status_code == 422, response.text
+        (error,) = response.json()["detail"]
+        assert error["loc"] == location
+        assert error["type"]
+        assert error["msg"]
+        assert "input" not in error
+
+    def test_ingest_preserves_renderable_validation_error(self):
+        response = _make_client().post("/v1/telemetry/ingest", json={"events": {}})
+        assert response.status_code == 422
+        assert response.json() == {
+            "detail": [
+                {
+                    "type": "list_type",
+                    "loc": ["body", "events"],
+                    "msg": "Input should be a valid list",
+                    "input": {},
+                }
+            ]
+        }
 
     def test_ingest_minimal_event(self):
         """Events can be minimal — all fields optional except structure."""
@@ -581,24 +627,506 @@ class TestAlertSettings:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(params=["factory", "serve"])
+def capsule_client(request, monkeypatch):
+    if request.param == "factory":
+        return _make_client()
+
+    import uvicorn
+
+    from tokenpak import _cli_core
+    from tokenpak.telemetry import server
+
+    clients = []
+
+    def capture_app(app, **kwargs):
+        assert "post" in app.openapi()["paths"].get("/ingest", {})
+        clients.append(TestClient(app, raise_server_exceptions=False))
+
+    monkeypatch.setattr(
+        server, "create_app", lambda: create_app(db_path=":memory:", storage=_make_storage())
+    )
+    monkeypatch.setattr(uvicorn, "run", capture_app)
+    _cli_core.cmd_serve(SimpleNamespace(telemetry=True, port=8766))
+    return clients[0]
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"ctx": {"nested": [float("nan")]}},
+        {"ctx": {"nested": [float("inf")]}},
+        {"ctx": {"nested": [float("-inf")]}},
+        {"loc": ("body", "\ud800")},
+        {"msg": "\ud800"},
+        {"type": "\ud800"},
+        {"ctx": {"unsupported": object()}},
+        {"ctx": {("tuple",): "key"}},
+        None,
+    ],
+    ids=["nan", "inf", "negative-inf", "location", "message", "type", "object", "key", "cycle"],
+)
+def test_capsule_returns_422_when_validation_metadata_cannot_render(
+    capsule_client, monkeypatch, metadata
+):
+    if metadata is None:
+        cycle = []
+        cycle.append(cycle)
+        metadata = {"ctx": {"cycle": cycle}}
+
+    def reject_body(*args, **kwargs):
+        error = {
+            "type": "value_error",
+            "loc": ("body", "budget_tokens"),
+            "msg": "Synthetic validation error",
+            "input": 100,
+        }
+        raise RequestValidationError([error | metadata])
+
+    route = next(
+        route
+        for route in capsule_client.app.routes
+        if isinstance(route, APIRoute) and route.path == "/v1/capsule"
+    )
+    monkeypatch.setattr(route.dependant.body_params[0], "validate", reject_body)
+
+    response = capsule_client.post("/v1/capsule", json={"budget_tokens": 100})
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {
+        "detail": [{"loc": ["body"], "type": "value_error", "msg": "Invalid request body"}]
+    }
+
+
+def test_capsule_serving_app_preserves_normal_responses(capsule_client):
+    response = capsule_client.post("/v1/capsule", json={})
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": [
+            {
+                "loc": ["body", "budget_tokens"],
+                "type": "missing",
+                "msg": "Field required",
+                "input": {},
+            }
+        ]
+    }
+
+    response = capsule_client.post("/v1/capsule", json={"budget_tokens": 100})
+    assert response.status_code == 200
+    assert response.json()["capsule"]["headroom_tokens"] == 100
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [{"msg": "\ud800"}, {"ctx": {"number": float("inf")}}, {"ctx": {("key",): 1}}, None],
+    ids=["surrogate", "non-finite", "invalid-key", "cycle"],
+)
+def test_capsule_fallback_does_not_handle_ingest_metadata_errors(
+    capsule_client, monkeypatch, metadata
+):
+    if metadata is None:
+        cycle = []
+        cycle.append(cycle)
+        metadata = {"ctx": {"cycle": cycle}}
+
+    def reject_body(*args, **kwargs):
+        error = {"type": "value_error", "loc": ("body", "events"), "msg": "Synthetic error"}
+        raise RequestValidationError([error | metadata])
+
+    path = "/v1/telemetry/ingest"
+    route = next(
+        route
+        for route in capsule_client.app.routes
+        if isinstance(route, APIRoute) and route.path == path
+    )
+    monkeypatch.setattr(route.dependant.body_params[0], "validate", reject_body)
+
+    response = capsule_client.post(path, json={"events": [{}]})
+    assert response.status_code == 422, response.text
+    assert response.json() == {
+        "detail": [{"loc": ["body"], "type": "value_error", "msg": "Invalid request body"}]
+    }
+
+
+def test_ingest_serving_app_preserves_normal_responses(capsule_client):
+    path = "/v1/telemetry/ingest"
+    schema = capsule_client.get("/openapi.json")
+    assert schema.status_code == 200
+    for route in (path, "/v1/capsule"):
+        assert "422" in schema.json()["paths"][route]["post"]["responses"]
+
+    response = capsule_client.post(path, json={"events": [{}]})
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+
+    response = capsule_client.post(path, json={"events": {}})
+    assert response.status_code == 422
+    detail = {
+        "loc": ["body", "events"],
+        "msg": "Input should be a valid list",
+        "type": "list_type",
+    }
+    assert response.json() == {"detail": [detail | {"input": {}}]}
+
+    response = capsule_client.post(
+        path, content=b'{"events":NaN}', headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": [detail]}
+
+
+@pytest.fixture(params=["capsule", "telemetry/ingest"])
+def post_telemetry_validation_error(request, capsule_client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from fastapi import routing
+
+    path = f"/v1/{request.param}"
+    body = {"budget_tokens": 100} if request.param == "capsule" else {"events": [{}]}
+
+    def post(details):
+        reject_request = AsyncMock(side_effect=RequestValidationError(details))
+        monkeypatch.setattr(routing, "solve_dependencies", reject_request)
+        response = capsule_client.post(path, json=body)
+        reject_request.assert_awaited_once()
+        assert reject_request.await_args.kwargs["request"].url.path == path
+        return response
+
+    return post
+
+
+class _NonMappingWithItems:
+    def items(self):
+        return {"msg": "Synthetic error"}.items()
+
+
+class _UnprojectableMapping(UserDict):
+    def items(self):
+        raise RuntimeError("Synthetic projection failure")
+
+
+class _HashableValidationRecord(dict):
+    __hash__ = object.__hash__
+
+
+class _TextWithValidationRecords(str):
+    def __iter__(self):
+        yield {"msg": "Synthetic error"}
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        pytest.param(None, id="null"),
+        pytest.param([], id="list"),
+        pytest.param((), id="tuple"),
+        pytest.param("text", id="text"),
+        pytest.param(0, id="integer"),
+        pytest.param(False, id="boolean"),
+        pytest.param(0.5, id="float"),
+        pytest.param(object(), id="opaque"),
+        pytest.param(b"valid", id="bytes"),
+        pytest.param(b"\xff", id="invalid-utf8"),
+        pytest.param(1j, id="complex"),
+        pytest.param({0}, id="set"),
+        pytest.param(frozenset({0}), id="frozenset"),
+        pytest.param(range(1), id="range"),
+        pytest.param(date(2026, 1, 1), id="date"),
+        pytest.param(Decimal("0.5"), id="decimal"),
+        pytest.param(SimpleNamespace(value=0), id="object-with-attributes"),
+        pytest.param(_NonMappingWithItems(), id="non-mapping-with-items"),
+        pytest.param(_UnprojectableMapping(msg="Synthetic error"), id="unprojectable-mapping"),
+    ],
+)
+def test_telemetry_validation_retry_rejects_unusable_records(
+    post_telemetry_validation_error, record
+):
+    response = post_telemetry_validation_error([{"input": float("nan")}, record])
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {
+        "detail": [{"loc": ["body"], "type": "value_error", "msg": "Invalid request body"}]
+    }
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        pytest.param("\ud800", id="text"),
+        pytest.param(b"\xff", id="bytes"),
+        pytest.param(_TextWithValidationRecords("\ud800"), id="text-with-records"),
+        pytest.param({"input": float("nan")}, id="mapping"),
+        pytest.param(float("inf"), id="scalar"),
+        pytest.param({_HashableValidationRecord(input=float("nan"))}, id="unordered"),
+    ],
+)
+def test_telemetry_validation_retry_rejects_unusable_containers(
+    post_telemetry_validation_error, details
+):
+    response = post_telemetry_validation_error(details)
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {
+        "detail": [{"loc": ["body"], "type": "value_error", "msg": "Invalid request body"}]
+    }
+
+
+@pytest.mark.parametrize(
+    ("details", "expected"),
+    [
+        ([], []),
+        ("renderable text", "renderable text"),
+        ([{"input": 0}, None], [{"input": 0}, None]),
+        ([{"input": float("nan"), "msg": "Invalid input"}], [{"msg": "Invalid input"}]),
+        ((UserDict(input=float("inf"), msg="Invalid input"),), [{"msg": "Invalid input"}]),
+    ],
+    ids=["empty", "renderable-text", "renderable-mixed", "list-retry", "tuple-mapping-retry"],
+)
+def test_telemetry_validation_retry_preserves_renderable_detail(
+    post_telemetry_validation_error, details, expected
+):
+    response = post_telemetry_validation_error(details)
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {"detail": expected}
+
+
 class TestCapsuleEndpoint:
+    @pytest.mark.parametrize(
+        ("count", "status"),
+        [
+            (119999, 200),
+            (120000, 200),
+            (120001, 422),
+            *(
+                (bad, 422)
+                for bad in (False, 1.5, float("nan"), float("inf"), -1, "", [], {}, object())
+            ),
+        ],
+    )
+    def test_capsule_builder_usage_is_validated(self, monkeypatch, count, status):
+        @dataclass
+        class BuiltCapsule:
+            token_count: object
+            created_at: str = "2026-01-01T00:00:00"
+
+        monkeypatch.setattr(
+            CapsuleBuilder, "build", lambda self, **kwargs: BuiltCapsule(count), raising=False
+        )
+        response = _make_client().post("/v1/capsule", json={"budget_tokens": 120000})
+        assert response.status_code == status, response.text
+        if status == 200:
+            assert response.json() == {
+                "status": "ok",
+                "capsule": {"token_count": count, "created_at": "2026-01-01T00:00:00"},
+            }
+        else:
+            detail = response.json()["detail"]
+            assert detail["error"] == "capsule_validation_failed"
+            assert detail["warnings"] == []
+            assert detail["budget_limit"] == 120000
+            if count == 120001:
+                assert detail["budget_used"] == count
+                assert detail["errors"] == ["token budget exceeded: 120001 > 120000"]
+            else:
+                assert detail["budget_used"] == 0
+                assert detail["errors"] == ["token_count must be a nonnegative integer"]
+
     def test_capsule_minimal_body(self):
         client = _make_client()
         r = client.post("/v1/capsule", json={"budget_tokens": 100})
-        # May succeed or fail depending on CapsuleBuilder — not a crash
-        assert r.status_code in (200, 422, 500)
+        assert r.status_code == 200, r.text
+        capsule = r.json()["capsule"]
+        assert capsule["content"] == ""
+        assert capsule["actual_tokens"] == 0
+        assert capsule["headroom_tokens"] == 100
+        assert capsule["segments_included"] == capsule["segments_dropped"] == []
+        assert capsule["session_id"] == capsule["agent_id"] == ""
+        assert capsule["retrieval_chunks"] == []
+        assert capsule["coverage_score"] == 0.0
+
+    @pytest.mark.parametrize("value", ["", "résumé 雪 \U0001f600"])
+    def test_capsule_preserves_utf8_metadata(self, value):
+        response = _make_client().post(
+            "/v1/capsule",
+            json={
+                "budget_tokens": 100,
+                "segments": [{"content": "hello world"}],
+                "session_id": value,
+                "agent_id": value,
+                "retrieval_chunks": ["first", value, ""],
+            },
+        )
+        assert response.status_code == 200, response.text
+        capsule = response.json()["capsule"]
+        assert capsule["content"] == "hello world"
+        assert capsule["session_id"] == capsule["agent_id"] == value
+        assert capsule["retrieval_chunks"] == ["first", value, ""]
+
+    @pytest.mark.parametrize("field", ["session_id", "agent_id", "retrieval_chunks"])
+    @pytest.mark.parametrize("codepoint", [0xD800, 0xDC00], ids=["high", "low"])
+    def test_capsule_rejects_lone_surrogates(self, field, codepoint):
+        value = "prefix" + chr(codepoint) + "suffix"
+        field_value = ["valid", "", value] if field == "retrieval_chunks" else value
+        response = _make_client().post(
+            "/v1/capsule",
+            content=json.dumps({"budget_tokens": 100, field: field_value}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 422, response.text
+        [error] = response.json()["detail"]
+        location = ["body", field]
+        if field == "retrieval_chunks":
+            location.append(2)
+        assert error["loc"] == location
+        assert "UTF-8" in error["msg"]
+        assert "input" not in error
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (0, 0.0),
+            (-1.25, -1.25),
+            (2, 2.0),
+            (True, 1.0),
+            (False, 0.0),
+            (" 0 ", 0.0),
+            ("-0", -0.0),
+            ("1e2", 100.0),
+            (1e308, 1e308),
+        ],
+    )
+    def test_capsule_preserves_finite_coverage(self, value, expected):
+        response = _make_client().post(
+            "/v1/capsule", json={"budget_tokens": 100, "coverage_score": value}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["capsule"]["coverage_score"] == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e999",
+            "-1e999",
+            '"NaN"',
+            '"Infinity"',
+            '"-Infinity"',
+            '"1e999"',
+            '"-1e999"',
+        ],
+    )
+    def test_capsule_rejects_nonfinite_coverage(self, value):
+        response = _make_client().post(
+            "/v1/capsule",
+            content='{"budget_tokens":100,"coverage_score":' + value + "}",
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 422, response.text
+        [error] = response.json()["detail"]
+        assert error["loc"] == ["body", "coverage_score"]
+        assert error["type"] == "finite_number"
+        if value.startswith('"'):
+            assert error["input"] == json.loads(value)
+        else:
+            assert "input" not in error
+
+    @pytest.mark.parametrize(
+        "field", ["session_id", "agent_id", "retrieval_chunks", "coverage_score"]
+    )
+    @pytest.mark.parametrize("value", [None, {}, [], pytest.param(10**400, id="large-integer")])
+    def test_capsule_preserves_schema_validation_errors(self, field, value):
+        response = _make_client().post("/v1/capsule", json={"budget_tokens": 100, field: value})
+        if field == "retrieval_chunks" and value == []:
+            assert response.status_code == 200, response.text
+            assert response.json()["capsule"][field] == []
+        else:
+            assert response.status_code == 422, response.text
+            [error] = response.json()["detail"]
+            assert error["loc"] == ["body", field]
+            assert error["input"] == value
+
+    def test_capsule_combines_errors_with_unrenderable_inputs(self):
+        response = _make_client().post(
+            "/v1/capsule",
+            content=r'{"session_id":"\ud800","coverage_score":1e999}',
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 422, response.text
+        assert {tuple(error["loc"]) for error in response.json()["detail"]} == {
+            ("body", "budget_tokens"),
+            ("body", "session_id"),
+            ("body", "coverage_score"),
+        }
 
     def test_capsule_with_segments(self):
         client = _make_client()
         r = client.post(
             "/v1/capsule",
             json={
-                "budget_tokens": 1000,
-                "segments": [{"type": "text", "content": "hello world", "tokens": 5}],
+                "budget_tokens": 4,
+                "segments": [
+                    {"type": "text", "content": "hello world", "tokens": 5},
+                    {"content": "too large to fit"},
+                    {"content": "next"},
+                ],
                 "session_id": "test-sess",
+                "agent_id": "test-agent",
+                "coverage_score": 0.75,
+                "retrieval_chunks": ["test-chunk"],
             },
         )
-        assert r.status_code in (200, 422, 500)
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert set(data) == {"status", "capsule"}
+        assert data["status"] == "ok"
+        capsule = data["capsule"]
+        assert capsule["content"] == "hello world\nnext"
+        assert capsule["capsule_id"]
+        assert datetime.fromisoformat(capsule["created_at"]).utcoffset().total_seconds() == 0
+        assert capsule["session_id"] == "test-sess"
+        assert capsule["agent_id"] == "test-agent"
+        assert capsule["coverage_score"] == 0.75
+        assert capsule["retrieval_chunks"] == ["test-chunk"]
+        assert capsule["budget_tokens"] == capsule["actual_tokens"] == 4
+        assert capsule["headroom_tokens"] == 0
+        assert capsule["raw_tokens_before"] == 7
+        assert capsule["segments_included"] == ["0", "2"]
+        assert capsule["segments_dropped"] == ["1"]
+        assert capsule["drop_reason"] == {"1": "budget"}
+
+    def test_capsule_with_nontext_segments(self):
+        unsupported = (None, 0, -1, 1.5, True, [], {}, float("nan"), float("inf"), 10**400)
+        segments = [{}, *({"content": value} for value in unsupported)]
+        segments.extend([{"content": ""}, {"content": "0"}])
+        r = _make_client().post(
+            "/v1/capsule",
+            content=json.dumps({"budget_tokens": 10**400, "segments": segments}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert r.status_code == 200, r.text
+        capsule = r.json()["capsule"]
+        assert capsule["content"] == "\n0"
+        assert capsule["segments_included"] == ["11", "12"]
+        assert capsule["drop_reason"] == {str(index): "invalid_content" for index in range(11)}
+        assert capsule["headroom_tokens"] == 10**400 - 2
+
+    def test_capsule_real_usage_above_gate_cap_rejects(self):
+        r = _make_client().post(
+            "/v1/capsule",
+            json={"budget_tokens": 120001, "segments": [{"content": "text" * 120001}]},
+        )
+        assert r.status_code == 422, r.text[:300]
+        assert r.json()["detail"] == {
+            "error": "capsule_validation_failed",
+            "errors": ["token budget exceeded: 120001 > 120000"],
+            "warnings": [],
+            "budget_used": 120001,
+            "budget_limit": 120000,
+        }
 
     def test_capsule_missing_budget_rejects(self):
         client = _make_client()

@@ -16,6 +16,8 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -127,6 +129,49 @@ def test_doctor_unknown_var_warns_no_fail(fake_home):
     warns = [c for c in checks if c.check == "env_var_unknown"]
     assert any("TOKENPAK_BOGUS_THING" in c.message for c in warns)
     assert code == 0
+
+
+def test_doctor_ownership_marker_is_inventory_only(fake_home, monkeypatch):
+    marker = "TOKENPAK_INSTALLED_BASE_URL"
+    unknown = "TOKENPAK_BOGUS_THING"
+    route = "https://upstream.example.invalid"
+    for key in ("GEMINI_API_KEY", "GITHUB_TOKEN", "NOTION_API_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(marker, "http://127.0.0.1:8766")
+    monkeypatch.setenv(unknown, "1")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", route)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "tokenpak", "config", "doctor", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["home"] == {"path": str(fake_home), "rule": "env"}
+    assert report["exit_code"] == 0
+
+    checks = {(check["id"], check["check"]): check for check in report["checks"]}
+    inventory = checks["D4", "env_vars"]
+    assert set(inventory["detail"].split(", ")) == {
+        "ANTHROPIC_BASE_URL",
+        "TOKENPAK_HOME",
+        marker,
+        unknown,
+    }
+    warnings = [
+        (check["check"], check["message"])
+        for check in report["checks"]
+        if check["id"] == "D4" and check["status"] == "warn"
+    ]
+    assert warnings == [("env_var_unknown", f"unknown TOKENPAK_* name: {unknown}")]
+    coverage = checks["D8", "schema_coverage"]
+    assert coverage["message"] == "2 documented / 1 undocumented env var(s) set"
+    attach = checks["D5", "attach_state"]
+    assert attach["status"] == "info"
+    assert attach["detail"] == route
 
 
 def test_doctor_loose_dotenv_mode_warns_but_does_not_chmod(fake_home):

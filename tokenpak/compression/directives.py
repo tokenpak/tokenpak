@@ -54,8 +54,13 @@ class DirectiveCache:
         self._store: dict[str, tuple[DirectivePayload, float]] = {}
 
     @staticmethod
-    def _make_key(raw: DirectivePayload) -> str:
-        serialised = json.dumps(raw, sort_keys=True, default=str)
+    def _make_key(raw: DirectivePayload) -> str | None:
+        try:
+            serialised = json.dumps(raw, sort_keys=True)
+        except (TypeError, ValueError):
+            # Stringifying unsupported values can make them collide with real text.
+            # Process unencodable payloads without caching them.
+            return None
         return hashlib.sha256(serialised.encode()).hexdigest()[:16]
 
     def _is_expired(self, expires_at: float) -> bool:
@@ -63,6 +68,8 @@ class DirectiveCache:
 
     def get(self, raw: DirectivePayload) -> DirectivePayload | None:
         key = self._make_key(raw)
+        if key is None:
+            return None
         entry = self._store.get(key)
         if entry is None:
             return None
@@ -74,11 +81,12 @@ class DirectiveCache:
 
     def set(self, raw: DirectivePayload, parsed: DirectivePayload) -> None:
         key = self._make_key(raw)
-        self._store[key] = (parsed, time.monotonic() + self._ttl)
+        if key is not None:
+            self._store[key] = (parsed, time.monotonic() + self._ttl)
 
     def invalidate(self, raw: DirectivePayload) -> bool:
         key = self._make_key(raw)
-        return self._store.pop(key, None) is not None
+        return key is not None and self._store.pop(key, None) is not None
 
     def clear(self) -> None:
         self._store.clear()
@@ -339,6 +347,27 @@ def _apply_compression_mode_change(segment: Segment, params: dict[str, object]) 
         }
 
 
+def _parse_token_cap(value: object) -> int:
+    """Accept nonnegative integers, integral floats, and integer strings."""
+    error = "max_tokens must be a nonnegative whole number"
+    if isinstance(value, bool):
+        raise ValueError(error)
+    if isinstance(value, int):
+        cap = int.__int__(value)
+    elif isinstance(value, float):
+        value = float.__float__(value)
+        if not value.is_integer() or value < 0:
+            raise ValueError(error)
+        return int(value)
+    elif isinstance(value, str):
+        cap = int(str.__str__(value))
+    else:
+        raise ValueError(error)
+    if cap < 0:
+        raise ValueError(error)
+    return cap
+
+
 def _apply_recipe_override(segment: Segment, params: dict[str, object]) -> Segment:
     """Override local recipe settings with server-provided recipe fields."""
     recipe_name = params.get("recipe_name", "")
@@ -350,7 +379,7 @@ def _apply_recipe_override(segment: Segment, params: dict[str, object]) -> Segme
     if recipe_name:
         overrides["_recipe_name"] = recipe_name
     if max_tokens is not None:
-        overrides["max_tokens"] = int(cast(str | int | float, max_tokens))
+        overrides["max_tokens"] = _parse_token_cap(max_tokens)
     if priority_order is not None:
         overrides["_priority_order"] = priority_order
     if required_blocks is not None:
@@ -368,7 +397,7 @@ def _apply_budget_adjustment(segment: Segment, params: dict[str, object]) -> Seg
     tokens = segment.get("tokens", len(content.split()))
 
     if new_budget is not None:
-        new_budget = int(cast(str | int | float, new_budget))
+        new_budget = _parse_token_cap(new_budget)
         if tokens > new_budget:
             # Trim content to fit within new budget (rough char estimate)
             ratio = new_budget / max(tokens, 1)

@@ -1432,7 +1432,7 @@ def run_integrate(args: argparse.Namespace) -> int:
 def _is_no_tui() -> bool:
     """Return True when --no-tui was stripped from argv."""
     try:
-        from tokenpak._cli_core import _no_tui
+        from tokenpak._interactive import _no_tui
 
         return _no_tui()
     except Exception:
@@ -1449,7 +1449,7 @@ def _is_interactive() -> bool:
     that import is unavailable.
     """
     try:
-        from tokenpak._cli_core import _interactive_menu_allowed
+        from tokenpak._interactive import _interactive_menu_allowed
 
         return _interactive_menu_allowed()
     except Exception:
