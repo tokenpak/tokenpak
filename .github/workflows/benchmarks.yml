@@ -136,7 +136,15 @@ jobs:
               --benchmark-compare-fail=mean:5% \
               --no-header -q 2>&1) || status=$?
             printf '%s\n' "$output" | tail -20
-            if [ "$status" -ne 0 ]; then
+            if [ "$status" -eq 0 ] && grep -q -F -e "Can't compare. No benchmark files in" <<< "$output"; then
+              # pytest-benchmark warns when it cannot load the baseline, and
+              # exits 0 when no benchmark ran to compare with it.
+              echo "::group::Full output of the comparison run"
+              printf '%s\n' "$output"
+              echo "::endgroup::"
+              echo "::error::pytest-benchmark could not load baseline/benchmark.json and compared nothing, although its run exited 0; see its warning above"
+              status=1
+            elif [ "$status" -ne 0 ]; then
               # pytest exits 1 for a regression and for a failed test, and
               # pytest-benchmark names a regression in its output.
               echo "::group::Full output of the comparison run"
@@ -203,7 +211,7 @@ jobs:
             failed=1
           fi
           if [ "${COMPARISON_STATUS:-0}" != 0 ]; then
-            echo "::error::Regression detection vs baseline: the baseline comparison run failed with exit $COMPARISON_STATUS"
+            echo "::error::Regression detection vs baseline recorded status $COMPARISON_STATUS; see the errors in that step"
             failed=1
           fi
           exit "$failed"
