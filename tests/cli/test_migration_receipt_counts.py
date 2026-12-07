@@ -90,6 +90,16 @@ def test_doctor_keeps_legacy_home_when_receipt_unresolved_is_not_a_list(homes, c
     assert not _paths.migration_receipt_complete(_paths.read_migration_receipt())
 
 
+def test_doctor_reports_known_conflicts_even_when_unresolved_is_malformed(homes, capsys):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    _paths.migration_receipt_path().write_text(
+        '{"summary": {"CONFLICT": 2}, "unresolved": false}', encoding="utf-8"
+    )
+    assert "2 unresolved" in _boundary_row(capsys)["message"]
+    assert not _paths.migration_receipt_complete(_paths.read_migration_receipt())
+
+
 @pytest.mark.parametrize(
     ("count", "config_newer"),
     [(4, True), (5, True), (6, True), (999, True), (1000, True), (1001, True), (1001, False)],
