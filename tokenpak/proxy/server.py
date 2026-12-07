@@ -98,7 +98,10 @@ from urllib.parse import parse_qsl, urlparse
 import httpx
 
 from tokenpak import __version__ as _tokenpak_version
-from tokenpak import _paths  # scoped-home path resolver (honors TOKENPAK_HOME)
+from tokenpak import (
+    _json_output,
+    _paths,  # scoped-home path resolver (honors TOKENPAK_HOME)
+)
 from tokenpak.cache.telemetry import CacheMetrics
 from tokenpak.cache.telemetry import get_collector as _get_cache_collector
 from tokenpak.core.config import get_stats_footer_enabled
@@ -3890,7 +3893,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _send_err(f"forecast error: {exc}")
             return
 
-        resp_body = json.dumps(result, separators=(",", ":")).encode()
+        resp_body = _json_output.dumps(result, separators=(",", ":")).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp_body)))
@@ -4119,7 +4122,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         def _sse(event: str, data: Mapping[str, object]) -> None:
-            line = f"event: {event}\ndata: {json.dumps(data)}\n\n"
+            line = f"event: {event}\ndata: {_json_output.dumps(data)}\n\n"
             self.wfile.write(line.encode())
             self.wfile.flush()
 
@@ -4200,7 +4203,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             pass
 
     def _send_json(self, data: object) -> None:
-        body = json.dumps(data, indent=2).encode()
+        body = _json_output.dumps(data, indent=2).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
