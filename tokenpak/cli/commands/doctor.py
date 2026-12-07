@@ -56,6 +56,13 @@ def _color_enabled() -> bool:
         return False
 
 
+def _print(*args: Any, **kwargs: Any) -> None:
+    """Print Doctor output using the shared filename and Unicode escape spelling."""
+    from tokenpak.cli.commands.home_migrate import _shown
+
+    print(*(_shown(arg) if isinstance(arg, str) else arg for arg in args), **kwargs)
+
+
 class Colors:
     """ANSI color codes + emoji markers, suppressed when color is unsupported."""
 
@@ -779,18 +786,18 @@ def run_doctor(
 
     if lifecycle and not output_json:
         # --lifecycle: render the panel alone and exit (no full check suite).
-        print()
-        print(_lifecycle_panel())
-        print()
+        _print()
+        _print(_lifecycle_panel())
+        _print()
         return 0
 
     if not output_json:
-        print("\nTOKENPAK  |  Doctor")
-        print("──────────────────────────────\n")
+        _print("\nTOKENPAK  |  Doctor")
+        _print("──────────────────────────────\n")
         # Default doctor run leads with the lifecycle summary so the operator
         # sees the install→setup→route→proxy→update story up front.
-        print(_lifecycle_panel())
-        print()
+        _print(_lifecycle_panel())
+        _print()
 
     counts = {"pass": 0, "warn": 0, "fail": 0, "expected": 0}
     fixes: list[tuple[str, Path]] = []
@@ -833,16 +840,16 @@ def run_doctor(
         counts[status] += 1
         if not output_json:
             if status == "pass":
-                print(Colors.ok(message))
+                _print(Colors.ok(message))
             elif status == "warn":
-                print(Colors.warn(message))
+                _print(Colors.warn(message))
             elif status == "expected":
-                print(f"   ·  {message}")
+                _print(f"   ·  {message}")
             else:
-                print(Colors.fail(message))
+                _print(Colors.fail(message))
             if verbose and detail:
                 for line in detail.splitlines():
-                    print(f"         {line}")
+                    _print(f"         {line}")
 
     # === Check 0: home-directory boundary ==========================================
     # Reports the resolved TokenPak home + flags legacy paths that should
@@ -1680,7 +1687,7 @@ def run_doctor(
         )
         if verbose and not output_json:
             for issue in env_issues:
-                print(f"         → {_shown(issue)}")
+                _print(f"         → {_shown(issue)}")
     else:
         _record(
             "env_conflicts",
@@ -1952,7 +1959,7 @@ def run_doctor(
             for d in missing_dirs:
                 d.mkdir(parents=True, exist_ok=True)
                 if not output_json:
-                    print(f"  ✓ Created {_shown(d)}")
+                    _print(f"  ✓ Created {_shown(d)}")
     else:
         _record("required_dirs", "pass", "Required dirs       all present")
 
@@ -2024,8 +2031,8 @@ def run_doctor(
     # === Claude Code integration checks (--claude-code) =========================
     if claude_code:
         if not output_json:
-            print()
-            print("── Claude Code checks ─────────────────")
+            _print()
+            _print("── Claude Code checks ─────────────────")
 
         # ENABLE_TOOL_SEARCH check
         # Required for MCP tool-use when ANTHROPIC_BASE_URL points at a non-first-party gateway.
@@ -2169,8 +2176,8 @@ def run_doctor(
 
         # === Claude Code operational health checks ==============================
         if not output_json:
-            print()
-            print("── Claude Code operational checks ─────")
+            _print()
+            _print("── Claude Code operational checks ─────")
         from .doctor_claude_code import NUM_CHECKS as _CC_NUM_CHECKS
         from .doctor_claude_code import run_claude_code_checks
 
@@ -2178,16 +2185,16 @@ def run_doctor(
         for result in cc_results:
             if result["status"] == "pass":
                 if not output_json:
-                    print(Colors.ok(_shown(result["message"])))
+                    _print(Colors.ok(_shown(result["message"])))
             else:
                 if not output_json:
-                    print(Colors.fail(_shown(result["message"])))
+                    _print(Colors.fail(_shown(result["message"])))
                     if result.get("remediation"):
-                        print(f"         → {_shown(result['remediation'])}")
+                        _print(f"         → {_shown(result['remediation'])}")
                 counts["fail"] += 1
             if verbose and result.get("detail") and not output_json:
                 for line in _shown(result["detail"]).splitlines():
-                    print(f"         {line}")
+                    _print(f"         {line}")
             if output_json:
                 checks.append(
                     {
@@ -2198,8 +2205,8 @@ def run_doctor(
                     }
                 )
         if not output_json:
-            print()
-            print(f"{cc_fail_count} of {_CC_NUM_CHECKS} checks failed.")
+            _print()
+            _print(f"{cc_fail_count} of {_CC_NUM_CHECKS} checks failed.")
 
     # === JSON output ============================================================
     if output_json:
@@ -2210,14 +2217,14 @@ def run_doctor(
             "checks": checks,
             "exit_code": exit_code,
         }
-        print(json.dumps(_shown_tree(output), indent=2))
+        _print(json.dumps(_shown_tree(output), indent=2))
         return exit_code
 
     # === Summary (human) ========================================================
-    print("\n──────────────────────────────")
+    _print("\n──────────────────────────────")
     err_s = "s" if counts["fail"] != 1 else ""
     warn_s = "s" if counts["warn"] != 1 else ""
-    print(f"{counts['fail']} error{err_s}, {counts['warn']} warning{warn_s}.")
+    _print(f"{counts['fail']} error{err_s}, {counts['warn']} warning{warn_s}.")
 
     # Before setup, most of what is "wrong" is just not-yet-done. Say that
     # once, with the single action that resolves it, instead of leaving the
@@ -2226,28 +2233,28 @@ def run_doctor(
         expected_n = counts["expected"]
         if expected_n:
             plural = "s" if expected_n != 1 else ""
-            print(
+            _print(
                 f"\nTokenPak is not set up yet — {expected_n} check{plural} above "
                 f"(marked ·) are waiting on that, not faults."
             )
         else:
-            print("\nTokenPak is not set up yet.")
-        print("Run: tokenpak setup")
+            _print("\nTokenPak is not set up yet.")
+        _print("Run: tokenpak setup")
 
     # === Auto-fix ===============================================================
     if fix and fixes:
-        print("\nAuto-fix requested. Fixing issues...")
+        _print("\nAuto-fix requested. Fixing issues...")
         for fix_type, fix_path in fixes:
             if fix_type in ("create config", "reset config"):
                 if fix_type == "reset config" and fix_path.exists():
                     backup = Path(str(fix_path) + ".backup")
                     fix_path.rename(backup)
-                    print(f"  ✓ Backed up invalid config → {_shown(backup)}")
+                    _print(f"  ✓ Backed up invalid config → {_shown(backup)}")
                 tokenpak_dir.mkdir(parents=True, exist_ok=True)
                 default_cfg = {"version": "1.0", "port": 8766, "compress": True}
                 with open(fix_path, "w") as default_config_handle:
                     json.dump(default_cfg, default_config_handle, indent=2)
-                print(f"  ✓ Created {_shown(fix_path)}")
+                _print(f"  ✓ Created {_shown(fix_path)}")
 
     # Exit code: 2=errors, 1=warnings, 0=all pass
     if counts["fail"] > 0:
@@ -2265,36 +2272,37 @@ def run_stream_check(output_json: bool = False) -> int:
     guard flags the truncation with the stable ``TPK_STREAM_TRUNCATED`` code
     and writes the structured ``provider.error`` telemetry event.
     """
+    from tokenpak.cli.commands.home_migrate import _shown_tree
     from tokenpak.companion import stream as _stream
 
     result = _stream.self_check()
     passed = bool(result.get("passed"))
 
     if output_json:
-        print(json.dumps(result, indent=2))
+        _print(json.dumps(_shown_tree(result), indent=2))
         return 0 if passed else 2
 
-    print("\nTOKENPAK  |  Doctor — stream guard")
-    print("──────────────────────────────\n")
+    _print("\nTOKENPAK  |  Doctor — stream guard")
+    _print("──────────────────────────────\n")
     if passed:
-        print(
+        _print(
             Colors.ok(
                 f"Stream guard        truncation flagged ({result.get('code')}); "
                 f"provider.error event written"
             )
         )
-        print("\n──────────────────────────────")
-        print("0 errors, 0 warnings.")
+        _print("\n──────────────────────────────")
+        _print("0 errors, 0 warnings.")
         return 0
-    print(
+    _print(
         Colors.fail(
             "Stream guard        FAILED to flag truncated stream — "
             f"flagged={result.get('flagged')} code={result.get('code')} "
             f"event_written={result.get('event_written')}"
         )
     )
-    print("\n──────────────────────────────")
-    print("1 error, 0 warnings.")
+    _print("\n──────────────────────────────")
+    _print("1 error, 0 warnings.")
     return 2
 
 
@@ -2380,7 +2388,7 @@ try:
 except ImportError:
 
     def doctor_cmd(*args, **kwargs):  # type: ignore[misc, no-untyped-def]  # fallback stub redefines the click command with an untyped signature when click is not installed
-        print("click not installed; doctor command unavailable")
+        _print("click not installed; doctor command unavailable")
 
 
 # ===========================================================================
@@ -2570,14 +2578,14 @@ def run_fleet_doctor(fix: bool = False, deploy: bool = False) -> int:
     agents = fleet_cfg.get("agents", [])
 
     if not agents:
-        print(Colors.warn("Fleet config has no agents defined"))
+        _print(Colors.warn("Fleet config has no agents defined"))
         return 2
 
-    print("\nTOKENPAK  |  Fleet Doctor")
-    print(f"Checking {len(agents)} agent(s) in parallel...\n")
+    _print("\nTOKENPAK  |  Fleet Doctor")
+    _print(f"Checking {len(agents)} agent(s) in parallel...\n")
 
     if deploy:
-        print("Deploying latest doctor to all agents...")
+        _print("Deploying latest doctor to all agents...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(agents)) as ex:
             deploy_futures = {ex.submit(_deploy_doctor, a): a for a in agents}
             for deploy_future in concurrent.futures.as_completed(deploy_futures):
@@ -2589,8 +2597,8 @@ def run_fleet_doctor(fix: bool = False, deploy: bool = False) -> int:
                         f"  Deploy failed on {r['name']} ({r['host']}): {r['output'][:60]}"
                     )
                 )
-                print(status)
-        print()
+                _print(status)
+        _print()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(agents)) as ex:
         futures = {ex.submit(_run_remote_doctor, a, fix): a for a in agents}
@@ -2604,20 +2612,20 @@ def run_fleet_doctor(fix: bool = False, deploy: bool = False) -> int:
     total_warnings = 0
     all_ok = True
 
-    print("──────────────────────────────────────────────────────")
+    _print("──────────────────────────────────────────────────────")
     for r in results:
         icon = "✅" if r["errors"] == 0 else "❌"
         warn_note = f", {r['warnings']}w" if r["warnings"] else ""
-        print(f"  {icon}  {r['name']:10s}  ({r['host']})  — {r['errors']} errors{warn_note}")
+        _print(f"  {icon}  {r['name']:10s}  ({r['host']})  — {r['errors']} errors{warn_note}")
         total_errors += r["errors"]
         total_warnings += r["warnings"]
         if r["errors"] > 0:
             all_ok = False
             for line in r["output"].splitlines():
-                print(f"     {line}")
+                _print(f"     {line}")
 
-    print("──────────────────────────────────────────────────────")
-    print(
+    _print("──────────────────────────────────────────────────────")
+    _print(
         f"Fleet: {total_errors} total error(s), {total_warnings} total warning(s) "
         f"across {len(agents)} agents"
     )
