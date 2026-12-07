@@ -6,6 +6,7 @@ import copy
 import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import zipfile
@@ -17,8 +18,33 @@ import yaml
 from scripts import compare_compile_benchmarks as gate
 
 ROOT = Path(__file__).resolve().parents[2]
+PROFILE_COLLECTOR = gate.profile_for
 BASE = "a" * 40
 HEAD = "b" * 40
+# lscpu identity/topology from the Linux x64 hosted benchmark artifact and a
+# local Intel host. Hypervisor and cache fields legitimately vary by platform.
+CPU_AMD = {
+    "Architecture:": "x86_64",
+    "CPU(s):": "4",
+    "Vendor ID:": "AuthenticAMD",
+    "Model name:": "AMD EPYC 7763 64-Core Processor",
+    "CPU family:": "25",
+    "Model:": "1",
+    "Stepping:": "1",
+    "Thread(s) per core:": "2",
+    "Core(s) per socket:": "2",
+    "Socket(s):": "1",
+}
+CPU_INTEL = {
+    **CPU_AMD,
+    "CPU(s):": "8",
+    "Vendor ID:": "GenuineIntel",
+    "Model name:": "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz",
+    "CPU family:": "6",
+    "Model:": "142",
+    "Stepping:": "10",
+    "Core(s) per socket:": "4",
+}
 PROFILE = {
     "image": "ubuntu24",
     "image_version": "20261201",
@@ -26,7 +52,7 @@ PROFILE = {
     "runner_arch": "X64",
     "os": "Linux example",
     "python": "3.12.3",
-    "cpu": {"model": "example"},
+    "cpu": CPU_AMD,
     "dependencies": [["pytest", "9.0.2"]],
     "settings": gate.SETTINGS,
     "harness": {"test_compile_performance.py": "hash"},
@@ -67,6 +93,519 @@ def archived(document):
 def test_exact_base_and_verified_profile_can_be_reference():
     raw, metadata = archived(saved_reference())
     assert gate.reference(raw, metadata, BASE, PROFILE)["sha"] == BASE
+
+
+def reference_zip(payload, compression=zipfile.ZIP_DEFLATED):
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", compression=compression) as archive:
+        archive.writestr("reference.json", payload)
+    return stream.getvalue()
+
+
+def install_history(history, raw):
+    (history / "reference.zip").write_bytes(raw)
+    gate.write_json(
+        history / "receipt.json", {"digest": "sha256:" + gate.digest(raw), "head_sha": BASE}
+    )
+
+
+def broken_zip(kind):
+    payload = json.dumps(saved_reference()).encode()
+    raw = bytearray(reference_zip(payload))
+    start = 30 + len("reference.json")
+    central = raw.index(b"PK\x01\x02")
+    if kind == "invalid-deflate":
+        raw[start] = 7  # Reserved deflate block type, with a matching outer digest.
+    elif kind == "truncated-deflate":
+        # Z_SYNC_FLUSH emits the complete JSON without terminating the stream.
+        import zlib
+
+        compressor = zlib.compressobj(wbits=-15)
+        data = compressor.compress(payload) + compressor.flush(zlib.Z_SYNC_FLUSH)
+        raw[start:central] = data
+        central = start + len(data)
+        struct.pack_into("<I", raw, 18, len(data))
+        struct.pack_into("<I", raw, central + 20, len(data))
+        struct.pack_into("<I", raw, len(raw) - 6, central)
+    elif kind == "unsupported":
+        struct.pack_into("<H", raw, 8, 99)
+        struct.pack_into("<H", raw, central + 10, 99)
+    elif kind == "encrypted":
+        struct.pack_into("<H", raw, 6, 1)
+        struct.pack_into("<H", raw, central + 8, 1)
+    elif kind == "crc":
+        struct.pack_into("<I", raw, central + 16, 0)
+    elif kind == "empty":
+        return b""
+    elif kind == "prefix":
+        return b"PK\x03\x04"
+    elif kind == "truncated-zip":
+        return bytes(raw[:-23])
+    elif kind == "empty-json":
+        return reference_zip(b"")
+    elif kind == "bom-json":
+        return reference_zip(b"\xef\xbb\xbf")
+    elif kind == "invalid-utf8":
+        return reference_zip(b"\xff")
+    elif kind == "deep-json":
+        return reference_zip(b"[" * 100000 + b"]" * 100000)
+    elif kind == "huge-integer":
+        return reference_zip(b"9" * 5000)
+    else:
+        assert kind == "invalid-deflate"
+    return bytes(raw)
+
+
+@pytest.mark.parametrize("pair_fails", [False, True])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "invalid-deflate",
+        "truncated-deflate",
+        "unsupported",
+        "encrypted",
+        "crc",
+        "empty",
+        "prefix",
+        "truncated-zip",
+        "empty-json",
+        "bom-json",
+        "invalid-utf8",
+        "deep-json",
+        "huge-integer",
+    ],
+)
+def test_bad_archive_reaches_pair_at_entry_point(simulated_run, monkeypatch, kind, pair_fails):
+    repo, history, output, calls = simulated_run
+    install_history(history, broken_zip(kind))
+    if pair_fails:
+
+        def fail(*args):
+            raise gate.Invalid("paired measurement failed")
+
+        monkeypatch.setattr(gate, "measure", fail)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == int(pair_fails)
+    report = gate.read_json(output / "comparison.json")
+    assert report["mode"] == "paired"
+    assert report["history"].startswith("ineligible:")
+    assert ("prepare", BASE) in calls
+    assert report["outcome"] == ("failed" if pair_fails else "passed")
+    assert (output / "reference.json").exists() is not pair_fails
+
+
+@pytest.mark.parametrize(
+    "compression",
+    [
+        zipfile.ZIP_STORED,
+        zipfile.ZIP_DEFLATED,
+        zipfile.ZIP_BZIP2,
+        zipfile.ZIP_LZMA,
+    ],
+)
+def test_supported_archive_reaches_history_at_entry_point(simulated_run, compression):
+    repo, history, output, calls = simulated_run
+    install_history(history, reference_zip(json.dumps(saved_reference()), compression))
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "artifact"
+    assert ("prepare", BASE) not in calls
+
+
+CPU_BAD = [
+    None,
+    "",
+    " ",
+    "unknown",
+    "N/A",
+    "none",
+    "null",
+    "not available",
+    "-",
+    "\n",
+    "\ud800",
+    [],
+    {},
+    True,
+    False,
+    0,
+    -1,
+    1.5,
+    float("nan"),
+    float("inf"),
+    10**400,
+]
+
+
+@pytest.mark.parametrize("field", list(CPU_AMD))
+@pytest.mark.parametrize("value", CPU_BAD)
+def test_incomplete_cpu_identity_uses_pair(cpu_run, field, value):
+    simulated_run, set_cpu = cpu_run
+    repo, history, output, calls = simulated_run
+    cpu = copy.deepcopy(CPU_AMD)
+    cpu[field] = value
+    set_cpu(cpu)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+    assert ("prepare", BASE) in calls
+
+
+@pytest.mark.parametrize("field", list(CPU_AMD))
+def test_missing_cpu_identity_field_uses_pair(cpu_run, field):
+    simulated_run, set_cpu = cpu_run
+    repo, history, output, calls = simulated_run
+    cpu = copy.deepcopy(CPU_AMD)
+    del cpu[field]
+    set_cpu(cpu)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+    assert ("prepare", BASE) in calls
+
+
+@pytest.fixture
+def cpu_run(simulated_run, monkeypatch):
+    repo, history, output, calls = simulated_run
+    for key, value in {
+        "ImageOS": "ubuntu26",
+        "ImageVersion": "20261129.15.1",
+        "RUNNER_OS": "Linux",
+        "RUNNER_ARCH": "X64",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(gate, "profile_for", PROFILE_COLLECTOR)
+
+    def set_cpu(cpu, *, raw=None):
+        data = (
+            raw
+            if raw is not None
+            else json.dumps(
+                {"lscpu": [{"field": key, "data": value} for key, value in cpu.items()]}
+            ).encode()
+        )
+        monkeypatch.setattr(gate, "command", lambda *args, **kwargs: data)
+        profile = gate.profile_for({"dependencies": []}, repo / "tests/benchmarks")
+        doc = saved_reference()
+        doc["profile"] = profile
+        doc["profile"]["dependencies"] = [["pytest", "9.0.2"]]
+        install_history(history, archived(doc)[0])
+        return profile
+
+    return simulated_run, set_cpu
+
+
+@pytest.mark.parametrize("cpu", [CPU_AMD, CPU_INTEL])
+@pytest.mark.parametrize(
+    "optional",
+    [
+        {},
+        {
+            "Hypervisor vendor:": "Microsoft",
+            "Virtualization type:": "full",
+            "Flags:": "fpu sse sse2",
+            "L3 cache:": "32 MiB (1 instance)",
+        },
+    ],
+)
+def test_supported_cpu_forms_reach_history(cpu_run, cpu, optional):
+    simulated_run, set_cpu = cpu_run
+    repo, history, output, calls = simulated_run
+    profile = set_cpu({**cpu, **optional})
+    assert profile["cpu"] == {**cpu, **optional}
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "artifact"
+    assert ("prepare", BASE) not in calls
+
+
+@pytest.mark.parametrize("field", ["CPU family:", "Model:", "Stepping:"])
+def test_zero_cpu_identifiers_are_valid(cpu_run, field):
+    simulated_run, set_cpu = cpu_run
+    repo, history, output, _ = simulated_run
+    set_cpu({**CPU_AMD, field: "0"})
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "artifact"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "CPU family:",
+        "Model:",
+        "Stepping:",
+        "CPU(s):",
+        "Thread(s) per core:",
+        "Core(s) per socket:",
+        "Socket(s):",
+    ],
+)
+@pytest.mark.parametrize("value", ["-1", "0.5", " 1 ", "１", "NaN", "Infinity", "9" * 5000])
+def test_unusable_cpu_numbers_use_pair(cpu_run, field, value):
+    simulated_run, set_cpu = cpu_run
+    repo, history, output, _ = simulated_run
+    set_cpu({**CPU_AMD, field: value})
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+
+
+@pytest.mark.parametrize(
+    "cpu",
+    [
+        {},
+        {"Architecture:": "x86_64"},
+        {**CPU_AMD, "Architecture:": "aarch64"},
+        {**CPU_AMD, "Vendor ID:": "other"},
+        {**CPU_AMD, "Model name:": "Intel Xeon 1"},
+        {**CPU_AMD, "CPU(s):": "3"},
+        {**CPU_AMD, "CPU(s):": "0", "Socket(s):": "0"},
+    ],
+)
+def test_unknown_or_inconsistent_cpu_uses_pair(cpu_run, cpu):
+    simulated_run, set_cpu = cpu_run
+    repo, history, output, _ = simulated_run
+    set_cpu(cpu)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "Hypervisor vendor:",
+        "Virtualization type:",
+        "Flags:",
+        "L3 cache:",
+    ],
+)
+@pytest.mark.parametrize("value", CPU_BAD)
+def test_present_optional_cpu_fields_must_be_usable(cpu_run, field, value):
+    simulated_run, set_cpu = cpu_run
+    repo, history, output, _ = simulated_run
+    set_cpu({**CPU_AMD, field: value})
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"\xef\xbb\xbf",
+        b"\xff",
+        b"null",
+        b"[]",
+        b"{}",
+        b"true",
+        b"1",
+        b'"text"',
+        b"[" * 100000 + b"]" * 100000,
+        b'{"a":' * 100000 + b"0" + b"}" * 100000,
+        b"9" * 5000,
+        *[json.dumps({"lscpu": value}).encode() for value in CPU_BAD],
+        *[json.dumps({"lscpu": [value]}).encode() for value in CPU_BAD],
+        json.dumps({"lscpu": [{"field": "Architecture:"}]}).encode(),
+        json.dumps({"lscpu": [{"field": "Architecture:", "data": "x86_64"}] * 2}).encode(),
+    ],
+)
+def test_unreadable_cpu_metadata_uses_pair(cpu_run, raw):
+    simulated_run, set_cpu = cpu_run
+    repo, history, output, calls = simulated_run
+    set_cpu({}, raw=raw)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+    assert ("prepare", BASE) in calls
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("lscpu unavailable"),
+        gate.Invalid("lscpu exited 1"),
+        subprocess.TimeoutExpired("lscpu", 900),
+    ],
+)
+@pytest.mark.parametrize("pair_fails", [False, True])
+def test_cpu_probe_failure_still_attempts_pair(cpu_run, monkeypatch, error, pair_fails):
+    simulated_run, set_cpu = cpu_run
+    repo, history, output, calls = simulated_run
+    set_cpu(CPU_AMD)
+    previous = gate.command
+
+    def command(args, **kwargs):
+        if args[0] == "lscpu":
+            raise error
+        return previous(args, **kwargs)
+
+    monkeypatch.setattr(gate, "command", command)
+    if pair_fails:
+
+        def fail(*args):
+            raise gate.Invalid("pair failed")
+
+        monkeypatch.setattr(gate, "measure", fail)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == int(pair_fails)
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+    assert ("prepare", BASE) in calls
+
+
+@pytest.mark.parametrize("missing_side", [BASE, HEAD])
+@pytest.mark.parametrize("settings_match", [False, True])
+def test_pair_needs_matching_setup_but_not_historical_cpu_identity(
+    simulated_run, monkeypatch, missing_side, settings_match
+):
+    repo, history, output, calls = simulated_run
+
+    def profile(subject, harness):
+        current = copy.deepcopy(PROFILE)
+        if subject["sha"] == missing_side:
+            current["cpu"] = None
+        if not settings_match and subject["sha"] == BASE:
+            current["settings"]["threads"] = "2"
+        return current
+
+    monkeypatch.setattr(gate, "profile_for", profile)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == int(not settings_match)
+    report = gate.read_json(output / "comparison.json")
+    assert report["mode"] == "paired"
+    assert report["outcome"] == ("passed" if settings_match else "failed")
+    assert ("prepare", BASE) in calls
+
+
+@pytest.mark.parametrize("name", ["AMD", "AMD unknown", "AMD EPYC ７７６３"])
+def test_cpu_model_needs_a_usable_model_identifier(cpu_run, name):
+    simulated_run, set_cpu = cpu_run
+    repo, history, output, _ = simulated_run
+    set_cpu({**CPU_AMD, "Model name:": name})
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+
+
+@pytest.mark.parametrize(
+    "field", ["image", "image_version", "runner_os", "runner_arch", "os", "python"]
+)
+@pytest.mark.parametrize("value", ["unknown", "N/A", "\ud800", "\n"])
+def test_placeholder_environment_uses_pair(simulated_run, monkeypatch, field, value):
+    repo, history, output, _ = simulated_run
+    profile = copy.deepcopy(PROFILE)
+    profile[field] = value
+    document = saved_reference()
+    document["profile"] = profile
+    install_history(history, archived(document)[0])
+    monkeypatch.setattr(gate, "profile_for", lambda *args: profile)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+
+
+@pytest.mark.parametrize("field,value", [("runner_os", "Windows"), ("runner_arch", "ARM64")])
+def test_unsupported_history_platform_uses_pair(simulated_run, monkeypatch, field, value):
+    repo, history, output, _ = simulated_run
+    profile = {**PROFILE, field: value}
+    document = {**saved_reference(), "profile": profile}
+    install_history(history, archived(document)[0])
+    monkeypatch.setattr(gate, "profile_for", lambda *args: profile)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+
+
+@pytest.mark.parametrize(
+    "cpu", CPU_BAD + [{"Architecture:": "x86_64"}, {**CPU_AMD, "unexpected": "value"}]
+)
+def test_unusable_cpu_map_cannot_authorize_history(cpu):
+    profile = {**PROFILE, "cpu": cpu}
+    raw, metadata = archived({**saved_reference(), "profile": profile})
+    with pytest.raises(gate.Invalid):
+        gate.reference(raw, metadata, BASE, profile)
+
+
+@pytest.mark.parametrize(
+    "names", [[], ["other.json"], ["reference.json", "other.json"], ["reference.json"] * 2]
+)
+def test_archive_entry_inventory_uses_pair(simulated_run, names):
+    repo, history, output, calls = simulated_run
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as zipped:
+        for name in names:
+            zipped.writestr(name, json.dumps(saved_reference()))
+    install_history(history, stream.getvalue())
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+    assert ("prepare", BASE) in calls
+
+
+@pytest.mark.parametrize("value", BAD + ["\ud800", 0.5])
+def test_artifact_receipt_root_is_an_object(value):
+    raw, _ = archived(saved_reference())
+    with pytest.raises(gate.Invalid):
+        gate.reference(raw, value, BASE, PROFILE)
+
+
+@pytest.mark.parametrize("value", BAD + [[run_data()] * 3, [run_data()] * 5])
+def test_aggregate_requires_exact_invocations(value):
+    with pytest.raises(gate.Invalid):
+        gate.aggregate(value)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "listing",
+        "artifacts",
+        "artifact",
+        "workflow_run",
+        "producer",
+        "run_id",
+        "artifact_id",
+        "expired",
+        "name",
+        "details",
+    ],
+)
+@pytest.mark.parametrize("value", BAD + ["\ud800", 0.5])
+def test_invalid_artifact_discovery_never_downloads(tmp_path, monkeypatch, kind, value):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    artifact = {
+        "id": 1,
+        "name": "benchmark-baseline",
+        "expired": False,
+        "workflow_run": {"id": 2, "head_sha": BASE},
+    }
+    listing = {"artifacts": [artifact]}
+    details = {
+        "head_sha": BASE,
+        "event": "schedule",
+        "conclusion": "success",
+        "path": ".github/workflows/benchmarks.yml",
+    }
+    if kind == "listing":
+        listing = value
+    elif kind == "artifacts":
+        listing["artifacts"] = value
+    elif kind == "artifact":
+        listing["artifacts"] = [value]
+    elif kind == "workflow_run":
+        artifact["workflow_run"] = value
+    elif kind == "run_id":
+        artifact["workflow_run"]["id"] = value
+    elif kind == "producer":
+        artifact["workflow_run"]["head_sha"] = value
+    elif kind == "artifact_id":
+        artifact["id"] = value
+    elif kind == "details":
+        details = value
+    else:
+        artifact[kind] = value
+    # False is the one accepted expired value; integer IDs are allowed by the
+    # API discovery contract (the API decides whether each ID exists).
+    if (kind == "expired" and value is False) or (
+        kind in ("run_id", "artifact_id") and type(value) is int
+    ):
+        return
+    responses = [json.dumps(listing).encode(), json.dumps(details).encode()]
+
+    def api(args, **kwargs):
+        assert not args[-1].endswith("/zip")
+        return responses.pop(0)
+
+    monkeypatch.setattr(gate, "command", api)
+    gate.fetch_history(tmp_path, tmp_path / "history", BASE)
+    assert "reason" in gate.read_json(tmp_path / "history/receipt.json")
+    assert not (tmp_path / "history/reference.zip").exists()
 
 
 @pytest.mark.parametrize("field", ["sha", "version", "status", "profile", "runs"])
@@ -155,7 +694,8 @@ def test_malformed_measurement_fields(value, field):
         "surrogate",
     ],
 )
-def test_incomplete_or_inconsistent_measurements(change):
+@pytest.mark.parametrize("absolute", [False, True])
+def test_incomplete_or_inconsistent_measurements(change, absolute):
     doc = run_data()
     row = doc["benchmarks"][0]
     if change == "missing-case":
@@ -173,7 +713,7 @@ def test_incomplete_or_inconsistent_measurements(change):
     else:
         row["stats"]["mean"] *= 2
     with pytest.raises(gate.Invalid):
-        gate.measurements(doc)
+        gate.measurements(doc, absolute=absolute)
 
 
 @pytest.mark.parametrize(
@@ -613,6 +1153,60 @@ def test_finite_extreme_samples_and_nonfinite_ratio():
         gate.compare([run_data(1e-320)] * 4, [run_data()] * 4)
 
 
+@pytest.mark.parametrize("value", [0, -0.0, -1, True, False, float("inf"), float("nan"), 10**400])
+def test_measurements_reject_consistently_invalid_mean_and_samples(value):
+    with pytest.raises(gate.Invalid):
+        gate.measurements(run_data(value))
+
+
+@pytest.mark.parametrize("value", ["ubuntu\n26", "ubuntu\t26", " "])
+def test_profile_text_is_printable_and_nonblank(simulated_run, monkeypatch, value):
+    repo, history, output, _ = simulated_run
+    profile = {**PROFILE, "image": value}
+    install_history(history, archived({**saved_reference(), "profile": profile})[0])
+    monkeypatch.setattr(gate, "profile_for", lambda *args: profile)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        None,
+        [],
+        "text",
+        {"field": []},
+        {"field": None},
+        {"data": "missing"},
+        {"field": "CPU(s):", "data": "4"},
+    ],
+)
+def test_unreadable_cpu_row_after_complete_identity_uses_pair(cpu_run, extra):
+    simulated_run, set_cpu = cpu_run
+    repo, history, output, _ = simulated_run
+    rows = [{"field": key, "data": value} for key, value in CPU_AMD.items()]
+    set_cpu({}, raw=json.dumps({"lscpu": [*rows, extra]}).encode())
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+
+
+@pytest.mark.parametrize("sha", ["a" * 39, "a" * 41, "A" * 40, "g" * 40, "０" * 40])
+def test_reference_requires_valid_base_even_when_all_sha_fields_agree(sha):
+    raw, metadata = archived({**saved_reference(), "sha": sha})
+    metadata["head_sha"] = sha
+    with pytest.raises(gate.Invalid):
+        gate.reference(raw, metadata, sha, PROFILE)
+
+
+def test_prepare_refuses_symbolic_subject_before_any_command(tmp_path, monkeypatch):
+    def command(*args, **kwargs):
+        pytest.fail("invalid subject reached execution")
+
+    monkeypatch.setattr(gate, "command", command)
+    with pytest.raises(gate.Invalid, match="subject SHA"):
+        gate.prepare(tmp_path, "main", tmp_path / "base", tmp_path, tmp_path, tmp_path)
+
+
 @pytest.mark.parametrize("document", BAD)
 def test_reference_document_root_must_be_object(document):
     raw, metadata = archived(document)
@@ -673,6 +1267,24 @@ def test_unavailable_temporary_storage_is_explicit_failure(simulated_run, monkey
     monkeypatch.setattr(gate.tempfile, "TemporaryDirectory", denied)
     assert gate.run_comparison(repo, BASE, HEAD, history, output) == 1
     assert "temporary directory denied" in gate.read_json(output / "comparison.json")["error"]
+
+
+@pytest.mark.parametrize("operation", ["copy", "write"])
+def test_setup_io_failure_is_explicit(simulated_run, monkeypatch, operation):
+    repo, history, output, calls = simulated_run
+
+    def denied(*args, **kwargs):
+        raise OSError("setup storage unavailable")
+
+    if operation == "copy":
+        monkeypatch.setattr(gate.shutil, "copyfile", denied)
+    else:
+        monkeypatch.setattr(Path, "write_bytes", denied)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 1
+    report = gate.read_json(output / "comparison.json")
+    assert report["error"] == "setup storage unavailable"
+    assert report["outcome"] == "failed"
+    assert calls == []
 
 
 def test_prepare_checks_exact_checkout_and_dependency_failures(tmp_path, monkeypatch):

@@ -143,6 +143,79 @@ def compare(base: object, candidate: object) -> dict:
     return {"ratios": ratios, "regressions": [case for case in CASES if ratios[case] > 1.05]}
 
 
+CPU_TOPOLOGY = ("CPU(s):", "Thread(s) per core:", "Core(s) per socket:", "Socket(s):")
+CPU_NUMBERS = ("CPU family:", "Model:", "Stepping:")
+CPU_REQUIRED = ("Architecture:", "Vendor ID:", "Model name:", *CPU_NUMBERS, *CPU_TOPOLOGY)
+CPU_OPTIONAL = ("Hypervisor vendor:", "Virtualization type:", "Flags:", "L3 cache:")
+
+
+def usable_text(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isprintable()
+        and bool(value.strip())
+        and value.strip().lower() not in ("unknown", "n/a", "none", "null", "not available", "-")
+    )
+
+
+def usable_cpu(cpu: object) -> bool:
+    """History supports the current Linux X64 job's Intel and AMD lscpu forms.
+
+    Identity and core topology are mandatory. Hypervisor, flags and cache
+    fields vary across lscpu/host versions; when present they must be usable
+    and still participate in exact profile equality. Other architectures use
+    same-host measurements until their identity format is explicitly supported.
+    """
+    if not isinstance(cpu, dict) or not set(CPU_REQUIRED) <= cpu.keys():
+        return False
+    if not cpu.keys() <= set(CPU_REQUIRED + CPU_OPTIONAL):
+        return False
+    if not all(usable_text(value) for value in cpu.values()):
+        return False
+    if cpu["Architecture:"] != "x86_64":
+        return False
+    vendor = {"GenuineIntel": "Intel", "AuthenticAMD": "AMD"}.get(cpu["Vendor ID:"])
+    if (
+        vendor is None
+        or not cpu["Model name:"].startswith(vendor)
+        or not any(c in "0123456789" for c in cpu["Model name:"])
+    ):
+        return False
+    try:
+        for key in CPU_NUMBERS + CPU_TOPOLOGY:
+            value = cpu[key]
+            if not value.isdecimal() or int(value) < (1 if key in CPU_TOPOLOGY else 0):
+                return False
+        return int(cpu["CPU(s):"]) == (
+            int(cpu["Thread(s) per core:"])
+            * int(cpu["Core(s) per socket:"])
+            * int(cpu["Socket(s):"])
+        )
+    except ValueError:
+        return False
+
+
+def cpu_for(harness: Path) -> dict | None:
+    """Unavailable or malformed host identity disables history, not pairing."""
+    try:
+        data = decode(command(["lscpu", "--json"], cwd=harness))
+        if not isinstance(data, dict) or not isinstance(data.get("lscpu"), list):
+            return None
+        cpu = {}
+        for row in data["lscpu"]:
+            if not isinstance(row, dict) or not isinstance(row.get("field"), str):
+                return None
+            key = row["field"]
+            if key in CPU_REQUIRED + CPU_OPTIONAL:
+                if key in cpu:
+                    return None
+                cpu[key] = row.get("data")
+        return cpu if usable_cpu(cpu) else None
+    except (Invalid, OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def reference(archive: bytes, metadata: object, base: str, profile: dict) -> dict:
     if not isinstance(metadata, dict) or metadata.get("digest") != "sha256:" + digest(archive):
         raise Invalid("artifact digest missing or does not match downloaded bytes")
@@ -152,8 +225,17 @@ def reference(archive: bytes, metadata: object, base: str, profile: dict) -> dic
         with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
             if zipped.namelist() != ["reference.json"]:
                 raise Invalid("artifact must contain only reference.json")
-            document = decode(zipped.read("reference.json"))
-    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
+            with zipped.open("reference.json") as member:
+                data = member.read()
+                # ZipExtFile validates CRC but can accept a stream with its end
+                # marker missing. The stdlib exposes no public completion check;
+                # fail closed if its decompressor cannot prove end-of-stream.
+                if member._decompressor is not None and not member._decompressor.eof:
+                    raise Invalid("compressed reference stream is incomplete")
+            document = decode(data)
+    except Exception as exc:
+        # Codec errors differ (zlib, bz2, lzma, unsupported/encrypted entries).
+        # Keep this boundary around archive decoding only: none may skip pairing.
         raise Invalid(f"invalid reference archive: {type(exc).__name__}") from exc
     if not isinstance(document, dict) or document.get("sha") != base or not full_sha(base):
         raise Invalid("reference is not the exact immutable base")
@@ -161,10 +243,12 @@ def reference(archive: bytes, metadata: object, base: str, profile: dict) -> dic
         raise Invalid("reference protocol or status is invalid")
     # A missing/unknown host profile cannot become eligible by matching itself.
     if not all(
-        isinstance(profile.get(key), str) and profile[key].strip()
+        usable_text(profile.get(key))
         for key in ("image", "image_version", "runner_os", "runner_arch", "os", "python")
-    ) or not profile.get("cpu"):
+    ) or not usable_cpu(profile.get("cpu")):
         raise Invalid("governed runner profile unavailable")
+    if (profile["runner_os"], profile["runner_arch"]) != ("Linux", "X64"):
+        raise Invalid("unsupported historical runner platform")
     if json.dumps(document.get("profile"), sort_keys=True) != json.dumps(profile, sort_keys=True):
         raise Invalid("runner, environment, dependencies or harness profile differs")
     aggregate(document.get("runs"))
@@ -322,29 +406,7 @@ def prepare(
 
 
 def profile_for(subject: dict, harness: Path) -> dict:
-    cpu = command(["lscpu", "--json"], cwd=harness)
-    fields = decode(cpu)["lscpu"]
-    cpu = {
-        row["field"]: row["data"]
-        for row in fields
-        if row["field"]
-        in (
-            "Architecture:",
-            "CPU(s):",
-            "Model name:",
-            "Vendor ID:",
-            "CPU family:",
-            "Model:",
-            "Stepping:",
-            "Thread(s) per core:",
-            "Core(s) per socket:",
-            "Socket(s):",
-            "Hypervisor vendor:",
-            "Virtualization type:",
-            "Flags:",
-            "L3 cache:",
-        )
-    }
+    cpu = cpu_for(harness)
     deps = sorted(
         (row["name"].lower(), row["version"])
         for row in subject["dependencies"]
@@ -449,7 +511,12 @@ def run_comparison(repo: Path, base: str, head: str, history: Path, output: Path
                 report["base_profile"] = base_profile
                 report["base_dependencies"] = subjects["base"]["dependencies"]
                 report["base_source_harness"] = subjects["base"]["source_harness"]
-                if base_profile != profile:
+                # Both subjects run here. Missing historical CPU identity must
+                # not prevent a pair whose setup and measurement settings match.
+                paired_profile = dict(base_profile)
+                if profile["cpu"] is None or base_profile["cpu"] is None:
+                    paired_profile["cpu"] = profile["cpu"]
+                if paired_profile != profile:
                     raise Invalid("paired subjects have different resolved environments")
             else:
                 report["mode"] = "reference-generation"
