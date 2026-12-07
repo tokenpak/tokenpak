@@ -214,10 +214,15 @@ jobs:
             --ledger decisions/ledger/license.md \
             --annotation error
 
+      # This step records the exit status of the trust conformance run as an
+      # output and keeps running the secret scan as before. The last step of
+      # the job fails it when the run failed.
       - name: Trust conformance
+        id: trust_conformance
         run: |
           python3 -m scripts.release_gate.trust_conformance \
             --scope public --mode enforcing --json | tee trust-conformance.json
+          echo "status=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Install gitleaks
         env:
@@ -251,6 +256,16 @@ jobs:
             gitleaks-report.sarif
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Fail on enforcing trust conformance errors
+        if: ${{ !cancelled() }}
+        env:
+          TRUST_STATUS: ${{ steps.trust_conformance.outputs.status }}
+        run: |
+          if [ "${TRUST_STATUS:-0}" != 0 ]; then
+            echo "::error::Trust conformance: the enforcing run failed with exit $TRUST_STATUS"
+            exit 1
+          fi
 
   python_proxy:
     name: Python and proxy affected partitions
