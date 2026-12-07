@@ -733,6 +733,23 @@ def test_json_reader_rejects_unreadable_documents(tmp_path, raw):
         gate.read_json(path)
 
 
+@pytest.mark.parametrize("failure", [FileNotFoundError, PermissionError, IsADirectoryError])
+def test_read_json_io_normalizes_errors(tmp_path, monkeypatch, failure):
+    path = tmp_path / "reference.json"
+    calls = []
+    error = failure("read failed")
+
+    def denied(path):
+        calls.append(path)
+        raise error
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    with pytest.raises(gate.Invalid, match="cannot read reference.json") as caught:
+        gate.read_json(path)
+    assert calls == [path]
+    assert caught.value.__cause__ is error
+
+
 @pytest.mark.parametrize(
     "ratio,regression", [(1, False), (1.04, False), (1.05, False), (1.06, True)]
 )
@@ -884,6 +901,42 @@ def test_missing_pr_base_is_not_reference_generation(simulated_run, monkeypatch)
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
     assert gate.run_comparison(repo, "", HEAD, history, output) == 1
     assert calls == []
+
+
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
+def test_supported_reference_generation(simulated_run, monkeypatch, event):
+    repo, history, output, calls = simulated_run
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    assert gate.run_comparison(repo, "", HEAD, history, output) == 0
+    report = gate.read_json(output / "comparison.json")
+    assert report["mode"] == "reference-generation"
+    assert report["outcome"] == "passed"
+    assert ("prepare", HEAD) in calls
+    assert ("prepare", BASE) not in calls
+    measured = [call for call in calls if call[0] == "measure"]
+    assert len(measured) == 5
+    assert all(call[1] == HEAD for call in measured)
+    assert "warmup" in measured[0][2]
+    saved = gate.read_json(output / "reference.json")
+    assert saved["sha"] == HEAD
+    assert len(saved["runs"]) == 4
+
+
+def test_supported_pull_request_pair(simulated_run, monkeypatch):
+    repo, history, output, calls = simulated_run
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    report = gate.read_json(output / "comparison.json")
+    assert report["mode"] == "paired"
+    assert report["outcome"] == "passed"
+    assert ("prepare", BASE) in calls and ("prepare", HEAD) in calls
+    measured = [call for call in calls if call[0] == "measure"]
+    assert len(measured) == 10
+    assert {call[1] for call in measured[:2]} == {BASE, HEAD}
+    assert all("warmup" in call[2] for call in measured[:2])
+    assert [call[1] for call in measured[2:]] == [
+        BASE if name == "base" else HEAD for name in gate.ORDER
+    ]
 
 
 def test_report_write_failure_is_not_success(simulated_run):
