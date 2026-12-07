@@ -10,9 +10,29 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Public token-counting and cache helpers are available from `tokenpak.core.tokens`; existing telemetry paths share the same callables and cache. ([#513](https://github.com/tokenpak/tokenpak/pull/513), [#533](https://github.com/tokenpak/tokenpak/pull/533))
+
 - A weekly CI warning flags seed pricing data before the PR freshness limit. ([#581](https://github.com/tokenpak/tokenpak/pull/581))
 
 ### Fixed
+
+- The development dependency minimum supports the combined coverage gate's precision option and consistent report totals. ([#636](https://github.com/tokenpak/tokenpak/pull/636))
+
+- Doctor displays undecodable legacy filenames and paths in default, verbose and JSON output without crashing. ([#644](https://github.com/tokenpak/tokenpak/pull/644))
+
+- Spend Guard receipts, audit and pending records and block responses write strict JSON, marking nonfinite receipt scalars unavailable and rendering nonfinite composite members as null. ([#655](https://github.com/tokenpak/tokenpak/pull/655))
+
+- The journal entry endpoint returns HTTP 400 for text or metadata that the journal read endpoint cannot return, instead of storing an entry that makes the session unreadable. ([#655](https://github.com/tokenpak/tokenpak/pull/655))
+
+- Hosted benchmark and enforcing trust-conformance jobs now fail when their logged checks fail. ([#663](https://github.com/tokenpak/tokenpak/pull/663))
+
+- the Codex launcher routes through a local proxy that reports degraded health instead of bypassing it. ([#668](https://github.com/tokenpak/tokenpak/pull/668))
+
+- The vault ingest API answers a 422 error, and writes no entry of the request, when an entry holds text that cannot be encoded as UTF-8 or a number that is not finite. ([#669](https://github.com/tokenpak/tokenpak/pull/669))
+
+- The home, config, version, validate, preview and compress commands print a path that UTF-8 cannot encode with a backslash escape, in place of stopping with an encoding error. ([#671](https://github.com/tokenpak/tokenpak/pull/671))
+
+- The test command omits malformed routed providers from its pickers. ([#681](https://github.com/tokenpak/tokenpak/pull/681))
 
 - Soft uninstall preserves Claude Code gateway edits across install, integrate, and setup. ([#489](https://github.com/tokenpak/tokenpak/pull/489))
 
@@ -169,6 +189,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 - Dependabot groups weekly minor and patch updates and eligible security updates per configuration block, with a five-day version-update cooldown. ([#567](https://github.com/tokenpak/tokenpak/pull/567))
 
 ### Known issues
+
+- The journal POST validation prevents new malformed entries through that endpoint; it does not repair existing malformed journal records or validate every other writer. A malformed stored record can still make the journal read endpoint return HTTP 500 for its whole session. ([#655](https://github.com/tokenpak/tokenpak/pull/655))
 
 - Back up both homes independently before running `tokenpak home migrate --apply`.
   Run applies one at a time and avoid starting two in the same UTC second, because
