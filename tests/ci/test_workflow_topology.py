@@ -757,7 +757,15 @@ def test_rehearsal_accepts_action_sha_updates(
         for step in job.get("steps", []):
             if "uses" in step:
                 step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
-    _assert_rehearsal_build_topology(rehearsal, release)
+    # Preserve action updates independently of the newly added rehearsal gates,
+    # so this preservation probe also runs against the pre-repair main workflow.
+    _assert_release_build_checks(release)
+    for name, expected in REHEARSAL_PREREQUISITES.items():
+        _assert_pinned_job(rehearsal["jobs"][name], expected)
+    steps = rehearsal["jobs"]["build-artifacts"]["steps"]
+    _assert_action(steps[0], "actions/checkout")
+    _assert_action(steps[1], "actions/setup-python")
+    _assert_action(steps[-1], "actions/upload-artifact")
 
 
 def _contract_fields(value: object, path: tuple = ()) -> list[tuple]:
