@@ -354,3 +354,136 @@ def test_index_undecodable_names(tmp_path, workers, folder_name):
     assert "Traceback" not in status.stdout + status.stderr
     assert "UnicodeEncodeError" not in status.stdout + status.stderr
     assert str(db).encode("utf-8", "backslashreplace").decode("utf-8") in status.stdout
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("path_kind", ["unicode", "posix_bytes", "lone_surrogate"])
+def test_watcher_blocking_display_strict_utf8(tmp_path, path_kind):
+    if path_kind == "posix_bytes":
+        if os.name != "posix":
+            pytest.skip("Requires POSIX undecodable byte names")
+        name = os.fsdecode(b"in\xff")
+        expected = r"in\udcff"
+    elif path_kind == "lone_surrogate":
+        name = "a\ud800"
+        expected = r"a\ud800"
+    else:
+        name = expected = "café"
+    folder = tmp_path / name
+    if path_kind != "lone_surrogate":
+        try:
+            folder.mkdir()
+        except (OSError, UnicodeError) as exc:
+            if path_kind != "posix_bytes":
+                raise
+            pytest.skip(f"Filesystem refuses undecodable byte names: {exc!r}")
+    script = f"""
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import patch
+from tokenpak.vault.watcher import VaultWatcher, WatcherConfig
+path = {str(folder)!a}
+config = WatcherConfig(watch_paths=[path], use_gitignore=False, use_tokenpakignore=False)
+# POSIX cannot resolve a high surrogate through filesystem calls.
+normalization = (patch.object(Path, "resolve", lambda self: self)
+                 if {path_kind!r} == "lone_surrogate" else nullcontext())
+with normalization:
+    watcher = VaultWatcher(config)
+    watcher._running = False
+    watcher._run_blocking()
+assert watcher.config.watch_paths == [path]
+"""
+    result = _run_watch_display(tmp_path, script)
+    assert f"{expected}\n" in result.stdout
+
+
+def _run_watch_display(tmp_path, script):
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("TOKENPAK_")}
+    env.update(HOME=str(home), USERPROFILE=str(home), PYTHONIOENCODING="utf-8:strict")
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "Traceback" not in output
+    assert "UnicodeEncodeError" not in output
+    assert "Watching 1 path(s) — press Ctrl+C to stop" in result.stdout
+    assert "  → " in result.stdout
+    return result
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("entrypoint", ["blocking_start", "index_watch"])
+@pytest.mark.parametrize("path_kind", ["unicode", "posix_bytes"])
+def test_watch_callers_display_strict_utf8(tmp_path, entrypoint, path_kind):
+    if path_kind == "posix_bytes":
+        if os.name != "posix":
+            pytest.skip("Requires POSIX undecodable byte names")
+        name = os.fsdecode(b"in\xff")
+        expected = r"in\udcff"
+    else:
+        name = expected = "café"
+    folder = tmp_path / name
+    try:
+        folder.mkdir()
+    except (OSError, UnicodeError) as exc:
+        if path_kind != "posix_bytes":
+            raise
+        pytest.skip(f"Filesystem refuses undecodable byte names: {exc!r}")
+    (folder / "note.txt").write_text("A note about indexing files.\n", encoding="utf-8")
+    script = f"""
+import sys
+from pathlib import Path
+from types import ModuleType
+from unittest.mock import Mock, patch
+from tokenpak.vault.watcher import VaultWatcher, WatcherConfig
+
+path = {str(folder)!a}
+observer = Mock()
+events = ModuleType("watchdog.events")
+events.FileSystemEvent = object
+events.FileSystemEventHandler = object
+observers = ModuleType("watchdog.observers")
+observers.Observer = lambda: observer
+observer_api = ModuleType("watchdog.observers.api")
+observer_api.BaseObserver = object
+
+def stopped_thread(*, target, **kwargs):
+    target.__self__._running = False
+    return Mock()
+
+with patch.dict(sys.modules, {{
+    "watchdog": ModuleType("watchdog"),
+    "watchdog.events": events,
+    "watchdog.observers": observers,
+    "watchdog.observers.api": observer_api,
+}}), patch("tokenpak.vault.watcher.threading.Thread", stopped_thread):
+    if {entrypoint!r} == "blocking_start":
+        watcher = VaultWatcher(WatcherConfig(watch_paths=[path]))
+        try:
+            watcher.start(blocking=True)
+            assert watcher.config.watch_paths == [path]
+        finally:
+            watcher.stop()
+    else:
+        from tokenpak._cli_core import main
+        sys.argv = ["tokenpak", "--db", {str(tmp_path / "registry.db")!a},
+                    "index", path, "--watch", "--workers", "1"]
+        main()
+observer.schedule.assert_called_once()
+assert observer.schedule.call_args.args[1] == str(Path(path).resolve())
+assert observer.schedule.call_args.kwargs == {{"recursive": True}}
+"""
+    result = _run_watch_display(tmp_path, script)
+    assert f"{expected}\n" in result.stdout
+    if entrypoint == "index_watch":
+        with BlockRegistry(str(tmp_path / "registry.db")) as registry:
+            assert [block.path for block in registry.list_blocks()] == [str(folder / "note.txt")]
