@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -203,6 +204,44 @@ def test_lockfile_requires_frozen_root_tests_on_every_supported_python() -> None
 
 AUDIT_COMMAND = "npm audit --include=dev --audit-level=high"
 AUDIT_DIRECTORIES = ("sdk", "packages/tokenpak-js")
+# sdk/dist is committed (sdk/package.json "main": "dist/index.js"); packages/tokenpak-js
+# commits no build output, so only the sdk matrix entry rebuilds and compares.
+COMMITTED_BUILD_CONDITION = "${{ matrix.package-directory == 'sdk' }}"
+CLEAN_STEP_NAME = "Remove committed build before rebuilding"
+# The workflow removes dist itself instead of running the package's clean script
+# (`rm -rf dist/`), so a script change cannot keep stale files, and without a
+# trailing slash rm removes a committed dist symlink instead of emptying its target.
+CLEAN_RUN = "rm -rf dist"
+BUILD_CHECK_NAME = "Verify committed build matches a fresh build"
+BUILD_CHECK_MESSAGE = (
+    "::error::sdk/dist does not match a fresh build of sdk/src; "
+    "run `npm run build` in `sdk/` and commit `sdk/dist`."
+)
+CHANGES_HEADER = "Files that differ from a fresh build:"
+NOT_FILES_HEADER = "Committed entries in sdk/dist that are not plain files (mode 100644):"
+EMPTY_DIST = "(sdk/dist has no committed files)"
+BUILD_CHECK_RUN = r"""# The whole repository, so build output that tsconfig sends outside dist
+# is compared too; only the installed dependencies are left out.
+changes="$(git status --porcelain --ignored --untracked-files=all -- ':(top)' ':(top,exclude)sdk/node_modules')"
+entries="$(git ls-files --stage --full-name -- dist)"
+# git status does not look inside a gitlink, so dist must hold plain files.
+not_files="$(printf '%s\n' "$entries" | awk '$1 != "100644"')"
+if [ -z "$entries" ]; then
+  not_files="(sdk/dist has no committed files)"
+fi
+if [ -n "$changes" ]; then
+  echo "Files that differ from a fresh build:"
+  printf '%s\n' "$changes"
+fi
+if [ -n "$not_files" ]; then
+  echo "Committed entries in sdk/dist that are not plain files (mode 100644):"
+  printf '%s\n' "$not_files"
+fi
+if [ -n "$changes$not_files" ]; then
+  echo "::error::sdk/dist does not match a fresh build of sdk/src; run \`npm run build\` in \`sdk/\` and commit \`sdk/dist\`."
+  exit 1
+fi
+"""
 
 
 def _assert_pr_audit_topology(workflow: dict) -> None:
@@ -267,7 +306,17 @@ def _assert_pr_audit_topology(workflow: dict) -> None:
                 "run": "test -f package.json && test -f package-lock.json",
             },
             {"name": "Frozen dependency install", "run": "npm ci"},
+            {
+                "name": CLEAN_STEP_NAME,
+                "if": COMMITTED_BUILD_CONDITION,
+                "run": CLEAN_RUN,
+            },
             {"name": "Build and typecheck", "run": "npm run build"},
+            {
+                "name": BUILD_CHECK_NAME,
+                "if": COMMITTED_BUILD_CONDITION,
+                "run": BUILD_CHECK_RUN,
+            },
             {"name": "Run SDK tests", "run": "npm test -- --runInBand"},
             {"name": "Audit production and development dependencies", "run": AUDIT_COMMAND},
         ],
@@ -415,23 +464,448 @@ def test_javascript_audit_checkout(tmp_path: Path, pull_request: bool) -> None:
 )
 def test_pr_audit_rejects_context_overrides(level: str, key: str, value: object) -> None:
     workflow = _workflow()
-    job = workflow["jobs"]["javascript_sdk"]
-    steps = job["steps"]
-    context = {
-        "workflow": workflow,
-        "job": job,
-        "job-defaults": job["defaults"]["run"],
-        "matrix": job["strategy"]["matrix"],
-        "audit": steps[-1],
-        "checkout-inputs": steps[0]["with"],
-        "setup-inputs": steps[1]["with"],
-        "install": steps[3],
-        "build": steps[4],
-    }
-    context[level][key] = value
+    _override_target(workflow, level)[key] = value
 
     with pytest.raises(AssertionError, match="audit .*context changed"):
         _assert_pr_audit_topology(workflow)
+
+
+def _override_target(workflow: dict, level: str) -> dict:
+    job = workflow["jobs"]["javascript_sdk"]
+    steps = job["steps"]
+    targets = {
+        "workflow": lambda: workflow,
+        "job": lambda: job,
+        "job-defaults": lambda: job["defaults"]["run"],
+        "matrix": lambda: job["strategy"]["matrix"],
+        "sdk-entry": lambda: job["strategy"]["matrix"]["include"][0],
+        "audit": lambda: steps[-1],
+        "checkout-inputs": lambda: steps[0]["with"],
+        "setup-inputs": lambda: steps[1]["with"],
+        "install": lambda: steps[_step_index(steps, "Frozen dependency install")],
+        "clean": lambda: steps[_step_index(steps, CLEAN_STEP_NAME)],
+        "build": lambda: steps[_step_index(steps, "Build and typecheck")],
+        "check": lambda: steps[_step_index(steps, BUILD_CHECK_NAME)],
+    }
+    return targets[level]()
+
+
+# Each case is one way to keep a stale sdk/dist from failing the job.
+@pytest.mark.parametrize(
+    ("level", "key", "value"),
+    [
+        pytest.param("sdk-entry", "package-directory", "./sdk", id="sdk-directory"),
+        pytest.param("clean", "if", "false", id="clean-condition"),
+        pytest.param(
+            "clean",
+            "if",
+            "${{ matrix.package-directory == 'packages/tokenpak-js' }}",
+            id="clean-other-package",
+        ),
+        pytest.param("clean", "continue-on-error", "true", id="clean-mask"),
+        pytest.param("clean", "working-directory", "packages/tokenpak-js", id="clean-directory"),
+        pytest.param("clean", "shell", "true {0}", id="clean-shell"),
+        pytest.param("clean", "env", {"PATH": "/nonexistent"}, id="clean-env"),
+        pytest.param("clean", "run", "true", id="clean-skipped"),
+        pytest.param("clean", "run", "npm run clean", id="clean-package-script"),
+        pytest.param("clean", "run", "rm -rf dist/", id="clean-follows-symlink"),
+        pytest.param("build", "if", "false", id="build-condition"),
+        pytest.param("build", "continue-on-error", "true", id="build-mask"),
+        pytest.param("build", "working-directory", "packages/tokenpak-js", id="build-directory"),
+        pytest.param("build", "shell", "true {0}", id="build-shell"),
+        pytest.param("build", "env", {"NODE_OPTIONS": "--require ./restore.js"}, id="build-env"),
+        pytest.param("build", "run", "npm run build; git checkout -- dist", id="build-restore"),
+        pytest.param("check", "if", "false", id="check-condition"),
+        pytest.param(
+            "check", "if", "${{ matrix.package-name == 'tokenpak-js' }}", id="check-other-package"
+        ),
+        pytest.param("check", "continue-on-error", "true", id="check-mask"),
+        pytest.param("check", "env", {"GIT_DIR": "/tmp/empty"}, id="check-git-dir"),
+        pytest.param("check", "shell", "bash {0}", id="check-shell-without-errexit"),
+        pytest.param("check", "working-directory", "packages/tokenpak-js", id="check-directory"),
+        pytest.param(
+            "check", "run", BUILD_CHECK_RUN.replace("exit 1", "exit 0"), id="check-exit-zero"
+        ),
+        pytest.param(
+            "check",
+            "run",
+            BUILD_CHECK_RUN.replace("node_modules')\"", "node_modules' || true)\""),
+            id="check-status-or-true",
+        ),
+        pytest.param(
+            "check",
+            "run",
+            BUILD_CHECK_RUN.replace('-name -- dist)"', '-name -- dist || true)"'),
+            id="check-ls-files-or-true",
+        ),
+        pytest.param(
+            "check",
+            "run",
+            BUILD_CHECK_RUN.replace('[ -n "$changes$not_files" ]', '[ -n "$changes" ]'),
+            id="check-ignores-entries",
+        ),
+        pytest.param(
+            "check",
+            "run",
+            BUILD_CHECK_RUN.replace('$1 != "100644"', '$1 != "100644" && $1 != "160000"'),
+            id="check-accepts-gitlinks",
+        ),
+        pytest.param(
+            "check",
+            "run",
+            BUILD_CHECK_RUN.replace('not_files="(sdk/dist has no committed files)"', ":"),
+            id="check-accepts-empty-dist",
+        ),
+        pytest.param(
+            "check", "run", BUILD_CHECK_RUN.replace("--ignored ", ""), id="check-without-ignored"
+        ),
+        pytest.param(
+            "check",
+            "run",
+            BUILD_CHECK_RUN.replace("--untracked-files=all", "--untracked-files=no"),
+            id="check-without-untracked",
+        ),
+        pytest.param(
+            "check",
+            "run",
+            BUILD_CHECK_RUN.replace("':(top)' ':(top,exclude)sdk/node_modules'", "dist"),
+            id="check-dist-only",
+        ),
+        pytest.param(
+            "check",
+            "run",
+            BUILD_CHECK_RUN.replace('[ -n "$changes$not_files" ]', '[ -z "$changes$not_files" ]'),
+            id="check-inverted",
+        ),
+        pytest.param("check", "run", "git diff --exit-code -- dist\n", id="check-diff-only"),
+    ],
+)
+def test_committed_build_steps_reject_overrides(level: str, key: str, value: object) -> None:
+    workflow = _workflow()
+    _override_target(workflow, level)[key] = value
+
+    with pytest.raises(AssertionError, match="audit job context changed"):
+        _assert_pr_audit_topology(workflow)
+
+
+def _step_index(steps: list[dict], name: str) -> int:
+    (index,) = (i for i, step in enumerate(steps) if step.get("name") == name)
+    return index
+
+
+def _drop_step(steps: list[dict], name: str) -> None:
+    del steps[_step_index(steps, name)]
+
+
+def _move_step_after(steps: list[dict], name: str, anchor: str) -> None:
+    step = steps.pop(_step_index(steps, name))
+    steps.insert(_step_index(steps, anchor) + 1, step)
+
+
+def _move_step_before(steps: list[dict], name: str, anchor: str) -> None:
+    step = steps.pop(_step_index(steps, name))
+    steps.insert(_step_index(steps, anchor), step)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda steps: _drop_step(steps, CLEAN_STEP_NAME),
+        lambda steps: _drop_step(steps, BUILD_CHECK_NAME),
+        lambda steps: _move_step_after(steps, CLEAN_STEP_NAME, "Build and typecheck"),
+        lambda steps: _move_step_before(steps, BUILD_CHECK_NAME, "Build and typecheck"),
+        lambda steps: _move_step_after(steps, BUILD_CHECK_NAME, "Run SDK tests"),
+        lambda steps: steps.insert(
+            _step_index(steps, BUILD_CHECK_NAME),
+            {"name": "Commit fresh build", "run": "git add -A dist && git commit -qm build"},
+        ),
+    ],
+    ids=[
+        "drop-clean",
+        "drop-check",
+        "clean-after-build",
+        "check-before-build",
+        "check-after-tests",
+        "commit-before-check",
+    ],
+)
+def test_pr_audit_rejects_moved_or_dropped_build_check(mutate) -> None:
+    workflow = _workflow()
+    mutate(workflow["jobs"]["javascript_sdk"]["steps"])
+    with pytest.raises(AssertionError, match="audit job context changed"):
+        _assert_pr_audit_topology(workflow)
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "commit.gpgSign=false", *args],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+
+
+FRESH_BUILD = {
+    "sdk/dist/client.js": "exports.timeout = 30;\n",
+    "sdk/dist/index.js": 'require("./client");\n',
+}
+SOURCES = {"sdk/src/client.ts": "export const timeout = 30;\n"}
+
+
+def _build_check_repository(root: Path, committed: dict[str, str] = FRESH_BUILD) -> Path:
+    shutil.copyfile(ROOT / ".gitignore", root / ".gitignore")
+    _write_files(root, {**SOURCES, **committed})
+    _git(root, "init", "--initial-branch=main")
+    _git(root, "config", "user.name", "Test")
+    _git(root, "config", "user.email", "test@example.invalid")
+    _git(root, "config", "core.autocrlf", "false")
+    _git(root, "add", "--force", ".gitignore", "sdk", *{name.split("/")[0] for name in committed})
+    _git(root, "commit", "-m", "Committed build")
+    return root / "sdk"
+
+
+def _run_step(package: Path, name: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
+    steps = _workflow()["jobs"]["javascript_sdk"]["steps"]
+    # GitHub runs a step without a shell key as `bash -e {0}`.
+    return subprocess.run(
+        ["bash", "-e", "-c", steps[_step_index(steps, name)]["run"]],
+        cwd=package,
+        check=False,
+        capture_output=True,
+        text=True,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param("none", [], id="none"),
+        pytest.param("source-only", [], id="source-only"),
+        pytest.param("installed-dependencies", [], id="installed-dependencies"),
+        pytest.param("changed", [CHANGES_HEADER, " M sdk/dist/client.js"], id="changed"),
+        pytest.param("removed", [CHANGES_HEADER, " D sdk/dist/client.js"], id="removed"),
+        pytest.param("added", [CHANGES_HEADER, "?? sdk/dist/extra.js"], id="added"),
+        pytest.param(
+            "added-nested", [CHANGES_HEADER, "?? sdk/dist/nested/extra.js.map"], id="added-nested"
+        ),
+        pytest.param("added-ignored", [CHANGES_HEADER, "!! sdk/dist/extra.js"], id="added-ignored"),
+        pytest.param(
+            "changed-in-package", [CHANGES_HEADER, " M sdk/types/client.d.ts"], id="declaration-dir"
+        ),
+        pytest.param(
+            "changed-outside-package",
+            [CHANGES_HEADER, " M types/client.d.ts"],
+            id="out-dir-outside-package",
+        ),
+        pytest.param(
+            "added-outside-package", [CHANGES_HEADER, "?? out/client.js"], id="new-output-folder"
+        ),
+        pytest.param("moved", [NOT_FILES_HEADER, EMPTY_DIST], id="dist-moved-away"),
+        pytest.param(
+            "executable",
+            [NOT_FILES_HEADER, "100755 {client} 0\tsdk/dist/client.js"],
+            id="executable-file",
+        ),
+        pytest.param("gitlink", [NOT_FILES_HEADER, "160000 {head} 0\tsdk/dist"], id="gitlink"),
+    ],
+)
+def test_committed_build_check_names_each_difference(
+    tmp_path: Path, change: str, expected: list[str]
+) -> None:
+    committed = {**FRESH_BUILD, "sdk/types/client.d.ts": "", "types/client.d.ts": ""}
+    package = _build_check_repository(tmp_path, committed)
+    dist = package / "dist"
+    head = _git(tmp_path, "rev-parse", "HEAD").strip()
+    client = _git(tmp_path, "rev-parse", "HEAD:sdk/dist/client.js").strip()
+    if change == "source-only":
+        # The check itself does not build: a committed source change with the old
+        # build passes here, and fails in CI once the build step rewrites dist.
+        (package / "src" / "client.ts").write_text("export const timeout = 60;\n", encoding="utf-8")
+        _git(tmp_path, "commit", "-qam", "Change the source only")
+    elif change == "installed-dependencies":
+        _write_files(package, {"node_modules/axios/index.js": "module.exports = {};\n"})
+    elif change == "changed":
+        (dist / "client.js").write_text("exports.timeout = 60;\n", encoding="utf-8")
+    elif change == "removed":
+        (dist / "client.js").unlink()
+    elif change == "added":
+        (dist / "extra.js").write_text("exports.extra = 1;\n", encoding="utf-8")
+    elif change == "added-nested":
+        _write_files(dist, {"nested/extra.js.map": "{}\n"})
+    elif change == "added-ignored":
+        exclude = tmp_path / ".git" / "info" / "exclude"
+        exclude.write_text("sdk/dist/extra.js\n", encoding="utf-8")
+        (dist / "extra.js").write_text("exports.extra = 1;\n", encoding="utf-8")
+    elif change == "changed-in-package":
+        _write_files(package, {"types/client.d.ts": "export declare const timeout = 60;\n"})
+    elif change == "changed-outside-package":
+        _write_files(tmp_path, {"types/client.d.ts": "export declare const timeout = 60;\n"})
+    elif change == "added-outside-package":
+        _write_files(tmp_path, {"out/client.js": "exports.timeout = 60;\n"})
+    elif change == "moved":
+        _git(tmp_path, "mv", "sdk/dist", "sdk/lib")
+        _git(tmp_path, "commit", "-m", "Move the build out of dist")
+    elif change == "executable":
+        (dist / "client.js").chmod(0o755)
+        _git(tmp_path, "update-index", "--chmod=+x", "sdk/dist/client.js")
+        _git(tmp_path, "commit", "-m", "Mark the build executable")
+    elif change == "gitlink":
+        # A gitlink hides the folder from git status even when it holds files.
+        _git(tmp_path, "rm", "-r", "-q", "--cached", "sdk/dist")
+        _git(tmp_path, "update-index", "--add", "--cacheinfo", f"160000,{head},sdk/dist")
+        _git(tmp_path, "commit", "-m", "Track the build as a gitlink")
+        assert _git(tmp_path, "status", "--porcelain", "--ignored", "--", "sdk/dist") == ""
+
+    result = _run_step(package, BUILD_CHECK_NAME)
+
+    if not expected:
+        assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    else:
+        assert result.returncode == 1, result
+        lines = [line.format(head=head, client=client) for line in expected]
+        assert result.stdout.splitlines() == [*lines, BUILD_CHECK_MESSAGE]
+
+
+@pytest.mark.parametrize(
+    ("committed", "link", "build", "expected"),
+    [
+        pytest.param(
+            {**FRESH_BUILD, "sdk/dist/removed.js": "exports.removed = 1;\n"},
+            False,
+            FRESH_BUILD,
+            {" D sdk/dist/removed.js"},
+            id="build-of-a-removed-source",
+        ),
+        pytest.param(
+            {**FRESH_BUILD, "sdk/dist/client.js": "exports.timeout = 60;\n"},
+            True,
+            FRESH_BUILD,
+            {" D sdk/dist", "?? sdk/dist/client.js", "?? sdk/dist/index.js"},
+            id="stale-build-behind-a-dist-link",
+        ),
+        pytest.param(
+            {"sdk/lib/client.js": "exports.timeout = 60;\n"},
+            False,
+            {"sdk/lib/client.js": "exports.timeout = 30;\n"},
+            {" M sdk/lib/client.js", EMPTY_DIST},
+            id="stale-build-moved-by-out-dir",
+        ),
+        pytest.param(
+            FRESH_BUILD,
+            False,
+            {},
+            {" D sdk/dist/client.js", " D sdk/dist/index.js"},
+            id="build-wrote-nothing",
+        ),
+    ],
+)
+def test_clean_build_and_check_reject_stale_committed_build(
+    tmp_path: Path, committed: dict[str, str], link: bool, build: dict[str, str], expected: set
+) -> None:
+    package = _build_check_repository(tmp_path, committed)
+    if link:
+        _git(tmp_path, "mv", "sdk/dist", "sdk/dist-copy")
+        (package / "dist").symlink_to("dist-copy", target_is_directory=True)
+        _git(tmp_path, "add", "sdk/dist")
+        _git(tmp_path, "commit", "-m", "Link the build folder")
+
+    clean = _run_step(package, CLEAN_STEP_NAME)
+    assert clean.returncode == 0, clean
+    # Stand-in for `npm run build`: tsc writes each output of the current sources.
+    _write_files(tmp_path, build)
+    result = _run_step(package, BUILD_CHECK_NAME)
+
+    assert result.returncode == 1, result
+    lines = result.stdout.splitlines()
+    assert lines[0] in (CHANGES_HEADER, NOT_FILES_HEADER)
+    assert lines[-1] == BUILD_CHECK_MESSAGE
+    assert expected <= set(lines), lines
+
+
+def test_committed_build_check_fails_when_git_fails(tmp_path: Path) -> None:
+    package = _build_check_repository(tmp_path)
+    shutil.rmtree(tmp_path / ".git")
+    result = _run_step(
+        package,
+        BUILD_CHECK_NAME,
+        env={**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp_path)},
+    )
+    assert result.returncode != 0
+    assert "fresh build" not in result.stdout
+
+
+def test_committed_build_check_fails_when_only_git_status_fails(tmp_path: Path) -> None:
+    package = _build_check_repository(tmp_path)
+    (package / "dist" / "client.js").write_text("exports.timeout = 60;\n", encoding="utf-8")
+    # git status needs the commit's tree; git ls-files reads only the index.
+    tree = _git(tmp_path, "rev-parse", "HEAD^{tree}").strip()
+    (tmp_path / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+    assert _git(tmp_path, "ls-files", "--", "sdk/dist")
+
+    result = _run_step(package, BUILD_CHECK_NAME)
+
+    assert result.returncode not in (0, 1), result
+    assert "fresh build" not in result.stdout
+
+
+def test_committed_build_steps_run_only_for_the_package_with_a_committed_build() -> None:
+    job = _workflow()["jobs"]["javascript_sdk"]
+    steps = job["steps"]
+    entries = job["strategy"]["matrix"]["include"]
+    committed = [
+        directory
+        for directory in AUDIT_DIRECTORIES
+        if _git(ROOT, "ls-files", "--", f"{directory}/dist")
+    ]
+    assert committed == ["sdk"]
+    condition = re.compile(r"\$\{\{ matrix\.(?P<key>[a-z-]+) == '(?P<value>[a-z/-]+)' \}\}")
+    for name in (CLEAN_STEP_NAME, BUILD_CHECK_NAME):
+        match = condition.fullmatch(steps[_step_index(steps, name)]["if"])
+        assert match, name
+        selected = [
+            entry["package-directory"]
+            for entry in entries
+            if entry.get(match["key"]) == match["value"]
+        ]
+        assert selected == committed, name
+
+
+def test_sdk_build_writes_lf_line_endings() -> None:
+    # Without newLine, tsc writes CRLF on Windows and the build check fails in CI.
+    config = json.loads((ROOT / "sdk" / "tsconfig.json").read_text(encoding="utf-8"))
+    assert config["compilerOptions"]["newLine"] == "lf"
+
+
+def test_gitignore_lets_git_add_take_new_sdk_build_files(tmp_path: Path) -> None:
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout
+
+    shutil.copyfile(ROOT / ".gitignore", tmp_path / ".gitignore")
+    for path in (
+        "sdk/dist/new.js",
+        "sdk/dist/nested/new.d.ts.map",
+        "dist/tokenpak.whl.txt",
+        "packages/tokenpak-js/dist/index.js",
+    ):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("build output\n", encoding="utf-8")
+    git("init", "--initial-branch=main")
+    git("add", "sdk/dist")
+
+    assert git("ls-files").splitlines() == ["sdk/dist/nested/new.d.ts.map", "sdk/dist/new.js"]
+    status = git("status", "--porcelain", "--ignored", "--untracked-files=all").splitlines()
+    assert "!! dist/tokenpak.whl.txt" in status
+    assert "!! packages/tokenpak-js/dist/index.js" in status
 
 
 def test_pr_audit_rejects_added_action() -> None:

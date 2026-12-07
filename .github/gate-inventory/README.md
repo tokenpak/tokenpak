@@ -11,22 +11,23 @@ coverage and checksums.
 
 For a Dependabot or other automated workflow PR, the reviewer adds a
 `Gate delta` section to the PR description before approval. For a manually
-opened workflow PR, the author records the gate delta. In either case, compare
-the workflow diff with the PR base and review the upstream changes for any
-updated action.
+opened workflow PR, the author records the delta in the `Gate delta` section
+of the PR description. In either case, compare the workflow diff with the PR
+base and review the upstream changes for any updated action.
 For each affected gate, identify the workflow path and job name or ID, and name
 the step when relevant. Mark each gate as **Added**, **Removed**, or **Modified**
 and describe what changed, including any effect on when it runs, what it checks,
-or how its result affects CI or release. If the review finds no gate change,
-write `No gate change` in that section and briefly record why. The same-PR
-inventory entry requirement still applies.
+or how its result affects CI or release. If that comparison and upstream
+review show that no gate was added, removed, or modified, write `No gate change`
+in the `Gate delta` section and briefly explain why. The same-PR inventory
+entry requirement still applies.
 
 For example, [Dependabot PR #418](https://github.com/tokenpak/tokenpak/pull/418)
 updated the `Publish to PyPI` step in the `publish` job of
 `.github/workflows/release.yml` from `pypa/gh-action-pypi-publish` v1.14.2 to
-v1.14.3. The upstream release fixes GHSA-5xjx-3w67-w9x9 and adds hash checking
-for the action's runtime dependencies.
-[Upstream v1.14.3 release notes](https://github.com/pypa/gh-action-pypi-publish/releases/tag/v1.14.3)
+v1.14.3. The [upstream v1.14.3 release notes](https://github.com/pypa/gh-action-pypi-publish/releases/tag/v1.14.3)
+describe the fix for GHSA-5xjx-3w67-w9x9 and the addition of hash checking for
+the action's runtime dependencies.
 
 A reviewer would record the TokenPak gate delta as **Modified** because the
 publish step runs the updated action. The workflow diff changes the action pin

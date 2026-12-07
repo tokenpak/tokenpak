@@ -35,12 +35,9 @@ bounded by total size: ``TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES`` (default
 
 ``TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES`` is read once, when the detector first
 runs: on the first model request with a body outside transparent mode. It
-takes a whole number of bytes as Python's ``int()`` reads it, so surrounding
-spaces, a sign and ``_`` between digits are accepted. An unset or blank value,
-or one that ``int()`` cannot read (such as ``1.5``, ``1e6``, or a number,
-negative ones included, with more digits than Python's integer string limit,
-4300 by default), uses the default. ``0`` or a negative value that ``int()``
-reads keeps no signatures, and so does a budget smaller than one signature
+takes 1 through 1 GiB in bytes, written in ASCII decimal digits with a
+nonzero first digit. An unset value or any value outside that format or
+range uses the default. A budget smaller than one signature keeps none
 (the smallest, for ``{}``, is 144 bytes on CPython). Requests are still
 served as usual, but detection is off and no ``cache_invalidator_events``
 rows are written. A single signature larger than the budget is not kept
@@ -109,21 +106,16 @@ class CacheInvalidatorEvent(NamedTuple):
 # ---------------------------------------------------------------------------
 
 DEFAULT_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_MAX_CONFIGURED_CACHE_BYTES = 1 << 30
 
 
 def _cache_max_bytes() -> int:
-    """The entry byte budget from ``TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES``.
-
-    Unset, blank or unreadable values give ``DEFAULT_CACHE_MAX_BYTES``. Zero
-    and negative values that ``int()`` reads give 0, which disables the cache
-    (module docstring).
-    """
+    """Read a positive ASCII decimal byte budget up to 1 GiB."""
     raw = os.environ.get("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", "")
-    try:
-        value = int(raw) if raw else DEFAULT_CACHE_MAX_BYTES
-    except ValueError:
+    if len(raw) > len(str(_MAX_CONFIGURED_CACHE_BYTES)) or not re.fullmatch(r"[1-9][0-9]*", raw):
         return DEFAULT_CACHE_MAX_BYTES
-    return max(0, value)
+    value = int(raw)
+    return value if value <= _MAX_CONFIGURED_CACHE_BYTES else DEFAULT_CACHE_MAX_BYTES
 
 
 class _BodySignature(NamedTuple):
