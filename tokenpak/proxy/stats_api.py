@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any, Callable, cast
 
+from tokenpak import _json_output
 from tokenpak.telemetry.stats import get_stats_storage
 
 
@@ -20,7 +20,7 @@ class StatsAPI:
         storage = get_stats_storage()
         data = storage.get_last_with_session()
 
-        return json.dumps(data), {"Content-Type": "application/json"}
+        return _json_output.dumps(data), {"Content-Type": "application/json"}
 
     @staticmethod
     def handle_stats_session() -> tuple[str, dict[str, str]]:
@@ -32,7 +32,7 @@ class StatsAPI:
         session = storage.get_session()
 
         to_dict = cast(Callable[[], dict[str, Any]], session.to_dict)
-        return json.dumps(to_dict()), {"Content-Type": "application/json"}
+        return _json_output.dumps(to_dict()), {"Content-Type": "application/json"}
 
     @staticmethod
     def route(path: str) -> tuple[str, dict[str, str]] | None:
