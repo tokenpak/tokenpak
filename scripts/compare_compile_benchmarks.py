@@ -160,7 +160,10 @@ def reference(archive: bytes, metadata: object, base: str, profile: dict) -> dic
     if document.get("version") != VERSION or document.get("status") != "success":
         raise Invalid("reference protocol or status is invalid")
     # A missing/unknown host profile cannot become eligible by matching itself.
-    if not profile.get("image") or not profile.get("image_version") or not profile.get("cpu"):
+    if not all(
+        isinstance(profile.get(key), str) and profile[key].strip()
+        for key in ("image", "image_version", "runner_os", "runner_arch", "os", "python")
+    ) or not profile.get("cpu"):
         raise Invalid("governed runner profile unavailable")
     if json.dumps(document.get("profile"), sort_keys=True) != json.dumps(profile, sort_keys=True):
         raise Invalid("runner, environment, dependencies or harness profile differs")

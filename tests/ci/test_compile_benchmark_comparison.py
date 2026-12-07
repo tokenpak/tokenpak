@@ -22,6 +22,10 @@ HEAD = "b" * 40
 PROFILE = {
     "image": "ubuntu24",
     "image_version": "20261201",
+    "runner_os": "Linux",
+    "runner_arch": "X64",
+    "os": "Linux example",
+    "python": "3.12.3",
     "cpu": {"model": "example"},
     "dependencies": [["pytest", "9.0.2"]],
     "settings": gate.SETTINGS,
@@ -691,3 +695,15 @@ def test_prepare_checks_exact_checkout_and_dependency_failures(tmp_path, monkeyp
         )
     assert calls[1] == ["git", "checkout", "--detach", BASE]
     assert not any("pip" in command for command in calls)
+
+
+@pytest.mark.parametrize(
+    "field", ["image", "image_version", "runner_os", "runner_arch", "os", "python"]
+)
+@pytest.mark.parametrize("value", [None, "", " ", [], {}, True])
+def test_unknown_current_environment_cannot_authorize_history(field, value):
+    doc, profile = saved_reference(), copy.deepcopy(PROFILE)
+    doc["profile"][field] = profile[field] = value
+    raw, metadata = archived(doc)
+    with pytest.raises(gate.Invalid, match="profile unavailable"):
+        gate.reference(raw, metadata, BASE, profile)
