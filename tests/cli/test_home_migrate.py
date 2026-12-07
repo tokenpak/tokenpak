@@ -19,6 +19,7 @@ import time
 from codecs import BOM_UTF8
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -781,7 +782,7 @@ def test_doctor_split_then_migrated_info_then_newer_legacy_warning(homes, capsys
     assert "tokenpak home migrate" in row.get("detail", "")
 
 
-@pytest.mark.parametrize(("later_ns", "expected"), [(0, "pass"), (100, "warn")])
+@pytest.mark.parametrize(("later_ns", "expected"), [(0, "pass"), (4_000_000, "warn")])
 def test_doctor_compares_new_receipt_to_same_and_later_filesystem_ticks(
     homes, capsys, monkeypatch, later_ns, expected
 ):
@@ -789,9 +790,12 @@ def test_doctor_compares_new_receipt_to_same_and_later_filesystem_ticks(
 
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
-    tick = 1_700_000_000_000_000_100
-    monkeypatch.setattr(home_migrate.time, "time", lambda: tick / 1_000_000_000)
-    monkeypatch.setattr(home_migrate.time, "time_ns", lambda: tick)
+    tick = 1_700_000_000_990_000_100
+    # The clock used for filesystem mtimes can lag time.time_ns() on Linux.
+    monkeypatch.setattr(home_migrate.time, "time_ns", lambda: tick + 17_600_000)
+    monkeypatch.setattr(
+        home_migrate, "fstat", lambda fd: SimpleNamespace(st_mtime_ns=tick), raising=False
+    )
     assert run(apply=True) == 0
 
     config = legacy / "config.yaml"
@@ -803,7 +807,8 @@ def test_doctor_compares_new_receipt_to_same_and_later_filesystem_ticks(
     assert row["status"] == expected, row
     assert (_doctor_row(capsys, "home_config") is not None) == (expected == "warn")
     receipt = _paths.read_migration_receipt(preserve_decimal_text=True)
-    assert Decimal(receipt["epoch"]) == Decimal("1700000000.000000100")
+    assert receipt["migrated_at_utc"] == "2023-11-14T22:13:21Z"
+    assert Decimal(receipt["epoch"]) == Decimal("1700000000.990000100")
 
 
 def _config_fixture(legacy, canonical, legacy_text, canonical_text):
@@ -1468,7 +1473,9 @@ def test_working_backup_and_active_links_write_through(homes, tmp_path, capsys):
     assert tree_hash(legacy) == before
 
 
-def test_dangling_backup_reports_when_incomplete_receipt_cannot_be_written(homes, tmp_path, capsys):
+def test_dangling_backup_reports_when_incomplete_receipt_cannot_be_written(
+    homes, tmp_path, capsys, monkeypatch
+):
     from tokenpak import _paths
 
     legacy, canonical = homes
@@ -1480,7 +1487,14 @@ def test_dangling_backup_reports_when_incomplete_receipt_cannot_be_written(homes
     target = tmp_path / "missing"
     _make_symlink(link, target, target_is_directory=True)
     _old_receipt(legacy, canonical, {"COPY": 1})
-    (canonical / ".home-migrated.json.tmp").mkdir()
+    replace = os.replace
+
+    def fail_receipt_replace(source, dest):
+        if dest == _paths.migration_receipt_path():
+            raise PermissionError(errno.EACCES, "receipt replacement denied", str(dest))
+        return replace(source, dest)
+
+    monkeypatch.setattr(os, "replace", fail_receipt_replace)
 
     assert run(apply=True, as_json=True) == EXIT_FAILURE
     output = capsys.readouterr()
@@ -1810,6 +1824,127 @@ def test_apply_refuses_when_the_earlier_receipt_cannot_be_cleared(homes, capsys)
     assert "could not clear the earlier migration receipt" in err
     assert "Nothing was changed" in err
     assert not (canonical / "fleet.yaml").exists()
+
+
+@pytest.mark.parametrize("occupant", ["empty", "populated", "directory", "link"])
+def test_apply_preserves_old_receipt_staging_occupant(homes, tmp_path, occupant):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    receipt = _paths.migration_receipt_path()
+    staging = canonical / f".{receipt.name}.tmp"
+    target = tmp_path / "missing-receipt"
+    if occupant == "link":
+        _make_symlink(staging, target)
+    elif occupant == "directory":
+        staging.mkdir()
+    else:
+        staging.write_bytes(b"interrupted receipt" if occupant == "populated" else b"")
+
+    assert run(apply=True) == 0
+    assert _paths.migration_receipt_complete(_paths.read_migration_receipt())
+    if occupant == "link":
+        assert Path(_readlink(staging)) == target
+        assert not target.exists()
+    elif occupant == "directory":
+        assert staging.is_dir() and not list(staging.iterdir())
+    else:
+        assert staging.read_bytes() == (b"interrupted receipt" if occupant == "populated" else b"")
+
+
+def test_receipt_staging_collision_failure_and_retry(homes, monkeypatch, capsys):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    receipt = _paths.migration_receipt_path()
+    make_staging = home_migrate.tempfile.NamedTemporaryFile
+    get_names = home_migrate.tempfile._get_candidate_names
+    replace = os.replace
+    failed = canonical / f".{receipt.name}.failed.tmp"
+    retry = canonical / f".{receipt.name}.retry.tmp"
+    directory = canonical / f".{receipt.name}.directory.tmp"
+    link = canonical / f".{receipt.name}.link.tmp"
+    target = canonical / "absent"
+    directory.mkdir()
+    _make_symlink(link, target)
+
+    with make_staging(dir=canonical, prefix=f".{receipt.name}.", suffix=".tmp") as other:
+        occupied = Path(other.name)
+        other.write(b"another attempt")
+        other.flush()
+        occupied_name = occupied.name.removeprefix(f".{receipt.name}.").removesuffix(".tmp")
+        candidates = iter((occupied_name, "directory", "link", "failed", occupied_name, "retry"))
+
+        def create_staging(*args, **kwargs):
+            with monkeypatch.context() as patch:
+                patch.setattr(home_migrate.tempfile, "_get_candidate_names", lambda: candidates)
+                return make_staging(*args, **kwargs)
+
+        def fail_replace(source, dest):
+            if dest == receipt:
+                assert source == failed
+                raise OSError("injected receipt replacement failure")
+            return replace(source, dest)
+
+        monkeypatch.setattr(home_migrate.tempfile, "NamedTemporaryFile", create_staging)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", fail_replace)
+            assert run(apply=True) == EXIT_FAILURE
+        assert f"{failed}: injected receipt replacement failure" in capsys.readouterr().err
+        assert not failed.exists()
+        assert _paths.read_migration_receipt() is None
+        assert run(apply=True) == 0
+        assert _paths.migration_receipt_complete(_paths.read_migration_receipt())
+        assert not retry.exists()
+        assert occupied.exists()
+        other.seek(0)
+        assert other.read() == b"another attempt"
+    assert directory.is_dir() and not list(directory.iterdir())
+    assert Path(_readlink(link)) == target
+    assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    "error_shape", ["message", "path", "errno", "errno_and_path", "errno_and_pathlike", "bytes"]
+)
+def test_receipt_write_diagnostic(homes, monkeypatch, capsys, error_shape):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    receipt = _paths.migration_receipt_path()
+    replace = os.replace
+    attempted = []
+    detail = "injected receipt I/O failure"
+
+    def fail_replace(source, dest):
+        if dest != receipt:
+            return replace(source, dest)
+        attempted.append(source)
+        if error_shape == "message":
+            raise OSError(detail)
+        if error_shape == "path":
+            raise OSError(None, detail, source)
+        if error_shape == "errno":
+            raise OSError(errno.EIO, detail)
+        if error_shape == "errno_and_path":
+            raise OSError(errno.EIO, detail, str(source))
+        if error_shape == "bytes":
+            raise OSError(errno.EIO, detail, os.fsencode(source))
+        raise OSError(errno.EIO, detail, source)
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    assert run(apply=True) == EXIT_FAILURE
+    (staging,) = attempted
+    err = capsys.readouterr().err
+    assert err.count(str(staging)) == 1
+    assert f"{staging}: {detail}" in err
+    assert "Errno None" not in err
+    assert "Path(" not in err
+    assert os.sep * 2 not in err
+    assert _paths.read_migration_receipt() is None
 
 
 def test_receipt_write_failure_is_reported_not_claimed_as_done(homes, monkeypatch, capsys):
