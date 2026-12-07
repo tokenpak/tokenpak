@@ -123,4 +123,5 @@ def test_cli_receipt_raw_toggles_redaction(monkeypatch, tmp_path, capsys):
     # --raw: surfaces the unredacted path.
     _run_cli(["debug", "receipt", rid, "--raw"])
     raw = capsys.readouterr().out
-    assert str(dest) in raw
+    raw_payload = json.loads(raw)
+    assert raw_payload["debug_pointer"]["path"] == str(dest)
