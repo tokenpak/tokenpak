@@ -90,6 +90,32 @@ PR_SECRET_SCAN_RANGE = (
     '  base="$(git rev-parse "$base_tip^{commit}")"\n'
     "  # Exclude all target ancestors and include only merge resolution changes.\n"
     '  merge_diff=" --remerge-diff"\n'
+    "  # Remerge diffs cover two parents; reconstruct larger merges pairwise.\n"
+    '  merges="$(git rev-list --min-parents=3 "$base..$head")"\n'
+    "  for merge in $merges; do\n"
+    '    parents="$(git show -s --format=%P "$merge")"\n'
+    '    read -r -a parents <<< "$parents"\n'
+    '    merged="${parents[0]}"\n'
+    '    for parent in "${parents[@]:1}"; do\n'
+    "      status=0\n"
+    '      result="$(git merge-tree --write-tree --allow-unrelated-histories "$merged" "$parent")" || status=$?\n'
+    "      # Exit 1 provides a conflict tree, just as a two-parent remerge does.\n"
+    '      if [ "$status" -gt 1 ]; then\n'
+    '        echo "::error::Cannot reconstruct incoming merge $merge" >&2\n'
+    '        exit "$status"\n'
+    "      fi\n"
+    "      tree=\"${result%%$'\\n'*}\"\n"
+    '      git cat-file -e "$tree^{tree}"\n'
+    '      merged="$(git -c user.name=TokenPak -c user.email=hello@tokenpak.ai commit-tree "$tree" -p "$merged" -p "$parent" -m \'Secret scan automatic merge\')"\n'
+    "    done\n"
+    "    # Detached synthetic roots must not exclude any original incoming parent.\n"
+    '    expected="$(git -c user.name=TokenPak -c user.email=hello@tokenpak.ai commit-tree "$tree" -m \'Secret scan expected tree\')"\n'
+    '    actual="$(git rev-parse "$merge^{tree}")"\n'
+    '    resolution="$(git -c user.name=TokenPak -c user.email=hello@tokenpak.ai commit-tree "$actual" -p "$expected" -m "Secret scan resolution for $merge")"\n'
+    '    merge_diff="$merge_diff $expected..$resolution"\n'
+    "  done\n"
+    "  # Gitleaks can log a Git error yet return success; require patch generation.\n"
+    '  git log -p --full-history "$base..$head" $merge_diff > /dev/null\n'
     "else\n"
 )
 SECRET_SCAN_ENV = {"BASE_REF": "${{ github.base_ref }}"}
@@ -1728,7 +1754,7 @@ def _scan_history(tmp_path: Path, kind: str, finding: str = "clean") -> dict:
     left = _scan_commit(
         repo, "left", [root], {"conflict.txt": credential if finding == "ordinary" else "left\n"}
     )
-    _scan_git(repo, "read-tree", root)
+    _scan_git(repo, "checkout", "--detach", "--force", root)
     right = _scan_commit(
         repo,
         "right",
@@ -1742,9 +1768,33 @@ def _scan_history(tmp_path: Path, kind: str, finding: str = "clean") -> dict:
         head, target, incoming = left, right, {left}
     else:
         resolved = {"conflict.txt": credential if finding == "resolution" else "resolved\n"}
-        head = _scan_commit(repo, "incoming merge", [left, right], resolved)
+        parents = [left, right]
+        extra = []
+        if kind in {"octopus", "four-parent", "unrelated-octopus"}:
+            count = 2 if kind == "four-parent" else 1
+            for index in range(count):
+                _scan_git(repo, "checkout", "--detach", "--force", root)
+                files = {f"extra-{index}.txt": "extra\n"}
+                if finding == "last-target" and index == count - 1:
+                    files["target.txt"] = credential
+                    resolved["target.txt"] = credential
+                extra.append(
+                    _scan_commit(
+                        repo,
+                        "extra parent",
+                        [] if kind == "unrelated-octopus" else [root],
+                        files,
+                    )
+                )
+                resolved[f"extra-{index}.txt"] = "extra\n"
+            _scan_git(repo, "checkout", "--detach", "--force", right)
+            parents.extend(extra)
+        head = _scan_commit(repo, "incoming merge", parents, resolved)
         target = right
-        incoming = {left, head}
+        incoming = {left, head, *extra}
+        if finding == "last-target":
+            target = extra[-1]
+            incoming = {left, right, head, *extra[:-1]}
         if kind == "criss-cross":
             target = _scan_commit(repo, "target merge", [right, left], resolved)
             incoming = {head}
@@ -1762,6 +1812,9 @@ def _run_secret_entry(
     event: str = "pull_request",
     real: bool = False,
     output: Path | None = None,
+    git_failure: str | None = None,
+    git_failure_output: str = "",
+    git_failure_status: int = 128,
 ) -> tuple[int, list[str], str]:
     repo = history["repo"]
     workflow = _secret_scan_workflow() if entry == "standalone" else _workflow()
@@ -1781,6 +1834,14 @@ def _run_secret_entry(
     # Record the production arguments; real probes delegate unchanged to the pinned scanner.
     prefix = 'gitleaks() { printf "%s\\0" "$@" > ' + shlex.quote(str(arguments)) + "; "
     prefix += 'command gitleaks "$@"; }\n' if real else "return 0; }\n"
+    if git_failure:
+        prefix += (
+            'git() { case " $* " in *'
+            + shlex.quote(" " + git_failure + " ")
+            + '*) echo "injected Git failure" >&2; printf "%s\\n" '
+            + shlex.quote(git_failure_output)
+            + f'; return {git_failure_status};; esac; command git "$@"; }}\n'
+        )
     status, stderr = 0, ""
     for step in job["steps"]:
         if step.get("name") not in {
@@ -1876,10 +1937,12 @@ def test_secret_scan_first_push_parity(tmp_path, zero):
 
 SECRET_CONTEXT_MUTATIONS = [
     ("workflow", "env", {"GITLEAKS_CONFIG": "empty.toml"}),
+    ("workflow", "env", {"PYTEST_ADDOPTS": "--ignore=tests"}),
     ("workflow", "defaults", {"run": {"shell": "true {0}"}}),
     ("workflow", "on", {"push": None}),
     ("workflow", "concurrency", {"group": "cancel-scans", "cancel-in-progress": "true"}),
     ("job", "env", {"GITLEAKS_CONFIG_TOML": "[extend]"}),
+    ("job", "env", {"PYTEST_ADDOPTS": "--no-cov"}),
     ("job", "defaults", {"run": {"working-directory": "docs"}}),
     ("job", "container", {"image": "empty"}),
     ("job", "strategy", {"matrix": {"include": []}}),
@@ -1888,6 +1951,7 @@ SECRET_CONTEXT_MUTATIONS = [
     ("job", "continue-on-error", "true"),
     ("job", "concurrency", "cancel-scans"),
     ("scan", "env", {"GITLEAKS_CONFIG": "empty.toml"}),
+    ("scan", "env", {"PYTEST_ADDOPTS": "-k nothing"}),
     ("scan", "shell", "true {0}"),
     ("scan", "working-directory", "docs"),
     ("scan", "if", "false"),
@@ -1968,6 +2032,16 @@ def test_secret_scan_rejects_command_mutations(secret_entry, old, new):
             'base="$(git merge-base "$base_tip" "$head")"',
         ),
         ('merge_diff=" --remerge-diff"', 'merge_diff=""'),
+        ("--min-parents=3", "--min-parents=4"),
+        ('"$base..$head")"', '"$head")"'),
+        ('for parent in "${parents[@]:1}"', 'for parent in "${parents[@]:1:1}"'),
+        ("--allow-unrelated-histories", ""),
+        ('if [ "$status" -gt 1 ]', 'if [ "$status" -gt 128 ]'),
+        ('git cat-file -e "$tree^{tree}"', ":"),
+        ("-m 'Secret scan expected tree'", "-p \"$merged\" -m 'Secret scan expected tree'"),
+        ('commit-tree "$actual" -p "$expected"', 'commit-tree "$tree" -p "$expected"'),
+        ('merge_diff="$merge_diff $expected..$resolution"', ":"),
+        ('git log -p --full-history "$base..$head" $merge_diff > /dev/null', ":"),
         ('git fetch --no-tags origin "+refs/heads/$BASE_REF:$base_tip"', ":"),
         (
             'git fetch --no-tags origin "+refs/heads/$BASE_REF:$base_tip"',
@@ -1995,6 +2069,18 @@ def test_secret_scan_rejects_range_mutations(secret_entry, old, new):
         ("merge", "resolution"),
         ("merge", "target"),
         ("criss-cross", "clean"),
+        ("octopus", "clean"),
+        ("octopus", "resolution"),
+        ("octopus", "target"),
+        ("octopus", "ordinary"),
+        ("octopus", "last-target"),
+        ("four-parent", "clean"),
+        ("four-parent", "resolution"),
+        ("four-parent", "target"),
+        ("four-parent", "last-target"),
+        ("unrelated-octopus", "clean"),
+        ("unrelated-octopus", "resolution"),
+        ("unrelated-octopus", "target"),
     ],
 )
 def test_secret_scan_real_workflow_behavior(tmp_path, secret_entry, kind, finding):
@@ -2010,6 +2096,89 @@ def test_secret_scan_real_workflow_behavior(tmp_path, secret_entry, kind, findin
     assert bool(results) == (finding in {"ordinary", "resolution"})
     if results:
         assert {result["ruleId"] for result in results} == {"generic-api-key"}
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "rev-list",
+        "show",
+        "rev-parse",
+        "merge-tree",
+        "cat-file",
+        "commit-tree",
+        "Secret scan expected tree",
+        "Secret scan resolution for",
+        "log",
+    ],
+)
+def test_secret_scan_git_patch_failure(tmp_path, secret_entry, operation):
+    history = _scan_history(tmp_path, "octopus")
+    status, args, _ = _run_secret_entry(history, secret_entry, git_failure=operation)
+    assert status != 0
+    assert args == []
+
+
+@pytest.mark.skipif(
+    shutil.which("gitleaks") is None, reason="requires the workflow-pinned Gitleaks"
+)
+def test_secret_scan_real_git_log_failure(tmp_path, secret_entry, monkeypatch):
+    history = _scan_history(tmp_path, "merge")
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    git = shim / "git"
+    git.write_text(
+        '#!/bin/sh\nif [ "$1" = log ]; then exit 128; fi\nexec '
+        + shlex.quote(shutil.which("git"))
+        + ' "$@"\n'
+    )
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
+    status, _, _ = _run_secret_entry(history, secret_entry, real=True)
+    assert status != 0
+
+
+@pytest.mark.parametrize("status,valid_tree", [(2, True), (128, True), (0, False), (1, False)])
+def test_secret_scan_invalid_merge_tree(tmp_path, secret_entry, status, valid_tree):
+    history = _scan_history(tmp_path, "octopus")
+    tree = _scan_git(history["repo"], "rev-parse", history["head"] + "^{tree}")
+    code, args, _ = _run_secret_entry(
+        history,
+        secret_entry,
+        git_failure="merge-tree",
+        git_failure_output=tree if valid_tree else "",
+        git_failure_status=status,
+    )
+    assert code != 0
+    assert args == []
+
+
+@pytest.mark.parametrize("kind", ["octopus", "four-parent", "unrelated-octopus"])
+def test_secret_scan_multiparent_commit_set(tmp_path, secret_entry, kind):
+    history = _scan_history(tmp_path, kind)
+    repo = history["repo"]
+    refs = _scan_git(repo, "show-ref")
+    status, args, stderr = _run_secret_entry(history, secret_entry)
+    assert status == 0, stderr
+    opts = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--log-opts="))
+    actual = set(
+        _scan_git(
+            repo, "log", *shlex.split(opts), "--no-diff-merges", "--format=%H", "--no-patch"
+        ).splitlines()
+    )
+    original = set(_scan_git(repo, "rev-list", history["head"]).splitlines())
+    assert actual & original == history["incoming"]
+    assert not actual.intersection(_scan_git(repo, "rev-list", history["target"]).splitlines())
+    synthetic = actual - original
+    assert len(synthetic) == 1
+    resolution = synthetic.pop()
+    assert _scan_git(repo, "rev-parse", resolution + "^{tree}") == _scan_git(
+        repo, "rev-parse", history["head"] + "^{tree}"
+    )
+    assert history["head"] in _scan_git(repo, "show", "-s", "--format=%B", resolution)
+    # Acquiring the target is the only ref write; no synthetic ref is published.
+    assert _scan_git(repo, "rev-parse", "HEAD") == history["head"]
+    assert len(_scan_git(repo, "show-ref").splitlines()) == len(refs.splitlines())
 
 
 @pytest.mark.skipif(
