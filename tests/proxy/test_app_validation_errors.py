@@ -4,7 +4,7 @@ import ast
 import inspect
 import json
 import textwrap
-from collections import Counter, defaultdict
+from collections import ChainMap, Counter, defaultdict
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -12,6 +12,8 @@ from fastapi import Request
 from fastapi import routing as fastapi_routing
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
+
+from tests.json_strict import loads_strict
 
 PACKAGE = Path(__file__).resolve().parents[2] / "tokenpak"
 SURROGATE = "\ud800"
@@ -32,21 +34,74 @@ class _AppCalls(ast.NodeVisitor):
     def __init__(self):
         self.scope = []
         self.calls = defaultdict(list)
+        self.bindings = ChainMap()
+
+    def _visit_scope(self, node, names=()):
+        for field, value in ast.iter_fields(node):
+            if field == "body":
+                continue
+            for part in value if isinstance(value, list) else [value]:
+                if isinstance(part, ast.AST):
+                    self.visit(part)
+        self.scope.append(node.name)
+        self.bindings = self.bindings.new_child(dict.fromkeys(names))
+        for statement in node.body:
+            self.visit(statement)
+        self.bindings = self.bindings.parents
+        self.scope.pop()
+        self.bindings[node.name] = None
 
     def visit_FunctionDef(self, node):
-        self.scope.append(node.name)
-        self.generic_visit(node)
-        self.scope.pop()
+        args = node.args
+        parameters = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+        self._visit_scope(node, (arg.arg for arg in parameters if arg is not None))
 
     visit_AsyncFunctionDef = visit_FunctionDef
-    visit_ClassDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        self._visit_scope(node)
+
+    def visit_Import(self, node):
+        for imported in node.names:
+            name = imported.asname or imported.name.split(".")[0]
+            self.bindings[name] = "fastapi" if imported.name == "fastapi" else None
+
+    def visit_ImportFrom(self, node):
+        for imported in node.names:
+            is_constructor = (
+                node.level == 0 and node.module == "fastapi" and imported.name == "FastAPI"
+            )
+            self.bindings[imported.asname or imported.name] = "FastAPI" if is_constructor else None
+
+    def _resolve(self, value):
+        if isinstance(value, ast.Name):
+            return self.bindings.get(value.id)
+        if isinstance(value, ast.Attribute):
+            if value.attr == "FastAPI" and self._resolve(value.value) == "fastapi":
+                return "FastAPI"
+            if value.attr == "include_router":
+                return value
+        return None
+
+    def visit_Assign(self, node):
+        self.generic_visit(node)
+        value = self._resolve(node.value)
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self.bindings[target.id] = value
+
+    def visit_AnnAssign(self, node):
+        self.generic_visit(node)
+        if node.value is not None and isinstance(node.target, ast.Name):
+            self.bindings[node.target.id] = self._resolve(node.value)
 
     def visit_Call(self, node):
-        name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-        if name == "FastAPI":
+        callee = self._resolve(node.func)
+        if callee == "FastAPI":
             self.calls[(".".join(self.scope), "FastAPI")].append(node.lineno)
-        elif name == "include_router":
-            self.calls[(".".join(self.scope), ast.unparse(node))].append(node.lineno)
+        elif isinstance(callee, ast.Attribute):
+            call = ast.Call(func=callee, args=node.args, keywords=node.keywords)
+            self.calls[(".".join(self.scope), ast.unparse(call))].append(node.lineno)
         self.generic_visit(node)
 
 
@@ -213,8 +268,8 @@ def _probe_app(name, app, failures, counts, manual_routes):
                         media_type = response.headers.get("content-type", "").split(";", 1)[0]
                         if media_type != "application/json" and not media_type.endswith("+json"):
                             raise ValueError(f"content type {media_type!r}")
-                        response.json()
-                    except (TypeError, ValueError) as exc:
+                        loads_strict(response.content)
+                    except (AssertionError, TypeError, ValueError) as exc:
                         failures.append(
                             f"{label} {body!r}: HTTP {response.status_code}, invalid JSON: {exc}"
                         )
