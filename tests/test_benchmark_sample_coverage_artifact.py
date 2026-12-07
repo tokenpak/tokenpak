@@ -24,6 +24,18 @@ def test_sample_pytest_writes_coverage_for_a_failing_test(workflow, tmp_path):
     command, *args = shlex.split(coverage["run"])
     assert command == "pytest"
 
+    child_pytest = [sys.executable, "-m", command]
+    help_result = subprocess.run(
+        [*child_pytest, "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert help_result.returncode == 0, help_result.stdout + help_result.stderr
+    if not re.search(r"^\s+--cov(?:[= ,]|$)", help_result.stdout, re.MULTILINE):
+        pytest.skip("child pytest does not load pytest-cov")
+
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "__init__.py").touch()
     (tmp_path / "src" / "fixture_source.py").write_text(
@@ -35,7 +47,7 @@ def test_sample_pytest_writes_coverage_for_a_failing_test(workflow, tmp_path):
         encoding="utf-8",
     )
     result = subprocess.run(
-        [sys.executable, "-m", command, *args],
+        [*child_pytest, *args],
         cwd=tmp_path,
         capture_output=True,
         text=True,
