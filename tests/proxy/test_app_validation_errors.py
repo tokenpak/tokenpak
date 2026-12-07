@@ -183,12 +183,13 @@ def _probe_app(name, app, failures, counts, manual_routes):
 
             for method in sorted(methods):
                 key = method, route.path
+                if manual:
+                    manual_routes.add(key)
                 stub = manual and not declared and key in IGNORES_BODY
                 if declared:
                     counts["declared"] += 1
                 else:
                     counts["stub" if stub else "manual"] += 1
-                    manual_routes.add(key)
                     bodies = ((SURROGATE, rb'"\ud800"'), (NAN, b"NaN")) + tuple(
                         (None, body) for body in MANUAL_BODIES.get(key, ())
                     )
