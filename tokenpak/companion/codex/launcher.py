@@ -215,7 +215,7 @@ def _local_proxy_is_healthy(timeout_seconds: float | None = None) -> bool:
             if response.status != 200:
                 return False
             payload = json.loads(response.read(64 * 1024))
-        return isinstance(payload, dict) and payload.get("status") in {"ok", "healthy"}
+        return isinstance(payload, dict) and payload.get("status") in {"ok", "healthy", "degraded"}
 
     return bool(_endpoint.bounded_call(answered, timeout))
 
