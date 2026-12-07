@@ -4,10 +4,11 @@ import ast
 import inspect
 import json
 import textwrap
-from collections import ChainMap, Counter, defaultdict
+from collections import Counter, defaultdict
 from contextlib import ExitStack
 from pathlib import Path
 
+import pytest
 from fastapi import Request
 from fastapi import routing as fastapi_routing
 from fastapi.testclient import TestClient
@@ -30,97 +31,268 @@ MANUAL_BODIES = {
 IGNORES_BODY = {("POST", "/dashboard/settings/save")}
 
 
+# Each source site names the app built below that accounts for it.
+APP_SITES = {
+    ("_cli_core.py", "cmd_serve", "app.include_router(ingest_router)"): "serve --telemetry",
+    (
+        "dashboard/app.py",
+        "create_dashboard_app",
+        'FastAPI(title="TokenPak Dashboard", version="5.0.0")',
+    ): "dashboard",
+    ("dashboard/app.py", "create_dashboard_app", "app.include_router(router)"): "dashboard",
+    (
+        "dashboard/app.py",
+        "create_combined_app",
+        'FastAPI(title="TokenPak API + Dashboard", version="5.3.0")',
+    ): "combined dashboard",
+    (
+        "dashboard/app.py",
+        "create_combined_app",
+        "app.include_router(ingest_router)",
+    ): "combined dashboard",
+    (
+        "dashboard/app.py",
+        "create_combined_app",
+        "app.include_router(query_router)",
+    ): "combined dashboard",
+    ("dashboard/app.py", "create_combined_app", "app.include_router(router)"): "combined dashboard",
+    (
+        "proxy/intelligence/server.py",
+        "create_app",
+        'FastAPI(\n        title="TokenPak Intelligence Server",\n        version=_VERSION,\n        description="Compression, budgeting, and license validation API.",\n        docs_url=None if _disable_docs else "/docs",\n        redoc_url=None if _disable_docs else "/redoc",\n    )',
+    ): "intelligence",
+    (
+        "telemetry/api.py",
+        "create_app",
+        'FastAPI(title="TokenPak Telemetry API", version="0.1.0")',
+    ): "telemetry API",
+    (
+        "telemetry/api.py",
+        "create_app",
+        'app.include_router(router, prefix="/api/v1/telemetry")',
+    ): "telemetry API",
+    (
+        "telemetry/query/api.py",
+        "create_query_app",
+        'FastAPI(\n        title="TokenPak Query API",\n        version="5.0.0",\n        description="Phase 5B: Agent usage data query and analysis",\n    )',
+    ): "query",
+    (
+        "telemetry/query/api.py",
+        "create_query_app",
+        "app.include_router(router, prefix=prefix)",
+    ): "query",
+    (
+        "telemetry/server.py",
+        "create_app",
+        'FastAPI(title="TokenPak Telemetry", version="1.1.0")',
+    ): "telemetry",
+    ("telemetry/server.py", "create_app", "app.include_router(dashboard_router)"): "telemetry",
+    (
+        "vault/ingest/api.py",
+        "create_ingest_app",
+        'FastAPI(\n        title="TokenPak API",\n        version="5.0.0",\n        description="Phase 5A+5B: Agent usage data ingest and query",\n    )',
+    ): "vault ingest",
+    (
+        "vault/ingest/api.py",
+        "create_ingest_app",
+        "app.include_router(router, prefix=prefix)",
+    ): "vault ingest",
+    (
+        "vault/ingest/api.py",
+        "create_ingest_app",
+        "app.include_router(query_router, prefix=prefix)",
+    ): "vault ingest",
+}
+
+
 class _AppCalls(ast.NodeVisitor):
-    def __init__(self):
+    def __init__(self, source):
+        self.source = source
         self.scope = []
         self.calls = defaultdict(list)
-        self.bindings = ChainMap()
 
-    def _visit_scope(self, node, names=()):
+    def _report(self, node):
+        self.calls[(".".join(self.scope), ast.get_source_segment(self.source, node))].append(
+            node.lineno
+        )
+
+    def _visit_scope(self, node):
+        self.scope.append(node.name)
         for field, value in ast.iter_fields(node):
-            if field == "body":
+            if field == "returns":
                 continue
             for part in value if isinstance(value, list) else [value]:
                 if isinstance(part, ast.AST):
                     self.visit(part)
-        self.scope.append(node.name)
-        self.bindings = self.bindings.new_child(dict.fromkeys(names))
-        for statement in node.body:
-            self.visit(statement)
-        self.bindings = self.bindings.parents
         self.scope.pop()
-        self.bindings[node.name] = None
 
-    def visit_FunctionDef(self, node):
-        args = node.args
-        parameters = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
-        self._visit_scope(node, (arg.arg for arg in parameters if arg is not None))
+    visit_FunctionDef = _visit_scope
+    visit_AsyncFunctionDef = _visit_scope
+    visit_ClassDef = _visit_scope
 
-    visit_AsyncFunctionDef = visit_FunctionDef
-
-    def visit_ClassDef(self, node):
-        self._visit_scope(node)
-
-    def visit_Import(self, node):
-        for imported in node.names:
-            name = imported.asname or imported.name.split(".")[0]
-            self.bindings[name] = "fastapi" if imported.name == "fastapi" else None
-
-    def visit_ImportFrom(self, node):
-        for imported in node.names:
-            is_constructor = (
-                node.level == 0 and node.module == "fastapi" and imported.name == "FastAPI"
-            )
-            self.bindings[imported.asname or imported.name] = "FastAPI" if is_constructor else None
-
-    def _resolve(self, value):
-        if isinstance(value, ast.Name):
-            return self.bindings.get(value.id)
-        if isinstance(value, ast.Attribute):
-            if value.attr == "FastAPI" and self._resolve(value.value) == "fastapi":
-                return "FastAPI"
-            if value.attr == "include_router":
-                return value
-        return None
-
-    def visit_Assign(self, node):
-        self.generic_visit(node)
-        value = self._resolve(node.value)
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                self.bindings[target.id] = value
+    def visit_arg(self, node):
+        pass
 
     def visit_AnnAssign(self, node):
-        self.generic_visit(node)
-        if node.value is not None and isinstance(node.target, ast.Name):
-            self.bindings[node.target.id] = self._resolve(node.value)
+        self.visit(node.target)
+        if node.value is not None:
+            self.visit(node.value)
+
+    @staticmethod
+    def _reference(node):
+        return (
+            isinstance(node, ast.Name)
+            and node.id == "FastAPI"
+            or isinstance(node, ast.Attribute)
+            and node.attr in {"FastAPI", "include_router"}
+            or isinstance(node, ast.Constant)
+            and node.value in ("FastAPI", "include_router")
+        )
 
     def visit_Call(self, node):
-        callee = self._resolve(node.func)
-        if callee == "FastAPI":
-            self.calls[(".".join(self.scope), "FastAPI")].append(node.lineno)
-        elif isinstance(callee, ast.Attribute):
-            call = ast.Call(func=callee, args=node.args, keywords=node.keywords)
-            self.calls[(".".join(self.scope), ast.unparse(call))].append(node.lineno)
+        if self._reference(node.func):
+            self._report(node)
+            # The callee is accounted for by this call; inspect its children too.
+            self.generic_visit(node.func)
+        else:
+            self.visit(node.func)
+        for arg in [*node.args, *node.keywords]:
+            self.visit(arg)
+
+    def visit_Name(self, node):
+        if self._reference(node):
+            self._report(node)
+
+    def visit_Attribute(self, node):
+        if self._reference(node):
+            self._report(node)
         self.generic_visit(node)
 
+    visit_Constant = visit_Name
 
-def _check_app_calls(expected):
+    def visit_Import(self, node):
+        if any(item.name == "fastapi.applications" for item in node.names):
+            self._report(node)
+
+    def visit_ImportFrom(self, node):
+        if node.level == 0 and (
+            node.module in {"fastapi", "fastapi.applications"}
+            and any(item.name == "FastAPI" and item.asname is not None for item in node.names)
+            or node.module == "fastapi"
+            and any(item.name == "applications" for item in node.names)
+        ):
+            self._report(node)
+
+
+def _check_app_calls(app_names, package=PACKAGE, inventory=APP_SITES):
+    # Computed names (string joining, eval, exec or importlib) are out of reach.
     failures = []
-    for path in sorted(PACKAGE.rglob("*.py")):
-        relative = path.relative_to(PACKAGE)
+    remaining = dict(inventory)
+    for path in sorted(package.rglob("*.py")):
+        relative = path.relative_to(package)
         if relative.parts[0] == "tests":
             continue
-        visitor = _AppCalls()
-        visitor.visit(ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path)))
-        for (scope, call), lines in visitor.calls.items():
-            key = (relative.as_posix(), scope, call)
-            if len(lines) > expected.pop(key, 0):
+        source = path.read_text(encoding="utf-8-sig")
+        visitor = _AppCalls(source)
+        visitor.visit(ast.parse(source, filename=str(path)))
+        for (scope, segment), lines in visitor.calls.items():
+            key = (relative.as_posix(), scope, segment)
+            owner = remaining.pop(key, None)
+            if owner not in app_names or len(lines) != 1:
                 locations = ", ".join(f"tokenpak/{relative.as_posix()}:{line}" for line in lines)
-                failures.append(f"{locations}: unaccounted app or router call in {scope}: {call}")
-    for path, scope, call in sorted(expected):
-        failures.append(f"tokenpak/{path}: expected {call} in {scope}")
+                failures.append(
+                    f"{locations}: unaccounted app or router site in {scope or '<module>'}: "
+                    f"{segment} (inventory app: {owner!r})"
+                )
+    for path, scope, segment in sorted(remaining):
+        failures.append(f"tokenpak/{path}: stale site in {scope or '<module>'}: {segment}")
     assert not failures, "\n".join(failures)
+
+
+def _check_discovery_examples(tmp_path):
+    sources = (
+        "from fastapi import FastAPI\napp = FastAPI()",
+        "from fastapi.applications import FastAPI\napp = FastAPI()",
+        "import fastapi\napp = fastapi.FastAPI()",
+        "import fastapi.applications",
+        "import fastapi.applications as fa",
+        "from fastapi import applications",
+        "from fastapi import applications as fa",
+        "import fastapi as fa\napp = fa.FastAPI()",
+        "from fastapi import FastAPI as App",
+        "from fastapi.applications import FastAPI as App",
+        "app = fastapi.applications.FastAPI()",
+        "try:\n    from fastapi import FastAPI as App\nexcept ImportError:\n    App = None",
+        "App, _ = FastAPI, None",
+        "[App, _] = [FastAPI, None]",
+        "include, _ = app.include_router, None",
+        "[include, _] = [app.include_router, None]",
+        "(App := FastAPI)",
+        "(include := app.include_router)",
+        'getattr(app, "include_router")',
+        'getattr(module, "FastAPI")',
+        'operator.methodcaller("include_router", router)',
+        "for App in [FastAPI]:\n    App()",
+        "for include in [app.include_router]:\n    include(router)",
+        "self.include = app.include_router",
+        "self.factory = FastAPI",
+        "App = FastAPI if fast else None",
+        "functools.partial(FastAPI, title='extra')",
+        "functools.partial(app.include_router, router)",
+        "def f(factory=FastAPI):\n    return factory()",
+        "def f(*, include=app.include_router):\n    include(router)",
+        "try:\n    App = FastAPI\nexcept ImportError:\n    App = None",
+        "from fastapi import FastAPI\nif False:\n    FastAPI = None\nFastAPI()",
+        "class C:\n    App = FastAPI\n    def make(self):\n        return self.App()",
+        "class App(FastAPI):\n    pass",
+        "def f():\n    return FastAPI",
+        "def f():\n    yield app.include_router",
+        "factories = {'app': FastAPI}",
+        "app.include_router(router)",
+        'marker = "FastAPI"',
+        'marker = "include_router"',
+        "factory: object = FastAPI",
+    )
+    for source in sources:
+        visitor = _AppCalls(source)
+        visitor.visit(ast.parse(source))
+        assert visitor.calls, f"unreported app or router reference: {source}"
+    for source in (
+        "FastAPIConfig(); include_routers(); my_include_router_helper()",
+        "# FastAPI() and app.include_router(router)",
+        '"""FastAPI( and include_router("""',
+        "app: FastAPI",
+        'app: "FastAPI"',
+        'def f(app: FastAPI, other: "include_router") -> FastAPI:\n    pass',
+        "from fastapi import FastAPI",
+        "from fastapi.applications import FastAPI",
+    ):
+        visitor = _AppCalls(source)
+        visitor.visit(ast.parse(source))
+        assert not visitor.calls, f"unexpected app or router reference: {source}"
+
+    package = tmp_path / "source"
+    package.mkdir()
+    path = package / "app.py"
+    source = 'class C:\n    def make(self):\n        return FastAPI(title="test")\n'
+    inventory = {("app.py", "C.make", 'FastAPI(title="test")'): "example"}
+    path.write_text(source, encoding="utf-8")
+    _check_app_calls({"example"}, package, inventory)
+    path.write_text("\n\n" + source, encoding="utf-8")
+    _check_app_calls({"example"}, package, inventory)
+    with pytest.raises(AssertionError, match="app.py:5"):
+        _check_app_calls(set(), package, inventory)
+    with pytest.raises(AssertionError, match="app.py:5"):
+        _check_app_calls({"example"}, package, {})
+    for changed, message in (
+        (source.replace('title="test"', 'title="new"'), "unaccounted"),
+        (source.replace("make", "other"), "unaccounted"),
+        (source + source, "unaccounted"),
+        ("pass\n", "stale"),
+    ):
+        path.write_text(changed, encoding="utf-8")
+        with pytest.raises(AssertionError, match=message):
+            _check_app_calls({"example"}, package, inventory)
 
 
 def _schemas(schema, definitions):
@@ -289,6 +461,7 @@ def _probe_app(name, app, failures, counts, manual_routes):
 
 
 def test_served_apps_render_json_validation_errors(tmp_path, monkeypatch, record_property):
+    _check_discovery_examples(tmp_path)
     entries = tmp_path / "entries"
     for variable, path in {
         "TOKENPAK_HOME": tmp_path,
@@ -314,43 +487,21 @@ def test_served_apps_render_json_validation_errors(tmp_path, monkeypatch, record
     monkeypatch.setattr(query._store, "entries_dir", entries)
 
     factories = {
-        "telemetry API": (
-            create_telemetry_api,
-            ('app.include_router(router, prefix="/api/v1/telemetry")',),
-        ),
-        "telemetry": (create_telemetry, ("app.include_router(dashboard_router)",)),
-        "dashboard": (create_dashboard_app, ("app.include_router(router)",)),
-        "combined dashboard": (
-            create_combined_app,
-            (
-                "app.include_router(ingest_router)",
-                "app.include_router(query_router)",
-                "app.include_router(router)",
-            ),
-        ),
-        "query": (query.create_query_app, ("app.include_router(router, prefix=prefix)",)),
-        "vault ingest": (
-            vault.create_ingest_app,
-            (
-                "app.include_router(router, prefix=prefix)",
-                "app.include_router(query_router, prefix=prefix)",
-            ),
-        ),
-        "intelligence": (create_intelligence, ()),
+        "telemetry API": create_telemetry_api,
+        "telemetry": create_telemetry,
+        "dashboard": create_dashboard_app,
+        "combined dashboard": create_combined_app,
+        "query": query.create_query_app,
+        "vault ingest": vault.create_ingest_app,
+        "intelligence": create_intelligence,
     }
-    expected = Counter({("_cli_core.py", "cmd_serve", "app.include_router(ingest_router)"): 1})
-    for factory, includes in factories.values():
-        path = Path(inspect.getsourcefile(factory)).relative_to(PACKAGE).as_posix()
-        for call in ("FastAPI", *includes):
-            normalized = call if call == "FastAPI" else ast.unparse(ast.parse(call, mode="eval"))
-            expected[(path, factory.__name__, normalized)] += 1
-    _check_app_calls(expected)
+    _check_app_calls({*factories, "serve --telemetry"})
 
     failures = []
     counts = Counter()
     manual_routes = set()
     with ExitStack() as stack:
-        apps = {name: factory() for name, (factory, _) in factories.items()}
+        apps = {name: factory() for name, factory in factories.items()}
         stack.callback(apps["telemetry"].state.storage.close)
         # Mirror the telemetry branch of the CLI, which includes the vault router.
         serve_app = create_telemetry()
