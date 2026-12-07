@@ -371,8 +371,13 @@ def is_migration_incomplete() -> bool:
     return receipt is not None and has_legacy() and not migration_receipt_complete(receipt)
 
 
-def legacy_written_since_migration(limit: int = 5) -> Optional[list[str]]:
-    """Return newer legacy files, or None when the receipt epoch is unavailable."""
+def legacy_written_since_migration(
+    limit: int = 5, *, config_only: bool = False
+) -> Optional[list[str]]:
+    """Return newer legacy files, or None when the receipt epoch is unavailable.
+
+    With config_only, inspect config.yaml independently of the general scan.
+    """
     receipt = read_migration_receipt(preserve_decimal_text=True)
     if receipt is None:
         return None
@@ -400,12 +405,14 @@ def legacy_written_since_migration(limit: int = 5) -> Optional[list[str]]:
                 for child in sorted(path.iterdir()):
                     visit(child, f"{rel}/{child.name}")
             elif not path.name.endswith(".log"):
-                if Decimal(str(path.stat().st_mtime)) > since:
+                # Construct exact seconds without arithmetic in the active decimal context.
+                if Decimal(f"{path.stat().st_mtime_ns}e-9") > since:
                     newer.append(rel)
         except OSError:
             return
 
-    for name in sorted(product_state_names()):
+    names = (CONFIG_CANONICAL,) if config_only else sorted(product_state_names())
+    for name in names:
         entry = legacy / name
         if entry.exists() or entry.is_symlink():
             visit(entry, name)

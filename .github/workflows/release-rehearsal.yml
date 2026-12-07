@@ -69,7 +69,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -138,7 +138,7 @@ jobs:
       TOKENPAK_SNAPSHOT_GEN: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Install (all extras for canonical snapshot reproduction)
@@ -170,7 +170,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Build sdist + wheel for scanning
@@ -180,7 +180,7 @@ jobs:
         run: |
           umask 022
           python -m pip install --upgrade pip
-          pip install build==1.6.0 setuptools==84.0.0
+          pip install build==1.6.0 setuptools==84.2.1
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
           export SOURCE_DATE_EPOCH
           python -m build --no-isolation
@@ -193,14 +193,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Install build
         # Pinned to match the production release build's toolchain.
         run: |
           pip install --upgrade pip
-          pip install build==1.6.0 setuptools==84.0.0
+          pip install build==1.6.0 setuptools==84.2.1
       - name: Compute reproducible build timestamp
         # Derived from the checked-out commit, mirroring the production
         # release build. Exported via GITHUB_ENV so it also covers the
@@ -237,7 +237,7 @@ jobs:
           fi
           echo "✅  sdist + wheel purity: no _internal/ paths"
       - name: Upload artifacts (rehearsal — never published)
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rehearsal-dist-${{ needs.preflight.outputs.rehearsal_tag }}
           path: dist/

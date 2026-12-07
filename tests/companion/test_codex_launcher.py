@@ -355,7 +355,8 @@ def test_shared_install_reconciles_released_legacy_skills(monkeypatch, tmp_path)
         / "codex"
         / "tokenpak-large-refactor-mode-v1.5.1.md"
     )
-    shutil.copyfile(released, legacy / "SKILL.md")
+    # Restore the released LF bytes after a Git checkout that uses CRLF.
+    (legacy / "SKILL.md").write_bytes(released.read_bytes().replace(b"\r\n", b"\n"))
 
     assert launcher.main(["--install-only"]) == 0
     canonical = Path.home() / ".agents" / "skills" / name

@@ -236,22 +236,22 @@ def test_h3_disabled_session_emits_zero_1049():
 
 @pytest.mark.parametrize("env", ["CI", "TOKENPAK_NONINTERACTIVE"])
 def test_h3_interactive_disallowed_by_env(monkeypatch, env):
-    from tokenpak import _cli_core
+    from tokenpak import _cli_core, _interactive
 
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
-    monkeypatch.setattr(_cli_core, "_NO_TUI_FLAG", False, raising=False)
+    monkeypatch.setattr(_interactive, "_NO_TUI_FLAG", False)
     monkeypatch.delenv("TERM", raising=False)
     monkeypatch.setenv(env, "1")
     assert _cli_core._interactive_menu_allowed() is False
 
 
 def test_h3_interactive_disallowed_by_term_dumb(monkeypatch):
-    from tokenpak import _cli_core
+    from tokenpak import _cli_core, _interactive
 
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
-    monkeypatch.setattr(_cli_core, "_NO_TUI_FLAG", False, raising=False)
+    monkeypatch.setattr(_interactive, "_NO_TUI_FLAG", False)
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv("TOKENPAK_NONINTERACTIVE", raising=False)
     monkeypatch.setenv("TERM", "dumb")
@@ -259,14 +259,14 @@ def test_h3_interactive_disallowed_by_term_dumb(monkeypatch):
 
 
 def test_h3_interactive_disallowed_by_no_tui(monkeypatch):
-    from tokenpak import _cli_core
+    from tokenpak import _cli_core, _interactive
 
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv("TOKENPAK_NONINTERACTIVE", raising=False)
     monkeypatch.delenv("TERM", raising=False)
-    monkeypatch.setattr(_cli_core, "_NO_TUI_FLAG", True, raising=False)
+    monkeypatch.setattr(_interactive, "_NO_TUI_FLAG", True)
     assert _cli_core._interactive_menu_allowed() is False
 
 

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 from copy import deepcopy
+from ipaddress import IPv6Address
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -18,6 +20,18 @@ from tokenpak.cli.commands.install import (
 
 PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
 OPENAI_PROXY_URL = os.environ.get("TOKENPAK_OPENAI_PROXY_URL", "http://127.0.0.1:8767")
+
+# RFC 3986 URI components. A percent escape is a single grammar token.
+_REG_NAME_CHAR = r"(?:[a-z0-9._~!$&'()*+,;=-]|%[a-f0-9]{2})"
+_USERINFO_CHAR = rf"(?:{_REG_NAME_CHAR}|:)"
+_PCHAR = rf"(?:{_USERINFO_CHAR}|@)"
+_QUERY_CHAR = rf"(?:{_PCHAR}|[/?])"
+_HTTP_URI = re.compile(
+    rf"https?://(?:{_USERINFO_CHAR}*@)?"
+    rf"(?:{_REG_NAME_CHAR}+|\[(?:(?P<ipv6>[0-9a-f:.]+)|v[0-9a-f]+\.[a-z0-9._~!$&'()*+,;=:-]+)\])"
+    rf"(?::(?P<port>[0-9]*))?(?:/{_PCHAR}*)*(?:\?{_QUERY_CHAR}*)?(?:\#{_QUERY_CHAR}*)?",
+    re.ASCII | re.IGNORECASE,
+)
 
 
 def detect_claude_code() -> Optional[Path]:
@@ -36,6 +50,24 @@ def detect_google() -> bool:
     return bool(os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"))
 
 
+def _is_http_url(value: Any) -> bool:
+    """Recognize a complete HTTP(S) URI with a host and a usable port."""
+    if not isinstance(value, str):
+        return False
+    match = _HTTP_URI.fullmatch(value.strip())
+    if match is None:
+        return False
+    port = (match["port"] or "").lstrip("0")
+    if len(port) > 5 or (len(port) == 5 and port > "65535"):
+        return False
+    if match["ipv6"]:
+        try:
+            IPv6Address(match["ipv6"])
+        except ValueError:
+            return False
+    return True
+
+
 def configure_claude_code(
     proxy_url: str = PROXY_URL,
     openai_proxy_url: str = OPENAI_PROXY_URL,
@@ -47,6 +79,7 @@ def configure_claude_code(
     existing ``settings.json`` cannot be parsed; the file is left byte-for-byte
     intact. Changed settings are backed up before atomic replacement; unchanged
     settings are returned without writing or backing up. A missing file is created.
+    A changed custom HTTP(S) route gets an ownership record alongside the URL.
     """
     base = claude_dir or detect_claude_code() or Path.home() / ".claude"
     settings_path = base / "settings.json"
@@ -54,12 +87,13 @@ def configure_claude_code(
     original = deepcopy(settings)
 
     env = settings.setdefault("env", {})
-    if env.get("ANTHROPIC_BASE_URL") != proxy_url and same_endpoint(
-        proxy_url, _DEFAULT_CLAUDE_PROXY_URL
-    ):
+    if env.get("ANTHROPIC_BASE_URL") != proxy_url:
         # The backup keeps the prior ownership record with the URL it describes.
-        env.pop(_INSTALLED_BASE_URL_KEY, None)
-    env["ANTHROPIC_BASE_URL"] = proxy_url
+        if _is_http_url(proxy_url) and not same_endpoint(proxy_url, _DEFAULT_CLAUDE_PROXY_URL):
+            env[_INSTALLED_BASE_URL_KEY] = proxy_url
+        else:
+            env.pop(_INSTALLED_BASE_URL_KEY, None)
+        env["ANTHROPIC_BASE_URL"] = proxy_url
     if detect_openai():
         env["OPENAI_BASE_URL"] = openai_proxy_url
 

@@ -6,17 +6,185 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.32.0] — 2026-12-06
+
+### Added
+
+- A weekly CI warning flags seed pricing data before the PR freshness limit. ([#581](https://github.com/tokenpak/tokenpak/pull/581))
+
 ### Fixed
+
+- Soft uninstall preserves Claude Code gateway edits across install, integrate, and setup. ([#489](https://github.com/tokenpak/tokenpak/pull/489))
+
+- Budget and optimize now recommend only cheaper models with eligible catalog price statuses and valid rates for both input and output. ([#532](https://github.com/tokenpak/tokenpak/pull/532))
+
+- The LiteLLM `/tokenpak` endpoint returns a 400 naming the field for malformed requests, out-of-range budgets and token counts, and JSON bodies with too many digits or nested too deeply, instead of an unhandled error or a provider call. ([#538](https://github.com/tokenpak/tokenpak/pull/538))
+
+- `compile_pack` and the LiteLLM integration compile the blocks of a `tokenpak.core.registry.BlockRegistry` instead of an empty pack. ([#538](https://github.com/tokenpak/tokenpak/pull/538))
+
+- The bundled pricing catalog now identifies retired model tariffs and estimates and uses corrected historical rates, aliases, and Claude Sonnet 4.5 provider identifiers. ([#541](https://github.com/tokenpak/tokenpak/pull/541))
+
+- TokenPak prove now uses the bundled model catalog to price built-in runs while honoring provider pricing overrides. ([#542](https://github.com/tokenpak/tokenpak/pull/542))
+
+- The interactive model picker shows prove input and output rates, including provider overrides. ([#544](https://github.com/tokenpak/tokenpak/pull/544))
+
+- Doctor advises keeping the legacy home when the migration receipt timestamp cannot establish whether later writes occurred. ([#547](https://github.com/tokenpak/tokenpak/pull/547))
+
+- Soft uninstall no longer restores an earlier Claude Code gateway after setup or integrate recreates missing settings. ([#548](https://github.com/tokenpak/tokenpak/pull/548))
+
+- Catalog warnings identify the model and field for malformed retirement dates and unsupported price statuses. ([#552](https://github.com/tokenpak/tokenpak/pull/552))
+
+- Restore access to budget intelligence from the TokenPak CLI. ([#553](https://github.com/tokenpak/tokenpak/pull/553))
+
+- Preserve YAML line endings when home migration adds legacy-only settings. ([#556](https://github.com/tokenpak/tokenpak/pull/556))
+
+- Claude Code setup records valid custom proxy routes so uninstall can undo them while preserving later gateway edits. ([#560](https://github.com/tokenpak/tokenpak/pull/560))
+
+- Home migration reports dangling canonical directory links and records an incomplete receipt. ([#561](https://github.com/tokenpak/tokenpak/pull/561))
+
+- Companion replay and budget accounting continue past malformed timestamps. ([#562](https://github.com/tokenpak/tokenpak/pull/562))
+
+- Doctor reports newly written legacy settings even when its general scan has reached its limit. ([#563](https://github.com/tokenpak/tokenpak/pull/563))
+
+- Config Doctor recognizes the Claude Code ownership record while continuing to warn for unknown TokenPak environment names. ([#565](https://github.com/tokenpak/tokenpak/pull/565))
+
+- Journal Paks render when a stored timestamp is malformed. ([#566](https://github.com/tokenpak/tokenpak/pull/566))
+
+- LiteLLM rejects inexact budgets and malformed in-process blocks before forwarding requests, including non-finite NumPy scalars. ([#571](https://github.com/tokenpak/tokenpak/pull/571))
+
+- A model catalog row that is not an object, or that has a malformed alias list, no longer stops model suggestions, the `/models` endpoint, the routing broker, telemetry pricing or cost seeding; the other rows keep their tiers and prices. A malformed tier, context window or `models` container no longer stops model suggestions, the `/models` endpoint or the routing broker, and a model listed without a valid tier is never ranked or suggested. A rate that cost seeding cannot store no longer stops it, and the pricing catalog gives no price to a row whose rate is negative, infinite or NaN. A `_meta.version` that is not a string no longer breaks `/v1/pricing`. ([#572](https://github.com/tokenpak/tokenpak/pull/572))
+
+- Preserve canonical JSONL line endings when home migration appends legacy records. ([#574](https://github.com/tokenpak/tokenpak/pull/574))
+
+- Doctor displays an unknown migration date when the receipt date is missing or malformed. ([#576](https://github.com/tokenpak/tokenpak/pull/576))
+
+- Doctor omits malformed unresolved paths from migration receipt examples. ([#576](https://github.com/tokenpak/tokenpak/pull/576))
+
+- The compression benchmark CI sample pins both Python setup steps to a full commit SHA. ([#578](https://github.com/tokenpak/tokenpak/pull/578))
+
+- Home migration reports dangling canonical links and junctions as conflicts. ([#579](https://github.com/tokenpak/tokenpak/pull/579))
+
+- FastAPI HTTP installs resolve an OpenTelemetry API version compatible with the request path. ([#580](https://github.com/tokenpak/tokenpak/pull/580))
+
+- Compression directives skip invalid token caps and preserve exact whole-number budgets. ([#583](https://github.com/tokenpak/tokenpak/pull/583))
+
+- Coverage Gate failures preserve the combined coverage XML as a downloadable GitHub Actions artifact when pytest writes the report. ([#586](https://github.com/tokenpak/tokenpak/pull/586))
+
+- The weekly pricing warning explains how to correct a future catalog update date. ([#587](https://github.com/tokenpak/tokenpak/pull/587))
+
+- The validation gate rejects malformed token caps and usage counts before they can be truncated or treated as zero. ([#590](https://github.com/tokenpak/tokenpak/pull/590))
+
+- The compress endpoint uses the default budget for fractional, boolean, and non-finite values. ([#591](https://github.com/tokenpak/tokenpak/pull/591))
+
+- The documented LiteLLM proxy endpoint now returns the provider completion and TokenPak stats over HTTP and preserves the handler's error statuses. ([#592](https://github.com/tokenpak/tokenpak/pull/592))
+
+- Home init reports a dangling canonical home link without a traceback. ([#593](https://github.com/tokenpak/tokenpak/pull/593))
+
+- Home migration rejects combined `--apply` and `--dry-run` flags before writing. ([#595](https://github.com/tokenpak/tokenpak/pull/595))
+
+- The benchmark CI sample preserves coverage reports from failed pytest jobs. ([#598](https://github.com/tokenpak/tokenpak/pull/598))
+
+- The telemetry capsule endpoint returns a capsule for valid requests and validation errors for invalid capsule metadata. ([#600](https://github.com/tokenpak/tokenpak/pull/600))
+
+- Preserve Unicode separators inside JSONL records and avoid BOM and trailing-whitespace duplicates during home migration, and append the first record directly after a BOM-only prefix so both readers include it. ([#602](https://github.com/tokenpak/tokenpak/pull/602))
+
+- JavaScript dependency audits use the pull request merge tree. ([#604](https://github.com/tokenpak/tokenpak/pull/604))
+
+- Telemetry ingest returns HTTP 422 when a validation error contains input that cannot be rendered as JSON. ([#605](https://github.com/tokenpak/tokenpak/pull/605))
+
+- Proxy intelligence returns HTTP 422 when validation errors cannot be rendered. ([#606](https://github.com/tokenpak/tokenpak/pull/606))
+
+- Vault ingest returns HTTP 422 when invalid request input cannot be rendered in the validation response. ([#607](https://github.com/tokenpak/tokenpak/pull/607))
+
+- The API server example returns HTTP 422 when request validation details cannot be rendered. ([#608](https://github.com/tokenpak/tokenpak/pull/608))
+
+- The FastAPI middleware example returns HTTP 422 when validation errors cannot be rendered. ([#609](https://github.com/tokenpak/tokenpak/pull/609))
+
+- Telemetry capsule requests return HTTP 422 when validation error metadata cannot be rendered. ([#613](https://github.com/tokenpak/tokenpak/pull/613))
+
+- Doctor detects later legacy writes using exact migration receipt timestamps. ([#614](https://github.com/tokenpak/tokenpak/pull/614))
+
+- Telemetry query returns HTTP 422 when validation errors contain values that cannot be rendered as JSON. ([#616](https://github.com/tokenpak/tokenpak/pull/616))
+
+- The FastAPI example README imports `BaseHTTPMiddleware` from Starlette. ([#617](https://github.com/tokenpak/tokenpak/pull/617))
+
+- Home migration preserves symlinks and existing archives when filesystem errors prevent migration, and records incomplete applies when it can write a receipt. ([#619](https://github.com/tokenpak/tokenpak/pull/619))
+
+- Doctor reports vault indexes it cannot read or interpret through its failed vault-index check. ([#621](https://github.com/tokenpak/tokenpak/pull/621))
+
+- The alert settings API answers a clear 422 error, and saves nothing, when a setting holds text that cannot be encoded or a number that is not finite. ([#623](https://github.com/tokenpak/tokenpak/pull/623))
+
+- Budget and optimize exclude savings suggestions for unrelated prefix matches and malformed dated snapshots. ([#625](https://github.com/tokenpak/tokenpak/pull/625))
+
+- Telemetry, vault, and intelligence APIs return HTTP 422 when request validation detail cannot be rendered. ([#627](https://github.com/tokenpak/tokenpak/pull/627))
+
+- Doctor, daily reports, stats and legacy status handle malformed proxy health fields without crashing. ([#650](https://github.com/tokenpak/tokenpak/pull/650))
+
+- The shell watchdog and Kubernetes liveness example keep a listening proxy running when descriptor pressure makes its health endpoint report HTTP 503. ([#652](https://github.com/tokenpak/tokenpak/pull/652))
+
+- The telemetry ingest API answers a 422 error, and processes no event of the batch, when an event holds text that cannot be encoded as UTF-8 or a number that is not finite. ([#654](https://github.com/tokenpak/tokenpak/pull/654))
+
+- the proxy watchdog no longer restarts a proxy that is draining its requests during shutdown. ([#656](https://github.com/tokenpak/tokenpak/pull/656))
+
+- the native Windows launchers and dashboard connect accept a proxy that reports degraded health instead of failing. ([#657](https://github.com/tokenpak/tokenpak/pull/657))
+
+- Invalid proxy signature cache byte settings fall back to 32 MiB. ([#659](https://github.com/tokenpak/tokenpak/pull/659))
+
+- Full status handles malformed proxy health and concurrency fields without crashing. ([#665](https://github.com/tokenpak/tokenpak/pull/665))
+
+- Home migration dry runs and Doctor report unverifiable idle checks without opening databases, show undecodable file names escaped, and Doctor accepts any TOKENPAK_PORT value. ([#660](https://github.com/tokenpak/tokenpak/pull/660))
+
+- Home migration carries legacy-only YAML settings into the canonical home while preserving canonical values, reports unresolved conflicts as incomplete, and tells you to keep the legacy data. ([#376](https://github.com/tokenpak/tokenpak/pull/376))
+
+- Claude Code integrate, install and setup preserve unreadable or malformed settings and report the error before writing. ([#386](https://github.com/tokenpak/tokenpak/pull/386))
+
+- Spend Guard reservation stores open on native Windows without requiring POSIX-only APIs. ([#401](https://github.com/tokenpak/tokenpak/pull/401))
+
+- Windows startup preflight detects occupied loopback ports. ([#431](https://github.com/tokenpak/tokenpak/pull/431))
+
+- Applying a Claude Code tier preserves invalid settings and existing backups. ([#455](https://github.com/tokenpak/tokenpak/pull/455))
+
+- First-run serve starts when its output is piped through Windows CP1252. ([#460](https://github.com/tokenpak/tokenpak/pull/460))
+
+- Soft uninstall does not restore stale Claude Code routes from an earlier installation cycle. ([#468](https://github.com/tokenpak/tokenpak/pull/468))
+
+- The uninstall preview reports unreadable Claude Code settings and leaves them unchanged. ([#469](https://github.com/tokenpak/tokenpak/pull/469))
+
+- Soft uninstall restores a prior custom Anthropic gateway from mixed Claude Code backups. ([#482](https://github.com/tokenpak/tokenpak/pull/482))
+
+- The proxy caches bounded request signatures instead of retaining raw session request bodies. ([#518](https://github.com/tokenpak/tokenpak/pull/518))
+
+- GPT-5.6 Sol workload quotes reject inputs above the published model input limit. ([#531](https://github.com/tokenpak/tokenpak/pull/531))
 
 - Refreshed verified provider pricing, including both GPT-5.6 Sol context
   bands, and applied published cached-input rates to GPT-4o and other supported
-  OpenAI models.
+  OpenAI models. ([#517](https://github.com/tokenpak/tokenpak/pull/517))
 
 - The SQLite cost ledger now uses the bundled model catalog's input, output,
   cache-read, and cache-write prices for each catalog model and alias.
   ([#530](https://github.com/tokenpak/tokenpak/pull/530))
 
+### Changed
+
+- Dependabot groups weekly minor and patch updates and eligible security updates per configuration block, with a five-day version-update cooldown. ([#567](https://github.com/tokenpak/tokenpak/pull/567))
+
+### Known issues
+
+- Back up both homes independently before running `tokenpak home migrate --apply`.
+  Run applies one at a time and avoid starting two in the same UTC second, because
+  a later apply can overwrite an earlier migration backup. Check that existing
+  migration destinations and their symlink targets are regular files where files
+  are expected. Special files such as FIFOs or sockets can cause apply to hang or
+  fail and may leave the migration receipt invalidated. These limitations remain
+  open in [#646](https://github.com/tokenpak/tokenpak/pull/646).
+
 ### Security
+
+- Updated the Accelerate disclosure for the 1.15.0 lockfile pin. ([#594](https://github.com/tokenpak/tokenpak/pull/594))
+
+- Date the Accelerate advisory metadata and correct the LLMLingua version spelling in the security policy. ([#597](https://github.com/tokenpak/tokenpak/pull/597))
+
+- The Node SDK strips API credentials on cross-origin redirects while retaining them on supported same-origin redirects. ([#435](https://github.com/tokenpak/tokenpak/pull/435))
 
 - Upgraded the PyPI publishing action (`pypa/gh-action-pypi-publish`) to
   v1.14.3 for a security update. ([#418](https://github.com/tokenpak/tokenpak/pull/418))

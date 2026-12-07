@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import math
 import sys
-from numbers import Real
+from collections.abc import Mapping
+from fractions import Fraction
+from numbers import Integral, Rational, Real
 from typing import Any, Dict, List, Optional
 
 # Lazy-import to avoid hard dependency on tokenpak internals at module load time.
@@ -43,6 +45,10 @@ class _InvalidField(ValueError):
         super().__init__(f"Invalid field '{field}': expected {expected}.")
 
 
+class _InvalidRegistry(_InvalidField, TypeError):
+    """A registry cannot be read as a pack."""
+
+
 def _is_finite_number(value: Any) -> bool:
     """True for a real number that converts to a finite float.
 
@@ -65,10 +71,10 @@ def _validate_pack_blocks(pack_dict: Dict[str, Any], field: str = "tokenpak") ->
 
     Checks the fields that ``_dict_to_blocks`` and the wire format read:
     ``blocks`` must be a list of objects (it may be empty), ``content`` a
-    string, ``tokens`` a non-negative number (missing, null or 0 means
-    "estimate it") and ``quality`` a finite number. The ``tokens`` of all
-    blocks must add up to at most ``_MAX_TOKEN_COUNT``; the block whose count
-    passes it is reported. Other block keys are passed through as before.
+    UTF-8 string like the effective reference, type and optional slice ID.
+    Tokens are non-negative finite reals, with missing, null or zero asking
+    for an estimate. The exact sum of effective counts must fit the ceiling.
+    Quality is a finite real number.
 
     Raises:
         _InvalidField: naming the first invalid field.
@@ -78,23 +84,55 @@ def _validate_pack_blocks(pack_dict: Dict[str, Any], field: str = "tokenpak") ->
     blocks = pack_dict["blocks"]
     if not isinstance(blocks, (list, tuple)):
         raise _InvalidField(f"{field}.blocks", "a list of block objects")
-    # The total stays at or below _MAX_TOKEN_COUNT, and each count converts
-    # to a finite float, so adding the next count never raises.
-    total: Any = 0
+    total = 0
     for index, block in enumerate(blocks):
+        block_field = f"{field}.blocks[{index}]"
         if not isinstance(block, dict):
-            raise _InvalidField(f"{field}.blocks[{index}]", "an object with a 'content' string")
-        if "content" in block and not isinstance(block["content"], str):
-            raise _InvalidField(f"{field}.blocks[{index}].content", "a string")
+            raise _InvalidField(block_field, "an object with a 'content' string")
+        content = block.get("content", "")
+        ref_key = "ref" if "ref" in block else "path"
+        _validate_text(f"{block_field}.content", content)
+        _validate_text(f"{block_field}.{ref_key}", block.get(ref_key, "unknown"))
+        _validate_text(f"{block_field}.type", block.get("type", "text"))
+        _validate_text(f"{block_field}.slice_id", block.get("slice_id"), nullable=True)
         tokens = block.get("tokens")
         if tokens is not None and not (_is_finite_number(tokens) and tokens >= 0):
-            raise _InvalidField(f"{field}.blocks[{index}].tokens", _TOKENS_SHAPE)
-        if tokens:
-            total += tokens
-            if total > _MAX_TOKEN_COUNT:
-                raise _InvalidField(f"{field}.blocks[{index}].tokens", _TOKEN_TOTAL_SHAPE)
+            raise _InvalidField(f"{block_field}.tokens", _TOKENS_SHAPE)
+        count = _python_token_count(tokens) if tokens else _estimate_tokens(content)
+        total = _add_token_count(total, count, f"{block_field}.tokens")
         if "quality" in block and not _is_finite_number(block["quality"]):
-            raise _InvalidField(f"{field}.blocks[{index}].quality", "a finite number such as 0.9")
+            raise _InvalidField(f"{block_field}.quality", "a finite number such as 0.9")
+
+
+def _validate_text(field: str, value: Any, *, nullable: bool = False) -> None:
+    if nullable and value is None:
+        return
+    if not isinstance(value, str):
+        raise _InvalidField(field, "a string or null" if nullable else "a string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _InvalidField(field, "a UTF-8 encodable string") from None
+
+
+def _add_token_count(total: int | Fraction, count: Any, field: str) -> int | Fraction:
+    # Python floats contribute their exact binary value to the cumulative limit.
+    total += Fraction(count) if isinstance(count, float) else count
+    if total > _MAX_TOKEN_COUNT:
+        raise _InvalidField(field, _TOKEN_TOTAL_SHAPE)
+    return total
+
+
+def _python_token_count(value: Real) -> Real:
+    """Keep scalar arithmetic in Python without rounding fractional counts."""
+    if type(value) in (int, float, Fraction):
+        return value
+    if isinstance(value, Integral):
+        return int(value)
+    ratio = getattr(value, "as_integer_ratio", None)
+    if callable(ratio):
+        return Fraction(*ratio())
+    return Fraction(value) if isinstance(value, Rational) else float(value)
 
 
 def _estimate_tokens(text: str) -> int:
@@ -111,6 +149,69 @@ def _whole_tokens(tokens: Any) -> int:
     count is returned unchanged.
     """
     return math.floor(tokens)
+
+
+def _read_object_blocks(blocks: List[Any], *, raw_pack: bool = False) -> List[Dict[str, Any]]:
+    """Read every block before compaction can skip any of them.
+
+    Legacy block-like objects may expose content instead of compressed_content.
+    Missing, null or zero compressed_tokens asks for a token estimate.
+    Object blocks accept UTF-8 text, finite real quality scores, and finite
+    non-negative real token counts whose total fits in a float. The file type
+    is free-form text. A missing, null or empty slice ID requests generation.
+    Raw packs retain their separate wire-format validation and fallback rules.
+    """
+    result = []
+    total = 0
+    for index, block in enumerate(blocks):
+        field = f"tokenpak[{index}]"
+        if not (hasattr(block, "compressed_content") or hasattr(block, "content")):
+            raise _InvalidField(field, "a Block object with compressed_content or content")
+        compressed = getattr(block, "compressed_content", None)
+        if compressed is None:
+            compressed = ""
+        content = getattr(block, "content", "")
+        ref = getattr(block, "path", "unknown")
+        file_type = getattr(block, "file_type", "text")
+        slice_id = getattr(block, "slice_id", None)
+        if slice_id is None:
+            slice_id = ""
+
+        if not raw_pack:
+            for name, value in (
+                ("compressed_content", compressed),
+                ("content", content),
+                ("path", ref),
+                ("file_type", file_type),
+                ("slice_id", slice_id),
+            ):
+                _validate_text(f"{field}.{name}", value, nullable=name == "compressed_content")
+        raw = compressed or content
+
+        tokens = getattr(block, "compressed_tokens", None)
+        if not raw_pack and tokens is not None and not (_is_finite_number(tokens) and tokens >= 0):
+            raise _InvalidField(f"{field}.compressed_tokens", _TOKENS_SHAPE)
+        tokens = tokens or _estimate_tokens(raw)
+        if isinstance(tokens, Real):
+            tokens = _python_token_count(tokens)
+
+        quality = getattr(block, "quality_score", 1.0)
+        if not raw_pack:
+            total = _add_token_count(total, tokens, f"{field}.compressed_tokens")
+            if not _is_finite_number(quality):
+                raise _InvalidField(f"{field}.quality_score", "a finite number such as 0.9")
+
+        result.append(
+            {
+                "ref": ref,
+                "type": file_type,
+                "quality": quality,
+                "tokens": tokens,
+                "content": raw,
+                "slice_id": slice_id,
+            }
+        )
+    return result
 
 
 def blocks_to_messages(
@@ -132,6 +233,15 @@ def blocks_to_messages(
         A ``messages`` list with the compiled TokenPak as the first
         ``system`` message, followed by ``existing_messages``.
     """
+    return _wire_to_messages(_read_object_blocks(blocks), budget, compaction, existing_messages)
+
+
+def _wire_to_messages(
+    blocks: List[Dict[str, Any]],
+    budget: int,
+    compaction: str,
+    existing_messages: Optional[List[Dict]],
+) -> List[Dict[str, str]]:
     from tokenpak.compression.wire import pack as wire_pack
 
     # Apply compaction if requested and content exceeds budget
@@ -139,8 +249,8 @@ def blocks_to_messages(
     total_tokens = 0
 
     for block in blocks:
-        raw = getattr(block, "compressed_content", None) or getattr(block, "content", "")
-        tokens = getattr(block, "compressed_tokens", None) or _estimate_tokens(raw)  # type: ignore[arg-type]  # raw may be Any | None from the getattr fallback above; _estimate_tokens expects str
+        raw = block["content"]
+        tokens = block["tokens"]
 
         if compaction != "none" and total_tokens + tokens > budget:
             if compaction == "aggressive":
@@ -162,7 +272,7 @@ def blocks_to_messages(
                     hints = CompactionHints(
                         target_tokens=_whole_tokens(remaining), aggressive=False
                     )
-                    raw = engine.compact(raw, hints)  # type: ignore[arg-type]  # raw may be Any | None from the getattr fallback above; compact() expects str
+                    raw = engine.compact(raw, hints)
                     tokens = _estimate_tokens(raw)
                 except Exception:
                     # Fallback: plain truncate
@@ -172,16 +282,7 @@ def blocks_to_messages(
                     raw = (raw or "")[: _whole_tokens(remaining) * 4] + "\n…"
                     tokens = _estimate_tokens(raw)
 
-        wire_blocks.append(
-            {
-                "ref": getattr(block, "path", "unknown"),
-                "type": getattr(block, "file_type", "text"),
-                "quality": getattr(block, "quality_score", 1.0),
-                "tokens": tokens,
-                "content": raw,
-                "slice_id": getattr(block, "slice_id", ""),
-            }
-        )
+        wire_blocks.append({**block, "tokens": tokens, "content": raw})
         total_tokens += tokens
 
     system_content = wire_pack(wire_blocks, budget)
@@ -207,8 +308,9 @@ def compile_pack(
     Accepts:
     - ``tokenpak.core.registry.BlockRegistry`` instance, or another object
       with an ``all_blocks()`` or ``list_blocks()`` method. ``all_blocks()``
-      is read when it is callable, otherwise ``list_blocks()``. An object
-      with neither compiles as an empty pack.
+      is read when it is callable, otherwise ``list_blocks()``. The reader
+      returns an iterable of block objects, which may be empty. An object
+      with neither method compiles as an empty pack.
     - ``list`` of ``tokenpak.registry.Block`` objects
     - Raw ``dict`` in the form ``{"version": "1.0", "blocks": [...]}``
 
@@ -218,15 +320,23 @@ def compile_pack(
     if isinstance(pack, list):
         blocks = pack
     elif isinstance(pack, dict):
-        # Raw wire-format dict — reconstruct minimal block objects
-        blocks = _dict_to_blocks(pack)
+        _validate_pack_blocks(pack)
+        blocks = _read_object_blocks(_dict_to_blocks(pack), raw_pack=True)
+        return _wire_to_messages(blocks, budget, compaction, existing_messages)
     else:
         # Assume BlockRegistry — iterate its blocks
         try:
             read_blocks = _registry_reader(pack)
-            blocks = list(read_blocks()) if read_blocks is not None else []
+            entries = read_blocks() if read_blocks is not None else []
+            if isinstance(entries, (str, bytes, bytearray, Mapping)):
+                raise TypeError("Expected a collection of block objects")
+            blocks = list(entries)
         except Exception as exc:
-            raise TypeError(f"Cannot compile TokenPak from {type(pack).__name__}: {exc}") from exc
+            raise _InvalidRegistry(
+                "tokenpak",
+                "a registry whose all_blocks() or list_blocks() returns iterable blocks "
+                "(Cannot compile TokenPak from this registry)",
+            ) from exc
 
     return blocks_to_messages(
         blocks,
@@ -268,7 +378,6 @@ def _dict_to_blocks(pack_dict: Dict) -> List[Any]:
             file_type=b.get("type", "text"),
             quality_score=float(b.get("quality", 1.0)),
             compressed_tokens=b.get("tokens") or _estimate_tokens(content),
-            raw_tokens=b.get("raw_tokens") or _estimate_tokens(content),
             slice_id=b.get("slice_id", ""),
         )
         result.append(ns)

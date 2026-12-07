@@ -23,9 +23,6 @@ def test_doctor_legacy_yaml(
 ):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.delenv("TOKENPAK_HOME", raising=False)
-    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
-    monkeypatch.setattr("tokenpak.core.config_loader._config", None)
-    monkeypatch.setattr("tokenpak.core.config_loader._load_error", None)
     for folder, contents in ((".tpk", canonical_yaml), (".tokenpak", "section:\n  extra: 2\n")):
         root = tmp_path / folder
         root.mkdir()

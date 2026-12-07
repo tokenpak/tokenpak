@@ -9,13 +9,20 @@ Tests verify adapters handle common error scenarios gracefully:
 """
 
 import os
+import socket
+from importlib import import_module
+from importlib.util import find_spec
 from unittest.mock import patch
 
 import pytest
 
-# Guard: skip entire module if openai is not installed (prevents collection errors)
-pytest.importorskip("openai")
-from openai import OpenAIError
+
+@pytest.fixture
+def litellm(monkeypatch):
+    if find_spec("litellm") is None:
+        pytest.skip("litellm not installed")
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    return import_module("litellm")
 
 
 class TestMissingAPIKey:
@@ -46,7 +53,7 @@ class TestMissingAPIKey:
     def test_openai_missing_key_error(self):
         """Test helpful error when OpenAI API key missing."""
         try:
-            from openai import OpenAI
+            from openai import OpenAI, OpenAIError
         except ImportError:
             pytest.skip("openai SDK not installed")
 
@@ -54,16 +61,27 @@ class TestMissingAPIKey:
             with pytest.raises((ValueError, KeyError, OpenAIError)):
                 OpenAI(api_key=None)
 
-    def test_litellm_missing_key_error(self):
-        """Test LiteLLM error when API key missing."""
-        try:
-            import litellm
-        except ImportError:
-            pytest.skip("litellm not installed")
+    def test_litellm_missing_key_error(self, litellm, monkeypatch):
+        """Test that LiteLLM reports a missing OpenAI key before connecting."""
+        monkeypatch.setattr(litellm, "api_key", None)
+        monkeypatch.setattr(litellm, "openai_key", None)
+        refuse = AssertionError("network access is disabled in this test")
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(socket.socket, "connect", side_effect=refuse) as connect,
+            patch.object(socket.socket, "connect_ex", side_effect=refuse) as connect_ex,
+            patch.object(socket, "getaddrinfo", side_effect=refuse) as getaddrinfo,
+        ):
+            with pytest.raises(litellm.InternalServerError, match="Missing credentials") as error:
+                litellm.completion(
+                    model="openai/gpt-4",
+                    messages=[{"role": "user", "content": "Hello"}],
+                )
 
-        with patch.dict(os.environ, {}, clear=True):
-            # LiteLLM might not validate until call time
-            assert True
+        assert "OPENAI_API_KEY" in str(error.value)
+        connect.assert_not_called()
+        connect_ex.assert_not_called()
+        getaddrinfo.assert_not_called()
 
     def test_adapter_friendly_error_message(self):
         """Test adapters provide friendly error messages."""
@@ -120,20 +138,10 @@ class TestNetworkErrors:
 class TestInvalidConfiguration:
     """Test invalid configuration error handling."""
 
-    def test_invalid_model_name(self):
+    def test_invalid_model_name(self, litellm):
         """Test error for invalid model name."""
-        try:
-            from litellm import get_provider
-        except ImportError:
-            pytest.skip("litellm not installed")
-
-        # Invalid model should still return something, or raise
-        try:
-            provider = get_provider("invalid-model-xyz-123")
-            assert provider is not None
-        except (ValueError, KeyError):
-            # Either behavior is OK
-            assert True
+        with pytest.raises(litellm.BadRequestError, match="LLM Provider NOT provided"):
+            litellm.get_llm_provider(model="invalid-model-xyz-123")
 
     def test_invalid_proxy_url(self):
         """Test error for invalid proxy URL."""
