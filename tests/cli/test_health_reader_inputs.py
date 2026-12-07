@@ -341,14 +341,17 @@ def test_legacy_circuit_invalid_state(read_health, value):
     assert raw["active_providers"] == []
 
 
-@pytest.mark.parametrize("name", ["", "\ud800"])
-def test_legacy_circuit_invalid_name(read_health, name):
+@pytest.mark.parametrize("reader", ["legacy", "legacy_raw"])
+@pytest.mark.parametrize("name", ["", "\ud800", pytest.param("\udc00", id="low-surrogate")])
+def test_legacy_circuit_invalid_name(read_health, name, reader):
     payload = changed("circuit_breakers", {"providers": {name: {"state": "closed"}}})
-    output = read_health("legacy", payload)
-    assert "Providers: none configured" in output
-    assert "Circuits:" not in output
-    raw = json.loads(read_health("legacy_raw", payload), parse_constant=reject_constant)
-    assert raw["active_providers"] == []
+    output = read_health(reader, payload)
+    if reader == "legacy_raw":
+        raw = json.loads(output, parse_constant=reject_constant)
+        assert raw["active_providers"] == []
+    else:
+        assert "Providers: none configured" in output
+        assert "Circuits:" not in output
 
 
 def test_legacy_circuit_preserves_recognized_states(read_health):
