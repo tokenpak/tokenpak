@@ -128,6 +128,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp
 
 from .circuit_breaker import provider_from_url
+from .connection_pool import _detach_closed_response_stream
 from .upstream_retry import (
     UpstreamRetryPolicy,
     UpstreamTruncatedJSONError,
@@ -231,7 +232,10 @@ async def _close_async_response(resp: object) -> None:
     assuming every response-shaped object is awaitable.
     """
     if isinstance(resp, httpx.Response):
-        await resp.aclose()
+        try:
+            await resp.aclose()
+        finally:
+            _detach_closed_response_stream(resp)
         return
 
     close = getattr(resp, "close", None)
@@ -601,7 +605,10 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                             async for _ in upstream.aiter_bytes(chunk_size=4096):
                                 pass
                         finally:
-                            await stream_cm.__aexit__(None, None, None)
+                            try:
+                                await stream_cm.__aexit__(None, None, None)
+                            finally:
+                                _detach_closed_response_stream(upstream)
                         await asyncio.sleep(retry_decision.delay_seconds)
                         stream_cm = None
                         upstream = None
@@ -617,6 +624,8 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                             )
                         except Exception:
                             pass
+                        finally:
+                            _detach_closed_response_stream(upstream)
                     retry_decision = retry_policy.retry_for_exception(
                         stream_exc,
                         attempt,
@@ -698,6 +707,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                     try:
                         await stream_cm.__aexit__(None, None, None)
                     finally:
+                        _detach_closed_response_stream(upstream)
                         upstream_sem.release()
                         await _async_upstream_inflight_delta(
                             sem_provider,
@@ -752,6 +762,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                             await _close_async_response(resp)
                             await asyncio.sleep(retry_decision.delay_seconds)
                             continue
+                        _detach_closed_response_stream(resp)
                         raise UpstreamTruncatedJSONError(
                             "Upstream returned truncated JSON before response bytes were sent"
                         )
@@ -769,6 +780,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
 
             assert resp is not None
             resp_body = resp.content
+            _detach_closed_response_stream(resp)
 
             if should_log and is_messages:
                 body_for_metrics = resp_body

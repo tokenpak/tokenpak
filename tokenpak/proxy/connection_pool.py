@@ -70,6 +70,22 @@ logger = logging.getLogger(__name__)
 
 _CLOSE_WORKER_COUNT = 4
 
+
+def _detach_closed_response_stream(response: object) -> None:
+    """Break HTTPX's response/stream cycle after close without changing content."""
+    try:
+        # Check the actual type: Mock(spec=Response) also passes isinstance.
+        if (
+            isinstance(response, httpx.Response)
+            and issubclass(type(response), httpx.Response)
+            and response.is_closed
+        ):
+            response.stream = httpx.ByteStream(b"")
+    except Exception:
+        # Cleanup must never replace a forwarding or context-manager error.
+        pass
+
+
 # ---------------------------------------------------------------------------
 # HTTP/2 availability check
 # ---------------------------------------------------------------------------
@@ -813,6 +829,7 @@ class ConnectionPool:
                     self._metrics.reused_connections += 1
                 else:
                     self._metrics.new_connections += 1
+            _detach_closed_response_stream(response)
             return response
         except Exception as exc:
             with self._metrics_lock:
@@ -1143,6 +1160,8 @@ class _StreamingContext:
         try:
             self._ctx.__exit__(exc_type, exc, tb)
         finally:
+            if self._response is not None:
+                _detach_closed_response_stream(self._response)
             if exc is not None:
                 self._record_error(exc)
             if self._on_complete is not None:
