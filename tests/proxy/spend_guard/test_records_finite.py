@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Spend Guard and handoff output must be readable as strict JSON."""
 
+import io
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -9,8 +11,10 @@ from types import SimpleNamespace
 import pytest
 
 from tests.json_strict import loads_strict, loads_strict_lines
+from tests.proxy.test_app_endpoint_dispatch import _fake_handler
 from tests.proxy.test_journal_handoff_capture import FakeHandler
 from tokenpak.proxy import app_endpoints
+from tokenpak.proxy import server as proxy_server
 from tokenpak.proxy.spend_guard import block_response
 from tokenpak.proxy.spend_guard.audit import query_recent, write_audit
 from tokenpak.proxy.spend_guard.contracts import PreflightDecision, RiskEstimate, TIPDirective
@@ -224,6 +228,104 @@ def test_journal_rejects_invalid_utf8(tmp_path, monkeypatch, field):
     assert handler.status == 400
     assert field in loads_strict(handler.wfile.getvalue())["detail"]
     assert not list(tmp_path.iterdir())
+
+
+def _journal_request(method, path, body=None):
+    handler = _fake_handler(path)
+    if body is not None:
+        handler.headers = {"Content-Length": str(len(body))}
+        handler.rfile = io.BytesIO(body)
+    getattr(proxy_server._ProxyHandler, f"do_{method}")(handler)
+    return handler._status, loads_strict(handler.wfile.getvalue())
+
+
+def _journal_files(path):
+    # SQLite creates and removes its -wal and -shm files as connections open and close.
+    return sorted(p.name for p in path.iterdir() if not p.name.endswith(("-wal", "-shm")))
+
+
+@pytest.fixture
+def journal_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_PROXY_KEY", raising=False)
+    return tmp_path
+
+
+def test_journal_metadata_round_trip(journal_dir):
+    metadata = {
+        "nested": {"values": [0, -1, 1.5, True, False, None, "text é", [], {}]},
+        "large": 10**400,
+        "": "empty key",
+    }
+    body = json.dumps({"content": "entry", "metadata": metadata}).encode()
+    assert _journal_request("POST", "/tpk/v1/journal/session/entry", body)[0] == 200
+    status, output = _journal_request("GET", "/tpk/v1/journal/session")
+    assert status == 200
+    assert [entry["metadata"] for entry in output["entries"]] == [metadata]
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        r'{"text": {"nested": ["\ud800"]}}',
+        r'{"\ud800": 1}',
+        r'{"nested": {"\ud800": 1}}',
+        '{"value": NaN}',
+        '{"values": [Infinity]}',
+        '{"nested": {"value": -Infinity}}',
+        '{"value": 1e400}',
+    ],
+)
+def test_journal_rejects_invalid_metadata_before_writing(journal_dir, metadata):
+    first = b'{"content": "kept", "metadata": {"value": 1}}'
+    assert _journal_request("POST", "/tpk/v1/journal/session/entry", first)[0] == 200
+    before = _journal_request("GET", "/tpk/v1/journal/session")
+    files = _journal_files(journal_dir)
+    body = (
+        '{"content": "HANDOFF_MARKER: one", "entry_type": "handoff", "metadata": %s}' % metadata
+    ).encode()
+    status, output = _journal_request("POST", "/tpk/v1/journal/session/entry", body)
+    assert status == 400
+    assert output["error"] == "invalid_metadata"
+    assert "metadata" in output["detail"]
+    assert _journal_request("GET", "/tpk/v1/journal/session") == before
+    assert before[1]["entries"][0]["metadata"] == {"value": 1}
+    assert _journal_files(journal_dir) == files
+    assert not (journal_dir / "run").exists()
+
+
+def test_journal_rejects_metadata_too_deep_to_render(journal_dir):
+    def post(depth, content='"content": "entry", '):
+        nested = "[" * depth + "]" * depth
+        body = ('{%s"metadata": {"value": %s}}' % (content, nested)).encode()
+        return _journal_request("POST", "/tpk/v1/journal/session/entry", body)
+
+    def get():
+        return _journal_request("GET", "/tpk/v1/journal/session")
+
+    # Find the deepest metadata the request parser reads. Without content, nothing is written.
+    parsed, unparsed = 1, 2
+    while post(unparsed, content="")[1]["error"] == "missing_content":
+        parsed, unparsed = unparsed, unparsed * 2
+    while unparsed - parsed > 1:
+        middle = (parsed + unparsed) // 2
+        if post(middle, content="")[1]["error"] == "missing_content":
+            parsed = middle
+        else:
+            unparsed = middle
+    # POST and GET run at the same call depth, as the server runs them.
+    results = [(post(depth), get()) for depth in range(parsed - 5, parsed + 1)]
+    assert {status for (status, _), _ in results} <= {200, 400}
+    errors = {
+        (output["error"], output["detail"]) for (status, output), _ in results if status == 400
+    }
+    # At the parser limit, a deeper call stack can make the deepest body unreadable.
+    assert errors <= {
+        ("invalid_metadata", "metadata is nested too deeply to return"),
+        ("invalid_json", "request body must be JSON"),
+    }
+    assert [status for _, (status, _) in results] == [200] * len(results)
+    assert len(results[-1][1][1]["entries"]) == sum(status == 200 for (status, _), _ in results)
 
 
 @pytest.mark.parametrize("field", ["session_id", "content", "source_tool"])
