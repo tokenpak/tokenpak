@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
+
+from tokenpak import _json_output
 
 SEP = "────────────────────────────────────────"
 
@@ -237,7 +238,7 @@ def print_budget_status(raw: bool = False) -> None:
     }
 
     if raw:
-        print(json.dumps(data, indent=2))
+        print(_json_output.dumps(data, indent=2))
         return
 
     hard_stop = cfg.get("hard_stop", False)
@@ -311,7 +312,7 @@ def print_budget_alerts(limit: int = 10, raw: bool = False) -> None:
     alerts = _get_recent_budget_alerts(limit=limit)
 
     if raw:
-        print(json.dumps(alerts, indent=2))
+        print(_json_output.dumps(alerts, indent=2))
         return
 
     print("TOKENPAK  |  Recent Budget Alerts")
@@ -345,7 +346,7 @@ def print_budget_history(days: int = 30, raw: bool = False) -> None:
     history = _budget_history(days=days)
 
     if raw:
-        print(json.dumps(history, indent=2))
+        print(_json_output.dumps(history, indent=2))
         return
 
     print(f"TOKENPAK  |  Budget History — Last {days} Days")
@@ -377,7 +378,7 @@ def print_budget_forecast(raw: bool = False) -> None:
     if raw:
         if monthly_limit:
             data["monthly_limit_usd"] = float(monthly_limit)
-        print(json.dumps(data, indent=2))
+        print(_json_output.dumps(data, indent=2))
         return
 
     print("TOKENPAK  |  Spend Forecast")
@@ -649,7 +650,7 @@ def print_budget_intelligence(raw: bool = False) -> None:
             "trend_7d_pct": trend_pct,
             "suggestions": suggestions,
         }
-        print(json.dumps(output, indent=2))
+        print(_json_output.dumps(output, indent=2))
         return
 
     print("TOKENPAK  |  Budget Intelligence")

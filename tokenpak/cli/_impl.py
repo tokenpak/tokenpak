@@ -10,7 +10,6 @@ the requests table so the command is useful before the first cron run.
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -265,6 +264,8 @@ def _print_fleet_json(
     since_days: int,
     live_fallback: bool,
 ) -> None:
+    from tokenpak import _json_output
+
     output: Dict[str, Any] = {
         "since_days": since_days,
         "source": "live_requests" if live_fallback else "rollup_daily",
@@ -292,4 +293,4 @@ def _print_fleet_json(
                 "saved_pct": _saved_pct(cost, saved, model=r.get("model")),
             }
         )
-    print(json.dumps(output, indent=2, default=str))
+    print(_json_output.dumps(output, indent=2, default=str))

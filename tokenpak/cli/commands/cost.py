@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import csv
 import io
-import json
 import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
 
+from tokenpak import _json_output
+from tokenpak.core.paths import get_db_path as _get_db_path
+
 # ---------------------------------------------------------------------------
 # DB helpers
 # ---------------------------------------------------------------------------
-from tokenpak.core.paths import get_db_path as _get_db_path
 
 
 def _monitor_db() -> str:
@@ -228,7 +229,7 @@ def print_summary(period: str = "today", raw: bool = False) -> None:
         print(f"✖ {data['error']}: {data.get('db', '')}")
         return
     if raw:
-        print(json.dumps(data, indent=2))
+        print(_json_output.dumps(data, indent=2))
         return
     label = _period_label(period)
     print(f"TOKENPAK  |  Cost — {label}")
@@ -245,7 +246,7 @@ def print_by_model(period: str = "today", raw: bool = False) -> None:
     """Print per-model cost breakdown."""
     rows = query_by_model(period)
     if raw:
-        print(json.dumps(rows, indent=2))
+        print(_json_output.dumps(rows, indent=2))
         return
     label = _period_label(period)
     print(f"TOKENPAK  |  Cost by Model — {label}")
@@ -269,7 +270,7 @@ def print_by_agent(period: str = "today", raw: bool = False) -> None:
     """Print per-agent (endpoint) cost breakdown."""
     rows = query_by_agent(period)
     if raw:
-        print(json.dumps(rows, indent=2))
+        print(_json_output.dumps(rows, indent=2))
         return
     label = _period_label(period)
     print(f"TOKENPAK  |  Cost by Agent — {label}")
@@ -322,9 +323,7 @@ def run_cost_cmd(args) -> None:
     if model_filter:
         data = query_summary(period, model=model_filter)
         if raw:
-            import json
-
-            print(json.dumps(data, indent=2))
+            print(_json_output.dumps(data, indent=2))
         else:
             label = _period_label(period)
             print(f"TOKENPAK  |  Cost — {label} (model: {model_filter})")

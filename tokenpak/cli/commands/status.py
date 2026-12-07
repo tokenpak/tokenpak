@@ -29,7 +29,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
-from tokenpak import _paths
+from tokenpak import _json_output, _paths
 
 if TYPE_CHECKING:
     from tokenpak.core.contracts.session_economics import SessionEconomics
@@ -1837,7 +1837,7 @@ def _run_json(
         "session_economics": _session_economics_json(proxy_base),
         "meme_lines": MEME_LINES,
     }
-    print(json.dumps(output, indent=2, default=str))
+    print(_json_output.dumps(output, indent=2, default=str))
 
 
 # ---------------------------------------------------------------------------
@@ -1889,7 +1889,9 @@ def run_full(
         # Fetch everything and dump
         session = _fetch(f"{proxy_base}/stats/session")
         deg = _fetch(f"{proxy_base}/degradation")
-        print(json.dumps({"health": health, "session": session, "degradation": deg}, indent=2))
+        print(
+            _json_output.dumps({"health": health, "session": session, "degradation": deg}, indent=2)
+        )
         return
 
     # --- Fetch session stats ---

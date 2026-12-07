@@ -6,6 +6,8 @@ import json
 import sys
 from datetime import datetime
 
+from tokenpak import _json_output
+
 try:
     import click
 
@@ -36,7 +38,7 @@ def run(
     session = data.get("session", {})
 
     if json_output:
-        print(json.dumps(data, indent=2))
+        print(_json_output.dumps(data, indent=2))
         return
 
     if not request:

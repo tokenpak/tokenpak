@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
 
-from tokenpak import _paths
+from tokenpak import _json_output, _paths
 from tokenpak.platform.capabilities import _detect_dashboard_capabilities
 
 try:
@@ -1090,7 +1090,7 @@ def run_dashboard(fleet: bool = False, json_export: bool = False, layout: str = 
     layout = _normalize_layout(layout)
     if json_export:
         data = collect_dashboard_snapshot(layout=layout)
-        print(json.dumps(data, indent=2, sort_keys=True))
+        print(_json_output.dumps(data, indent=2, sort_keys=True))
         return
 
     if fleet:
