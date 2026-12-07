@@ -16,6 +16,11 @@ from typing import Optional, cast
 
 AlertPayload = dict[str, object]
 
+
+class _ProxyHealthAnswer(dict[str, object]):
+    """A JSON object answer, including an empty object rather than a failed read."""
+
+
 try:
     import yaml as _yaml
 
@@ -105,7 +110,7 @@ def _get_default_rules() -> list[AlertRule]:
         ),
         AlertRule(
             name="proxy_down",
-            condition="health != 'ok'",
+            condition="proxy_unreachable",
             message="❌ TokenPak proxy is down!",
             cooldown_minutes=5,
         ),
@@ -187,14 +192,14 @@ def _get_proxy_stats() -> AlertPayload:
 
 
 def _get_proxy_health() -> AlertPayload:
-    """Fetch health status from proxy."""
+    """Fetch a health object from proxy, or return a plain empty dict on failure."""
     import urllib.request as _urlreq
 
     port = int(os.environ.get("TOKENPAK_PORT", "8766"))
     try:
         resp = _urlreq.urlopen(f"http://127.0.0.1:{port}/health", timeout=2)
         loaded: object = json.loads(resp.read())
-        return cast(AlertPayload, loaded) if isinstance(loaded, dict) else {}
+        return _ProxyHealthAnswer(loaded) if isinstance(loaded, dict) else {}
     except Exception:
         return {}
 
@@ -242,6 +247,10 @@ def evaluate_rule(
         elif ">=" in cond:
             threshold = float(cond.split(">= ")[1]) * 100
             return (value >= threshold, value)
+
+    elif cond == "proxy_unreachable":
+        # Plain empty dicts retain the failed-read sentinel used by callers.
+        return (not health and not isinstance(health, _ProxyHealthAnswer), None)
 
     elif "health" in cond:
         health_status = health.get("status", "unknown")
