@@ -2864,7 +2864,11 @@ def cmd_preview(args: CommandArgs) -> int | None:
         if args.verbose and prov:
             print()
             print("  Measurement provenance:")
-            print(f"    Input          {prov.input_source} ({prov.input_bytes:,} bytes)")
+            print(
+                _display_text(
+                    f"    Input          {prov.input_source} ({prov.input_bytes:,} bytes)"
+                )
+            )
             print(f"    Input SHA-256  {prov.input_sha256}")
             print(f"    Tokenizer      {prov.tokenizer}")
             print(f"    Stages run     {', '.join(prov.stages_run) or '(none)'}")
