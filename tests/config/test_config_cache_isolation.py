@@ -15,6 +15,8 @@ import sys
 
 import pytest
 
+_INHERITED_OVERRIDE_AT_COLLECTION = "TOKENPAK_CONFIG" in os.environ
+
 
 @pytest.fixture
 def config_loader():
@@ -24,6 +26,7 @@ def config_loader():
 
 
 def test_no_inherited_override():
+    assert not _INHERITED_OVERRIDE_AT_COLLECTION
     assert "TOKENPAK_CONFIG" not in os.environ
 
 
