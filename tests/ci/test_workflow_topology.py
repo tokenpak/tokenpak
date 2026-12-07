@@ -79,6 +79,20 @@ def test_pull_request_range_uses_the_feature_heads_merge_base() -> None:
     assert 'base="$(git merge-base "$base_tip" "$head")"' in commands
 
 
+PR_SECRET_SCAN_RANGE = (
+    "set -euo pipefail\n"
+    'if [ "${{ github.event_name }}" = "pull_request" ]; then\n'
+    '  head="${{ github.event.pull_request.head.sha }}"\n'
+    '  base_tip="refs/remotes/origin/$BASE_REF"\n'
+    '  if ! git show-ref --verify --quiet "$base_tip"; then\n'
+    '    git fetch origin "refs/heads/$BASE_REF:$base_tip"\n'
+    "  fi\n"
+    '  base="$(git merge-base "$base_tip" "$head")"\n'
+    "else\n"
+)
+SECRET_SCAN_ENV = {"BASE_REF": "${{ github.base_ref }}"}
+
+
 def test_trust_baseline_is_always_on_and_runs_canonical_baselines() -> None:
     job = _workflow()["jobs"]["trust_baseline"]
     commands = _commands(job)
@@ -1438,6 +1452,90 @@ def _assert_benchmark_gate_topology(workflow: dict) -> None:
     ], "benchmark gate job context changed: steps"
 
 
+GITLEAKS_INSTALL_STEP = {
+    "name": "Install gitleaks",
+    "env": {
+        "GITLEAKS_VERSION": "8.18.4",
+        "GITLEAKS_SHA256": "ba6dbb656933921c775ee5a2d1c13a91046e7952e9d919f9bac4cec61d628e7d",
+    },
+    "run": "set -euo pipefail\n"
+    'url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}'
+    '/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"\n'
+    'curl -sSfL "$url" -o /tmp/gitleaks.tar.gz\n'
+    "printf '%s  %s\\n' \"$GITLEAKS_SHA256\" /tmp/gitleaks.tar.gz | sha256sum --check -\n"
+    "tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks\n"
+    "sudo install /tmp/gitleaks /usr/local/bin/gitleaks\n"
+    "gitleaks version\n",
+}
+
+
+def _assert_secret_scan_topology(workflow: dict) -> None:
+    assert {key: value for key, value in workflow.items() if key != "jobs"} == {
+        "name": "Secret Scan",
+        "on": {
+            "push": {"branches": ["main", "develop"]},
+            "pull_request": {"branches": ["main", "develop"]},
+        },
+        "concurrency": {
+            "group": "${{ github.workflow }}-${{ github.ref }}",
+            "cancel-in-progress": "true",
+        },
+        "permissions": {"contents": "read"},
+    }
+    job = workflow["jobs"]["gitleaks"]
+    assert {key: value for key, value in job.items() if key != "steps"} == {
+        "name": "Scan for committed secrets",
+        "runs-on": "ubuntu-latest",
+    }
+    steps = job["steps"]
+    assert steps[:4] == [
+        {
+            "uses": _assert_action(steps[0], "actions/checkout"),
+            "with": {"fetch-depth": "0"},
+        },
+        GITLEAKS_INSTALL_STEP,
+        {
+            "name": "Resolve commit range",
+            "id": "range",
+            "env": SECRET_SCAN_ENV,
+            "run": PR_SECRET_SCAN_RANGE
+            + (
+                '  base="${{ github.event.before }}"\n'
+                '  head="${{ github.sha }}"\n'
+                "fi\n"
+                "# First push to a new branch reports an all-zero base; fall back to a\n"
+                "# full scan in that case.\n"
+                'if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then\n'
+                '  echo "log_opts=" >> "$GITHUB_OUTPUT"\n'
+                "else\n"
+                '  echo "log_opts=${base}..${head}" >> "$GITHUB_OUTPUT"\n'
+                "fi\n"
+            ),
+        },
+        {
+            "name": "Detect secrets",
+            "run": (
+                "set -euo pipefail\n"
+                "# New secrets in the pushed / PR commits fail the job. Scoping to the\n"
+                "# incoming range avoids re-flagging pre-existing test fixtures while\n"
+                "# still blocking any newly introduced credential.\n"
+                'if [ -n "${{ steps.range.outputs.log_opts }}" ]; then\n'
+                "  gitleaks detect \\\n"
+                "    --source . \\\n"
+                '    --log-opts="${{ steps.range.outputs.log_opts }}" \\\n'
+                "    --redact --no-banner --exit-code 1 \\\n"
+                "    --report-format sarif --report-path gitleaks-report.sarif\n"
+                "else\n"
+                "  gitleaks detect \\\n"
+                "    --source . \\\n"
+                "    --redact --no-banner --exit-code 1 \\\n"
+                "    --report-format sarif --report-path gitleaks-report.sarif\n"
+                "fi\n"
+            ),
+        },
+    ]
+
+
 def _assert_trust_gate_topology(workflow: dict) -> None:
     assert {key: value for key, value in workflow.items() if key != "jobs"} == (
         RISK_SELECTED_CONTEXT
@@ -1504,28 +1602,21 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
             "  --annotation error\n",
         },
         {"name": TRUST_STEP, "id": "trust_conformance", "run": TRUST_RUN},
-        {
-            "name": "Install gitleaks",
-            "env": {
-                "GITLEAKS_VERSION": "8.18.4",
-                "GITLEAKS_SHA256": "ba6dbb656933921c775ee5a2d1c13a91046e7952e9d919f9bac4cec61d628e7d",
-            },
-            "run": "set -euo pipefail\n"
-            'url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}'
-            '/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"\n'
-            'curl -sSfL "$url" -o /tmp/gitleaks.tar.gz\n'
-            "printf '%s  %s\\n' \"$GITLEAKS_SHA256\" /tmp/gitleaks.tar.gz | sha256sum --check -\n"
-            "tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks\n"
-            "sudo install /tmp/gitleaks /usr/local/bin/gitleaks\n"
-            "gitleaks version\n",
-        },
+        GITLEAKS_INSTALL_STEP,
         {
             "name": "Scan incoming commits for secrets",
-            "run": "gitleaks detect \\\n"
-            "  --source . \\\n"
-            '  --log-opts="${{ needs.changes.outputs.base }}..${{ needs.changes.outputs.head }}" \\\n'
-            "  --redact --no-banner --exit-code 1 \\\n"
-            "  --report-format sarif --report-path gitleaks-report.sarif\n",
+            "env": SECRET_SCAN_ENV,
+            "run": PR_SECRET_SCAN_RANGE
+            + (
+                '  base="${{ needs.changes.outputs.base }}"\n'
+                '  head="${{ needs.changes.outputs.head }}"\n'
+                "fi\n"
+                "gitleaks detect \\\n"
+                "  --source . \\\n"
+                '  --log-opts="$base..$head" \\\n'
+                "  --redact --no-banner --exit-code 1 \\\n"
+                "  --report-format sarif --report-path gitleaks-report.sarif\n"
+            ),
         },
         {
             "name": "Upload trust evidence",
@@ -1583,6 +1674,49 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
 def test_benchmark_and_trust_gate_topology() -> None:
     _assert_benchmark_gate_topology(_benchmarks_workflow())
     _assert_trust_gate_topology(_workflow())
+
+
+def _secret_scan_workflow() -> dict:
+    return yaml.load(
+        (WORKFLOWS / "secret-scan.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
+
+
+def test_secret_scan_topology() -> None:
+    _assert_secret_scan_topology(_secret_scan_workflow())
+
+
+@pytest.mark.parametrize(
+    ("load", "check", "job", "step_name", "stale_base"),
+    [
+        (
+            _secret_scan_workflow,
+            _assert_secret_scan_topology,
+            "gitleaks",
+            "Resolve commit range",
+            "${{ github.event.pull_request.base.sha }}",
+        ),
+        (
+            _workflow,
+            _assert_trust_gate_topology,
+            "trust_baseline",
+            "Scan incoming commits for secrets",
+            "${{ needs.changes.outputs.base }}",
+        ),
+    ],
+)
+def test_secret_scan_topology_rejects_a_stale_pull_request_base(
+    load, check, job: str, step_name: str, stale_base: str
+) -> None:
+    workflow = load()
+    step = _named_step(workflow, job, step_name)
+    step["run"] = _replaced(
+        step["run"],
+        'base="$(git merge-base "$base_tip" "$head")"',
+        f'base="{stale_base}"',
+    )
+    with pytest.raises(AssertionError):
+        check(workflow)
 
 
 def _gate_target(workflow: dict, gate: str, level: str) -> dict:
