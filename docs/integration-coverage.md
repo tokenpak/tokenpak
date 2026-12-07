@@ -2,7 +2,7 @@
 title: Integration coverage baseline
 rung: 5
 audience: Developers evaluating the integration test surface and coverage gaps.
-updated: 2026-12-05
+updated: 2026-12-06
 status: current
 ---
 
@@ -103,19 +103,22 @@ The current combined command, run from the checkout root in that environment, is
 pytest tests/ -q --tb=short --cov=tokenpak --cov-report=xml:coverage-combined.xml --cov-report=term-missing --cov-precision=12 --cov-fail-under=56
 ```
 
-On 2026-12-05, against main `b569d779cea80d297e8f7a6456bcd2a2f59dd61d`
-with only this dependency/documentation patch applied, the command accepted
-all options and produced both reports. Terminal coverage was
-**58.989924336010%**: 61,123 covered of 103,616 statements (42,493 missing).
-The XML reported the same covered/valid counts and `line-rate="0.5899"`.
-The 56% coverage requirement passed, but pytest exited **1**: 15,452 passed,
-330 skipped, one failed, 57 warnings and 13 subtests passed in 1,126.10 seconds.
-The failure was
-`tests/test_update_pep668.py::test_explicit_update_returns_nonzero_on_package_manager_failure`;
-its assertion at line 137 also failed in an isolated run on the unmodified
-main revision above. This result verifies plugin compatibility, not a green
-full suite. An isolated pytest-cov 4.1.0 probe of the same command exited 4
-because `--cov-precision=12` was unrecognized.
+On 2026-12-06, at `16b26348e7cb4a3e24046a86eb9acb256c1a2ea0`
+(main `5e0b357f1b2a0d7921c55689d607f1d8df8bbe53` merged into this
+dependency/documentation branch), the command accepted all options and
+produced both reports. Terminal coverage was **59.522137007919%**:
+61,856 covered of 103,921 statements (42,065 missing). The XML reported
+the same covered/valid counts and `line-rate="0.5952"`.
+The 56% coverage requirement passed, and pytest exited **0**: 17,466 passed,
+331 skipped, 57 warnings and 13 subtests passed in 1,206.36 seconds.
+
+This refresh includes PR #639, which isolates
+`tests/test_update_pep668.py::test_explicit_update_returns_nonzero_on_package_manager_failure`
+from pending-update state. That test caused the earlier 2026-12-05 combined
+run to exit 1. The focused update suites now pass on both the merged main
+base and this branch (68 tests each), preserving pending-update behavior.
+An isolated pytest-cov 4.1.0 probe of the same command still exited 4 because
+`--cov-precision=12` was unrecognized.
 
 The frozen `dev` lockfile install also succeeded on Python 3.12.3 using
 `uv sync --frozen --python /usr/bin/python3 --extra dev` in a separate virtual
@@ -143,4 +146,4 @@ To reproduce the ranking, count each XML class's `lines/line` elements with
 `hits="0"` and sort descending. This is line coverage, not branch coverage,
 client compatibility qualification or end-to-end provider validation. Python
 3.10 and 3.11 were not run locally. The full-extra combined result above retains
-its failure, skips and denominator separately from this integration-only ranking.
+its exit status, skips and denominator separately from this integration-only ranking.
