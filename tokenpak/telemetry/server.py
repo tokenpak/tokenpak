@@ -8,7 +8,6 @@ Phase 5B: Query endpoints (/v1/summary, /v1/timeseries, /v1/traces, etc.)
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -23,6 +22,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse as _JSONResponse
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, FiniteFloat
 from pydantic import model_validator as _model_validator
+
+from tokenpak import _json_output
 
 
 def _require_utf8(value: str) -> str:
@@ -636,7 +637,7 @@ def create_app(
                 "segments": result.get("segments", []),
             }
             return Response(
-                content=json.dumps(bundle, indent=2, default=str),
+                content=_json_output.dumps(bundle, indent=2, default=str),
                 media_type="application/json",
                 headers={"Content-Disposition": f"attachment; filename=trace_{trace_id}.json"},
             )
