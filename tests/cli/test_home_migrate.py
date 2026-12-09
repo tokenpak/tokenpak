@@ -253,8 +253,10 @@ def test_migration_lock_io_failure_preserves_receipt(homes, monkeypatch, capsys,
     assert run(apply=True) == 0
 
 
-@pytest.mark.parametrize("occupant", ["directory", "directory-link", "dangling-link"])
+@pytest.mark.parametrize("occupant", ["directory", "directory-link", "dangling-link", "file-link"])
 def test_migration_lock_occupant_is_preserved(homes, tmp_path, capsys, occupant):
+    if occupant == "file-link" and not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("the platform has no no-follow open flag")
     legacy, canonical = homes
     _split_fixture(legacy, canonical)
     _old_receipt(legacy, canonical, {"COPY": 1})
@@ -266,7 +268,9 @@ def test_migration_lock_occupant_is_preserved(homes, tmp_path, capsys, occupant)
         target = tmp_path / "lock-target"
         if occupant == "directory-link":
             target.mkdir()
-        _make_symlink(lock, target, target_is_directory=True)
+        if occupant == "file-link":
+            target.write_bytes(b"existing lock target")
+        _make_symlink(lock, target, target_is_directory=occupant != "file-link")
     mode = lock.lstat().st_mode
     assert run(apply=True, as_json=True) == EXIT_BUSY
     assert str(lock) in capsys.readouterr().err
@@ -274,7 +278,52 @@ def test_migration_lock_occupant_is_preserved(homes, tmp_path, capsys, occupant)
     assert lock.lstat().st_mode == mode
     if occupant != "directory":
         assert Path(_readlink(lock)) == target
-        assert target.exists() == (occupant == "directory-link")
+        assert target.exists() == (occupant != "dangling-link")
+        if occupant == "file-link":
+            assert target.read_bytes() == b"existing lock target"
+
+
+def test_migration_refuses_nonregular_open_lock(homes, monkeypatch, capsys):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    _old_receipt(legacy, canonical, {"COPY": 1})
+    lock = legacy.parent / ".tokenpak-home-migrate.lock"
+    lock.write_bytes(b"existing lock")
+    before = tree_hash(legacy.parent)
+    mode = lock.stat().st_mode
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", lambda fd: SimpleNamespace(st_mode=stat.S_IFIFO))
+        assert run(apply=True) == EXIT_BUSY
+    assert "migration lock must be a regular file" in capsys.readouterr().err
+    assert tree_hash(legacy.parent) == before
+    assert lock.stat().st_mode == mode
+
+
+def test_migration_refuses_while_thread_resolves_lock(homes, capsys):
+    import threading
+
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    _old_receipt(legacy, canonical, {"COPY": 1})
+    before = tree_hash(legacy.parent)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_mutex():
+        with home_migrate._APPLY_MUTEX:
+            entered.set()
+            release.wait(timeout=10)
+
+    thread = threading.Thread(target=hold_mutex)
+    thread.start()
+    try:
+        assert entered.wait(timeout=5)
+        assert run(apply=True) == EXIT_BUSY
+        assert "another home migration" in capsys.readouterr().err
+        assert tree_hash(legacy.parent) == before
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
 
 
 def test_migration_locks_before_resolving_data_homes(homes, monkeypatch):
@@ -775,6 +824,8 @@ def test_jsonl_merge_preserves_physical_records(homes, original, legacy_text, ap
     "legacy_prefix", [pytest.param(b"", id="plain-legacy"), pytest.param(BOM_UTF8, id="bom-legacy")]
 )
 def test_jsonl_merge_preserves_bom_prefix(homes, original, separator, legacy_prefix):
+    from tokenpak.cli import aggregate, request_explorer
+
     legacy, canonical = homes
     canonical.mkdir()
     target = canonical / "requests.jsonl"
@@ -797,6 +848,8 @@ def test_jsonl_merge_preserves_bom_prefix(homes, original, separator, legacy_pre
         assert terminator == ""
         expected_rows = [{"i": 0}, {"i": 1}] if separator else [{"i": 1}]
         assert [json.loads(line) for line in lines] == expected_rows
+        assert aggregate.load_requests(target) == expected_rows
+        assert request_explorer.load_requests(target) == expected_rows
         assert actual == original + separator + record
 
 

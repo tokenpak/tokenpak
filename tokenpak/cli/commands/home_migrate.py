@@ -51,6 +51,7 @@ from os import fstat
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from tokenpak._paths import LEGACY_DIRNAME
 from tokenpak.cli.exit_codes import EXIT_BUSY, EXIT_FAILURE, EXIT_OK
 
 COPY = "COPY"
@@ -109,7 +110,9 @@ def _apply_lock(parent: Optional[Path] = None) -> Iterator[None]:
         if getattr(_APPLY_OWNER, "pid", None) == os.getpid():
             yield
             return
-        path = (parent if parent is not None else Path.home()) / ".tokenpak-home-migrate.lock"
+        path = (
+            parent if parent is not None else Path.home()
+        ) / f"{LEGACY_DIRNAME}-home-migrate.lock"
         try:
             # Do not create the target of a dangling link or truncate an occupant.
             _write_stat(path)
