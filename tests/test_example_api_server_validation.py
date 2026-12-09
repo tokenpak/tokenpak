@@ -1,4 +1,7 @@
 import pytest
+
+pytest.importorskip("fastapi", exc_type=ModuleNotFoundError)
+
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 

@@ -13,6 +13,7 @@ from fastapi import APIRouter, FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 
+from tokenpak import _json_output
 from tokenpak.dashboard.settings_persistence import (
     load_settings_context,
     validate_settings,
@@ -408,9 +409,9 @@ def dashboard_time_series(
             "window": window,
             "rollup_count": len(rollups),
             "chart_labels": json.dumps([r["timestamp"] for r in rollups]),
-            "tokens_data": json.dumps([r["total_tokens"] for r in rollups]),
-            "cache_data": json.dumps([r["cache_tokens"] for r in rollups]),
-            "requests_data": json.dumps([r["request_count"] for r in rollups]),
+            "tokens_data": _json_output.dumps([r["total_tokens"] for r in rollups]),
+            "cache_data": _json_output.dumps([r["cache_tokens"] for r in rollups]),
+            "requests_data": _json_output.dumps([r["request_count"] for r in rollups]),
         },
     )
 
@@ -483,8 +484,8 @@ def dashboard_timeline(request: Request, hours: int = Query(24, ge=1, le=168)):
 
     # Extract chart data
     chart_labels = json.dumps([b["hour"] for b in buckets])
-    chart_costs = json.dumps([round(b["cost"], 4) for b in buckets])
-    chart_requests = json.dumps([b["requests"] for b in buckets])
+    chart_costs = _json_output.dumps([round(b["cost"], 4) for b in buckets])
+    chart_requests = _json_output.dumps([b["requests"] for b in buckets])
 
     return templates.TemplateResponse(
         request,
@@ -537,12 +538,16 @@ def dashboard_audit(request: Request, date_str: Optional[str] = Query(None, alia
 
     # Prepare chart data
     models_labels = json.dumps(list(audit["models"].keys()))
-    models_costs = json.dumps([audit["models"][m]["cost"] for m in audit["models"].keys()])
-    models_pcts = json.dumps([audit["models"][m]["percentage"] for m in audit["models"].keys()])
+    models_costs = _json_output.dumps([audit["models"][m]["cost"] for m in audit["models"].keys()])
+    models_pcts = _json_output.dumps(
+        [audit["models"][m]["percentage"] for m in audit["models"].keys()]
+    )
 
     features_labels = json.dumps(list(audit["features"].keys()))
-    features_costs = json.dumps([audit["features"][f]["cost"] for f in audit["features"].keys()])
-    features_pcts = json.dumps(
+    features_costs = _json_output.dumps(
+        [audit["features"][f]["cost"] for f in audit["features"].keys()]
+    )
+    features_pcts = _json_output.dumps(
         [audit["features"][f]["percentage"] for f in audit["features"].keys()]
     )
 

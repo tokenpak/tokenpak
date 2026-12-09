@@ -42,13 +42,20 @@ import stat
 import sys
 import tempfile
 import time
+import uuid
 from codecs import BOM_UTF8
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
+from os import fstat
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from tokenpak.cli.exit_codes import EXIT_BUSY, EXIT_FAILURE, EXIT_OK
+
+if os.name != "nt":
+    from fcntl import LOCK_EX as _LOCK_EX
+    from fcntl import LOCK_NB as _LOCK_NB
+    from fcntl import flock as _flock
 
 COPY = "COPY"
 MERGE = "MERGE"
@@ -127,6 +134,7 @@ class _Ctx:
     backed_up: set[Path] = field(default_factory=set)
     counter: int = 0
     checking_links: bool = False
+    staging_paths: set[Path] = field(default_factory=set)
 
     @property
     def backup_root(self) -> Path:
@@ -156,7 +164,7 @@ def _write_stat(path: Path) -> Optional[os.stat_result]:
         return path.stat()
     except (FileNotFoundError, NotADirectoryError):
         if os.path.lexists(path):
-            raise FileNotFoundError(errno.ENOENT, "destination is a dangling link", path)
+            raise FileNotFoundError(errno.ENOENT, f"destination is a dangling link: {path}")
         return None
 
 
@@ -419,6 +427,7 @@ def _virtual_table_db(snap: Path, dest: Path, rel: str, ctx: _Ctx, same: bool) -
         _backup(side, ctx)
         reader = sqlite3.connect(str(snap))
         try:
+            _check_staging_path(tmp, ctx.canonical)
             writer = sqlite3.connect(str(tmp))
             try:
                 reader.backup(writer)
@@ -467,6 +476,143 @@ def _check_unlocked(path: Path) -> None:
         raise
 
 
+#: SQLite's lock bytes (``os_unix.c``, ``os_win.c``): PENDING, RESERVED and the
+#: 510-byte SHARED range of the database file, and the WAL writer lock in its
+#: ``-shm`` file.
+_PENDING_BYTE = 0x40000000
+_DB_LOCK_BYTES = 512
+_SHM_WRITER_BYTE = 120
+
+
+def _posix_lock_held(fd: int, start: int, length: int) -> bool:
+    """Whether another process holds a write lock on bytes of *fd* (POSIX).
+
+    Asks for a read lock and releases it at once. SQLite readers take read
+    locks too, so only a write lock, which only a writer holds, refuses it.
+    """
+    import fcntl
+
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, length, start)
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EAGAIN):
+            return True
+        raise
+    fcntl.lockf(fd, fcntl.LOCK_UN, length, start)
+    return False
+
+
+def _windows_lock_held(fd: int, start: int, length: int) -> bool:
+    """Whether another handle holds a lock on bytes of *fd* (Windows).
+
+    The lock asked for here is exclusive, so it is asked only of bytes that
+    SQLite readers do not hold: PENDING (a reader holds it only for the moment
+    it takes its shared lock, and retries), RESERVED and the WAL writer byte.
+    """
+    import msvcrt
+
+    os.lseek(fd, start, os.SEEK_SET)
+    try:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, length)
+    except OSError as error:
+        if error.errno == errno.EACCES:
+            return True
+        raise
+    os.lseek(fd, start, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_UNLCK, length)
+    return False
+
+
+def _open_here() -> set[tuple[int, int]]:
+    """Device and inode of each file this process has open (POSIX)."""
+    for listing in ("/proc/self/fd", "/dev/fd"):
+        try:
+            names = os.listdir(listing)
+        except OSError:
+            continue
+        found: set[tuple[int, int]] = set()
+        for name in names:
+            try:
+                info = os.fstat(int(name))
+            except (OSError, ValueError):
+                continue
+            found.add((info.st_dev, info.st_ino))
+        return found
+    raise OSError("cannot list the files this process has open (no /proc/self/fd or /dev/fd)")
+
+
+def _refuse_if_open_here(path: str) -> None:
+    """Raise :class:`OSError` when this process already has *path* open.
+
+    POSIX record locks belong to the process, and closing any descriptor of a
+    file drops every lock the process holds on it, a SQLite connection's
+    included. A file this process holds is therefore not opened to read its
+    header or its locks. Windows locks belong to the handle, so this is POSIX
+    only. A missing *path* raises :class:`FileNotFoundError`.
+    """
+    try:
+        import fcntl  # noqa: F401
+    except ImportError:
+        return
+    info = os.stat(path)
+    if (info.st_dev, info.st_ino) in _open_here():
+        raise OSError(
+            f"{path} is already open in this process, and reading it would release "
+            "this process's SQLite locks on it"
+        )
+
+
+def _lock_held(path: str, held: Any, start: int, length: int) -> bool:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode) and held(fd, start, length)
+    finally:
+        os.close(fd)
+
+
+def _check_no_writer(path: Path) -> None:
+    """Raise :class:`_Busy` when another process holds a SQLite write lock on *path*.
+
+    Unlike :func:`_check_unlocked`, this opens no SQLite connection, so it
+    leaves the database, its ``-wal`` and its ``-shm`` exactly as they were: a
+    connection that closes last checkpoints the WAL and deletes both files. It
+    reads the locks a writer holds instead: RESERVED, PENDING or EXCLUSIVE on
+    the database file, or the WAL writer lock in the ``-shm`` file. The dry run
+    and ``doctor`` use it; ``--apply`` keeps :func:`_check_unlocked`.
+
+    POSIX record locks belong to the process, and closing any descriptor of a
+    file drops them, so a database or ``-shm`` that this process already has
+    open is reported as unverifiable (:func:`_refuse_if_open_here`) rather
+    than opened.
+    """
+    try:
+        import fcntl  # noqa: F401
+    except ImportError:
+        try:
+            import msvcrt  # noqa: F401
+        except ImportError:
+            raise OSError(
+                "this platform cannot check for a SQLite write lock without opening the database"
+            ) from None
+        held, db_bytes = _windows_lock_held, (_PENDING_BYTE, 2)
+    else:
+        held, db_bytes = _posix_lock_held, (_PENDING_BYTE, _DB_LOCK_BYTES)
+    _refuse_if_open_here(str(path))
+    if _lock_held(str(path), held, *db_bytes):
+        raise _Busy(f"{path.name} is locked")
+    shms = dict.fromkeys((f"{path}-shm", f"{os.path.realpath(path)}-shm"))
+    for shm in shms:
+        try:
+            _refuse_if_open_here(shm)
+            locked = _lock_held(shm, held, _SHM_WRITER_BYTE, 1)
+        except FileNotFoundError:
+            # No -shm means no connection is using the WAL.
+            continue
+        if locked:
+            raise _Busy(f"{path.name} is locked")
+
+
 def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     try:
         snap = _snapshot(src, ctx)
@@ -478,6 +624,7 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
             _mkdirs(dest.parent)
             reader = sqlite3.connect(str(snap))
             try:
+                _check_staging_path(tmp, ctx.canonical)
                 writer = sqlite3.connect(str(tmp))
                 try:
                     reader.backup(writer)
@@ -548,6 +695,7 @@ def _copy_file(src: Path, dest: Path, ctx: _Ctx, *, force_private: bool = False)
     if not ctx.apply:
         return
     _mkdirs(dest.parent)
+    _check_staging_path(tmp, ctx.canonical)
     shutil.copyfile(src, tmp)
     os.chmod(tmp, 0o600 if force_private else _private_mode(src))
     os.replace(tmp, dest)
@@ -580,7 +728,7 @@ def _check_entry_link(path: Path, relative: str, label: str, *, staging: bool = 
             ) from error
 
 
-def _check_staging_path(path: Path, canonical: Path, *, allow_directory: bool = False) -> None:
+def _check_staging_path(path: Path, canonical: Path) -> None:
     relative = path.relative_to(canonical).as_posix()
     _check_entry_link(path, relative, "migration temporary path", staging=True)
     try:
@@ -594,8 +742,6 @@ def _check_staging_path(path: Path, canonical: Path, *, allow_directory: bool = 
             )
         ) from error
     plain_file = stat.S_ISREG(entry.st_mode)
-    if allow_directory and stat.S_ISDIR(entry.st_mode):
-        plain_file = True
     if not plain_file or getattr(entry, "st_reparse_tag", 0):
         raise _UnsafeLink(
             _LinkConflict(
@@ -607,13 +753,8 @@ def _check_staging_path(path: Path, canonical: Path, *, allow_directory: bool = 
 def _copy_staging_path(dest: Path, ctx: _Ctx) -> Path:
     path = dest.with_name(f".{dest.name}.migrate-tmp")
     _check_staging_path(path, ctx.canonical)
+    ctx.staging_paths.add(path)
     return path
-
-
-def _receipt_staging_path(canonical: Path) -> Path:
-    from tokenpak import _paths
-
-    return canonical / f".{_paths.MIGRATION_RECEIPT}.tmp"
 
 
 def _is_dangling(path: Path) -> bool:
@@ -998,6 +1139,7 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     tmp = _copy_staging_path(dest, ctx)
     if ctx.apply:
         _backup(dest, ctx)
+        _check_staging_path(tmp, ctx.canonical)
         tmp.write_bytes(merged.encode("utf-8"))
         os.chmod(tmp, _private_mode(dest))
         os.replace(tmp, dest)
@@ -1109,8 +1251,14 @@ def _open_by_others(roots: list[Path]) -> list[str]:
     return sorted(held)
 
 
-def busy_reasons(legacy: Path, canonical: Path, *, wait: bool = True) -> list[str]:
-    """Why a migration must not write right now. Empty means clear."""
+def busy_reasons(
+    legacy: Path, canonical: Path, *, wait: bool = True, read_only: bool = False
+) -> list[str]:
+    """Why a migration must not write right now. Empty means clear.
+
+    With ``read_only``, database locks are read without opening a SQLite
+    connection (:func:`_check_no_writer`), so the check changes no file.
+    """
     from tokenpak.cli.commands import update_apply
 
     reasons: list[str] = []
@@ -1126,16 +1274,41 @@ def busy_reasons(legacy: Path, canonical: Path, *, wait: bool = True) -> list[st
             reasons.append(f"a running process has {held} open (a companion session is active)")
     except OSError as error:
         errors.append(f"open database probe: {error}")
-    for locked in _locked_targets(canonical, errors):
+    check = _check_no_writer if read_only else _check_unlocked
+    guard = _refuse_if_open_here if read_only else None
+    for locked in _locked_targets(canonical, errors, check=check, guard=guard):
         reasons.append(f"{locked} is locked by another connection")
     if errors and not reasons:
         raise _IdleProbeError("; ".join(errors))
     return reasons
 
 
-def _locked_targets(canonical: Path, errors: list[str]) -> Iterator[str]:
-    """Existing canonical state databases that cannot take a write lock now."""
+def _preview_idle_check(legacy: Path, canonical: Path) -> tuple[list[str], Optional[str]]:
+    """Report activity or an unverifiable idle check without waiting or writing.
+
+    Activity wins over a probe failure: the failure is reported only when no
+    activity was found.
+    """
+    try:
+        return busy_reasons(legacy, canonical, wait=False, read_only=True), None
+    except _IdleProbeError as error:
+        return [], str(error)
+    except Exception as error:
+        return [], f"{legacy} -> {canonical}: {error}"
+
+
+def _locked_targets(
+    canonical: Path, errors: list[str], *, check: Any = None, guard: Any = None
+) -> Iterator[str]:
+    """Existing canonical state databases that cannot take a write lock now.
+
+    *check* raises :class:`_Busy` for a locked database (default :func:`_check_unlocked`).
+    *guard*, when given, runs on each candidate file before its header is read
+    and raises :class:`OSError` when the file must not be opened.
+    """
     from tokenpak import _paths
+
+    check = check or _check_unlocked
 
     def visit(path: Path, *, top: bool = False) -> Iterator[str]:
         try:
@@ -1143,8 +1316,11 @@ def _locked_targets(canonical: Path, errors: list[str]) -> Iterator[str]:
             if stat.S_ISDIR(mode) and (top or not path.is_symlink()):
                 for child in sorted(path.iterdir()):
                     yield from visit(child)
-            elif stat.S_ISREG(mode) and _is_sqlite(path, strict=True):
-                _check_unlocked(path)
+            elif stat.S_ISREG(mode) and path.name.endswith(_SQLITE_SUFFIXES):
+                if guard is not None:
+                    guard(str(path))
+                if _is_sqlite_content(path, strict=True):
+                    check(path)
         except _Busy:
             yield str(path.relative_to(canonical))
         except (FileNotFoundError, NotADirectoryError):
@@ -1179,7 +1355,12 @@ def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Op
 
 
 def _build(
-    legacy: Path, canonical: Path, *, apply: bool, checking_links: bool = False
+    legacy: Path,
+    canonical: Path,
+    *,
+    apply: bool,
+    checking_links: bool = False,
+    staging_paths: Optional[set[Path]] = None,
 ) -> tuple[list[Item], Optional[Path]]:
     from tokenpak import _paths
 
@@ -1187,6 +1368,8 @@ def _build(
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     with tempfile.TemporaryDirectory(prefix="tokenpak-home-migrate-") as scratch:
         ctx = _Ctx(legacy, canonical, apply, Path(scratch), stamp, checking_links=checking_links)
+        if staging_paths is not None:
+            ctx.staging_paths = staging_paths
         for entry in sorted(legacy.iterdir(), key=lambda p: p.name):
             if entry.name in state:
                 try:
@@ -1204,6 +1387,41 @@ def _build(
 # --------------------------------------------------------------------------
 # Output
 # --------------------------------------------------------------------------
+
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _escape_surrogate(match: re.Match[str]) -> str:
+    code = ord(match.group())
+    if 0xDC80 <= code <= 0xDCFF:  # an undecodable filename byte (surrogateescape)
+        return f"\\x{code - 0xDC00:02x}"
+    return f"\\u{code:04x}"
+
+
+def _shown(text: object) -> str:
+    """*text* for display: undecodable filename bytes are written as ``\\xNN``.
+
+    Python decodes a filename byte that is not UTF-8 to a lone surrogate, which a
+    strict UTF-8 stream cannot encode and JSON readers may reject. Valid Unicode
+    is returned unchanged. Only output uses this; file operations keep the path.
+    """
+    return _SURROGATE.sub(_escape_surrogate, str(text))
+
+
+def _shown_tree(value: Any) -> Any:
+    """A JSON-ready copy of *value* with every string passed through :func:`_shown`."""
+    if isinstance(value, str):
+        return _shown(value)
+    if isinstance(value, dict):
+        return {_shown_tree(k): _shown_tree(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_shown_tree(v) for v in value]
+    return value
+
+
+def _emit(text: object = "", *, file: Any = None) -> None:
+    """Print one line of ``home migrate`` output safely (see :func:`_shown`)."""
+    print(_shown(text), file=file)
 
 
 def _collapse(items: list[Item]) -> Iterator[tuple[str, str, str]]:
@@ -1237,21 +1455,21 @@ def _collapse(items: list[Item]) -> Iterator[tuple[str, str, str]]:
 
 def _print_plan(items: list[Item], *, apply: bool, legacy: Path, canonical: Path) -> None:
     verb = "Applied" if apply else "Plan (dry run, nothing was changed)"
-    print(f"{verb}: {legacy} -> {canonical}\n")
+    _emit(f"{verb}: {legacy} -> {canonical}\n")
     state_items = [i for i in items if i.action != KEEP_LEGACY]
     for action, path, detail in _collapse(state_items):
         tail = f"  {detail}" if detail else ""
-        print(f"  {action:<17} {path}{tail}")
+        _emit(f"  {action:<17} {path}{tail}")
     kept = [i.path for i in items if i.action == KEEP_LEGACY]
     if kept:
-        print(f"\nLeft in place (not TokenPak state, {len(kept)} entries):")
+        _emit(f"\nLeft in place (not TokenPak state, {len(kept)} entries):")
         line = "  "
         for name in kept:
             if len(line) + len(name) + 2 > 78:
-                print(line.rstrip(", "))
+                _emit(line.rstrip(", "))
                 line = "  "
             line += name + ", "
-        print(line.rstrip(", "))
+        _emit(line.rstrip(", "))
 
 
 def _summary(items: list[Item]) -> dict[str, int]:
@@ -1262,8 +1480,48 @@ def _summary(items: list[Item]) -> dict[str, int]:
 
 
 @contextmanager
+def _windows_migration_lock(directory: Path) -> Iterator[None]:
+    """Serialize aliases of a directory without creating a file in the home."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateMutexW
+    create.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    create.restype = wintypes.HANDLE
+    wait = kernel.WaitForSingleObject
+    wait.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    wait.restype = wintypes.DWORD
+    release = kernel.ReleaseMutex
+    release.argtypes = [wintypes.HANDLE]
+    release.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    identity = os.path.normcase(str(directory.resolve(strict=True)))
+    digest = hashlib.sha256(identity.encode("utf-8", errors="surrogatepass")).hexdigest()
+    handle = create(None, False, f"Global\\TokenPakHomeMigration-{digest}")
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    acquired = False
+    try:
+        result = wait(handle, 0)
+        # An abandoned mutex is acquired too; the previous writer has exited.
+        if result not in (0, 0x80):
+            if result == 0x102:
+                raise BlockingIOError(errno.EAGAIN, "another migration holds the lock", directory)
+            raise ctypes.WinError(ctypes.get_last_error())
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            release(handle)
+        close(handle)
+
+
+@contextmanager
 def _migration_lock(path: Path) -> Iterator[None]:
-    """Hold a nonblocking apply lock for a profile or canonical target."""
+    """Lock the physical directory without leaving a marker on busy refusal."""
     try:
         try:
             entry = path.lstat()
@@ -1273,26 +1531,28 @@ def _migration_lock(path: Path) -> Iterator[None]:
             not stat.S_ISREG(entry.st_mode) or getattr(entry, "st_reparse_tag", 0)
         ):
             raise OSError(errno.EINVAL, "migration lock must be a regular file", path)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except OSError as error:
         raise _Busy(f"cannot open migration lock at {path} ({error})") from error
-    try:
-        if os.name == "nt":
-            import msvcrt
 
-            locking = getattr(msvcrt, "locking")
-            locking(fd, getattr(msvcrt, "LK_NBLCK"), 1)
-        else:
-            import fcntl
+    if os.name == "nt":
+        try:
+            with _windows_migration_lock(path.parent):
+                yield
+        except OSError as error:
+            raise _Busy(f"cannot acquire migration lock at {path} ({error})") from error
+        return
 
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as error:
-        os.close(fd)
-        raise _Busy(f"cannot acquire migration lock at {path} ({error})") from error
+    fd = None
     try:
+        try:
+            fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            _flock(fd, _LOCK_EX | _LOCK_NB)
+        except OSError as error:
+            raise _Busy(f"cannot acquire migration lock at {path} ({error})") from error
         yield
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def run(args: Any) -> int:
@@ -1316,7 +1576,7 @@ def run(args: Any) -> int:
             locks.enter_context(_migration_lock(Path.home() / ".tpk-home-migrate.lock"))
             return _run(args, locks=locks)
     except _Busy as error:
-        print(f"TokenPak home migration is busy. {error}", file=sys.stderr)
+        _emit(f"TokenPak home migration is busy. {error}", file=sys.stderr)
         return EXIT_BUSY
 
 
@@ -1324,7 +1584,7 @@ def _nothing_to_migrate(legacy: Path, as_json: bool) -> int:
     if as_json:
         print(json.dumps({"applied": False, "items": [], "message": "nothing to migrate"}))
     else:
-        print(f"Nothing to migrate: there is no legacy home at {legacy}.")
+        _emit(f"Nothing to migrate: there is no legacy home at {legacy}.")
     return EXIT_OK
 
 
@@ -1337,8 +1597,8 @@ def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
     canonical = _paths.canonical_home()
 
     if os.environ.get(_paths.ENV_VAR, "").strip():
-        print(f"✗ tokenpak home migrate - {_paths.ENV_VAR} is set.", file=sys.stderr)
-        print(
+        _emit(f"✗ tokenpak home migrate - {_paths.ENV_VAR} is set.", file=sys.stderr)
+        _emit(
             f"\n  This command moves state between the two default homes (~/{_paths.LEGACY_DIRNAME} and "
             f"~/{_paths.CANONICAL_DIRNAME}),\n  and a custom home is a separate install.\n"
             f"  Unset it and run again: env -u {_paths.ENV_VAR} tokenpak home migrate",
@@ -1356,6 +1616,7 @@ def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
         return _nothing_to_migrate(legacy, as_json)
 
     notes: list[str] = []
+    idle_check_error = None
     probe_error = None
     if not blocked:
         try:
@@ -1374,39 +1635,30 @@ def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
         except Exception as error:  # a failed probe must not read as "idle"
             reasons = [f"the idle check could not complete ({error})"]
         if reasons:
-            print(
+            _emit(
                 "✗ tokenpak home migrate - TokenPak is in use. Nothing was changed.\n",
                 file=sys.stderr,
             )
             for reason in reasons:
-                print(f"  - {reason}", file=sys.stderr)
-            print(
+                _emit(f"  - {reason}", file=sys.stderr)
+            _emit(
                 "\n  Close companion sessions and let the proxy go idle, then run:\n"
                 "  tokenpak home migrate --apply",
                 file=sys.stderr,
             )
             return EXIT_BUSY
     elif not blocked:
-        try:
-            notes = busy_reasons(legacy, canonical, wait=False)
-        except Exception:
-            notes = []
+        notes, idle_check_error = _preview_idle_check(legacy, canonical)
 
-    if not blocked:
-        try:
-            # A real directory here may prevent recording a genuine partial
-            # apply. Keep that receipt-publication failure distinct from an
-            # unsafe link, which must stop apply before any state changes.
-            _check_staging_path(_receipt_staging_path(canonical), canonical, allow_directory=apply)
-        except _UnsafeLink as error:
-            blocked.append(error.item)
-
+    staging_paths: set[Path] = set()
     if apply and not blocked:
         # Identify conflicts before invalidating the old receipt or writing any state.
         try:
-            plan, _ = _build(legacy, canonical, apply=False, checking_links=True)
+            plan, _ = _build(
+                legacy, canonical, apply=False, checking_links=True, staging_paths=staging_paths
+            )
         except (OSError, sqlite3.Error) as error:
-            print(
+            _emit(
                 f"Could not inspect migration paths ({error}). Nothing was changed.",
                 file=sys.stderr,
             )
@@ -1426,14 +1678,23 @@ def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
                     f"cannot prepare canonical migration target {canonical} ({error})"
                 ) from error
             locks.enter_context(_migration_lock(canonical / ".tpk-migration-target.lock"))
+        # The plan may precede lock acquisition or another filesystem change.
+        # Refuse a newly occupied stage before clearing the previous receipt.
+        for path in sorted(staging_paths):
+            try:
+                _check_staging_path(path, canonical)
+            except _UnsafeLink as error:
+                blocked.append(error.item)
+
+    if apply and not blocked:
         stale = _invalidate_receipt()
         if stale:
-            print(
+            _emit(
                 "✗ tokenpak home migrate - could not clear the earlier migration receipt "
                 f"({stale}). Nothing was changed.\n",
                 file=sys.stderr,
             )
-            print(
+            _emit(
                 "  A receipt that says an earlier run finished must not outlive a run that\n"
                 f"  stops part-way. Make {_paths.migration_receipt_path()} removable, then run:\n"
                 "  tokenpak home migrate --apply",
@@ -1451,14 +1712,14 @@ def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
         try:
             items, backup_dir = build(legacy, canonical, apply=apply)
         except _Busy as error:
-            print(
+            _emit(
                 f"✗ tokenpak home migrate - {error}. Stopped; check the backups, then retry.",
                 file=sys.stderr,
             )
             return EXIT_BUSY
         except (OSError, sqlite3.Error) as error:
-            print(f"✗ tokenpak home migrate - {error}", file=sys.stderr)
-            print(
+            _emit(f"✗ tokenpak home migrate - {error}", file=sys.stderr)
+            _emit(
                 "\n  Nothing in the legacy home was changed. Re-run with --apply once fixed.",
                 file=sys.stderr,
             )
@@ -1472,11 +1733,6 @@ def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
         if not blocked:
             try:
                 _write_receipt(legacy, canonical, counts, unresolved)
-            except _UnsafeLink as error:
-                items.append(error.item)
-                unresolved.append(error.item)
-                counts = _summary(items)
-                receipt_error = error.item.detail
             except OSError as error:
                 receipt_error = str(error) or error.__class__.__name__
             receipt = "failed" if receipt_error else "written"
@@ -1492,63 +1748,62 @@ def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
 
     if as_json:
         if receipt_error:
-            print(
+            _emit(
                 f"Note: could not write the migration receipt ({receipt_error}).",
                 file=sys.stderr,
             )
-        print(
-            json.dumps(
-                {
-                    "applied": apply,
-                    "legacy": str(legacy),
-                    "canonical": str(canonical),
-                    "items": [i.as_dict() for i in items],
-                    "summary": counts,
-                    "busy": notes,
-                    "outcome": outcome,
-                    "unresolved": [_unresolved_entry(i) for i in unresolved],
-                    "receipt": receipt,
-                },
-                indent=2,
-            )
-        )
+        report = {
+            "applied": apply,
+            "legacy": str(legacy),
+            "canonical": str(canonical),
+            "items": [i.as_dict() for i in items],
+            "summary": counts,
+            "busy": notes,
+            **({"idle_check_error": idle_check_error} if idle_check_error else {}),
+            "outcome": outcome,
+            "unresolved": [_unresolved_entry(i) for i in unresolved],
+            "receipt": receipt,
+        }
+        print(json.dumps(_shown_tree(report), indent=2))
         return code
 
     if blocked_root:
-        print(f"CONFLICT  {canonical}  {items[0].detail}. Nothing was changed.")
-        print("Restore the target or repair the link before retrying.")
+        _emit(f"CONFLICT  {canonical}  {items[0].detail}. Nothing was changed.")
+        _emit("Restore the target or repair the link before retrying.")
         return code
 
     if blocked:
         for item in blocked:
-            print(f"CONFLICT  {item.path}  {item.detail}. Nothing was changed.")
-        print("Resolve the reported conflict before retrying.")
+            _emit(f"CONFLICT  {item.path}  {item.detail}. Nothing was changed.")
+        _emit("Resolve the reported conflict before retrying.")
         return code
 
     _print_plan(items, apply=apply, legacy=legacy, canonical=canonical)
-    print()
-    print("Summary: " + ", ".join(f"{n} {a}" for a, n in sorted(counts.items())))
+    _emit()
+    _emit("Summary: " + ", ".join(f"{n} {a}" for a, n in sorted(counts.items())))
     if not apply:
         if unresolved:
-            print(f"\nNeeds review ({len(unresolved)}). The canonical copy is always kept.")
+            _emit(f"\nNeeds review ({len(unresolved)}). The canonical copy is always kept.")
             for line in _review_lines(unresolved, apply=False):
-                print(line)
+                _emit(line)
             if any(isinstance(item, _LinkConflict) for item in unresolved):
-                print("\nResolve the reported link or temporary-path conflicts before applying.")
+                _emit("\nResolve the reported link or temporary-path conflicts before applying.")
             else:
-                print(
+                _emit(
                     "\n--apply merges the rest, then reports these as not finished (exit "
                     f"{EXIT_FAILURE}) and records the migration as incomplete."
                 )
         for note in notes:
-            print(f"\nNote: --apply would be refused right now: {note}.")
-        print("\nRe-run with --apply to write these changes.")
+            _emit(f"\nNote: --apply would be refused right now: {note}.")
+        if idle_check_error:
+            _emit(f"\nNote: the idle check could not complete: {idle_check_error}")
+        _emit("\nRe-run with --apply to write these changes.")
         return code
 
     if backup_dir is not None:
-        print(f"Backups of every changed target: {backup_dir}")
+        _emit(f"Backups of every changed target: {backup_dir}")
     if outcome == OUTCOME_COMPLETE:
-        print(
+        _emit(
             f"\n✅ Done. {legacy} is untouched. Once you have run TokenPak from {canonical} "
             "for a while and are satisfied, you can remove the legacy home yourself;"
             "\n   this command never does."
@@ -1556,27 +1811,27 @@ def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
         return code
     if unresolved:
         many = len(unresolved) != 1
-        print(
+        _emit(
             f"\n✗ tokenpak home migrate - not finished: {len(unresolved)} "
             f"{_plural(len(unresolved), 'item')} still {'need' if many else 'needs'} review.\n",
             file=sys.stderr,
         )
         for line in _review_lines(unresolved, apply=True):
-            print(line, file=sys.stderr)
-        print(
+            _emit(line, file=sys.stderr)
+        _emit(
             f"\n  {legacy} was not changed. Keep it; do not remove it until this "
             "finishes cleanly.\n  Resolve each item above, then run again (it is safe to "
             "repeat):\n  tokenpak home migrate --apply",
             file=sys.stderr,
         )
         if receipt_error:
-            print(
+            _emit(
                 f"\n  The migration receipt could not be written ({receipt_error}), so "
                 "`tokenpak doctor` cannot confirm the migration finished until a run records it.",
                 file=sys.stderr,
             )
         return code
-    print(
+    _emit(
         "\n✗ tokenpak home migrate - merged, but the migration receipt could not be "
         f"written ({receipt_error}).\n\n  {legacy} was not changed. `tokenpak doctor` cannot "
         "tell the migration finished until a receipt exists.\n"
@@ -1649,8 +1904,6 @@ def _write_receipt(
     now_ns = time.time_ns()
     body = {
         "migrated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ns // 10**9)),
-        # Decimal seconds as text preserve every nanosecond through JSON readers.
-        "epoch": f"{now_ns}e-9",
         "source": str(legacy),
         "target": str(canonical),
         "summary": counts,
@@ -1658,13 +1911,56 @@ def _write_receipt(
         "status": "incomplete" if unresolved else "complete",
         "unresolved": [_unresolved_entry(i) for i in unresolved],
     }
-    tmp = _receipt_staging_path(canonical)
-    _check_staging_path(tmp, canonical)
-    canonical.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = _paths.migration_receipt_path()
-    tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    affected = canonical
+    tmp = None
+
+    def open_stage(_filename: str, flags: int) -> int:
+        nonlocal affected, tmp
+        for _ in range(10):
+            affected = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                fd = os.open(affected, flags, 0o600)
+            except FileExistsError:
+                pass
+            except PermissionError:
+                # Windows can report EACCES for an existing directory with O_EXCL.
+                if os.name != "nt" or not os.path.isdir(affected):
+                    raise
+            else:
+                tmp = affected
+                return fd
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), affected)
+
+    try:
+        canonical.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(path, "x", encoding="utf-8", opener=open_stage) as stream:
+            # Sample the filesystem clock when the staging file is created.
+            # Linux file mtimes can lag the higher-resolution wall clock.
+            cutoff_ns = fstat(stream.fileno()).st_mtime_ns
+            # Store exact decimal seconds in the format older readers understand.
+            body["epoch"] = f"{cutoff_ns}e-9"
+            stream.write(json.dumps(body, indent=2) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        tmp = None
+    except OSError as error:
+        filename = os.fsdecode(error.filename) if error.filename is not None else affected
+        detail = error.strerror
+        if not detail:
+            if error.errno is not None:
+                detail = os.strerror(error.errno)
+            elif error.filename is None and len(error.args) == 1:
+                detail = str(error)
+            detail = detail or type(error).__name__
+        message = f"{filename}: {detail}"
+        if error.errno is not None:
+            raise OSError(error.errno, message) from error
+        raise OSError(message) from error
+    finally:
+        if tmp is not None:
+            with suppress(OSError):
+                tmp.unlink()
 
 
 def add_arguments(parser: Any) -> None:

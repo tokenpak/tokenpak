@@ -98,7 +98,10 @@ from urllib.parse import parse_qsl, urlparse
 import httpx
 
 from tokenpak import __version__ as _tokenpak_version
-from tokenpak import _paths  # scoped-home path resolver (honors TOKENPAK_HOME)
+from tokenpak import (
+    _json_output,
+    _paths,  # scoped-home path resolver (honors TOKENPAK_HOME)
+)
 from tokenpak.cache.telemetry import CacheMetrics
 from tokenpak.cache.telemetry import get_collector as _get_cache_collector
 from tokenpak.core.config import get_stats_footer_enabled
@@ -2085,13 +2088,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _ci_cache = _get_session_cache()
                     _ci_prev_sig = _ci_cache.get(_ci_session_id)
                     _ci_sig = _body_signature(body)
-                    if _ci_prev_sig is not None and _ci_sig is not None:
-                        _ci_events = _diff_signatures(_ci_prev_sig, _ci_sig)
-                        if _ci_events:
-                            _write_cache_invalidator_events(
-                                _CI_DB, None, _ci_session_id, _ci_events
-                            )
-                    _ci_cache.put(_ci_session_id, _ci_sig)
+                    # A body that is not a readable JSON object has no
+                    # signature. Keep the session's last one, so the next
+                    # request is compared with the last that had one; the
+                    # get above still marks the session as recently used
+                    # (cache_invalidator module docstring).
+                    if _ci_sig is not None:
+                        if _ci_prev_sig is not None:
+                            _ci_events = _diff_signatures(_ci_prev_sig, _ci_sig)
+                            if _ci_events:
+                                _write_cache_invalidator_events(
+                                    _CI_DB, None, _ci_session_id, _ci_events
+                                )
+                        _ci_cache.put(_ci_session_id, _ci_sig)
                 except Exception:
                     pass  # fail-open: never break a request over telemetry
 
@@ -3884,7 +3893,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _send_err(f"forecast error: {exc}")
             return
 
-        resp_body = json.dumps(result, separators=(",", ":")).encode()
+        resp_body = _json_output.dumps(result, separators=(",", ":")).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp_body)))
@@ -4113,7 +4122,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         def _sse(event: str, data: Mapping[str, object]) -> None:
-            line = f"event: {event}\ndata: {json.dumps(data)}\n\n"
+            line = f"event: {event}\ndata: {_json_output.dumps(data)}\n\n"
             self.wfile.write(line.encode())
             self.wfile.flush()
 
@@ -4194,7 +4203,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             pass
 
     def _send_json(self, data: object) -> None:
-        body = json.dumps(data, indent=2).encode()
+        body = _json_output.dumps(data, indent=2).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -4227,6 +4236,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         Spec Component 11.
         """
         import sqlite3 as _sqlite3
+        from contextlib import closing
 
         ps = self._ps
         monitor = ps.monitor
@@ -4234,57 +4244,56 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         sessions: list[dict[str, object]] = []
         try:
-            conn = _sqlite3.connect(str(db_path), timeout=3.0)
-            conn.row_factory = _sqlite3.Row
-            # Top 20 sessions by request count, with aggregated token/cost columns.
-            rows = conn.execute("""
-                SELECT
-                    session_id,
-                    SUM(input_tokens)           AS input_tokens,
-                    SUM(output_tokens)          AS output_tokens,
-                    SUM(cache_read_tokens)      AS cache_read_input_tokens,
-                    SUM(cache_creation_tokens)  AS cache_creation_input_tokens,
-                    SUM(estimated_cost)         AS cost,
-                    COUNT(*)                    AS request_count,
-                    MAX(attribution_source)     AS platform
-                FROM requests
-                WHERE session_id IS NOT NULL AND session_id != ''
-                GROUP BY session_id
-                ORDER BY request_count DESC
-                LIMIT 20
-            """).fetchall()
+            with closing(_sqlite3.connect(str(db_path), timeout=3.0)) as conn:
+                conn.row_factory = _sqlite3.Row
+                # Top 20 sessions by request count, with aggregated token/cost columns.
+                rows = conn.execute("""
+                    SELECT
+                        session_id,
+                        SUM(input_tokens)           AS input_tokens,
+                        SUM(output_tokens)          AS output_tokens,
+                        SUM(cache_read_tokens)      AS cache_read_input_tokens,
+                        SUM(cache_creation_tokens)  AS cache_creation_input_tokens,
+                        SUM(estimated_cost)         AS cost,
+                        COUNT(*)                    AS request_count,
+                        MAX(attribution_source)     AS platform
+                    FROM requests
+                    WHERE session_id IS NOT NULL AND session_id != ''
+                    GROUP BY session_id
+                    ORDER BY request_count DESC
+                    LIMIT 20
+                """).fetchall()
 
-            for row in rows:
-                sid = row["session_id"]
-                # p50 latency: fetch ordered latencies and pick median.
-                lat_rows = conn.execute(
-                    "SELECT latency_ms FROM requests "
-                    "WHERE session_id=? AND latency_ms IS NOT NULL "
-                    "ORDER BY latency_ms",
-                    (sid,),
-                ).fetchall()
-                if lat_rows:
-                    vals = [r[0] for r in lat_rows]
-                    n = len(vals)
-                    mid = n // 2
-                    p50 = vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) // 2
-                else:
-                    p50 = 0
+                for row in rows:
+                    sid = row["session_id"]
+                    # p50 latency: fetch ordered latencies and pick median.
+                    lat_rows = conn.execute(
+                        "SELECT latency_ms FROM requests "
+                        "WHERE session_id=? AND latency_ms IS NOT NULL "
+                        "ORDER BY latency_ms",
+                        (sid,),
+                    ).fetchall()
+                    if lat_rows:
+                        vals = [r[0] for r in lat_rows]
+                        n = len(vals)
+                        mid = n // 2
+                        p50 = vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) // 2
+                    else:
+                        p50 = 0
 
-                sessions.append(
-                    {
-                        "session_id": sid,
-                        "input_tokens": row["input_tokens"] or 0,
-                        "output_tokens": row["output_tokens"] or 0,
-                        "cache_read_input_tokens": row["cache_read_input_tokens"] or 0,
-                        "cache_creation_input_tokens": row["cache_creation_input_tokens"] or 0,
-                        "cost": round(row["cost"] or 0.0, 6),
-                        "request_count": row["request_count"] or 0,
-                        "latency_p50": p50,
-                        "platform": row["platform"] or "unknown",
-                    }
-                )
-            conn.close()
+                    sessions.append(
+                        {
+                            "session_id": sid,
+                            "input_tokens": row["input_tokens"] or 0,
+                            "output_tokens": row["output_tokens"] or 0,
+                            "cache_read_input_tokens": row["cache_read_input_tokens"] or 0,
+                            "cache_creation_input_tokens": row["cache_creation_input_tokens"] or 0,
+                            "cost": round(row["cost"] or 0.0, 6),
+                            "request_count": row["request_count"] or 0,
+                            "latency_p50": p50,
+                            "platform": row["platform"] or "unknown",
+                        }
+                    )
         except Exception as exc:
             import logging as _logging
 

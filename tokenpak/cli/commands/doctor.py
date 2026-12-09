@@ -19,13 +19,16 @@ __all__ = (
 
 import importlib.util
 import json
+import math
 import os
+import re
 import socket
 import sqlite3
 import sys
 import time
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from os import PathLike
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
@@ -51,6 +54,13 @@ def _color_enabled() -> bool:
         return supports_color()
     except Exception:
         return False
+
+
+def _print(*args: Any, **kwargs: Any) -> None:
+    """Print Doctor output using the shared filename and Unicode escape spelling."""
+    from tokenpak.cli.commands.home_migrate import _shown
+
+    print(*(_shown(arg) if isinstance(arg, str) else arg for arg in args), **kwargs)
 
 
 class Colors:
@@ -80,9 +90,20 @@ class Colors:
         return Colors._wrap(Colors.RED, "❌", text, "  ")
 
 
+def _proxy_port() -> int:
+    """The proxy port: ``TOKENPAK_PORT``, or 8766 when that is not an integer.
+
+    The same rule as the home migration idle check, which samples the proxy
+    through ``update_apply``. The env conflict check reports a non-default value.
+    """
+    from tokenpak.cli.commands.update_apply import _port
+
+    return _port()
+
+
 def _proxy_get(path: str, port: int | None = None, timeout: int = 3) -> dict[str, Any] | None:
     """Fetch JSON from running proxy. Returns None if unreachable."""
-    port = port or int(os.environ.get("TOKENPAK_PORT", "8766"))
+    port = port or _proxy_port()
     try:
         resp = urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout)
         payload = json.loads(resp.read())
@@ -120,7 +141,8 @@ def _validate_canonical_health(payload: dict[str, Any]) -> tuple[bool, str]:
 
     if set(payload) != _CANONICAL_HEALTH_FIELDS:
         return False, "top-level health fields do not match the canonical contract"
-    if payload.get("status") not in {"ok", "degraded", "shutting_down"}:
+    status = payload.get("status")
+    if not isinstance(status, str) or status not in {"ok", "degraded", "shutting_down"}:
         return False, "health status is missing or unknown"
     if not isinstance(payload.get("version"), str) or not payload["version"]:
         return False, "health version is missing or malformed"
@@ -128,13 +150,22 @@ def _validate_canonical_health(payload: dict[str, Any]) -> tuple[bool, str]:
         return False, "health timestamp is missing or malformed"
     for field in ("uptime_seconds", "requests_total", "requests_errors", "in_flight_requests"):
         value = payload.get(field)
-        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or value < 0
+            or (isinstance(value, float) and not math.isfinite(value))
+        ):
             return False, f"health {field} is missing or malformed"
     pid_value = payload.get("pid")
     if not isinstance(pid_value, int) or isinstance(pid_value, bool) or pid_value <= 0:
         return False, "health pid is missing or malformed"
     compression = payload.get("compression_ratio_avg")
-    if not isinstance(compression, (int, float)) or isinstance(compression, bool):
+    if (
+        not isinstance(compression, (int, float))
+        or isinstance(compression, bool)
+        or (isinstance(compression, float) and not math.isfinite(compression))
+    ):
         return False, "health compression_ratio_avg is missing or malformed"
     for field in ("is_degraded", "is_shutting_down"):
         if not isinstance(payload.get(field), bool):
@@ -696,6 +727,20 @@ def _custom_provider_counts() -> tuple[int | None, int | None, str]:
         return None, None, f"custom-provider registration inspection failed: {exc}"
 
 
+def _migration_receipt_date(receipt: dict[str, Any]) -> str:
+    date = receipt.get("migrated_at_utc")
+    # Migration receipts have used this UTC format since they were introduced.
+    if not isinstance(date, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", date
+    ):
+        return "an earlier run"
+    try:
+        datetime.strptime(date, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return "an earlier run"
+    return date
+
+
 def run_doctor(
     fix: bool = False,
     output_json: bool = False,
@@ -741,18 +786,18 @@ def run_doctor(
 
     if lifecycle and not output_json:
         # --lifecycle: render the panel alone and exit (no full check suite).
-        print()
-        print(_lifecycle_panel())
-        print()
+        _print()
+        _print(_lifecycle_panel())
+        _print()
         return 0
 
     if not output_json:
-        print("\nTOKENPAK  |  Doctor")
-        print("──────────────────────────────\n")
+        _print("\nTOKENPAK  |  Doctor")
+        _print("──────────────────────────────\n")
         # Default doctor run leads with the lifecycle summary so the operator
         # sees the install→setup→route→proxy→update story up front.
-        print(_lifecycle_panel())
-        print()
+        _print(_lifecycle_panel())
+        _print()
 
     counts = {"pass": 0, "warn": 0, "fail": 0, "expected": 0}
     fixes: list[tuple[str, Path]] = []
@@ -771,6 +816,8 @@ def run_doctor(
     # cannot disagree about whether this install has been set up.
     pre_setup = not _paths.is_configured()
 
+    from tokenpak.cli.commands.home_migrate import _shown, _shown_tree
+
     def _record(
         name: str,
         status: str,
@@ -786,20 +833,23 @@ def run_doctor(
         """
         if entailed_by_setup and pre_setup and status == "warn":
             status = "expected"
+        # Paths can hold filename bytes that are not UTF-8; write those as escapes
+        # so neither a strict UTF-8 stdout nor a JSON reader meets a lone surrogate.
+        message, detail = _shown(message), _shown(detail)
         checks.append({"check": name, "status": status, "message": message, "detail": detail})
         counts[status] += 1
         if not output_json:
             if status == "pass":
-                print(Colors.ok(message))
+                _print(Colors.ok(message))
             elif status == "warn":
-                print(Colors.warn(message))
+                _print(Colors.warn(message))
             elif status == "expected":
-                print(f"   ·  {message}")
+                _print(f"   ·  {message}")
             else:
-                print(Colors.fail(message))
+                _print(Colors.fail(message))
             if verbose and detail:
                 for line in detail.splitlines():
-                    print(f"         {line}")
+                    _print(f"         {line}")
 
     # === Check 0: home-directory boundary ==========================================
     # Reports the resolved TokenPak home + flags legacy paths that should
@@ -807,13 +857,31 @@ def run_doctor(
     # so the operator sees the boundary state up front. A recorded incomplete
     # migration comes first: it is a fact about unresolved data, whichever home
     # reads currently resolve to.
+    # The boundary check and the idle check below share one scan of the legacy tree.
+    written_since: list[list[str] | None] = []
+
+    def _written_since_migration() -> list[str] | None:
+        if not written_since:
+            written_since.append(_paths.legacy_written_since_migration())
+        return written_since[0]
+
     if _paths.is_migration_incomplete():
         receipt = _paths.read_migration_receipt() or {}
-        when = str(receipt.get("migrated_at_utc", "an earlier run"))
+        when = _migration_receipt_date(receipt)
         left = _paths.migration_unresolved(receipt)
         listed = receipt.get("unresolved")
         entries = listed if isinstance(listed, list) else []
-        names = [str(e["path"]) for e in entries if isinstance(e, dict) and e.get("path")]
+        names = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            path = entry.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            # Receipt JSON can contain escaped NULs or lone surrogates.
+            if re.search(r"[\x00\ud800-\udfff]", path):
+                continue
+            names.append(path)
         example = f" (for example {', '.join(names[:3])})" if names else ""
         count = f"{left} unresolved" if left else "items unresolved"
         _record(
@@ -840,8 +908,8 @@ def run_doctor(
         )
     elif _paths.is_migrated_home():
         receipt = _paths.read_migration_receipt() or {}
-        when = str(receipt.get("migrated_at_utc", "an earlier run"))
-        newer = _paths.legacy_written_since_migration()
+        when = _migration_receipt_date(receipt)
+        newer = _written_since_migration()
         if newer is None:
             _record(
                 "home_boundary",
@@ -905,6 +973,40 @@ def run_doctor(
             "pass",
             f"~/.tpk/ boundary    {tokenpak_dir}",
         )
+
+    # Whether `tokenpak home migrate --apply` would be refused right now. Only a
+    # pending or incomplete migration needs that answer. A finished one (a
+    # complete receipt and no legacy writes since, as the boundary check reads
+    # them) keeps the legacy home as a backup, so ordinary use is not a problem.
+    # A legacy path that is not a directory leaves `home migrate` nothing to
+    # migrate, so it needs no answer either.
+    if (
+        _paths.legacy_home().is_dir()
+        and not os.environ.get(_paths.ENV_VAR, "").strip()
+        and not (
+            _paths.migration_receipt_complete(_paths.read_migration_receipt())
+            and _written_since_migration() == []
+        )
+    ):
+        from tokenpak.cli.commands.home_migrate import _is_dangling, _preview_idle_check
+
+        legacy = _paths.legacy_home()
+        canonical = _paths.canonical_home()
+        if not _is_dangling(canonical):
+            # Reads locks without opening a database, so Doctor changes no file.
+            activity, idle_check_error = _preview_idle_check(legacy, canonical)
+            if activity:
+                _record(
+                    "home_migration_idle",
+                    "warn",
+                    f"Home migration: TokenPak is in use: {'; '.join(activity)}",
+                )
+            elif idle_check_error:
+                _record(
+                    "home_migration_idle",
+                    "warn",
+                    f"Home migration idle check could not complete: {idle_check_error}",
+                )
 
     # Name legacy-only settings unless migration already ran and the legacy
     # file has not changed since (the user may have removed a setting on purpose).
@@ -1004,7 +1106,7 @@ def run_doctor(
         )
 
     # === Check 1: Canonical proxy health ========================================
-    proxy_port = int(os.environ.get("TOKENPAK_PORT", "8766"))
+    proxy_port = _proxy_port()
     health = _proxy_get("/health", port=proxy_port)
     if health is not None:
         health_valid, health_reason = _validate_canonical_health(health)
@@ -1012,15 +1114,12 @@ def run_doctor(
         requests_total = health.get("requests_total")
         requests_errors = health.get("requests_errors")
         is_degraded = health.get("is_degraded")
-        requests_text = str(requests_total) if requests_total is not None else "unavailable"
-        errors_text = str(requests_errors) if requests_errors is not None else "unavailable"
-
         if health_valid:
             _record(
                 "proxy_health",
                 "pass",
                 f"Proxy reachable     port {proxy_port} — status={status}, "
-                f"{requests_text} reqs, {errors_text} errors",
+                f"{requests_total} reqs, {requests_errors} errors",
                 detail=(
                     f"status={status} requests_total={requests_total} "
                     f"requests_errors={requests_errors} is_degraded={is_degraded}"
@@ -1126,6 +1225,7 @@ def run_doctor(
     _resolved_db = _paths.monitor_db(mode="read")
     db_path = _resolved_db if _resolved_db is not None else (tokenpak_dir / "monitor.db")
     if db_path.exists():
+        conn = None
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
@@ -1144,6 +1244,9 @@ def run_doctor(
                 "warn",
                 f"Monitor DB          {db_path} — could not query: {exc}",
             )
+        finally:
+            if conn is not None:
+                conn.close()
     else:
         _record(
             "db_rowcount",
@@ -1154,6 +1257,7 @@ def run_doctor(
 
     # === Check 3: DB schema version =============================================
     if db_path.exists():
+        conn = None
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
@@ -1197,9 +1301,13 @@ def run_doctor(
                 "warn",
                 f"DB schema version   could not check: {exc}",
             )
+        finally:
+            if conn is not None:
+                conn.close()
 
     # === Check 4: Budget controller row count ===================================
     if db_path.exists():
+        conn = None
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
@@ -1240,6 +1348,9 @@ def run_doctor(
                 "warn",
                 f"Budget controller   could not check: {exc}",
             )
+        finally:
+            if conn is not None:
+                conn.close()
 
     # === Check 5: Shadow reader configuration ===================================
     # Feature-specific state is not part of canonical /health. Inspect the
@@ -1415,6 +1526,7 @@ def run_doctor(
 
     # === Check 8: Recent error rate from last 100 requests ======================
     if db_path.exists():
+        conn = None
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
@@ -1466,6 +1578,9 @@ def run_doctor(
                 "warn",
                 f"Recent error rate   could not compute: {exc}",
             )
+        finally:
+            if conn is not None:
+                conn.close()
     else:
         _record(
             "recent_error_rate",
@@ -1476,6 +1591,7 @@ def run_doctor(
 
     # === Check 9: Token savings summary from last 100 requests ==================
     if db_path.exists():
+        conn = None
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
@@ -1523,6 +1639,9 @@ def run_doctor(
                 "warn",
                 f"Token savings       could not compute: {exc}",
             )
+        finally:
+            if conn is not None:
+                conn.close()
     else:
         _record(
             "token_savings",
@@ -1568,7 +1687,7 @@ def run_doctor(
         )
         if verbose and not output_json:
             for issue in env_issues:
-                print(f"         → {issue}")
+                _print(f"         → {_shown(issue)}")
     else:
         _record(
             "env_conflicts",
@@ -1840,7 +1959,7 @@ def run_doctor(
             for d in missing_dirs:
                 d.mkdir(parents=True, exist_ok=True)
                 if not output_json:
-                    print(f"  ✓ Created {d}")
+                    _print(f"  ✓ Created {_shown(d)}")
     else:
         _record("required_dirs", "pass", "Required dirs       all present")
 
@@ -1912,8 +2031,8 @@ def run_doctor(
     # === Claude Code integration checks (--claude-code) =========================
     if claude_code:
         if not output_json:
-            print()
-            print("── Claude Code checks ─────────────────")
+            _print()
+            _print("── Claude Code checks ─────────────────")
 
         # ENABLE_TOOL_SEARCH check
         # Required for MCP tool-use when ANTHROPIC_BASE_URL points at a non-first-party gateway.
@@ -2057,8 +2176,8 @@ def run_doctor(
 
         # === Claude Code operational health checks ==============================
         if not output_json:
-            print()
-            print("── Claude Code operational checks ─────")
+            _print()
+            _print("── Claude Code operational checks ─────")
         from .doctor_claude_code import NUM_CHECKS as _CC_NUM_CHECKS
         from .doctor_claude_code import run_claude_code_checks
 
@@ -2066,16 +2185,16 @@ def run_doctor(
         for result in cc_results:
             if result["status"] == "pass":
                 if not output_json:
-                    print(Colors.ok(result["message"]))
+                    _print(Colors.ok(_shown(result["message"])))
             else:
                 if not output_json:
-                    print(Colors.fail(result["message"]))
+                    _print(Colors.fail(_shown(result["message"])))
                     if result.get("remediation"):
-                        print(f"         → {result['remediation']}")
+                        _print(f"         → {_shown(result['remediation'])}")
                 counts["fail"] += 1
             if verbose and result.get("detail") and not output_json:
-                for line in result["detail"].splitlines():
-                    print(f"         {line}")
+                for line in _shown(result["detail"]).splitlines():
+                    _print(f"         {line}")
             if output_json:
                 checks.append(
                     {
@@ -2086,8 +2205,8 @@ def run_doctor(
                     }
                 )
         if not output_json:
-            print()
-            print(f"{cc_fail_count} of {_CC_NUM_CHECKS} checks failed.")
+            _print()
+            _print(f"{cc_fail_count} of {_CC_NUM_CHECKS} checks failed.")
 
     # === JSON output ============================================================
     if output_json:
@@ -2098,14 +2217,14 @@ def run_doctor(
             "checks": checks,
             "exit_code": exit_code,
         }
-        print(json.dumps(output, indent=2))
+        _print(json.dumps(_shown_tree(output), indent=2))
         return exit_code
 
     # === Summary (human) ========================================================
-    print("\n──────────────────────────────")
+    _print("\n──────────────────────────────")
     err_s = "s" if counts["fail"] != 1 else ""
     warn_s = "s" if counts["warn"] != 1 else ""
-    print(f"{counts['fail']} error{err_s}, {counts['warn']} warning{warn_s}.")
+    _print(f"{counts['fail']} error{err_s}, {counts['warn']} warning{warn_s}.")
 
     # Before setup, most of what is "wrong" is just not-yet-done. Say that
     # once, with the single action that resolves it, instead of leaving the
@@ -2114,28 +2233,28 @@ def run_doctor(
         expected_n = counts["expected"]
         if expected_n:
             plural = "s" if expected_n != 1 else ""
-            print(
+            _print(
                 f"\nTokenPak is not set up yet — {expected_n} check{plural} above "
                 f"(marked ·) are waiting on that, not faults."
             )
         else:
-            print("\nTokenPak is not set up yet.")
-        print("Run: tokenpak setup")
+            _print("\nTokenPak is not set up yet.")
+        _print("Run: tokenpak setup")
 
     # === Auto-fix ===============================================================
     if fix and fixes:
-        print("\nAuto-fix requested. Fixing issues...")
+        _print("\nAuto-fix requested. Fixing issues...")
         for fix_type, fix_path in fixes:
             if fix_type in ("create config", "reset config"):
                 if fix_type == "reset config" and fix_path.exists():
                     backup = Path(str(fix_path) + ".backup")
                     fix_path.rename(backup)
-                    print(f"  ✓ Backed up invalid config → {backup}")
+                    _print(f"  ✓ Backed up invalid config → {_shown(backup)}")
                 tokenpak_dir.mkdir(parents=True, exist_ok=True)
                 default_cfg = {"version": "1.0", "port": 8766, "compress": True}
                 with open(fix_path, "w") as default_config_handle:
                     json.dump(default_cfg, default_config_handle, indent=2)
-                print(f"  ✓ Created {fix_path}")
+                _print(f"  ✓ Created {_shown(fix_path)}")
 
     # Exit code: 2=errors, 1=warnings, 0=all pass
     if counts["fail"] > 0:
@@ -2153,36 +2272,37 @@ def run_stream_check(output_json: bool = False) -> int:
     guard flags the truncation with the stable ``TPK_STREAM_TRUNCATED`` code
     and writes the structured ``provider.error`` telemetry event.
     """
+    from tokenpak.cli.commands.home_migrate import _shown_tree
     from tokenpak.companion import stream as _stream
 
     result = _stream.self_check()
     passed = bool(result.get("passed"))
 
     if output_json:
-        print(json.dumps(result, indent=2))
+        _print(json.dumps(_shown_tree(result), indent=2))
         return 0 if passed else 2
 
-    print("\nTOKENPAK  |  Doctor — stream guard")
-    print("──────────────────────────────\n")
+    _print("\nTOKENPAK  |  Doctor — stream guard")
+    _print("──────────────────────────────\n")
     if passed:
-        print(
+        _print(
             Colors.ok(
                 f"Stream guard        truncation flagged ({result.get('code')}); "
                 f"provider.error event written"
             )
         )
-        print("\n──────────────────────────────")
-        print("0 errors, 0 warnings.")
+        _print("\n──────────────────────────────")
+        _print("0 errors, 0 warnings.")
         return 0
-    print(
+    _print(
         Colors.fail(
             "Stream guard        FAILED to flag truncated stream — "
             f"flagged={result.get('flagged')} code={result.get('code')} "
             f"event_written={result.get('event_written')}"
         )
     )
-    print("\n──────────────────────────────")
-    print("1 error, 0 warnings.")
+    _print("\n──────────────────────────────")
+    _print("1 error, 0 warnings.")
     return 2
 
 
@@ -2268,7 +2388,7 @@ try:
 except ImportError:
 
     def doctor_cmd(*args, **kwargs):  # type: ignore[misc, no-untyped-def]  # fallback stub redefines the click command with an untyped signature when click is not installed
-        print("click not installed; doctor command unavailable")
+        _print("click not installed; doctor command unavailable")
 
 
 # ===========================================================================
@@ -2458,14 +2578,14 @@ def run_fleet_doctor(fix: bool = False, deploy: bool = False) -> int:
     agents = fleet_cfg.get("agents", [])
 
     if not agents:
-        print(Colors.warn("Fleet config has no agents defined"))
+        _print(Colors.warn("Fleet config has no agents defined"))
         return 2
 
-    print("\nTOKENPAK  |  Fleet Doctor")
-    print(f"Checking {len(agents)} agent(s) in parallel...\n")
+    _print("\nTOKENPAK  |  Fleet Doctor")
+    _print(f"Checking {len(agents)} agent(s) in parallel...\n")
 
     if deploy:
-        print("Deploying latest doctor to all agents...")
+        _print("Deploying latest doctor to all agents...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(agents)) as ex:
             deploy_futures = {ex.submit(_deploy_doctor, a): a for a in agents}
             for deploy_future in concurrent.futures.as_completed(deploy_futures):
@@ -2477,8 +2597,8 @@ def run_fleet_doctor(fix: bool = False, deploy: bool = False) -> int:
                         f"  Deploy failed on {r['name']} ({r['host']}): {r['output'][:60]}"
                     )
                 )
-                print(status)
-        print()
+                _print(status)
+        _print()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(agents)) as ex:
         futures = {ex.submit(_run_remote_doctor, a, fix): a for a in agents}
@@ -2492,20 +2612,20 @@ def run_fleet_doctor(fix: bool = False, deploy: bool = False) -> int:
     total_warnings = 0
     all_ok = True
 
-    print("──────────────────────────────────────────────────────")
+    _print("──────────────────────────────────────────────────────")
     for r in results:
         icon = "✅" if r["errors"] == 0 else "❌"
         warn_note = f", {r['warnings']}w" if r["warnings"] else ""
-        print(f"  {icon}  {r['name']:10s}  ({r['host']})  — {r['errors']} errors{warn_note}")
+        _print(f"  {icon}  {r['name']:10s}  ({r['host']})  — {r['errors']} errors{warn_note}")
         total_errors += r["errors"]
         total_warnings += r["warnings"]
         if r["errors"] > 0:
             all_ok = False
             for line in r["output"].splitlines():
-                print(f"     {line}")
+                _print(f"     {line}")
 
-    print("──────────────────────────────────────────────────────")
-    print(
+    _print("──────────────────────────────────────────────────────")
+    _print(
         f"Fleet: {total_errors} total error(s), {total_warnings} total warning(s) "
         f"across {len(agents)} agents"
     )

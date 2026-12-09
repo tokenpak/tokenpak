@@ -89,11 +89,19 @@ def _detect_proxy() -> tuple[bool, list[str]]:
         # envelope's metadata keys (enabled/any_open) are not providers.
         breakers = health.get("circuit_breakers")
         provider_states = breakers.get("providers") if isinstance(breakers, dict) else None
-        providers = (
-            [str(provider) for provider in provider_states]
-            if isinstance(provider_states, dict)
-            else []
-        )
+        providers = []
+        if isinstance(provider_states, dict):
+            for name, record in provider_states.items():
+                if not isinstance(name, str) or not name or not isinstance(record, dict):
+                    continue
+                state = record.get("state")
+                if not isinstance(state, str) or state not in {"closed", "open", "half_open"}:
+                    continue
+                try:
+                    name.encode("utf-8")
+                except UnicodeEncodeError:
+                    continue
+                providers.append(name)
         _proxy_detection_cache = (True, providers)
         return True, providers
     except Exception:
