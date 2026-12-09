@@ -1733,7 +1733,7 @@ def _cmd_reindex(args: CommandArgs) -> None:
         targets = list(cfg.paths)
         if not targets:
             print(
-                f"No registered vault paths in {cfg_path}.\n"
+                f"No registered vault paths in {_display_text(str(cfg_path))}.\n"
                 "Add one via `tokenpak vault add <path>` (paid) "
                 "or edit vault.yaml directly.",
                 file=sys.stderr,
@@ -1745,7 +1745,7 @@ def _cmd_reindex(args: CommandArgs) -> None:
         entry = cfg.find(requested)
         if entry is None:
             print(
-                f"Path not registered in {cfg_path}: {requested}\n"
+                f"Path not registered in {_display_text(str(cfg_path))}: {_display_text(requested)}\n"
                 "Register it before reindexing (`tokenpak vault add <path>` "
                 "in paid, or edit vault.yaml directly).",
                 file=sys.stderr,
@@ -1774,12 +1774,12 @@ def _cmd_reindex(args: CommandArgs) -> None:
     for entry in targets:
         target_path = entry.path
         if not Path(target_path).exists():
-            print(f"  ⚠ skipping (not found): {target_path}")
+            print(f"  ⚠ skipping (not found): {_display_text(target_path)}")
             vault_config.update_index_health(cfg, target_path, status="failed", duration_ms=0)
             any_failed = True
             continue
 
-        print(f"Reindexing: {target_path}")
+        print(f"Reindexing: {_display_text(target_path)}")
         # Reuse the existing _do_index path. Build a fresh argparse-like Namespace
         # so we don't mutate the caller's args.
         sub_args = argparse.Namespace(
@@ -1805,7 +1805,7 @@ def _cmd_reindex(args: CommandArgs) -> None:
                 status="failed",
                 duration_ms=duration_ms,
             )
-            print(f"  ✖ failed: {exc}", file=sys.stderr)
+            print(f"  ✖ failed: {_display_text(str(exc))}", file=sys.stderr)
             any_failed = True
 
     # Persist the updated health metadata.
@@ -1813,7 +1813,7 @@ def _cmd_reindex(args: CommandArgs) -> None:
 
     elapsed = time.perf_counter() - overall_start
     print(
-        f"\nReindex summary: {len(targets)} path(s) in {elapsed:.2f}s (index root: {registry_db})"
+        f"\nReindex summary: {len(targets)} path(s) in {elapsed:.2f}s (index root: {_display_text(str(registry_db))})"
     )
     if any_failed:
         sys.exit(1)
@@ -1844,7 +1844,9 @@ def cmd_index(args: CommandArgs) -> None:
 
         db_path = getattr(args, "db", os.path.join(os.getcwd(), ".tokenpak", "registry.db"))
         if not os.path.exists(db_path):
-            print(f"No index found at {db_path}. Run `tokenpak index <directory>` first.")
+            print(
+                f"No index found at {_display_text(str(db_path))}. Run `tokenpak index <directory>` first."
+            )
             return
         registry = BlockRegistry(db_path)
         stats = registry.get_stats()
@@ -1852,7 +1854,7 @@ def cmd_index(args: CommandArgs) -> None:
         sep = "────────────────────────────────────────"
         print("Vault Index Status")
         print(sep)
-        print(f"  Database:            {db_path}")
+        print(f"  Database:            {_display_text(str(db_path))}")
         print(f"  Total indexed files: {total}")
         if total == 0:
             print("  (no files indexed yet — run: tokenpak index <path>)")
@@ -2085,6 +2087,8 @@ def cmd_search(args: CommandArgs) -> None:
 
 def cmd_stats(args: CommandArgs) -> None:
     """Show compression telemetry stats (last 100 requests)."""
+    import math
+
     SEP = "─" * 45
 
     # Try to pull live stats from the running proxy
@@ -2105,16 +2109,27 @@ def cmd_stats(args: CommandArgs) -> None:
     file_stats = cs.get_stats()
 
     # Prefer live proxy data for request counts / uptime when available
-    if proxy_data:
-        requests_total = proxy_data.get("requests_total", file_stats["requests_total"])
-        requests_errors = proxy_data.get("requests_errors", file_stats["requests_errors"])
-        avg_ratio = proxy_data.get("compression_ratio_avg", file_stats["avg_ratio"])
-        uptime_s = proxy_data.get("uptime_seconds")
-    else:
-        requests_total = file_stats["requests_total"]
-        requests_errors = file_stats["requests_errors"]
-        avg_ratio = file_stats["avg_ratio"]
-        uptime_s = None
+    health = _json_object(proxy_data)
+
+    def health_count(key: str) -> int | float:
+        value = health.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, float) and math.isfinite(value):
+            return value
+        return file_stats[key]
+
+    requests_total = health_count("requests_total")
+    requests_errors = health_count("requests_errors")
+    avg_ratio = file_stats["avg_ratio"]
+    health_ratio = health.get("compression_ratio_avg")
+    if isinstance(health_ratio, (int, float)) and not isinstance(health_ratio, bool):
+        try:
+            if math.isfinite(float(health_ratio) * 100):
+                avg_ratio = health_ratio
+        except OverflowError:
+            pass
+    uptime_s = health.get("uptime_seconds")
 
     avg_latency = _as_float(file_stats.get("avg_latency_ms"))
 
@@ -2141,12 +2156,17 @@ def cmd_stats(args: CommandArgs) -> None:
         else _no_data("no requests observed")
     )
 
-    if uptime_s is not None:
-        h, rem = divmod(int(uptime_s), 3600)
+    uptime_str = "n/a (proxy not running)"
+    uptime_int = None
+    if isinstance(uptime_s, (int, float, str)) and not isinstance(uptime_s, bool):
+        try:
+            uptime_int = int(uptime_s)
+        except (ValueError, OverflowError):
+            pass
+    if uptime_int is not None:
+        h, rem = divmod(uptime_int, 3600)
         m = rem // 60
         uptime_str = f"{h}h {m:02d}m" if h else f"{m}m"
-    else:
-        uptime_str = "n/a (proxy not running)"
 
     if getattr(args, "raw", False):
         print(
@@ -2649,6 +2669,11 @@ def cmd_explain(args: CommandArgs) -> None:
         print("\nTip: Set with TOKENPAK_PROFILE=<name> or use `tokenpak explain --profile <name>`")
 
 
+def _display_text(text: str) -> str:
+    """Escape lone surrogates only at the human-readable output boundary."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def cmd_preview(args: CommandArgs) -> int | None:
     """Preview compression result for input text (dry-run)."""
     import sys
@@ -2682,7 +2707,7 @@ def cmd_preview(args: CommandArgs) -> int | None:
             print(json.dumps(_err.to_json(), indent=2))
         else:
             for line in lines:
-                print(line)
+                print(_display_text(line))
         return EXIT_FAILURE
 
     # Get input text
@@ -2841,7 +2866,11 @@ def cmd_preview(args: CommandArgs) -> int | None:
         if args.verbose and prov:
             print()
             print("  Measurement provenance:")
-            print(f"    Input          {prov.input_source} ({prov.input_bytes:,} bytes)")
+            print(
+                _display_text(
+                    f"    Input          {prov.input_source} ({prov.input_bytes:,} bytes)"
+                )
+            )
             print(f"    Input SHA-256  {prov.input_sha256}")
             print(f"    Tokenizer      {prov.tokenizer}")
             print(f"    Stages run     {', '.join(prov.stages_run) or '(none)'}")
@@ -4532,6 +4561,8 @@ def _get_cache_hit_rate(cache: CachePayload) -> float | None:
 
 def _cmd_status_legacy(args: CommandArgs) -> None:
     """Show system status — legacy technical output (now accessible via --full)."""
+    import math
+
     mode = resolve_mode(args)
     fmt = OutputFormatter("Status", mode=mode, minimal=getattr(args, "minimal", False))
 
@@ -4539,8 +4570,32 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
     health = cast(HealthPayload | None, _proxy_get("/health"))
     stats = cast(StatsPayload | None, _proxy_get("/stats"))
     cache = cast(CachePayload | None, _proxy_get("/cache-stats"))
+    cbs = _json_object(health.get("circuit_breakers")) if health else {}
+    providers = {}
+    for name, record in _json_object(cbs.get("providers")).items():
+        state = _json_object(record).get("state")
+        if (
+            name
+            and not any("\ud800" <= char <= "\udfff" for char in name)
+            and isinstance(state, str)
+            and state in {"closed", "open", "half_open"}
+        ):
+            providers[name] = state
+    active_providers = sorted(providers)
 
     if mode == OutputMode.RAW:
+        # The health decoder accepts non-finite constants. Render them as
+        # unavailable throughout the decoded object, including unknown fields.
+        pending = [health] if health is not None else []
+        while pending:
+            container = pending.pop()
+            keys = range(len(container)) if isinstance(container, list) else container
+            for key in keys:
+                value = container[key]
+                if isinstance(value, (dict, list)):
+                    pending.append(value)
+                elif isinstance(value, float) and not math.isfinite(value):
+                    container[key] = None
         print(
             fmt.raw(
                 {
@@ -4548,7 +4603,7 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
                     "proxy": health,
                     "stats": stats.get("session") if stats else None,
                     "cache": cache,
-                    "active_providers": _get_active_providers(health) if health else [],
+                    "active_providers": active_providers,
                     "cache_hit_rate": _get_cache_hit_rate(cache) if cache else None,
                 }
             )
@@ -4575,13 +4630,23 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
             return f"${float(value):.4f}" if value is not None else "unknown"
 
         uptime_value = health.get("uptime_seconds")
+        uptime_str = "unknown"
         if isinstance(uptime_value, (int, float)) and not isinstance(uptime_value, bool):
-            uptime_s = max(0.0, float(uptime_value))
-            h, rem = divmod(int(uptime_s), 3600)
-            m = rem // 60
-            uptime_str = f"{h}h {m:02d}m" if h else f"{m}m"
-        else:
-            uptime_str = "unknown"
+            try:
+                uptime_s = float(uptime_value)
+            except OverflowError:
+                pass
+            else:
+                if math.isfinite(uptime_s):
+                    h, rem = divmod(max(0, int(uptime_s)), 3600)
+                    m = rem // 60
+                    uptime_str = f"{h}h {m:02d}m" if h else f"{m}m"
+
+        def health_count(key: str) -> int | float | str:
+            value = _number(health, key)
+            if value is None or (isinstance(value, float) and not math.isfinite(value)):
+                return "unknown"
+            return value
 
         # Proxy status line
         print(
@@ -4592,13 +4657,12 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
             )
         )
         print(f"  Uptime:          {uptime_str}")
-        print(f"  Requests:        {health.get('requests_total', 'unknown')}")
-        print(f"  Errors:          {health.get('requests_errors', 'unknown')}")
+        print(f"  Requests:        {health_count('requests_total')}")
+        print(f"  Errors:          {health_count('requests_errors')}")
         print(f"  Compilation:     {(stats or {}).get('compilation_mode', 'unknown')}")
         print()
 
         # Active Providers (NEW)
-        active_providers = _get_active_providers(health)
         if active_providers:
             providers_str = ", ".join(active_providers)
             print(
@@ -4748,11 +4812,9 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
             pass
 
         # Circuit breakers
-        cbs = health.get("circuit_breakers", {})
-        providers = cbs.get("providers", {})
         if providers:
             cb_parts = [
-                f"{provider} {'🔴' if state.get('state') == 'open' else '✅'}"
+                f"{provider} {'🔴' if state == 'open' else '✅'}"
                 for provider, state in providers.items()
             ]
             print(f"  Circuits:        {' | '.join(cb_parts)}")
@@ -5698,9 +5760,9 @@ def _maybe_write_env_stub(*, force: bool) -> None:
 
     created, target = write_env_stub(_paths.home(), force=force)
     if created:
-        print(f"Created env template: {target} (placeholders only)")
+        print(_display_text(f"Created env template: {target} (placeholders only)"))
     else:
-        print(f"Env template already exists: {target} (use --force to overwrite)")
+        print(_display_text(f"Env template already exists: {target} (use --force to overwrite)"))
 
 
 def cmd_config(args: CommandArgs) -> None:
@@ -5715,8 +5777,8 @@ def cmd_config(args: CommandArgs) -> None:
         if args.json:
             print(json.dumps(cfg, indent=2))
         else:
-            print(f"Config: {config_path}")
-            print(f"Exists: {'yes' if config_path.exists() else 'no'}")
+            print(_display_text(f"Config: {config_path}"))
+            print(_display_text(f"Exists: {'yes' if config_path.exists() else 'no'}"))
             print()
             # Group by section
             sections: dict[str, list[tuple[str, object]]] = {}
@@ -5729,26 +5791,26 @@ def cmd_config(args: CommandArgs) -> None:
                 sections[section].append((display_key, v))
 
             for section, items in sorted(sections.items()):
-                print(f"  [{section}]")
+                print(_display_text(f"  [{section}]"))
                 for key, val in items:
-                    print(f"    {key:<30} = {val}")
+                    print(_display_text(f"    {key:<30} = {val}"))
                 print()
 
     elif subcmd == "init":
         if config_path.exists() and not getattr(args, "force", False):
-            print(f"Config already exists: {config_path}")
+            print(_display_text(f"Config already exists: {config_path}"))
             print("Use --force to overwrite.")
             if getattr(args, "with_env_stub", False):
                 _maybe_write_env_stub(force=getattr(args, "force", False))
             return
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(generate_default_yaml())
-        print(f"Created: {config_path}")
+        print(_display_text(f"Created: {config_path}"))
         if getattr(args, "with_env_stub", False):
             _maybe_write_env_stub(force=getattr(args, "force", False))
 
     elif subcmd == "path":
-        print(str(config_path))
+        print(_display_text(str(config_path)))
 
 
 def cmd_version(args: CommandArgs) -> None:
@@ -5756,53 +5818,59 @@ def cmd_version(args: CommandArgs) -> None:
     from tokenpak import __version__ as cli_ver
 
     # CLI version
-    print(f"TokenPak CLI     : {cli_ver}")
-    print(f"Proxy (expected) : {PROXY_VERSION}")
+    print(_display_text(f"TokenPak CLI     : {cli_ver}"))
+    print(_display_text(f"Proxy (expected) : {PROXY_VERSION}"))
 
     # Proxy version (live)
     proxy_info = _get_proxy_version()
     if "error" in proxy_info:
-        print(f"Proxy (running)  : ✗ not reachable ({proxy_info['error']})")
+        print(_display_text(f"Proxy (running)  : ✗ not reachable ({proxy_info['error']})"))
     else:
         uptime = proxy_info.get("uptime", 0)
         h, m = divmod(uptime // 60, 60)
         print(
-            f"Proxy (running)  : {proxy_info.get('version', '?')}  uptime={h}h{m:02d}m  python={proxy_info.get('pythonVersion', '?')}"
+            _display_text(
+                f"Proxy (running)  : {proxy_info.get('version', '?')}  uptime={h}h{m:02d}m  python={proxy_info.get('pythonVersion', '?')}"
+            )
         )
-        print(f"Proxy config hash: {proxy_info.get('configHash', '?')}")
+        print(_display_text(f"Proxy config hash: {proxy_info.get('configHash', '?')}"))
 
     # config.json meta
     try:
         cfg = _json_object(json.loads(_TOKENPAK_CFG.read_text()))
         meta = _json_object(cfg.get("meta"))
-        print(f"Config version   : {meta.get('configVersion', 'unknown')}")
-        print(f"Config hash      : {meta.get('configHash', 'unknown')}")
-        print(f"Last updated     : {meta.get('lastUpdated', 'unknown')}")
+        print(_display_text(f"Config version   : {meta.get('configVersion', 'unknown')}"))
+        print(_display_text(f"Config hash      : {meta.get('configHash', 'unknown')}"))
+        print(_display_text(f"Last updated     : {meta.get('lastUpdated', 'unknown')}"))
     except Exception as e:
-        print(f"Config           : ✗ could not read ({e})")
+        print(_display_text(f"Config           : ✗ could not read ({e})"))
 
     # Lock file drift check
     lock = _load_lock()
     if lock:
-        print(f"\nLock file        : {_LOCK_FILE}")
-        print(f"  Locked version : {lock.get('proxyVersion', '?')}")
-        print(f"  Locked hash    : {lock.get('configHash', '?')}")
-        print(f"  Locked by      : {lock.get('lockedBy', '?')} at {lock.get('lockedAt', '?')}")
+        print(_display_text(f"\nLock file        : {_LOCK_FILE}"))
+        print(_display_text(f"  Locked version : {lock.get('proxyVersion', '?')}"))
+        print(_display_text(f"  Locked hash    : {lock.get('configHash', '?')}"))
+        print(
+            _display_text(
+                f"  Locked by      : {lock.get('lockedBy', '?')} at {lock.get('lockedAt', '?')}"
+            )
+        )
         # Drift check
         try:
             cfg = _json_object(json.loads(_TOKENPAK_CFG.read_text()))
             current_hash = _compute_config_hash(cfg)
             if lock.get("configHash") and lock["configHash"] != current_hash:
                 print("\n  ⚠️  Config drift detected!")
-                print(f"  Lock hash    : {lock['configHash']}")
-                print(f"  Current hash : {current_hash}")
+                print(_display_text(f"  Lock hash    : {lock['configHash']}"))
+                print(_display_text(f"  Current hash : {current_hash}"))
                 print("  Run `tokenpak config sync` to reconcile.")
             else:
                 print("  ✓ Config matches lock file")
         except Exception:
             pass
     else:
-        print(f"\n  Lock file not found at {_LOCK_FILE}")
+        print(_display_text(f"\n  Lock file not found at {_LOCK_FILE}"))
 
 
 def _tokenpak_is_user_install() -> bool:
@@ -6465,8 +6533,12 @@ def cmd_config_validate(args: CommandArgs) -> int | None:
         # includes config.json, so probing with it would hand back the very file
         # that just failed to parse and report success on it.
         if _TOKENPAK_CFG.exists():
-            print(f"✗ The TokenPak meta config at {_TOKENPAK_CFG} exists but could not be read.")
-            print(f"  {exc}")
+            print(
+                _display_text(
+                    f"✗ The TokenPak meta config at {_TOKENPAK_CFG} exists but could not be read."
+                )
+            )
+            print(_display_text(f"  {exc}"))
             print("  This is a corrupt config, not a missing one — repair or remove the file.")
             return EXIT_CORRUPT_STATE
 
@@ -6492,15 +6564,15 @@ def cmd_config_validate(args: CommandArgs) -> int | None:
                 pass  # vanished between probe and read; fall through to the
                 # not-configured path below rather than claim either way.
             except Exception as _v_exc:
-                print(f"✗ The config at {_modern} could not be parsed: {_v_exc}")
+                print(_display_text(f"✗ The config at {_modern} could not be parsed: {_v_exc}"))
                 print("  This is a corrupt config, not a missing one — repair or remove the file.")
                 return EXIT_CORRUPT_STATE
             else:
                 print("✓ No legacy meta config to validate.")
-                print(f"  This install is configured at {_modern}.")
+                print(_display_text(f"  This install is configured at {_modern}."))
                 print("  To validate a proxy config file: tokenpak config validate --config <file>")
                 return EXIT_OK
-        print(f"✗ Could not read the TokenPak meta config at {_TOKENPAK_CFG}: {exc}")
+        print(_display_text(f"✗ Could not read the TokenPak meta config at {_TOKENPAK_CFG}: {exc}"))
         print("  This install has no configuration at all — run `tokenpak setup`.")
         print("  To validate a proxy config file instead: --config <file>")
         return EXIT_NOT_CONFIGURED
@@ -6521,7 +6593,7 @@ def cmd_config_validate(args: CommandArgs) -> int | None:
         if stored != computed:
             warnings.append(f"configHash mismatch: stored={stored}, computed={computed}")
         else:
-            print(f"  ✓ configHash valid ({stored})")
+            print(_display_text(f"  ✓ configHash valid ({stored})"))
 
     # Check lock file consistency
     lock = _load_lock()
@@ -6534,11 +6606,11 @@ def cmd_config_validate(args: CommandArgs) -> int | None:
     if errors:
         print("\n❌ Errors:")
         for e in errors:
-            print(f"   {e}")
+            print(_display_text(f"   {e}"))
     if warnings:
         print("\n⚠️  Warnings:")
         for w in warnings:
-            print(f"   {w}")
+            print(_display_text(f"   {w}"))
     if not errors and not warnings:
         print("✓ Config valid — all checks passed")
 
@@ -10442,17 +10514,17 @@ def cmd_validate(args: CommandArgs) -> None:
 
     # Human-readable output
     print("\nTokenPak Validator v1.0")
-    print(f"File : {args.file}")
+    print(_display_text(f"File : {args.file}"))
     print("─" * 50)
 
     if not result.issues:
         print("  ✓ No issues found.")
     else:
         for issue in result.issues:
-            print(str(issue))
+            print(_display_text(str(issue)))
 
     print("─" * 50)
-    print(f"{result.summary()}\n")
+    print(_display_text(f"{result.summary()}\n"))
 
     if not result.valid:
         _sys.exit(1)

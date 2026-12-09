@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,92 @@ from tokenpak import _paths
 from tokenpak.cli.commands import home_migrate
 from tokenpak.cli.commands.home_cmd import cmd_home_migrate
 from tokenpak.cli.exit_codes import EXIT_BUSY, EXIT_FAILURE
+
+_real_busy_reasons = home_migrate.busy_reasons
+
+
+@pytest.mark.parametrize("failure", ["eloop", "windows-loop", "not-directory"])
+def test_invalid_target_error_reports_existing_entry(tmp_path, monkeypatch, failure):
+    path = tmp_path / "entry"
+    path.touch()
+    if failure == "not-directory":
+        error = NotADirectoryError(errno.ENOTDIR, "invalid directory target", str(path))
+        error.winerror = 267
+    else:
+        error = OSError(errno.ELOOP if failure == "eloop" else errno.EINVAL, "loop", str(path))
+        if failure == "windows-loop":
+            error.winerror = 1921
+    original = Path.stat
+
+    def invalid(candidate, *args, **kwargs):
+        if candidate == path:
+            raise error
+        return original(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", invalid)
+    with pytest.raises(home_migrate._UnsafeLink) as raised:
+        home_migrate._check_entry_link(path, path.name, "canonical entry")
+    assert raised.value.item.path == path.name
+    assert ("not a directory" if failure == "not-directory" else "loop") in raised.value.item.detail
+
+
+@pytest.mark.parametrize("result", [0, 0x80, 0x102, 0xFFFFFFFF, "create-fails"])
+def test_windows_migration_mutex_releases_resources(tmp_path, monkeypatch, result):
+    """API contract only; native cross-process coverage uses migrate_cli on Windows."""
+    import ctypes
+
+    calls = []
+
+    class Call:
+        def __init__(self, name, value):
+            self.name, self.value = name, value
+
+        def __call__(self, *args):
+            calls.append((self.name, args))
+            return self.value
+
+    kernel = SimpleNamespace(
+        CreateMutexW=Call("create", 0 if result == "create-fails" else 42),
+        WaitForSingleObject=Call("wait", result),
+        ReleaseMutex=Call("release", True),
+        CloseHandle=Call("close", True),
+    )
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: kernel, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: PermissionError(code, "denied"), raising=False
+    )
+    if result in (0, 0x80):
+        with home_migrate._windows_migration_lock(tmp_path):
+            assert [name for name, _ in calls] == ["create", "wait"]
+        assert [name for name, _ in calls] == ["create", "wait", "release", "close"]
+    else:
+        with pytest.raises(OSError):
+            with home_migrate._windows_migration_lock(tmp_path):
+                pytest.fail("an unacquired mutex must not admit a writer")
+        assert [name for name, _ in calls] == (
+            ["create"] if result == "create-fails" else ["create", "wait", "close"]
+        )
+    assert calls[0][1][2].startswith("Global\\TokenPakHomeMigration-")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_staging_refuses_reparse_file(tmp_path, monkeypatch):
+    path = tmp_path / ".config.json.migrate-tmp"
+    path.write_bytes(b"occupied")
+    original = Path.lstat
+
+    def entry(candidate, *args, **kwargs):
+        if candidate == path:
+            return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_reparse_tag=1)
+        return original(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", entry)
+    with pytest.raises(home_migrate._UnsafeLink) as raised:
+        home_migrate._check_staging_path(path, tmp_path)
+    assert raised.value.item.path == path.name
+    assert "occupied" in raised.value.item.detail
+    assert path.read_bytes() == b"occupied"
 
 
 @pytest.fixture
@@ -350,7 +437,6 @@ def staged_migration(homes, stage):
     (canonical / "canonical-only").write_bytes(b"canonical data")
     name = {
         "copy": "config.json",
-        "receipt": "config.json",
         "sqlite": "telemetry.db",
         "side-copy": "config.json",
         "yaml": "config.yaml",
@@ -384,17 +470,12 @@ def staged_migration(homes, stage):
     receipt = canonical / _paths.MIGRATION_RECEIPT
     prior_receipt = b'{"status":"complete"}\n'
     receipt.write_bytes(prior_receipt)
-    if stage == "receipt":
-        staging = receipt.with_name(f".{receipt.name}.tmp")
-    else:
-        suffix = ".legacy" if stage in {"side-copy", "virtual", "yaml-side"} else ""
-        staging = dest.with_name(f".{dest.name}{suffix}.migrate-tmp")
+    suffix = ".legacy" if stage in {"side-copy", "virtual", "yaml-side"} else ""
+    staging = dest.with_name(f".{dest.name}{suffix}.migrate-tmp")
     return source, dest, receipt, staging, prior_source, prior_dest, prior_receipt
 
 
-@pytest.mark.parametrize(
-    "stage", ["copy", "receipt", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"]
-)
+@pytest.mark.parametrize("stage", ["copy", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"])
 def test_dangling_staging_link(homes, migrate_cli, staging_link, staged_migration):
     _, canonical = homes
     source, dest, receipt, staging, prior_source, prior_dest, prior_receipt = staged_migration
@@ -426,9 +507,7 @@ def test_dangling_staging_link(homes, migrate_cli, staging_link, staged_migratio
         assert not (canonical / "backups").exists()
 
 
-@pytest.mark.parametrize(
-    "stage", ["copy", "receipt", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"]
-)
+@pytest.mark.parametrize("stage", ["copy", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"])
 @pytest.mark.parametrize("linked", [False, True])
 def test_occupied_staging_directory(migrate_cli, directory_link, staged_migration, stage, linked):
     source, dest, receipt, staging, prior_source, prior_dest, prior_receipt = staged_migration
@@ -453,12 +532,8 @@ def test_occupied_staging_directory(migrate_cli, directory_link, staged_migratio
         if linked:
             assert staging.readlink() == link_target
         assert source.read_bytes() == prior_source
-        if stage != "receipt" or linked or mode == "--dry-run":
-            assert receipt.read_bytes() == prior_receipt
-            assert (dest.read_bytes() if dest.exists() else None) == prior_dest
-        else:
-            assert report["receipt"] == "failed"
-            assert not receipt.exists()
+        assert receipt.read_bytes() == prior_receipt
+        assert (dest.read_bytes() if dest.exists() else None) == prior_dest
 
 
 def test_absent_destination_and_staging_paths(homes, migrate_cli):
@@ -477,8 +552,9 @@ def test_absent_destination_and_staging_paths(homes, migrate_cli):
     assert (canonical / source.name).read_bytes() == source.read_bytes() == b'{"legacy": true}'
 
 
-@pytest.mark.parametrize("temporary_name", [".config.json.migrate-tmp", ".home-migrated.json.tmp"])
-def test_denied_staging_probe_preserves_receipt(homes, temporary_name, monkeypatch, capsys):
+@pytest.mark.parametrize("temporary_name", [".config.json.migrate-tmp"])
+@pytest.mark.parametrize("probe", ["stat", "lstat"])
+def test_denied_staging_probe_preserves_receipt(homes, temporary_name, probe, monkeypatch, capsys):
     legacy, canonical = homes
     canonical.mkdir()
     source = legacy / "config.json"
@@ -487,14 +563,14 @@ def test_denied_staging_probe_preserves_receipt(homes, temporary_name, monkeypat
     prior = b'{"status":"complete"}\n'
     receipt.write_bytes(prior)
     staging = canonical / temporary_name
-    original_stat = Path.stat
+    original_stat = getattr(Path, probe)
 
     def stat_path(path, *args, **kwargs):
-        if path == staging:
+        if path == staging and (probe == "lstat" or kwargs.get("follow_symlinks", True)):
             raise PermissionError(errno.EACCES, "probe denied", str(path))
         return original_stat(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "stat", stat_path)
+    monkeypatch.setattr(Path, probe, stat_path)
     for apply in (False, True, True):
         code = cmd_home_migrate(argparse.Namespace(apply=apply, as_json=True))
         assert code == (EXIT_FAILURE if apply else 0)
@@ -637,56 +713,6 @@ def test_apply_refuses_link_at_migration_lock(homes, migrate_cli, directory_link
     assert source.read_bytes() == b'{"legacy": true}'
 
 
-@pytest.mark.parametrize("receipt_stage", [False, True])
-def test_apply_checks_staging_again_after_planning(
-    homes, directory_link, receipt_stage, monkeypatch, capsys
-):
-    legacy, canonical = homes
-    canonical.mkdir()
-    source = legacy / "config.json"
-    source.write_bytes(b'{"legacy": true}')
-    receipt = canonical / _paths.MIGRATION_RECEIPT
-    receipt.write_bytes(b'{"status":"complete"}\n')
-    stage = canonical / (".home-migrated.json.tmp" if receipt_stage else ".config.json.migrate-tmp")
-    target = canonical.with_name("late-target")
-
-    def place_link():
-        target.mkdir()
-        directory_link(stage, target)
-        target.rmdir()
-
-    if receipt_stage:
-        original_write = home_migrate._write_receipt
-
-        def write_receipt(*args):
-            place_link()
-            return original_write(*args)
-
-        monkeypatch.setattr(home_migrate, "_write_receipt", write_receipt)
-    else:
-        original_invalidate = home_migrate._invalidate_receipt
-
-        def invalidate_receipt():
-            place_link()
-            return original_invalidate()
-
-        monkeypatch.setattr(home_migrate, "_invalidate_receipt", invalidate_receipt)
-
-    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == EXIT_FAILURE
-    output = json.loads(capsys.readouterr().out)
-    assert output["outcome"] == "incomplete"
-    assert output["unresolved"][0]["path"] == stage.name
-    assert "dangling" in output["unresolved"][0]["detail"]
-    assert stage.readlink()
-    assert not target.exists()
-    assert source.read_bytes() == b'{"legacy": true}'
-    if receipt_stage:
-        assert output["receipt"] == "failed"
-        assert not receipt.exists()
-    else:
-        assert _paths.read_migration_receipt()["status"] == "incomplete"
-
-
 @pytest.mark.parametrize("has_receipt", [False, True], ids=["no-receipt", "existing-receipt"])
 def test_dry_run_preserves_dangling_directory_link(
     homes, directory_symlink, migrate_cli, has_receipt
@@ -818,3 +844,335 @@ def test_apply_writes_through_working_directory_link(homes, directory_symlink, m
     assert (source / "sentinel").read_bytes() == data
     assert (canonical / "config.json").read_bytes() == canonical_sentinel
     assert (legacy / "config.json").read_bytes() == canonical_sentinel
+
+
+@pytest.mark.parametrize("stage", ["copy", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"])
+def test_stage_occupied_after_planning_preserves_receipt(
+    staged_migration, staging_link, monkeypatch, capsys
+):
+    source, dest, receipt, staging, old_source, old_dest, old_receipt = staged_migration
+    target = staging.parent.with_name("late-missing")
+    build = home_migrate._build
+
+    def plan(*args, **kwargs):
+        result = build(*args, **kwargs)
+        if kwargs.get("checking_links"):
+            target.mkdir()
+            staging_link(staging, target)
+            target.rmdir()
+        return result
+
+    monkeypatch.setattr(home_migrate, "_build", plan)
+    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == EXIT_FAILURE
+    report = json.loads(capsys.readouterr().out)
+    assert report["receipt"] is None
+    assert report["unresolved"][0]["path"] == staging.name
+    assert "dangling" in report["unresolved"][0]["detail"]
+    assert receipt.read_bytes() == old_receipt
+    assert source.read_bytes() == old_source
+    assert (dest.read_bytes() if dest.exists() else None) == old_dest
+    assert staging.readlink()
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("stage", ["copy", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"])
+def test_stage_rechecked_at_write(staged_migration, staging_link, stage, monkeypatch, capsys):
+    source, dest, receipt, staging, old_source, old_dest, _ = staged_migration
+    target = staging.parent.with_name("write-time-missing")
+    name = "_backup" if stage in {"yaml", "virtual"} else "_mkdirs"
+    original = getattr(home_migrate, name)
+    expected = (
+        dest.with_name(dest.name + ".legacy")
+        if stage == "virtual"
+        else dest
+        if stage == "yaml"
+        else staging.parent
+    )
+    placed = []
+
+    def before_write(path, *args, **kwargs):
+        result = original(path, *args, **kwargs)
+        if path == expected and not placed:
+            target.mkdir()
+            staging_link(staging, target)
+            target.rmdir()
+            placed.append(staging.readlink())
+        return result
+
+    monkeypatch.setattr(home_migrate, name, before_write)
+    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == EXIT_FAILURE
+    report = json.loads(capsys.readouterr().out)
+    assert report["outcome"] == "incomplete"
+    assert report["unresolved"][0]["path"] == staging.name
+    assert "dangling" in report["unresolved"][0]["detail"]
+    assert report["receipt"] == "written"
+    assert _paths.read_migration_receipt()["status"] == "incomplete"
+    assert source.read_bytes() == old_source
+    assert (dest.read_bytes() if dest.exists() else None) == old_dest
+    assert placed == [staging.readlink()]
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("stage", ["copy", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"])
+@pytest.mark.parametrize("publication_fails", [False, True])
+def test_stage_occupied_after_partial_write(
+    homes, staged_migration, staging_link, publication_fails, monkeypatch, capsys
+):
+    legacy, canonical = homes
+    source, dest, receipt, staging, old_source, old_dest, _ = staged_migration
+    early = legacy / "alert_state.json"
+    early.write_bytes(b'{"copied": true}')
+    target = staging.parent.with_name("late-missing")
+    receipt_stage = canonical / f".{receipt.name}.occupied.tmp"
+    receipt_stage.write_bytes(b"another receipt attempt")
+    if publication_fails:
+        monkeypatch.setattr(home_migrate.uuid, "uuid4", lambda: SimpleNamespace(hex="occupied"))
+    replace = os.replace
+
+    def place_after_write(src, dst):
+        replace(src, dst)
+        if Path(dst) == canonical / early.name:
+            target.mkdir()
+            staging_link(staging, target)
+            target.rmdir()
+
+    monkeypatch.setattr(os, "replace", place_after_write)
+    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == EXIT_FAILURE
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["outcome"] == "incomplete"
+    assert report["unresolved"][0]["path"] == staging.name
+    assert report["receipt"] == ("failed" if publication_fails else "written")
+    if publication_fails:
+        assert not receipt.exists()
+        assert str(receipt_stage) in output.err
+        assert os.strerror(errno.EEXIST) in output.err
+    else:
+        assert _paths.read_migration_receipt()["status"] == "incomplete"
+    assert (canonical / early.name).read_bytes() == early.read_bytes()
+    assert source.read_bytes() == old_source
+    assert (dest.read_bytes() if dest.exists() else None) == old_dest
+    assert staging.readlink()
+    assert not target.exists()
+    assert receipt_stage.read_bytes() == b"another receipt attempt"
+
+
+@pytest.mark.parametrize("retired", [False, True], ids=["random-candidate", "retired-stage"])
+def test_receipt_stage_dangling_link_is_preserved(
+    homes, staging_link, retired, monkeypatch, capsys
+):
+    legacy, canonical = homes
+    canonical.mkdir()
+    source = legacy / "config.json"
+    source.write_bytes(b'{"legacy": true}')
+    receipt = canonical / _paths.MIGRATION_RECEIPT
+    receipt.write_bytes(b'{"status":"complete"}\n')
+    old_receipt = receipt.read_bytes()
+    name = f".{receipt.name}.tmp" if retired else f".{receipt.name}.occupied.tmp"
+    staging = canonical / name
+    target = canonical.with_name("missing-receipt-target")
+    target.mkdir()
+    staging_link(staging, target)
+    target.rmdir()
+    before = staging.readlink(), staging.lstat().st_mode
+    candidates = iter(("occupied", "available"))
+    monkeypatch.setattr(home_migrate.uuid, "uuid4", lambda: SimpleNamespace(hex=next(candidates)))
+
+    assert cmd_home_migrate(argparse.Namespace(apply=False, as_json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["summary"] == {"COPY": 1}
+    assert receipt.read_bytes() == old_receipt
+    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "complete"
+    assert (staging.readlink(), staging.lstat().st_mode) == before
+    assert not target.exists()
+    assert (canonical / source.name).read_bytes() == source.read_bytes()
+    assert _paths.read_migration_receipt()["status"] == "complete"
+    assert not (canonical / f".{receipt.name}.available.tmp").exists()
+
+
+@pytest.mark.parametrize("stage", ["copy", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"])
+@pytest.mark.parametrize("problem", ["loop", "file-target"])
+def test_invalid_state_staging_link(staged_migration, directory_link, problem, capsys):
+    source, dest, receipt, staging, old_source, old_dest, old_receipt = staged_migration
+    if problem == "file-target" and directory_link is not make_junction:
+        pytest.skip("a junction requires a directory target")
+    target = staging.parent.with_name("invalid-stage-target")
+    if problem == "loop":
+        directory_link(staging, staging)
+    else:
+        target.mkdir()
+        directory_link(staging, target)
+        target.rmdir()
+        target.write_bytes(b"target file")
+    before = staging.readlink(), staging.lstat().st_mode
+    with pytest.raises(OSError) as raised:
+        staging.stat()
+    if os.name == "nt":
+        assert raised.value.winerror == (1921 if problem == "loop" else 267)
+    else:
+        assert raised.value.errno == errno.ELOOP
+    for apply in (False, True):
+        assert cmd_home_migrate(argparse.Namespace(apply=apply, as_json=True)) == (
+            EXIT_FAILURE if apply else 0
+        )
+        report = json.loads(capsys.readouterr().out)
+        assert report["summary"] == {"CONFLICT": 1}
+        assert report["receipt"] is None
+        assert report["unresolved"][0]["path"] == staging.name
+        assert ("loop" if problem == "loop" else "not a directory") in report["items"][0]["detail"]
+        assert (staging.readlink(), staging.lstat().st_mode) == before
+        assert source.read_bytes() == old_source
+        assert (dest.read_bytes() if dest.exists() else None) == old_dest
+        assert receipt.read_bytes() == old_receipt
+        if problem == "file-target":
+            assert target.read_bytes() == b"target file"
+
+
+@pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize(
+    "operation",
+    ["stat", "lstat", "iterdir", "read_bytes", "copyfile", "copy2", "replace", "mkdir", "open"],
+)
+def test_apply_filesystem_failure_preserves_data(homes, monkeypatch, capsys, operation, busy):
+    from tokenpak.cli.commands import update_apply
+
+    if operation == "open" and os.name == "nt":
+        pytest.skip("directory descriptor locking is POSIX-only; Windows uses a named mutex")
+    legacy, canonical = homes
+    canonical.mkdir()
+    source = legacy / "config.yaml"
+    dest = canonical / source.name
+    source.write_bytes(b"old: keep\nnew: add\n")
+    dest.write_bytes(b"old: keep\n")
+    receipt = canonical / _paths.MIGRATION_RECEIPT
+    receipt.write_bytes(b'{"status":"complete"}\n')
+    before = {p: (p.read_bytes(), p.stat().st_mode) for p in (source, dest, receipt)}
+    stage = dest.with_name(f".{dest.name}.migrate-tmp")
+    if operation == "copyfile":
+        source = legacy / "alert_state.json"
+        source.write_bytes(b"{}")
+        dest = canonical / source.name
+        stage = dest.with_name(f".{dest.name}.migrate-tmp")
+        before[source] = source.read_bytes(), source.stat().st_mode
+    target = {
+        "stat": stage,
+        "lstat": canonical / ".tpk-migration-target.lock",
+        "iterdir": legacy,
+        "read_bytes": dest,
+        "copyfile": stage,
+        "copy2": dest,
+        "replace": dest,
+        "mkdir": canonical,
+        "open": canonical,
+    }[operation]
+    if operation in {"stat", "lstat", "iterdir", "read_bytes", "mkdir"}:
+        owner = Path
+    elif operation in {"copyfile", "copy2"}:
+        owner = home_migrate.shutil
+    else:
+        owner = os
+    original = getattr(owner, operation)
+    hits = []
+
+    def denied(*args, **kwargs):
+        path = Path(args[1] if operation in {"copyfile", "replace"} else args[0])
+        if path == target:
+            hits.append(path)
+            raise PermissionError(errno.EACCES, "injected access denial", str(target))
+        return original(*args, **kwargs)
+
+    locked = canonical / "monitor.db"
+    connection = sqlite3.connect(locked)
+    try:
+        connection.execute("CREATE TABLE requests (id INTEGER)")
+        connection.commit()
+        if busy:
+            connection.execute("BEGIN IMMEDIATE")
+            monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
+            monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
+            monkeypatch.setattr(update_apply, "sample", lambda port=None: {"up": False})
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, operation, denied)
+            code = cmd_home_migrate(argparse.Namespace(apply=True, as_json=True))
+        output = capsys.readouterr()
+        if busy:
+            assert code == EXIT_BUSY
+            assert "monitor.db is locked" in output.err
+            assert receipt.read_bytes() == before[receipt][0]
+            assert not hits  # The earlier writer blocks the later filesystem operation.
+        else:
+            assert hits
+            assert code == (EXIT_BUSY if operation in {"lstat", "mkdir", "open"} else EXIT_FAILURE)
+            if operation == "read_bytes":
+                # An unreadable YAML merge keeps the established side-copy fallback.
+                report = json.loads(output.out)
+                assert report["unresolved"][0]["path"] == dest.name
+                assert dest.with_name(dest.name + ".legacy").read_bytes() == source.read_bytes()
+            else:
+                assert str(target) in output.out + output.err
+                assert "injected access denial" in output.out + output.err
+            if operation in {"stat", "lstat", "iterdir", "mkdir", "open"}:
+                assert receipt.read_bytes() == before[receipt][0]
+            else:
+                assert _paths.read_migration_receipt()["status"] == "incomplete"
+        for path, (data, mode) in before.items():
+            if path != receipt:
+                assert (path.read_bytes(), path.stat().st_mode) == (data, mode)
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("lock_location", ["profile", "target"])
+@pytest.mark.parametrize("occupant", ["directory", "directory-link", "dangling-link"])
+@pytest.mark.parametrize("busy", [False, True])
+def test_occupied_lock_preserves_receipt(
+    homes, directory_link, lock_location, occupant, busy, monkeypatch, capsys
+):
+    from tokenpak.cli.commands import update_apply
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    source = legacy / "config.json"
+    source.write_bytes(b"{}")
+    receipt = canonical / _paths.MIGRATION_RECEIPT
+    receipt.write_bytes(b'{"status":"complete"}\n')
+    prior = receipt.read_bytes()
+    lock = (
+        canonical.parent / ".tpk-home-migrate.lock"
+        if lock_location == "profile"
+        else canonical / ".tpk-migration-target.lock"
+    )
+    target = lock if occupant == "directory" else canonical.with_name("lock-target")
+    target.mkdir()
+    if occupant != "directory":
+        directory_link(lock, target)
+    if occupant == "dangling-link":
+        target.rmdir()
+    else:
+        (target / "keep").write_bytes(b"occupied")
+    before = lock.lstat().st_mode
+    link_target = lock.readlink() if occupant != "directory" else None
+    connection = sqlite3.connect(canonical / "monitor.db")
+    try:
+        connection.execute("CREATE TABLE requests (id INTEGER)")
+        connection.commit()
+        if busy:
+            connection.execute("BEGIN IMMEDIATE")
+            monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
+            monkeypatch.setattr(home_migrate, "_open_by_others", lambda roots: [])
+            monkeypatch.setattr(update_apply, "sample", lambda port=None: {"up": False})
+        assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == EXIT_BUSY
+        error = capsys.readouterr().err
+        assert ("monitor.db" if busy and lock_location == "target" else str(lock)) in error
+        assert receipt.read_bytes() == prior
+        assert lock.lstat().st_mode == before
+        if link_target is not None:
+            assert lock.readlink() == link_target
+        if occupant == "dangling-link":
+            assert not target.exists()
+        else:
+            assert (target / "keep").read_bytes() == b"occupied"
+        assert source.read_bytes() == b"{}"
+        assert not (canonical / source.name).exists()
+    finally:
+        connection.close()

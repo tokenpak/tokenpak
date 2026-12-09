@@ -110,3 +110,44 @@ def test_heartbeat_loop_logs_error_when_metrics_enabled_call_broken(monkeypatch,
 
     error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert error_records, "a broken get_metrics_enabled call must be logged loudly"
+
+
+@pytest.mark.parametrize("has_events_table", [True, False])
+def test_install_reporter_closes_connections(tmp_path, monkeypatch, has_events_table):
+    import sqlite3
+    from contextlib import closing
+    from datetime import datetime, timezone
+
+    from tokenpak.core import paths
+    from tokenpak.telemetry import install_reporter
+
+    db_path = tmp_path / "telemetry.db"
+    with closing(sqlite3.connect(db_path)) as writer:
+        if has_events_table:
+            writer.execute("CREATE TABLE tp_events (ts REAL, model TEXT)")
+            writer.execute(
+                "INSERT INTO tp_events VALUES (?, ?)",
+                (datetime.now(timezone.utc).timestamp(), "synthetic"),
+            )
+            writer.commit()
+
+    monkeypatch.setattr(paths, "get_db_path", lambda _name: db_path)
+    connect = sqlite3.connect
+    opened = []
+
+    def tracked_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", tracked_connect)
+    try:
+        assert install_reporter._get_requests_24h() == int(has_events_table)
+        assert install_reporter._get_models_24h() == (["synthetic"] if has_events_table else [])
+        assert len(opened) == 2
+        for conn in opened:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+                conn.execute("SELECT 1")
+    finally:
+        for conn in opened:
+            conn.close()

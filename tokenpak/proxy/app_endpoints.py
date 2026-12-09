@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import parse_qs, urlparse
 
-from tokenpak import _paths
+from tokenpak import _json_output, _paths
 from tokenpak.companion.recall import (
     LIST_LIMIT_DEFAULT,
     PakListFilters,
@@ -517,6 +517,33 @@ def _extract_field(content: str, field: str) -> str:
     return ""
 
 
+def _require_utf8(value: str, field: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{field} must be valid UTF-8 text") from exc
+
+
+def _require_journal_metadata(metadata: dict[str, Any]) -> None:
+    """Raise ValueError unless the journal GET response can render ``metadata``.
+
+    Renders metadata inside the same envelope as ``_handle_journal_get``. This
+    call is as deep in the stack as ``_send_json``, so a nesting depth that the
+    GET response cannot encode also fails here.
+    """
+    try:
+        json.dumps(
+            {"entries": [{"metadata": metadata}]},
+            ensure_ascii=False,
+            allow_nan=False,
+            default=str,
+        ).encode("utf-8")
+    except RecursionError as exc:
+        raise ValueError("metadata is nested too deeply to return") from exc
+    except (TypeError, ValueError) as exc:
+        raise ValueError("metadata must be valid UTF-8 JSON without NaN or Infinity") from exc
+
+
 def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
     """Write the authoritative shared handoff record and a readable
     current-session capsule. Returns the handoff record dict.
@@ -528,14 +555,17 @@ def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
     """
     import hashlib
 
+    _require_utf8(session_id, "session_id")
+    _require_utf8(content, "content")
+    source_tool = os.environ.get("TOKENPAK_TOOL", "") or "unknown"
+    _require_utf8(source_tool, "source_tool")
     cdir = _companion_dir()
     marker = _extract_field(content, "HANDOFF_MARKER") or ""
     secret = _extract_field(content, "SECRET_DECISION") or ""
-    source_tool = os.environ.get("TOKENPAK_TOOL", "") or "unknown"
     now = time.time()
     iso = _dt.datetime.fromtimestamp(now, _dt.timezone.utc).isoformat()
     basis = marker or content
-    handoff_id = hashlib.sha256(basis.encode("utf-8", "ignore")).hexdigest()[:16]
+    handoff_id = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
 
     record = {
         "handoff_id": handoff_id,
@@ -552,11 +582,11 @@ def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
     hdir.mkdir(parents=True, exist_ok=True)
     # current.json — atomic write
     tmp = hdir / "current.json.tmp"
-    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.write_text(_json_output.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(hdir / "current.json")
     # events.jsonl — append log
     with (hdir / "events.jsonl").open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.write(_json_output.dumps(record, ensure_ascii=False) + "\n")
 
     # Readable current-session capsule (newest mtime → resolves `active`)
     capdir = cdir / "capsules"
@@ -681,6 +711,18 @@ def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) ->
     metadata = body.get("metadata", {})
     if not isinstance(metadata, dict):
         _send_error(handler, 400, "invalid_metadata", "metadata must be an object")
+        return
+    try:
+        _require_journal_metadata(metadata)
+    except ValueError as exc:
+        _send_error(handler, 400, "invalid_metadata", str(exc))
+        return
+    try:
+        _require_utf8(session_id, "session_id")
+        _require_utf8(content, "content")
+        _require_utf8(entry_type, "entry_type")
+    except ValueError as exc:
+        _send_error(handler, 400, "invalid_journal_text", str(exc))
         return
     try:
         store = _get_journal_store()
