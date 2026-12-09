@@ -1975,8 +1975,9 @@ def _write_receipt(
             except FileExistsError:
                 pass
             except PermissionError:
-                # Windows can report EACCES for an existing directory with O_EXCL.
-                if os.name != "nt" or not os.path.isdir(affected):
+                # Windows can report EACCES for an occupied entry with O_EXCL,
+                # including a junction whose target no longer exists.
+                if os.name != "nt" or not os.path.lexists(affected):
                     raise
             else:
                 tmp = affected
