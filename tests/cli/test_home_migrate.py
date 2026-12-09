@@ -37,6 +37,283 @@ CREATE TABLE entries (
 """
 
 
+_OVERLAPPING_MIGRATIONS = r"""
+import argparse
+import concurrent.futures
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+from tokenpak.cli.commands import home_migrate as migration
+
+root = Path(sys.argv[1])
+Path.home = lambda: root
+migration.busy_reasons = lambda *a, **k: []
+fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
+migration.time.gmtime = lambda *_: fixed
+legacy, canonical = root / ".tokenpak", root / ".tpk"
+barrier = threading.Barrier(2)
+backup = migration._backup
+
+def paused_backup(dest, ctx):
+    backup(dest, ctx)
+    try:
+        barrier.wait(timeout=1)
+    except threading.BrokenBarrierError:
+        pass
+
+migration._backup = paused_backup
+
+def apply():
+    try:
+        if sys.argv[2] == "build":
+            migration.build(legacy, canonical, apply=True)
+            return 0
+        return migration.run(argparse.Namespace(apply=True, as_json=True))
+    except migration._Busy:
+        return 9
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    results = list(pool.map(lambda _: apply(), range(2)))
+assert 0 in results and set(results) <= {0, 9}, results
+print("RESULTS", json.dumps(results))
+"""
+
+
+@pytest.mark.parametrize("caller", ["build", "run"])
+def test_overlapping_migrations_append_legacy_records_once(tmp_path, caller):
+    legacy, canonical = tmp_path / ".tokenpak", tmp_path / ".tpk"
+    legacy.mkdir()
+    canonical.mkdir()
+    (canonical / "backups" / "home-migrate-20260102T030405Z").mkdir(parents=True)
+    original = b'{"id":"canonical"}\r\n'
+    source = b'{"id":"canonical"}\n{"id":"legacy"}\n'
+    target = canonical / "requests.jsonl"
+    target.write_bytes(original)
+    (legacy / target.name).write_bytes(source)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path))
+    result = subprocess.run(
+        [sys.executable, "-c", _OVERLAPPING_MIGRATIONS, str(tmp_path), caller],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert target.read_bytes() == original + b'{"id":"legacy"}\r\n'
+    assert (legacy / target.name).read_bytes() == source
+    backups = list(canonical.glob("backups/home-migrate-*/requests.jsonl"))
+    assert backups and all(p.read_bytes() == original for p in backups)
+
+
+_MIGRATION_PROCESS = r"""
+import argparse
+import sys
+import time
+from pathlib import Path
+from tokenpak.cli.commands import home_migrate as migration
+
+root, caller, pause = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+Path.home = lambda: root
+migration.busy_reasons = lambda *a, **k: []
+fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
+migration.time.gmtime = lambda *_: fixed
+backup = migration._backup
+def paused_backup(dest, ctx):
+    backup(dest, ctx)
+    if pause == "pause":
+        (root / "ready").write_text("backed up")
+        assert sys.stdin.readline() == "continue\n"
+migration._backup = paused_backup
+try:
+    if caller == "build":
+        migration.build(root / ".tokenpak", root / ".tpk", apply=True)
+        code = 0
+    elif caller == "run":
+        code = migration.run(argparse.Namespace(apply=True, as_json=True))
+    else:
+        from tokenpak.cli import main
+        sys.argv = ["tokenpak", "home", "migrate", "--apply", "--json"]
+        main()
+        code = 0
+except migration._Busy:
+    code = 9
+sys.exit(code)
+"""
+
+
+@pytest.mark.parametrize("first,second", [("cli", "cli"), ("build", "run"), ("run", "build")])
+@pytest.mark.parametrize("linked", [False, True])
+def test_migration_process_lock_preserves_records_and_backup(tmp_path, first, second, linked):
+    legacy, canonical = tmp_path / ".tokenpak", tmp_path / ".tpk"
+    legacy.mkdir()
+    canonical.mkdir()
+    target = canonical / "requests.jsonl"
+    original = b'{"id":"canonical"}\r\n'
+    source = b'{"id":"canonical"}\n{"id":"legacy"}\n'
+    target.write_bytes(original)
+    (legacy / target.name).write_bytes(source)
+    archive = canonical / "backups/home-migrate-20260102T030405Z" / target.name
+    archive.parent.mkdir(parents=True)
+    if linked:
+        actual = tmp_path / "active-records"
+        target.rename(actual)
+        _make_symlink(target, actual)
+        saved = tmp_path / "saved-records"
+        saved.write_bytes(b"previous archive occupant\n")
+        _make_symlink(archive, saved)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path))
+    argv = [sys.executable, "-c", _MIGRATION_PROCESS, str(tmp_path)]
+    child = subprocess.Popen(
+        [*argv, first, "pause"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while not (tmp_path / "ready").exists():
+            assert child.poll() is None, child.communicate()
+            assert time.monotonic() < deadline, "first migration did not reach backup"
+            time.sleep(0.01)
+        before = tree_hash(canonical)
+        # Different temporary directories must not select independent locks.
+        temp = tmp_path / "other-temp"
+        temp.mkdir()
+        second_env = dict(env, TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))
+        refused = subprocess.run(
+            [*argv, second, "continue"],
+            capture_output=True,
+            text=True,
+            env=second_env,
+            timeout=15,
+        )
+        assert refused.returncode == EXIT_BUSY, refused.stdout + refused.stderr
+        assert tree_hash(canonical) == before
+        assert archive.read_bytes() == original
+        output, errors = child.communicate("continue\n", timeout=15)
+        assert child.returncode == 0, output + errors
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate()
+    assert target.read_bytes() == original + b'{"id":"legacy"}\r\n'
+    assert (legacy / target.name).read_bytes() == source
+    assert archive.read_bytes() == original
+    if linked:
+        assert Path(_readlink(target)) == actual
+        assert Path(_readlink(archive)) == saved
+    # A refused apply can be retried after the first one closes its lock.
+    retry = subprocess.run(
+        [*argv, second, "continue"], capture_output=True, text=True, env=env, timeout=15
+    )
+    assert retry.returncode == 0, retry.stdout + retry.stderr
+    assert target.read_bytes() == original + b'{"id":"legacy"}\r\n'
+    assert archive.read_bytes() == original
+
+
+@pytest.mark.parametrize("call", ["stat", "open", "fstat"])
+@pytest.mark.parametrize("busy", [False, True])
+def test_migration_lock_io_failure_preserves_receipt(homes, monkeypatch, capsys, call, busy):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    _old_receipt(legacy, canonical, {"COPY": 1})
+    lock = legacy.parent / ".tokenpak-home-migrate.lock"
+    lock.write_bytes(b"lock occupant")
+    mode = lock.stat().st_mode
+    owner, name = (Path, "stat") if call == "stat" else (os, call)
+    original = getattr(owner, name)
+
+    def denied(*args, **kwargs):
+        if call == "fstat" or args[0] == lock:
+            raise PermissionError(errno.EACCES, "lock access denied", str(lock))
+        return original(*args, **kwargs)
+
+    db = canonical / "monitor.db"
+    make_db(db, "CREATE TABLE requests (id INTEGER)")
+    before = tree_hash(canonical), tree_hash(legacy)
+    connection = sqlite3.connect(db)
+    try:
+        if busy:
+            connection.execute("BEGIN IMMEDIATE")
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, name, denied)
+            assert run(apply=True, as_json=True) == EXIT_BUSY
+        assert str(lock) in capsys.readouterr().err
+    finally:
+        connection.close()
+    assert (tree_hash(canonical), tree_hash(legacy)) == before
+    assert lock.read_bytes() == b"lock occupant" and lock.stat().st_mode == mode
+    # The in-process mutex is released even when acquisition fails.
+    assert run(apply=True) == 0
+
+
+@pytest.mark.parametrize("occupant", ["directory", "directory-link", "dangling-link"])
+def test_migration_lock_occupant_is_preserved(homes, tmp_path, capsys, occupant):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    _old_receipt(legacy, canonical, {"COPY": 1})
+    before = tree_hash(canonical), tree_hash(legacy)
+    lock = tmp_path / ".tokenpak-home-migrate.lock"
+    if occupant == "directory":
+        lock.mkdir()
+    else:
+        target = tmp_path / "lock-target"
+        if occupant == "directory-link":
+            target.mkdir()
+        _make_symlink(lock, target, target_is_directory=True)
+    mode = lock.lstat().st_mode
+    assert run(apply=True, as_json=True) == EXIT_BUSY
+    assert str(lock) in capsys.readouterr().err
+    assert (tree_hash(canonical), tree_hash(legacy)) == before
+    assert lock.lstat().st_mode == mode
+    if occupant != "directory":
+        assert Path(_readlink(lock)) == target
+        assert target.exists() == (occupant == "directory-link")
+
+
+def test_migration_locks_before_resolving_data_homes(homes, monkeypatch):
+    from tokenpak import _paths
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    (legacy / "requests.jsonl").write_bytes(b'{"id":"legacy"}\n')
+    (canonical / "requests.jsonl").write_bytes(b'{"id":"canonical"}\n')
+    before = tree_hash(legacy.parent)
+    assert run() == 0
+    assert tree_hash(legacy.parent) == before
+    seen = []
+
+    def locked_path(name, path):
+        assert home_migrate._APPLY_OWNER.pid == os.getpid()
+        seen.append(name)
+        return path
+
+    monkeypatch.setattr(_paths, "legacy_home", lambda: locked_path("legacy", legacy))
+    monkeypatch.setattr(_paths, "canonical_home", lambda: locked_path("canonical", canonical))
+    assert run(apply=True) == 0
+    assert {"legacy", "canonical"} <= set(seen)
+    assert not hasattr(home_migrate._APPLY_OWNER, "pid")
+
+
+def test_migration_lock_releases_after_build_error(homes, monkeypatch):
+    legacy, canonical = homes
+    canonical.mkdir()
+    (legacy / "requests.jsonl").write_bytes(b'{"id":"legacy"}\n')
+    (canonical / "requests.jsonl").write_bytes(b'{"id":"canonical"}\n')
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            home_migrate, "_build", lambda *a, **kw: (_ for _ in ()).throw(OSError("full"))
+        )
+        assert run(apply=True) == EXIT_FAILURE
+    assert run(apply=True) == 0
+
+
 @pytest.fixture
 def homes(tmp_path, monkeypatch):
     monkeypatch.delenv("TOKENPAK_HOME", raising=False)
@@ -1337,7 +1614,10 @@ def test_apply_keeps_receipt_with_sqlite_lock_and_denied_child_stat(homes, monke
         assert receipt.read_bytes() == previous_receipt
     finally:
         connection.close()
-    assert tree_hash(legacy.parent) == before
+    assert tree_hash(legacy.parent) == {
+        **before,
+        ".tokenpak-home-migrate.lock": hashlib.sha256(b"").hexdigest(),
+    }
     assert denied.stat().st_mode == denied_mode
 
 
@@ -3183,9 +3463,11 @@ def test_preview_without_a_lock_reader_says_so_and_apply_still_checks(homes, mon
         run_doctor()
         assert f"Home migration idle check could not complete: {problem}" in capsys.readouterr().out
         assert tree_hash(canonical) == before
-        # --apply opens the database to take the write lock, so it still checks.
-        assert run(apply=True) == 0
-    assert "idle check" not in capsys.readouterr().err
+        # Apply also needs the OS lock to serialize migrations; fail closed.
+        assert run(apply=True) == EXIT_BUSY
+        assert "could not acquire the home migration lock" in capsys.readouterr().err
+        assert tree_hash(canonical) == before
+    assert run(apply=True) == 0
 
 
 @pytest.mark.parametrize("holds", ["none", "reader", "immediate", "exclusive"])
