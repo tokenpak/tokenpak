@@ -6641,7 +6641,7 @@ def cmd_config_migrate(args: CommandArgs) -> None:
     except ImportError:
         _has_yaml = False
 
-    from tokenpak.core.config_loader import config_read_path
+    from tokenpak.core.config_loader import _read_config_yaml, config_read_path
 
     config_path = config_read_path()
 
@@ -6684,13 +6684,15 @@ def cmd_config_migrate(args: CommandArgs) -> None:
         "plugins": "plugins.enabled",
     }
 
-    # Load existing config.yaml
-    if config_path.exists() and _has_yaml:
+    # Load existing config.yaml before writing either file.
+    if config_path.exists():
         try:
-            with open(config_path) as f:
-                yaml_cfg = _yaml.safe_load(f) or {}
-        except Exception:
-            yaml_cfg = {}
+            yaml_cfg, _, _ = _read_config_yaml(
+                config_path, preserve_keys=True, reject_key_collisions=True, allow_empty=False
+            )
+        except Exception as exc:
+            print(f"✗ Could not read {config_path}: {exc}")
+            return
     else:
         yaml_cfg = {}
 
@@ -6728,8 +6730,10 @@ def cmd_config_migrate(args: CommandArgs) -> None:
     # Write updated config.yaml
     if _has_yaml:
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(config_path, "w") as f:
-            _yaml.dump(yaml_cfg, f, default_flow_style=False, allow_unicode=True)
+        with open(config_path, "w", encoding="utf-8") as f:
+            _yaml.safe_dump(
+                yaml_cfg, f, default_flow_style=False, allow_unicode=True, sort_keys=False
+            )
         print("✓ config.yaml updated")
     else:
         print("✗ PyYAML not installed — cannot write config.yaml (pip install pyyaml)")

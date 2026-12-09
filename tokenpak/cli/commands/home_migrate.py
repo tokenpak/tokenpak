@@ -34,6 +34,7 @@ import errno
 import filecmp
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -786,8 +787,10 @@ def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
 # --------------------------------------------------------------------------
 
 
-def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
-    """The settings in one YAML document, or ``None`` when *text* is not exactly that.
+def _read_settings(
+    source: Path | bytes | str, *, preserve_keys: bool = False
+) -> Optional[tuple[dict[Any, Any], list[str], str]]:
+    """The settings in one YAML document, or ``None`` when it cannot be read.
 
     An empty, comment-only or null document holds no settings. Anything else
     that is not a single mapping (a list, a scalar, several documents, invalid
@@ -799,39 +802,12 @@ def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
     except ImportError:
         return None
 
-    class _SettingsLoader(yaml.SafeLoader):
-        def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
-            mapping = super().construct_mapping(node, deep=deep)
-            key_types: dict[Any, type] = {}
-            for key_node, _ in node.value:
-                key = self.construct_object(key_node, deep=deep)
-                if key in key_types and key_types[key] is not type(key):
-                    # SafeLoader would silently discard one of e.g. true / 1.
-                    # Leave such a document intact for the user to resolve.
-                    raise ValueError("distinct YAML key types collide")
-                key_types[key] = type(key)
-            return mapping
+    from tokenpak.core.config_loader import _read_config_yaml
 
     try:
-        loader = _SettingsLoader(text)
-        try:
-            data = loader.get_single_data()
-        finally:
-            loader.dispose()
-    except (ValueError, yaml.YAMLError):
+        return _read_config_yaml(source, preserve_keys=preserve_keys, reject_key_collisions=True)
+    except (OSError, ValueError, yaml.YAMLError):
         return None
-    if data is None:
-        return {}
-    return data if isinstance(data, dict) else None
-
-
-def _load_mapping(path: Path) -> Optional[dict[Any, Any]]:
-    """:func:`_parse_mapping` of a file, or ``None`` when it cannot be read."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        return None
-    return _parse_mapping(text)
 
 
 def _same(a: Any, b: Any, seen: Optional[set[tuple[int, int]]] = None) -> bool:
@@ -843,6 +819,8 @@ def _same(a: Any, b: Any, seen: Optional[set[tuple[int, int]]] = None) -> bool:
     """
     if type(a) is not type(b):
         return False
+    if isinstance(a, float) and math.isnan(a):
+        return math.isnan(b)
     if not isinstance(a, (dict, list)):
         return bool(a == b)
     seen = set() if seen is None else seen
@@ -971,8 +949,8 @@ def _merged_text(
     except yaml.YAMLError:
         pass  # a value safe_dump cannot write: nothing written is tried
     for candidate, rewrite in tries:
-        merged = _parse_mapping(candidate)
-        if merged is not None and _same(merged, expected):
+        merged = _read_settings(candidate, preserve_keys=True)
+        if merged is not None and _same(merged[0], expected):
             return candidate, rewrite
     return None, False
 
@@ -986,11 +964,11 @@ def shadowed_settings(legacy: Path, canonical: Path) -> list[str]:
     from tokenpak import _paths
 
     name = _paths.CONFIG_CANONICAL
-    old = _load_mapping(legacy / name) if (legacy / name).is_file() else None
-    new = _load_mapping(canonical / name) if (canonical / name).is_file() else None
+    old = _read_settings(legacy / name) if (legacy / name).is_file() else None
+    new = _read_settings(canonical / name) if (canonical / name).is_file() else None
     if old is None or new is None:
         return []
-    return _compare_settings(new, old)[0]
+    return _compare_settings(new[0], old[0])[0]
 
 
 def _preview(names: list[str], limit: int = 3) -> str:
@@ -1014,14 +992,21 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     A canonical file that is a link, or whose settings no write would keep exactly,
     is kept as it is with the legacy copy beside it, and the item stays unresolved.
     """
-    old = _load_mapping(src)
+    old_settings = _read_settings(src, preserve_keys=True)
     try:
-        text = dest.read_bytes().decode("utf-8")
-    except (OSError, ValueError):
+        contents = dest.read_bytes()
+    except OSError:
         return None
-    new = _parse_mapping(text)
-    if old is None or new is None:
+    new_settings = _read_settings(contents, preserve_keys=True)
+    if old_settings is None or new_settings is None:
         return None
+    old, ignored, _ = old_settings
+    new, _, text = new_settings
+    if ignored:
+        canonical_keys = {(type(key), key) for key in new}
+        if any(key in new and (type(key), key) not in canonical_keys for key in old):
+            return None
+        old = {key: value for key, value in old.items() if isinstance(key, str)}
     missing, differ = _compare_settings(new, old)
     if not missing:
         return None if differ else Item(rel, SKIP_IDENTICAL, "same settings")
@@ -1056,9 +1041,17 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
             _backup(side, ctx)
             _copy_file(src, side, ctx)
     if ctx.apply:
-        _backup(dest, ctx)
         tmp = dest.with_name(f".{dest.name}.migrate-tmp")
-        tmp.write_bytes(merged.encode("utf-8"))
+        try:
+            info = tmp.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError(errno.EEXIST, "unsafe YAML migration staging file", str(tmp))
+        _backup(dest, ctx)
+        bom = BOM_UTF8 if contents.startswith(BOM_UTF8) else b""
+        tmp.write_bytes(bom + merged.encode("utf-8"))
         os.chmod(tmp, _private_mode(dest))
         os.replace(tmp, dest)
     return Item(rel, MERGE, detail, len(missing), side=side_name, unresolved=bool(differ))

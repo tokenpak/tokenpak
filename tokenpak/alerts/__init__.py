@@ -21,27 +21,6 @@ class _ProxyHealthAnswer(dict[str, object]):
     """A JSON object answer, including an empty object rather than a failed read."""
 
 
-try:
-    import yaml as _yaml
-
-    def _load_yaml(path: str) -> AlertPayload:
-        with open(path, "r") as f:
-            loaded: object = _yaml.safe_load(f) or {}
-            return cast(AlertPayload, loaded) if isinstance(loaded, dict) else {}
-
-except ImportError:
-
-    def _load_yaml(path: str) -> AlertPayload:
-        import json
-
-        try:
-            with open(path, "r") as f:
-                loaded: object = json.load(f)
-                return cast(AlertPayload, loaded) if isinstance(loaded, dict) else {}
-        except Exception:
-            return {}
-
-
 @dataclass
 class AlertRule:
     """Single alert rule definition."""
@@ -81,9 +60,9 @@ class AlertRuleState:
 
 def _get_config_path() -> Path:
     """Return path to config file (canonical home-directory layout)."""
-    from tokenpak import _paths
+    from tokenpak.core.config_loader import config_read_path
 
-    return _paths.under("config.yaml")
+    return config_read_path()
 
 
 def _get_state_path() -> Path:
@@ -123,12 +102,14 @@ def load_config() -> AlertPayload:
     Returns config with 'alerts' key containing rules and settings.
     Creates default config if file doesn't exist.
     """
+    from tokenpak.core.config_loader import _read_config_yaml
+
     config_path = _get_config_path()
 
     # Load existing config if available
     if config_path.exists():
         try:
-            config = _load_yaml(str(config_path))
+            config, _, _ = _read_config_yaml(config_path)
             alerts = config.get("alerts")
             if isinstance(alerts, dict):
                 return cast(AlertPayload, alerts)

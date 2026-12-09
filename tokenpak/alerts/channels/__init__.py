@@ -46,26 +46,19 @@ def _load_channel_configs() -> list[dict[str, Any]]:
     Falls back to env-var-based channel selection when no file config exists.
     """
     import json
-    from pathlib import Path
 
     from tokenpak import _paths
+    from tokenpak.core.config_loader import _read_config_yaml, config_read_path
 
-    for config_path in (
-        _paths.under("config.yaml"),
-        _paths.under("config.json"),
+    for config_path, is_yaml in (
+        (config_read_path(), True),
+        (_paths.under("config.json"), False),
     ):
         if not config_path.exists():
             continue
         try:
-            if config_path.suffix == ".yaml":
-                try:
-                    import yaml
-
-                    with open(config_path) as f:
-                        data = yaml.safe_load(f) or {}
-                except ImportError:
-                    with open(config_path) as f:
-                        data = json.load(f)
+            if is_yaml:
+                data, _, _ = _read_config_yaml(config_path)
             else:
                 with open(config_path) as f:
                     data = json.load(f)

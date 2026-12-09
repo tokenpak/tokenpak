@@ -9,11 +9,12 @@ the JSON is converted to YAML and the original renamed to config.json.migrated.
 """
 
 import json as _json
+import logging
 import os
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TypeVar, cast, overload
+from typing import Any, TypeVar, cast, overload
 
 from tokenpak.core.validation_gate import _configured_validation_gate_cap
 
@@ -22,27 +23,66 @@ ValueCaster = Callable[..., object]
 _T = TypeVar("_T")
 
 
-def _as_config_dict(value: object) -> ConfigDict:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        return {}
-    return cast(ConfigDict, value)
-
-
 try:
     import yaml as _yaml
 
     _HAS_YAML = True
 
-    def _load_yaml(path: str) -> ConfigDict:
-        with open(path, "r") as f:
-            return _as_config_dict(_yaml.safe_load(f) or {})
-
 except ImportError:
     _HAS_YAML = False
 
-    def _load_yaml(path: str) -> ConfigDict:
-        with open(path, "r") as f:
-            return _as_config_dict(_json.load(f))
+
+def _load_yaml_without_key_collisions(text: str) -> object:
+    """Refuse YAML mappings that conflate distinct key types before rewriting."""
+
+    class _SettingsLoader(_yaml.SafeLoader):
+        def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+            mapping = super().construct_mapping(node, deep=deep)
+            key_types: dict[Any, type] = {}
+            for key_node, _ in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                if key in key_types and key_types[key] is not type(key):
+                    raise ValueError("distinct YAML key types collide")
+                key_types[key] = type(key)
+            return mapping
+
+    return _yaml.load(text, Loader=_SettingsLoader)
+
+
+def _read_config_yaml(
+    source: Path | bytes | str,
+    *,
+    preserve_keys: bool = False,
+    reject_key_collisions: bool = False,
+    allow_empty: bool = True,
+) -> tuple[dict[Any, Any], list[str], str]:
+    """Read a file, its bytes, or YAML text and identify ignored top-level keys."""
+    if isinstance(source, Path):
+        source = source.read_bytes()
+    text = source.decode("utf-8-sig") if isinstance(source, bytes) else source
+    if not _HAS_YAML:
+        value = _json.loads(text)
+    elif reject_key_collisions:
+        value = _load_yaml_without_key_collisions(text)
+    else:
+        value = _yaml.safe_load(text)
+    if value is None and allow_empty:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError("config must be a mapping")
+    ignored = [repr(key) for key in value if not isinstance(key, str)]
+    if ignored and not preserve_keys:
+        value = {key: item for key, item in value.items() if isinstance(key, str)}
+    return value, ignored, text
+
+
+def _load_yaml(path: str) -> ConfigDict:
+    value, ignored, _ = _read_config_yaml(Path(path))
+    if ignored:
+        logging.getLogger(__name__).warning(
+            "%s: ignoring non-string top-level config keys: %s", path, ", ".join(ignored)
+        )
+    return cast(ConfigDict, value)
 
 
 def config_read_path() -> Path:
@@ -74,7 +114,7 @@ def config_read_path() -> Path:
     # defaults with their real configuration sitting on disk untouched.
     for candidate in present:
         try:
-            if candidate.read_text(encoding="utf-8", errors="replace").strip():
+            if candidate.read_text(encoding="utf-8-sig", errors="replace").strip():
                 return candidate
         except OSError:
             continue

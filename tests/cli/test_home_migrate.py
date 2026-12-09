@@ -819,6 +819,74 @@ def _config_fixture(legacy, canonical, legacy_text, canonical_text):
     (canonical / "config.yaml").write_text(canonical_text)
 
 
+@pytest.mark.parametrize("case", ["mixed", "bom", "top_nan", "nested_nan", "precedence"])
+def test_legacy_yaml_doctor_and_migration_agree(homes, capsys, case):
+    import math
+
+    import yaml
+
+    legacy, canonical = homes
+    canonical.mkdir()
+    source = legacy / "config.yaml"
+    target = canonical / "config.yaml"
+    original = b"# canonical\r\nport: 2\r\n"
+    old = {
+        "mixed": b"extra: 3\n7: integer\ntrue: boolean\nnull: null-key\n2.5: fractional\n",
+        "bom": BOM_UTF8 + "extra: café\n".encode(),
+        "top_nan": b"extra: .nan\n",
+        "nested_nan": b"extra: {samples: [.nan]}\n",
+        "precedence": b"port: 1\nextra: 3\n",
+    }[case]
+    source.write_bytes(old)
+    target.write_bytes(original)
+
+    item = _items(capsys)["config.yaml"]
+    assert item["action"] == "MERGE"
+    assert "1 setting added: extra" in item["detail"]
+    doctor = _doctor_row(capsys, "home_config")
+    assert "`tokenpak home migrate --apply`" in doctor["detail"]
+    if case == "mixed":
+        ignored = _doctor_row(capsys, "home_config_keys")
+        assert ignored["status"] == "warn"
+        assert all(key in ignored["detail"] for key in ("7", "True", "None", "2.5"))
+
+    assert run(apply=True) == (EXIT_FAILURE if case == "precedence" else 0)
+    assert source.read_bytes() == old
+    assert [p.read_bytes() for p in (canonical / "backups").rglob("config.yaml")] == [original]
+    result = yaml.safe_load(target.read_bytes())
+    assert result["port"] == 2
+    assert set(result) == {"port", "extra"}
+    if case in {"top_nan", "nested_nan"}:
+        extra = result["extra"]
+        assert math.isnan(extra if case == "top_nan" else extra["samples"][0])
+    else:
+        assert result["extra"] == ("café" if case == "bom" else 3)
+
+
+@pytest.mark.parametrize("occupant", ["directory", "directory-link", "dangling-link"])
+def test_yaml_merge_keeps_unsafe_staging_occupant(homes, capsys, occupant):
+    legacy, canonical = homes
+    _config_fixture(legacy, canonical, "extra: 3\n", "port: 2\n")
+    stage = canonical / ".config.yaml.migrate-tmp"
+    referent = canonical / "elsewhere"
+    if occupant == "directory":
+        stage.mkdir()
+    else:
+        if occupant == "directory-link":
+            referent.mkdir()
+        _make_symlink(stage, referent, target_is_directory=occupant == "directory-link")
+    mode = stage.lstat().st_mode
+
+    assert run(apply=True, as_json=True) == EXIT_FAILURE
+    report = json.loads(capsys.readouterr().out)
+    assert report["outcome"] == "incomplete"
+    assert stage.name in str(report["unresolved"])
+    assert stage.lstat().st_mode == mode
+    assert referent.exists() == (occupant == "directory-link")
+    assert (canonical / "config.yaml").read_text(encoding="utf-8") == "port: 2\n"
+    assert (legacy / "config.yaml").read_text(encoding="utf-8") == "extra: 3\n"
+
+
 def test_config_merge_adds_legacy_only_sections_and_keeps_comments(homes, capsys):
     import yaml
 
@@ -2541,7 +2609,7 @@ def test_config_merge_boolean_integer_keys_stay_distinct(
     _config_fixture(legacy, canonical, legacy_text, canonical_text)
     key = next(iter(yaml.safe_load(f"{legacy_key}: same")))
     name = ("section." if nested else "") + str(key)
-    assert home_migrate.shadowed_settings(legacy, canonical) == [name]
+    assert home_migrate.shadowed_settings(legacy, canonical) == ([name] if nested else [])
     for _ in range(2):
         assert run(apply=True, as_json=True) == EXIT_FAILURE
         report = json.loads(capsys.readouterr().out)
@@ -3657,7 +3725,7 @@ def test_shown_escapes_every_lone_surrogate_and_keeps_valid_unicode(text, shown)
     tree = home_migrate._shown_tree({text: [text, 1, None, True, 2.5]})
     assert tree == {shown: [shown, 1, None, True, 2.5]}
     json.dumps(tree, ensure_ascii=False).encode("utf-8")
-    stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="strict")
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="strict", newline="\n")
     home_migrate._emit(text, file=stream)
     stream.flush()
     assert stream.buffer.getvalue().decode("utf-8") == shown + "\n"

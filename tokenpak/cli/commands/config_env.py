@@ -228,23 +228,13 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
         checks.append(Check("D1", "home_resolution", "ok", f"home = {home} (rule: {rule})"))
 
     # D2 — config file presence + parse.
-    config_path = home / "config.yaml"
-    if config_path.is_file():
-        parse_ok = True
-        try:
-            import yaml  # noqa: PLC0415
+    from tokenpak.core.config_loader import _read_config_yaml, config_read_path
 
-            with open(config_path, "r", encoding="utf-8") as fh:
-                yaml.safe_load(fh)
-        except ImportError:
-            parse_ok = True  # cannot parse without yaml; treat as present
+    config_path = config_read_path()
+    if config_path.is_file():
+        try:
+            _, ignored, _ = _read_config_yaml(config_path)
         except Exception:
-            parse_ok = False
-        if parse_ok:
-            checks.append(
-                Check("D2", "config_file", "ok", f"config.yaml present + parses ({config_path})")
-            )
-        else:
             checks.append(
                 Check(
                     "D2",
@@ -253,6 +243,18 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
                     f"config.yaml present but unparseable ({config_path})",
                 )
             )
+        else:
+            if ignored:
+                message = (
+                    f"Ignoring non-string top-level keys in {config_path}: {', '.join(ignored)}"
+                )
+                checks.append(Check("D2", "config_file", "warn", message))
+            else:
+                checks.append(
+                    Check(
+                        "D2", "config_file", "ok", f"config.yaml present + parses ({config_path})"
+                    )
+                )
     else:
         checks.append(
             Check("D2", "config_file", "info", "no config.yaml — built-in defaults in effect")

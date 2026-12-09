@@ -1,0 +1,119 @@
+import argparse
+import builtins
+import codecs
+import math
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tokenpak import _cli_core, alerts
+from tokenpak.alerts.channels import _load_channel_configs
+from tokenpak.cli.commands.config_env import run_doctor
+from tokenpak.core import config_loader
+from tokenpak.proxy.guard_snapshot_endpoint import _raw_config
+
+
+@pytest.mark.parametrize("reader", ["runtime", "doctor", "rules", "channels", "migrate", "guard"])
+@pytest.mark.parametrize(
+    "case", ["mixed", "bom", "top_nan", "nested_nan", "decode", "syntax", "list", "precedence"]
+)
+def test_config_yaml_readers(tmp_path, monkeypatch, capsys, caplog, reader, case):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(config_loader, "_load_error", None)
+    path = tmp_path / "config.yaml"
+    settings = "alerts:\n  marker: café\n  channels: [{type: email}]\n"
+    mixed = "7: integer\ntrue: boolean\nnull: null-key\n2.5: fractional\n"
+    payload = {
+        "mixed": (settings + mixed).encode(),
+        "bom": codecs.BOM_UTF8 + settings.encode(),
+        "top_nan": (settings + "metric: .nan\n").encode(),
+        "nested_nan": (settings + "metric: {samples: [.nan]}\n").encode(),
+        "decode": b"alerts: \xff",
+        "syntax": b"alerts: [",
+        "list": b"[alerts]",
+        "precedence": settings.encode(),
+    }[case]
+    if case == "precedence":
+        monkeypatch.delenv("TOKENPAK_HOME")
+        other = tmp_path / ".tokenpak"
+        other.mkdir()
+        (other / "config.yaml").write_text("alerts: {marker: legacy}", encoding="utf-8")
+        path = tmp_path / ".tpk" / "config.yaml"
+        path.parent.mkdir()
+    path.write_bytes(payload)
+    legacy = path.with_name("config.json")
+    legacy_bytes = b'{"logging":{"enabled":true},"alerts":{"channels":[{"type":"fallback"}]}}'
+    legacy.write_bytes(legacy_bytes)
+    invalid = case in {"decode", "syntax", "list"}
+
+    if case == "bom":
+        # Model a Windows locale even when the test runs on a UTF-8 runner.
+        def locale_open(opener):
+            def call(file, mode="r", *args, **kwargs):
+                if file == path or file == str(path):
+                    if "b" not in mode and "encoding" not in kwargs:
+                        kwargs["encoding"] = "cp1252"
+                return opener(file, mode, *args, **kwargs)
+
+            return call
+
+        monkeypatch.setattr(builtins, "open", locale_open(builtins.open))
+
+    if reader == "runtime":
+        result = config_loader.load_config()
+        if invalid:
+            assert result == {}
+            assert config_loader.config_load_error()[0] == path
+        else:
+            assert result["alerts"]["marker"] == "café"
+            assert all(isinstance(key, str) for key in result)
+            if case == "mixed":
+                config_loader.load_config()
+                warnings = [r for r in caplog.records if "non-string" in r.message]
+                assert len(warnings) == 1
+                assert all(key in warnings[0].message for key in ("7", "True", "None", "2.5"))
+    elif reader == "doctor":
+        checks, _ = run_doctor()
+        check = next(check for check in checks if check.id == "D2")
+        assert check.status == ("fail" if invalid else "warn" if case == "mixed" else "ok")
+        if case == "mixed":
+            assert all(key in check.message for key in ("7", "True", "None", "2.5"))
+    elif reader == "rules":
+        result = alerts.load_config()
+        if invalid:
+            assert result["rules"][0]["name"] == "cache_drop"
+        else:
+            assert result["marker"] == "café"
+    elif reader == "channels":
+        assert _load_channel_configs() == [{"type": "fallback" if invalid else "email"}]
+    elif reader == "migrate":
+        assert _cli_core.cmd_config_migrate(argparse.Namespace()) is None
+        if invalid:
+            assert path.read_bytes() == payload
+            assert legacy.read_bytes() == legacy_bytes
+            assert not legacy.with_suffix(".json.bak").exists()
+            assert "Could not read" in capsys.readouterr().out
+        else:
+            result = yaml.safe_load(path.read_bytes())
+            assert result["alerts"]["marker"] == "café"
+            assert result["logging"]["enabled"] is True
+            assert legacy.with_suffix(".json.bak").read_bytes() == legacy_bytes
+            if case == "mixed":
+                assert {key: result[key] for key in (7, True, None, 2.5)} == yaml.safe_load(mixed)
+    else:
+        if invalid or case == "mixed":
+            error = {"decode": UnicodeError, "syntax": yaml.YAMLError}.get(case, ValueError)
+            with pytest.raises(error):
+                _raw_config()
+        else:
+            result = _raw_config()
+            assert result["alerts"]["marker"] == "café"
+        assert path.read_bytes() == payload and legacy.read_bytes() == legacy_bytes
+
+    if case in {"top_nan", "nested_nan"} and reader in {"runtime", "migrate", "guard"}:
+        metric = result["metric"]
+        assert math.isnan(metric if case == "top_nan" else metric["samples"][0])
