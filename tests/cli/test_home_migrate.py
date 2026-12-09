@@ -863,7 +863,7 @@ def test_legacy_yaml_doctor_and_migration_agree(homes, capsys, case):
         assert result["extra"] == ("café" if case == "bom" else 3)
 
 
-@pytest.mark.parametrize("occupant", ["directory", "directory-link", "dangling-link"])
+@pytest.mark.parametrize("occupant", ["directory", "directory-link", "dangling-link", "hard-link"])
 def test_yaml_merge_keeps_unsafe_staging_occupant(homes, capsys, occupant):
     legacy, canonical = homes
     _config_fixture(legacy, canonical, "extra: 3\n", "port: 2\n")
@@ -871,6 +871,9 @@ def test_yaml_merge_keeps_unsafe_staging_occupant(homes, capsys, occupant):
     referent = canonical / "elsewhere"
     if occupant == "directory":
         stage.mkdir()
+    elif occupant == "hard-link":
+        referent.write_bytes(b"keep existing record\n")
+        os.link(referent, stage)
     else:
         if occupant == "directory-link":
             referent.mkdir()
@@ -882,7 +885,9 @@ def test_yaml_merge_keeps_unsafe_staging_occupant(homes, capsys, occupant):
     assert report["outcome"] == "incomplete"
     assert stage.name in str(report["unresolved"])
     assert stage.lstat().st_mode == mode
-    assert referent.exists() == (occupant == "directory-link")
+    assert referent.exists() == (occupant in {"directory-link", "hard-link"})
+    if occupant == "hard-link":
+        assert referent.read_bytes() == b"keep existing record\n"
     assert (canonical / "config.yaml").read_text(encoding="utf-8") == "port: 2\n"
     assert (legacy / "config.yaml").read_text(encoding="utf-8") == "extra: 3\n"
 
