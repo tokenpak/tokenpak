@@ -254,6 +254,29 @@ class TestReindex:
         assert called == [str(file_path)] * 2
         assert watcher._stats.files_reindexed == 2
 
+    @pytest.mark.parametrize("write_error", [None, OSError("write failed")])
+    def test_reindex_closes_registry(self, tmp_path, caplog, write_error):
+        from tokenpak.core.registry import BlockRegistry
+
+        file_path = tmp_path / "notes.md"
+        file_path.write_text("First note.", encoding="utf-8")
+        db_path = str(tmp_path / "registry.db")
+        watcher = VaultWatcher(WatcherConfig(watch_paths=[str(tmp_path)], db_path=db_path))
+
+        with BlockRegistry(db_path) as writer:
+            with (
+                patch("tokenpak.core.registry.BlockRegistry", return_value=writer),
+                patch.object(writer, "add_block", side_effect=write_error),
+            ):
+                watcher._reindex([str(file_path)])
+            if write_error:
+                assert "Reindex error: write failed" in caplog.text
+                assert watcher._stats.files_reindexed == 0
+            else:
+                assert watcher._stats.files_reindexed == 1
+            with pytest.raises(RuntimeError, match="Registry is closed"):
+                writer.get_block(str(file_path))
+
     def test_reindex_skips_nonexistent(self, tmp_path):
         cfg = WatcherConfig(watch_paths=[str(tmp_path)])
         w = VaultWatcher(cfg)
