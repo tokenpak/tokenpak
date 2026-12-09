@@ -41,10 +41,11 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from codecs import BOM_UTF8
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from os import fstat
 from pathlib import Path
@@ -85,6 +86,58 @@ class _IdleProbeError(Exception):
 
 class _ApplyStopped(Exception):
     """An item failed during apply and was recorded in the plan."""
+
+
+_APPLY_MUTEX = threading.RLock()
+_APPLY_OWNER = threading.local()
+
+
+@contextmanager
+def _apply_lock(parent: Optional[Path] = None) -> Iterator[None]:
+    """Exclude overlapping applies before resolving any migration data paths.
+
+    Resolve only the lock location here, before the data-home helpers run.
+    Keep its empty file beside the homes, outside either data tree, and never unlink it:
+    replacing a locked inode would allow a second migration to enter. The OS
+    releases the lock when the process exits. Nested run -> build calls reuse
+    the lock only in the owning thread.
+    """
+    if not _APPLY_MUTEX.acquire(blocking=False):
+        raise _Busy("another home migration is applying changes")
+    fd = None
+    try:
+        if getattr(_APPLY_OWNER, "pid", None) == os.getpid():
+            yield
+            return
+        path = (parent if parent is not None else Path.home()) / ".tokenpak-home-migrate.lock"
+        try:
+            # Do not create the target of a dangling link or truncate an occupant.
+            _write_stat(path)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0), 0o600)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "migration lock must be a regular file", str(path))
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, ImportError) as error:
+            raise _Busy(f"could not acquire the home migration lock {path}: {error}") from error
+        _APPLY_OWNER.pid = os.getpid()
+        try:
+            yield
+        finally:
+            del _APPLY_OWNER.pid
+    finally:
+        try:
+            if fd is not None:
+                os.close(fd)
+        finally:
+            _APPLY_MUTEX.release()
 
 
 @dataclass
@@ -1257,6 +1310,13 @@ def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Op
 
     Returns the plan and the backup directory used (``None`` if nothing needed one).
     """
+    if apply:
+        with _apply_lock(canonical.parent):
+            return _build(legacy, canonical, apply=True)
+    return _build(legacy, canonical, apply=False)
+
+
+def _build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Optional[Path]]:
     from tokenpak import _paths
 
     state = _paths.product_state_names()
@@ -1374,6 +1434,22 @@ def _summary(items: list[Item]) -> dict[str, int]:
 
 def run(args: Any) -> int:
     """Entry point for ``tokenpak home migrate``."""
+    if not bool(getattr(args, "apply", False)):
+        return _run(args)
+    try:
+        with _apply_lock():
+            return _run(args)
+    except _Busy as error:
+        _emit(
+            f"✗ tokenpak home migrate - {error}. Nothing was changed.\n"
+            "  Retry tokenpak home migrate --apply when the other migration has finished "
+            "and the lock is accessible.",
+            file=sys.stderr,
+        )
+        return EXIT_BUSY
+
+
+def _run(args: Any) -> int:
     from tokenpak import _paths
 
     apply = bool(getattr(args, "apply", False))
