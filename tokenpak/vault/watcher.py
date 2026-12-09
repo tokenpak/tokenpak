@@ -258,6 +258,7 @@ class VaultWatcher:
     def _reindex(self, changed_paths: list[str]) -> None:
         self._stats.reindexes_triggered += 1
         reindexed = 0
+        registry = None
         try:
             import hashlib
 
@@ -312,6 +313,9 @@ class VaultWatcher:
         except Exception as exc:
             logger.error("Reindex error: %s", exc)
             return
+        finally:
+            if registry is not None:
+                registry.close()
 
         self._stats.files_reindexed += reindexed
         if reindexed:
