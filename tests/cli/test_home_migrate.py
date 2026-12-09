@@ -225,6 +225,37 @@ def test_json_conflict_keeps_canonical_and_writes_legacy_copy(homes):
     assert not (canonical / "pinned_blocks.json.legacy").exists()
 
 
+@pytest.mark.parametrize("container", ["array", "object"])
+@pytest.mark.parametrize("deep_home", ["legacy", "canonical"])
+@pytest.mark.parametrize("apply", [False, True])
+def test_json_comparison_preserves_deep_documents(homes, capsys, container, deep_home, apply):
+    legacy, canonical = homes
+    canonical.mkdir()
+    opening, closing = (b"[", b"]") if container == "array" else (b'{"a":', b"}")
+    deep = opening * 100_000 + b"0" + closing * 100_000
+    source = legacy / "pinned_blocks.json"
+    target = canonical / source.name
+    source.write_bytes(deep if deep_home == "legacy" else b"{}")
+    target.write_bytes(deep if deep_home == "canonical" else b"{}")
+    before = tree_hash(legacy), tree_hash(canonical)
+    modes = source.stat().st_mode, target.stat().st_mode
+
+    assert run(apply=apply, as_json=True) == (EXIT_FAILURE if apply else 0)
+
+    report = json.loads(capsys.readouterr().out)
+    assert [(item["path"], item["action"]) for item in report["items"]] == [
+        (source.name, "CONFLICT")
+    ]
+    assert tree_hash(legacy) == before[0]
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == before[1][target.name]
+    assert (source.stat().st_mode, target.stat().st_mode) == modes
+    if apply:
+        assert target.with_name(target.name + ".legacy").read_bytes() == source.read_bytes()
+        assert json.loads((canonical / "home-migrated.json").read_text())["status"] != "complete"
+    else:
+        assert tree_hash(canonical) == before[1]
+
+
 def test_license_rules_and_mode(homes):
     legacy, canonical = homes
     (legacy / "license.json").write_text('{"k": "legacy"}')
