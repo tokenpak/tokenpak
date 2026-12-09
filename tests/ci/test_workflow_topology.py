@@ -1368,6 +1368,21 @@ def test_python_proxy_rejects_workflow_overrides(key, value):
         _assert_python_proxy_partitions(workflow)
 
 
+def test_python_proxy_rejects_appended_step():
+    workflow = _workflow()
+    workflow["jobs"]["python_proxy"]["steps"].append({"run": "echo extra step"})
+    with pytest.raises(AssertionError):
+        _assert_python_proxy_partitions(workflow)
+
+
+def test_python_proxy_rejects_uncontinued_command_line():
+    workflow = _workflow()
+    step = workflow["jobs"]["python_proxy"]["steps"][-1]
+    step["run"] = step["run"].replace("python -m pytest", "python\n-m pytest")
+    with pytest.raises(AssertionError):
+        _assert_python_proxy_partitions(workflow)
+
+
 def test_python_proxy_accepts_action_updates_and_shell_comments():
     workflow = _workflow()
     steps = workflow["jobs"]["python_proxy"]["steps"]
