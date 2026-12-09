@@ -69,32 +69,32 @@ class TestWatcherStats:
 
 
 class TestShouldIgnore:
-    def _watcher(self):
-        cfg = WatcherConfig(watch_paths=["/tmp"])
+    def _watcher(self, tmp_path):
+        cfg = WatcherConfig(watch_paths=[str(tmp_path)])
         return VaultWatcher(cfg)
 
-    def test_ignores_pyc(self):
-        w = self._watcher()
+    def test_ignores_pyc(self, tmp_path):
+        w = self._watcher(tmp_path)
         assert w._should_ignore("/some/path/module.pyc")
 
-    def test_ignores_pycache_dir(self):
-        w = self._watcher()
+    def test_ignores_pycache_dir(self, tmp_path):
+        w = self._watcher(tmp_path)
         assert w._should_ignore("/project/__pycache__/mod.pyc")
 
-    def test_ignores_git(self):
-        w = self._watcher()
+    def test_ignores_git(self, tmp_path):
+        w = self._watcher(tmp_path)
         assert w._should_ignore("/project/.git/COMMIT_EDITMSG")
 
-    def test_does_not_ignore_py(self):
-        w = self._watcher()
+    def test_does_not_ignore_py(self, tmp_path):
+        w = self._watcher(tmp_path)
         assert not w._should_ignore("/project/main.py")
 
-    def test_does_not_ignore_md(self):
-        w = self._watcher()
+    def test_does_not_ignore_md(self, tmp_path):
+        w = self._watcher(tmp_path)
         assert not w._should_ignore("/project/README.md")
 
-    def test_custom_ignore_patterns(self):
-        cfg = WatcherConfig(watch_paths=["/tmp"], ignore_patterns=["*.log", "secrets"])
+    def test_custom_ignore_patterns(self, tmp_path):
+        cfg = WatcherConfig(watch_paths=[str(tmp_path)], ignore_patterns=["*.log", "secrets"])
         w = VaultWatcher(cfg)
         assert w._should_ignore("/var/app.log")
         assert w._should_ignore("/project/secrets/token.txt")
@@ -107,23 +107,23 @@ class TestShouldIgnore:
 
 
 class TestOnFsEvent:
-    def test_event_increments_counter(self):
-        cfg = WatcherConfig(watch_paths=["/tmp"])
+    def test_event_increments_counter(self, tmp_path):
+        cfg = WatcherConfig(watch_paths=[str(tmp_path)])
         w = VaultWatcher(cfg)
         w._on_fs_event("/tmp/test.py")
         assert w._stats.events_received == 1
         w._on_fs_event("/tmp/other.py")
         assert w._stats.events_received == 2
 
-    def test_pending_populated(self):
-        cfg = WatcherConfig(watch_paths=["/tmp"])
+    def test_pending_populated(self, tmp_path):
+        cfg = WatcherConfig(watch_paths=[str(tmp_path)])
         w = VaultWatcher(cfg)
         w._on_fs_event("/tmp/test.py")
         with w._debounce_lock:
             assert "/tmp/test.py" in w._pending
 
-    def test_ignored_file_not_counted(self):
-        cfg = WatcherConfig(watch_paths=["/tmp"])
+    def test_ignored_file_not_counted(self, tmp_path):
+        cfg = WatcherConfig(watch_paths=[str(tmp_path)])
         w = VaultWatcher(cfg)
         # .pyc should be ignored by _should_ignore but _on_fs_event
         # doesn't filter — caller (Handler) filters first
@@ -213,6 +213,83 @@ class TestStartStop:
             w = VaultWatcher(cfg)
             with pytest.raises((RuntimeError, ImportError)):
                 w.start()
+
+
+@pytest.mark.parametrize("name", ["high\ud800", "low\udc00", "nul\x00", "missing", "file/child"])
+@pytest.mark.parametrize(
+    "entrypoint", ["init", "start", "status", "_load_ignore_files", "_run_blocking"]
+)
+@pytest.mark.timeout(5)
+def test_unresolvable_watch_paths_are_controlled(tmp_path, name, entrypoint):
+    """Use real OS resolution, including surrogates that surrogateescape cannot encode."""
+    (tmp_path / "file").write_text("not a directory", encoding="utf-8")
+    invalid_path = str(tmp_path / name)
+    config = WatcherConfig(watch_paths=[str(tmp_path)])
+    watcher = VaultWatcher(config)
+    config.watch_paths.append(invalid_path)
+    modules, observer = TestStartStop()._make_mock_watchdog()
+    try:
+        with patch.dict("sys.modules", modules), pytest.raises(ValueError) as error:
+            if entrypoint == "init":
+                VaultWatcher(config)
+            else:
+                getattr(watcher, entrypoint)()
+        assert type(error.value) is ValueError
+        assert "watch_paths" in str(error.value)
+        assert ascii(invalid_path) in str(error.value)
+        str(error.value).encode("utf-8")
+        assert not watcher.is_running
+        observer.schedule.assert_not_called()
+        observer.start.assert_not_called()
+        assert watcher._debounce_thread is None
+    finally:
+        watcher.stop()
+        watcher.stop()
+    assert not watcher.is_running
+
+
+@pytest.mark.parametrize("name", ["café", "東京"])
+@pytest.mark.timeout(5)
+def test_unicode_watch_paths_lifecycle(tmp_path, name, monkeypatch, capsys):
+    folder = tmp_path / name
+    folder.mkdir()
+    (folder / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    modules, observer = TestStartStop()._make_mock_watchdog()
+    watcher = VaultWatcher(WatcherConfig(watch_paths=[str(folder)]))
+    assert watcher._gitignore_patterns == ["*.log"]
+    monkeypatch.setattr("tokenpak.vault.watcher.signal.signal", lambda *args: None)
+    monkeypatch.setattr("tokenpak.vault.watcher.time.sleep", lambda _: watcher.stop())
+    with patch.dict("sys.modules", modules), patch("tokenpak.vault.watcher.threading.Thread"):
+        try:
+            watcher.start(blocking=True)
+            assert watcher.status()["watched_paths"] == [str(folder.resolve())]
+            assert name in capsys.readouterr().out
+            assert observer.schedule.call_args.args[1] == str(folder.resolve())
+            observer.start.assert_called_once()
+        finally:
+            watcher.stop()
+    assert not watcher.is_running
+
+
+@pytest.mark.timeout(5)
+def test_blocking_resolution_failure_stops_started_observer(tmp_path):
+    folder = tmp_path / "watched"
+    folder.mkdir()
+    watcher = VaultWatcher(WatcherConfig(watch_paths=[str(folder)]))
+    modules, observer = TestStartStop()._make_mock_watchdog()
+    with patch.dict("sys.modules", modules), patch("tokenpak.vault.watcher.threading.Thread"):
+        try:
+            watcher.start()
+            assert watcher.is_running
+            folder.rmdir()
+            with pytest.raises(ValueError, match="watch_paths"):
+                watcher._run_blocking()
+            assert not watcher.is_running
+            observer.stop.assert_called_once()
+            observer.join.assert_called_once()
+            assert watcher._observer is None
+        finally:
+            watcher.stop()
 
 
 # ---------------------------------------------------------------------------
