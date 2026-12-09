@@ -273,11 +273,12 @@ class VaultWatcher:
     def _reindex(self, changed_paths: list[str]) -> None:
         self._stats.reindexes_triggered += 1
         reindexed = 0
+        registry = None
         try:
             import hashlib
 
             from tokenpak.compression.processors import get_processor
-            from tokenpak.core.registry import BlockRegistry
+            from tokenpak.core.registry import Block, BlockRegistry
             from tokenpak.core.tokens import count_tokens
             from tokenpak.vault.walker import FILE_TYPES
 
@@ -305,18 +306,16 @@ class VaultWatcher:
                     continue
                 compressed = cast(_TextProcessor, processor).process(content, str(p))
 
-                content_hash = hashlib.sha256(content.encode()).hexdigest()
-                block = {
-                    "id": f"{p}#{content_hash[:8]}",
-                    "path": str(p),
-                    "content_hash": content_hash,
-                    "file_type": file_type,
-                    "raw_tokens": count_tokens(content),
-                    "compressed_tokens": count_tokens(compressed),
-                    "compressed_content": compressed,
-                    "metadata": "{}",
-                }
-                registry.add_block(block)  # type: ignore[arg-type]  # block is a plain dict[str, object] assembled ad hoc here; add_block expects the typed Block model
+                block = Block(
+                    path=str(p),
+                    content_hash=hashlib.sha256(content.encode()).hexdigest(),
+                    version=1,
+                    file_type=file_type,
+                    raw_tokens=count_tokens(content),
+                    compressed_tokens=count_tokens(compressed),
+                    compressed_content=compressed,
+                )
+                registry.add_block(block)
                 reindexed += 1
                 logger.debug("Re-indexed: %s", path)
 
@@ -329,6 +328,9 @@ class VaultWatcher:
         except Exception as exc:
             logger.error("Reindex error: %s", exc)
             return
+        finally:
+            if registry is not None:
+                registry.close()
 
         self._stats.files_reindexed += reindexed
         if reindexed:
