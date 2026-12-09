@@ -1478,6 +1478,9 @@ def test_dangling_side_copy_link_records_failure_without_writing_through(
 def test_permission_denied_link_reports_access_error_and_incomplete_receipt(
     homes, tmp_path, monkeypatch, capsys, use_backup
 ):
+    from tokenpak.cli.commands import update_apply
+
+    monkeypatch.setattr(update_apply, "idle_gate", lambda **kwargs: (None, {}))
     legacy, canonical = homes
     canonical.mkdir()
     (legacy / "requests.jsonl").write_bytes(b'{"id":"old"}\n')

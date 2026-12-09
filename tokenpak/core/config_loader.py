@@ -46,7 +46,11 @@ def _load_yaml_without_key_collisions(text: str) -> object:
                 key_types[key] = type(key)
             return mapping
 
-    return _yaml.load(text, Loader=_SettingsLoader)
+    loader = _SettingsLoader(text)
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
 
 
 def _read_config_yaml(
