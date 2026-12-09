@@ -1008,13 +1008,37 @@ def run_doctor(
                     f"Home migration idle check could not complete: {idle_check_error}",
                 )
 
+    from tokenpak.core.config_loader import _read_config_yaml, config_read_path
+
+    effective_config_path = config_read_path()
+    config_paths = [effective_config_path]
+    if not os.environ.get(_paths.ENV_VAR, "").strip():
+        config_paths.extend(
+            root / _paths.CONFIG_CANONICAL
+            for root in (_paths.canonical_home(), _paths.legacy_home())
+        )
+    ignored_configs = []
+    for path in dict.fromkeys(config_paths):
+        try:
+            _, ignored, _ = _read_config_yaml(path)
+        except Exception:
+            continue
+        if ignored:
+            ignored_configs.append(f"{path}: {', '.join(ignored)}")
+    if ignored_configs:
+        _record(
+            "home_config_keys",
+            "warn",
+            "Ignoring non-string top-level config keys",
+            detail="; ".join(ignored_configs),
+        )
+
     # Name legacy-only settings unless migration already ran and the legacy
     # file has not changed since (the user may have removed a setting on purpose).
     if not _paths.is_legacy_active() and not os.environ.get(_paths.ENV_VAR, "").strip():
         import tempfile
 
         from tokenpak.cli.commands.home_migrate import MERGE, _Ctx, _process, shadowed_settings
-        from tokenpak.core.config_loader import config_read_path
 
         legacy = _paths.legacy_home()
         canonical = _paths.canonical_home()
@@ -1030,7 +1054,7 @@ def run_doctor(
             )
             legacy_config = legacy / config_name
             canonical_config = _paths.config_write_path()
-            effective = config_read_path()
+            effective = effective_config_path
             if effective == legacy_config:
                 label = "Active legacy settings"
                 detail = f"Settings from {effective} are in effect: {names}."
@@ -1859,13 +1883,10 @@ def run_doctor(
         pass
 
     # Failover config
-    failover_cfg_path = tokenpak_dir / "config.yaml"
+    failover_cfg_path = effective_config_path
     if failover_cfg_path.exists():
         try:
-            import yaml
-
-            with open(failover_cfg_path) as _f:
-                _fc = yaml.safe_load(_f) or {}
+            _fc, _, _ = _read_config_yaml(failover_cfg_path)
             fo = _fc.get("failover", {})
             if fo.get("enabled") and fo.get("chain"):
                 _record(
