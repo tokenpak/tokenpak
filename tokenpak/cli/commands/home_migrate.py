@@ -24,8 +24,8 @@ Rules, in one place:
 * Only a clean apply is a finished migration. Any conflict (or a merge that kept
   differing canonical values) leaves the run incomplete: it exits non-zero, says
   which legacy data was not carried over, and records that in the receipt.
-  Any earlier receipt is removed before an apply starts, so a run that stops
-  part-way cannot leave an old success standing.
+  An earlier success is cleared before migration writes. A staging conflict
+  that prevents the first write leaves the earlier receipt in place.
 """
 
 from __future__ import annotations
@@ -45,10 +45,11 @@ import time
 import uuid
 from codecs import BOM_UTF8
 from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from os import fstat
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from tokenpak.cli.exit_codes import EXIT_BUSY, EXIT_FAILURE, EXIT_OK
 
@@ -92,6 +93,15 @@ class _ApplyStopped(Exception):
     """An item failed during apply and was recorded in the plan."""
 
 
+class _ReceiptInvalidationError(Exception):
+    """The prior receipt could not be cleared before writes."""
+
+
+_before_migration_write: ContextVar[Callable[[], None] | None] = ContextVar(
+    "_before_migration_write", default=None
+)
+
+
 @dataclass
 class Item:
     """One line of the plan."""
@@ -118,6 +128,10 @@ class _LinkConflict(Item):
     """A link or staging path that prevents migration from writing safely."""
 
 
+class _StageConflict(_LinkConflict):
+    """The staging path refused the write before it began."""
+
+
 class _UnsafeLink(Exception):
     def __init__(self, item: _LinkConflict) -> None:
         self.item = item
@@ -135,6 +149,11 @@ class _Ctx:
     counter: int = 0
     checking_links: bool = False
     staging_paths: set[Path] = field(default_factory=set)
+
+    def prepare_write(self) -> None:
+        prepare = _before_migration_write.get()
+        if prepare is not None:
+            prepare()
 
     @property
     def backup_root(self) -> Path:
@@ -304,7 +323,9 @@ def _row_key(cols: list[str], row: tuple[Any, ...]) -> tuple[Any, ...]:
     return ("row", hashlib.blake2b(repr(row).encode(), digest_size=16).digest())
 
 
-def _merge_db(snapshot: Path, dest: sqlite3.Connection) -> tuple[Optional[str], int]:
+def _merge_db(
+    snapshot: Path, dest: sqlite3.Connection, *, before_commit: Callable[[], None] | None = None
+) -> tuple[Optional[str], int]:
     """Merge *snapshot* rows into the open *dest*. Returns ``(conflict, new_rows)``.
 
     Schema is compared before anything is written; a mismatch writes nothing.
@@ -330,6 +351,8 @@ def _merge_db(snapshot: Path, dest: sqlite3.Connection) -> tuple[Optional[str], 
             try:
                 for name, meta in theirs.items():
                     total += _merge_table(src, dest, name, meta)
+                if total and before_commit is not None:
+                    before_commit()
                 dest.execute("COMMIT")
             except BaseException:
                 dest.execute("ROLLBACK")
@@ -428,6 +451,7 @@ def _virtual_table_db(snap: Path, dest: Path, rel: str, ctx: _Ctx, same: bool) -
         reader = sqlite3.connect(str(snap))
         try:
             _check_staging_path(tmp, ctx.canonical)
+            ctx.prepare_write()
             writer = sqlite3.connect(str(tmp))
             try:
                 reader.backup(writer)
@@ -625,6 +649,7 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
             reader = sqlite3.connect(str(snap))
             try:
                 _check_staging_path(tmp, ctx.canonical)
+                ctx.prepare_write()
                 writer = sqlite3.connect(str(tmp))
                 try:
                     reader.backup(writer)
@@ -646,7 +671,9 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
         conn = sqlite3.connect(str(_snapshot(dest, ctx)), isolation_level=None)
     try:
         try:
-            reason, added = _merge_db(snap, conn)
+            reason, added = _merge_db(
+                snap, conn, before_commit=ctx.prepare_write if ctx.apply else None
+            )
             if reason == _VIRTUAL:
                 same = _digest(conn) == _digest_path(snap)
             else:
@@ -696,6 +723,7 @@ def _copy_file(src: Path, dest: Path, ctx: _Ctx, *, force_private: bool = False)
         return
     _mkdirs(dest.parent)
     _check_staging_path(tmp, ctx.canonical)
+    ctx.prepare_write()
     shutil.copyfile(src, tmp)
     os.chmod(tmp, 0o600 if force_private else _private_mode(src))
     os.replace(tmp, dest)
@@ -721,10 +749,11 @@ def _check_entry_link(path: Path, relative: str, label: str, *, staging: bool = 
         if staging and isinstance(error, FileNotFoundError):
             problem = "dangling link"
         if problem and os.path.lexists(path):
-            raise _UnsafeLink(_LinkConflict(relative, CONFLICT, f"{label}: {problem}")) from error
+            conflict = _StageConflict if staging else _LinkConflict
+            raise _UnsafeLink(conflict(relative, CONFLICT, f"{label}: {problem}")) from error
         if staging and not isinstance(error, (FileNotFoundError, NotADirectoryError)):
             raise _UnsafeLink(
-                _LinkConflict(relative, CONFLICT, f"could not inspect {label}: {error}")
+                _StageConflict(relative, CONFLICT, f"could not inspect {label}: {error}")
             ) from error
 
 
@@ -737,14 +766,14 @@ def _check_staging_path(path: Path, canonical: Path) -> None:
         return
     except OSError as error:
         raise _UnsafeLink(
-            _LinkConflict(
+            _StageConflict(
                 relative, CONFLICT, f"could not inspect migration temporary path: {error}"
             )
         ) from error
     plain_file = stat.S_ISREG(entry.st_mode)
     if not plain_file or getattr(entry, "st_reparse_tag", 0):
         raise _UnsafeLink(
-            _LinkConflict(
+            _StageConflict(
                 relative, CONFLICT, "migration temporary path is occupied by a link or non-file"
             )
         )
@@ -846,6 +875,7 @@ def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
         # Match the YAML migration convention for mixed or missing line endings.
         ending = re.search(rb"\r\n|\r|\n", existing)
         newline = ending.group() if ending else b"\n"
+        ctx.prepare_write()
         with open(dest, "ab") as handle:
             if existing not in (b"", BOM_UTF8) and not existing.endswith((b"\r", b"\n")):
                 handle.write(newline)
@@ -1140,6 +1170,7 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     if ctx.apply:
         _backup(dest, ctx)
         _check_staging_path(tmp, ctx.canonical)
+        ctx.prepare_write()
         tmp.write_bytes(merged.encode("utf-8"))
         os.chmod(tmp, _private_mode(dest))
         os.replace(tmp, dest)
@@ -1170,6 +1201,7 @@ def _process_link(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
         return Item(rel, CONFLICT, "canonical already has a different entry here; link not created")
     if ctx.apply:
         _mkdirs(dest.parent)
+        ctx.prepare_write()
         os.symlink(target, dest)
     return Item(rel, LINK, f"-> {target}{note}")
 
@@ -1686,44 +1718,63 @@ def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
             except _UnsafeLink as error:
                 blocked.append(error.item)
 
-    if apply and not blocked:
-        stale = _invalidate_receipt()
-        if stale:
-            _emit(
-                "✗ tokenpak home migrate - could not clear the earlier migration receipt "
-                f"({stale}). Nothing was changed.\n",
-                file=sys.stderr,
-            )
-            _emit(
-                "  A receipt that says an earlier run finished must not outlive a run that\n"
-                f"  stops part-way. Make {_paths.migration_receipt_path()} removable, then run:\n"
-                "  tokenpak home migrate --apply",
-                file=sys.stderr,
-            )
-            return EXIT_FAILURE
+    receipt_cleared = False
 
-    if blocked:
-        items = blocked
-        backup_dir = None
-    elif probe_error is not None:
-        items = [Item(".", CONFLICT, f"the idle check could not complete: {probe_error}")]
-        backup_dir = None
-    else:
-        try:
-            items, backup_dir = build(legacy, canonical, apply=apply)
-        except _Busy as error:
-            _emit(
-                f"✗ tokenpak home migrate - {error}. Stopped; check the backups, then retry.",
-                file=sys.stderr,
-            )
-            return EXIT_BUSY
-        except (OSError, sqlite3.Error) as error:
-            _emit(f"✗ tokenpak home migrate - {error}", file=sys.stderr)
-            _emit(
-                "\n  Nothing in the legacy home was changed. Re-run with --apply once fixed.",
-                file=sys.stderr,
-            )
-            return EXIT_FAILURE
+    def clear_receipt() -> None:
+        nonlocal receipt_cleared
+        if not receipt_cleared:
+            stale = _invalidate_receipt()
+            if stale:
+                raise _ReceiptInvalidationError(stale)
+            receipt_cleared = True
+
+    try:
+        if blocked:
+            items = blocked
+            backup_dir = None
+        elif probe_error is not None:
+            items = [Item(".", CONFLICT, f"the idle check could not complete: {probe_error}")]
+            backup_dir = None
+        else:
+            callback = _before_migration_write.set(clear_receipt if apply else None)
+            try:
+                items, backup_dir = build(legacy, canonical, apply=apply)
+            except (_Busy, OSError, sqlite3.Error) as error:
+                if apply:
+                    clear_receipt()
+                if isinstance(error, _Busy):
+                    _emit(
+                        f"✗ tokenpak home migrate - {error}. Stopped; check the backups, then retry.",
+                        file=sys.stderr,
+                    )
+                    return EXIT_BUSY
+                _emit(f"✗ tokenpak home migrate - {error}", file=sys.stderr)
+                _emit(
+                    "\n  Nothing in the legacy home was changed. Re-run with --apply once fixed.",
+                    file=sys.stderr,
+                )
+                return EXIT_FAILURE
+            finally:
+                _before_migration_write.reset(callback)
+
+        if apply and not blocked:
+            if not receipt_cleared:
+                blocked = [item for item in items if isinstance(item, _StageConflict)]
+            if not blocked:
+                clear_receipt()
+    except _ReceiptInvalidationError as error:
+        _emit(
+            "✗ tokenpak home migrate - could not clear the earlier migration receipt "
+            f"({error}). Nothing was changed.\n",
+            file=sys.stderr,
+        )
+        _emit(
+            "  A receipt that says an earlier run finished must not outlive a run that\n"
+            f"  stops part-way. Make {_paths.migration_receipt_path()} removable, then run:\n"
+            "  tokenpak home migrate --apply",
+            file=sys.stderr,
+        )
+        return EXIT_FAILURE
 
     counts = _summary(items)
     unresolved = [i for i in items if i.unresolved]

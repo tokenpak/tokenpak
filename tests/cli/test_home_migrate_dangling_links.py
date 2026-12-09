@@ -876,8 +876,24 @@ def test_stage_occupied_after_planning_preserves_receipt(
 
 
 @pytest.mark.parametrize("stage", ["copy", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"])
-def test_stage_rechecked_at_write(staged_migration, staging_link, stage, monkeypatch, capsys):
-    source, dest, receipt, staging, old_source, old_dest, _ = staged_migration
+@pytest.mark.parametrize(
+    "obstacle",
+    [
+        "dangling",
+        "loop",
+        "directory",
+        "working-link",
+        "invalid-target",
+        "denied-stat",
+        "denied-lstat",
+    ],
+)
+def test_stage_rechecked_at_write(
+    staged_migration, staging_link, stage, obstacle, monkeypatch, capsys
+):
+    source, dest, receipt, staging, old_source, old_dest, old_receipt = staged_migration
+    if obstacle == "invalid-target" and staging_link is not make_junction:
+        pytest.skip("requires an NTFS junction to a directory replaced by a file")
     target = staging.parent.with_name("write-time-missing")
     name = "_backup" if stage in {"yaml", "virtual"} else "_mkdirs"
     original = getattr(home_migrate, name)
@@ -888,15 +904,44 @@ def test_stage_rechecked_at_write(staged_migration, staging_link, stage, monkeyp
         if stage == "yaml"
         else staging.parent
     )
-    placed = []
+    placed = False
+    link_target = None
+    if obstacle.startswith("denied-"):
+        method = obstacle.removeprefix("denied-")
+        inspect = getattr(Path, method)
+
+        def inspect_path(path, *args, **kwargs):
+            if placed and path == staging:
+                raise PermissionError(errno.EACCES, "staging inspection denied", str(path))
+            return inspect(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, method, inspect_path)
 
     def before_write(path, *args, **kwargs):
+        nonlocal placed, link_target
         result = original(path, *args, **kwargs)
         if path == expected and not placed:
-            target.mkdir()
-            staging_link(staging, target)
-            target.rmdir()
-            placed.append(staging.readlink())
+            if obstacle == "dangling":
+                target.mkdir()
+                staging_link(staging, target)
+                target.rmdir()
+                link_target = staging.readlink()
+            elif obstacle == "loop":
+                staging_link(staging, staging)
+                link_target = staging.readlink()
+            elif obstacle == "directory":
+                staging.mkdir()
+                (staging / "sentinel").write_bytes(b"keep")
+            elif obstacle in {"working-link", "invalid-target"}:
+                target.mkdir()
+                staging_link(staging, target)
+                link_target = staging.readlink()
+                if obstacle == "invalid-target":
+                    target.rmdir()
+                    target.write_bytes(b"keep")
+                else:
+                    (target / "sentinel").write_bytes(b"keep")
+            placed = True
         return result
 
     monkeypatch.setattr(home_migrate, name, before_write)
@@ -904,13 +949,58 @@ def test_stage_rechecked_at_write(staged_migration, staging_link, stage, monkeyp
     report = json.loads(capsys.readouterr().out)
     assert report["outcome"] == "incomplete"
     assert report["unresolved"][0]["path"] == staging.name
-    assert "dangling" in report["unresolved"][0]["detail"]
-    assert report["receipt"] == "written"
-    assert _paths.read_migration_receipt()["status"] == "incomplete"
+    assert {
+        "dangling": "dangling",
+        "loop": "loop",
+        "directory": "occupied",
+        "working-link": "occupied",
+        "invalid-target": "not a directory",
+        "denied-stat": "inspection denied",
+        "denied-lstat": "inspection denied",
+    }[obstacle] in report["unresolved"][0]["detail"]
+    assert report["receipt"] is None
+    assert receipt.read_bytes() == old_receipt
     assert source.read_bytes() == old_source
     assert (dest.read_bytes() if dest.exists() else None) == old_dest
-    assert placed == [staging.readlink()]
-    assert not target.exists()
+    assert placed
+    if link_target is not None:
+        assert staging.readlink() == link_target
+    if obstacle == "directory":
+        assert (staging / "sentinel").read_bytes() == b"keep"
+    elif obstacle == "working-link":
+        assert (target / "sentinel").read_bytes() == b"keep"
+    elif obstacle == "invalid-target":
+        assert target.read_bytes() == b"keep"
+    if obstacle.startswith("denied-"):
+        placed = False
+        assert not staging.exists()
+    if obstacle not in {"working-link", "invalid-target"}:
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("stage", ["yaml-side"])
+def test_stage_conflict_after_side_copy_in_same_entry(staged_migration, monkeypatch, capsys):
+    source, dest, _, _, old_source, old_dest, _ = staged_migration
+    side = dest.with_name(dest.name + ".legacy")
+    stage = dest.with_name(f".{dest.name}.migrate-tmp")
+    replace = os.replace
+
+    def replace_then_occupy(path, target):
+        replace(path, target)
+        if Path(target) == side:
+            stage.mkdir()
+            (stage / "keep").write_bytes(b"occupied")
+
+    monkeypatch.setattr(os, "replace", replace_then_occupy)
+    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == EXIT_FAILURE
+    report = json.loads(capsys.readouterr().out)
+    assert report["receipt"] == "written"
+    assert report["outcome"] == "incomplete"
+    assert report["unresolved"][0]["path"] == stage.name
+    assert _paths.read_migration_receipt()["status"] == "incomplete"
+    assert side.read_bytes() == source.read_bytes() == old_source
+    assert dest.read_bytes() == old_dest
+    assert (stage / "keep").read_bytes() == b"occupied"
 
 
 @pytest.mark.parametrize("stage", ["copy", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"])
