@@ -16,7 +16,8 @@ from tokenpak.proxy.guard_snapshot_endpoint import _raw_config
 
 @pytest.mark.parametrize("reader", ["runtime", "doctor", "rules", "channels", "migrate", "guard"])
 @pytest.mark.parametrize(
-    "case", ["mixed", "bom", "top_nan", "nested_nan", "decode", "syntax", "list", "precedence"]
+    "case",
+    ["mixed", "bom", "top_nan", "nested_nan", "decode", "syntax", "tag", "list", "precedence"],
 )
 def test_config_yaml_readers(tmp_path, monkeypatch, capsys, caplog, reader, case):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -34,6 +35,7 @@ def test_config_yaml_readers(tmp_path, monkeypatch, capsys, caplog, reader, case
         "nested_nan": (settings + "metric: {samples: [.nan]}\n").encode(),
         "decode": b"alerts: \xff",
         "syntax": b"alerts: [",
+        "tag": b"alerts: !unsupported {marker: ignored}",
         "list": b"[alerts]",
         "precedence": settings.encode(),
     }[case]
@@ -48,7 +50,7 @@ def test_config_yaml_readers(tmp_path, monkeypatch, capsys, caplog, reader, case
     legacy = path.with_name("config.json")
     legacy_bytes = b'{"logging":{"enabled":true},"alerts":{"channels":[{"type":"fallback"}]}}'
     legacy.write_bytes(legacy_bytes)
-    invalid = case in {"decode", "syntax", "list"}
+    invalid = case in {"decode", "syntax", "tag", "list"}
 
     if case == "bom":
         # Model a Windows locale even when the test runs on a UTF-8 runner.
@@ -106,7 +108,11 @@ def test_config_yaml_readers(tmp_path, monkeypatch, capsys, caplog, reader, case
                 assert {key: result[key] for key in (7, True, None, 2.5)} == yaml.safe_load(mixed)
     else:
         if invalid or case == "mixed":
-            error = {"decode": UnicodeError, "syntax": yaml.YAMLError}.get(case, ValueError)
+            error = {
+                "decode": UnicodeError,
+                "syntax": yaml.YAMLError,
+                "tag": yaml.YAMLError,
+            }.get(case, ValueError)
             with pytest.raises(error):
                 _raw_config()
         else:
@@ -117,3 +123,46 @@ def test_config_yaml_readers(tmp_path, monkeypatch, capsys, caplog, reader, case
     if case in {"top_nan", "nested_nan"} and reader in {"runtime", "migrate", "guard"}:
         metric = result["metric"]
         assert math.isnan(metric if case == "top_nan" else metric["samples"][0])
+
+
+@pytest.mark.parametrize(
+    "payload", ["!unsupported scalar", "!unsupported [1]", "!unsupported {a: 1}"]
+)
+@pytest.mark.parametrize("nested", [False, True])
+def test_collision_reader_rejects_unsupported_tags(payload, nested):
+    """Regression: the collision-checking reader retains SafeLoader's tag policy."""
+    text = f"setting: {payload}" if nested else payload
+    with pytest.raises(yaml.constructor.ConstructorError):
+        config_loader._read_config_yaml(text, reject_key_collisions=True)
+
+
+@pytest.mark.parametrize(
+    "keys", ["true: first\n1: second", "false: first\n0: second", "1: first\n1.0: second"]
+)
+@pytest.mark.parametrize("nested", [False, True])
+def test_collision_reader_keeps_distinct_key_types(keys, nested):
+    """Regression: changing the safe parsing API must not discard colliding keys."""
+    text = "section:\n  " + keys.replace("\n", "\n  ") if nested else keys
+    with pytest.raises(ValueError, match="distinct YAML key types collide"):
+        config_loader._read_config_yaml(text, preserve_keys=True, reject_key_collisions=True)
+
+
+@pytest.mark.parametrize(
+    "text", ["value: 1", "value: [", "value: !unsupported scalar", "true: a\n1: b"]
+)
+def test_collision_reader_disposes_loader(monkeypatch, text):
+    """Regression: the explicit safe loader releases parser state on every exit."""
+    disposed = []
+    original = yaml.SafeLoader.dispose
+
+    def dispose(loader):
+        disposed.append(loader)
+        original(loader)
+
+    monkeypatch.setattr(yaml.SafeLoader, "dispose", dispose)
+    if text == "value: 1":
+        assert config_loader._load_yaml_without_key_collisions(text) == {"value": 1}
+    else:
+        with pytest.raises((ValueError, yaml.YAMLError)):
+            config_loader._load_yaml_without_key_collisions(text)
+    assert len(disposed) == 1
