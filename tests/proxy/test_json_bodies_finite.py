@@ -16,8 +16,12 @@ from tokenpak.telemetry.storage import TelemetryDB
 
 @pytest.fixture
 def fastapi_test_client():
-    pytest.importorskip("fastapi", exc_type=ModuleNotFoundError)
-    from fastapi.testclient import TestClient
+    try:
+        from fastapi.testclient import TestClient
+    except ModuleNotFoundError as exc:
+        if exc.name != "fastapi":
+            raise
+        pytest.skip("FastAPI is required for HTTP tests")
 
     return TestClient
 
