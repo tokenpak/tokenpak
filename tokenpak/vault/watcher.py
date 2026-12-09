@@ -109,6 +109,7 @@ class VaultWatcher:
 
     def start(self, blocking: bool = False) -> None:
         """Start watching. If blocking=True, run until Ctrl+C."""
+        watched = self._resolve_watch_paths()
         try:
             from watchdog.events import FileSystemEventHandler
             from watchdog.observers import Observer
@@ -128,8 +129,7 @@ class VaultWatcher:
                     watcher_ref._on_fs_event(src)
 
         observer: BaseObserver = Observer()
-        for raw_path in self.config.watch_paths:
-            watch_dir = str(Path(raw_path).expanduser().resolve())
+        for watch_dir in watched:
             observer.schedule(_Handler(), watch_dir, recursive=self.config.recursive)
             logger.info("Watching: %s", watch_dir)
 
@@ -159,7 +159,7 @@ class VaultWatcher:
     def status(self) -> dict[str, object]:
         """Return a status/stats dict."""
         s = self._stats
-        watched = [str(Path(p).expanduser().resolve()) for p in self.config.watch_paths]
+        watched = self._resolve_watch_paths()
         return {
             "running": self._running,
             "watched_paths": watched,
@@ -169,6 +169,21 @@ class VaultWatcher:
             "reindexes_triggered": s.reindexes_triggered,
             "files_reindexed": s.files_reindexed,
         }
+
+    def _resolve_watch_paths(self) -> list[str]:
+        """Resolve OS-supported paths or report the offending configuration entry."""
+        watched = []
+        for raw_path in self.config.watch_paths:
+            try:
+                watched.append(str(Path(raw_path).expanduser().resolve(strict=True)))
+            except (OSError, ValueError, RuntimeError) as exc:
+                # ValueError includes UnicodeError; POSIX surrogateescape paths
+                # remain valid when the filesystem can actually resolve them.
+                raise ValueError(
+                    f"Cannot resolve watch_paths entry {raw_path!a}: {ascii(str(exc))}. "
+                    "Choose an existing path supported by the filesystem."
+                ) from exc
+        return watched
 
     def _load_patterns_from_file(self, filepath: str) -> List[str]:
         """Read patterns from a .gitignore-style file, skipping comments/blanks."""
@@ -192,8 +207,8 @@ class VaultWatcher:
         """Scan watch paths for .gitignore and .tokenpakignore files."""
         self._gitignore_patterns = []
         self._tokenpakignore_patterns = []
-        for raw_path in self.config.watch_paths:
-            watch_dir = Path(raw_path).expanduser().resolve()
+        for resolved_path in self._resolve_watch_paths():
+            watch_dir = Path(resolved_path)
             if self.config.use_gitignore:
                 gi_path = watch_dir / ".gitignore"
                 self._gitignore_patterns.extend(self._load_patterns_from_file(str(gi_path)))
@@ -325,7 +340,11 @@ class VaultWatcher:
             )
 
     def _run_blocking(self) -> None:
-        watched = [str(Path(p).expanduser().resolve()) for p in self.config.watch_paths]
+        try:
+            watched = self._resolve_watch_paths()
+        except ValueError:
+            self.stop()
+            raise
         print(f"[tokenpak] Watching {len(watched)} path(s) — press Ctrl+C to stop")
         for p in watched:
             print(f"  → {p.encode('utf-8', 'backslashreplace').decode('utf-8')}")
