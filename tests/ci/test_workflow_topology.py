@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1134,7 +1136,250 @@ def test_release_check_jobs_fetch_the_comparison_history() -> None:
         assert checkout.get("with", {}).get("fetch-depth") == "0", name
 
 
+PYTHON_PROXY_ADDITIONS = (
+    "tests/lint/",
+    "tokenpak/tests/test_pricing_quote.py",
+    "tokenpak/tests/test_pricing_catalog_integrity.py",
+    "tokenpak/tests/test_cli_uninstall.py",
+    "tokenpak/tests/test_model_registry.py",
+    "tokenpak/tests/test_telemetry_settings.py",
+)
+PYTHON_PROXY_PATHS = (
+    *(
+        f"tokenpak/tests/test_{name}.py"
+        for name in (
+            "artifact_store",
+            "budget",
+            "custom_providers",
+            "errors_exceptions",
+            "extraction_models",
+            "extractor",
+            "formatting_module",
+            "handlers",
+            "jina_embedding",
+            "model_analytics",
+            "models",
+            "openai_embedding",
+            "patterns",
+            "proxy_config",
+            "savings_display",
+            "server_unit",
+            "startup_validator",
+            "state_manager",
+            "timeline",
+            "tokens",
+            "version_check",
+        )
+    ),
+    "tests/proxy/",
+    "tests/config/",
+    "tests/services/",
+    *PYTHON_PROXY_ADDITIONS,
+)
+
+
+def _assert_python_proxy_partitions(workflow: dict) -> None:
+    job = copy.deepcopy(workflow["jobs"]["python_proxy"])
+    steps = job.pop("steps")
+    assert job == {
+        "name": "Python and proxy affected partitions",
+        "needs": "changes",
+        "if": "${{ always() && needs.changes.outputs.run_python_proxy == 'true' }}",
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": "45",
+    }
+    assert "env" not in workflow
+    assert "defaults" not in workflow
+    assert workflow["on"] == {
+        "pull_request": {"branches": ["main", "develop"]},
+        "push": {"branches": ["main", "develop"]},
+        "workflow_dispatch": {
+            "inputs": {
+                "base_sha": {
+                    "description": "Exact ancestor commit for delta trust and secret scans",
+                    "required": "true",
+                    "type": "string",
+                }
+            }
+        },
+    }
+    assert workflow["concurrency"] == {
+        "group": "risk-selected-${{ github.workflow }}-${{ github.ref }}",
+        "cancel-in-progress": "true",
+    }
+    assert len(steps) == 4
+    for index, action in enumerate(("actions/checkout", "actions/setup-python")):
+        _assert_action(steps[index], action)
+        steps[index]["uses"] = action
+    assert steps[:3] == [
+        {"uses": "actions/checkout", "with": {"ref": "${{ needs.changes.outputs.head }}"}},
+        {"uses": "actions/setup-python", "with": {"python-version": "3.11", "cache": "pip"}},
+        {"name": "Install development shape", "run": 'python -m pip install -e ".[dev]"'},
+    ]
+    run = steps[3].pop("run")
+    assert steps[3] == {"name": "Run Python and proxy partitions"}
+    # Strip shell comments before joining continuations, including comments
+    # that end in a backslash. Nothing in a comment is a pytest argument.
+    script = "\n".join(line for line in run.splitlines() if not line.lstrip().startswith("#"))
+    script = script.replace("\\\n", "")
+    assert len([line for line in script.splitlines() if line.strip()]) == 1
+    arguments = shlex.split(script, comments=True)
+    assert arguments == [
+        "python",
+        "-m",
+        "pytest",
+        *PYTHON_PROXY_PATHS,
+        "-q",
+        "--tb=short",
+        "--continue-on-collection-errors",
+        "-m",
+        "not integration and not chaos and not slow and not needs_fast_host",
+    ]
+
+
+@pytest.mark.parametrize("path", PYTHON_PROXY_ADDITIONS)
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "removed",
+        "comment",
+        "ignore",
+        "ignore-equals",
+        "deselect",
+        "deselect-equals",
+    ],
+)
+def test_python_proxy_rejects_uncollected_partition(path, mutation):
+    workflow = _workflow()
+    step = workflow["jobs"]["python_proxy"]["steps"][-1]
+    assert path in shlex.split(step["run"].replace("\\\n", ""), comments=True)
+    if mutation in ("removed", "comment"):
+        step["run"] = step["run"].replace(path, "")
+        if mutation == "comment":
+            step["run"] += f"\n# {path}\n"
+    else:
+        flag = mutation.removesuffix("-equals")
+        separator = "=" if mutation.endswith("-equals") else " "
+        step["run"] = step["run"].rstrip() + f" --{flag}{separator}{path}\n"
+    with pytest.raises(AssertionError):
+        _assert_python_proxy_partitions(workflow)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        " || true",
+        "; exit 0",
+        " -k nothing",
+        " -m nothing",
+        " --no-cov",
+        " --ignore-glob=tests/*",
+        " --confcutdir=/tmp",
+        " -c /tmp/pytest.ini",
+        " --override-ini=addopts=--collect-only",
+        " --collect-only",
+        " extra.py",
+    ],
+)
+def test_python_proxy_rejects_command_overrides(suffix):
+    workflow = _workflow()
+    step = workflow["jobs"]["python_proxy"]["steps"][-1]
+    step["run"] = step["run"].rstrip() + suffix + "\n"
+    with pytest.raises(AssertionError):
+        _assert_python_proxy_partitions(workflow)
+
+
+@pytest.mark.parametrize("level", ["job", 0, 1, 2, 3])
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("env", {"PYTEST_ADDOPTS": "--collect-only"}),
+        ("defaults", {"run": {"shell": "bash {0}"}}),
+        ("continue-on-error", "true"),
+        ("shell", "bash {0}"),
+        ("working-directory", "/tmp"),
+    ],
+)
+def test_python_proxy_rejects_context_overrides(level, key, value):
+    workflow = _workflow()
+    job = workflow["jobs"]["python_proxy"]
+    target = job if level == "job" else job["steps"][level]
+    target[key] = value
+    with pytest.raises(AssertionError):
+        _assert_python_proxy_partitions(workflow)
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"run": 'echo PYTEST_ADDOPTS=--collect-only >> "$GITHUB_ENV"'},
+        {"run": 'echo /tmp >> "$GITHUB_PATH"'},
+        {"run": 'echo "def pytest_ignore_collect(): return True" > tests/conftest.py'},
+        {"run": 'echo "[run]" > .coveragerc'},
+        {"uses": "example/setup@" + "a" * 40},
+    ],
+)
+def test_python_proxy_rejects_preceding_steps(step):
+    workflow = _workflow()
+    workflow["jobs"]["python_proxy"]["steps"].insert(2, step)
+    with pytest.raises(AssertionError):
+        _assert_python_proxy_partitions(workflow)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_python_proxy_rejects_changed_action_inputs(index):
+    workflow = _workflow()
+    workflow["jobs"]["python_proxy"]["steps"][index]["with"]["extra"] = "value"
+    with pytest.raises(AssertionError):
+        _assert_python_proxy_partitions(workflow)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("runs-on", "windows-latest"),
+        ("container", "python:3.11"),
+        ("strategy", {"matrix": {"python": ["3.12"]}}),
+        ("if", "false"),
+        ("concurrency", "cancel-tests"),
+        ("needs", "other"),
+    ],
+)
+def test_python_proxy_rejects_changed_job_settings(key, value):
+    workflow = _workflow()
+    workflow["jobs"]["python_proxy"][key] = value
+    with pytest.raises(AssertionError):
+        _assert_python_proxy_partitions(workflow)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("env", {"PYTEST_ADDOPTS": "--collect-only"}),
+        ("defaults", {"run": {"working-directory": "/tmp"}}),
+        ("on", {"workflow_dispatch": ""}),
+        ("concurrency", "cancel-tests"),
+    ],
+)
+def test_python_proxy_rejects_workflow_overrides(key, value):
+    workflow = _workflow()
+    workflow[key] = value
+    with pytest.raises(AssertionError):
+        _assert_python_proxy_partitions(workflow)
+
+
+def test_python_proxy_accepts_action_updates_and_shell_comments():
+    workflow = _workflow()
+    steps = workflow["jobs"]["python_proxy"]["steps"]
+    for step in steps[:2]:
+        step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
+    steps[-1]["run"] = "# ignored comment \\\n" + steps[-1]["run"]
+    steps[-1]["run"] += "# --ignore tests/lint/\n"
+    _assert_python_proxy_partitions(workflow)
+
+
 def test_python_proxy_job_uses_current_partitions_not_legacy_trees() -> None:
+    _assert_python_proxy_partitions(_workflow())
     commands = _commands(_workflow()["jobs"]["python_proxy"])
 
     assert "tokenpak/tests/ tests/proxy/" not in commands
