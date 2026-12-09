@@ -4993,6 +4993,10 @@ def _print_savings_verification(verification: dict[str, object] | None) -> None:
 
 def cmd_savings(args: CommandArgs) -> None:
     """Show compression savings summary."""
+    import sqlite3
+
+    from ._json_output import dumps
+
     mode = resolve_mode(args)
     fmt = OutputFormatter("Savings", mode=mode, minimal=getattr(args, "minimal", False))
     days = getattr(args, "days", 30)
@@ -5000,20 +5004,41 @@ def cmd_savings(args: CommandArgs) -> None:
     verification = _savings_verification_payload() if getattr(args, "verify", False) else None
 
     # Try monitor.db first (proxy's live data source)
-    monitor_data = _monitor_db_savings(days=days)
+    try:
+        monitor_data = _monitor_db_savings(days=days)
+        fields = (
+            "actual_cost",
+            "cache_hit_rate",
+            "compressed_tokens",
+            "cache_read",
+            "total_input",
+            "total_output",
+        )
+        if not isinstance(monitor_data, dict) or not all(
+            isinstance(monitor_data.get(field), (int, float))
+            and not isinstance(monitor_data.get(field), bool)
+            for field in fields
+        ):
+            monitor_data = None
 
-    if monitor_data and monitor_data["actual_cost"] > 0:
-        actual = monitor_data["actual_cost"]
-        cache_hit_rate = monitor_data["cache_hit_rate"]
-        compressed = monitor_data["compressed_tokens"]
-        cache_read = monitor_data["cache_read"]
+        if monitor_data and monitor_data["actual_cost"] > 0:
+            actual = monitor_data["actual_cost"]
+            cache_hit_rate = monitor_data["cache_hit_rate"]
+            compressed = monitor_data["compressed_tokens"]
+            cache_read = monitor_data["cache_read"]
 
-        total_input = monitor_data["total_input"] + monitor_data["total_output"]
-        avg_rate = actual / total_input if total_input > 0 else 0
-        savings_amount = (cache_read + compressed) * avg_rate
-        estimated_without = actual + savings_amount
-        savings_pct = (savings_amount / estimated_without * 100) if estimated_without > 0 else 0
+            total_input = monitor_data["total_input"] + monitor_data["total_output"]
+            avg_rate = actual / total_input if total_input > 0 else 0
+            savings_amount = (cache_read + compressed) * avg_rate
+            estimated_without = actual + savings_amount
+            savings_pct = (savings_amount / estimated_without * 100) if estimated_without > 0 else 0
+        else:
+            monitor_data = None
+    except (OSError, sqlite3.Error, ValueError, TypeError, ArithmeticError):
+        # An unavailable monitor result keeps the existing telemetry fallback.
+        monitor_data = None
 
+    if monitor_data is not None:
         if mode == OutputMode.RAW or as_json:
             payload: dict[str, object] = {
                 "section": "savings",
@@ -5026,7 +5051,7 @@ def cmd_savings(args: CommandArgs) -> None:
             }
             if verification is not None:
                 payload["verification"] = verification
-            print(json.dumps(payload))
+            print(dumps(payload))
             return
 
         if fmt.minimal:
