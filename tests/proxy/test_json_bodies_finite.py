@@ -6,16 +6,20 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 from tests.json_strict import loads_strict
 from tokenpak.proxy.server import ForwardProxyHandler
 from tokenpak.proxy.stats_api import StatsAPI
-from tokenpak.telemetry.dashboard.dashboard import create_dashboard_router
 from tokenpak.telemetry.monitoring.server import MonitorHandler
-from tokenpak.telemetry.server import create_app
 from tokenpak.telemetry.storage import TelemetryDB
+
+
+@pytest.fixture
+def fastapi_test_client():
+    pytest.importorskip("fastapi", exc_type=ModuleNotFoundError)
+    from fastapi.testclient import TestClient
+
+    return TestClient
 
 
 @pytest.fixture(params=[float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "neg_inf"])
@@ -130,7 +134,9 @@ def test_monitor_response(nonfinite, monkeypatch, path):
     assert result == {"score": None, "nested": [{"cost": None}], "finite": 1.25, "empty": None}
 
 
-def test_telemetry_trace_export(nonfinite, monkeypatch):
+def test_telemetry_trace_export(nonfinite, monkeypatch, fastapi_test_client):
+    from tokenpak.telemetry.server import create_app
+
     storage = TelemetryDB(":memory:")
     monkeypatch.setattr(
         storage,
@@ -143,7 +149,7 @@ def test_telemetry_trace_export(nonfinite, monkeypatch):
         },
     )
     try:
-        with TestClient(create_app(storage=storage)) as client:
+        with fastapi_test_client(create_app(storage=storage)) as client:
             response = client.get("/v1/exports/trace/trace-1")
         assert response.status_code == 200
         result = loads_strict(response.content)
@@ -157,7 +163,12 @@ def test_telemetry_trace_export(nonfinite, monkeypatch):
 
 @pytest.mark.parametrize("mounted", [False, True], ids=["router", "telemetry-app"])
 @pytest.mark.parametrize("path", ["/dashboard/export/json", "/dashboard/export/trace/trace-1"])
-def test_dashboard_exports(nonfinite, monkeypatch, mounted, path):
+def test_dashboard_exports(nonfinite, monkeypatch, mounted, path, fastapi_test_client):
+    from fastapi import FastAPI
+
+    from tokenpak.telemetry.dashboard.dashboard import create_dashboard_router
+    from tokenpak.telemetry.server import create_app
+
     trace = {
         "trace_id": "trace-1",
         "cost_usd": nonfinite,
@@ -175,7 +186,7 @@ def test_dashboard_exports(nonfinite, monkeypatch, mounted, path):
         else:
             app = FastAPI()
             app.include_router(create_dashboard_router(storage, Mock()))
-        with TestClient(app) as client:
+        with fastapi_test_client(app) as client:
             response = client.get(path)
         assert response.status_code == 200
         assert response.headers["content-type"] == "application/json"
@@ -205,7 +216,7 @@ def test_dashboard_exports(nonfinite, monkeypatch, mounted, path):
         ("/dashboard/audit", "features_pcts"),
     ],
 )
-def test_dashboard_chart_json(nonfinite, monkeypatch, factory, path, field):
+def test_dashboard_chart_json(nonfinite, monkeypatch, factory, path, field, fastapi_test_client):
     import tokenpak.dashboard.app as dashboard
 
     monkeypatch.setattr(
@@ -245,7 +256,7 @@ def test_dashboard_chart_json(nonfinite, monkeypatch, factory, path, field):
             }
         ),
     )
-    with TestClient(getattr(dashboard, factory)()) as client:
+    with fastapi_test_client(getattr(dashboard, factory)()) as client:
         response = client.get(path)
     assert response.status_code == 200
     # These strings are the JSON chart inputs passed to the HTML template.
