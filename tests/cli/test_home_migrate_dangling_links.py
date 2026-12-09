@@ -47,6 +47,51 @@ def test_invalid_target_error_reports_existing_entry(tmp_path, monkeypatch, fail
     assert ("not a directory" if failure == "not-directory" else "loop") in raised.value.item.detail
 
 
+def test_absent_stage_and_unclassified_entry(tmp_path, monkeypatch):
+    missing = tmp_path / "missing"
+    home_migrate._check_staging_path(missing, tmp_path)
+    present = tmp_path / "present"
+    present.touch()
+    stat_path = Path.stat
+
+    def denied(path, *args, **kwargs):
+        if path == present:
+            raise PermissionError(errno.EACCES, "access denied", str(path))
+        return stat_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    home_migrate._check_entry_link(present, present.name, "canonical entry")
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("preflight", [False, True])
+def test_processing_stops_only_for_apply_or_reports_busy(homes, monkeypatch, apply, preflight):
+    legacy, canonical = homes
+    ctx = home_migrate._Ctx(legacy, canonical, apply, legacy.parent, "", checking_links=preflight)
+    item = home_migrate._StageConflict(".stage", home_migrate.CONFLICT, "occupied")
+
+    def stop(*args):
+        raise home_migrate._UnsafeLink(item)
+
+    monkeypatch.setattr(home_migrate, "_process_entry", stop)
+    if apply:
+        with pytest.raises(home_migrate._ApplyStopped):
+            home_migrate._process(legacy, canonical, ".", ctx)
+    else:
+        home_migrate._process(legacy, canonical, ".", ctx)
+    assert ctx.items == [item]
+
+    def busy(*args):
+        raise home_migrate._Busy("SQLite busy")
+
+    monkeypatch.setattr(home_migrate, "_process_entry", busy)
+    if preflight:
+        home_migrate._process(legacy, canonical, ".", ctx)
+    else:
+        with pytest.raises(home_migrate._Busy, match="SQLite busy"):
+            home_migrate._process(legacy, canonical, ".", ctx)
+
+
 @pytest.mark.parametrize("result", [0, 0x80, 0x102, 0xFFFFFFFF, "create-fails"])
 def test_windows_migration_mutex_releases_resources(tmp_path, monkeypatch, result):
     """API contract only; native cross-process coverage uses migrate_cli on Windows."""
@@ -78,9 +123,11 @@ def test_windows_migration_mutex_releases_resources(tmp_path, monkeypatch, resul
             assert [name for name, _ in calls] == ["create", "wait"]
         assert [name for name, _ in calls] == ["create", "wait", "release", "close"]
     else:
-        with pytest.raises(OSError):
+        expected = BlockingIOError if result == 0x102 else PermissionError
+        with pytest.raises(expected) as error:
             with home_migrate._windows_migration_lock(tmp_path):
                 pytest.fail("an unacquired mutex must not admit a writer")
+        assert error.value.errno == (errno.EAGAIN if result == 0x102 else 5)
         assert [name for name, _ in calls] == (
             ["create"] if result == "create-fails" else ["create", "wait", "close"]
         )
@@ -1080,6 +1127,53 @@ def test_receipt_stage_dangling_link_is_preserved(
     assert not (canonical / f".{receipt.name}.available.tmp").exists()
 
 
+@pytest.mark.parametrize("occupied", [False, True])
+def test_receipt_permission_error_retries_only_occupied_windows_candidate(
+    homes, monkeypatch, capsys, occupied
+):
+    legacy, canonical = homes
+    canonical.mkdir()
+    (legacy / "config.json").write_bytes(b"{}")
+    receipt = canonical / _paths.MIGRATION_RECEIPT
+    receipt.write_bytes(b'{"status":"complete"}\n')
+    candidate = receipt.with_name(f".{receipt.name}.denied.tmp")
+    if occupied:
+        candidate.write_bytes(b"other attempt")
+    suffixes = iter(("denied", "available"))
+    monkeypatch.setattr(home_migrate.uuid, "uuid4", lambda: SimpleNamespace(hex=next(suffixes)))
+    original_open = os.open
+    calls = []
+
+    def open_candidate(path, flags, *args, **kwargs):
+        if Path(path) == candidate:
+            assert flags & os.O_EXCL
+            calls.append(path)
+            raise PermissionError(errno.EACCES, "candidate access denied", str(candidate))
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_candidate)
+    retry = occupied and os.name == "nt"
+    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=True)) == (
+        0 if retry else EXIT_FAILURE
+    )
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert calls == [candidate]
+    assert report["receipt"] == ("written" if retry else "failed")
+    if retry:
+        assert _paths.read_migration_receipt()["status"] == "complete"
+    else:
+        assert report["outcome"] == "unrecorded"
+        assert str(candidate) in output.err
+        assert "candidate access denied" in output.err
+        assert not receipt.exists()
+    if occupied:
+        assert candidate.read_bytes() == b"other attempt"
+    else:
+        assert not candidate.exists()
+    assert not receipt.with_name(f".{receipt.name}.available.tmp").exists()
+
+
 @pytest.mark.parametrize("stage", ["copy", "sqlite", "side-copy", "yaml", "yaml-side", "virtual"])
 @pytest.mark.parametrize("problem", ["loop", "file-target"])
 def test_invalid_state_staging_link(staged_migration, directory_link, problem, capsys):
@@ -1199,8 +1293,15 @@ def test_apply_filesystem_failure_preserves_data(homes, monkeypatch, capsys, ope
                 assert report["unresolved"][0]["path"] == dest.name
                 assert dest.with_name(dest.name + ".legacy").read_bytes() == source.read_bytes()
             else:
-                assert str(target) in output.out + output.err
-                assert "injected access denial" in output.out + output.err
+                if output.out:
+                    report = json.loads(output.out)
+                    diagnostic = "\n".join(entry["detail"] for entry in report["unresolved"])
+                else:
+                    diagnostic = output.err
+                expected_error = PermissionError(
+                    errno.EACCES, "injected access denial", str(target)
+                )
+                assert str(expected_error) in diagnostic
             if operation in {"stat", "lstat", "iterdir", "mkdir", "open"}:
                 assert receipt.read_bytes() == before[receipt][0]
             else:
@@ -1266,3 +1367,44 @@ def test_occupied_lock_preserves_receipt(
         assert not (canonical / source.name).exists()
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize("side_state", ["absent", "identical", "different"])
+def test_yaml_side_stage_only_required_when_side_copy_needed(homes, side_state, capsys):
+    legacy, canonical = homes
+    canonical.mkdir()
+    data = b"x: legacy\ny: added\n"
+    (legacy / "config.yaml").write_bytes(data)
+    (canonical / "config.yaml").write_bytes(b"x: canonical\n")
+    side = canonical / "config.yaml.legacy"
+    if side_state != "absent":
+        side.write_bytes(data if side_state == "identical" else b"x: other\n")
+    (canonical / ".config.yaml.legacy.migrate-tmp").mkdir()
+
+    assert cmd_home_migrate(argparse.Namespace(apply=False, as_json=True)) == 0
+    report = json.loads(capsys.readouterr().out)
+    if side_state == "identical":
+        assert report["items"][0]["action"] == "MERGE"
+    else:
+        assert report["unresolved"][0]["path"] == ".config.yaml.legacy.migrate-tmp"
+
+
+def test_migration_lock_allows_absent_marker_and_reports_os_failure(tmp_path, monkeypatch):
+    marker = tmp_path / "marker"
+    with home_migrate._migration_lock(marker):
+        assert not marker.exists()
+    marker.write_bytes(b"old lock")
+    with home_migrate._migration_lock(marker):
+        assert marker.read_bytes() == b"old lock"
+
+    def denied(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "lock access denied")
+
+    monkeypatch.setattr(
+        home_migrate if os.name == "nt" else os,
+        "_windows_migration_lock" if os.name == "nt" else "open",
+        denied,
+    )
+    with pytest.raises(home_migrate._Busy, match="lock access denied"):
+        with home_migrate._migration_lock(marker):
+            pytest.fail("an inaccessible lock must refuse the writer")
