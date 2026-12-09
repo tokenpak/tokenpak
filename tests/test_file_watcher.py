@@ -249,6 +249,76 @@ def test_unresolvable_watch_paths_are_controlled(tmp_path, name, entrypoint):
     assert not watcher.is_running
 
 
+@pytest.mark.parametrize("failure", [PermissionError, RuntimeError, ValueError])
+@pytest.mark.parametrize(
+    "entrypoint", ["init", "start", "status", "_load_ignore_files", "_run_blocking"]
+)
+@pytest.mark.timeout(5)
+def test_watch_path_resolution_errors_name_field(tmp_path, failure, entrypoint):
+    config = WatcherConfig(watch_paths=[str(tmp_path)])
+    watcher = VaultWatcher(config)
+    modules, observer = TestStartStop()._make_mock_watchdog()
+    cause = failure("resolution refused \ud800")
+    try:
+        with (
+            patch.dict("sys.modules", modules),
+            patch.object(Path, "resolve", side_effect=cause),
+            pytest.raises(ValueError) as error,
+        ):
+            if entrypoint == "init":
+                VaultWatcher(config)
+            else:
+                getattr(watcher, entrypoint)()
+        assert type(error.value) is ValueError
+        assert "watch_paths" in str(error.value)
+        assert error.value.__cause__ is cause
+        str(error.value).encode("utf-8")
+        assert not watcher.is_running
+        observer.schedule.assert_not_called()
+        observer.start.assert_not_called()
+    finally:
+        watcher.stop()
+
+
+@pytest.mark.parametrize(
+    "value", [None, 0, -1, 0.5, float("nan"), float("inf"), True, [], {}, object(), b"."]
+)
+def test_non_path_entries_remain_type_errors(value):
+    with pytest.raises(TypeError):
+        VaultWatcher(WatcherConfig(watch_paths=[value]))
+
+
+@pytest.mark.parametrize(
+    "kind", ["str", "path", "pathlike", "empty", "dot", "zero", "negative", "padded"]
+)
+def test_supported_watch_path_shapes(tmp_path, kind, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / {"zero": "0", "negative": "-0", "padded": " 0 "}.get(kind, "café")
+    folder.mkdir()
+
+    class StringPath:
+        def __fspath__(self):
+            return str(folder)
+
+    value = {
+        "str": str(folder),
+        "path": folder,
+        "pathlike": StringPath(),
+        "empty": "",
+        "dot": ".",
+    }.get(kind, str(folder))
+    expected = tmp_path if kind in ("empty", "dot") else folder
+    watcher = VaultWatcher(WatcherConfig(watch_paths=[value]))
+    assert watcher.status()["watched_paths"] == [str(expected.resolve())]
+    watcher.stop()
+
+
+def test_empty_watch_paths_remain_supported():
+    watcher = VaultWatcher(WatcherConfig(watch_paths=[]))
+    assert watcher.status()["watched_paths"] == []
+    watcher.stop()
+
+
 @pytest.mark.parametrize("name", ["café", "東京"])
 @pytest.mark.timeout(5)
 def test_unicode_watch_paths_lifecycle(tmp_path, name, monkeypatch, capsys):
