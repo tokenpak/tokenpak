@@ -166,3 +166,16 @@ def test_collision_reader_disposes_loader(monkeypatch, text):
         with pytest.raises((ValueError, yaml.YAMLError)):
             config_loader._load_yaml_without_key_collisions(text)
     assert len(disposed) == 1
+
+
+@pytest.mark.parametrize("text", ["", "\ufeff", "# comment\n", "null"])
+@pytest.mark.parametrize("allow_empty", [False, True])
+def test_collision_reader_empty_document_policy(text, allow_empty):
+    if allow_empty:
+        value, ignored, _ = config_loader._read_config_yaml(
+            text, reject_key_collisions=True, allow_empty=True
+        )
+        assert value == {} and ignored == []
+    else:
+        with pytest.raises(ValueError, match="config must be a mapping"):
+            config_loader._read_config_yaml(text, reject_key_collisions=True, allow_empty=False)
