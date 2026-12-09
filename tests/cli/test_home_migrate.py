@@ -892,6 +892,42 @@ def test_yaml_merge_keeps_unsafe_staging_occupant(homes, capsys, occupant):
     assert (legacy / "config.yaml").read_text(encoding="utf-8") == "extra: 3\n"
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        pytest.param("name: first\nname: second\n", {"name": "second"}, id="string"),
+        pytest.param("1: first\n1: second\n", {1: "second"}, id="integer"),
+        pytest.param("true: first\ntrue: second\n", {True: "second"}, id="boolean"),
+        pytest.param("1.5: first\n1.5: second\n", {1.5: "second"}, id="float"),
+        pytest.param("null: first\nnull: second\n", {None: "second"}, id="null"),
+        pytest.param(
+            "defaults: &d {name: first}\nvalue: {<<: *d, name: second}\n",
+            {"defaults": {"name": "first"}, "value": {"name": "second"}},
+            id="merge-override",
+        ),
+    ],
+)
+def test_yaml_merge_keeps_same_type_duplicate_keys(homes, text, expected, nested):
+    """Regression: collision detection permits repeated keys of the same type."""
+    import yaml
+
+    legacy, canonical = homes
+    if nested:
+        text = "section:\n" + "".join("  " + line for line in text.splitlines(keepends=True))
+        expected = {"section": expected}
+    _config_fixture(legacy, canonical, "extra: 3\n", text)
+
+    assert run(apply=True) == 0
+    target = canonical / "config.yaml"
+    assert target.read_bytes() == (text + "extra: 3\n").encode("utf-8")
+    assert yaml.safe_load(target.read_bytes()) == {**expected, "extra": 3}
+    assert (legacy / "config.yaml").read_bytes() == b"extra: 3\n"
+    assert [p.read_bytes() for p in (canonical / "backups").rglob("config.yaml")] == [
+        text.encode("utf-8")
+    ]
+
+
 def test_config_merge_adds_legacy_only_sections_and_keeps_comments(homes, capsys):
     import yaml
 
