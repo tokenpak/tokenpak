@@ -1402,15 +1402,17 @@ def test_dangling_side_copy_link_records_failure_without_writing_through(
     assert _paths.read_migration_receipt(preserve_decimal_text=True)["status"] == "incomplete"
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux" or getattr(os, "geteuid", lambda: 0)() == 0,
-    reason="requires Linux permission checks as a non-root user",
-)
 @pytest.mark.parametrize("use_backup", [False, True], ids=["idle-probe", "backup"])
 def test_permission_denied_link_reports_access_error_and_incomplete_receipt(
-    homes, tmp_path, monkeypatch, capsys, use_backup
+    real_linux_idle_check, tmp_path, monkeypatch, capsys, use_backup
 ):
-    legacy, canonical = homes
+    from tokenpak.core.runtime import lifecycle
+
+    def unexpected_health_probe(*args, **kwargs):
+        pytest.fail("Filesystem permission checks must not probe a live proxy")
+
+    monkeypatch.setattr(lifecycle, "probe_health", unexpected_health_probe)
+    legacy, canonical = real_linux_idle_check
     canonical.mkdir()
     (legacy / "requests.jsonl").write_bytes(b'{"id":"old"}\n')
     (legacy / "config.yaml").write_bytes(b"settings: keep\n")
@@ -1428,7 +1430,6 @@ def test_permission_denied_link_reports_access_error_and_incomplete_receipt(
     _make_symlink(link, target, target_is_directory=use_backup)
     assert Path(_readlink(link)) == target and target.exists()
     before = tree_hash(legacy)
-    monkeypatch.setattr(home_migrate, "busy_reasons", _real_busy_reasons)
     restricted.chmod(0)
     try:
         with pytest.raises(PermissionError) as denied:
