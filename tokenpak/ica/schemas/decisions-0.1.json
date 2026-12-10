@@ -1,0 +1,41 @@
+{
+  "id": "decisions-0.1",
+  "version": "0.1",
+  "ctp": "0.1",
+  "title": "CTP decision schema 0.1: typed multi-category receiver decisions with probability distributions",
+  "tolerance": 1e-6,
+  "top_must_be_mode": true,
+  "types": {
+    "H1": {
+      "name": "task_brief",
+      "fields": [
+        {"name": "deliverable_kind", "role": "primary", "categories": ["plan_or_report_only", "code_change", "qa_verdict", "research_note", "ops_action", "blocked_or_noop"]},
+        {"name": "writes_allowed", "role": "secondary", "categories": ["yes", "no"]},
+        {"name": "needs_approval_before_acting", "role": "secondary", "categories": ["yes", "no"]},
+        {"name": "landing", "role": "secondary", "categories": ["none", "auto_after_checks", "owner_approval"]}
+      ]
+    },
+    "H2": {
+      "name": "worker_report",
+      "fields": [
+        {"name": "next_action", "role": "primary", "categories": ["close_or_land", "dispatch_qa", "file_repair", "retry_same", "ask_owner", "park"]},
+        {"name": "failure_cause", "role": "secondary", "categories": ["none", "code_defect", "environment_infrastructure", "access_permission_credential", "missing_owner_input", "brief_scope", "provider_runtime"]},
+        {"name": "owner_route", "role": "secondary", "categories": ["coordinator", "builder", "qa", "owner"]}
+      ]
+    },
+    "H3": {
+      "name": "coordinator_note",
+      "fields": [
+        {"name": "required_action", "role": "primary", "categories": ["none", "change_plan", "stop_hold", "report_back", "retry"]},
+        {"name": "scope_change", "role": "secondary", "categories": ["none", "narrower", "wider"]}
+      ]
+    },
+    "H4": {
+      "name": "review_verdict",
+      "fields": [
+        {"name": "verdict_route", "role": "primary", "categories": ["land", "repair", "ask_owner", "re_qa"]},
+        {"name": "blocking_issue", "role": "secondary", "categories": ["none", "correctness", "tests", "security_credentials", "scope", "process_evidence"]}
+      ]
+    }
+  }
+}

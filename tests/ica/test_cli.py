@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CLI tests for `tokenpak ica` subcommands (isolated, zero live-home writes)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from tokenpak._cli_core import build_parser
+
+
+def test_cli_ica_status_and_packcheck(capsys) -> None:
+    parser = build_parser()
+    args = parser.parse_args(["ica", "status", "--json"])
+    assert args.func(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ctp_version"] == "0.1"
+    assert "hybrid_pack" in out["capabilities"]
+
+    args2 = parser.parse_args(["ica", "packcheck", "--json"])
+    assert args2.func(args2) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["ok"] is True
+    assert len(out2["samples"]) == 4
+
+
+def test_cli_ica_ctx_put_and_resolve(tmp_path: Path, capsys) -> None:
+    parser = build_parser()
+    store_path = tmp_path / "ctx.db"
+    blob_file = tmp_path / "sample.txt"
+    blob_file.write_bytes(b"compact reference artifact bytes")
+
+    put_args = parser.parse_args(
+        [
+            "ica",
+            "ctx",
+            "put",
+            "--store",
+            str(store_path),
+            "--file",
+            str(blob_file),
+            "--writer",
+            "agent_a",
+            "--recipient",
+            "agent_b",
+            "--summary",
+            "sample artifact",
+            "--json",
+        ]
+    )
+    assert put_args.func(put_args) == 0
+    put_out = json.loads(capsys.readouterr().out)
+    assert put_out["bytes"] == 32
+
+    res_args = parser.parse_args(
+        [
+            "ica",
+            "ctx",
+            "resolve",
+            "--store",
+            str(store_path),
+            "--sha256",
+            put_out["sha256"],
+            "--recipient",
+            "agent_b",
+        ]
+    )
+    assert res_args.func(res_args) == 0
+
+
+def test_cli_ica_eval_and_route_eval(tmp_path: Path, capsys) -> None:
+    parser = build_parser()
+    eval_file = tmp_path / "eval.json"
+    items = []
+    for i in range(12):
+        lbl = "code_change" if i % 2 == 0 else "qa_verdict"
+        items.append(
+            {
+                "item_id": f"i{i}",
+                "cluster": f"c{i % 6}",
+                "handoff_type": "H1",
+                "top": lbl,
+                "probs": {lbl: 0.8, "ops_action": 0.2},
+                "tokens": 1000,
+            }
+        )
+    cand = [dict(row, tokens=300) for row in items]
+    eval_file.write_text(
+        json.dumps({"reference": items, "repeat": items, "candidates": {"hybrid": cand}}),
+        encoding="utf-8",
+    )
+
+    eval_args = parser.parse_args(
+        [
+            "ica",
+            "eval",
+            "--input",
+            str(eval_file),
+            "--draws",
+            "200",
+            "--max-cost-ratio",
+            "0.5",
+            "--json",
+        ]
+    )
+    assert eval_args.func(eval_args) == 0
+    ev = json.loads(capsys.readouterr().out)
+    assert ev["arms"]["hybrid"]["verdicts"]["pareto_pass"] is True
+
+    route_file = tmp_path / "route.json"
+    dev_f = [[2.0, -2.0], [-2.0, 2.0]] * 10
+    dev_l = [False, True] * 10
+    dev_p = [True, False] * 10
+    route_file.write_text(
+        json.dumps(
+            {
+                "dev": {"features": dev_f, "local_correct": dev_l, "peer_correct": dev_p},
+                "test": {
+                    "features": [[2.0, -2.0], [-2.0, 2.0]],
+                    "local_correct": [False, True],
+                    "peer_correct": [True, False],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_args = parser.parse_args(
+        ["ica", "route-eval", "--input", str(route_file), "--max-ratio", "1.0", "--json"]
+    )
+    assert r_args.func(r_args) == 0
+    ro = json.loads(capsys.readouterr().out)
+    assert ro["routed_accuracy"] == 100.0
