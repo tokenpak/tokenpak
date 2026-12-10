@@ -9,7 +9,7 @@
 
 TokenPak is a local proxy for coding agents that records each request and shows how far the session can go: measured usage, estimated cost, burn and runway.
 
-**Know how far your agent can go.** Today, the open-source core ships the session trip computer (on by default in the Claude Code footer, the Codex pane and `tokenpak status`) and Spend Guard limits. Forecasts are estimates shown as ranges, not guarantees, and appear only for a model and effort combination with enough local history; the rest show `learning`. Calibrated forecasts for more model and effort combinations, and Pro reroute recommendations once calibration evidence exists, are planned.
+**Know how far your agent can go.** Today, TokenPak ships the session trip computer (on by default in the Claude Code footer, the Codex pane and `tokenpak status`) and Spend Guard limits. Forecasts are estimates shown as ranges, not guarantees, and appear only for a model and effort combination with enough local history; the rest show `learning`. Calibrated forecasts for more model and effort combinations are planned.
 
 **Who it's for:** Developers and tech leads running long coding-agent sessions in Claude Code or Codex who want to see what a session has used, what finishing will likely cost, and how far it can go.
 
@@ -130,7 +130,7 @@ index and developer editable-install path.
 
 ---
 
-## What's included (Free)
+## What's included
 
 > **Dispatch (v0.1-alpha preview):** a scoped, resumable, reviewable workflow-control surface. Released packages include the CLI and runtime modules; runtime commands require the optional `[dispatch]` dependencies. Live station execution and delivery receipts are not wired yet. See the [Dispatch guide](docs/guides/dispatch.md).
 
@@ -147,21 +147,14 @@ index and developer editable-install path.
 - **Cost tracking** — per model, per session, per agent; local SQLite, adds no cloud service
 - **TIP Spend Guard** — pre-send circuit breaker; blocks runaway requests before provider call. Yes/No release or `[TIP: allow=once max=$X]` directive. Catches both single-request spikes and the death-by-1000-cuts pattern via session-cumulative tracking. See [docs/spend-guard.md](docs/spend-guard.md).
 - **Vault indexing + semantic search** — index your codebase; search without an LLM call
-- **MultiPak Pro Phase 1 OSS surface** — read-only Vault Pak adapter, companion journal promotion-candidate marking, `tokenpak pak` CLI, `/pak/v1/*` proxy stubs. Full MultiPak (capture pipeline, recall ranking, Handoff Paks, anchor hydration) requires `tokenpak-paid` (Pro). See [docs/multipak.md](docs/multipak.md).
+- **Context Paks (`tokenpak pak`)** — read-only Vault Pak adapter, companion journal promotion-candidate marking, `tokenpak pak` CLI, and `/pak/v1/*` proxy routes. See [docs/multipak.md](docs/multipak.md).
+- **ICA Protocol (`tokenpak ica`)** — hybrid structured context packs, lazy content-addressed context store, calibrated model-tier routing, and multi-arm fidelity gating.
 - **CLI + proxy server** — `tokenpak serve`, `tokenpak cost`, `tokenpak savings`
 - **Value proof** — `tokenpak prove run` benchmarks direct API vs. TokenPak on your own prompt workload and prints a side-by-side cost/token report. See the [value proof guide](docs/guides/value-proof.md).
 - **A/B testing and replay/debug** — compare compression configs, replay past requests
 - **57 built-in compression recipes** — YAML, customizable
 
 Provider cache reuse is distinct from TokenPak context reduction. A provider cache hit does not mean the proxy omitted that context from the request. See [docs/quickstart.md](docs/quickstart.md) and [docs/api-tpk-v1.md](docs/api-tpk-v1.md) to get started.
-
----
-
-## Open source & editions
-
-TokenPak's core is Apache-2.0 open source. TokenPak Pro is the proprietary
-`tokenpak-paid` package, distributed separately with license requirements.
-Hosted services remain deferred.
 
 ---
 
@@ -176,7 +169,7 @@ Hosted services remain deferred.
 
 ## License
 
-The TokenPak open-source core is licensed under the Apache License 2.0 — see [LICENSE](LICENSE). TokenPak Pro is proprietary; hosted services remain deferred.
+TokenPak is licensed under the Apache License 2.0 — see [LICENSE](LICENSE).
 
 ### Trademark
 
