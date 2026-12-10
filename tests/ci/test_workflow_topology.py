@@ -79,6 +79,518 @@ def test_pull_request_range_uses_the_feature_heads_merge_base() -> None:
     assert 'base="$(git merge-base "$base_tip" "$head")"' in commands
 
 
+# Independent contract: preserve the base workflow through upload, adding only
+# PR head metadata. Action names are fixed; secure full-SHA pin updates are allowed.
+WINDOWS_LAUNCHER_CONTRACT = """\
+name: Windows packaged launcher smoke
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-launchers:
+    name: Packaged launchers (Windows, Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.13']
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build wheel from checked-out commit
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $venv = Join-Path $env:RUNNER_TEMP 'launcher build venv'
+          python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = Join-Path $venv 'Scripts/python.exe'
+          & $python --version | Out-File dist/python-version.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip install --report dist/build-install.json build==1.6.0 setuptools==84.2.1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip freeze --all | Out-File dist/build-packages.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:SOURCE_DATE_EPOCH = git log -1 --format=%ct HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m build --wheel --no-isolation
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git rev-parse HEAD | Out-File dist/source-sha.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:PR_HEAD_SHA) {
+            $env:PR_HEAD_SHA | Out-File dist/pr-head-sha.txt
+          }
+      - name: Install wheel into disposable environment
+        id: runtime_setup
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP 'launcher smoke venv'
+          python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = Join-Path $venv 'Scripts/python.exe'
+          $wheels = @(Get-ChildItem dist/*.whl)
+          if ($wheels.Count -ne 1) { throw 'Expected exactly one built wheel' }
+          Get-FileHash -LiteralPath $wheels[0].FullName -Algorithm SHA256 |
+            Format-List | Out-File dist/wheel-sha256.txt
+          & $python -m pip install --report dist/runtime-install.json $wheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip freeze --all | Out-File dist/installed-packages.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise native launchers outside the source checkout
+        run: |
+          $smoke = Join-Path $env:RUNNER_TEMP 'packaged launcher smoke'
+          New-Item -ItemType Directory -Force $smoke | Out-Null
+          Copy-Item tests/test_windows_packaged_launchers.py $smoke
+          $python = Join-Path $env:RUNNER_TEMP 'launcher smoke venv/Scripts/python.exe'
+          $log = Join-Path $env:GITHUB_WORKSPACE 'dist/windows-launcher-smoke.log'
+          Set-Location $smoke
+          & $python -I -X utf8 test_windows_packaged_launchers.py 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install smoke-test dependencies
+        id: smoke_setup
+        if: ${{ !cancelled() && steps.runtime_setup.outcome == 'success' }}
+        run: |
+          $python = Join-Path $env:RUNNER_TEMP 'launcher smoke venv/Scripts/python.exe'
+          & $python -m pip install --report dist/smoke-install.json pytest==8.3.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip freeze --all | Out-File dist/smoke-packages.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify unknown-command help exits nonzero
+        if: ${{ !cancelled() && steps.smoke_setup.outcome == 'success' }}
+        run: |
+          $smoke = Join-Path $env:RUNNER_TEMP 'packaged launcher smoke'
+          $python = Join-Path $env:RUNNER_TEMP 'launcher smoke venv/Scripts/python.exe'
+          Copy-Item tests/cli/test_cli_surface_trust.py $smoke
+          Set-Location $smoke
+          & $python -I -X utf8 -m pytest -q test_cli_surface_trust.py::test_unknown_command_help_flag_exits_nonzero
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Spend Guard reservation-store tests
+        if: ${{ !cancelled() && steps.smoke_setup.outcome == 'success' }}
+        run: |
+          $python = Join-Path $env:RUNNER_TEMP 'launcher smoke venv/Scripts/python.exe'
+          & $python -X utf8 -m pytest -q -rs tests/proxy/spend_guard/test_durable_reservations.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload wheel and native execution evidence
+        if: always()
+        uses: actions/upload-artifact
+        with:
+          name: windows-launchers-py${{ matrix.python-version }}
+          path: dist/
+          if-no-files-found: warn
+          retention-days: 14
+"""
+
+
+def _assert_windows_launcher_contract(actual, expected, key=None) -> None:
+    assert type(actual) is type(expected), f"Windows launcher type changed: {key}"
+    if isinstance(expected, dict):
+        assert actual.keys() == expected.keys(), f"Windows launcher keys changed: {key}"
+        for child, value in expected.items():
+            _assert_windows_launcher_contract(actual[child], value, child)
+    elif isinstance(expected, list):
+        assert len(actual) == len(expected), f"Windows launcher length changed: {key}"
+        for item, value in zip(actual, expected):
+            _assert_windows_launcher_contract(item, value)
+    elif key == "uses":
+        _assert_action({"uses": actual}, expected)
+    else:
+        assert actual == expected, f"Windows launcher value changed: {key}"
+
+
+def test_windows_launcher_artifact_distinguishes_pr_head_from_build_source() -> None:
+    path = WORKFLOWS / "windows-launcher-smoke.yml"
+    workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    expected = yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader)
+    _assert_windows_launcher_contract(workflow, expected)
+
+
+WINDOWS_JOB_PATH = ("jobs", "windows-launchers")
+WINDOWS_STEPS_PATH = (*WINDOWS_JOB_PATH, "steps")
+WINDOWS_BUILD_PATH = (*WINDOWS_STEPS_PATH, 2)
+WINDOWS_UPLOAD_PATH = (*WINDOWS_STEPS_PATH, 8)
+WINDOWS_MASKING_SHELL = "pwsh -command \". '{0}'; exit 0\""
+WINDOWS_REVIEW_MUTATIONS = [
+    pytest.param(
+        (*WINDOWS_BUILD_PATH, "run"), "prepend", "$env:PR_HEAD_SHA = $null\n", id="clear-pr-head"
+    ),
+    pytest.param(
+        (*WINDOWS_BUILD_PATH, "run"),
+        "replace",
+        ("git rev-parse HEAD", "Remove-Item Env:PR_HEAD_SHA\ngit rev-parse HEAD"),
+        id="remove-pr-head-env",
+    ),
+    pytest.param(
+        (*WINDOWS_BUILD_PATH, "run"),
+        "prepend",
+        "$ErrorActionPreference = 'SilentlyContinue'\n",
+        id="silence-write-errors",
+    ),
+    pytest.param(
+        (*WINDOWS_BUILD_PATH, "continue-on-error"), "set", "true", id="build-continue-on-error"
+    ),
+    pytest.param((*WINDOWS_BUILD_PATH, "if"), "set", "false", id="skip-build"),
+    pytest.param(
+        (*WINDOWS_BUILD_PATH, "shell"), "set", WINDOWS_MASKING_SHELL, id="build-masking-shell"
+    ),
+    pytest.param(
+        (*WINDOWS_JOB_PATH, "defaults", "run", "shell"),
+        "set",
+        WINDOWS_MASKING_SHELL,
+        id="job-masking-shell",
+    ),
+    pytest.param(
+        WINDOWS_UPLOAD_PATH,
+        "insert",
+        {"name": "Delete metadata", "run": "Remove-Item dist/pr-head-sha.txt"},
+        id="delete-metadata-before-upload",
+    ),
+    pytest.param(
+        WINDOWS_UPLOAD_PATH,
+        "insert",
+        {"name": "Overwrite metadata", "run": "git rev-parse HEAD | Out-File dist/pr-head-sha.txt"},
+        id="overwrite-metadata-before-upload",
+    ),
+    pytest.param((*WINDOWS_UPLOAD_PATH, "if"), "set", "false", id="skip-upload"),
+    pytest.param(
+        (*WINDOWS_UPLOAD_PATH, "continue-on-error"), "set", "true", id="upload-continue-on-error"
+    ),
+    pytest.param(
+        (*WINDOWS_UPLOAD_PATH, "uses"),
+        "set",
+        "other/upload@" + "a" * 40,
+        id="replace-upload-action",
+    ),
+    pytest.param(
+        (*WINDOWS_UPLOAD_PATH, "with"),
+        "replace-upload-policy",
+        None,
+        id="ignore-missing-artifacts-and-shorten-retention",
+    ),
+    pytest.param(("on", "pull_request"), "delete", None, id="remove-pr-trigger"),
+    pytest.param(
+        (*WINDOWS_JOB_PATH, "if"), "set", "github.event_name != 'pull_request'", id="skip-pr-job"
+    ),
+    pytest.param(
+        (*WINDOWS_JOB_PATH, "continue-on-error"), "set", "true", id="job-continue-on-error"
+    ),
+    pytest.param((*WINDOWS_STEPS_PATH, 0, "with", "ref"), "set", "main", id="checkout-main"),
+]
+
+
+def _mutate_windows_workflow(workflow: dict, path: tuple, operation: str, value) -> None:
+    target = workflow
+    for key in path[:-1]:
+        target = target[key]
+    key = path[-1]
+    if operation == "set":
+        target[key] = value
+    elif operation == "prepend":
+        target[key] = value + target[key]
+    elif operation == "replace":
+        old, new = value
+        assert target[key].count(old) == 1
+        target[key] = target[key].replace(old, new)
+    elif operation == "insert":
+        target.insert(key, value)
+    elif operation == "delete":
+        del target[key]
+    else:
+        assert operation == "replace-upload-policy"
+        target[key]["if-no-files-found"] = "ignore"
+        target[key]["retention-days"] = "1"
+
+
+@pytest.mark.parametrize("path,operation,value", WINDOWS_REVIEW_MUTATIONS)
+def test_windows_launcher_rejects_reviewed_bypasses(
+    path, operation, value, tmp_path, monkeypatch
+) -> None:
+    """Regression: artifact provenance must survive the entire workflow (2026-12-06)."""
+    workflow = yaml.load(
+        (WORKFLOWS / "windows-launcher-smoke.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    _mutate_windows_workflow(workflow, path, operation, value)
+    (tmp_path / "windows-launcher-smoke.yml").write_text(yaml.safe_dump(workflow), encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "WORKFLOWS", tmp_path)
+    with pytest.raises(AssertionError):
+        test_windows_launcher_artifact_distinguishes_pr_head_from_build_source()
+
+
+def _windows_contract_nodes(value, path=()):
+    yield path, value
+    children = (
+        value.items()
+        if isinstance(value, dict)
+        else enumerate(value)
+        if isinstance(value, list)
+        else ()
+    )
+    for key, child in children:
+        yield from _windows_contract_nodes(child, (*path, key))
+
+
+WINDOWS_CONTRACT_NODES = list(
+    _windows_contract_nodes(yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader))
+)
+WINDOWS_NODE_PATHS = [
+    pytest.param(path, id="/".join(map(str, path)) or "workflow")
+    for path, _ in WINDOWS_CONTRACT_NODES
+]
+
+
+@pytest.mark.parametrize("path", WINDOWS_NODE_PATHS)
+@pytest.mark.parametrize(
+    "bad",
+    [None, [], {}, True, False, 0, -1, 0.5, float("nan"), float("inf"), "unknown", object()],
+    ids=[
+        "null",
+        "empty-list",
+        "empty-mapping",
+        "true",
+        "false",
+        "zero",
+        "negative",
+        "fractional",
+        "nan",
+        "infinity",
+        "unknown",
+        "unsupported-object",
+    ],
+)
+def test_windows_launcher_rejects_invalid_field_shapes(path, bad) -> None:
+    expected = yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader)
+    workflow = yaml.load(
+        (WORKFLOWS / "windows-launcher-smoke.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    if path:
+        _mutate_windows_workflow(workflow, path, "set", bad)
+    else:
+        workflow = bad
+    with pytest.raises(AssertionError):
+        _assert_windows_launcher_contract(workflow, expected)
+
+
+@pytest.mark.parametrize("path", [case for case in WINDOWS_NODE_PATHS if case.values[0]])
+def test_windows_launcher_rejects_every_missing_field(path) -> None:
+    expected = yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader)
+    workflow = yaml.load(
+        (WORKFLOWS / "windows-launcher-smoke.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    _mutate_windows_workflow(workflow, path, "delete", None)
+    with pytest.raises(AssertionError):
+        _assert_windows_launcher_contract(workflow, expected)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(path, id="/".join(map(str, path)) or "workflow")
+        for path, value in WINDOWS_CONTRACT_NODES
+        if isinstance(value, dict)
+    ],
+)
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("unexpected", "value"),
+        ("env", {"PYTEST_ADDOPTS": "--no-cov"}),
+        ("defaults", {"run": {"shell": WINDOWS_MASKING_SHELL}}),
+        ("working-directory", "elsewhere"),
+        ("container", "python:3.13"),
+        ("concurrency", "cancelled-group"),
+    ],
+)
+def test_windows_launcher_rejects_execution_context_overrides(path, key, value) -> None:
+    expected = yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader)
+    workflow = yaml.load(
+        (WORKFLOWS / "windows-launcher-smoke.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    _mutate_windows_workflow(workflow, (*path, key), "set", value)
+    with pytest.raises(AssertionError):
+        _assert_windows_launcher_contract(workflow, expected)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(path, id="/".join(map(str, path)))
+        for path, value in WINDOWS_CONTRACT_NODES
+        if isinstance(value, list)
+    ],
+)
+@pytest.mark.parametrize("operation", ["reverse", "duplicate"])
+def test_windows_launcher_rejects_reordered_or_extra_entries(path, operation) -> None:
+    expected = yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader)
+    workflow = yaml.load(
+        (WORKFLOWS / "windows-launcher-smoke.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    target = workflow
+    for key in path:
+        target = target[key]
+    if operation == "reverse":
+        # A singleton cannot change order; use an unexpected value instead.
+        target[:] = target[::-1] if len(target) > 1 else ["unexpected"]
+    else:
+        target.append(target[0])
+    with pytest.raises(AssertionError):
+        _assert_windows_launcher_contract(workflow, expected)
+
+
+@pytest.mark.parametrize("index", [0, 1, 8], ids=["checkout", "setup-python", "upload"])
+@pytest.mark.parametrize("ref", ["v1", "a" * 39, "a" * 41, "g" * 40, "a" * 40 + "\n"])
+def test_windows_launcher_rejects_non_full_action_pins(index, ref) -> None:
+    expected = yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader)
+    workflow = yaml.load(
+        (WORKFLOWS / "windows-launcher-smoke.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    step = workflow["jobs"]["windows-launchers"]["steps"][index]
+    step["uses"] = step["uses"].split("@")[0] + "@" + ref
+    with pytest.raises(AssertionError):
+        _assert_windows_launcher_contract(workflow, expected)
+
+
+@pytest.mark.parametrize("index", [0, 1, 8], ids=["checkout", "setup-python", "upload"])
+def test_windows_launcher_allows_secure_action_pin_updates(index) -> None:
+    expected = yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader)
+    workflow = yaml.load(
+        (WORKFLOWS / "windows-launcher-smoke.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    step = workflow["jobs"]["windows-launchers"]["steps"][index]
+    step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
+    _assert_windows_launcher_contract(workflow, expected)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(path, id="/".join(map(str, path)))
+        for path, _ in WINDOWS_CONTRACT_NODES
+        if path and path[-1] == "run" and isinstance(_, str)
+    ],
+)
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        " || true",
+        "; exit 0",
+        " -k nothing",
+        " -m nonexistent",
+        " --deselect tests/cli",
+        " --ignore tests/cli",
+        " --no-cov",
+        " --unexpected",
+        "\nexit 0\n",
+    ],
+)
+def test_windows_launcher_rejects_command_changes(path, suffix) -> None:
+    expected = yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader)
+    workflow = yaml.load(
+        (WORKFLOWS / "windows-launcher-smoke.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    target = workflow
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] += suffix
+    with pytest.raises(AssertionError):
+        _assert_windows_launcher_contract(workflow, expected)
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"uses": "other/action@" + "a" * 40},
+        {"name": "Override environment", "run": "'PR_HEAD_SHA=' >> $env:GITHUB_ENV"},
+        {"name": "Override path", "run": "'elsewhere' >> $env:GITHUB_PATH"},
+        {
+            "name": "Override test selection",
+            "run": "'PYTEST_ADDOPTS=-k nothing' >> $env:GITHUB_ENV",
+        },
+        {"name": "Override coverage", "run": "'[run]`nomit = *' | Out-File .coveragerc"},
+        {
+            "name": "Override tests",
+            "run": "'collect_ignore = [\"test_windows_packaged_launchers.py\"]' | Out-File tests/conftest.py",
+        },
+    ],
+)
+def test_windows_launcher_rejects_earlier_setup_steps(step) -> None:
+    expected = yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader)
+    workflow = yaml.load(
+        (WORKFLOWS / "windows-launcher-smoke.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    workflow["jobs"]["windows-launchers"]["steps"].insert(2, step)
+    with pytest.raises(AssertionError):
+        _assert_windows_launcher_contract(workflow, expected)
+
+
+@pytest.mark.parametrize(
+    "path,line",
+    [
+        pytest.param(path, line, id="/".join(map(str, path)) + f"/line-{line + 1}")
+        for path, value in WINDOWS_CONTRACT_NODES
+        if path and path[-1] == "run" and isinstance(value, str)
+        for line in range(len(value.splitlines()))
+    ],
+)
+def test_windows_launcher_rejects_omitted_command_lines(path, line) -> None:
+    expected = yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader)
+    workflow = yaml.load(
+        (WORKFLOWS / "windows-launcher-smoke.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    target = workflow
+    for key in path[:-1]:
+        target = target[key]
+    lines = target[path[-1]].splitlines(keepends=True)
+    del lines[line]
+    target[path[-1]] = "".join(lines)
+    with pytest.raises(AssertionError):
+        _assert_windows_launcher_contract(workflow, expected)
+
+
+def test_windows_launcher_rejects_mapping_subclasses() -> None:
+    class UnsupportedMapping(dict):
+        pass
+
+    expected = yaml.load(WINDOWS_LAUNCHER_CONTRACT, Loader=yaml.BaseLoader)
+    workflow = yaml.load(
+        (WORKFLOWS / "windows-launcher-smoke.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    with pytest.raises(AssertionError, match="type changed"):
+        _assert_windows_launcher_contract(UnsupportedMapping(workflow), expected)
+
+
 def test_trust_baseline_is_always_on_and_runs_canonical_baselines() -> None:
     job = _workflow()["jobs"]["trust_baseline"]
     commands = _commands(job)
