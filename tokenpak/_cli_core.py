@@ -4517,6 +4517,7 @@ def build_parser() -> argparse.ArgumentParser:
     _build_codex_parser(sub)
     _build_creds_parser(sub)
     _build_pak_parser(sub)
+    _build_ica_parser(sub)
     _build_tip_parser(sub)
     _build_features_parser(sub)
     _build_pakplan_parser(sub)
@@ -8632,6 +8633,13 @@ def _build_pak_parser(sub: Subparsers) -> None:
     from tokenpak.cli.commands.pak import build_pak_parser
 
     build_pak_parser(sub)
+
+
+def _build_ica_parser(sub: Subparsers) -> None:
+    """Register the ``tokenpak ica`` subcommand (CTP, lazy ctx, router, fidelity gate)."""
+    from tokenpak.cli.commands.ica import build_ica_parser
+
+    build_ica_parser(sub)
 
 
 def _build_tip_parser(sub: Subparsers) -> None:

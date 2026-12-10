@@ -830,6 +830,20 @@
       "usage": "/tokenpak uninstall [--soft|--hard]",
       "detail": "Un-route clients (--soft) or purge state and remove the package (--hard).",
       "related": []
+    },
+    {
+      "command": "ica",
+      "tier": "oss",
+      "category": "Optimization",
+      "description": "Compact agent handoff protocol (CTP), lazy ctx store, calibrated router, and fidelity gates",
+      "aliases": [],
+      "usage": "/tokenpak ica {status,packcheck,ctx,eval,route-eval}",
+      "detail": "Validate CTP codebooks and schemas, manage content-addressed lazy context chunks, evaluate multi-arm fidelity and cost gates, and run calibrated deferral routing.",
+      "related": [
+        "pak",
+        "route",
+        "compress"
+      ]
     }
   ]
 }

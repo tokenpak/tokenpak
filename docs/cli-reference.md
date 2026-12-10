@@ -518,6 +518,29 @@ Inspect, validate, and migrate the TokenPak home directory. All paths resolve th
   - `--dry-run` — Print the plan without writing (this is the default)
   - `--json` — Machine-readable output
 
+### `tokenpak ica`
+
+TokenPak ICA toolkit: validate CTP codebooks/schemas, manage content-addressed lazy context chunks, evaluate multi-arm compression fidelity gates, and test calibrated signed-effect model-tier routing.
+
+**Subcommands:**
+
+- `status`
+  - `--json` — Emit JSON output
+- `packcheck`
+  - `--json` — Emit JSON output
+- `ctx`
+- `eval`
+  - `--input` — JSON file with reference, repeat, and candidates arms
+  - `--draws` — Bootstrap draws (default 2000) (default: 2000)
+  - `--seed` — Bootstrap RNG seed (default: 57001)
+  - `--delta` — Non-inferiority margin in percentage points (default: 10.0)
+  - `--max-cost-ratio` — Optional G-b max candidate/reference token ratio
+  - `--json` — Emit JSON output
+- `route-eval`
+  - `--input` — JSON file with dev/test features and local/peer correctness
+  - `--max-ratio` — Causal per-session escalation cap (default: 0.25)
+  - `--json` — Emit JSON output
+
 ### `tokenpak init`
 
 Guided first-run setup wizard: API key, port, vault path.

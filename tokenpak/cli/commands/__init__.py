@@ -27,6 +27,7 @@ __all__ = [
     "fingerprint",
     "handoff",
     "help",
+    "ica",
     "index",
     "install",
     "metrics",
