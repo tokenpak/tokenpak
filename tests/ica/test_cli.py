@@ -130,3 +130,41 @@ def test_cli_ica_eval_and_route_eval(tmp_path: Path, capsys) -> None:
     assert r_args.func(r_args) == 0
     ro = json.loads(capsys.readouterr().out)
     assert ro["routed_accuracy"] == 100.0
+
+
+def test_cli_ica_hook(tmp_path: Path, capsys) -> None:
+    parser = build_parser()
+    store_db = tmp_path / "hook_ctx.db"
+    prompt_file = tmp_path / "handoff.json"
+    prompt_file.write_text(
+        json.dumps(
+            {
+                "static_prefix": "You are a coding assistant.",
+                "task": "Fix the failing unit test.",
+                "chunks": [
+                    {"kind": "diff", "text": "x" * 2000},
+                    {"kind": "logs", "text": "y" * 2000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    h_args = parser.parse_args(
+        [
+            "ica",
+            "hook",
+            "--store",
+            str(store_db),
+            "--recipient",
+            "agent-1",
+            "--prompt-json",
+            str(prompt_file),
+            "--json",
+        ]
+    )
+    assert h_args.func(h_args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["chunks_stored"] == 2
+    assert out["bytes_saved"] > 3000
+    assert "You are a coding assistant." in out["prompt"]
+    assert "ctx://" in out["prompt"]

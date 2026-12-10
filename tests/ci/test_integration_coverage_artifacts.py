@@ -140,6 +140,7 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
 @pytest.mark.parametrize(("suite", "_label", "directory"), SUITES)
 @pytest.mark.parametrize("should_fail", [False, True], ids=["passing", "failing"])
 def test_matrix_pytest_exit_status_and_xml(tmp_path, suite, _label, directory, should_fail):
+    pytest.importorskip("pytest_cov")
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     step = workflow["jobs"][suite]["steps"][3]
     command = shlex.split(step["run"].replace("\\\n", ""))

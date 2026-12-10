@@ -835,14 +835,28 @@
       "command": "ica",
       "tier": "oss",
       "category": "Optimization",
-      "description": "Compact agent handoff protocol (CTP), lazy ctx store, calibrated router, and fidelity gates",
+      "description": "Compact agent handoff protocol (CTP), lazy ctx store, calibrated router, fidelity gates, and cache-stable hook",
       "aliases": [],
-      "usage": "/tokenpak ica {status,packcheck,ctx,eval,route-eval}",
-      "detail": "Validate CTP codebooks and schemas, manage content-addressed lazy context chunks, evaluate multi-arm fidelity and cost gates, and run calibrated deferral routing.",
+      "usage": "/tokenpak ica {status,packcheck,ctx,eval,route-eval,hook}",
+      "detail": "Validate CTP codebooks and schemas, manage content-addressed lazy context chunks, evaluate multi-arm fidelity and cost gates, run calibrated deferral routing, and emit cache-stable hook prompts.",
       "related": [
         "pak",
         "route",
         "compress"
+      ]
+    },
+    {
+      "command": "cache-audit",
+      "tier": "oss",
+      "category": "Analytics",
+      "description": "Prompt-cache forensics: hit rate, net cache savings, and invalidation root causes",
+      "aliases": [],
+      "usage": "/tokenpak cache-audit [--hours N | --all] [--model M] [--session S] [--json]",
+      "detail": "Inspect monitor.db read-only to report prompt-cache hit rates, net provider cache savings, per-model median TTFB and cache-read share, and top cache-invalidation causes.",
+      "related": [
+        "status",
+        "savings",
+        "cost"
       ]
     }
   ]

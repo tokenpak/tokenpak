@@ -19,6 +19,7 @@ __all__ = [
     "exec",
     "savings",
     "budget",
+    "cache_audit",
     "dashboard",
     "debug",
     "diff",

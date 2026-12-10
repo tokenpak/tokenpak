@@ -1,46 +1,48 @@
-# TokenPak — Local LLM proxy — guided setup
+# TokenPak — X-Ray Vision & Circuit Breakers for Coding Agents
 
 [![PyPI version](https://img.shields.io/pypi/v/tokenpak.svg)](https://pypi.org/project/tokenpak/)
 [![Python 3.10+](https://img.shields.io/pypi/pyversions/tokenpak.svg)](https://pypi.org/project/tokenpak/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
-<!-- CI badge: pending repo transfer to tokenpak/tokenpak — add after transfer is confirmed -->
 
 > **The open logistics layer for AI context.**
 
-TokenPak is a local proxy for coding agents that records each request and shows how far the session can go: measured usage, estimated cost, burn and runway.
+TokenPak is a local proxy for Claude Code, Codex, and SDK-driven coding agents. It gives you real-time visibility and pre-send control over every request:
 
-**Know how far your agent can go.** Today, TokenPak ships the session trip computer (on by default in the Claude Code footer, the Codex pane and `tokenpak status`) and Spend Guard limits. Forecasts are estimates shown as ranges, not guarantees, and appear only for a model and effort combination with enough local history; the rest show `learning`. Calibrated forecasts for more model and effort combinations are planned.
+- **Prompt-cache forensics (`tokenpak cache-audit`)** — see your prompt-cache hit rate, net provider cache savings, median TTFB, and the exact event (`tools_changed`, `mcp_server_added`, `system_changed`, `cache_control_position_changed`) that just busted your cached prefix.
+- **Calibrated spend & time forecasting** — per-request p50/p90 output token, USD cost, TTFB, and duration estimates blended from your own session + model history (`/v1/messages/forecast`), plus walk-forward split-conformal session runway in the Claude Code footer, Codex pane, and `tokenpak status`.
+- **Pre-send Spend Guard** — stops runaway spikes and cumulative session drain *before* the upstream provider call, with inline `[TIP: allow=once max=$X]` release so you keep your session alive.
+- **Cache-safe ICA context packs (`tokenpak ica`)** — structured hybrid packs, lazy content-addressed `ctx://` resolution (`tokenpak ica hook`), calibrated deferral routing, and multi-arm fidelity gating.
 
-**Who it's for:** Developers and tech leads running long coding-agent sessions in Claude Code or Codex who want to see what a session has used, what finishing will likely cost, and how far it can go.
-
-The default proxy preserves conversation turns; a forwarded request can correctly report zero tokens saved. Explicit compression operations can reduce eligible content. Provider-bound requests still go to your chosen provider, with no TokenPak cloud relay.
+**Know how far your agent can go.** Forecasts are empirical ranges derived from your own recorded history, not guarantees; cells without enough local history honestly show `learning`. Provider-bound requests go straight to your chosen provider with no TokenPak cloud relay, and default passthrough preserves conversation turns byte-for-byte.
 
 ---
 
-## First measured request receipt in three commands
+## First measured receipt & cache audit in three commands
 
 Prerequisites: Python 3.10+ and an already authenticated supported client. The
-reference path below uses Codex and reuses its existing OAuth login and normal
-default model. An API key or explicit model override is optional, not required.
-Run it from a real project; provider usage may count against your subscription
-or incur provider charges.
+reference path below uses Codex (or `tokenpak claude` for Claude Code) and
+reuses your existing OAuth login and normal default model. An API key or
+explicit model override is optional. Run it from a real project; provider usage
+may count against your subscription or incur provider charges.
 
 ```bash
-python -m pip install tokenpak
-tokenpak serve --profile aggressive --stats-footer  # terminal 1; leave running
-tokenpak codex  # terminal 2; use your existing login and selected/default model
+uv tool install tokenpak                         # or: python -m pip install tokenpak
+tokenpak serve --profile balanced --stats-footer # terminal 1; leave running
+tokenpak codex                                   # terminal 2 (or: tokenpak claude)
 ```
 
-In Codex, make a normal context-bearing request. The proxy prints a measured
-receipt in terminal 1. In this unmodified reference setup, the built-in Pak
-builder leaves every system, user, and assistant conversation turn intact, so
-the receipt truthfully reports `0 tokens saved`. This verifies routing and
-accounting without claiming savings that did not occur. The session-only
-`--stats-footer` receipt line is off by default and does not alter the
-provider response.
+After a few turns, inspect your prompt-cache health and what busted your cache:
 
-See the [first receipt guide](docs/first-receipt.md) for prerequisites,
-the expected zero-savings output, the five-minute reference target, and the
+```bash
+tokenpak cache-audit --hours 24
+```
+
+In this unmodified passthrough setup, conversation turns stay intact (so
+explicit compression truthfully reports `0 tokens saved` until you opt in),
+while you immediately get live request receipts, prompt-cache hit/invalidation
+forensics, calibrated turn/cost/time forecasts, and pre-send Spend Guard.
+
+See the [first receipt guide](docs/first-receipt.md) for prerequisites and
 separate explicit compression surfaces.
 
 ## Offline fixture demo
@@ -134,7 +136,8 @@ index and developer editable-install path.
 
 > **Dispatch (v0.1-alpha preview):** a scoped, resumable, reviewable workflow-control surface. Released packages include the CLI and runtime modules; runtime commands require the optional `[dispatch]` dependencies. Live station execution and delivery receipts are not wired yet. See the [Dispatch guide](docs/guides/dispatch.md).
 
-- **Session trip computer** — measured usage, estimated cost, burn and runway for each session, on by default in the Claude Code footer and the Codex pane. Forecasts are estimates shown as ranges, not guarantees, and appear only for a model and effort combination with enough local history; the rest show `learning`.
+- **Prompt-cache forensics (`tokenpak cache-audit`)** — inspect hit rate, net provider cache savings, median cache-read share, median TTFB, and top cache-invalidation causes (`tools_changed`, `mcp_server_added`, `system_changed`, `cache_control_position_changed`).
+- **Session trip computer & calibrated forecasting** — measured usage, empirical per-request cost/output/TTFB/duration bands (`/v1/messages/forecast`), and walk-forward split-conformal session burn and runway, on by default in the Claude Code footer and Codex pane. Forecasts are estimates shown as ranges, not guarantees, and appear only when local history clears the calibration floor; the rest show `learning`.
 - **Context tools and truthful receipts** — explicit compression operations can
   reduce eligible content. The built-in Pak builder preserves role-bearing
   conversation turns; byte-preserved routes report zero product-attributed

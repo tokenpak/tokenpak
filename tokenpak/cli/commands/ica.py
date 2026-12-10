@@ -91,6 +91,22 @@ def build_ica_parser(sub: Any) -> None:
     p_route.add_argument("--json", action="store_true", help="Emit JSON output")
     p_route.set_defaults(func=cmd_ica_route_eval)
 
+    p_hook = icasub.add_parser(
+        "hook",
+        help="Store dynamic chunks in lazy ctx store and emit a cache-stable prompt with Tier-0 manifest",
+    )
+    p_hook.add_argument("--store", required=True, help="SQLite ContextStore DB path")
+    p_hook.add_argument("--recipient", required=True, help="Recipient agent/session ID for ACL")
+    p_hook.add_argument(
+        "--prompt-json",
+        required=True,
+        help="JSON file (or '-' for stdin) with static_prefix, task, and chunks[]",
+    )
+    p_hook.add_argument("--writer", default="hook", help="Writer ID recorded in ctx store")
+    p_hook.add_argument("--ttl", type=float, default=3600.0, help="Chunk TTL in seconds")
+    p_hook.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_hook.set_defaults(func=cmd_ica_hook)
+
     p_ica.set_defaults(func=lambda args: cmd_ica_status(args))
 
 
@@ -305,4 +321,67 @@ def cmd_ica_route_eval(args: Any) -> int:
         print(
             f"ICA Router Eval: local={out['local_accuracy']}% -> routed={out['routed_accuracy']}% (net {out['net_gain_pp']:+.2f} pp, {out['escalations']}/{out['test_items']} calls)"
         )
+    return 0
+
+
+def cmd_ica_hook(args: Any) -> int:
+    import sys
+
+    from tokenpak.ica import ContextStore, build_cache_stable_prompt
+
+    raw_text = (
+        sys.stdin.read()
+        if str(args.prompt_json) == "-"
+        else Path(args.prompt_json).read_text(encoding="utf-8")
+    )
+    payload = json.loads(raw_text)
+    static_prefix = str(payload.get("static_prefix", ""))
+    task = str(payload.get("task", ""))
+    chunks = payload.get("chunks", [])
+    if not isinstance(chunks, list):
+        raise ValueError("chunks must be a list of {kind, text} objects")
+
+    store = ContextStore(args.store)
+    manifest: List[Any] = []
+    raw_chunk_bytes = 0
+    for idx, ch in enumerate(chunks):
+        if not isinstance(ch, dict):
+            continue
+        kind = str(ch.get("kind", f"chunk-{idx}"))
+        text = str(ch.get("text", ""))
+        data = text.encode("utf-8")
+        raw_chunk_bytes += len(data)
+        entry = store.put(
+            data,
+            kind=kind,
+            writer=str(args.writer),
+            recipients=[str(args.recipient)],
+            ttl_s=float(args.ttl),
+        )
+        manifest.append(entry)
+
+    manifest_entries = [{**e.to_dict(), "uri": f"ctx://{e.sha256}"} for e in manifest]
+    dynamic_blocks: List[Dict[str, str]] = [
+        {"label": "ctx_manifest", "content": json.dumps(manifest_entries, sort_keys=True)},
+    ]
+    if task:
+        dynamic_blocks.append({"label": "task", "content": task})
+    built = build_cache_stable_prompt(static_prefix, dynamic_blocks)
+    prompt = str(built["prompt"])
+    inline_bytes = len(static_prefix.encode("utf-8")) + raw_chunk_bytes + len(task.encode("utf-8"))
+    prompt_bytes = int(built["total_bytes"])
+    out = {
+        "chunks_stored": len(manifest),
+        "inline_bytes": inline_bytes,
+        "prompt_bytes": prompt_bytes,
+        "bytes_saved": max(0, inline_bytes - prompt_bytes),
+        "cacheable_share": built["cacheable_share"],
+        "prefix_sha256": built["prefix_sha256"],
+        "manifest": [e.to_dict() for e in manifest],
+        "prompt": prompt,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(out, indent=2))
+    else:
+        print(prompt)
     return 0
