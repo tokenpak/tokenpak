@@ -136,6 +136,38 @@ def _shrink(
     return model_val
 
 
+def _row_ok(row: sqlite3.Row, has_status: bool) -> bool:
+    if not has_status:
+        return True
+    sc = row["status_code"]
+    return isinstance(sc, int) and 200 <= sc <= 299
+
+
+def _fetch_recent_rows(
+    conn: sqlite3.Connection,
+    cols: set[str],
+    *,
+    session_id: str = "",
+    model: str = "",
+    limit: int = 200,
+) -> list[sqlite3.Row]:
+    """Fetch recent completed rows using purely static SQL statements."""
+    has_status = "status_code" in cols
+    if session_id and "session_id" in cols:
+        rows = conn.execute(
+            "SELECT * FROM requests WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+        return [r for r in rows if _row_ok(r, has_status)]
+    if model and "model" in cols:
+        rows = conn.execute(
+            "SELECT * FROM requests WHERE model = ? ORDER BY id DESC LIMIT ?",
+            (model, limit),
+        ).fetchall()
+        return [r for r in rows if _row_ok(r, has_status)]
+    return []
+
+
 def estimate_cache_hit_likelihood(
     model: str,
     db_path: Union[str, object],
@@ -154,45 +186,36 @@ def estimate_cache_hit_likelihood(
     if opened is None:
         return 0.0
     conn, cols = opened
+    conn.row_factory = sqlite3.Row
     try:
         if "cache_read_tokens" not in cols:
             return 0.0
-        status_filter = "AND status_code BETWEEN 200 AND 299" if "status_code" in cols else ""
         if session_id and "session_id" in cols:
-            cur = conn.execute(
-                f"SELECT cache_read_tokens FROM requests "
-                f"WHERE session_id = ? {status_filter} ORDER BY id DESC LIMIT 20",
-                (session_id,),
-            )
-            rows = cur.fetchall()
-            if len(rows) >= 3:
-                hits = sum(1 for r in rows if (r[0] or 0) > 0)
-                return round(hits / len(rows), 4)
+            srows = _fetch_recent_rows(conn, cols, session_id=session_id, limit=20)
+            if len(srows) >= 3:
+                hits = sum(1 for r in srows if (r["cache_read_tokens"] or 0) > 0)
+                return round(hits / len(srows), 4)
 
         if "model" not in cols:
             return 0.0
         if "timestamp" in cols:
-            row = conn.execute(
-                f"""SELECT
-                       COUNT(*) AS total,
-                       SUM(CASE WHEN cache_read_tokens > 0 THEN 1 ELSE 0 END) AS hits
-                   FROM requests
-                   WHERE model = ? {status_filter}
-                     AND REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= datetime('now', ?)""",
+            has_status = "status_code" in cols
+            wrows = conn.execute(
+                """SELECT * FROM requests
+                   WHERE model = ?
+                     AND REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= datetime('now', ?)
+                   ORDER BY id DESC LIMIT 200""",
                 (model, f"-{window_hours} hours"),
-            ).fetchone()
-            if row and row[0] and row[0] > 0:
-                hits = row[1] or 0
-                return float(round(hits / row[0], 4))
+            ).fetchall()
+            wrows = [r for r in wrows if _row_ok(r, has_status)]
+            if wrows:
+                hits = sum(1 for r in wrows if (r["cache_read_tokens"] or 0) > 0)
+                return float(round(hits / len(wrows), 4))
 
-        rows = conn.execute(
-            f"SELECT cache_read_tokens FROM requests "
-            f"WHERE model = ? {status_filter} ORDER BY id DESC LIMIT 200",
-            (model,),
-        ).fetchall()
-        if rows:
-            hits = sum(1 for r in rows if (r[0] or 0) > 0)
-            return float(round(hits / len(rows), 4))
+        mrows = _fetch_recent_rows(conn, cols, model=model, limit=200)
+        if mrows:
+            hits = sum(1 for r in mrows if (r["cache_read_tokens"] or 0) > 0)
+            return float(round(hits / len(mrows), 4))
     except Exception:
         pass
     finally:
@@ -214,32 +237,33 @@ def estimate_cache_read_share(
     if opened is None:
         return 1.0
     conn, cols = opened
+    conn.row_factory = sqlite3.Row
     try:
         if "cache_read_tokens" not in cols or "input_tokens" not in cols:
             return 1.0
         has_cc = "cache_creation_tokens" in cols
-        cc_expr = "COALESCE(cache_creation_tokens, 0)" if has_cc else "0"
-        status_filter = "AND status_code BETWEEN 200 AND 299" if "status_code" in cols else ""
 
-        def _shares(where: str, params: tuple[Any, ...], limit: int) -> list[float]:
-            q = (
-                f"SELECT COALESCE(input_tokens, 0), COALESCE(cache_read_tokens, 0), {cc_expr} "
-                f"FROM requests WHERE {where} {status_filter} AND cache_read_tokens > 0 "
-                f"ORDER BY id DESC LIMIT ?"
-            )
+        def _extract_shares(rows: list[sqlite3.Row]) -> list[float]:
             out: list[float] = []
-            for inp, cr, cc in conn.execute(q, (*params, limit)).fetchall():
-                denom = int(inp or 0) + int(cr or 0) + int(cc or 0)
+            for r in rows:
+                cr = int(r["cache_read_tokens"] or 0)
+                if cr <= 0:
+                    continue
+                inp = int(r["input_tokens"] or 0)
+                cc = int(r["cache_creation_tokens"] or 0) if has_cc else 0
+                denom = inp + cr + cc
                 if denom > 0:
                     out.append(min(1.0, max(0.0, float(cr) / denom)))
             return sorted(out)
 
         sess_shares = (
-            _shares("session_id = ?", (session_id,), 20)
-            if session_id and "session_id" in cols
+            _extract_shares(_fetch_recent_rows(conn, cols, session_id=session_id, limit=25))
+            if session_id
             else []
         )
-        model_shares = _shares("model = ?", (model,), 200) if model and "model" in cols else []
+        model_shares = (
+            _extract_shares(_fetch_recent_rows(conn, cols, model=model, limit=200)) if model else []
+        )
 
         s_med = _quantile(sess_shares, 0.5) if len(sess_shares) >= 2 else None
         m_med = _quantile(model_shares, 0.5) if model_shares else None
@@ -270,31 +294,25 @@ def estimate_output_tokens(
     if opened is None:
         return default_p50, default_p90, 0, "default"
     conn, cols = opened
+    conn.row_factory = sqlite3.Row
     try:
         if "output_tokens" not in cols:
             return default_p50, default_p90, 0, "default"
-        status_filter = "AND status_code BETWEEN 200 AND 299" if "status_code" in cols else ""
 
-        sess_vals: list[float] = []
-        if session_id and "session_id" in cols:
-            sess_vals = sorted(
-                float(r[0])
-                for r in conn.execute(
-                    f"SELECT output_tokens FROM requests WHERE session_id = ? {status_filter} "
-                    f"AND output_tokens IS NOT NULL AND output_tokens > 0 ORDER BY id DESC LIMIT 25",
-                    (session_id,),
-                ).fetchall()
-            )
-        model_vals: list[float] = []
-        if model and "model" in cols:
-            model_vals = sorted(
-                float(r[0])
-                for r in conn.execute(
-                    f"SELECT output_tokens FROM requests WHERE model = ? {status_filter} "
-                    f"AND output_tokens IS NOT NULL AND output_tokens > 0 ORDER BY id DESC LIMIT 200",
-                    (model,),
-                ).fetchall()
-            )
+        sess_rows = (
+            _fetch_recent_rows(conn, cols, session_id=session_id, limit=25) if session_id else []
+        )
+        model_rows = _fetch_recent_rows(conn, cols, model=model, limit=200) if model else []
+        sess_vals = sorted(
+            float(r["output_tokens"])
+            for r in sess_rows
+            if r["output_tokens"] is not None and float(r["output_tokens"]) > 0
+        )
+        model_vals = sorted(
+            float(r["output_tokens"])
+            for r in model_rows
+            if r["output_tokens"] is not None and float(r["output_tokens"]) > 0
+        )
 
         if not sess_vals and not model_vals:
             return default_p50, default_p90, 0, "default"
@@ -379,42 +397,32 @@ def estimate_request_timing(
         }
 
     conn, cols = opened
+    conn.row_factory = sqlite3.Row
     try:
-        status_filter = "AND status_code BETWEEN 200 AND 299" if "status_code" in cols else ""
         has_ttfb = "ttfb_ms" in cols
         has_dur = "stream_duration_ms" in cols
         has_lat = "latency_ms" in cols
         has_out = "output_tokens" in cols
 
-        def _fetch_timing(where: str, params: tuple[Any, ...], limit: int) -> list[tuple[Any, ...]]:
-            ttfb_col = "ttfb_ms" if has_ttfb else "NULL"
-            dur_col = "stream_duration_ms" if has_dur else "NULL"
-            lat_col = "latency_ms" if has_lat else "NULL"
-            out_col = "output_tokens" if has_out else "NULL"
-            q = (
-                f"SELECT {ttfb_col}, {dur_col}, {lat_col}, {out_col} FROM requests "
-                f"WHERE {where} {status_filter} ORDER BY id DESC LIMIT ?"
-            )
-            return conn.execute(q, (*params, limit)).fetchall()
-
         sess_rows = (
-            _fetch_timing("session_id = ?", (session_id,), 25)
-            if session_id and "session_id" in cols
-            else []
+            _fetch_recent_rows(conn, cols, session_id=session_id, limit=25) if session_id else []
         )
-        model_rows = _fetch_timing("model = ?", (model,), 200) if model and "model" in cols else []
+        model_rows = _fetch_recent_rows(conn, cols, model=model, limit=200) if model else []
 
-        def _extract(rows: list[tuple[Any, ...]], idx: int) -> list[float]:
-            return sorted(float(r[idx]) for r in rows if r[idx] is not None and float(r[idx]) > 0)
+        def _extract_col(rows: list[sqlite3.Row], name: str, present: bool) -> list[float]:
+            if not present:
+                return []
+            return sorted(
+                float(r[name]) for r in rows if r[name] is not None and float(r[name]) > 0
+            )
 
-        s_ttfb = _extract(sess_rows, 0)
-        m_ttfb = _extract(model_rows, 0)
-        s_dur = _extract(sess_rows, 1)
-        m_dur = _extract(model_rows, 1)
-        s_lat = _extract(sess_rows, 2)
-        m_lat = _extract(model_rows, 2)
+        s_ttfb = _extract_col(sess_rows, "ttfb_ms", has_ttfb)
+        m_ttfb = _extract_col(model_rows, "ttfb_ms", has_ttfb)
+        s_dur = _extract_col(sess_rows, "stream_duration_ms", has_dur)
+        m_dur = _extract_col(model_rows, "stream_duration_ms", has_dur)
+        s_lat = _extract_col(sess_rows, "latency_ms", has_lat)
+        m_lat = _extract_col(model_rows, "latency_ms", has_lat)
 
-        # Prefer genuine ttfb_ms quantiles; fall back to latency_ms median only when ttfb_ms is absent.
         if s_ttfb or m_ttfb:
             ttfb_50_f = _shrink(
                 _quantile(s_ttfb, 0.5) if len(s_ttfb) >= 2 else None,
@@ -464,11 +472,15 @@ def estimate_request_timing(
         ttfb_50 = max(50, int(round(ttfb_50_f or fallback_ttfb)))
         ttfb_90 = max(ttfb_50, int(round(ttfb_90_f or (ttfb_50 * 1.5))))
 
-        # Streaming duration: blend observed stream_duration_ms with per-token ms/tok rate when available
         ms_per_tok_samples = sorted(
-            float(r[1]) / float(r[3])
+            float(r["stream_duration_ms"]) / float(r["output_tokens"])
             for r in (sess_rows + model_rows)
-            if r[1] is not None and r[3] is not None and float(r[1]) > 0 and float(r[3]) >= 10
+            if has_dur
+            and has_out
+            and r["stream_duration_ms"] is not None
+            and r["output_tokens"] is not None
+            and float(r["stream_duration_ms"]) > 0
+            and float(r["output_tokens"]) >= 10
         )
         if s_dur or m_dur:
             dur_50_obs = _shrink(
