@@ -12,7 +12,6 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   integration:
@@ -47,15 +46,6 @@ jobs:
           # No real API keys — tests use mocks only
           TOKENPAK_TEST_MODE: "1"
 
-      - name: Upload integration coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        if: matrix.python-version == '3.12'
-        with:
-          files: coverage-integration.xml
-          flags: integration
-          fail_ci_if_error: false
-          use_oidc: true
-
   chaos:
     name: Chaos Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
@@ -84,15 +74,6 @@ jobs:
             --cov-report=term-missing
         env:
           TOKENPAK_TEST_MODE: "1"
-
-      - name: Upload chaos coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        if: matrix.python-version == '3.12'
-        with:
-          files: coverage-chaos.xml
-          flags: chaos
-          fail_ci_if_error: false
-          use_oidc: true
 
   breaking-change-detection:
     name: Breaking Change Detection
@@ -165,14 +146,6 @@ jobs:
             --cov-report=term-missing \
             --cov-precision=12 \
             --cov-fail-under=56
-
-      - name: Upload combined coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          files: coverage-combined.xml
-          flags: combined
-          fail_ci_if_error: false
-          use_oidc: true
 
       - name: Preserve failed combined coverage report
         if: ${{ failure() && !cancelled() && steps.combined-coverage.outcome == 'failure' && hashFiles('coverage-combined.xml') != '' }}
