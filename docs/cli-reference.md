@@ -453,6 +453,19 @@ Start proxy server
 - `KEY` — Your license key (default: )
 - `--email` — Optional email for the license (default: )
 
+### `tokenpak cache-audit`
+
+CLI handler for ``tokenpak cache-audit``.
+
+**Flags:**
+
+- `--hours` — Lookback window in hours (default: 24) (default: 24)
+- `--all` — Inspect full monitor.db history
+- `--model` — Filter by exact model ID (default: )
+- `--session` — Filter by session ID (default: )
+- `--db` — Explicit monitor.db path
+- `--json` — Emit JSON output
+
 ### `tokenpak compress`
 
 Compress a piece of text, JSON, or code using TokenPak's compression.
@@ -539,6 +552,13 @@ TokenPak ICA toolkit: validate CTP codebooks/schemas, manage content-addressed l
 - `route-eval`
   - `--input` — JSON file with dev/test features and local/peer correctness
   - `--max-ratio` — Causal per-session escalation cap (default: 0.25)
+  - `--json` — Emit JSON output
+- `hook`
+  - `--store` — SQLite ContextStore DB path
+  - `--recipient` — Recipient agent/session ID for ACL
+  - `--prompt-json` — JSON file (or '-' for stdin) with static_prefix, task, and chunks[]
+  - `--writer` — Writer ID recorded in ctx store (default: hook)
+  - `--ttl` — Chunk TTL in seconds (default: 3600.0)
   - `--json` — Emit JSON output
 
 ### `tokenpak init`
