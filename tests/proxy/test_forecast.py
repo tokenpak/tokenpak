@@ -361,11 +361,17 @@ class TestBuildForecastResponse:
         conn.commit()
         conn.close()
 
+        from tokenpak.proxy.forecast_endpoint import build_calibrated_request_forecast
+
         body = {
             "model": "claude-sonnet-4-6",
             "messages": [{"role": "user", "content": " ".join(["word"] * 500)}],
         }
-        res = build_forecast_response(body, str(db), session_id="sess-live")
+        ac2 = build_forecast_response(body, str(db), session_id="sess-live")
+        assert 1000 <= ac2["ttfb_estimate_ms"] <= 1500
+        assert ac2["breakdown"]["output_estimate"] <= 220
+
+        res = build_calibrated_request_forecast(body, str(db), session_id="sess-live")
         assert 1000 <= res["ttfb_estimate_ms"] <= 1500
         assert res["output_tokens_p50"] <= 220
         assert res["output_tokens_p90"] >= res["output_tokens_p50"]

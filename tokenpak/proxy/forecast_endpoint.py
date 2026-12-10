@@ -563,23 +563,16 @@ def estimate_ttfb_ms(
     return int(timing["ttfb_p50_ms"])
 
 
-def build_forecast_response(
+def build_calibrated_request_forecast(
     body: dict[str, Any],
     db_path: Union[str, object],
     session_id: str = "",
 ) -> dict[str, object]:
-    """Build the AC2-compliant calibrated forecast response from a /v1/messages body.
+    """Build a full calibrated per-request forecast with p50/p90 token, cost, and duration bands.
 
-    Args:
-        body:       Parsed JSON body (same shape as /v1/messages).
-        db_path:    Path to monitor.db for cache/output/latency history lookups.
-        session_id: Optional session header for per-session empirical shrinkage.
-
-    Returns dict with AC2 fields:
-        estimated_cost_usd, input_tokens, cached_tokens,
-        ttfb_estimate_ms, cache_hit_likelihood, model.
-    Plus calibrated p50/p90 output tokens, cost range, request duration range,
-    and backward-compat ``breakdown`` key.
+    Includes all AC2 fields plus ``output_tokens_p50/p90``, ``cost_p50_usd/p90_usd``,
+    ``ttfb_p90_ms``, ``stream_duration_ms``, ``duration_estimate_ms/p90_ms``, and
+    ``calibration`` provenance.
     """
     from tokenpak.proxy.router import estimate_cost
 
@@ -589,14 +582,11 @@ def build_forecast_response(
 
     input_tokens = count_request_tokens(body)
 
-    # Empirical output token estimate (p50 & p90), bounded by max_tokens
     max_tokens = body.get("max_tokens")
     output_p50, output_p90, output_samples, output_source = estimate_output_tokens(
         model, max_tokens, db_path, session_id=session_id
     )
-    output_estimate = output_p50
 
-    # Cache creates estimate from explicit cache_control hints
     cache_creates_estimate = 0
     system = body.get("system", "")
     if isinstance(system, list):
@@ -626,7 +616,6 @@ def build_forecast_response(
         input_tokens,
         int(round(input_tokens * cache_hit_likelihood * cache_read_share)),
     )
-    # Never double-count cache creations on top of expected cache reads
     effective_cache_creates = min(cache_creates_estimate, max(0, input_tokens - cached_tokens))
 
     timing = estimate_request_timing(
@@ -646,7 +635,6 @@ def build_forecast_response(
         cache_read_tokens=cached_tokens,
         cache_creation_tokens=effective_cache_creates,
     )
-    # p90 cost: p90 output + conservative cache miss fallback when hit rate < 1.0
     p90_cached = int(cached_tokens * 0.5) if cache_hit_likelihood < 0.95 else cached_tokens
     cost_p90_usd = max(
         estimated_cost_usd,
@@ -660,14 +648,12 @@ def build_forecast_response(
     )
 
     return {
-        # AC2-required flat fields
         "estimated_cost_usd": round(estimated_cost_usd, 6),
         "input_tokens": input_tokens,
         "cached_tokens": cached_tokens,
         "ttfb_estimate_ms": ttfb_estimate_ms,
         "cache_hit_likelihood": cache_hit_likelihood,
         "model": model,
-        # Calibrated per-request spend & timing bands
         "output_tokens_p50": output_p50,
         "output_tokens_p90": output_p90,
         "cost_p50_usd": round(estimated_cost_usd, 6),
@@ -683,7 +669,84 @@ def build_forecast_response(
             "timing_samples": int(timing["samples"]),
             "cache_read_share": cache_read_share,
         },
-        # Backward-compat breakdown (pre-AC2 callers)
+        "breakdown": {
+            "input_tokens": input_tokens,
+            "output_estimate": output_p50,
+            "cache_hits_estimate": cached_tokens,
+            "cache_creates_estimate": effective_cache_creates,
+        },
+    }
+
+
+def build_forecast_response(
+    body: dict[str, Any],
+    db_path: Union[str, object],
+    session_id: str = "",
+) -> dict[str, object]:
+    """Build the AC2-compliant forecast response dict from a /v1/messages body.
+
+    Preserves the exact 7-key AC2 contract while using empirically calibrated
+    output token, cache-read share, and TTFB estimators under the hood.
+    """
+    from tokenpak.proxy.router import estimate_cost
+
+    model = body.get("model")
+    if not isinstance(model, str):
+        model = ""
+
+    input_tokens = count_request_tokens(body)
+    max_tokens = body.get("max_tokens")
+    output_estimate, _out_p90, _out_n, _out_src = estimate_output_tokens(
+        model, max_tokens, db_path, session_id=session_id
+    )
+
+    cache_creates_estimate = 0
+    system = body.get("system", "")
+    if isinstance(system, list):
+        for block in system:
+            if isinstance(block, dict) and block.get("cache_control"):
+                text = block.get("text", "")
+                if isinstance(text, str):
+                    from tokenpak.proxy.token_cache import count_tokens
+
+                    cache_creates_estimate += count_tokens(text)
+    for msg in body.get("messages", []):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("cache_control"):
+                    block_text = block.get("text", "")
+                    if isinstance(block_text, str):
+                        from tokenpak.proxy.token_cache import count_tokens
+
+                        cache_creates_estimate += count_tokens(block_text)
+
+    cache_hit_likelihood = estimate_cache_hit_likelihood(model, db_path, session_id=session_id)
+    cache_read_share = estimate_cache_read_share(model, db_path, session_id=session_id)
+    cached_tokens = min(
+        input_tokens,
+        int(round(input_tokens * cache_hit_likelihood * cache_read_share)),
+    )
+    effective_cache_creates = min(cache_creates_estimate, max(0, input_tokens - cached_tokens))
+    ttfb_estimate_ms = estimate_ttfb_ms(model, input_tokens, db_path)
+
+    estimated_cost_usd = estimate_cost(
+        model,
+        input_tokens,
+        output_estimate,
+        cache_read_tokens=cached_tokens,
+        cache_creation_tokens=effective_cache_creates,
+    )
+
+    return {
+        "estimated_cost_usd": round(estimated_cost_usd, 6),
+        "input_tokens": input_tokens,
+        "cached_tokens": cached_tokens,
+        "ttfb_estimate_ms": ttfb_estimate_ms,
+        "cache_hit_likelihood": cache_hit_likelihood,
+        "model": model,
         "breakdown": {
             "input_tokens": input_tokens,
             "output_estimate": output_estimate,

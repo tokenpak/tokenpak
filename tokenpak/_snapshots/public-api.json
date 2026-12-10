@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-10T21:34:30Z",
+  "generated_at": "2026-12-10T21:58:55Z",
   "package_version": "1.32.0",
   "symbols": [
     {
@@ -10254,6 +10254,10 @@
     {
       "module": "tokenpak.proxy.fallback",
       "name": "UPSTREAM_TIMEOUT"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_endpoint",
+      "name": "build_calibrated_request_forecast"
     },
     {
       "module": "tokenpak.proxy.forecast_endpoint",
