@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-10T20:20:02Z",
+  "generated_at": "2026-12-10T21:58:55Z",
   "package_version": "1.32.0",
   "symbols": [
     {
@@ -525,6 +525,10 @@
     },
     {
       "module": "tokenpak.cli.commands",
+      "name": "cache_audit"
+    },
+    {
+      "module": "tokenpak.cli.commands",
       "name": "compression"
     },
     {
@@ -690,6 +694,18 @@
     {
       "module": "tokenpak.cli.commands.budget",
       "name": "run_budget_cmd"
+    },
+    {
+      "module": "tokenpak.cli.commands.cache_audit",
+      "name": "build_cache_audit_parser"
+    },
+    {
+      "module": "tokenpak.cli.commands.cache_audit",
+      "name": "cmd_cache_audit"
+    },
+    {
+      "module": "tokenpak.cli.commands.cache_audit",
+      "name": "run_cache_audit"
     },
     {
       "module": "tokenpak.cli.commands.compress_cmd",
@@ -1082,6 +1098,10 @@
     {
       "module": "tokenpak.cli.commands.ica",
       "name": "cmd_ica_eval"
+    },
+    {
+      "module": "tokenpak.cli.commands.ica",
+      "name": "cmd_ica_hook"
     },
     {
       "module": "tokenpak.cli.commands.ica",
@@ -10237,6 +10257,10 @@
     },
     {
       "module": "tokenpak.proxy.forecast_endpoint",
+      "name": "build_calibrated_request_forecast"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_endpoint",
       "name": "build_forecast_response"
     },
     {
@@ -10246,6 +10270,18 @@
     {
       "module": "tokenpak.proxy.forecast_endpoint",
       "name": "estimate_cache_hit_likelihood"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_endpoint",
+      "name": "estimate_cache_read_share"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_endpoint",
+      "name": "estimate_output_tokens"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_endpoint",
+      "name": "estimate_request_timing"
     },
     {
       "module": "tokenpak.proxy.forecast_endpoint",
@@ -12397,7 +12433,15 @@
     },
     {
       "module": "tokenpak.proxy.time_forecast_calibration",
+      "name": "build_local_time_forecast"
+    },
+    {
+      "module": "tokenpak.proxy.time_forecast_calibration",
       "name": "cell_readiness_time"
+    },
+    {
+      "module": "tokenpak.proxy.time_forecast_calibration",
+      "name": "fit_local_time_prior"
     },
     {
       "module": "tokenpak.proxy.time_forecast_calibration",
