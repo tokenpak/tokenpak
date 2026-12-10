@@ -261,6 +261,8 @@ tokenpak = [
     "models/data/*.json",
     "telemetry/data/*.json",
     "tip/schemas/*.json",
+    "ica/schemas/*.json",
+    "ica/codebooks/*.json",
     "dashboard/*.html",
     "dashboard/*.js",
     "dashboard/*.css",
