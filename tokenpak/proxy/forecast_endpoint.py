@@ -32,6 +32,8 @@ from datetime import datetime
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any, Union
 
+from tokenpak.proxy.spend_guard.session_state import _open_ledger_read
+
 if _TYPE_CHECKING:
     from tokenpak.core.contracts.session_economics import RateProvenance, SessionEconomics
     from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
@@ -106,8 +108,7 @@ def estimate_cache_hit_likelihood(
     Returns 0.0 if there is no history or the DB is unavailable.
     """
     try:
-        conn = sqlite3.connect(str(db_path), timeout=2)
-        try:
+        with _open_ledger_read(str(db_path), timeout=2) as conn:
             if session_id:
                 cur = conn.execute(
                     "SELECT cache_read_tokens FROM requests "
@@ -130,8 +131,6 @@ def estimate_cache_hit_likelihood(
             if row and row[0] and row[0] > 0:
                 hits = row[1] or 0
                 return float(round(hits / row[0], 4))
-        finally:
-            conn.close()
     except Exception:
         pass
     return 0.0
@@ -153,8 +152,7 @@ def estimate_ttfb_ms(
         return int(sum(lats) / len(lats))
 
     try:
-        conn = sqlite3.connect(str(db_path), timeout=2)
-        try:
+        with _open_ledger_read(str(db_path), timeout=2) as conn:
             row = conn.execute(
                 """SELECT AVG(latency_ms) FROM requests
                    WHERE model = ? AND latency_ms IS NOT NULL AND latency_ms > 0
@@ -163,8 +161,6 @@ def estimate_ttfb_ms(
             ).fetchone()
             if row and row[0]:
                 return max(50, int(row[0]))
-        finally:
-            conn.close()
     except Exception:
         pass
 
@@ -279,8 +275,7 @@ def resolve_default_session_id(db_path: Union[str, object, None]) -> tuple[str, 
         return "", "monitor ledger is not configured"
     path = str(db_path)
     try:
-        conn = sqlite3.connect(path, timeout=5.0)
-        try:
+        with _open_ledger_read(path, timeout=5.0) as conn:
             table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests'"
             ).fetchone()
@@ -292,8 +287,6 @@ def resolve_default_session_id(db_path: Union[str, object, None]) -> tuple[str, 
                 "AND status_code BETWEEN 200 AND 599 "
                 "ORDER BY timestamp DESC, id DESC LIMIT 1"
             ).fetchone()
-        finally:
-            conn.close()
     except sqlite3.Error as exc:
         return "", f"monitor ledger read failed: {type(exc).__name__}"
     if row is None or not str(row[0]).strip():
