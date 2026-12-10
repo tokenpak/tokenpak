@@ -3661,7 +3661,7 @@ def test_shown_escapes_every_lone_surrogate_and_keeps_valid_unicode(text, shown)
     stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="strict")
     home_migrate._emit(text, file=stream)
     stream.flush()
-    assert stream.buffer.getvalue().decode("utf-8") == shown + "\n"
+    assert stream.buffer.getvalue().decode("utf-8") == shown + os.linesep
 
 
 def _strict_doctor(home: Path, cwd: Path, *args: str, **env_extra: str):
