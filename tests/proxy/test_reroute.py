@@ -704,10 +704,13 @@ def test_reroute_endpoint_handoff_opt_in(
     assert response.getheader("Access-Control-Allow-Origin") is None
 
 
-@pytest.mark.parametrize("field", ["model", "messages"])
-def test_reroute_endpoint_refuses_invalid_utf8_text(post_reroute, field):
+@pytest.mark.parametrize(
+    ("field", "include_handoff"), [("model", True), ("model", False), ("messages", True)]
+)
+def test_reroute_endpoint_refuses_invalid_utf8_text(post_reroute, field, include_handoff):
     payload = {"model": "claude-sonnet-4-6", "messages": [], "history_tokens": 80_000}
     payload[field] = "\ud800" if field == "model" else [{"role": "user", "content": "\ud800"}]
+    payload["include_handoff"] = include_handoff
     response, result = post_reroute(payload)
     assert response.status == 400
     assert result["error"]["message"].endswith("valid UTF-8 text")
