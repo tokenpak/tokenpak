@@ -20,14 +20,19 @@ gate = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(gate)
 
 NAMES = {"oss": "synth_oss", "paid": "synth_paid"}
+VERSIONS = {"oss": "9.1", "paid": "9.2"}
+SH_LF = b"#!/usr/bin/env bash\nset -eu\necho ok\n"
+SH_CRLF = SH_LF.replace(b"\n", b"\r\n")
 
 
-def _wheel(dirp: Path, role: str, version: str, payload: str) -> Path:
+def _wheel(dirp: Path, role: str, version: str, payload: str, extra=()) -> Path:
     name = NAMES[role]
     w = dirp / f"{name}-{version}-py3-none-any.whl"
     di = f"{name}-{version}.dist-info"
     with zipfile.ZipFile(w, "w") as zf:
         zf.writestr(f"{name}/__init__.py", payload)
+        for member, data in extra:
+            zf.writestr(member, data)
         zf.writestr(f"{di}/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
         zf.writestr(f"{di}/RECORD", "")
     return w
@@ -277,3 +282,120 @@ def test_old_source_shadow_without_dist_info_rejected(env, monkeypatch):
         "oss" in e and "not the verified install" in e for e in r["errors"]
     )
     assert not marker.exists()  # resolved without executing application code
+
+
+def _sh_pair(tmp: Path, extra: dict) -> tuple[Path, Path, dict[str, Path]]:
+    """A pinned wheel pair in tmp/sh; extra maps a role to (member, bytes) pairs."""
+    wdir = tmp / "sh"
+    wdir.mkdir()
+    wheels = {r: _wheel(wdir, r, VERSIONS[r], f"# new {r}", extra.get(r, ())) for r in VERSIONS}
+    return wdir, _manifest(tmp, wheels, VERSIONS), wheels
+
+
+def _errors(cmd, man, wdir, tmp, site=None) -> tuple[int, dict]:
+    rc = _run(cmd, man, wdir, site, tmp / "r.json")
+    return rc, json.loads((tmp / "r.json").read_text())
+
+
+def test_lf_shell_scripts_pass(tmp_path):
+    """LF scripts pass, and a carriage return outside a *.sh member is not refused."""
+    extra = {
+        r: [
+            (f"{NAMES[r]}/hooks/pre_send.sh", SH_LF),
+            (f"{NAMES[r]}-{VERSIONS[r]}.data/scripts/run.sh", SH_LF),
+            (f"{NAMES[r]}/empty.sh", b""),
+            (f"{NAMES[r]}/win.bat", b"@echo off\r\n"),
+            (f"{NAMES[r]}/notes.sh.txt", SH_CRLF),
+            (f"{NAMES[r]}/shell.py", b"x = 1\r\n"),
+            (f"{NAMES[r]}/dir.sh/readme", b"a\r\n"),
+        ]
+        for r in VERSIONS
+    }
+    wdir, man, wheels = _sh_pair(tmp_path, extra)
+    rc, r = _errors("check-artifacts", man, wdir, tmp_path)
+    assert rc == 0 and r["errors"] == []
+    site = tmp_path / "site"
+    site.mkdir()
+    for w in wheels.values():
+        _install(site, w)
+    rc, r = _errors("check-installed", man, wdir, tmp_path, site)
+    assert rc == 0 and r["ready"] is True
+
+
+@pytest.mark.parametrize("role", ["oss", "paid"])
+def test_crlf_shell_script_fails_and_names_each_member(tmp_path, capsys, role):
+    name = NAMES[role]
+    bad = [f"{name}/hooks/pre_send.sh", f"{name}/statusline/panel.sh"]
+    extra = {role: [(bad[0], SH_CRLF), (f"{name}/hooks/ok.sh", SH_LF), (bad[1], SH_CRLF)]}
+    wdir, man, wheels = _sh_pair(tmp_path, extra)
+    rc, r = _errors("check-artifacts", man, wdir, tmp_path)
+    assert rc == 1 and r["ready"] is False
+    assert [e.rsplit(": ", 1)[1] for e in r["errors"]] == bad  # each one, and only those
+    assert all("carriage return" in e and wheels[role].name in e for e in r["errors"])
+    err = capsys.readouterr().err
+    assert all(f"FAIL: {e}" in err for e in r["errors"])
+
+
+@pytest.mark.parametrize(
+    "member, data",
+    [
+        pytest.param("{pkg}/hook.sh", b"#!/bin/sh\necho a\recho b\n", id="lone-cr"),
+        pytest.param("{pkg}/hook.sh", b"#!/bin/sh\necho a\necho b\r\n", id="last-line-only"),
+        pytest.param("{pkg}/hook.sh", b"#!/bin/sh\r\necho \xff\xfe\r\n", id="not-utf8"),
+        pytest.param("{pkg}/hook.sh", b"\r", id="cr-only"),
+        pytest.param("hook.sh", SH_CRLF, id="top-level"),
+        pytest.param("{pkg}-{ver}.data/scripts/hook.sh", SH_CRLF, id="data-scripts"),
+        pytest.param("{pkg}/a/b/HOOK.SH", SH_CRLF, id="upper-case-suffix"),
+        pytest.param("{pkg}/h\u00e9llo w\u00f6rld.sh", SH_CRLF, id="non-ascii-name"),
+    ],
+)
+def test_carriage_return_in_any_shell_member_fails(tmp_path, member, data):
+    member = member.format(pkg=NAMES["oss"], ver=VERSIONS["oss"])
+    wdir, man, _ = _sh_pair(tmp_path, {"oss": [(member, data)]})
+    rc, r = _errors("check-artifacts", man, wdir, tmp_path)
+    assert rc == 1
+    assert len(r["errors"]) == 1 and "carriage return" in r["errors"][0]
+    assert r["errors"][0].endswith(f": {member}")
+
+
+def test_duplicate_member_name_cannot_hide_a_crlf_script(tmp_path):
+    member = f"{NAMES['oss']}/hook.sh"
+    with pytest.warns(UserWarning, match="Duplicate name"):
+        wdir, man, _ = _sh_pair(tmp_path, {"oss": [(member, SH_CRLF), (member, SH_LF)]})
+    rc, r = _errors("check-artifacts", man, wdir, tmp_path)
+    assert rc == 1 and [e.rsplit(": ", 1)[1] for e in r["errors"]] == [member]
+
+
+def test_crlf_shell_script_is_named_when_the_hash_also_differs(tmp_path):
+    member = f"{NAMES['oss']}/hook.sh"
+    wdir, man, _ = _sh_pair(tmp_path, {})
+    _wheel(wdir, "oss", VERSIONS["oss"], "# rebuilt", [(member, SH_CRLF)])  # same file name
+    rc, r = _errors("check-artifacts", man, wdir, tmp_path)
+    assert rc == 1 and len(r["errors"]) == 2
+    assert "sha256 mismatch" in r["errors"][0]
+    assert "carriage return" in r["errors"][1] and r["errors"][1].endswith(f": {member}")
+
+
+def test_unreadable_wheel_is_reported_as_not_checked(tmp_path):
+    member = f"{NAMES['oss']}/hook.sh"
+    wdir, _, wheels = _sh_pair(tmp_path, {"oss": [(member, SH_CRLF)]})
+    wheels["paid"].write_bytes(b"not a zip")
+    man = _manifest(tmp_path, wheels, VERSIONS)  # the pinned hash matches the corrupt file
+    rc, r = _errors("check-artifacts", man, wdir, tmp_path)
+    assert rc == 1 and len(r["errors"]) == 2
+    assert "carriage return" in r["errors"][0] and r["errors"][0].endswith(f": {member}")
+    assert "cannot read wheel" in r["errors"][1] and wheels["paid"].name in r["errors"][1]
+    assert "carriage return" not in r["errors"][1]  # not checked is not the same as CRLF
+
+
+def test_crlf_shell_script_is_never_ready_when_installed_exactly(tmp_path):
+    member = f"{NAMES['paid']}/hook.sh"
+    wdir, man, wheels = _sh_pair(tmp_path, {"paid": [(member, SH_CRLF)]})
+    site = tmp_path / "site"
+    site.mkdir()
+    for w in wheels.values():
+        _install(site, w)
+    rc, r = _errors("check-installed", man, wdir, tmp_path, site)
+    assert rc == 1 and r["ready"] is False and len(r["errors"]) == 1
+    assert r["errors"][0].startswith("artifacts: ") and "carriage return" in r["errors"][0]
+    assert r["errors"][0].endswith(f": {member}")

@@ -6,7 +6,10 @@ new paid): public version constraints cannot tell two builds with the same
 name/version apart. The only supported upgrade is therefore:
 
   1. ``check-artifacts``: the wheel directory holds exactly the two wheels
-     pinned by an owner-supplied manifest (name, version, sha256).
+     pinned by an owner-supplied manifest (name, version, sha256), and no
+     ``.sh`` member of either wheel holds a carriage return. A wheel built
+     from a checkout with CRLF line ends ships hook scripts that bash
+     cannot run; rebuild it from a checkout whose shell scripts end in LF.
   2. Install both exact wheels in ONE pip invocation (see docs).
   3. ``check-installed``: every file of each wheel is present in the
      installed environment with identical bytes, so a same-version pip no-op
@@ -80,6 +83,16 @@ def _norm(name: str) -> str:
     return name.lower().replace("-", "_").replace(".", "_")
 
 
+def _cr_shell_members(wheel: Path) -> list[str]:
+    """Every member named ``*.sh`` (any letter case) that holds a carriage return."""
+    with zipfile.ZipFile(wheel) as zf:
+        return [
+            info.filename
+            for info in zf.infolist()  # each entry, so a duplicate name cannot hide one
+            if info.filename.lower().endswith(".sh") and b"\r" in zf.read(info)
+        ]
+
+
 def check_artifacts(man: dict, wheel_dir: Path) -> tuple[dict, list[str]]:
     errs: list[str] = []
     found: dict[str, Path] = {}
@@ -103,6 +116,22 @@ def check_artifacts(man: dict, wheel_dir: Path) -> tuple[dict, list[str]]:
             errs.append(f"missing member: {role} {ent['name']}=={ent['version']}")
         elif _sha(w.read_bytes()) != ent["wheel_sha256"]:
             errs.append(f"sha256 mismatch (same-version different bytes or tampered): {w.name}")
+    for role in ROLES:
+        w = found.get(role)
+        if w is None:
+            continue
+        try:
+            members = _cr_shell_members(w)
+        except Exception as exc:  # not a zip, unreadable member or IO error
+            # A wheel that could not be checked has not passed, and is not called CRLF either.
+            errs.append(
+                f"cannot read wheel to check shell script line ends: {w.name}: {type(exc).__name__}: {exc}"
+            )
+            continue
+        errs += [
+            f"shell script has a carriage return (CRLF line ends), bash cannot run it: {w.name}: {m}"
+            for m in members
+        ]
     return {r: str(p) for r, p in found.items()}, errs
 
 
