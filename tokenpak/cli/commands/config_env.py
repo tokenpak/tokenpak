@@ -228,9 +228,9 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
         checks.append(Check("D1", "home_resolution", "ok", f"home = {home} (rule: {rule})"))
 
     # D2 — config file presence + parse.
-    from tokenpak.core.config_loader import _read_config_yaml, config_read_path
+    from tokenpak.core.config_loader import _read_config_yaml
 
-    config_path = config_read_path()
+    config_path = home / "config.yaml"
     if config_path.is_file():
         try:
             _, ignored, _ = _read_config_yaml(config_path)

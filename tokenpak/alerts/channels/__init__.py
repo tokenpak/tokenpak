@@ -48,10 +48,10 @@ def _load_channel_configs() -> list[dict[str, Any]]:
     import json
 
     from tokenpak import _paths
-    from tokenpak.core.config_loader import _read_config_yaml, config_read_path
+    from tokenpak.core.config_loader import _read_config_yaml
 
     for config_path, is_yaml in (
-        (config_read_path(), True),
+        (_paths.under("config.yaml"), True),
         (_paths.under("config.json"), False),
     ):
         if not config_path.exists():
