@@ -198,7 +198,7 @@ def test_config_doctor_checks_resolved_home(tmp_path, monkeypatch, capsys, selec
     assert (check["status"], check["message"]) == expected[case]
 
 
-@pytest.mark.parametrize("reader", ["rules", "channels", "failover-doctor"])
+@pytest.mark.parametrize("reader", ["rules", "channels", "failover-doctor", "mixed-doctor"])
 def test_resolved_home_readers_keep_existing_path(tmp_path, monkeypatch, capsys, reader):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
@@ -206,6 +206,7 @@ def test_resolved_home_readers_keep_existing_path(tmp_path, monkeypatch, capsys,
     path.write_bytes(
         b"alerts: {marker: home, channels: [{type: email}]}\n"
         b"failover: {enabled: true, chain: [home]}\n"
+        + (b"7: int\ntrue: bool\nnull: null\n2.5: float\n" if reader == "mixed-doctor" else b"")
     )
     selected = tmp_path / "alternate.yaml"
     selected.write_bytes(
@@ -224,8 +225,12 @@ def test_resolved_home_readers_keep_existing_path(tmp_path, monkeypatch, capsys,
         report = json.loads(out[out.index("{") :])
         checks = report["checks"]
         rows = checks.values() if isinstance(checks, dict) else checks
-        check = next(check for check in rows if check["check"] == "failover_config")
-        assert check["message"] == f"Failover config     {path} — 1 provider(s)"
+        if reader == "mixed-doctor":
+            check = next(check for check in rows if check["check"] == "home_config_keys")
+            assert check["detail"] == f"{path}: 7, True, None, 2.5"
+        else:
+            check = next(check for check in rows if check["check"] == "failover_config")
+            assert check["message"] == f"Failover config     {path} — 1 provider(s)"
 
 
 @pytest.mark.parametrize(
