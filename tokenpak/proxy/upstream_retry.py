@@ -14,8 +14,10 @@ import logging
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -370,6 +372,8 @@ def _redact_headers(headers: Mapping[str, object] | None) -> dict[str, str]:
 
 def _windows_recovery_sddl() -> str:
     """Build a protected DACL for the process user and system administrators."""
+    if sys.platform != "win32":
+        raise OSError("Windows recovery ACLs are only available on Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -428,8 +432,10 @@ class _UnsafeWindowsRecoveryPath(PermissionError):
 @contextmanager
 def _open_windows_recovery_path(
     path: Path, *, directory: bool, acl: bool = False, share_write: bool = False
-):
+) -> Iterator[int | None]:
     """Open the actual object and deny rename or deletion while it is in use."""
+    if sys.platform != "win32":
+        raise OSError("Windows recovery handles are only available on Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -485,7 +491,7 @@ def _open_windows_recovery_path(
 
 
 @contextmanager
-def _windows_recovery_directory(path: Path):
+def _windows_recovery_directory(path: Path) -> Iterator[Path]:
     # Check each component before creating anything below it and keep it open
     # through publication. Never resolve a reparse point to its target.
     absolute = Path(os.path.abspath(path))
@@ -502,6 +508,8 @@ def _windows_recovery_directory(path: Path):
 
 
 def _set_windows_recovery_acl(path: Path, sddl: str, *, directory: bool = False) -> None:
+    if sys.platform != "win32":
+        raise OSError("Windows recovery ACLs are only available on Windows")
     import ctypes
     from ctypes import wintypes
 
