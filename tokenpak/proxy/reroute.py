@@ -1208,13 +1208,31 @@ def scan_recent_reroute_opportunities(
         conn.row_factory = sqlite3.Row
         has_ts = "timestamp" in cols
         if has_ts and hours > 0:
-            rows = conn.execute(
+            from datetime import datetime as _dt_rr
+            from datetime import timedelta as _td_rr
+            from datetime import timezone as _tz_rr
+
+            delta_rr = _td_rr(hours=int(hours))
+            cutoff_local = (_dt_rr.now() - delta_rr).strftime("%Y-%m-%d %H:%M:%S")
+            cutoff_utc = (_dt_rr.now(_tz_rr.utc) - delta_rr).strftime("%Y-%m-%d %H:%M:%S")
+            cutoff_sql = min(cutoff_local, cutoff_utc)
+            raw_rows = conn.execute(
                 "SELECT * FROM requests "
                 "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
-                "AND REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= datetime('now', ?) "
+                "AND REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= ? "
                 "ORDER BY id ASC",
-                (f"-{int(hours)} hours",),
+                (cutoff_sql,),
             ).fetchall()
+            rows = []
+            for r in raw_rows:
+                raw_ts = str(r["timestamp"] or "").strip()
+                if not raw_ts:
+                    rows.append(r)
+                    continue
+                norm = raw_ts.replace("T", " ")[:19]
+                is_local_iso = "T" in raw_ts and not (raw_ts.endswith("Z") or "+" in raw_ts[10:])
+                if norm >= (cutoff_local if is_local_iso else cutoff_utc):
+                    rows.append(r)
         else:
             rows = conn.execute(
                 "SELECT * FROM requests "

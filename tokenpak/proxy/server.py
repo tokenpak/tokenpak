@@ -1403,6 +1403,201 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         continue
             self._send_json({"handoffs": items, "count": len(items), "handoff_dir": str(hdir)})
             return
+        if path == "/v1/reroute/scan" or path.startswith("/v1/reroute/scan?"):
+            from urllib.parse import parse_qs as _pqs_rr
+            from urllib.parse import urlparse as _up_rr
+
+            from tokenpak.proxy.config import MONITOR_DB as _RR_DB
+            from tokenpak.proxy.reroute import (
+                load_reroute_config as _rr_cfg_load2,
+            )
+            from tokenpak.proxy.reroute import (
+                scan_recent_reroute_opportunities as _rr_scan,
+            )
+
+            qs = _pqs_rr(_up_rr(path).query)
+            hours_raw = qs.get("hours", ["24"])[0]
+            try:
+                hours_rr = (
+                    0 if str(hours_raw).lower() in ("all", "none", "0") else max(1, int(hours_raw))
+                )
+            except (ValueError, TypeError):
+                hours_rr = 24
+            cfg = _rr_cfg_load2()
+            db_target = str(ps.monitor.db_path) if ps.monitor is not None else str(_RR_DB)
+            try:
+                scan = _rr_scan(db_target, hours=hours_rr, config=cfg)
+            except Exception as exc:
+                scan = {
+                    "db_path": db_target,
+                    "sessions_scanned": 0,
+                    "reroute_candidates": 0,
+                    "estimated_saveable_usd": 0.0,
+                    "sessions": [],
+                    "error": str(exc),
+                }
+            self._send_json(
+                {
+                    "config": {
+                        "enabled": cfg.enabled,
+                        "mode": cfg.mode,
+                        "horizon_turns": cfg.horizon_turns,
+                        "min_history_tokens": cfg.min_history_tokens,
+                        "min_savings_usd": cfg.min_savings_usd,
+                        "min_savings_pct": cfg.min_savings_pct,
+                        "drift_threshold": cfg.drift_threshold,
+                        "cache_ttl_seconds": cfg.cache_ttl_seconds,
+                    },
+                    "scan": scan,
+                }
+            )
+            return
+        if path == "/v1/spend-guard/summary" or path.startswith("/v1/spend-guard/summary?"):
+            import sqlite3 as _sq_sg
+            from contextlib import closing as _closing_sg
+            from datetime import datetime as _dt_sg
+            from datetime import timedelta as _td_sg
+            from urllib.parse import parse_qs as _pqs_sg
+            from urllib.parse import urlparse as _up_sg
+
+            from tokenpak.proxy.config import MONITOR_DB as _SG_MON_DB
+            from tokenpak.proxy.spend_guard.policy import load_config as _sg_load_cfg
+
+            qs = _pqs_sg(_up_sg(path).query)
+            hours_raw = qs.get("hours", ["24"])[0]
+            try:
+                hours_sg = (
+                    None
+                    if str(hours_raw).lower() in ("all", "none", "0")
+                    else max(1, int(hours_raw))
+                )
+            except (ValueError, TypeError):
+                hours_sg = 24
+
+            try:
+                sg_cfg = _sg_load_cfg()
+                cfg_out: dict[str, Any] = {
+                    "enabled": bool(getattr(sg_cfg, "enabled", True)),
+                    "default_basis": str(
+                        getattr(sg_cfg, "default_basis", "context_window_percent")
+                    ),
+                    "soft_context_pct": int(getattr(sg_cfg, "default_context_window_percent", 90)),
+                    "hard_context_pct": int(
+                        getattr(sg_cfg, "hard_stop_context_window_percent", 100)
+                    ),
+                    "warn_tokens": int(getattr(sg_cfg, "warn_tokens", 100_000)),
+                    "block_tokens": int(getattr(sg_cfg, "block_tokens", 500_000)),
+                    "hard_block_tokens": int(getattr(sg_cfg, "hard_block_tokens", 1_000_000)),
+                    "warn_cost_usd": float(getattr(sg_cfg, "warn_cost_usd", 2.0)),
+                    "block_cost_usd": float(getattr(sg_cfg, "block_cost_usd", 0.0)),
+                    "hard_block_cost_usd": float(getattr(sg_cfg, "hard_block_cost_usd", 0.0)),
+                    "session_block_cost_usd": float(getattr(sg_cfg, "session_block_cost_usd", 0.0)),
+                }
+                audit_path = Path(os.path.expanduser(str(getattr(sg_cfg, "audit_db_path", ""))))
+            except Exception:
+                cfg_out = {"enabled": True, "default_basis": "context_window_percent"}
+                audit_path = Path(_paths.write_home() / "spend_guard.db")
+
+            # Read Spend Guard audit rows strictly read-only if DB exists.
+            counts = {
+                "blocks": 0,
+                "hard_blocks": 0,
+                "warns": 0,
+                "approvals": 0,
+                "cancels": 0,
+                "total": 0,
+            }
+            recent_events: list[dict[str, Any]] = []
+            cutoff_ts = (time.time() - hours_sg * 3600.0) if hours_sg else 0.0
+            if audit_path.is_file():
+                try:
+                    with _closing_sg(_sq_sg.connect(str(audit_path), timeout=2.0)) as aconn:
+                        aconn.execute("PRAGMA query_only = ON")
+                        aconn.row_factory = _sq_sg.Row
+                        tbls = {
+                            str(r[0])
+                            for r in aconn.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            ).fetchall()
+                        }
+                        if "spend_guard_audit" in tbls:
+                            arows = aconn.execute(
+                                "SELECT ts, session_id, event_type, decision, reason, "
+                                "projected_tokens, projected_cost_usd "
+                                "FROM spend_guard_audit WHERE ts >= ? ORDER BY ts DESC LIMIT 200",
+                                (cutoff_ts,),
+                            ).fetchall()
+                            for r in arows:
+                                et = str(r["event_type"] or "")
+                                counts["total"] += 1
+                                if et == "block":
+                                    counts["blocks"] += 1
+                                elif et == "hard_block":
+                                    counts["hard_blocks"] += 1
+                                elif et == "warn":
+                                    counts["warns"] += 1
+                                elif et in ("approve_yes", "tip_bypass", "replay"):
+                                    counts["approvals"] += 1
+                                elif et in ("cancel", "cancel_no"):
+                                    counts["cancels"] += 1
+                                if len(recent_events) < 20:
+                                    recent_events.append(dict(r))
+                except Exception:
+                    pass
+
+            # Window spend & burn rate from monitor.db (read-only, single query).
+            win_reqs = 0
+            win_spend = 0.0
+            win_errors = 0
+            mon_target = Path(
+                str(ps.monitor.db_path) if ps.monitor is not None else str(_SG_MON_DB)
+            )
+            if mon_target.is_file():
+                try:
+                    with _closing_sg(_sq_sg.connect(str(mon_target), timeout=2.0)) as mconn:
+                        mconn.execute("PRAGMA query_only = ON")
+                        if hours_sg:
+                            cutoff_local = (_dt_sg.now() - _td_sg(hours=hours_sg)).strftime(
+                                "%Y-%m-%d %H:%M:%S"
+                            )
+                            row = mconn.execute(
+                                "SELECT COUNT(*), COALESCE(SUM(estimated_cost), 0.0), "
+                                "SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) "
+                                "FROM requests WHERE REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= ?",
+                                (cutoff_local,),
+                            ).fetchone()
+                        else:
+                            row = mconn.execute(
+                                "SELECT COUNT(*), COALESCE(SUM(estimated_cost), 0.0), "
+                                "SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) FROM requests"
+                            ).fetchone()
+                        if row:
+                            win_reqs = int(row[0] or 0)
+                            win_spend = float(row[1] or 0.0)
+                            win_errors = int(row[2] or 0)
+                except Exception:
+                    pass
+
+            eff_hours = (
+                float(hours_sg)
+                if hours_sg
+                else max(1.0, (time.time() - getattr(ps, "start_time", time.time())) / 3600.0)
+            )
+            self._send_json(
+                {
+                    "config": cfg_out,
+                    "window_hours": hours_sg,
+                    "window": {
+                        "requests": win_reqs,
+                        "spend_usd": round(win_spend, 4),
+                        "burn_usd_per_hr": round(win_spend / max(1.0, eff_hours), 4),
+                        "errors": win_errors,
+                    },
+                    "counts": counts,
+                    "recent_events": recent_events,
+                }
+            )
+            return
         if path == "/savings" or path.startswith("/savings?"):
             from datetime import date as _date
 
@@ -4516,6 +4711,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         sessions: list[dict[str, object]] = []
         try:
             with closing(_sqlite3.connect(str(db_path), timeout=3.0)) as conn:
+                conn.execute("PRAGMA query_only = ON")
                 conn.row_factory = _sqlite3.Row
                 # Top 20 sessions by request count, with aggregated token/cost columns.
                 rows = conn.execute("""
@@ -4535,17 +4731,22 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     LIMIT 20
                 """).fetchall()
 
+                # Single batched latency scan instead of 20 separate per-session scans.
+                sids = [str(r["session_id"]) for r in rows]
+                lat_by_sid: dict[str, list[int]] = {sid: [] for sid in sids}
+                if sids:
+                    for lr in conn.execute(
+                        "SELECT session_id, latency_ms FROM requests "
+                        "WHERE session_id IS NOT NULL AND latency_ms IS NOT NULL"
+                    ).fetchall():
+                        sid_k = str(lr[0])
+                        if sid_k in lat_by_sid:
+                            lat_by_sid[sid_k].append(int(lr[1]))
+
                 for row in rows:
-                    sid = row["session_id"]
-                    # p50 latency: fetch ordered latencies and pick median.
-                    lat_rows = conn.execute(
-                        "SELECT latency_ms FROM requests "
-                        "WHERE session_id=? AND latency_ms IS NOT NULL "
-                        "ORDER BY latency_ms",
-                        (sid,),
-                    ).fetchall()
-                    if lat_rows:
-                        vals = [r[0] for r in lat_rows]
+                    sid = str(row["session_id"])
+                    vals = sorted(lat_by_sid.get(sid, []))
+                    if vals:
                         n = len(vals)
                         mid = n // 2
                         p50 = vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) // 2

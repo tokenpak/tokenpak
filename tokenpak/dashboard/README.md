@@ -1,24 +1,19 @@
-# TokenPak TIP Control-Plane Dashboard
+# TokenPak — TIP Control-Plane Dashboard
 
 Embedded local web UI served directly by the TokenPak proxy at `http://127.0.0.1:8766/dashboard` (open with `tokenpak dashboard`).
 
-## What It Shows
+## Purpose & Design
 
-- **Today's Savings & Status Strip**: Live proxy health (`Healthy`, `Idle`, `Degraded`, `Error`), credential check, last request timestamp, and queue depth.
-- **Spend Guard & Session Runway** (`POST /v1/messages/session-economics`): Live Spend Guard status pill, session spend & turn count, token breakdown, and remaining runway.
-- **Prompt-Cache Forensics (24h)** (`GET /v1/cache-audit?hours=24`): Provider vs. TokenPak cache hit rates, net USD cache savings after write overhead, and top prefix invalidation causes (`system_changed`, `tools_changed`, etc.) with estimated USD rewrite impact.
-- **Session Reroute Handoff Paks** (`GET /v1/paks/handoffs`): Saved TIP-1.x Handoff Paks with one-click **Copy seed** to resume work cleanly in a fresh session.
-- **Recent Requests, Consumption Mode Lenses & Session Rollup**: Last 20 proxied requests, per-mode telemetry views (`CLI`, `TUI`, `tmux`, `SDK`, `IDE`, `cron`), and top sessions by request count.
+Built around TokenPak's **TIP Control Plane** for coding agents rather than legacy compression-ratio counters:
+
+1. **Command Bar & OAuth-Aware Status Strip** — time-window switcher (`1h`, `24h`, `7d`, `All`), proxy health, OAuth/passthrough awareness (no false credential errors when Claude Code / Codex authenticate per-request), live in-flight count, and uptime.
+2. **Executive KPI Strip** — **API Spend & Burn Rate**, **Prompt-Cache Net Value & Hit Rate**, **Spend Guard Policy/Interventions**, and **Session Reroute Saveable USD**.
+3. **Prompt-Cache Forensics** (`GET /v1/cache-audit`) — stacked token mix bar (cached read vs. cache write vs. uncached input), per-model hit rate & TTFB p50 table, and top cache-invalidation root causes with estimated USD rewrite impact.
+4. **Session Reroute Radar & Handoff Paks** (`GET /v1/reroute/scan`, `GET /v1/paks/handoffs`) — live continue-vs-cold-start opportunities with 1-click CLI check copy, plus saved TIP-1.x Handoff Paks with 1-click **Copy Seed** resume.
+5. **Flight Recorder, Top Sessions & Spend Guard Policy** — filterable last-30 request log (Uncached In, Cache Read, Cache Write, Output, Cost, Latency, Origin), cost-sorted Top Sessions, Spend Guard bands & recent interventions with clickable `[TIP: ...]` directive chips, and Optional Context Compaction clearly separated.
 
 ## Architecture
 
-- Served from `tokenpak/dashboard/index.html` with zero external CDN or third-party script dependencies.
-- Auto-refreshes every 5 seconds while the browser tab is active (automatically pauses when backgrounded).
-- All data stays local on `127.0.0.1:8766` (read from local SQLite telemetry and proxy state).
-
-## Quick Start
-
-```bash
-tokenpak start
-tokenpak dashboard
-```
+- Self-contained `tokenpak/dashboard/index.html` with zero external CDN or third-party script requests.
+- Non-blocking per-panel fetches with independent timeouts so one slow endpoint never blanks the dashboard.
+- Auto-refreshes every 5 seconds while visible and pauses when the tab is backgrounded.
