@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any, Iterable
 
 from .colors import Color, paint, supports_color
@@ -20,7 +21,14 @@ class OutputFormatter:
         from tokenpak import __version__
 
         line1 = f"TOKENPAK v{__version__}  |  {self.section}"
-        line2 = "─" * 40
+        divider = "─"
+        encoding = getattr(sys.stdout, "encoding", None)
+        if encoding:
+            try:
+                divider.encode(encoding)
+            except UnicodeEncodeError:
+                divider = "-"
+        line2 = divider * 40
         return "\n".join([line1, line2])
 
     def kv(self, rows: Iterable[tuple[str, str]]) -> str:
