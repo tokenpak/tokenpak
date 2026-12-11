@@ -1,9 +1,11 @@
 from codecs import BOM_UTF8
 from datetime import datetime, timedelta, timezone
+from math import isnan
 from pathlib import Path
 
 import pytest
 
+from tokenpak.cli import request_explorer
 from tokenpak.cli.request_explorer import (
     age_label,
     cache_pct,
@@ -70,3 +72,93 @@ def test_age_label_seconds():
 def test_age_label_minutes():
     ts = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat()
     assert age_label(ts).endswith("m")
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected", "show", "tail"),
+    [
+        pytest.param(
+            {"saved_cost": 10**400},
+            10**400,
+            f"${10**400}.0000",
+            f"${10**400}.00",
+            id="positive-overflow",
+        ),
+        pytest.param(
+            {"saved_cost": -(10**400)},
+            -(10**400),
+            f"${-(10**400)}.0000",
+            f"${-(10**400)}.0000",
+            id="negative-overflow",
+        ),
+        pytest.param(
+            {"saved_cost": 2**53 + 1},
+            2**53 + 1,
+            "$9007199254740993.0000",
+            "$9007199254740993.00",
+            id="positive-rounding",
+        ),
+        pytest.param(
+            {"saved_cost": -(2**53 + 1)},
+            -(2**53 + 1),
+            "$-9007199254740993.0000",
+            "$-9007199254740993.0000",
+            id="negative-rounding",
+        ),
+        ({"saved_cost": 7}, 7.0, "$7.0000", "$7.00"),
+        ({"saved_cost": -7}, -7.0, "$-7.0000", "$-7.0000"),
+        ({"saved_cost": 0.125}, 0.125, "$0.1250", "$0.12"),
+        ({"saved_cost": 0.009}, 0.009, "$0.0090", "$0.0090"),
+        ({"saved_cost": -0.0}, -0.0, "$-0.0000", "$-0.0000"),
+        ({"saved_cost": True}, 1.0, "$1.0000", "$1.00"),
+        ({"saved_cost": False}, 0.0, "$0.0000", "$0.0000"),
+        (
+            {"saved_cost": "9007199254740993"},
+            float(2**53),
+            "$9007199254740992.0000",
+            "$9007199254740992.00",
+        ),
+        ({"saved_cost": "0.125"}, 0.125, "$0.1250", "$0.12"),
+        ({"saved_cost": "invalid"}, 0.0, "$0.0000", "$0.0000"),
+        ({"saved_cost": []}, 0.0, "$0.0000", "$0.0000"),
+        ({"saved_cost": {}}, 0.0, "$0.0000", "$0.0000"),
+        ({"saved_cost": None}, 0.0, "$0.0000", "$0.0000"),
+        ({}, 0.0, "$0.0000", "$0.0000"),
+        ({"saved_cost": float("nan")}, float("nan"), "$nan", "$nan"),
+        ({"saved_cost": float("inf")}, float("inf"), "$inf", "$inf"),
+        ({"saved_cost": float("-inf")}, float("-inf"), "$-inf", "$-inf"),
+    ],
+)
+@pytest.mark.parametrize("surface", ["view", "show", "tail"])
+def test_recorded_saved_cost(tmp_path, monkeypatch, capsys, fields, expected, show, tail, surface):
+    path = tmp_path / "requests.jsonl"
+    _write_jsonl(path, [{"id": "req", "model": "model", **fields}])
+    monkeypatch.setattr(request_explorer, "REQUESTS_PATH", path)
+
+    if surface == "view":
+        saved = to_view(load_requests()[0]).saved_cost
+        assert type(saved) is type(expected)
+        if isinstance(expected, float) and isnan(expected):
+            assert isnan(saved)
+        else:
+            assert saved == expected
+        return
+
+    from tokenpak._cli_core import build_parser
+
+    argv = ["requests", "show", "req"] if surface == "show" else ["requests", "tail", "--once"]
+    args = build_parser().parse_args(argv)
+    args.func(args)
+    lines = capsys.readouterr().out.splitlines()
+    if surface == "show":
+        assert lines[-1] == f"  Saved:   {show}"
+    else:
+        assert lines[-1].split()[-3] == tail
+
+
+def test_saved_cost_float_coercion_error():
+    class BrokenFloat:
+        def __float__(self):
+            raise RuntimeError("conversion failed")
+
+    assert to_view({"saved_cost": BrokenFloat()}).saved_cost == 0.0
