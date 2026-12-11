@@ -4,7 +4,7 @@
 [![Python 3.10+](https://img.shields.io/pypi/pyversions/tokenpak.svg)](https://pypi.org/project/tokenpak/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
 
-> **Built on the TokenPak Integrity Protocol (TIP): pre-send Spend Guard, automatic Session Reroute, prompt-cache forensics, calibrated forecasting, and portable Knowledge Paks — running locally on `127.0.0.1`.**
+> **The open logistics layer for AI context — built on the TokenPak Integrity Protocol (TIP): pre-send Spend Guard, automatic Session Reroute, prompt-cache forensics, calibrated forecasting, and portable Knowledge Paks.**
 
 TokenPak sits locally between Claude Code, Codex, or your LLM SDK and your upstream provider. Default passthrough preserves conversation turns byte-for-byte so provider prompt caches stay intact, while giving you real-time visibility and pre-send control over every request:
 

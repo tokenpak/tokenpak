@@ -848,7 +848,7 @@ def build_reroute_handoff_pak(
 def persist_handoff_pak(
     pak_dict: dict[str, Any], seed_prompt: str, cfg: RerouteConfig, session_id: str
 ) -> Optional[str]:
-    """Write a TIP Handoff Pak to ``~/.tokenpak/handoffs/`` best-effort."""
+    """Write a TIP Handoff Pak to ``<tokenpak_home>/paks/handoffs/`` best-effort."""
     if not cfg.write_handoff_pak:
         return None
     try:

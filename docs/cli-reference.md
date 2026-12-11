@@ -344,6 +344,67 @@ Live dashboard
   - `--ssh-user` — SSH username when HOST does not include user@
   - `--json` — Output disconnect result as JSON
 
+### `tokenpak reroute`
+
+TIP Session Reroute: compare continuing a warm/expired/cold cached session against cold-starting a fresh session seeded with a compact TIP Handoff Pak.
+
+**Flags:**
+
+- `--hours` — ==SUPPRESS== (default: 24)
+- `--all` — ==SUPPRESS==
+- `--db` — ==SUPPRESS==
+- `--json` — Emit JSON output
+
+**Subcommands:**
+
+- `status`
+  - `--hours` — Lookback window in hours (default 24) (default: 24)
+  - `--all` — Scan all recorded sessions
+  - `--db` — Path to monitor.db
+  - `--json` — Emit JSON output
+- `check`
+  - `--request-json` — Path to /v1/messages JSON file (or '-' for stdin)
+  - `--session` — Session ID to read cache state from monitor.db (default: )
+  - `--model` — Model ID override (e.g. claude-sonnet-4-6)
+  - `--prompt` — Candidate next user message for topic-drift check
+  - `--history-tokens` — Override accumulated history tokens
+  - `--system-tokens` — Override system/tool prefix tokens
+  - `--cache` — Cache warmth state (default: auto from monitor.db / cache_control) (default: auto) — choices: `auto`, `warm`, `expired`, `cold`
+  - `--drift` — Explicit topic drift override (0.0-1.0)
+  - `--horizon` — Forecast horizon in turns
+  - `--db` — Path to monitor.db
+  - `--pack` — Print generated TIP Handoff Pak seed prompt
+  - `--json` — Emit JSON output
+- `simulate`
+  - `--history-tokens` — Accumulated conversation history tokens (default: 60000) (default: 60000)
+  - `--system-tokens` — Static system prompt + tool schema tokens (default: 8000) (default: 8000)
+  - `--current-tokens` — Current turn prompt tokens (default: 400) (default: 400)
+  - `--model` — Model ID for provider pricing (default: claude-sonnet-4-6) (default: claude-sonnet-4-6)
+  - `--cache` — Simulated cache state (default: warm) (default: warm) — choices: `warm`, `expired`, `cold`
+  - `--drift` — Simulated topic drift score 0.0 (on-topic) to 1.0 (full pivot)
+  - `--horizon` — Number of upcoming turns to simulate (default: 8) (default: 8)
+  - `--json` — Emit JSON output
+- `pack`
+  - `--request-json` — Path to /v1/messages JSON file (or '-' for stdin)
+  - `--session` — Source session ID (default: )
+  - `--model` — Optional model ID override
+  - `--out` — Optional output file path (.pak.json)
+  - `--prompt-only` — Print only the paste-ready seed prompt
+  - `--json` — Emit JSON output
+
+### `tokenpak cache-audit`
+
+Prompt-cache forensics & invalidation root causes
+
+**Flags:**
+
+- `--hours` — Lookback window in hours (default: 24) (default: 24)
+- `--all` — Inspect full monitor.db history
+- `--model` — Filter by exact model ID (default: )
+- `--session` — Filter by session ID (default: )
+- `--db` — Explicit monitor.db path
+- `--json` — Emit JSON output
+
 ### `tokenpak models`
 
 Per-model breakdown
@@ -453,19 +514,6 @@ Start proxy server
 - `KEY` — Your license key (default: )
 - `--email` — Optional email for the license (default: )
 
-### `tokenpak cache-audit`
-
-CLI handler for ``tokenpak cache-audit``.
-
-**Flags:**
-
-- `--hours` — Lookback window in hours (default: 24) (default: 24)
-- `--all` — Inspect full monitor.db history
-- `--model` — Filter by exact model ID (default: )
-- `--session` — Filter by session ID (default: )
-- `--db` — Explicit monitor.db path
-- `--json` — Emit JSON output
-
 ### `tokenpak compress`
 
 Compress a piece of text, JSON, or code using TokenPak's compression.
@@ -533,7 +581,7 @@ Inspect, validate, and migrate the TokenPak home directory. All paths resolve th
 
 ### `tokenpak ica`
 
-TokenPak ICA toolkit: validate CTP codebooks/schemas, manage content-addressed lazy context chunks, evaluate multi-arm compression fidelity gates, and test calibrated signed-effect model-tier routing.
+TIP Handoff & Lazy-Context Toolkit (backwards-compatible `ica` alias): validate CTP codebooks/schemas, manage content-addressed ctx:// chunks, evaluate multi-arm fidelity gates, and test calibrated signed-effect routing.
 
 **Subcommands:**
 
