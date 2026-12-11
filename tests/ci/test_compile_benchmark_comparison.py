@@ -109,6 +109,244 @@ def install_history(history, raw):
     )
 
 
+NONFINITE_JSON = ["NaN", "Infinity", "-Infinity", "1e999", "-1e999"]
+
+
+def metadata_payload(level, value):
+    document = saved_reference()
+    target = document
+    if level != "reference":
+        target = document["runs"][0]
+    if level in ("row", "stats"):
+        target = target["benchmarks"][0]
+    if level == "stats":
+        target = target["stats"]
+    target["extra"] = "METADATA_VALUE"
+    return json.dumps(document).replace('"METADATA_VALUE"', value).encode()
+
+
+@pytest.mark.parametrize("level", ["reference", "invocation", "row", "stats"])
+@pytest.mark.parametrize("value", NONFINITE_JSON)
+@pytest.mark.parametrize("shape", ["scalar", "nested", "duplicate-first", "duplicate-last"])
+def test_nonfinite_metadata_uses_complete_pair(simulated_run, level, value, shape):
+    repo, history, output, calls = simulated_run
+    if shape == "nested":
+        value = '{"nested": [{"number": ' + value + "}]}"
+    elif shape == "duplicate-first":
+        value = '{"number": ' + value + ', "number": 0}'
+    elif shape == "duplicate-last":
+        value = '{"number": 0, "number": ' + value + "}"
+    install_history(history, reference_zip(metadata_payload(level, value)))
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    report = gate.read_json(output / "comparison.json")
+    assert report["mode"] == "paired"
+    assert report["outcome"] == "passed"
+    assert report["history"].startswith("ineligible:")
+    assert ("prepare", BASE) in calls and ("prepare", HEAD) in calls
+    measured = [call for call in calls if call[0] == "measure"]
+    assert len(measured) == 10
+    assert {call[1] for call in measured[:2]} == {BASE, HEAD}
+    assert all("warmup" in call[2] for call in measured[:2])
+    assert [call[1] for call in measured[2:]] == [
+        BASE if name == "base" else HEAD for name in gate.ORDER
+    ]
+    assert not (output / "accepted-reference.json").exists()
+    assert gate.read_json(output / "reference.json")["sha"] == HEAD
+
+
+@pytest.mark.parametrize("level", ["reference", "invocation", "row", "stats"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "null",
+        "true",
+        "false",
+        "0",
+        "-0",
+        "-1",
+        "1.5",
+        "1e308",
+        "-1e308",
+        "1e-999",
+        '"unknown"',
+        '"0"',
+        '"\\ud800"',
+        "[]",
+        "{}",
+        '{"number": 1, "number": 2}',
+        '[{"value": [null, true, 0.5]}]',
+    ],
+)
+def test_finite_metadata_preserves_history(simulated_run, level, value):
+    repo, history, output, calls = simulated_run
+    payload = metadata_payload(level, value)
+    install_history(history, reference_zip(payload))
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "artifact"
+    assert gate.read_json(output / "accepted-reference.json") == json.loads(payload)
+    assert ("prepare", BASE) not in calls
+    assert len([call for call in calls if call[0] == "measure"]) == 5
+
+
+@pytest.mark.parametrize("value", NONFINITE_JSON)
+def test_nonfinite_history_with_failed_pair_is_explicit_failure(simulated_run, monkeypatch, value):
+    repo, history, output, calls = simulated_run
+    install_history(history, reference_zip(metadata_payload("reference", value)))
+
+    def failed_measure(*args):
+        raise gate.Invalid("paired measurement unavailable")
+
+    monkeypatch.setattr(gate, "measure", failed_measure)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 1
+    report = gate.read_json(output / "comparison.json")
+    assert report["mode"] == "paired"
+    assert report["outcome"] == "failed"
+    assert report["error"] == "paired measurement unavailable"
+    assert ("prepare", BASE) in calls
+    assert not (output / "reference.json").exists()
+
+
+UNREADABLE_JSON = [
+    b"",
+    b"\xef\xbb\xbf",
+    b"\xff",
+    b"9" * 5000,
+    b"[" * 100000 + b"]" * 100000,
+    b'{"a":' * 100000 + b"0" + b"}" * 100000,
+]
+
+
+@pytest.mark.parametrize("target", ["receipt", "archive"])
+@pytest.mark.parametrize(
+    "raw", UNREADABLE_JSON, ids=["empty", "bom", "utf8", "integer", "arrays", "objects"]
+)
+def test_history_decode_errors_complete_pair(simulated_run, target, raw):
+    repo, history, output, calls = simulated_run
+    install_history(history, archived(saved_reference())[0])
+    if target == "receipt":
+        (history / "receipt.json").write_bytes(raw)
+    else:
+        install_history(history, reference_zip(raw))
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+    assert ("prepare", BASE) in calls
+    assert len([call for call in calls if call[0] == "measure"]) == 10
+
+
+@pytest.mark.parametrize("value", NONFINITE_JSON)
+def test_nonfinite_receipt_metadata_uses_pair(simulated_run, value):
+    repo, history, output, calls = simulated_run
+    raw, receipt = archived(saved_reference())
+    install_history(history, raw)
+    receipt["extra"] = "METADATA_VALUE"
+    (history / "receipt.json").write_text(
+        json.dumps(receipt).replace('"METADATA_VALUE"', value), encoding="utf-8"
+    )
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+    assert ("prepare", BASE) in calls
+
+
+@pytest.mark.parametrize("target", ["receipt.json", "reference.zip"])
+@pytest.mark.parametrize(
+    "failure", [FileNotFoundError, PermissionError, IsADirectoryError, OSError]
+)
+def test_history_io_errors_complete_pair(simulated_run, monkeypatch, target, failure):
+    repo, history, output, calls = simulated_run
+    install_history(history, archived(saved_reference())[0])
+    original = Path.read_bytes
+    reads = []
+
+    def read(path):
+        if path == history / target:
+            reads.append(path)
+            raise failure("history unavailable")
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    assert reads == [history / target]
+    assert gate.read_json(output / "comparison.json")["mode"] == "paired"
+    assert ("prepare", BASE) in calls
+
+
+@pytest.mark.parametrize(
+    "value", [object(), {1, 2}, b"bytes", float("nan"), float("inf"), float("-inf")]
+)
+def test_nonserializable_output_metadata_fails(tmp_path, value):
+    path = tmp_path / "report.json"
+    with pytest.raises((TypeError, ValueError)):
+        gate.write_json(path, {"metadata": [{"value": value}]})
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "old,new,value",
+    [
+        ("parse_constant=reject_constant", "parse_constant=float", "NaN"),
+        ("parse_float=finite_float", "parse_float=float", "1e999"),
+        ("if not math.isfinite(number):", "if False:", "-1e999"),
+        ('raise Invalid(f"non-finite JSON constant: {value}")', "return None", "Infinity"),
+        ('raise Invalid("non-finite JSON number")', "pass", "1e999"),
+    ],
+)
+def test_decode_rejections_detect_individual_weak_copies(old, new, value):
+    import inspect
+
+    payload = ('{"number": ' + value + ', "number": 0}').encode()
+    with pytest.raises(gate.Invalid):
+        gate.decode(payload)
+    source = inspect.getsource(gate.decode)
+    assert source.count(old) == 1
+    scope = dict(vars(gate))
+    exec(source.replace(old, new), scope)
+    with pytest.raises(pytest.fail.Exception):
+        with pytest.raises(gate.Invalid):
+            scope["decode"](payload)
+
+
+@pytest.mark.parametrize("value", NONFINITE_JSON)
+def test_measure_rejects_nonfinite_metadata(tmp_path, monkeypatch, value):
+    subject = {
+        "root": tmp_path,
+        "python": Path(sys.executable),
+        "sha": HEAD,
+        "env": gate.clean_environment(tmp_path / "home"),
+    }
+    calls = []
+    document = run_data()
+    document["extra"] = "METADATA_VALUE"
+    payload = json.dumps(document).replace('"METADATA_VALUE"', value).encode()
+
+    def execute(args, **kwargs):
+        calls.append(args)
+        path = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--benchmark-json="))
+        Path(path).write_bytes(payload)
+        return b""
+
+    monkeypatch.setattr(gate, "command", execute)
+    with pytest.raises(gate.Invalid, match="unreadable JSON"):
+        gate.measure(subject, "candidate-0", tmp_path)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("value", NONFINITE_JSON)
+def test_fetch_rejects_nonfinite_listing_metadata(tmp_path, monkeypatch, value):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    calls = []
+
+    def execute(args, **kwargs):
+        calls.append(args)
+        return ('{"artifacts": [], "extra": ' + value + "}").encode()
+
+    monkeypatch.setattr(gate, "command", execute)
+    gate.fetch_history(tmp_path, tmp_path / "history", BASE)
+    receipt = gate.read_json(tmp_path / "history/receipt.json")
+    assert receipt["reason"].startswith("history unavailable: unreadable JSON")
+    assert len(calls) == 1
+    assert not (tmp_path / "history/reference.zip").exists()
+
+
 def broken_zip(kind):
     payload = json.dumps(saved_reference()).encode()
     raw = bytearray(reference_zip(payload))
