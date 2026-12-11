@@ -1509,6 +1509,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._handle_session_economics()
         elif self.path.split("?")[0] == "/v1/messages/forecast":
             self._handle_cost_forecast()
+        elif self.path.split("?")[0] == "/v1/messages/reroute":
+            self._handle_session_reroute()
         elif self.path.startswith("/v1/messages/"):
             # Default passthrough for unrecognised /v1/messages/* subpaths.
             # Forwards body + headers to upstream untouched (guards future Anthropic API additions).
@@ -1819,6 +1821,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         #            or: TOKENPAK_SPEND_GUARD_ENABLED=0
         _sg_admission_ticket = None  # rolling-cap in-flight spend ticket
         _sg_anchor_body = body
+        _reroute_pre_sg_body = body
+        _reroute_response_headers: dict[str, str] = {}
         if should_log and is_model_request and body:
             try:
                 from tokenpak.proxy.request_pipeline import _resolve_session_id
@@ -1940,6 +1944,112 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     "forwarding WITHOUT spend-guard evaluation: %s: %s",
                     type(_sg_exc).__name__,
                     _sg_exc,
+                )
+
+        # ── TIP Session Reroute: continue-vs-cold-start advisor & circuit breaker ──
+        # Evaluates whether continuing the active session (accounting for warm
+        # cache reads, expired-cache 1.25x TTL rewrite penalties, and topic
+        # drift) beats cold-starting with a compact TIP Handoff Pak.
+        # Default mode: "advise" (zero blocking; emits X-TokenPak-Reroute*
+        # headers). Set reroute.mode=enforce (or TOKENPAK_REROUTE_MODE=enforce)
+        # to pause before provider send with HTTP 402 + seed_prompt.
+        if should_log and is_model_request and body:
+            try:
+                from tokenpak.proxy.config import MONITOR_DB as _RR_DB
+                from tokenpak.proxy.request_pipeline import (
+                    _resolve_session_id as _rr_resolve_session,
+                )
+                from tokenpak.proxy.reroute import (
+                    HTTP_REROUTE as _RR_HTTP_STATUS,
+                )
+                from tokenpak.proxy.reroute import (
+                    build_reroute_block_response as _rr_build_block,
+                )
+                from tokenpak.proxy.reroute import (
+                    evaluate_reroute as _rr_evaluate,
+                )
+                from tokenpak.proxy.reroute import (
+                    has_reroute_skip_directive as _rr_has_skip,
+                )
+                from tokenpak.proxy.reroute import (
+                    load_reroute_config as _rr_load_cfg,
+                )
+
+                _rr_cfg = _rr_load_cfg()
+                if _rr_cfg.enabled:
+                    _rr_payload = json.loads(body.decode("utf-8", errors="replace"))
+                    if isinstance(_rr_payload, dict) and (
+                        isinstance(_rr_payload.get("messages"), list)
+                        or isinstance(_rr_payload.get("input"), (list, str))
+                    ):
+                        _rr_pre_bypass = False
+                        if _reroute_pre_sg_body and _reroute_pre_sg_body is not body:
+                            try:
+                                _rr_pre_json = json.loads(
+                                    _reroute_pre_sg_body.decode("utf-8", errors="replace")
+                                )
+                                if isinstance(_rr_pre_json, dict):
+                                    _rr_pre_bypass = _rr_has_skip(_rr_pre_json)
+                            except Exception:
+                                pass
+                        _rr_body_has_skip = _rr_has_skip(_rr_payload)
+                        if _rr_body_has_skip:
+                            # Spend Guard was disabled or did not strip the leading
+                            # [TIP: reroute=skip] directive; strip it before upstream send.
+                            try:
+                                from tokenpak.proxy.spend_guard.tip_header import (
+                                    parse_and_strip_tip_header as _rr_strip_tip,
+                                )
+
+                                _, body = _rr_strip_tip(body)
+                            except Exception:
+                                pass
+
+                        _rr_session = _rr_resolve_session(self.headers, "")
+                        _rr_transparent = ps.compilation_mode == "transparent"
+                        if _rr_transparent and _rr_cfg.write_handoff_pak:
+                            from dataclasses import replace as _rr_replace
+
+                            _rr_cfg = _rr_replace(_rr_cfg, write_handoff_pak=False)
+
+                        _rr_decision = _rr_evaluate(
+                            _rr_payload,
+                            db_path=_RR_DB,
+                            session_id=_rr_session,
+                            config=_rr_cfg,
+                            include_handoff=(
+                                _rr_cfg.mode == "enforce" or _rr_cfg.write_handoff_pak
+                            ),
+                        )
+                        _rr_bypassed = bool(
+                            _rr_decision.bypassed or _rr_pre_bypass or _rr_body_has_skip
+                        )
+                        _reroute_response_headers = _rr_decision.response_headers()
+                        _reroute_response_headers["X-TokenPak-Reroute-Mode"] = _rr_cfg.mode
+                        if _rr_bypassed:
+                            _reroute_response_headers["X-TokenPak-Reroute-Bypassed"] = "true"
+
+                        if (
+                            _rr_cfg.mode == "enforce"
+                            and _rr_decision.action == "reroute"
+                            and not _rr_bypassed
+                        ):
+                            _rr_resp = _rr_build_block(_rr_decision)
+                            self.send_response(_RR_HTTP_STATUS)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(_rr_resp)))
+                            for _rk, _rv in _reroute_response_headers.items():
+                                self.send_header(_rk, _rv)
+                            self.end_headers()
+                            self.wfile.write(_rr_resp)
+                            return
+            except Exception as _rr_exc:
+                import logging as _rr_log
+
+                _rr_log.getLogger(__name__).debug(
+                    "tokenpak.reroute: evaluation skipped (fail-open): %s: %s",
+                    type(_rr_exc).__name__,
+                    _rr_exc,
                 )
 
         # ── DLP outbound secret scan ──────────────────────────────────────────
@@ -2711,6 +2821,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 self.send_header("X-Accel-Buffering", "no")
                                 # Propagate request ID to client for correlation
                                 self.send_header("X-Request-ID", _req_id)
+                                for _rk, _rv in _reroute_response_headers.items():
+                                    self.send_header(_rk, _rv)
                                 self.end_headers()
 
                                 sse_content_encoding = resp.headers.get("content-encoding", "")
@@ -2944,6 +3056,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         self.send_header("X-Tokenpak-Cache-Prefix-Hash", _ph)
                 # Propagate request ID to client for correlation
                 self.send_header("X-Request-ID", _req_id)
+                for _rk, _rv in _reroute_response_headers.items():
+                    self.send_header(_rk, _rv)
                 self.end_headers()
 
                 # Optional, default-off client-return decoration: a SEPARATE
@@ -3898,6 +4012,80 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp_body)))
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(resp_body)
+
+    def _handle_session_reroute(self) -> None:
+        """Handle POST /v1/messages/reroute — local continue-vs-cold-start evaluation.
+
+        Accepts the same body shape as /v1/messages (plus optional override fields:
+        ``horizon_turns``, ``cache_state``, ``drift``, ``history_tokens``,
+        ``system_tokens``, ``include_handoff``). Zero upstream calls; no API key required.
+        """
+        from tokenpak.proxy.config import MONITOR_DB
+        from tokenpak.proxy.request_pipeline import _resolve_session_id
+        from tokenpak.proxy.reroute import evaluate_reroute
+
+        def _send_err(msg: str) -> None:
+            body = json.dumps({"error": {"type": "invalid_request_error", "message": msg}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        content_length = int(self.headers.get("Content-Length", 0))
+        try:
+            body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
+            payload = json.loads(body_bytes.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            _send_err(f"Request body is not valid JSON: {exc}")
+            return
+
+        if not isinstance(payload, dict) or (
+            not isinstance(payload.get("messages"), list) and payload.get("history_tokens") is None
+        ):
+            _send_err("Request body must include a 'messages' array (or 'history_tokens')")
+            return
+
+        try:
+            session_id = _resolve_session_id(self.headers, "")
+            cache_override = payload.get("cache_state")
+            if cache_override not in ("warm", "expired", "cold"):
+                cache_override = None
+            horizon_raw = payload.get("horizon_turns")
+            horizon_override = int(horizon_raw) if horizon_raw is not None else None
+            drift_raw = payload.get("drift")
+            drift_override = float(drift_raw) if drift_raw is not None else None
+            hist_raw = payload.get("history_tokens")
+            hist_override = int(hist_raw) if hist_raw is not None else None
+            sys_raw = payload.get("system_tokens")
+            sys_override = int(sys_raw) if sys_raw is not None else None
+            include_handoff = bool(payload.get("include_handoff", True))
+
+            decision = evaluate_reroute(
+                payload,
+                db_path=MONITOR_DB,
+                session_id=session_id,
+                cache_state_override=cache_override,
+                horizon_turns_override=horizon_override,
+                drift_override=drift_override,
+                history_tokens_override=hist_override,
+                system_tokens_override=sys_override,
+                include_handoff=include_handoff,
+            )
+            result = decision.to_dict()
+        except Exception as exc:
+            _send_err(f"reroute evaluation error: {exc}")
+            return
+
+        resp_body = _json_output.dumps(result, separators=(",", ":")).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        for rk, rv in decision.response_headers().items():
+            self.send_header(rk, rv)
         self.end_headers()
         self.wfile.write(resp_body)
 
