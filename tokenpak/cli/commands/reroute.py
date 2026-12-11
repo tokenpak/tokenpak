@@ -41,11 +41,13 @@ def _load_request_json(path_arg: Optional[str]) -> dict[str, Any]:
 
 
 def _action_badge(action: str) -> str:
+    from tokenpak.cli._ui import badge
+
     if action == "reroute":
-        return "REROUTE (start fresh session with TIP Handoff Pak)"
+        return f"{badge('REROUTE', 'warn')} start fresh session with TIP Handoff Pak"
     if action == "warn_reroute":
-        return "ADVISE REROUTE (cold-start wins over horizon)"
-    return "CONTINUE (current session remains cheaper)"
+        return f"{badge('ADVISE', 'warn')} cold-start wins over horizon"
+    return f"{badge('CONTINUE', 'ok')} current session remains cheaper"
 
 
 def _format_decision(
@@ -154,38 +156,80 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    print("TIP Session Reroute Status")
-    print("=" * 64)
-    print(f"  Mode:                 {cfg.mode} ({'active' if cfg.enabled else 'disabled'})")
+    from tokenpak.cli._ui import badge, fmt_usd, next_steps, render_table, section_header, style
+
+    mode_badge = badge(cfg.mode.upper(), "ok" if cfg.enabled else "dim")
+    for line in section_header("TIP Session Reroute", f"mode: {cfg.mode}"):
+        print(line)
+    print(f"  Mode:                 {mode_badge} ({'active' if cfg.enabled else 'disabled'})")
     print(f"  Forecast horizon:     {cfg.horizon_turns} turns")
     print(f"  Min history tokens:   {cfg.min_history_tokens:,}")
-    print(f"  Min savings gate:     ${cfg.min_savings_usd:.2f} AND {cfg.min_savings_pct:.0f}%")
+    print(f"  Min savings gate:     {fmt_usd(cfg.min_savings_usd)} AND {cfg.min_savings_pct:.0f}%")
     print(f"  Topic drift trigger:  >= {cfg.drift_threshold:.2f}")
     print(f"  Cache TTL assumed:    {cfg.cache_ttl_seconds:.0f}s")
     print(f"  Handoff Pak dir:      {cfg.resolved_handoff_dir()}")
     print()
     win = "all time" if hours <= 0 else f"last {hours}h"
-    print(f"Recent Session Scan ({win}, {scan['db_path']}):")
-    print(f"  Sessions scanned:     {scan['sessions_scanned']}")
-    print(f"  Reroute candidates:   {scan['reroute_candidates']}")
-    print(f"  Estimated saveable:   ${scan['estimated_saveable_usd']:.4f}")
+    print(f"Recent Session Scan ({win}):")
+    print(f"  Sessions scanned:     {scan['sessions_scanned']:,}")
+    cand = int(scan["reroute_candidates"])
+    cand_s = style(f"{cand:,}", "bold_warn" if cand > 0 else "ok")
+    print(f"  Reroute candidates:   {cand_s}")
+    saveable = float(scan["estimated_saveable_usd"])
+    print(
+        f"  Estimated saveable:   {style(fmt_usd(saveable), 'bold_ok' if saveable > 0 else 'dim')}"
+    )
     if scan["sessions"]:
         print()
-        print(
-            f"  {'Session':<24} {'Model':<22} {'In Tok':>8} {'Cache':<8} {'Action':<13} {'Save ($)':>9}"
-        )
-        print("  " + "-" * 89)
+        rows: list[list[str]] = []
         for s in scan["sessions"][:10]:
-            sid = str(s["session_id"])[:23]
-            mod = str(s["model"] or "default")[:21]
-            print(
-                f"  {sid:<24} {mod:<22} {int(s['latest_input_tokens']):>8,} "
-                f"{str(s['cache_state']):<8} {str(s['action']):<13} ${float(s['savings_usd']):>8.4f}"
+            sid = str(s["session_id"])
+            sid_disp = sid if len(sid) <= 18 else sid[:15] + "..."
+            mod = str(s["model"] or "default")[:22]
+            cstate = str(s["cache_state"])
+            c_role = "ok" if cstate == "warm" else ("warn" if cstate == "expired" else "dim")
+            act = str(s["action"])
+            a_role = "bold_warn" if act in ("reroute", "warn_reroute") else "ok"
+            rows.append(
+                [
+                    sid_disp,
+                    mod,
+                    f"{int(s['latest_input_tokens']):,}",
+                    style(cstate, c_role),
+                    style(act, a_role),
+                    fmt_usd(float(s["savings_usd"])),
+                ]
             )
+        for line in render_table(
+            ["Session", "Model", "In Tokens", "Cache", "Action", "Est. Save"],
+            rows,
+            alignments=["l", "l", "r", "l", "l", "r"],
+        ):
+            print(line)
+        top_sid = str(scan["sessions"][0]["session_id"])
+        for line in next_steps(
+            [
+                (
+                    f"tokenpak reroute check --session {top_sid}",
+                    "inspect turn-by-turn break-even curve",
+                ),
+                ("TOKENPAK_REROUTE_MODE=enforce", "auto-pause with HTTP 402 + TIP Handoff Pak"),
+                ("tokenpak cache-audit", "inspect prompt-cache hit rate & invalidations"),
+            ]
+        ):
+            print(line)
     else:
-        print(
-            "  No recent sessions found. Run `tokenpak reroute simulate --history-tokens 80000` to test."
-        )
+        for line in next_steps(
+            [
+                (
+                    "tokenpak reroute simulate --history-tokens 80000 --cache expired",
+                    "run offline break-even simulation",
+                ),
+                ("tokenpak start", "start the local proxy to track live sessions"),
+            ],
+            title="No recent sessions recorded yet. Try:",
+        ):
+            print(line)
     return 0
 
 

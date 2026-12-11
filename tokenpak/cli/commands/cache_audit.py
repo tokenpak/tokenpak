@@ -47,42 +47,95 @@ def cmd_cache_audit(args: Any) -> None:
         print(json.dumps(report, indent=2))
         return
 
+    from tokenpak.cli._ui import (
+        fmt_usd,
+        next_steps,
+        render_table,
+        section_header,
+        style,
+    )
+
     s = report["summary"]
     win = "all time" if hours is None else f"last {hours}h"
-    print(f"TokenPak Prompt-Cache Audit ({win})")
-    print("-" * 64)
+    hit_pct = s["cache_hit_rate"] * 100.0
+    hit_role = "bold_ok" if hit_pct >= 75.0 else ("bold_warn" if hit_pct >= 40.0 else "bold_danger")
+
+    for line in section_header("TokenPak Prompt-Cache Audit", f"({win})"):
+        print(line)
     print(
-        f"  Requests:             {s['requests']:,} ({s['cache_hit_requests']:,} cache hits · {s['cache_hit_rate'] * 100:.1f}%)"
+        f"  Requests:             {s['requests']:,} "
+        f"({s['cache_hit_requests']:,} cache hits · {style(f'{hit_pct:.1f}%', hit_role)})"
     )
     print(f"  Cache read tokens:    {s['cache_read_tokens']:,}")
     print(f"  Cache create tokens:  {s['cache_creation_tokens']:,}")
     print(
-        f"  Est. cache savings:   ${s['cache_saved_usd']:.2f} gross  (-${s['cache_write_overhead_usd']:.2f} write overhead = ${s['net_cache_savings_usd']:.2f} net)"
+        f"  Est. cache savings:   {fmt_usd(s['cache_saved_usd'])} gross  "
+        f"(-{fmt_usd(s['cache_write_overhead_usd'])} write overhead = "
+        f"{style(fmt_usd(s['net_cache_savings_usd']), 'bold_ok' if s['net_cache_savings_usd'] >= 0 else 'bold_warn')} net)"
     )
 
     if report["models"]:
         print("\nBy model:")
+        model_rows: list[list[str]] = []
         for m in report["models"][:10]:
-            ttfb_s = f"{m['ttfb_p50_ms']}ms" if m["ttfb_p50_ms"] is not None else "n/a"
-            print(
-                f"  {m['model']:<28} reqs={m['requests']:<6} hit={m['cache_hit_rate'] * 100:5.1f}%  "
-                f"share={m['median_cache_read_share'] * 100:5.1f}%  net=${m['net_cache_savings_usd']:>7.2f}  ttfb_p50={ttfb_s}"
+            m_hit = m["cache_hit_rate"] * 100.0
+            m_role = "ok" if m_hit >= 75.0 else ("warn" if m_hit >= 40.0 else "danger")
+            ttfb_s = f"{m['ttfb_p50_ms']:,}ms" if m["ttfb_p50_ms"] is not None else "n/a"
+            model_rows.append(
+                [
+                    str(m["model"])[:28],
+                    f"{m['requests']:,}",
+                    style(f"{m_hit:.1f}%", m_role),
+                    f"{m['median_cache_read_share'] * 100:.1f}%",
+                    fmt_usd(m["net_cache_savings_usd"]),
+                    ttfb_s,
+                ]
             )
+        for line in render_table(
+            ["Model", "Reqs", "Hit %", "Read Share", "Net Saved", "TTFB p50"],
+            model_rows,
+            alignments=["l", "r", "r", "r", "r", "r"],
+        ):
+            print(line)
 
     if report["invalidations"]:
         print("\nTop cache-invalidation causes:")
+        inv_rows: list[list[str]] = []
         for inv in report["invalidations"][:8]:
+            lost_v = float(inv.get("estimated_lost_savings_usd") or 0.0)
+            src = inv.get("lost_savings_source", "recorded")
             lost_s = (
-                f" (est. -${inv['estimated_lost_savings_usd']:.2f})"
-                if inv["estimated_lost_savings_usd"] > 0
-                else ""
+                style(
+                    f"-{fmt_usd(lost_v)}" + (" (est.)" if src == "estimated" else ""),
+                    "warn",
+                )
+                if lost_v > 0
+                else "—"
             )
-            print(f"  {inv['event_type']:<34} {inv['count']:>5} events{lost_s}")
+            inv_rows.append([str(inv["event_type"]), f"{int(inv['count']):,}", lost_s])
+        for line in render_table(
+            ["Cause", "Events", "Est. Rewrite Impact"],
+            inv_rows,
+            alignments=["l", "r", "r"],
+        ):
+            print(line)
 
     if report["recommendations"]:
         print("\nFindings:")
         for rec in report["recommendations"]:
             print(f"  - {rec}")
+
+    for line in next_steps(
+        [
+            (
+                "tokenpak reroute status",
+                "find sessions where cold-starting beats cached continuation",
+            ),
+            ("tokenpak status --watch", "live split-pane Spend Guard & cache HUD"),
+            ("tokenpak dashboard", "open visual TIP Control Plane in your browser"),
+        ]
+    ):
+        print(line)
 
 
 def build_cache_audit_parser(subparsers: Any) -> argparse.ArgumentParser:
