@@ -1,0 +1,478 @@
+# SPDX-License-Identifier: Apache-2.0
+"""``tokenpak reroute`` — Automatic continue-vs-cold-start forecasting and TIP Handoff Pak CLI.
+
+Subcommands:
+  - ``tokenpak reroute status``   Show active reroute config + retrospective savings in monitor.db.
+  - ``tokenpak reroute check``    Evaluate a session or request JSON for continue-vs-cold-start economics.
+  - ``tokenpak reroute simulate`` Run an offline turn-by-turn break-even simulation.
+  - ``tokenpak reroute pack``     Emit a validated TIP-1.x Handoff Pak + paste-ready seed prompt.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from tokenpak.proxy.reroute import CacheWarmth, RerouteDecision
+
+
+def _default_monitor_db() -> Path:
+    from tokenpak import _paths
+
+    found = _paths.monitor_db()
+    return Path(found) if found is not None else _paths.under("monitor.db")
+
+
+def _load_request_json(path_arg: Optional[str]) -> dict[str, Any]:
+    if not path_arg:
+        return {}
+    if path_arg == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = Path(path_arg).read_text(encoding="utf-8")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Request JSON must be a JSON object.")
+    return data
+
+
+def _action_badge(action: str) -> str:
+    if action == "reroute":
+        return "REROUTE (start fresh session with TIP Handoff Pak)"
+    if action == "warn_reroute":
+        return "ADVISE REROUTE (cold-start wins over horizon)"
+    return "CONTINUE (current session remains cheaper)"
+
+
+def _format_decision(
+    dec: RerouteDecision, *, show_curve: bool = False, show_pack: bool = False
+) -> str:
+    lines: list[str] = []
+    lines.append("TIP Session Reroute Evaluation")
+    lines.append("=" * 64)
+    lines.append(f"  Verdict:          {_action_badge(dec.action)}")
+    lines.append(f"  Model:            {dec.model or 'default'}")
+    if dec.session_id:
+        lines.append(f"  Session:          {dec.session_id}")
+    age_str = (
+        f" ({dec.seconds_since_last_turn:.0f}s since last turn)"
+        if dec.seconds_since_last_turn is not None
+        else ""
+    )
+    lines.append(f"  Cache state:      {dec.cache_state}{age_str}")
+    lines.append(
+        f"  Topic drift:      {dec.topic_drift.label} "
+        f"(score={dec.topic_drift.score:.2f}, {dec.topic_drift.reason})"
+    )
+    lines.append(
+        f"  Prompt tokens:    {dec.total_input_tokens:,} total "
+        f"(system={dec.system_tokens:,}, history={dec.history_tokens:,}, turn={dec.current_turn_tokens:,})"
+    )
+    lines.append(
+        f"  TIP Handoff Pak:  ~{dec.effective_handoff_tokens:,} tokens "
+        f"(sheds {dec.tokens_shed:,} stale history tokens)"
+    )
+    if dec.context_utilization_pct is not None:
+        lines.append(f"  Context used:     {dec.context_utilization_pct:.1f}%")
+    lines.append("")
+    lines.append(
+        f"  Cost comparison (horizon={dec.horizon_turns} turns, p50 output={dec.output_tokens_p50:,} tok/turn):"
+    )
+    lines.append(
+        f"    Next turn only:  Continue ${dec.turn1_continue_usd:.4f}  vs  Cold-Start ${dec.turn1_cold_start_usd:.4f}"
+    )
+    lines.append(
+        f"    Over {dec.horizon_turns} turns:   "
+        f"Continue ${dec.continue_cost_usd:.4f}  vs  Cold-Start ${dec.cold_start_cost_usd:.4f}"
+    )
+    be_str = (
+        f"turn {dec.break_even_turns}"
+        if dec.break_even_turns is not None
+        else "never within horizon"
+    )
+    sign = "+" if dec.savings_usd >= 0 else "-"
+    lines.append(
+        f"    Net savings:     {sign}${abs(dec.savings_usd):.4f} ({dec.savings_pct:+.1f}%)  |  Break-even: {be_str}"
+    )
+    if dec.reasons:
+        lines.append("  Reasons:          " + "; ".join(dec.reasons))
+    if dec.handoff_pak_path:
+        lines.append(f"  Handoff Pak file: {dec.handoff_pak_path}")
+
+    if show_curve and dec.turn_curve:
+        lines.append("")
+        lines.append("  Turn-by-turn cumulative cost curve:")
+        lines.append(
+            f"  {'Turn':>4}  {'Continue ($)':>14}  {'Cold-Start ($)':>15}  {'Net Savings ($)':>16}"
+        )
+        lines.append("  " + "-" * 55)
+        for pt in dec.turn_curve:
+            mark = " <-- break-even" if dec.break_even_turns == pt.turn else ""
+            lines.append(
+                f"  {pt.turn:>4}  ${pt.continue_cum_usd:>13.4f}  "
+                f"${pt.cold_start_cum_usd:>14.4f}  {pt.net_savings_usd:>+15.4f}{mark}"
+            )
+
+    if show_pack and dec.seed_prompt:
+        lines.append("")
+        lines.append("  TIP Handoff Pak seed prompt:")
+        lines.append("  " + "-" * 60)
+        for row in dec.seed_prompt.splitlines():
+            lines.append("  " + row)
+
+    return "\n".join(lines)
+
+
+def cmd_reroute_status(args: argparse.Namespace) -> int:
+    from tokenpak.proxy.reroute import load_reroute_config, scan_recent_reroute_opportunities
+
+    cfg = load_reroute_config()
+    db_path = Path(args.db) if getattr(args, "db", None) else _default_monitor_db()
+    hours = 0 if getattr(args, "all", False) else int(getattr(args, "hours", 24))
+    scan = scan_recent_reroute_opportunities(db_path, hours=hours, config=cfg)
+
+    payload = {
+        "config": {
+            "enabled": cfg.enabled,
+            "mode": cfg.mode,
+            "horizon_turns": cfg.horizon_turns,
+            "min_history_tokens": cfg.min_history_tokens,
+            "min_savings_usd": cfg.min_savings_usd,
+            "min_savings_pct": cfg.min_savings_pct,
+            "drift_threshold": cfg.drift_threshold,
+            "cache_ttl_seconds": cfg.cache_ttl_seconds,
+            "write_handoff_pak": cfg.write_handoff_pak,
+            "handoff_dir": str(cfg.resolved_handoff_dir()),
+        },
+        "scan": scan,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print("TIP Session Reroute Status")
+    print("=" * 64)
+    print(f"  Mode:                 {cfg.mode} ({'active' if cfg.enabled else 'disabled'})")
+    print(f"  Forecast horizon:     {cfg.horizon_turns} turns")
+    print(f"  Min history tokens:   {cfg.min_history_tokens:,}")
+    print(f"  Min savings gate:     ${cfg.min_savings_usd:.2f} AND {cfg.min_savings_pct:.0f}%")
+    print(f"  Topic drift trigger:  >= {cfg.drift_threshold:.2f}")
+    print(f"  Cache TTL assumed:    {cfg.cache_ttl_seconds:.0f}s")
+    print(f"  Handoff Pak dir:      {cfg.resolved_handoff_dir()}")
+    print()
+    win = "all time" if hours <= 0 else f"last {hours}h"
+    print(f"Recent Session Scan ({win}, {scan['db_path']}):")
+    print(f"  Sessions scanned:     {scan['sessions_scanned']}")
+    print(f"  Reroute candidates:   {scan['reroute_candidates']}")
+    print(f"  Estimated saveable:   ${scan['estimated_saveable_usd']:.4f}")
+    if scan["sessions"]:
+        print()
+        print(
+            f"  {'Session':<24} {'Model':<22} {'In Tok':>8} {'Cache':<8} {'Action':<13} {'Save ($)':>9}"
+        )
+        print("  " + "-" * 89)
+        for s in scan["sessions"][:10]:
+            sid = str(s["session_id"])[:23]
+            mod = str(s["model"] or "default")[:21]
+            print(
+                f"  {sid:<24} {mod:<22} {int(s['latest_input_tokens']):>8,} "
+                f"{str(s['cache_state']):<8} {str(s['action']):<13} ${float(s['savings_usd']):>8.4f}"
+            )
+    else:
+        print(
+            "  No recent sessions found. Run `tokenpak reroute simulate --history-tokens 80000` to test."
+        )
+    return 0
+
+
+def cmd_reroute_check(args: argparse.Namespace) -> int:
+    from tokenpak.proxy.reroute import evaluate_reroute, load_reroute_config
+
+    try:
+        payload = _load_request_json(getattr(args, "request_json", None))
+    except Exception as exc:
+        print(f"Error loading request JSON: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "model", None):
+        payload["model"] = args.model
+    elif "model" not in payload:
+        payload["model"] = "claude-sonnet-4-6"
+
+    if getattr(args, "prompt", None):
+        msgs = list(payload.get("messages") or [])
+        msgs.append({"role": "user", "content": args.prompt})
+        payload["messages"] = msgs
+    elif "messages" not in payload:
+        payload["messages"] = []
+
+    cache_arg = getattr(args, "cache", "auto")
+    cache_override: Optional[CacheWarmth] = None if cache_arg == "auto" else cache_arg
+    db_path = Path(args.db) if getattr(args, "db", None) else _default_monitor_db()
+
+    cfg = load_reroute_config()
+    decision = evaluate_reroute(
+        payload,
+        db_path=db_path,
+        session_id=getattr(args, "session", "") or "",
+        config=cfg,
+        cache_state_override=cache_override,
+        history_tokens_override=getattr(args, "history_tokens", None),
+        system_tokens_override=getattr(args, "system_tokens", None),
+        drift_override=getattr(args, "drift", None),
+        horizon_turns_override=getattr(args, "horizon", None),
+        include_handoff=bool(getattr(args, "pack", False)),
+    )
+
+    if getattr(args, "json", False):
+        print(json.dumps(decision.to_dict(), indent=2))
+        return 0
+
+    print(_format_decision(decision, show_curve=True, show_pack=bool(getattr(args, "pack", False))))
+    return 0
+
+
+def cmd_reroute_simulate(args: argparse.Namespace) -> int:
+    from tokenpak.proxy.reroute import evaluate_reroute, load_reroute_config
+
+    cfg = load_reroute_config()
+    payload = {
+        "model": args.model,
+        "messages": [],
+    }
+    decision = evaluate_reroute(
+        payload,
+        db_path=None,
+        session_id="simulation",
+        config=cfg,
+        cache_state_override=args.cache,
+        history_tokens_override=args.history_tokens,
+        system_tokens_override=args.system_tokens,
+        current_turn_tokens_override=args.current_tokens,
+        drift_override=args.drift,
+        horizon_turns_override=args.horizon,
+        include_handoff=False,
+    )
+
+    if getattr(args, "json", False):
+        print(json.dumps(decision.to_dict(), indent=2))
+        return 0
+
+    print(_format_decision(decision, show_curve=True, show_pack=False))
+    return 0
+
+
+def cmd_reroute_pack(args: argparse.Namespace) -> int:
+    from tokenpak.proxy.reroute import (
+        build_reroute_handoff_pak,
+        evaluate_reroute,
+        load_reroute_config,
+    )
+
+    try:
+        payload = _load_request_json(args.request_json)
+    except Exception as exc:
+        print(f"Error loading request JSON: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "model", None):
+        payload["model"] = args.model
+    session_id = getattr(args, "session", "") or "cli"
+    cfg = load_reroute_config()
+    decision = evaluate_reroute(
+        payload,
+        db_path=None,
+        session_id=session_id,
+        config=cfg,
+        include_handoff=True,
+    )
+    pak_dict = decision.tip_handoff_pak
+    seed_prompt = decision.seed_prompt
+    if pak_dict is None or seed_prompt is None:
+        pak_dict, seed_prompt = build_reroute_handoff_pak(
+            payload,
+            session_id=session_id,
+            model=decision.model,
+            topic_drift=decision.topic_drift,
+            tokens_shed=decision.tokens_shed,
+            savings_usd=decision.savings_usd,
+        )
+
+    out_path = getattr(args, "out", None)
+    if out_path:
+        Path(out_path).write_text(
+            json.dumps({"pak": pak_dict, "seed_prompt": seed_prompt}, indent=2),
+            encoding="utf-8",
+        )
+
+    if getattr(args, "prompt_only", False):
+        print(seed_prompt)
+        return 0
+
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "pak": pak_dict,
+                    "seed_prompt": seed_prompt,
+                    "decision": decision.to_dict(),
+                    "written_to": out_path,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print(f"Generated TIP Handoff Pak: {pak_dict['pak_id']} ({pak_dict['pak_type']})")
+    if out_path:
+        print(f"Written to: {out_path}")
+    print("-" * 64)
+    print(seed_prompt)
+    return 0
+
+
+def build_reroute_parser(sub: Any) -> None:
+    """Register the ``tokenpak reroute`` subcommand family on ``sub``."""
+    p_rr = sub.add_parser(
+        "reroute",
+        help="Automatic continue-vs-cold-start session forecasting and TIP Handoff Pak generator",
+        description=(
+            "TIP Session Reroute: compare continuing a warm/expired/cold cached session "
+            "against cold-starting a fresh session seeded with a compact TIP Handoff Pak."
+        ),
+    )
+    rrsub = p_rr.add_subparsers(dest="reroute_action", required=False)
+
+    # status (also default action)
+    p_status = rrsub.add_parser(
+        "status",
+        help="Show active reroute config and scan monitor.db for reroute opportunities",
+    )
+    p_status.add_argument(
+        "--hours", type=int, default=24, help="Lookback window in hours (default 24)"
+    )
+    p_status.add_argument("--all", action="store_true", help="Scan all recorded sessions")
+    p_status.add_argument("--db", default=None, help="Path to monitor.db")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_status.set_defaults(func=cmd_reroute_status)
+
+    # check
+    p_check = rrsub.add_parser(
+        "check",
+        help="Evaluate a session or /v1/messages JSON payload for continue-vs-cold-start economics",
+    )
+    p_check.add_argument(
+        "--request-json", default=None, help="Path to /v1/messages JSON file (or '-' for stdin)"
+    )
+    p_check.add_argument(
+        "--session", default="", help="Session ID to read cache state from monitor.db"
+    )
+    p_check.add_argument("--model", default=None, help="Model ID override (e.g. claude-sonnet-4-6)")
+    p_check.add_argument(
+        "--prompt", default=None, help="Candidate next user message for topic-drift check"
+    )
+    p_check.add_argument(
+        "--history-tokens", type=int, default=None, help="Override accumulated history tokens"
+    )
+    p_check.add_argument(
+        "--system-tokens", type=int, default=None, help="Override system/tool prefix tokens"
+    )
+    p_check.add_argument(
+        "--cache",
+        choices=("auto", "warm", "expired", "cold"),
+        default="auto",
+        help="Cache warmth state (default: auto from monitor.db / cache_control)",
+    )
+    p_check.add_argument(
+        "--drift", type=float, default=None, help="Explicit topic drift override (0.0-1.0)"
+    )
+    p_check.add_argument("--horizon", type=int, default=None, help="Forecast horizon in turns")
+    p_check.add_argument("--db", default=None, help="Path to monitor.db")
+    p_check.add_argument(
+        "--pack", action="store_true", help="Print generated TIP Handoff Pak seed prompt"
+    )
+    p_check.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_check.set_defaults(func=cmd_reroute_check)
+
+    # simulate
+    p_sim = rrsub.add_parser(
+        "simulate",
+        help="Run an offline turn-by-turn break-even simulation (warm vs expired vs cold cache)",
+    )
+    p_sim.add_argument(
+        "--history-tokens",
+        type=int,
+        default=60_000,
+        help="Accumulated conversation history tokens (default: 60000)",
+    )
+    p_sim.add_argument(
+        "--system-tokens",
+        type=int,
+        default=8_000,
+        help="Static system prompt + tool schema tokens (default: 8000)",
+    )
+    p_sim.add_argument(
+        "--current-tokens",
+        type=int,
+        default=400,
+        help="Current turn prompt tokens (default: 400)",
+    )
+    p_sim.add_argument(
+        "--model",
+        default="claude-sonnet-4-6",
+        help="Model ID for provider pricing (default: claude-sonnet-4-6)",
+    )
+    p_sim.add_argument(
+        "--cache",
+        choices=("warm", "expired", "cold"),
+        default="warm",
+        help="Simulated cache state (default: warm)",
+    )
+    p_sim.add_argument(
+        "--drift",
+        type=float,
+        default=0.0,
+        help="Simulated topic drift score 0.0 (on-topic) to 1.0 (full pivot)",
+    )
+    p_sim.add_argument(
+        "--horizon", type=int, default=8, help="Number of upcoming turns to simulate (default: 8)"
+    )
+    p_sim.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_sim.set_defaults(func=cmd_reroute_simulate)
+
+    # pack
+    p_pack = rrsub.add_parser(
+        "pack",
+        help="Generate a validated TIP-1.x Handoff Pak + seed prompt from a /v1/messages JSON payload",
+    )
+    p_pack.add_argument(
+        "--request-json", required=True, help="Path to /v1/messages JSON file (or '-' for stdin)"
+    )
+    p_pack.add_argument("--session", default="", help="Source session ID")
+    p_pack.add_argument("--model", default=None, help="Optional model ID override")
+    p_pack.add_argument("--out", default=None, help="Optional output file path (.pak.json)")
+    p_pack.add_argument(
+        "--prompt-only", action="store_true", help="Print only the paste-ready seed prompt"
+    )
+    p_pack.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_pack.set_defaults(func=cmd_reroute_pack)
+
+    # Default when `tokenpak reroute` is invoked with no subcommand -> status
+    p_rr.add_argument("--hours", type=int, default=24, help=argparse.SUPPRESS)
+    p_rr.add_argument("--all", action="store_true", help=argparse.SUPPRESS)
+    p_rr.add_argument("--db", default=None, help=argparse.SUPPRESS)
+    p_rr.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_rr.set_defaults(func=cmd_reroute_status)
+
+
+__all__ = [
+    "build_reroute_parser",
+    "cmd_reroute_check",
+    "cmd_reroute_pack",
+    "cmd_reroute_simulate",
+    "cmd_reroute_status",
+]

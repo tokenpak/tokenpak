@@ -13,11 +13,11 @@ def build_ica_parser(sub: Any) -> None:
     """Register the ``tokenpak ica`` subcommand family on ``sub``."""
     p_ica = sub.add_parser(
         "ica",
-        help="Compact agent handoff protocol (CTP), lazy ctx store, calibrated router, and fidelity gates",
+        help="TIP handoff protocol (CTP), lazy ctx:// store, calibrated router, and fidelity gates",
         description=(
-            "TokenPak ICA toolkit: validate CTP codebooks/schemas, manage content-addressed "
-            "lazy context chunks, evaluate multi-arm compression fidelity gates, and test "
-            "calibrated signed-effect model-tier routing."
+            "TIP Handoff & Lazy-Context Toolkit (backwards-compatible `ica` alias): "
+            "validate CTP codebooks/schemas, manage content-addressed ctx:// chunks, "
+            "evaluate multi-arm fidelity gates, and test calibrated signed-effect routing."
         ),
     )
     icasub = p_ica.add_subparsers(dest="ica_action", required=False)
