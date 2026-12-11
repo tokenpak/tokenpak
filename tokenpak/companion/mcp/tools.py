@@ -234,8 +234,77 @@ def _handle_check_budget(state: CompanionState, args: dict[str, Any]) -> str:
     return json.dumps(body, indent=2)
 
 
+def _list_local_reroute_handoffs(limit: int = 10) -> list[dict[str, Any]]:
+    """Return compact metadata for saved TIP-1.x Session Reroute Handoff Paks."""
+    try:
+        from tokenpak.proxy.reroute import load_reroute_config
+
+        hdir = load_reroute_config().resolved_handoff_dir()
+    except Exception:
+        return []
+    if not hdir.is_dir():
+        return []
+    entries: list[dict[str, Any]] = []
+    for fp in sorted(
+        hdir.glob("reroute_*.pak.json"), key=lambda p: p.stat().st_mtime, reverse=True
+    ):
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+            pak = raw.get("pak") if isinstance(raw, dict) else None
+            if not isinstance(pak, dict):
+                continue
+            meta = pak.get("reroute_metadata") or {}
+            entries.append(
+                {
+                    "pak_id": pak.get("pak_id") or fp.stem,
+                    "source_session_id": str(meta.get("source_session_id") or ""),
+                    "title": pak.get("title") or "",
+                    "path": str(fp),
+                    "created_at": (pak.get("source") or {}).get("created_at"),
+                }
+            )
+            if len(entries) >= limit:
+                break
+        except Exception:
+            continue
+    return entries
+
+
+def _load_local_reroute_handoff(target: str) -> Optional[str]:
+    """Load the seed prompt (or serialized Pak) for a saved TIP reroute Handoff Pak."""
+    target = target.strip()
+    if not target:
+        return None
+    try:
+        from tokenpak.proxy.reroute import load_reroute_config
+
+        hdir = load_reroute_config().resolved_handoff_dir()
+    except Exception:
+        return None
+    if not hdir.is_dir():
+        return None
+    files = sorted(hdir.glob("reroute_*.pak.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for fp in files:
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+            pak = raw.get("pak") if isinstance(raw, dict) else None
+            if not isinstance(pak, dict):
+                continue
+            meta = pak.get("reroute_metadata") or {}
+            src_sid = str(meta.get("source_session_id") or "")
+            pak_id = str(pak.get("pak_id") or "")
+            if target == "latest" or target in (src_sid, pak_id, fp.stem, fp.name):
+                seed = str(raw.get("seed_prompt") or "").strip()
+                if seed:
+                    return seed
+                return json.dumps(pak, indent=2)
+        except Exception:
+            continue
+    return None
+
+
 def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
-    """Load / list memory capsules via proxy /tpk/v1/capsules*."""
+    """Load / list memory capsules and TIP Session Reroute Handoff Paks."""
     session_id = str(args.get("session_id", "")).strip()
     raw_session_ids = args.get("session_ids")
     raw_include_journal = args.get("include_journal", False)
@@ -243,7 +312,8 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
         return json.dumps({"error": "include_journal must be a boolean"})
     include_journal = raw_include_journal
 
-    # Preserve the legacy single-session and list responses byte-for-byte.
+    # Preserve the legacy single-session and list responses byte-for-byte when
+    # no saved reroute handoff Paks are present.
     if raw_session_ids is None and not include_journal:
         if not session_id:
             status, body = _proxy_get("/tpk/v1/capsules", {"limit": 10})
@@ -251,6 +321,10 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
                 return json.dumps({"error": "proxy_unreachable", "detail": body.get("detail", "")})
             if status >= 400:
                 return json.dumps(body)
+            handoffs = _list_local_reroute_handoffs(limit=10)
+            if handoffs and isinstance(body, dict):
+                body = dict(body)
+                body["handoff_paks"] = handoffs
             return json.dumps(body, indent=2)
 
         # Carry the CALLER's session_id so the proxy can attribute the
@@ -263,8 +337,14 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
             params,
         )
         if status == 0:
+            handoff = _load_local_reroute_handoff(session_id)
+            if handoff is not None:
+                return handoff
             return json.dumps({"error": "proxy_unreachable", "detail": body.get("detail", "")})
         if status >= 400:
+            handoff = _load_local_reroute_handoff(session_id)
+            if handoff is not None:
+                return handoff
             return json.dumps(body)
         # Preserve the old behavior of returning the capsule CONTENT as a bare
         # string when a specific session was requested.
@@ -312,11 +392,19 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
             caller_params,
         )
         if status == 0:
+            handoff = _load_local_reroute_handoff(target)
+            if handoff is not None:
+                sections.append(f"[Pak: {target}]\n{handoff}")
+                continue
             body = {"error": "proxy_unreachable", "detail": body.get("detail", "")}
         if status < 400 and isinstance(body, dict) and "content" in body:
             content = str(body["content"])
         else:
-            content = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+            handoff = _load_local_reroute_handoff(target)
+            if handoff is not None:
+                content = handoff
+            else:
+                content = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
         sections.append(f"[Pak: {target}]\n{content}")
     return "\n\n".join(sections)
 
@@ -584,6 +672,128 @@ def _handle_vault_retrieve(state: CompanionState, args: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# TIP Control-Plane MCP tools (check_reroute, cache_audit, resolve_ctx)
+# Registered with core=False so lean-profile schema overhead stays zero.
+# ---------------------------------------------------------------------------
+
+
+def _handle_check_reroute(state: CompanionState, args: dict[str, Any]) -> str:
+    """Evaluate continue-vs-cold-start economics via proxy POST /v1/messages/reroute."""
+    session_id = str(
+        args.get("session_id") or state.session_id or current_session_id() or ""
+    ).strip()
+    model = str(args.get("model") or "claude-sonnet-4-6").strip()
+    messages = args.get("messages")
+    prompt = args.get("prompt")
+    if messages is None:
+        if isinstance(prompt, str) and prompt.strip():
+            messages = [{"role": "user", "content": prompt.strip()}]
+        else:
+            messages = [{"role": "user", "content": "Evaluate current session continuation."}]
+    elif not isinstance(messages, list):
+        return json.dumps({"error": "messages must be a list of {role, content} objects"})
+
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "emit_handoff_pak": bool(args.get("emit_handoff_pak", True)),
+    }
+    if session_id:
+        body["session_id"] = session_id
+    if args.get("system") is not None:
+        body["system"] = args["system"]
+    if args.get("horizon_turns") is not None:
+        try:
+            body["horizon_turns"] = max(1, int(args["horizon_turns"]))
+        except (TypeError, ValueError):
+            return json.dumps({"error": "horizon_turns must be an integer"})
+    if args.get("cache_warmth"):
+        body["cache_warmth"] = str(args["cache_warmth"])
+
+    status, resp = _proxy_post("/v1/messages/reroute", body)
+    if status == 0:
+        return json.dumps({"error": "proxy_unreachable", "detail": resp.get("detail", "")})
+    if status >= 400:
+        return json.dumps(resp)
+    return json.dumps(resp, indent=2)
+
+
+def _handle_cache_audit(state: CompanionState, args: dict[str, Any]) -> str:
+    """Query prompt-cache hit rate & invalidation forensics via proxy GET /v1/cache-audit."""
+    params: dict[str, Any] = {}
+    hours = args.get("hours", 24)
+    if hours is not None:
+        params["hours"] = hours
+    model = str(args.get("model") or "").strip()
+    if model:
+        params["model"] = model
+    session_id = str(args.get("session_id") or "").strip()
+    if session_id:
+        params["session_id"] = session_id
+
+    status, resp = _proxy_get("/v1/cache-audit", params)
+    if status == 0:
+        return json.dumps({"error": "proxy_unreachable", "detail": resp.get("detail", "")})
+    if status >= 400:
+        return json.dumps(resp)
+    return json.dumps(resp, indent=2)
+
+
+def _handle_resolve_ctx(state: CompanionState, args: dict[str, Any]) -> str:
+    """Tier-1 selective pull for a content-addressed ``ctx://`` artifact from ContextStore."""
+    import base64
+
+    raw_ref = str(args.get("sha256") or args.get("uri") or "").strip()
+    if raw_ref.startswith("ctx://"):
+        raw_ref = raw_ref[len("ctx://") :]
+    digest = raw_ref.strip().lower()
+    if not digest or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        return json.dumps(
+            {"error": "invalid_sha256", "detail": "provide a 64-hex sha256 or ctx://<sha256>"}
+        )
+
+    recipient = str(args.get("recipient") or state.session_id or "agent").strip()
+    try:
+        max_bytes = max(1, min(262_144, int(args.get("max_bytes", 16_384))))
+    except (TypeError, ValueError):
+        max_bytes = 16_384
+
+    store_arg = str(args.get("store_path") or _os.environ.get("TOKENPAK_CTX_STORE") or "").strip()
+    if store_arg:
+        db_path = Path(store_arg)
+    else:
+        from tokenpak import _paths
+
+        db_path = _paths.data_dir() / "ctx_store.db"
+
+    from tokenpak.ica.ctp import CTPError
+    from tokenpak.ica.ctx import ContextStore
+
+    store = ContextStore(db_path)
+    try:
+        blob = store.resolve_chunk(digest, recipient=recipient, max_bytes=max_bytes)
+    except CTPError as exc:
+        return json.dumps({"error": exc.code, "detail": str(exc)})
+
+    try:
+        text = blob.decode("utf-8")
+        return json.dumps(
+            {"sha256": digest, "bytes": len(blob), "encoding": "utf-8", "content": text},
+            indent=2,
+        )
+    except UnicodeDecodeError:
+        return json.dumps(
+            {
+                "sha256": digest,
+                "bytes": len(blob),
+                "encoding": "base64",
+                "content": base64.b64encode(blob).decode("ascii"),
+            },
+            indent=2,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Tool registry — add new tools here
 # ---------------------------------------------------------------------------
 
@@ -787,6 +997,109 @@ TOOLS: list[ToolDef] = [
             },
         },
         handler=_handle_vault_retrieve,
+    ),
+    ToolDef(
+        name="check_reroute",
+        description=(
+            "Evaluate whether continuing this session or cold-starting with a compact TIP Handoff Pak "
+            "is cheaper over the next turns (cache warmth, TTL cliff, and topic drift)."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Session ID to evaluate (default: current session)",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Model ID for pricing math (default: claude-sonnet-4-6)",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Next user turn text to test for topic drift and cost",
+                },
+                "messages": {
+                    "type": "array",
+                    "description": "Optional full messages array (overrides prompt)",
+                },
+                "horizon_turns": {
+                    "type": "integer",
+                    "description": "Remaining turns to amortize cold-start over",
+                },
+                "emit_handoff_pak": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Write a TIP Handoff Pak if cold-starting wins",
+                },
+                "cache_warmth": {
+                    "type": "string",
+                    "enum": ["warm", "expired", "cold"],
+                    "description": "Optional cache-warmth override for what-if checks",
+                },
+            },
+        },
+        handler=_handle_check_reroute,
+        core=False,
+    ),
+    ToolDef(
+        name="cache_audit",
+        description=(
+            "Run prompt-cache forensics over recent proxy requests: hit rate, client-vs-proxy "
+            "cache origin breakdown, and top prefix invalidation causes."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "hours": {
+                    "type": "integer",
+                    "default": 24,
+                    "description": "Lookback window in hours (default 24)",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model substring filter",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional session ID filter",
+                },
+            },
+        },
+        handler=_handle_cache_audit,
+        core=False,
+    ),
+    ToolDef(
+        name="resolve_ctx",
+        description=(
+            "Tier-1 selective pull for a content-addressed ctx://<sha256> artifact from the "
+            "local ICA ContextStore with recipient ACL and SHA-256 verification."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "sha256": {
+                    "type": "string",
+                    "description": "64-hex SHA-256 digest or ctx://<sha256> reference",
+                },
+                "recipient": {
+                    "type": "string",
+                    "description": "Recipient identity for ACL check (default: current session or agent)",
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "default": 16384,
+                    "description": "Maximum byte ceiling for selective pull (default 16384)",
+                },
+                "store_path": {
+                    "type": "string",
+                    "description": "Optional explicit SQLite ContextStore path",
+                },
+            },
+            "required": ["sha256"],
+        },
+        handler=_handle_resolve_ctx,
+        core=False,
     ),
 ]
 

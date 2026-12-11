@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TokenPak — Universal Content Compiler for LLMs.
+"""TokenPak — Local TIP Control Plane for Coding Agents.
 
 Public API surface for TokenPak.
 Formalizes importable classes for agent integrations, deployment, and testing.
 
 Quick start:
-    from tokenpak import TelemetryCollector, CacheManager, CompressionEngine, Budgeter
+    from tokenpak import TokenPakClient, wrap_anthropic, wrap_openai, tip_directive
+    from tokenpak import TelemetryCollector, CacheManager, Budgeter, Pak
 
 Sub-package imports:
+    from tokenpak.sdk import TokenPakClient, AsyncTokenPakClient, wrap_anthropic, wrap_openai
+    from tokenpak.tip import Pak, PakSubtype, TIPHeader
     from tokenpak.telemetry import TelemetryCollector
     from tokenpak.compression.engines import CompactionEngine, HeuristicEngine
     from tokenpak.core.registry import Block, BlockRegistry
@@ -127,6 +130,39 @@ def __getattr__(name: str) -> Any:
         "Handoff": lambda: (
             __import__("tokenpak.orchestration.handoff", fromlist=["HandoffWire"]).HandoffWire
         ),
+        # TIP Control-Plane SDK & Wrappers (lazy — zero startup overhead)
+        "TokenPakClient": lambda: (
+            __import__("tokenpak.sdk.client", fromlist=["TokenPakClient"]).TokenPakClient
+        ),
+        "AsyncTokenPakClient": lambda: (
+            __import__("tokenpak.sdk.client", fromlist=["AsyncTokenPakClient"]).AsyncTokenPakClient
+        ),
+        "SpendGuardBlockedError": lambda: (
+            __import__(
+                "tokenpak.sdk.client", fromlist=["SpendGuardBlockedError"]
+            ).SpendGuardBlockedError
+        ),
+        "SessionRerouteError": lambda: (
+            __import__("tokenpak.sdk.client", fromlist=["SessionRerouteError"]).SessionRerouteError
+        ),
+        "tip_directive": lambda: (
+            __import__("tokenpak.sdk.client", fromlist=["tip_directive"]).tip_directive
+        ),
+        "wrap_anthropic": lambda: (
+            __import__("tokenpak.sdk.wrappers", fromlist=["wrap_anthropic"]).wrap_anthropic
+        ),
+        "wrap_openai": lambda: (
+            __import__("tokenpak.sdk.wrappers", fromlist=["wrap_openai"]).wrap_openai
+        ),
+        # TIP Spine & Reroute (lazy)
+        "Pak": lambda: __import__("tokenpak.tip.pak", fromlist=["Pak"]).Pak,
+        "PakSubtype": lambda: __import__("tokenpak.tip.pak", fromlist=["PakSubtype"]).PakSubtype,
+        "evaluate_reroute": lambda: (
+            __import__("tokenpak.proxy.reroute", fromlist=["evaluate_reroute"]).evaluate_reroute
+        ),
+        "RerouteDecision": lambda: (
+            __import__("tokenpak.proxy.reroute", fromlist=["RerouteDecision"]).RerouteDecision
+        ),
     }
     if name in _lazy_map:
         val = _lazy_map[name]()
@@ -181,6 +217,19 @@ __all__ = [
     "HandoffWire",
     "ContextRef",
     "TokenPak",
+    # TIP Control-Plane SDK & Wrappers
+    "TokenPakClient",
+    "AsyncTokenPakClient",
+    "SpendGuardBlockedError",
+    "SessionRerouteError",
+    "tip_directive",
+    "wrap_anthropic",
+    "wrap_openai",
+    # TIP Spine & Session Reroute
+    "Pak",
+    "PakSubtype",
+    "evaluate_reroute",
+    "RerouteDecision",
     # CLI
     "main",
     # Sub-packages

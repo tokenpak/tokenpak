@@ -24,6 +24,7 @@ Token extraction
 Error handling
 --------------
 - 401/403 → TokenPakAuthError
+- 402 → SpendGuardBlockedError / SessionRerouteError (subclasses of TokenPakAdapterError)
 - timeout → TokenPakTimeoutError
 - ``error`` block in response → TokenPakAdapterError
 """
@@ -49,6 +50,12 @@ from tokenpak.sdk.base import (
     TokenPakConfigError,
     TokenPakTimeoutError,
 )
+from tokenpak.sdk.client import (
+    parse_control_plane_error as _parse_control_plane_error,
+)
+from tokenpak.sdk.client import (
+    parse_reroute_headers as _parse_reroute_headers,
+)
 
 _log = logging.getLogger("tokenpak.sdk.openai")
 
@@ -69,7 +76,7 @@ class OpenAIAdapter(TokenPakAdapter):
     Usage
     -----
     >>> adapter = OpenAIAdapter(
-    ...     base_url="http://127.0.0.1:8767",
+    ...     base_url="http://127.0.0.1:8766",
     ...     api_key="sk-...",
     ... )
     >>> response = adapter.call({
@@ -82,6 +89,7 @@ class OpenAIAdapter(TokenPakAdapter):
     provider_name: str = "openai"
 
     PROXY_PATH: str = "/v1/chat/completions"
+    RESPONSES_PROXY_PATH: str = "/v1/responses"
 
     # ── prepare_request ───────────────────────────────────────────────────
 
@@ -135,43 +143,57 @@ class OpenAIAdapter(TokenPakAdapter):
 
     # ── send ──────────────────────────────────────────────────────────────
 
-    def send(self, prepared_request: dict[str, Any]) -> dict[str, Any]:
-        """POST to ``{base_url}/v1/chat/completions`` through the proxy."""
+    def _post_json(self, path: str, payload: dict[str, Any], *, op_name: str) -> dict[str, Any]:
+        """POST JSON to ``{base_url}{path}`` with TIP headers, header capture, and 402 decoding."""
         if not _REQUESTS_AVAILABLE:
             raise TokenPakAdapterError(
-                "OpenAIAdapter.send: 'requests' package is required. "
+                f"OpenAIAdapter.{op_name}: 'requests' package is required. "
                 "Install with: pip install requests"
             )
 
-        url = f"{self.base_url}{self.PROXY_PATH}"
+        url = f"{self.base_url}{path}"
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
+            **self._tip_request_headers(),
         }
 
-        self.logger.debug("send POST %s model=%s", url, prepared_request.get("model"))
+        self.logger.debug("%s POST %s model=%s", op_name, url, payload.get("model"))
         t0 = time.monotonic()
 
         try:
             resp = _requests.post(
                 url,
                 headers=headers,
-                data=json.dumps(prepared_request, ensure_ascii=False).encode("utf-8"),
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 timeout=self.timeout_s,
             )
         except _requests.exceptions.Timeout as exc:
             raise TokenPakTimeoutError(
-                f"OpenAIAdapter.send: request timed out after {self.timeout_s}s."
+                f"OpenAIAdapter.{op_name}: request timed out after {self.timeout_s}s."
             ) from exc
         except _requests.exceptions.RequestException as exc:
-            raise TokenPakAdapterError(f"OpenAIAdapter.send: HTTP transport error: {exc}") from exc
+            raise TokenPakAdapterError(
+                f"OpenAIAdapter.{op_name}: HTTP transport error: {exc}"
+            ) from exc
 
         elapsed_ms = (time.monotonic() - t0) * 1000
-        self.logger.info("send complete status=%d elapsed_ms=%.1f", resp.status_code, elapsed_ms)
+        self.logger.info(
+            "%s complete status=%d elapsed_ms=%.1f", op_name, resp.status_code, elapsed_ms
+        )
+
+        resp_headers = getattr(resp, "headers", None) or {}
+        if hasattr(resp_headers, "items"):
+            self.last_reroute = _parse_reroute_headers(resp_headers)
+            req_id = resp_headers.get("X-TokenPak-Request-ID") or resp_headers.get(
+                "x-tokenpak-request-id"
+            )
+            if req_id:
+                self.last_request_id = str(req_id)
 
         if resp.status_code in (401, 403):
             raise TokenPakAuthError(
-                f"OpenAIAdapter.send: authentication failed (HTTP {resp.status_code}).",
+                f"OpenAIAdapter.{op_name}: authentication failed (HTTP {resp.status_code}).",
                 status_code=resp.status_code,
             )
 
@@ -180,8 +202,12 @@ class OpenAIAdapter(TokenPakAdapter):
                 err_body = resp.json()
             except Exception:
                 err_body = resp.text
+            if resp.status_code == 402:
+                typed = _parse_control_plane_error(402, err_body)
+                if typed is not None:
+                    raise typed
             raise TokenPakAdapterError(
-                f"OpenAIAdapter.send: proxy returned HTTP {resp.status_code}.",
+                f"OpenAIAdapter.{op_name}: proxy returned HTTP {resp.status_code}.",
                 status_code=resp.status_code,
                 raw=err_body,
             )
@@ -190,8 +216,46 @@ class OpenAIAdapter(TokenPakAdapter):
             return cast(dict[str, Any], resp.json())
         except Exception as exc:
             raise TokenPakAdapterError(
-                "OpenAIAdapter.send: response body is not valid JSON."
+                f"OpenAIAdapter.{op_name}: response body is not valid JSON."
             ) from exc
+
+    def send(self, prepared_request: dict[str, Any]) -> dict[str, Any]:
+        """POST to ``{base_url}/v1/chat/completions`` through the proxy."""
+        return self._post_json(self.PROXY_PATH, prepared_request, op_name="send")
+
+    def prepare_responses_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Validate and normalise an OpenAI Responses API (``/v1/responses``) payload."""
+        if "model" not in request or "input" not in request:
+            missing = sorted({"model", "input"} - set(request.keys()))
+            raise TokenPakConfigError(
+                f"OpenAIAdapter.prepare_responses_request: missing required fields: {missing}"
+            )
+        prepared = dict(request)
+        prepared.setdefault("stream", False)
+        return prepared
+
+    def send_responses(self, prepared_request: dict[str, Any]) -> dict[str, Any]:
+        """POST to ``{base_url}/v1/responses`` through the proxy."""
+        return self._post_json(
+            self.RESPONSES_PROXY_PATH, prepared_request, op_name="send_responses"
+        )
+
+    def call_responses(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Full pipeline for OpenAI's Responses API (``/v1/responses``)."""
+        prepared = self.prepare_responses_request(request)
+        raw_response = self.send_responses(prepared)
+        error = raw_response.get("error")
+        if error:
+            if isinstance(error, dict):
+                msg = error.get("message", str(error))
+                err_type = error.get("type", "unknown")
+            else:
+                msg, err_type = str(error), "unknown"
+            raise TokenPakAdapterError(
+                f"OpenAIAdapter.call_responses: provider error [{err_type}]: {msg}",
+                raw=raw_response,
+            )
+        return raw_response
 
     # ── parse_response ────────────────────────────────────────────────────
 
@@ -220,7 +284,7 @@ class OpenAIAdapter(TokenPakAdapter):
     # ── extract_tokens ────────────────────────────────────────────────────
 
     def extract_tokens(self, response: dict[str, Any]) -> dict[str, Any]:
-        """Extract OpenAI Chat Completions usage block."""
+        """Extract OpenAI Chat Completions or Responses API usage block."""
         usage = response.get("usage", {})
         if not usage:
             self.logger.warning("extract_tokens: no 'usage' block in response — returning zeros.")
@@ -232,10 +296,10 @@ class OpenAIAdapter(TokenPakAdapter):
                 "total": 0,
             }
 
-        input_tokens = int(usage.get("prompt_tokens", 0))
-        output_tokens = int(usage.get("completion_tokens", 0))
+        input_tokens = int(usage.get("prompt_tokens", usage.get("input_tokens", 0)))
+        output_tokens = int(usage.get("completion_tokens", usage.get("output_tokens", 0)))
 
-        details = usage.get("prompt_tokens_details") or {}
+        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
         cache_read = int(details.get("cached_tokens", 0))
 
         return {

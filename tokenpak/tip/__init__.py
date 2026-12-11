@@ -31,7 +31,9 @@ from __future__ import annotations
 from tokenpak.tip.cache_contract import CacheMissReason, CachePolicy
 from tokenpak.tip.capabilities import (
     ALL_OPTIMIZATION_CAPABILITIES,
+    CONTROL_PLANE_CAPABILITIES,
     MULTIPAK_CAPABILITIES,
+    TIP_CACHE_AUDIT_V1,
     TIP_CACHE_PROMPT_KEY_PRESERVED,
     TIP_CACHE_PROVIDER_AWARE,
     TIP_CACHE_PROXY_MANAGED,
@@ -53,6 +55,8 @@ from tokenpak.tip.capabilities import (
     TIP_PAK_PROMOTE,
     TIP_PAK_RECALL,
     TIP_ROUTE_CLASS_V1,
+    TIP_SESSION_REROUTE_V1,
+    TIP_SPEND_GUARD_V1,
     TIP_TELEMETRY_ATTRIBUTION_V1,
     TIP_TOOL_SCHEMA_STABILITY_V1,
 )
@@ -69,6 +73,18 @@ from tokenpak.tip.context_package import (
     PolicyDecision,
     context_level_label,
     parse_context_level,
+)
+from tokenpak.tip.control_plane_contract import (
+    ERR_SESSION_REROUTE_RECOMMENDED,
+    ERR_SPEND_GUARD_BLOCKED,
+    ERR_SPEND_GUARD_HARD_BLOCKED,
+    REROUTE_HEADER_NAMES,
+    TIP_CONTROL_PLANE_VERSION,
+    TIP_DIRECTIVE_KEYS,
+    CacheInvalidationReason,
+    RerouteHeaderContract,
+    SessionReroutePayload,
+    SpendGuardBlockPayload,
 )
 from tokenpak.tip.fidelity_contract import FidelityPolicy
 from tokenpak.tip.optimization_contract import OptimizationContract
@@ -129,6 +145,21 @@ __all__ = [
     "TIP_CONTEXT_COVERAGE",
     "TIP_CONTEXT_POLICY",
     "MULTIPAK_CAPABILITIES",
+    # Control Plane:
+    "TIP_SPEND_GUARD_V1",
+    "TIP_SESSION_REROUTE_V1",
+    "TIP_CACHE_AUDIT_V1",
+    "CONTROL_PLANE_CAPABILITIES",
+    "TIP_CONTROL_PLANE_VERSION",
+    "ERR_SPEND_GUARD_BLOCKED",
+    "ERR_SPEND_GUARD_HARD_BLOCKED",
+    "ERR_SESSION_REROUTE_RECOMMENDED",
+    "TIP_DIRECTIVE_KEYS",
+    "REROUTE_HEADER_NAMES",
+    "CacheInvalidationReason",
+    "SpendGuardBlockPayload",
+    "SessionReroutePayload",
+    "RerouteHeaderContract",
     # Enums
     "OptimizationRouteClass",
     "FidelityPolicy",
