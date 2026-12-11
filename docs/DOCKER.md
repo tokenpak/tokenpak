@@ -207,13 +207,18 @@ curl http://localhost:8766/health
 
 ### Health Check Response
 
-```json
+An `ok` response includes these fields (`...` marks omitted fields):
+
+```text
 {
- "status": "healthy",
+ "status": "ok",
  "version": "1.32.0",
- "uptime_seconds": 3600,
- "request_count": 15000,
- "last_request": "2026-03-10T06:30:00Z"
+ "requests_total": 0,
+ "requests_errors": 0,
+ "is_degraded": false,
+ "is_shutting_down": false,
+ "in_flight_requests": 0,
+ ...
 }
 ```
 
