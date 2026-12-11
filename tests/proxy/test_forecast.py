@@ -316,3 +316,70 @@ class TestBuildForecastResponse:
         # cache_hit_likelihood is 0.5, input_tokens > 0, so cached_tokens should be > 0
         assert result["cache_hit_likelihood"] > 0
         assert result["cached_tokens"] >= 0
+
+    def test_calibrated_request_forecast_uses_ttfb_and_output_quantiles(self, tmp_path):
+        """Real ttfb_ms & output_tokens percentiles must not be distorted by huge latency_ms outliers."""
+        db = tmp_path / "rich_monitor.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            """CREATE TABLE requests (
+                   id INTEGER PRIMARY KEY,
+                   model TEXT,
+                   session_id TEXT,
+                   status_code INTEGER,
+                   input_tokens INTEGER,
+                   output_tokens INTEGER,
+                   cache_read_tokens INTEGER,
+                   cache_creation_tokens INTEGER,
+                   ttfb_ms REAL,
+                   stream_duration_ms REAL,
+                   latency_ms REAL,
+                   timestamp TEXT
+               )"""
+        )
+        for i in range(40):
+            # Include a huge streaming latency_ms outlier on 2 rows; median ttfb_ms stays ~1200ms
+            lat = 180_000.0 if i < 2 else 3_200.0
+            conn.execute(
+                """INSERT INTO requests
+                   (model, session_id, status_code, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, ttfb_ms, stream_duration_ms, latency_ms, timestamp)
+                   VALUES (?, ?, 200, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    "claude-sonnet-4-6",
+                    "sess-live",
+                    2_000,
+                    180 if i < 36 else 420,
+                    18_000,
+                    0,
+                    1_200.0,
+                    2_000.0,
+                    lat,
+                    "2026-12-10T18:00:00Z",
+                ),
+            )
+        conn.commit()
+        conn.close()
+
+        from tokenpak.proxy.forecast_endpoint import build_calibrated_request_forecast
+
+        body = {
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": " ".join(["word"] * 500)}],
+        }
+        ac2 = build_forecast_response(body, str(db), session_id="sess-live")
+        assert 1000 <= ac2["ttfb_estimate_ms"] <= 1500
+        assert ac2["breakdown"]["output_estimate"] <= 220
+
+        res = build_calibrated_request_forecast(body, str(db), session_id="sess-live")
+        assert 1000 <= res["ttfb_estimate_ms"] <= 1500
+        assert res["output_tokens_p50"] <= 220
+        assert res["output_tokens_p90"] >= res["output_tokens_p50"]
+        assert res["cost_p90_usd"] >= res["cost_p50_usd"] > 0
+        assert res["duration_p90_ms"] >= res["duration_estimate_ms"] >= res["ttfb_estimate_ms"]
+        assert res["calibration"]["timing_source"] == "session+model"
+        assert res["calibration"]["output_source"] == "session+model"
+        assert 0.8 <= res["calibration"]["cache_read_share"] <= 0.95
+        assert (
+            res["cached_tokens"] + res["breakdown"]["cache_creates_estimate"] <= res["input_tokens"]
+        )

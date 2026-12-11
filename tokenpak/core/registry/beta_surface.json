@@ -3,6 +3,7 @@
   "policy": "Explicit allowlist of the commands TokenPak supports during beta. A command is supported when it is exercised end-to-end, its failure modes are understood, and its output is measured rather than estimated. Everything else stays reachable \u2014 nothing is deleted \u2014 but is absent from default discovery so the advertised surface is exactly the surface that works. Every command the parser exposes must appear in exactly one of 'supported' or 'excluded'; a test over the live parser enforces that, so a new verb cannot enter the product without a deliberate classification.",
   "supported": [
     "activate",
+    "cache-audit",
     "claude",
     "codex",
     "compress",
@@ -17,6 +18,7 @@
     "goals",
     "help",
     "home",
+    "ica",
     "index",
     "init",
     "integrate",
@@ -27,6 +29,7 @@
     "plan",
     "preview",
     "report",
+    "reroute",
     "restart",
     "route",
     "savings",

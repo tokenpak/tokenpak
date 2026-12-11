@@ -385,7 +385,7 @@ from tokenpak.vault.watcher import VaultWatcher, WatcherConfig
 path = {str(folder)!a}
 config = WatcherConfig(watch_paths=[path], use_gitignore=False, use_tokenpakignore=False)
 # POSIX cannot resolve a high surrogate through filesystem calls.
-normalization = (patch.object(Path, "resolve", lambda self: self)
+normalization = (patch.object(Path, "resolve", lambda self, *, strict=False: self)
                  if {path_kind!r} == "lone_surrogate" else nullcontext())
 with normalization:
     watcher = VaultWatcher(config)

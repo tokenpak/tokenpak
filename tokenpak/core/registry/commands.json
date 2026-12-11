@@ -830,6 +830,50 @@
       "usage": "/tokenpak uninstall [--soft|--hard]",
       "detail": "Un-route clients (--soft) or purge state and remove the package (--hard).",
       "related": []
+    },
+    {
+      "command": "ica",
+      "tier": "oss",
+      "category": "TIP Spine",
+      "description": "TIP handoff protocol (CTP), lazy ctx:// store, calibrated router, and fidelity gates (alias)",
+      "aliases": [],
+      "usage": "/tokenpak ica {status,packcheck,ctx,eval,route-eval,hook}",
+      "detail": "TIP handoff and lazy-context toolkit: validate CTP codebooks and schemas, manage content-addressed ctx:// chunks, evaluate multi-arm fidelity and cost gates, run calibrated deferral routing, and emit cache-stable hook prompts.",
+      "related": [
+        "reroute",
+        "pak",
+        "cache-audit"
+      ]
+    },
+    {
+      "command": "cache-audit",
+      "tier": "oss",
+      "category": "Analytics",
+      "description": "Prompt-cache forensics: hit rate, net cache savings, and invalidation root causes",
+      "aliases": [],
+      "usage": "/tokenpak cache-audit [--hours N | --all] [--model M] [--session S] [--json]",
+      "detail": "Inspect monitor.db read-only to report prompt-cache hit rates, net provider cache savings, per-model median TTFB and cache-read share, and top cache-invalidation causes.",
+      "related": [
+        "reroute",
+        "status",
+        "savings",
+        "cost"
+      ]
+    },
+    {
+      "command": "reroute",
+      "tier": "oss",
+      "category": "TIP Spine",
+      "description": "Continue-vs-cold-start session forecasting, topic-drift detection, and TIP Handoff Paks",
+      "aliases": [],
+      "usage": "/tokenpak reroute {status,check,simulate,pack} [options]",
+      "detail": "Calculate whether continuing an active cached or uncached session beats cold-starting a fresh session seeded with a compact TIP Handoff Pak, accounting for cache TTL expiration penalties and off-topic pivots.",
+      "related": [
+        "cache-audit",
+        "cost",
+        "status",
+        "pak"
+      ]
     }
   ]
 }

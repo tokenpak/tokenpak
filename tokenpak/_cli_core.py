@@ -480,6 +480,8 @@ _COMMAND_GROUPS = {
         ("doctor", "Run diagnostics"),
         ("diagnose", "Full health check"),
         ("dashboard", "Live dashboard"),
+        ("reroute", "Continue-vs-cold-start session rerouting & Handoff Paks"),
+        ("cache-audit", "Prompt-cache forensics & invalidation root causes"),
         ("timeline", "View savings trend"),
         ("attribution", "Savings by source"),
         ("recommendations", "Ranked, telemetry-backed actions"),
@@ -566,6 +568,9 @@ _EXTRA_KNOWN_COMMANDS = {
     "init",
     "monitor",
     "tip",
+    "reroute",
+    "cache-audit",
+    "ica",
     "features",
     "pakplan",
     "home",
@@ -765,29 +770,29 @@ def _print_quick_help() -> None:
     print(
         "Usage: tokenpak <command> [options]\n"
         "\n"
-        "TokenPak — LLM Proxy with Prompt Packing\n"
+        "TokenPak — TIP Control Plane for Coding Agents\n"
+        "  Spend Guard • Automatic Session Reroute • Prompt-Cache Forensics • Portable Paks\n"
         "\n"
         "Quick Start:\n"
         "  setup        Guided first-run setup\n"
-        "  start        Start the proxy (localhost:8766)\n"
+        "  start        Start the local proxy (localhost:8766)\n"
         "  stop         Stop the running proxy\n"
         "  restart      Restart the proxy\n"
+        "  status       Check proxy health, Spend Guard & savings\n"
+        "  reroute      Continue-vs-cold-start session forecasting & Handoff Paks\n"
+        "  cache-audit  Prompt-cache hit rate & invalidation forensics\n"
+        "  cost         View API spend & token telemetry\n"
+        "  savings      View verified savings ledger\n"
         "  logs         Show recent proxy logs\n"
-        "  serve        Serve the proxy (alias for start)\n"
-        "  demo         See Prompt Packing in action\n"
-        "  cost         View your API spend\n"
-        "  savings      View Savings Ledger\n"
-        "  status       Check proxy health\n"
         "\n"
         "Tools:\n"
-        "  index        Index a directory for compression\n"
-        "  config       Config management (sync, validate, migrate)\n"
-        "  dashboard    Real-time health dashboard\n"
+        "  dashboard    Real-time telemetry & Spend Guard dashboard\n"
         "  doctor       Run diagnostics & auto-fix issues\n"
-        "  preview      Preview compression dry-run (see token savings)\n"
-        "  compress     Compress text/JSON/code directly\n"
+        "  config       Config management (sync, validate, migrate)\n"
+        "  ica          TIP handoff (CTP), lazy ctx:// store & calibrated router\n"
+        "  index        Index a directory into your local context vault\n"
+        "  compress     Optional cache-safe text/JSON/code compaction\n"
         "  vault        Vault index health diagnostic and repair\n"
-        "  diff         Show context changes (Pro)\n"
         "  version      Show current version\n"
         "\n"
         "Run `tokenpak help` for all commands.\n"
@@ -820,7 +825,7 @@ def _print_full_help() -> None:
         print_full_help()
     except Exception:
         # Fallback to static help
-        print("TokenPak — LLM Proxy with Context Compression\n")
+        print("TokenPak — TIP Control Plane for Coding Agents\n")
         print("All Commands:\n")
         for group_name, commands in _COMMAND_GROUPS.items():
             print(f"  {group_name}:")
@@ -4517,6 +4522,9 @@ def build_parser() -> argparse.ArgumentParser:
     _build_codex_parser(sub)
     _build_creds_parser(sub)
     _build_pak_parser(sub)
+    _build_ica_parser(sub)
+    _build_cache_audit_parser(sub)
+    _build_reroute_parser(sub)
     _build_tip_parser(sub)
     _build_features_parser(sub)
     _build_pakplan_parser(sub)
@@ -4993,6 +5001,10 @@ def _print_savings_verification(verification: dict[str, object] | None) -> None:
 
 def cmd_savings(args: CommandArgs) -> None:
     """Show compression savings summary."""
+    import sqlite3
+
+    from ._json_output import dumps
+
     mode = resolve_mode(args)
     fmt = OutputFormatter("Savings", mode=mode, minimal=getattr(args, "minimal", False))
     days = getattr(args, "days", 30)
@@ -5000,20 +5012,41 @@ def cmd_savings(args: CommandArgs) -> None:
     verification = _savings_verification_payload() if getattr(args, "verify", False) else None
 
     # Try monitor.db first (proxy's live data source)
-    monitor_data = _monitor_db_savings(days=days)
+    try:
+        monitor_data = _monitor_db_savings(days=days)
+        fields = (
+            "actual_cost",
+            "cache_hit_rate",
+            "compressed_tokens",
+            "cache_read",
+            "total_input",
+            "total_output",
+        )
+        if not isinstance(monitor_data, dict) or not all(
+            isinstance(monitor_data.get(field), (int, float))
+            and not isinstance(monitor_data.get(field), bool)
+            for field in fields
+        ):
+            monitor_data = None
 
-    if monitor_data and monitor_data["actual_cost"] > 0:
-        actual = monitor_data["actual_cost"]
-        cache_hit_rate = monitor_data["cache_hit_rate"]
-        compressed = monitor_data["compressed_tokens"]
-        cache_read = monitor_data["cache_read"]
+        if monitor_data and monitor_data["actual_cost"] > 0:
+            actual = monitor_data["actual_cost"]
+            cache_hit_rate = monitor_data["cache_hit_rate"]
+            compressed = monitor_data["compressed_tokens"]
+            cache_read = monitor_data["cache_read"]
 
-        total_input = monitor_data["total_input"] + monitor_data["total_output"]
-        avg_rate = actual / total_input if total_input > 0 else 0
-        savings_amount = (cache_read + compressed) * avg_rate
-        estimated_without = actual + savings_amount
-        savings_pct = (savings_amount / estimated_without * 100) if estimated_without > 0 else 0
+            total_input = monitor_data["total_input"] + monitor_data["total_output"]
+            avg_rate = actual / total_input if total_input > 0 else 0
+            savings_amount = (cache_read + compressed) * avg_rate
+            estimated_without = actual + savings_amount
+            savings_pct = (savings_amount / estimated_without * 100) if estimated_without > 0 else 0
+        else:
+            monitor_data = None
+    except (OSError, sqlite3.Error, ValueError, TypeError, ArithmeticError):
+        # An unavailable monitor result keeps the existing telemetry fallback.
+        monitor_data = None
 
+    if monitor_data is not None:
         if mode == OutputMode.RAW or as_json:
             payload: dict[str, object] = {
                 "section": "savings",
@@ -5026,7 +5059,7 @@ def cmd_savings(args: CommandArgs) -> None:
             }
             if verification is not None:
                 payload["verification"] = verification
-            print(json.dumps(payload))
+            print(dumps(payload))
             return
 
         if fmt.minimal:
@@ -8636,6 +8669,27 @@ def _build_pak_parser(sub: Subparsers) -> None:
     from tokenpak.cli.commands.pak import build_pak_parser
 
     build_pak_parser(sub)
+
+
+def _build_ica_parser(sub: Subparsers) -> None:
+    """Register the ``tokenpak ica`` subcommand (CTP, lazy ctx, router, fidelity gate)."""
+    from tokenpak.cli.commands.ica import build_ica_parser
+
+    build_ica_parser(sub)
+
+
+def _build_cache_audit_parser(sub: Subparsers) -> None:
+    """Register the ``tokenpak cache-audit`` prompt-cache forensics command."""
+    from tokenpak.cli.commands.cache_audit import build_cache_audit_parser
+
+    build_cache_audit_parser(sub)
+
+
+def _build_reroute_parser(sub: Subparsers) -> None:
+    """Register the ``tokenpak reroute`` session continue-vs-cold-start command."""
+    from tokenpak.cli.commands.reroute import build_reroute_parser
+
+    build_reroute_parser(sub)
 
 
 def _build_tip_parser(sub: Subparsers) -> None:

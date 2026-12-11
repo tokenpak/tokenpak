@@ -578,7 +578,7 @@ def test_doctor_displays_default_monitor_db_path_in_strict_utf8(
     if fixture == "posix-undecodable":
         home = request.getfixturevalue("surrogate_home") / ".tpk"
         home.mkdir()
-        expected_dir = str(home).replace("\udcff", "\\xff")
+        expected_path = str(home / "monitor.db").replace("\udcff", "\\xff")
     else:
         # A filesystem that rejects the name still gets the same check from a patched home.
         monkeypatch.delenv("TOKENPAK_DB", raising=False)
@@ -586,12 +586,12 @@ def test_doctor_displays_default_monitor_db_path_in_strict_utf8(
         home = tmp_path / "caf\u00e9-\ud800"
         monkeypatch.setattr(_paths, "home", lambda: home)
         monkeypatch.setattr(_paths, "monitor_db", lambda *a, **k: None)
-        expected_dir = str(home).replace("\ud800", "\\ud800")
+        expected_path = str(home / "monitor.db").replace("\ud800", "\\ud800")
 
     code, text, parsed = _doctor_strict_utf8(mode)
 
     assert code in (1, 2)
-    expected = f"Monitor DB          not found \u2014 {expected_dir}/monitor.db"
+    expected = f"Monitor DB          not found \u2014 {expected_path}"
     assert "caf\u00e9-" in expected
     _expect_in_mode(mode, parsed, text, "db_rowcount", message=expected)
     if mode == "json":
