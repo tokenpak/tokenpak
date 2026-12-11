@@ -68,8 +68,19 @@ def digest(data: bytes) -> str:
 
 
 def decode(data: bytes) -> object:
+    def reject_constant(value: str) -> None:
+        raise Invalid(f"non-finite JSON constant: {value}")
+
+    def finite_float(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise Invalid("non-finite JSON number")
+        return number
+
     try:
-        return json.loads(data)
+        # Check tokens before object construction: a later duplicate key must
+        # not hide a non-finite value, including in otherwise unused metadata.
+        return json.loads(data, parse_constant=reject_constant, parse_float=finite_float)
     except (ValueError, RecursionError) as exc:
         raise Invalid(f"unreadable JSON: {type(exc).__name__}") from exc
 
