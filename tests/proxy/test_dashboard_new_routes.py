@@ -244,3 +244,91 @@ class TestMetricsDashboardWindow:
         ps = _make_server(tmp_path)
         body = _get(ps, "/metrics/dashboard")
         assert "sessions" in body
+
+    def test_sessions_batched_p50_latency(self, tmp_path):
+        import sqlite3
+
+        ps = _make_server(tmp_path)
+        conn = sqlite3.connect(str(ps.monitor.db_path))
+        try:
+            for sid, lat in (
+                ("sess-a", 100),
+                ("sess-a", 300),
+                ("sess-a", 200),
+                ("sess-b", 40),
+                ("sess-b", 80),
+            ):
+                conn.execute(
+                    "INSERT INTO requests (timestamp, model, session_id, input_tokens, "
+                    "output_tokens, estimated_cost, latency_ms) "
+                    "VALUES ('2026-12-11T12:00:00', 'claude-sonnet-4-6', ?, 100, 50, 0.01, ?)",
+                    (sid, lat),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        body = _get(ps, "/metrics/dashboard")
+        by_sid = {s["session_id"]: s for s in body["sessions"]}
+        assert by_sid["sess-a"]["latency_p50"] == 200
+        assert by_sid["sess-b"]["latency_p50"] == 60
+
+
+# ---------------------------------------------------------------------------
+# /v1/reroute/scan & /v1/spend-guard/summary (TIP Mission Control endpoints)
+# ---------------------------------------------------------------------------
+
+
+class TestRerouteScanRoute:
+    def test_returns_config_and_scan_payload(self, tmp_path):
+        ps = _make_server(tmp_path)
+        body = _get(ps, "/v1/reroute/scan?hours=24")
+        assert "config" in body
+        assert "scan" in body
+        assert "mode" in body["config"]
+        assert "enabled" in body["config"]
+        assert "sessions_scanned" in body["scan"]
+        assert "reroute_candidates" in body["scan"]
+        assert "estimated_saveable_usd" in body["scan"]
+        assert isinstance(body["scan"]["sessions"], list)
+
+    def test_supports_all_window_param(self, tmp_path):
+        ps = _make_server(tmp_path)
+        body = _get(ps, "/v1/reroute/scan?hours=all")
+        assert body["scan"]["sessions_scanned"] == 0
+        assert body["scan"]["reroute_candidates"] == 0
+
+
+class TestSpendGuardSummaryRoute:
+    def test_returns_policy_and_window_spend(self, tmp_path):
+        ps = _make_server(tmp_path)
+        _insert_request(
+            ps.monitor.db_path,
+            model="claude-sonnet-4-6",
+            input_tokens=500,
+            output_tokens=100,
+            estimated_cost=1.25,
+        )
+        _insert_request(
+            ps.monitor.db_path,
+            model="claude-sonnet-4-6",
+            input_tokens=500,
+            output_tokens=100,
+            estimated_cost=0.75,
+        )
+        body = _get(ps, "/v1/spend-guard/summary?hours=24")
+        assert "config" in body
+        assert "window" in body
+        assert "counts" in body
+        assert "recent_events" in body
+        assert body["window_hours"] == 24
+        assert body["window"]["requests"] == 2
+        assert abs(body["window"]["spend_usd"] - 2.0) < 1e-4
+        assert body["window"]["burn_usd_per_hr"] >= 0.0
+
+    def test_supports_all_window_and_disabled_monitor(self, tmp_path):
+        ps = _make_server(tmp_path, with_monitor=False)
+        body = _get(ps, "/v1/spend-guard/summary?hours=all")
+        assert body["window_hours"] is None
+        assert "config" in body
+        assert isinstance(body["recent_events"], list)
