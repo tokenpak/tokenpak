@@ -271,12 +271,14 @@ class JournalStore:
             unavailable = {}
             text = {}
             for name in ("entry_type", "content"):
-                try:
-                    codec = encoding if row[f"{name}_kind"] == "text" else "utf-8"
-                    text[name] = row[name].decode(codec)
-                except UnicodeDecodeError:
-                    text[name] = ""
-                    unavailable[name] = "invalid_text"
+                if row[f"{name}_kind"] == "text":
+                    try:
+                        text[name] = row[name].decode(encoding)
+                        continue
+                    except UnicodeDecodeError:
+                        pass
+                text[name] = ""
+                unavailable[name] = "invalid_text"
             metadata = {}
             try:
                 raw = row["metadata_json"]
