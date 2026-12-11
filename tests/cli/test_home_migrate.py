@@ -916,16 +916,18 @@ def test_yaml_merge_keeps_same_type_duplicate_keys(homes, text, expected, nested
     if nested:
         text = "section:\n" + "".join("  " + line for line in text.splitlines(keepends=True))
         expected = {"section": expected}
-    _config_fixture(legacy, canonical, "extra: 3\n", text)
+    original = text.encode("utf-8")
+    source = legacy / "config.yaml"
+    target = canonical / "config.yaml"
+    canonical.mkdir()
+    source.write_bytes(b"extra: 3\n")
+    target.write_bytes(original)
 
     assert run(apply=True) == 0
-    target = canonical / "config.yaml"
-    assert target.read_bytes() == (text + "extra: 3\n").encode("utf-8")
+    assert target.read_bytes() == original + b"extra: 3\n"
     assert yaml.safe_load(target.read_bytes()) == {**expected, "extra": 3}
-    assert (legacy / "config.yaml").read_bytes() == b"extra: 3\n"
-    assert [p.read_bytes() for p in (canonical / "backups").rglob("config.yaml")] == [
-        text.encode("utf-8")
-    ]
+    assert source.read_bytes() == b"extra: 3\n"
+    assert [p.read_bytes() for p in (canonical / "backups").rglob("config.yaml")] == [original]
 
 
 def test_config_merge_adds_legacy_only_sections_and_keeps_comments(homes, capsys):
@@ -3770,7 +3772,7 @@ def test_shown_escapes_every_lone_surrogate_and_keeps_valid_unicode(text, shown)
     stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="strict", newline="\n")
     home_migrate._emit(text, file=stream)
     stream.flush()
-    assert stream.buffer.getvalue().decode("utf-8") == shown + os.linesep
+    assert stream.buffer.getvalue().decode("utf-8") == shown + "\n"
 
 
 def _strict_doctor(home: Path, cwd: Path, *args: str, **env_extra: str):
