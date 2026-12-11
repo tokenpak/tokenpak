@@ -983,17 +983,23 @@ def _merged_text(
     return None, False
 
 
+def _migration_config_path(root: Path) -> Path:
+    """Resolve the registered YAML entry within a migration root."""
+    from tokenpak import _paths
+
+    return root / _paths.CONFIG_CANONICAL
+
+
 def shadowed_settings(legacy: Path, canonical: Path) -> list[str]:
     """Settings in the legacy ``config.yaml`` that the canonical one lacks.
 
     Only the canonical file is read once both exist, so these are ignored.
     Empty when either file is missing or does not parse.
     """
-    from tokenpak import _paths
-
-    name = _paths.CONFIG_CANONICAL
-    old = _load_mapping(legacy / name) if (legacy / name).is_file() else None
-    new = _load_mapping(canonical / name) if (canonical / name).is_file() else None
+    legacy_config = _migration_config_path(legacy)
+    canonical_config = _migration_config_path(canonical)
+    old = _load_mapping(legacy_config) if legacy_config.is_file() else None
+    new = _load_mapping(canonical_config) if canonical_config.is_file() else None
     if old is None or new is None:
         return []
     return _compare_settings(new, old)[0]

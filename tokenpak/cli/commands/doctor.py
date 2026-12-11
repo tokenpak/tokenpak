@@ -1019,7 +1019,13 @@ def run_doctor(
     if not _paths.is_legacy_active() and not os.environ.get(_paths.ENV_VAR, "").strip():
         import tempfile
 
-        from tokenpak.cli.commands.home_migrate import MERGE, _Ctx, _process, shadowed_settings
+        from tokenpak.cli.commands.home_migrate import (
+            MERGE,
+            _Ctx,
+            _migration_config_path,
+            _process,
+            shadowed_settings,
+        )
 
         legacy = _paths.legacy_home()
         canonical = _paths.canonical_home()
@@ -1033,8 +1039,8 @@ def run_doctor(
             names = ", ".join(shadowed[:5]) + (
                 f" and {len(shadowed) - 5} more" if len(shadowed) > 5 else ""
             )
-            legacy_config = legacy / "config.yaml"
-            canonical_config = canonical / "config.yaml"
+            legacy_config = _migration_config_path(legacy)
+            canonical_config = _migration_config_path(canonical)
             effective = yaml_path
             if effective == legacy_config:
                 label = "Active legacy settings"
