@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-11T14:57:08Z",
+  "generated_at": "2026-12-11T15:11:48Z",
   "package_version": "1.32.0",
   "symbols": [
     {
@@ -9470,6 +9470,10 @@
     {
       "module": "tokenpak.proxy.cache",
       "name": "get_cache"
+    },
+    {
+      "module": "tokenpak.proxy.cache_audit",
+      "name": "run_cache_audit"
     },
     {
       "module": "tokenpak.proxy.cache_invalidation_alerts",

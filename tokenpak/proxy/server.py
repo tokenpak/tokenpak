@@ -1324,7 +1324,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from urllib.parse import parse_qs as _pqs_ca
             from urllib.parse import urlparse as _up_ca
 
-            from tokenpak.cli.commands.cache_audit import run_cache_audit as _run_ca
+            from tokenpak.proxy.cache_audit import run_cache_audit as _run_ca
             from tokenpak.proxy.config import MONITOR_DB as _CA_DB
 
             qs = _pqs_ca(_up_ca(path).query)
@@ -1379,7 +1379,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             continue
                         meta = pak_obj.get("reroute_metadata") or {}
                         src_sid = str(meta.get("source_session_id") or "")
-                        if sess_filter and sess_filter not in (src_sid, fp.stem, str(pak_obj.get("pak_id") or "")):
+                        if sess_filter and sess_filter not in (
+                            src_sid,
+                            fp.stem,
+                            str(pak_obj.get("pak_id") or ""),
+                        ):
                             continue
                         items.append(
                             {
