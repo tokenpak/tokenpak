@@ -54,8 +54,9 @@ Environment variable overrides:
 - `TOKENPAK_REROUTE_WRITE_HANDOFF=1|0`
 
 Set `write_handoff_pak: true` or `TOKENPAK_REROUTE_WRITE_HANDOFF=1` to enable proxy-managed
-handoff files. TokenPak applies its DLP and credential redaction rules before shortening seed
-text. The default directory is `<home>/paks/handoffs/`. On POSIX systems, the handoffs
+handoff files. TokenPak applies its DLP and credential redaction rules to the seed text,
+session label and model in the handoff. The default directory is `<home>/paks/handoffs/`.
+Files for named sessions use a stable session digest in the filename. On POSIX systems, the handoffs
 directory uses mode `0700` and saved JSON files use mode `0600`, including on reuse.
 
 ---

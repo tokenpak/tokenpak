@@ -774,6 +774,14 @@ def build_reroute_handoff_pak(
         PakSubtype,
     )
 
+    for field, value in (("session_id", session_id), ("model", model)):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"{field} must contain valid UTF-8 text") from exc
+    display_session = _redact_handoff_text(session_id)
+    display_model = _redact_handoff_text(model)
+
     msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
     last_user = ""
     recent_assistant: list[str] = []
@@ -819,7 +827,7 @@ def build_reroute_handoff_pak(
     else:
         seed_lines.append("# TIP Session Handoff Pak")
         seed_lines.append(
-            f"Carried over from session `{session_id or 'local'}` (shed {tokens_shed:,} raw history tokens, est. savings ${savings_usd:.4f})."
+            f"Carried over from session `{display_session or 'local'}` (shed {tokens_shed:,} raw history tokens, est. savings ${savings_usd:.4f})."
         )
         if files_seen:
             seed_lines.append("Referenced files: " + ", ".join(sorted(files_seen)[:12]))
@@ -840,7 +848,7 @@ def build_reroute_handoff_pak(
         title=f"Session Reroute Handoff ({topic_drift.label})",
         summary=seed_prompt,
         scope=PakScope(
-            project=session_id or None,
+            project=display_session or None,
             topic=topic_drift.label,
         ),
         source=PakSource(
@@ -859,8 +867,8 @@ def build_reroute_handoff_pak(
     )
     pak_dict = pak.to_dict()
     pak_dict["reroute_metadata"] = {
-        "source_session_id": session_id,
-        "model": model,
+        "source_session_id": display_session,
+        "model": display_model,
         "topic_drift": drift_metadata,
         "referenced_files": sorted(files_seen)[:20],
         "next_task": clean_task[:1200],
@@ -877,10 +885,14 @@ def persist_handoff_pak(
     if not cfg.write_handoff_pak:
         return None
     try:
+        # Use the full identifier so distinct sessions with identical redactions
+        # or filename-safe spellings still have separate files.
+        file_id = (
+            hashlib.sha256(session_id.encode("utf-8")).hexdigest() if session_id else "default"
+        )
         out_dir = cfg.resolved_handoff_dir()
         out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        safe_sid = re.sub(r"[^a-zA-Z0-9_.-]+", "_", session_id or "default")[:48]
-        out_path = out_dir / f"reroute_{safe_sid}.pak.json"
+        out_path = out_dir / f"reroute_{file_id}.pak.json"
         payload = {"pak": pak_dict, "seed_prompt": seed_prompt}
         contents = json.dumps(payload, indent=2)
         if os.name == "posix":
