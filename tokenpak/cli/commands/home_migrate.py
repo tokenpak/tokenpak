@@ -668,7 +668,7 @@ def _json_equal(a: Path, b: Path) -> bool:
         return json.loads(a.read_text(encoding="utf-8")) == json.loads(
             b.read_text(encoding="utf-8")
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
 
 
