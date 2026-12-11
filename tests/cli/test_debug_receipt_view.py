@@ -115,7 +115,8 @@ def test_receipt_view_redacts_capture_path(monkeypatch, tmp_path):
     assert str(dest) not in redacted
 
     raw = _render_request_receipt(rid, redact=False)
-    assert str(dest) in raw
+    raw_payload = json.loads(raw)
+    assert raw_payload["debug_pointer"]["path"] == str(dest)
 
 
 def test_debug_cmd_routes_receipt(monkeypatch, tmp_path, capsys):
