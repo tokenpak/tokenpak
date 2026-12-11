@@ -115,13 +115,13 @@ def test_invalid_raw_metadata(journal, raw, reason):
 
 @pytest.mark.parametrize("field", ["content", "entry_type"])
 @pytest.mark.parametrize(
-    "raw,as_text",
-    [(b"\xff", False), (b"\xff", True), (b"\xed\xa0\x80", True)],
-    ids=["blob", "invalid-text", "surrogate-text"],
+    "raw",
+    [b"\xff", b"\xed\xa0\x80"],
+    ids=["invalid-text", "surrogate-text"],
 )
-def test_invalid_entry_text(journal, field, raw, as_text):
+def test_invalid_entry_text(journal, field, raw):
     _, path = journal
-    _insert(path, as_text=as_text, **{field: raw})
+    _insert(path, as_text=True, **{field: raw})
     status, payload, _ = _get()
     expected = _entry(**{field: ""})
     assert (status, payload) == (
@@ -130,6 +130,36 @@ def test_invalid_entry_text(journal, field, raw, as_text):
             "session_id": "session",
             "entries": [{**expected, "unavailable": {field: "invalid_text"}}],
         },
+    )
+
+
+@pytest.mark.parametrize("field", ["content", "entry_type"])
+@pytest.mark.parametrize(
+    "raw", ["café".encode(), b"", b"\xff"], ids=["valid-utf8", "empty", "invalid-utf8"]
+)
+def test_entry_blob(journal, field, raw):
+    _, path = journal
+    _insert(path, timestamp=3, metadata='{"keep":true}', **{field: raw})
+    status, payload, _ = _get()
+    expected = _entry(3, metadata={"keep": True}, **{field: ""})
+    assert (status, payload) == (
+        200,
+        {
+            "session_id": "session",
+            "entries": [{**expected, "unavailable": {field: "invalid_text"}}],
+        },
+    )
+
+
+@pytest.mark.parametrize("field", ["content", "entry_type"])
+@pytest.mark.parametrize("value", ["café", ""], ids=["non-ascii", "empty"])
+def test_entry_text(journal, field, value):
+    _, path = journal
+    _insert(path, **{field: value})
+    status, payload, _ = _get()
+    assert (status, payload) == (
+        200,
+        {"session_id": "session", "entries": [_entry(**{field: value})]},
     )
 
 
