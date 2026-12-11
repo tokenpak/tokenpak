@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-10T21:58:55Z",
+  "generated_at": "2026-12-11T06:16:56Z",
   "package_version": "1.32.0",
   "symbols": [
     {
@@ -1574,6 +1574,26 @@
     {
       "module": "tokenpak.cli.commands.replay",
       "name": "cmd_replay_show"
+    },
+    {
+      "module": "tokenpak.cli.commands.reroute",
+      "name": "build_reroute_parser"
+    },
+    {
+      "module": "tokenpak.cli.commands.reroute",
+      "name": "cmd_reroute_check"
+    },
+    {
+      "module": "tokenpak.cli.commands.reroute",
+      "name": "cmd_reroute_pack"
+    },
+    {
+      "module": "tokenpak.cli.commands.reroute",
+      "name": "cmd_reroute_simulate"
+    },
+    {
+      "module": "tokenpak.cli.commands.reroute",
+      "name": "cmd_reroute_status"
     },
     {
       "module": "tokenpak.cli.commands.retain",
@@ -11138,6 +11158,82 @@
     {
       "module": "tokenpak.proxy.request_pipeline",
       "name": "is_protected_content"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "CacheWarmth"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "DriftLabel"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "ERR_REROUTE_RECOMMENDED"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "HTTP_REROUTE"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "RerouteAction"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "RerouteConfig"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "RerouteDecision"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "RerouteMode"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "TopicDriftResult"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "TurnCostPoint"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "build_reroute_block_response"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "build_reroute_handoff_pak"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "compute_topic_drift"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "decompose_request_tokens"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "evaluate_reroute"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "has_reroute_skip_directive"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "load_reroute_config"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "persist_handoff_pak"
+    },
+    {
+      "module": "tokenpak.proxy.reroute",
+      "name": "scan_recent_reroute_opportunities"
     },
     {
       "module": "tokenpak.proxy.route_policy",
