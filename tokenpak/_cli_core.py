@@ -7920,6 +7920,8 @@ def _budget_tracker() -> "BudgetTracker":
 
 def cmd_cost(args: CommandArgs) -> None:
     """Show cost summary for a time period."""
+    from tokenpak import _json_output
+
     tracker = _budget_tracker()
     period = "monthly" if args.month else ("weekly" if args.week else "daily")
     as_json = getattr(args, "as_json", False)
@@ -7928,7 +7930,7 @@ def cmd_cost(args: CommandArgs) -> None:
         rows = tracker.by_model_summary(period=period)
         if as_json:
             print(
-                json.dumps(
+                _json_output.dumps(
                     {
                         "section": "cost",
                         "period": period,
@@ -7980,9 +7982,23 @@ def cmd_cost(args: CommandArgs) -> None:
     stats = _proxy_get("/stats")
     if stats:
         session = _json_object(stats.get("session"))
-        proxy_cost = _as_float(session.get("cost"))
-        proxy_saved = _as_float(session.get("cost_saved"))
-        saved_tokens = _as_int(session.get("saved_tokens"))
+
+        def session_cost(key: str) -> float:
+            value = session.get(key)
+            try:
+                return _as_float(value)
+            except OverflowError:
+                # Keep the sign for the existing availability decisions; the
+                # JSON writer represents an unrenderable amount as null.
+                return float("inf") if cast(int, value) > 0 else float("-inf")
+
+        proxy_cost = session_cost("cost")
+        proxy_saved = session_cost("cost_saved")
+        try:
+            saved_tokens = _as_int(session.get("saved_tokens"))
+        except OverflowError:
+            # Non-finite counts are unavailable, as with the existing NaN default.
+            saved_tokens = 0
         if proxy_cost > 0 or saved_tokens > 0:
             live_session = {
                 "cost_usd": proxy_cost,
@@ -7998,7 +8014,7 @@ def cmd_cost(args: CommandArgs) -> None:
 
     if as_json:
         print(
-            json.dumps(
+            _json_output.dumps(
                 {
                     "section": "cost",
                     "period": period,
