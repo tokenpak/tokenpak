@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
+import stat
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -22,6 +25,8 @@ import httpx
 
 from tokenpak import _paths
 from tokenpak.proxy.handlers.rate_limit import RateLimitBackoff
+
+_logger = logging.getLogger(__name__)
 
 RETRYABLE_UPSTREAM_EXCEPTIONS: tuple[type[Exception], ...] = (
     httpx.RemoteProtocolError,
@@ -416,7 +421,87 @@ def _windows_recovery_sddl() -> str:
         kernel.CloseHandle(token)
 
 
-def _set_windows_recovery_acl(path: Path, sddl: str) -> None:
+class _UnsafeWindowsRecoveryPath(PermissionError):
+    pass
+
+
+@contextmanager
+def _open_windows_recovery_path(
+    path: Path, *, directory: bool, acl: bool = False, share_write: bool = False
+):
+    """Open the actual object and deny rename or deletion while it is in use."""
+    import ctypes
+    from ctypes import wintypes
+
+    class FileInformation(ctypes.Structure):
+        _fields_ = [
+            ("attributes", wintypes.DWORD),
+            ("times", wintypes.FILETIME * 3),
+            ("volume_serial", wintypes.DWORD),
+            ("size_high", wintypes.DWORD),
+            ("size_low", wintypes.DWORD),
+            ("links", wintypes.DWORD),
+            ("index_high", wintypes.DWORD),
+            ("index_low", wintypes.DWORD),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.GetFileInformationByHandle.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(FileInformation),
+    )
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    access = 0x80  # FILE_READ_ATTRIBUTES
+    if acl:
+        access |= 0x60000  # READ_CONTROL | WRITE_DAC
+    share = 0x01 | (0x02 if share_write else 0)  # FILE_SHARE_READ | FILE_SHARE_WRITE
+    flags = 0x02200000  # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    handle = kernel.CreateFileW(str(path), access, share, None, 3, flags, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info = FileInformation()
+        if not kernel.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if (
+            info.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or bool(info.attributes & stat.FILE_ATTRIBUTE_DIRECTORY) != directory
+            or (not directory and info.links != 1)
+        ):
+            raise _UnsafeWindowsRecoveryPath("Unsafe Windows recovery path identity")
+        yield handle
+    finally:
+        kernel.CloseHandle(handle)
+
+
+@contextmanager
+def _windows_recovery_directory(path: Path):
+    # Check each component before creating anything below it and keep it open
+    # through publication. Never resolve a reparse point to its target.
+    absolute = Path(os.path.abspath(path))
+    if absolute == absolute.parent:
+        raise PermissionError("Windows recovery directory cannot be a volume root")
+    with ExitStack() as stack:
+        for directory in (*reversed(absolute.parents), absolute):
+            try:
+                stack.enter_context(_open_windows_recovery_path(directory, directory=True))
+            except FileNotFoundError:
+                directory.mkdir(exist_ok=True)
+                stack.enter_context(_open_windows_recovery_path(directory, directory=True))
+        yield absolute
+
+
+def _set_windows_recovery_acl(path: Path, sddl: str, *, directory: bool = False) -> None:
     import ctypes
     from ctypes import wintypes
 
@@ -428,13 +513,13 @@ def _set_windows_recovery_acl(path: Path, sddl: str) -> None:
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(wintypes.DWORD),
     )
-    security.SetFileSecurityW.argtypes = (
-        wintypes.LPCWSTR,
+    security.SetKernelObjectSecurity.argtypes = (
+        wintypes.HANDLE,
         wintypes.DWORD,
         ctypes.c_void_p,
     )
-    security.GetFileSecurityW.argtypes = (
-        wintypes.LPCWSTR,
+    security.GetKernelObjectSecurity.argtypes = (
+        wintypes.HANDLE,
         wintypes.DWORD,
         ctypes.c_void_p,
         wintypes.DWORD,
@@ -454,44 +539,109 @@ def _set_windows_recovery_acl(path: Path, sddl: str) -> None:
     ):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        # SetFileSecurity applies the DACL to this object without propagating
-        # changes to unrelated files a configured directory may contain.
-        dacl_security_information = 0x00000004
-        if not security.SetFileSecurityW(str(path), dacl_security_information, descriptor):
-            raise ctypes.WinError(ctypes.get_last_error())
-        size = wintypes.DWORD()
-        security.GetFileSecurityW(str(path), dacl_security_information, None, 0, ctypes.byref(size))
-        if not size.value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        actual = ctypes.create_string_buffer(size.value)
-        if not security.GetFileSecurityW(
-            str(path), dacl_security_information, actual, size, ctypes.byref(size)
-        ):
-            raise ctypes.WinError(ctypes.get_last_error())
-        control = wintypes.WORD()
-        revision = wintypes.DWORD()
-        if not security.GetSecurityDescriptorControl(
-            actual, ctypes.byref(control), ctypes.byref(revision)
-        ):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if not control.value & 0x1000:  # SE_DACL_PROTECTED
-            raise PermissionError("Windows recovery path did not retain a protected DACL")
+        # A handle-based ACL update affects only this object, without
+        # propagating changes to unrelated children of a configured directory.
+        with _open_windows_recovery_path(
+            path, directory=directory, acl=True, share_write=True
+        ) as handle:
+            dacl_security_information = 0x00000004
+            if not security.SetKernelObjectSecurity(handle, dacl_security_information, descriptor):
+                raise ctypes.WinError(ctypes.get_last_error())
+            size = wintypes.DWORD()
+            security.GetKernelObjectSecurity(
+                handle, dacl_security_information, None, 0, ctypes.byref(size)
+            )
+            if not size.value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            actual = ctypes.create_string_buffer(size.value)
+            if not security.GetKernelObjectSecurity(
+                handle, dacl_security_information, actual, size, ctypes.byref(size)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            control = wintypes.WORD()
+            revision = wintypes.DWORD()
+            if not security.GetSecurityDescriptorControl(
+                actual, ctypes.byref(control), ctypes.byref(revision)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not control.value & 0x1000:  # SE_DACL_PROTECTED
+                raise PermissionError("Windows recovery path did not retain a protected DACL")
     finally:
         kernel.LocalFree(descriptor)
 
 
-def _write_recovery_record(path: Path, text: str) -> None:
-    sddl = None
-    if os.name == "nt":
-        sddl = _windows_recovery_sddl()
-        _set_windows_recovery_acl(path.parent, sddl)
+def _is_windows_recovery_record(path: Path) -> bool:
+    try:
+        with path.open(encoding="utf-8") as record:
+            payload = json.load(record)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and isinstance(payload.get("request_id"), str)
+        and f"{payload['request_id']}.json" == path.name
+        and payload.get("supports_hidden_replay") is False
+        and isinstance(payload.get("continue_requires_visible_turn"), bool)
+        and isinstance(payload.get("recovery_status"), str)
+        and isinstance(payload.get("created_at"), (int, float))
+        and isinstance(payload.get("body_sha256"), str)
+        and isinstance(payload.get("body_preview_utf8"), str)
+    )
+
+
+def _protect_windows_recovery_records(directory: Path, sddl: str) -> None:
+    for candidate in directory.iterdir():
+        if not candidate.name.lower().endswith(".json"):
+            continue
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(_open_windows_recovery_path(candidate, directory=False))
+            except FileNotFoundError:
+                continue
+            except _UnsafeWindowsRecoveryPath:
+                # Leave unsafe entries alone. Publication refuses any collision.
+                continue
+            if _is_windows_recovery_record(candidate):
+                _set_windows_recovery_acl(candidate, sddl)
+
+
+def _write_windows_recovery_record(path: Path, text: str) -> None:
+    operation = "validate recovery directory"
+    try:
+        with _windows_recovery_directory(path.parent) as directory:
+            path = directory / path.name
+            operation = "protect recovery directory"
+            sddl = _windows_recovery_sddl()
+            _set_windows_recovery_acl(directory, sddl, directory=True)
+            operation = "protect existing recovery records"
+            _protect_windows_recovery_records(directory, sddl)
+            operation = "create recovery staging file"
+            record = tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False)
+            staged_path = Path(record.name)
+            try:
+                with record:
+                    operation = "protect staged recovery record"
+                    _set_windows_recovery_acl(staged_path, sddl)
+                    operation = "write staged recovery record"
+                    record.write(text)
+                operation = "publish recovery record"
+                # Windows rename fails atomically if the destination exists.
+                # A prior record keeps its identity even for a repeated request ID.
+                staged_path.rename(path)
+            finally:
+                staged_path.unlink(missing_ok=True)
+    except OSError:
+        # Exception details can include a request-controlled filename.
+        _logger.warning("Could not %s", operation)
+        raise
+
+
+def _write_posix_recovery_record(path: Path, text: str) -> None:
     # Stage each write in a private file and replace the record after closing it.
     record = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
     staged_path = Path(record.name)
     try:
         with record:
-            if sddl is not None:
-                _set_windows_recovery_acl(staged_path, sddl)
             record.write(text)
         staged_path.replace(path)
     finally:
@@ -524,8 +674,6 @@ def _recovery_dir() -> Path:
 
 def _prepare_recovery_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt":
-        return
     try:
         os.chmod(path, 0o700)
     except OSError:
@@ -548,14 +696,16 @@ def persist_failed_request_metadata(
     """Persist redacted metadata when the request ID can name a recovery record."""
 
     if not _valid_recovery_request_id(request_id):
+        _logger.warning("Could not validate recovery record name")
         return None
 
     try:
         recovery_dir = _recovery_dir()
         path = recovery_dir / f"{request_id}.json"
         if path.resolve().parent != recovery_dir.resolve():
-            return None
+            raise PermissionError("Recovery record resolves outside its directory")
     except (OSError, RuntimeError):
+        _logger.warning("Could not validate recovery record path")
         return None
 
     try:
@@ -580,8 +730,13 @@ def persist_failed_request_metadata(
         if os.environ.get("TOKENPAK_RETRY_PERSIST_BODY", "0") == "1":
             payload["body_utf8"] = body_bytes.decode("utf-8", errors="replace")
         text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-        _prepare_recovery_dir(recovery_dir)
-        _write_recovery_record(path, text)
+        if os.name == "nt":
+            _write_windows_recovery_record(path, text)
+        else:
+            _prepare_recovery_dir(recovery_dir)
+            _write_posix_recovery_record(path, text)
         return path
     except OSError:
+        if os.name != "nt":
+            _logger.warning("Could not write recovery record")
         return None
