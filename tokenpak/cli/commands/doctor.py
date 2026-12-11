@@ -1011,12 +1011,11 @@ def run_doctor(
     from tokenpak.core.config_loader import _read_config_yaml, config_read_path
 
     effective_config_path = config_read_path()
-    home_config_path = tokenpak_dir / _paths.CONFIG_CANONICAL
+    home_config_path = tokenpak_dir / "config.yaml"
     config_paths = [effective_config_path, home_config_path]
     if not os.environ.get(_paths.ENV_VAR, "").strip():
         config_paths.extend(
-            root / _paths.CONFIG_CANONICAL
-            for root in (_paths.canonical_home(), _paths.legacy_home())
+            root / "config.yaml" for root in (_paths.canonical_home(), _paths.legacy_home())
         )
     ignored_configs = []
     for path in dict.fromkeys(config_paths):
