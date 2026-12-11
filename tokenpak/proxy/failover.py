@@ -46,12 +46,8 @@ from typing import Dict, Iterator, List, Optional
 logger = logging.getLogger(__name__)
 
 
-def _config_path() -> Path:
-    """Resolve the failover config at call time.
-
-    Was bound to the legacy home at import, so TOKENPAK_HOME could never
-    take effect and a canonical install read a file it never writes.
-    """
+def _default_write_path() -> Path:
+    """Keep the existing template target, independent of runtime overrides."""
     from tokenpak import _paths
 
     found = _paths.resolve_existing("config.yaml")
@@ -111,12 +107,14 @@ def load_failover_config(path: Optional[Path] = None) -> FailoverConfig:
     - File is malformed (returns disabled config with warning)
 
     Args:
-        path: Override config file path (defaults to ~/.tokenpak/config.yaml)
+        path: Explicit config file path (defaults to the effective runtime YAML)
 
     Returns:
         FailoverConfig (may be disabled if file missing or invalid)
     """
-    cfg_path = path or _config_path()
+    from tokenpak.core.config_loader import config_read_path
+
+    cfg_path = path if path is not None else config_read_path()
 
     if not cfg_path.exists():
         return FailoverConfig(enabled=False)
@@ -130,10 +128,13 @@ def load_failover_config(path: Optional[Path] = None) -> FailoverConfig:
         return FailoverConfig(enabled=False)
 
     try:
-        with cfg_path.open() as f:
+        with cfg_path.open(encoding="utf-8") as f:
             raw = yaml.safe_load(f) or {}
     except Exception as exc:
         logger.warning("Failed to parse %s: %s — failover disabled", cfg_path, exc)
+        return FailoverConfig(enabled=False)
+
+    if not isinstance(raw, dict):
         return FailoverConfig(enabled=False)
 
     failover_raw = raw.get("failover", {})
@@ -143,7 +144,10 @@ def load_failover_config(path: Optional[Path] = None) -> FailoverConfig:
     enabled = bool(failover_raw.get("enabled", False))
     chain: List[ProviderEntry] = []
 
-    for entry in failover_raw.get("chain", []):
+    entries = failover_raw.get("chain", [])
+    if not isinstance(entries, list):
+        return FailoverConfig(enabled=False)
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
         provider = str(entry.get("provider", "")).lower()
@@ -313,7 +317,7 @@ def write_default_config(path: Optional[Path] = None, overwrite: bool = False) -
     Returns:
         Path the file was written to.
     """
-    cfg_path = path or _config_path()
+    cfg_path = path or _default_write_path()
     if cfg_path.exists() and not overwrite:
         return cfg_path
     cfg_path.parent.mkdir(parents=True, exist_ok=True)

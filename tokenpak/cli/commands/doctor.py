@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
 from tokenpak.cli.cli_doctor import _vault_index_block_count
+from tokenpak.core.config_loader import _read_only_config, config_read_path
 
 from ._loopback_url import same_endpoint
 
@@ -741,6 +742,7 @@ def _migration_receipt_date(receipt: dict[str, Any]) -> str:
     return date
 
 
+@_read_only_config()
 def run_doctor(
     fix: bool = False,
     output_json: bool = False,
@@ -762,6 +764,11 @@ def run_doctor(
     # Resolve through _paths so doctor reports the canonical home (~/.tpk/) when
     # present, and surfaces the legacy fallback when the user hasn't migrated.
     tokenpak_dir = _paths.home()
+    yaml_path = config_read_path()
+    config_path = yaml_path
+    config_override = os.environ.get("TOKENPAK_CONFIG", "").strip()
+    if not config_path.exists() and not config_override:
+        config_path = _paths.resolve_existing("config.json") or yaml_path
 
     # --- Lifecycle summary (default-visible; --lifecycle = only this) ---------
     # Built from honest, already-resolved probes: route state, the cached L1
@@ -772,11 +779,10 @@ def run_doctor(
 
         route_st, _ = _route_state()
         upd_st, upd_latest = _update_state()
-        from tokenpak import _paths as _tp_paths_lc
 
         return build_lifecycle_summary(
             version=_ver,
-            setup_present=_tp_paths_lc.is_configured(),
+            setup_present=config_path.exists(),
             route_state=route_st,
             proxy_state=_proxy_state(),
             proxy_owned=_proxy_owned(),
@@ -814,7 +820,7 @@ def run_doctor(
     # the one instruction that resolves them.
     # Same predicate the lifecycle panel uses, so the panel and the check list
     # cannot disagree about whether this install has been set up.
-    pre_setup = not _paths.is_configured()
+    pre_setup = not config_path.exists()
 
     from tokenpak.cli.commands.home_migrate import _shown, _shown_tree
 
@@ -1014,7 +1020,6 @@ def run_doctor(
         import tempfile
 
         from tokenpak.cli.commands.home_migrate import MERGE, _Ctx, _process, shadowed_settings
-        from tokenpak.core.config_loader import config_read_path
 
         legacy = _paths.legacy_home()
         canonical = _paths.canonical_home()
@@ -1029,8 +1034,8 @@ def run_doctor(
                 f" and {len(shadowed) - 5} more" if len(shadowed) > 5 else ""
             )
             legacy_config = legacy / config_name
-            canonical_config = _paths.config_write_path()
-            effective = config_read_path()
+            canonical_config = canonical / config_name
+            effective = yaml_path
             if effective == legacy_config:
                 label = "Active legacy settings"
                 detail = f"Settings from {effective} are in effect: {names}."
@@ -1038,12 +1043,16 @@ def run_doctor(
                 label = "Ignored settings" if effective == canonical_config else "Legacy settings"
                 detail = f"Settings are read from {effective}. Legacy-only settings: {names}."
 
+            detail += f" Home migration targets {canonical_config}."
+            if config_override:
+                detail += f" TOKENPAK_CONFIG stays active at {effective} after migration."
+
             # Plan only the YAML entry. The full migration may inspect databases
             # and other unrelated state.
             advice = "Run `tokenpak home migrate` to review the dry-run plan."
             try:
                 with tempfile.TemporaryDirectory(prefix="tokenpak-doctor-") as scratch:
-                    ctx = _Ctx(legacy, canonical, False, Path(scratch), "")
+                    ctx = _Ctx(legacy, canonical, apply=False, scratch=Path(scratch), stamp="")
                     _process(legacy_config, canonical_config, config_name, ctx)
             except OSError as error:
                 advice = f"Could not plan the YAML merge ({error}). {advice}"
@@ -1714,13 +1723,10 @@ def run_doctor(
     # for compatibility) and searches every read home. Looking only for
     # config.json here is what made doctor say "no config" right after a
     # successful setup.
-    from tokenpak import _paths as _tp_paths
-
-    config_path = _tp_paths.config_read_path()
-    if config_path is not None:
+    if config_path.exists():
         parse_error: str | None = None
         try:
-            text = config_path.read_text()
+            text = config_path.read_text(encoding="utf-8")
             if config_path.suffix == ".json":
                 json.loads(text)
             else:
@@ -1738,16 +1744,18 @@ def run_doctor(
                 f"Config file         {config_path} — could not be parsed",
                 detail=parse_error,
             )
-            fixes.append(("reset config", config_path))
+            if not config_override:
+                fixes.append(("reset config", config_path))
     else:
-        expected = _tp_paths.config_write_path()
+        expected = yaml_path
         _record(
             "config_file",
             "warn",
             f"Config file         {expected} — not found",
             detail="Run: tokenpak setup",
         )
-        fixes.append(("create config", expected))
+        if not config_override:
+            fixes.append(("create config", expected))
 
     # Disk usage
     try:
@@ -1859,12 +1867,12 @@ def run_doctor(
         pass
 
     # Failover config
-    failover_cfg_path = tokenpak_dir / "config.yaml"
+    failover_cfg_path = yaml_path
     if failover_cfg_path.exists():
         try:
             import yaml
 
-            with open(failover_cfg_path) as _f:
+            with failover_cfg_path.open(encoding="utf-8") as _f:
                 _fc = yaml.safe_load(_f) or {}
             fo = _fc.get("failover", {})
             if fo.get("enabled") and fo.get("chain"):
@@ -1889,7 +1897,7 @@ def run_doctor(
             _record(
                 "failover_config",
                 "warn",
-                f"Failover config     could not parse config.yaml: {_e}",
+                f"Failover config     could not parse {failover_cfg_path}: {_e}",
             )
     else:
         _record("failover_config", "pass", "Failover config     not configured (optional)")
@@ -1928,7 +1936,7 @@ def run_doctor(
                 "spend_guard",
                 "warn",
                 "Spend Guard         disabled — runaway requests will not be blocked pre-send",
-                detail=f"Set spend_guard.enabled=true in {tokenpak_dir}/config.yaml or unset TOKENPAK_SPEND_GUARD_ENABLED=0",
+                detail=f"Set spend_guard.enabled=true in {yaml_path} or unset TOKENPAK_SPEND_GUARD_ENABLED=0",
             )
     except ImportError:
         _record(

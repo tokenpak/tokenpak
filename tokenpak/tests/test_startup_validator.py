@@ -21,19 +21,6 @@ import pytest
 from tokenpak.core.startup_validator import setup_validation_logging, validate_on_startup
 
 
-@pytest.mark.xfail(
-    reason=(
-        "validate_on_startup() does `from tokenpak.cli_validate_config import "
-        "format_errors, validate_config_file` (tokenpak/core/startup_validator.py), "
-        "but the real module lives at tokenpak.cli.cli_validate_config -- a "
-        "pre-existing product bug (wrong import path), not a test-collection issue. "
-        "validate_on_startup has no callers elsewhere in the package, so nothing in "
-        "the live call path hits this. Left red-on-purpose (not deleted) to preserve "
-        "the regression signal for a product fix; strict=True so it flags loudly if "
-        "this starts working again without the marker being updated."
-    ),
-    strict=True,
-)
 class TestValidateOnStartupValid:
     """Tests for valid configurations."""
 
@@ -48,7 +35,7 @@ class TestValidateOnStartupValid:
         mock_validate.assert_called_once()
 
     @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.startup_validator.logger")
+    @patch("tokenpak.core.startup_validator.logger")
     def test_valid_config_logs_info(self, mock_logger, mock_validate):
         """Valid config logs info message."""
         mock_validate.return_value = (True, [])
@@ -69,19 +56,6 @@ class TestValidateOnStartupValid:
         mock_validate.assert_called_once()
 
 
-@pytest.mark.xfail(
-    reason=(
-        "validate_on_startup() does `from tokenpak.cli_validate_config import "
-        "format_errors, validate_config_file` (tokenpak/core/startup_validator.py), "
-        "but the real module lives at tokenpak.cli.cli_validate_config -- a "
-        "pre-existing product bug (wrong import path), not a test-collection issue. "
-        "validate_on_startup has no callers elsewhere in the package, so nothing in "
-        "the live call path hits this. Left red-on-purpose (not deleted) to preserve "
-        "the regression signal for a product fix; strict=True so it flags loudly if "
-        "this starts working again without the marker being updated."
-    ),
-    strict=True,
-)
 class TestValidateOnStartupInvalidWarnOnly:
     """Tests for invalid configs with warn_only=True (default)."""
 
@@ -98,7 +72,7 @@ class TestValidateOnStartupInvalidWarnOnly:
 
     @patch("tokenpak.cli.cli_validate_config.validate_config_file")
     @patch("tokenpak.cli.cli_validate_config.format_errors")
-    @patch("tokenpak.startup_validator.logger")
+    @patch("tokenpak.core.startup_validator.logger")
     def test_invalid_config_logs_warning_warn_only(self, mock_logger, mock_format, mock_validate):
         """Invalid config with warn_only=True logs warning."""
         mock_validate.return_value = (False, [{"field": "api_keys", "message": "Missing"}])
@@ -128,19 +102,6 @@ class TestValidateOnStartupInvalidWarnOnly:
         assert result is True
 
 
-@pytest.mark.xfail(
-    reason=(
-        "validate_on_startup() does `from tokenpak.cli_validate_config import "
-        "format_errors, validate_config_file` (tokenpak/core/startup_validator.py), "
-        "but the real module lives at tokenpak.cli.cli_validate_config -- a "
-        "pre-existing product bug (wrong import path), not a test-collection issue. "
-        "validate_on_startup has no callers elsewhere in the package, so nothing in "
-        "the live call path hits this. Left red-on-purpose (not deleted) to preserve "
-        "the regression signal for a product fix; strict=True so it flags loudly if "
-        "this starts working again without the marker being updated."
-    ),
-    strict=True,
-)
 class TestValidateOnStartupInvalidStrict:
     """Tests for invalid configs with warn_only=False (strict mode)."""
 
@@ -156,7 +117,7 @@ class TestValidateOnStartupInvalidStrict:
 
     @patch("tokenpak.cli.cli_validate_config.validate_config_file")
     @patch("tokenpak.cli.cli_validate_config.format_errors")
-    @patch("tokenpak.startup_validator.logger")
+    @patch("tokenpak.core.startup_validator.logger")
     def test_invalid_config_logs_error_strict(self, mock_logger, mock_format, mock_validate):
         """Invalid config with warn_only=False logs error."""
         mock_validate.return_value = (False, [{"field": "api_keys", "message": "Missing"}])
@@ -183,24 +144,11 @@ class TestValidateOnStartupInvalidStrict:
             validate_on_startup(warn_only=False)
 
 
-@pytest.mark.xfail(
-    reason=(
-        "validate_on_startup() does `from tokenpak.cli_validate_config import "
-        "format_errors, validate_config_file` (tokenpak/core/startup_validator.py), "
-        "but the real module lives at tokenpak.cli.cli_validate_config -- a "
-        "pre-existing product bug (wrong import path), not a test-collection issue. "
-        "validate_on_startup has no callers elsewhere in the package, so nothing in "
-        "the live call path hits this. Left red-on-purpose (not deleted) to preserve "
-        "the regression signal for a product fix; strict=True so it flags loudly if "
-        "this starts working again without the marker being updated."
-    ),
-    strict=True,
-)
 class TestValidateOnStartupExceptions:
     """Tests for exception handling during validation."""
 
     @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.startup_validator.logger")
+    @patch("tokenpak.core.startup_validator.logger")
     def test_validation_exception_warn_only(self, mock_logger, mock_validate):
         """Exception during validation is caught in warn mode."""
         mock_validate.side_effect = RuntimeError("Config file not found")
@@ -212,7 +160,7 @@ class TestValidateOnStartupExceptions:
         mock_logger.warning.assert_called()
 
     @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.startup_validator.logger")
+    @patch("tokenpak.core.startup_validator.logger")
     def test_validation_exception_strict(self, mock_logger, mock_validate):
         """Exception during validation is raised in strict mode."""
         mock_validate.side_effect = RuntimeError("Config file not found")
@@ -263,19 +211,6 @@ class TestSetupValidationLogging:
         assert logger.level == logging.INFO
 
 
-@pytest.mark.xfail(
-    reason=(
-        "validate_on_startup() does `from tokenpak.cli_validate_config import "
-        "format_errors, validate_config_file` (tokenpak/core/startup_validator.py), "
-        "but the real module lives at tokenpak.cli.cli_validate_config -- a "
-        "pre-existing product bug (wrong import path), not a test-collection issue. "
-        "validate_on_startup has no callers elsewhere in the package, so nothing in "
-        "the live call path hits this. Left red-on-purpose (not deleted) to preserve "
-        "the regression signal for a product fix; strict=True so it flags loudly if "
-        "this starts working again without the marker being updated."
-    ),
-    strict=True,
-)
 class TestConfigPathExpansion:
     """Tests for config path handling."""
 
@@ -308,19 +243,6 @@ class TestConfigPathExpansion:
         mock_validate.assert_called_once()
 
 
-@pytest.mark.xfail(
-    reason=(
-        "validate_on_startup() does `from tokenpak.cli_validate_config import "
-        "format_errors, validate_config_file` (tokenpak/core/startup_validator.py), "
-        "but the real module lives at tokenpak.cli.cli_validate_config -- a "
-        "pre-existing product bug (wrong import path), not a test-collection issue. "
-        "validate_on_startup has no callers elsewhere in the package, so nothing in "
-        "the live call path hits this. Left red-on-purpose (not deleted) to preserve "
-        "the regression signal for a product fix; strict=True so it flags loudly if "
-        "this starts working again without the marker being updated."
-    ),
-    strict=True,
-)
 class TestReturnValues:
     """Tests for return value semantics."""
 
@@ -354,19 +276,6 @@ class TestReturnValues:
         # Should not reach a point where it would return False
 
 
-@pytest.mark.xfail(
-    reason=(
-        "validate_on_startup() does `from tokenpak.cli_validate_config import "
-        "format_errors, validate_config_file` (tokenpak/core/startup_validator.py), "
-        "but the real module lives at tokenpak.cli.cli_validate_config -- a "
-        "pre-existing product bug (wrong import path), not a test-collection issue. "
-        "validate_on_startup has no callers elsewhere in the package, so nothing in "
-        "the live call path hits this. Left red-on-purpose (not deleted) to preserve "
-        "the regression signal for a product fix; strict=True so it flags loudly if "
-        "this starts working again without the marker being updated."
-    ),
-    strict=True,
-)
 class TestEdgeCases:
     """Tests for edge cases and boundary conditions."""
 
@@ -400,3 +309,45 @@ class TestEdgeCases:
         validate_on_startup(config_path="~/.tokenpak/config.yaml")
 
         mock_validate.assert_called_once()
+
+
+def test_startup_validates_effective_yaml_and_preserves_explicit_path(
+    tmp_path, monkeypatch, caplog
+):
+    from pathlib import Path
+
+    from tokenpak.cli.cli_validate_config import ConfigValidator
+
+    monkeypatch.setattr(ConfigValidator, "_is_port_available", lambda *_: True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    canonical = tmp_path / ".tpk" / "config.yaml"
+    legacy = tmp_path / ".tokenpak" / "config.yaml"
+    valid_config = (
+        "server: {port: 9000}\nproviders: {example: {endpoint: https://proxy.example.invalid/v1}}\n"
+    )
+    for path, text in ((canonical, " "), (legacy, valid_config)):
+        path.parent.mkdir()
+        path.write_text(text, encoding="utf-8")
+
+    caplog.set_level(logging.INFO, logger="tokenpak.startup")
+    assert validate_on_startup(warn_only=False)
+    assert str(legacy) in caplog.text
+
+    override = tmp_path / "override.yaml"
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(override))
+    override.write_text(valid_config.replace("9000", "9123"), encoding="utf-8")
+    assert validate_on_startup(warn_only=False)
+    assert str(override) in caplog.text
+
+    canonical.write_text(valid_config.replace("9000", "8766"), encoding="utf-8")
+    override.write_text("port: [", encoding="utf-8")
+    caplog.clear()
+    assert validate_on_startup(warn_only=True)
+    assert str(override) in caplog.text
+    with pytest.raises(ValueError, match="Invalid config"):
+        validate_on_startup(warn_only=False)
+    caplog.clear()
+    assert validate_on_startup(str(legacy), warn_only=False)
+    assert str(legacy) in caplog.text

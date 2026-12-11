@@ -150,3 +150,70 @@ class TestClearPidRespectsOverride:
                 },
             )
             assert live_pid.exists(), "clear_pid deleted a PID file outside TOKENPAK_HOME"
+
+
+def test_modern_validate_selects_runtime_yaml(tmp_path, monkeypatch, capsys):
+    from argparse import Namespace
+
+    from tokenpak import _cli_core
+    from tokenpak.cli.exit_codes import EXIT_CORRUPT_STATE, EXIT_NOT_CONFIGURED, EXIT_OK
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    canonical = tmp_path / ".tpk" / "config.yaml"
+    legacy = tmp_path / ".tokenpak" / "config.yaml"
+    for path in (canonical, legacy):
+        path.parent.mkdir()
+    monkeypatch.setattr(_cli_core, "_TOKENPAK_CFG", canonical.with_suffix(".json"))
+    legacy.write_text("port: 9000", encoding="utf-8")
+    args = Namespace(config=None)
+    for content, selected in ((None, legacy), ("  ", legacy), ("port: 8766", canonical)):
+        if content is not None:
+            canonical.write_text(content, encoding="utf-8")
+        assert _cli_core.cmd_config_validate(args) == EXIT_OK
+        assert str(selected) in capsys.readouterr().out
+
+    override = tmp_path / "override.yaml"
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(override))
+    assert _cli_core.cmd_config_validate(args) == EXIT_NOT_CONFIGURED
+    assert str(override) in capsys.readouterr().out
+    for content, code in (("port: 9123", EXIT_OK), ("port: [", EXIT_CORRUPT_STATE)):
+        override.write_text(content, encoding="utf-8")
+        assert _cli_core.cmd_config_validate(args) == code
+        assert str(override) in capsys.readouterr().out
+
+
+def test_proxy_main_keeps_runtime_config_discovery(tmp_path, monkeypatch):
+    import pytest
+
+    from tokenpak.core.config_loader import config_read_path
+    from tokenpak.proxy import server
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    canonical = tmp_path / ".tpk" / "config.yaml"
+    legacy = tmp_path / ".tokenpak" / "config.yaml"
+    for path, text in ((canonical, " "), (legacy, "port: 9000")):
+        path.parent.mkdir()
+        path.write_text(text, encoding="utf-8")
+
+    class ArgumentsApplied(Exception):
+        pass
+
+    def capture():
+        raise ArgumentsApplied(config_read_path())
+
+    monkeypatch.setattr(server, "_write_proxy_pid_file", capture)
+    override = tmp_path / "override.yaml"
+    explicit = tmp_path / "explicit.yaml"
+    for args, expected in (([], legacy), ([], override), (["--config", str(explicit)], explicit)):
+        if expected != legacy:
+            monkeypatch.setenv("TOKENPAK_CONFIG", str(override))
+        monkeypatch.setattr(sys, "argv", ["server", *args])
+        with pytest.raises(ArgumentsApplied) as applied:
+            server.main()
+        assert applied.value.args == (expected,)
+        if expected == legacy:
+            assert "TOKENPAK_CONFIG" not in os.environ

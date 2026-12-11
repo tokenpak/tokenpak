@@ -6,7 +6,7 @@ import os
 import sys
 from typing import Any, Optional
 
-from tokenpak import _paths
+from tokenpak.core.config_loader import config_read_path
 
 TOKENPAK_VARS = [
     ("TOKENPAK_PORT", "Proxy listen port"),
@@ -126,7 +126,7 @@ try:
         from tokenpak.cli.cli_validate_config import format_errors, validate_config_file
 
         if config_file is None:
-            config_file = str(_paths.write_home() / "config.yaml")
+            config_file = str(config_read_path())
 
         is_valid, errors = validate_config_file(config_file)
 

@@ -5,7 +5,7 @@ Runs validation on proxy startup and logs warnings for any config issues.
 Does NOT block startup (warning mode only) to allow graceful degradation.
 
 Usage:
-    from tokenpak.startup_validator import validate_on_startup
+    from tokenpak.core.startup_validator import validate_on_startup
 
     # Call once on proxy initialization
     validate_on_startup()  # Logs warnings, never raises exceptions
@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from tokenpak import _paths
+from tokenpak.core.config_loader import config_read_path
 
 logger = logging.getLogger("tokenpak.startup")
 
@@ -28,16 +28,16 @@ def validate_on_startup(config_path: Optional[str] = None, warn_only: bool = Tru
     Validate config at proxy startup.
 
     Args:
-        config_path: Path to config file (default: config.yaml in the TokenPak home)
+        config_path: Path to config file (default: the effective runtime YAML)
         warn_only: If True, log warnings but don't block startup. If False, raise on errors.
 
     Returns:
         True if valid, False if errors (but True if warn_only=True and errors exist)
     """
-    from tokenpak.cli_validate_config import format_errors, validate_config_file
+    from tokenpak.cli.cli_validate_config import format_errors, validate_config_file
 
     if config_path is None:
-        config_path = str(_paths.write_home() / "config.yaml")
+        config_path = str(config_read_path())
     expanded_path = str(Path(config_path).expanduser())
 
     try:

@@ -15,7 +15,6 @@ import math
 import os
 from dataclasses import asdict
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -34,25 +33,23 @@ _ROLLING_FIELDS = (
 
 def _raw_config():
     """Read the selected configuration without migration, caching or writes."""
-    from tokenpak import _paths
     from tokenpak.core import config_loader
 
-    override = os.environ.get("TOKENPAK_CONFIG", "").strip()
-    path = Path(override).expanduser() if override else _paths.config_read_path()
-    raw: dict[str, Any] = {}
-    if path is not None:
-        yaml_parser = getattr(config_loader, "_yaml", None)
-        parser = (
-            getattr(yaml_parser, "safe_load", None)
-            if yaml_parser is not None
-            else getattr(getattr(config_loader, "_json", None), "load", None)
-        )
-        if not callable(parser):
-            raise ValueError("config parser unavailable")
-        with path.open(encoding="utf-8") as handle:
-            raw = parser(handle)
-        if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):
-            raise ValueError("config must be an object")
+    path = config_loader.config_read_path()
+    if not path.exists() and not os.environ.get("TOKENPAK_CONFIG", "").strip():
+        return {}
+    yaml_parser = getattr(config_loader, "_yaml", None)
+    parser = (
+        getattr(yaml_parser, "safe_load", None)
+        if yaml_parser is not None
+        else getattr(getattr(config_loader, "_json", None), "load", None)
+    )
+    if not callable(parser):
+        raise ValueError("config parser unavailable")
+    with path.open(encoding="utf-8") as handle:
+        raw = parser(handle)
+    if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):
+        raise ValueError("config must be an object")
     return raw
 
 
