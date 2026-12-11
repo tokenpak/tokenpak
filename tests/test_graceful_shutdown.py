@@ -397,6 +397,15 @@ class TestSignalHandling:
 
     pytestmark = pytest.mark.needs_proxy
 
+    @staticmethod
+    def _send_signal_and_wait(srv, signum):
+        srv._handle_signal(signum, None)
+        stop_thread = srv._signal_stop_thread
+        # The worker clears its handle when shutdown finishes.
+        if stop_thread is not None:
+            stop_thread.join(timeout=5)
+            assert not stop_thread.is_alive(), "Signal-triggered shutdown did not finish"
+
     def test_signal_handler_installed_in_main_thread(self):
         """
         _handle_signal is wired to SIGTERM/SIGINT.
@@ -409,25 +418,18 @@ class TestSignalHandling:
         """Calling _handle_signal directly triggers shutdown."""
         srv = ProxyServer(host="127.0.0.1", port=free_port(), shutdown_timeout=0.1)
         srv.start(blocking=False)
-        time.sleep(0.1)
-
         assert not srv.shutdown.is_shutting_down
 
-        # Simulate signal delivery (calls _handle_signal with SIGTERM)
-        # spawn a thread so stop() doesn't block our test
-        srv._handle_signal(signal.SIGTERM, None)
-        time.sleep(0.5)  # let the background stop() complete
-
+        self._send_signal_and_wait(srv, signal.SIGTERM)
         assert srv.shutdown.is_shutting_down
 
     def test_handle_signal_sigint_also_works(self):
         srv = ProxyServer(host="127.0.0.1", port=free_port(), shutdown_timeout=0.1)
         srv.start(blocking=False)
-        time.sleep(0.1)
 
-        srv._handle_signal(signal.SIGINT, None)
-        time.sleep(0.5)
+        assert not srv.shutdown.is_shutting_down
 
+        self._send_signal_and_wait(srv, signal.SIGINT)
         assert srv.shutdown.is_shutting_down
 
 

@@ -1,0 +1,70 @@
+{
+  "id": "state-0.1",
+  "version": "0.1",
+  "ctp": "0.1",
+  "title": "CTP state schema 0.1: structured handoff state emitted by a sender agent",
+  "unknown_category": "unknown",
+  "limits": {"strings_max_count": 2, "string_max_bytes": 240},
+  "ref_kinds": {
+    "commit": "Git commit SHA or prefix",
+    "task": "Work item or task identifier",
+    "pr": "Pull request number or identifier",
+    "file": "Repository-relative file path",
+    "uri": "Content-addressed or external URI",
+    "error_class": "Structured error classification identifier",
+    "file_count": "Number of changed files as a decimal integer"
+  },
+  "types": {
+    "H1": {
+      "name": "task_brief",
+      "direction": "coordinator -> worker",
+      "refs": ["task", "file", "uri"],
+      "fields": [
+        {"name": "task_kind", "kind": "enum", "categories": ["unknown", "plan", "implement", "qa", "research", "ops", "other"]},
+        {"name": "write_scope", "kind": "enum", "categories": ["unknown", "none", "scoped", "wide"]},
+        {"name": "deliverable_named", "kind": "enum", "categories": ["unknown", "yes", "no"]},
+        {"name": "acceptance_present", "kind": "enum", "categories": ["unknown", "yes", "no"]},
+        {"name": "approval_required", "kind": "enum", "categories": ["unknown", "yes", "no"]},
+        {"name": "landing_rule", "kind": "enum", "categories": ["unknown", "none", "auto_after_checks", "owner_approval"]},
+        {"name": "dependencies_count", "kind": "enum", "categories": ["unknown", "0", "1", "2+"]},
+        {"name": "risk_flags", "kind": "flags", "categories": ["unknown", "credentials", "deletion", "public_message", "payment", "agent_control_code"]}
+      ]
+    },
+    "H2": {
+      "name": "worker_report",
+      "direction": "worker -> coordinator",
+      "refs": ["commit", "task", "pr", "file", "file_count"],
+      "fields": [
+        {"name": "outcome", "kind": "enum", "categories": ["unknown", "succeeded", "failed"]},
+        {"name": "tests", "kind": "enum", "categories": ["unknown", "passed", "failed", "not_run", "n_a"]},
+        {"name": "changes", "kind": "enum", "categories": ["unknown", "none", "files", "commit", "landed"]},
+        {"name": "blocker_class", "kind": "enum", "categories": ["unknown", "none", "code_defect", "environment_infrastructure", "access_permission_credential", "missing_owner_input", "brief_scope", "provider_runtime"]},
+        {"name": "open_items", "kind": "enum", "categories": ["unknown", "0", "1", "2+"]}
+      ]
+    },
+    "H3": {
+      "name": "coordinator_note",
+      "direction": "coordinator -> worker",
+      "refs": ["task", "error_class", "commit", "file"],
+      "fields": [
+        {"name": "note_class_marker", "kind": "enum", "categories": ["unknown", "none", "owner_word", "error_log", "default_decision_record", "scope_clarification", "evidence_relay", "handoff_record"]},
+        {"name": "references_decision", "kind": "enum", "categories": ["unknown", "yes", "no"]},
+        {"name": "changes_scope", "kind": "enum", "categories": ["unknown", "yes", "no"]},
+        {"name": "asks_for_reply", "kind": "enum", "categories": ["unknown", "yes", "no"]},
+        {"name": "error_class_id_present", "kind": "enum", "categories": ["unknown", "yes", "no"]}
+      ]
+    },
+    "H4": {
+      "name": "review_verdict",
+      "direction": "reviewer -> coordinator",
+      "refs": ["commit", "pr", "task"],
+      "fields": [
+        {"name": "verdict", "kind": "enum", "categories": ["unknown", "pass", "fail"]},
+        {"name": "candidate_named", "kind": "enum", "categories": ["unknown", "yes", "no"]},
+        {"name": "blocking_issues_count", "kind": "enum", "categories": ["unknown", "0", "1", "2+"]},
+        {"name": "issue_classes", "kind": "flags", "categories": ["unknown", "correctness", "tests", "security_credentials", "scope", "process_evidence"]},
+        {"name": "repair_already_tried", "kind": "enum", "categories": ["unknown", "yes", "no"]}
+      ]
+    }
+  }
+}

@@ -109,6 +109,7 @@ class VaultWatcher:
 
     def start(self, blocking: bool = False) -> None:
         """Start watching. If blocking=True, run until Ctrl+C."""
+        watched = self._resolve_watch_paths()
         try:
             from watchdog.events import FileSystemEventHandler
             from watchdog.observers import Observer
@@ -128,8 +129,7 @@ class VaultWatcher:
                     watcher_ref._on_fs_event(src)
 
         observer: BaseObserver = Observer()
-        for raw_path in self.config.watch_paths:
-            watch_dir = str(Path(raw_path).expanduser().resolve())
+        for watch_dir in watched:
             observer.schedule(_Handler(), watch_dir, recursive=self.config.recursive)
             logger.info("Watching: %s", watch_dir)
 
@@ -159,7 +159,7 @@ class VaultWatcher:
     def status(self) -> dict[str, object]:
         """Return a status/stats dict."""
         s = self._stats
-        watched = [str(Path(p).expanduser().resolve()) for p in self.config.watch_paths]
+        watched = self._resolve_watch_paths()
         return {
             "running": self._running,
             "watched_paths": watched,
@@ -169,6 +169,21 @@ class VaultWatcher:
             "reindexes_triggered": s.reindexes_triggered,
             "files_reindexed": s.files_reindexed,
         }
+
+    def _resolve_watch_paths(self) -> list[str]:
+        """Resolve OS-supported paths or report the offending configuration entry."""
+        watched = []
+        for raw_path in self.config.watch_paths:
+            try:
+                watched.append(str(Path(raw_path).expanduser().resolve(strict=True)))
+            except (OSError, ValueError, RuntimeError) as exc:
+                # ValueError includes UnicodeError; POSIX surrogateescape paths
+                # remain valid when the filesystem can actually resolve them.
+                raise ValueError(
+                    f"Cannot resolve watch_paths entry {raw_path!a}: {ascii(str(exc))}. "
+                    "Choose an existing path supported by the filesystem."
+                ) from exc
+        return watched
 
     def _load_patterns_from_file(self, filepath: str) -> List[str]:
         """Read patterns from a .gitignore-style file, skipping comments/blanks."""
@@ -192,8 +207,8 @@ class VaultWatcher:
         """Scan watch paths for .gitignore and .tokenpakignore files."""
         self._gitignore_patterns = []
         self._tokenpakignore_patterns = []
-        for raw_path in self.config.watch_paths:
-            watch_dir = Path(raw_path).expanduser().resolve()
+        for resolved_path in self._resolve_watch_paths():
+            watch_dir = Path(resolved_path)
             if self.config.use_gitignore:
                 gi_path = watch_dir / ".gitignore"
                 self._gitignore_patterns.extend(self._load_patterns_from_file(str(gi_path)))
@@ -258,11 +273,12 @@ class VaultWatcher:
     def _reindex(self, changed_paths: list[str]) -> None:
         self._stats.reindexes_triggered += 1
         reindexed = 0
+        registry = None
         try:
             import hashlib
 
             from tokenpak.compression.processors import get_processor
-            from tokenpak.core.registry import BlockRegistry
+            from tokenpak.core.registry import Block, BlockRegistry
             from tokenpak.core.tokens import count_tokens
             from tokenpak.vault.walker import FILE_TYPES
 
@@ -290,18 +306,16 @@ class VaultWatcher:
                     continue
                 compressed = cast(_TextProcessor, processor).process(content, str(p))
 
-                content_hash = hashlib.sha256(content.encode()).hexdigest()
-                block = {
-                    "id": f"{p}#{content_hash[:8]}",
-                    "path": str(p),
-                    "content_hash": content_hash,
-                    "file_type": file_type,
-                    "raw_tokens": count_tokens(content),
-                    "compressed_tokens": count_tokens(compressed),
-                    "compressed_content": compressed,
-                    "metadata": "{}",
-                }
-                registry.add_block(block)  # type: ignore[arg-type]  # block is a plain dict[str, object] assembled ad hoc here; add_block expects the typed Block model
+                block = Block(
+                    path=str(p),
+                    content_hash=hashlib.sha256(content.encode()).hexdigest(),
+                    version=1,
+                    file_type=file_type,
+                    raw_tokens=count_tokens(content),
+                    compressed_tokens=count_tokens(compressed),
+                    compressed_content=compressed,
+                )
+                registry.add_block(block)
                 reindexed += 1
                 logger.debug("Re-indexed: %s", path)
 
@@ -314,6 +328,9 @@ class VaultWatcher:
         except Exception as exc:
             logger.error("Reindex error: %s", exc)
             return
+        finally:
+            if registry is not None:
+                registry.close()
 
         self._stats.files_reindexed += reindexed
         if reindexed:
@@ -325,10 +342,14 @@ class VaultWatcher:
             )
 
     def _run_blocking(self) -> None:
-        watched = [str(Path(p).expanduser().resolve()) for p in self.config.watch_paths]
+        try:
+            watched = self._resolve_watch_paths()
+        except ValueError:
+            self.stop()
+            raise
         print(f"[tokenpak] Watching {len(watched)} path(s) — press Ctrl+C to stop")
         for p in watched:
-            print(f"  → {p}")
+            print(f"  → {p.encode('utf-8', 'backslashreplace').decode('utf-8')}")
         print(f"  debounce: {self.config.debounce_ms}ms | recursive: {self.config.recursive}")
         print()
 
