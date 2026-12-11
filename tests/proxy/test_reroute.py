@@ -284,8 +284,8 @@ def test_configured_handoff_redacts_before_truncating(monkeypatch, tmp_path, dri
         history_tokens_override=80_000,
         drift_override=drift,
     )
-    path = tmp_path / "paks" / "handoffs" / "reroute_test.pak.json"
-    assert decision.handoff_pak_path == str(path)
+    path = Path(decision.handoff_pak_path)
+    assert path.parent == tmp_path / "paks" / "handoffs"
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert Pak.from_dict(saved["pak"]).summary == decision.seed_prompt == saved["seed_prompt"]
     assert "Next task " in decision.seed_prompt
@@ -513,7 +513,10 @@ def test_decompose_request_tokens():
 # ---------------------------------------------------------------------------
 
 
-def test_cli_reroute_simulate_check_pack_status(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+def test_cli_reroute_simulate_check_pack_status(
+    monkeypatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
     parser = build_parser()
 
     # simulate --json
@@ -530,10 +533,12 @@ def test_cli_reroute_simulate_check_pack_status(tmp_path: Path, capsys: pytest.C
     # check --request-json --pack --json
     req_file = tmp_path / "req.json"
     secret = "synthetic" * 4
+    session = "synthetic-session@example.test"
+    model = "synthetic-model@example.test"
     req_file.write_text(
         json.dumps(
             {
-                "model": "claude-sonnet-4-6",
+                "model": model,
                 "messages": _make_large_session_messages(
                     last_prompt=(
                         "Switch gears to Kubernetes ingress in infra/k8s/ingress.yaml\napi_key="
@@ -553,6 +558,8 @@ def test_cli_reroute_simulate_check_pack_status(tmp_path: Path, capsys: pytest.C
             str(req_file),
             "--history-tokens",
             "85000",
+            "--session",
+            session,
             "--cache",
             "warm",
             "--pack",
@@ -568,7 +575,17 @@ def test_cli_reroute_simulate_check_pack_status(tmp_path: Path, capsys: pytest.C
     # pack --out
     pak_out = tmp_path / "handoff.pak.json"
     args_pack = parser.parse_args(
-        ["reroute", "pack", "--request-json", str(req_file), "--out", str(pak_out), "--json"]
+        [
+            "reroute",
+            "pack",
+            "--request-json",
+            str(req_file),
+            "--session",
+            session,
+            "--out",
+            str(pak_out),
+            "--json",
+        ]
     )
     assert args_pack.func(args_pack) == 0
     pack_json = json.loads(capsys.readouterr().out)
@@ -586,6 +603,9 @@ def test_cli_reroute_simulate_check_pack_status(tmp_path: Path, capsys: pytest.C
     assert secret not in chk_out["seed_prompt"]
     assert secret not in pack_json["seed_prompt"]
     assert secret not in disk_pack["seed_prompt"]
+    for pak in (chk_out["tip_handoff_pak"], pack_json["pak"], disk_pack["pak"]):
+        assert session not in json.dumps(pak)
+        assert model not in json.dumps(pak)
 
 
 # ---------------------------------------------------------------------------
@@ -692,6 +712,75 @@ def test_reroute_endpoint_refuses_invalid_utf8_text(post_reroute, field):
     assert response.status == 400
     assert result["error"]["message"].endswith("valid UTF-8 text")
     assert field in result["error"]["message"]
+
+
+@pytest.mark.parametrize("drift", [0.0, 0.9])
+@pytest.mark.parametrize("field", ["seed", "scope", "session", "model", "filename"])
+def test_reroute_endpoint_redacts_handoff_identifiers(monkeypatch, post_reroute, drift, field):
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+    session = "synthetic-session@example.test"
+    model = "synthetic-model@example.test"
+    response, result = post_reroute(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": f"Continue with {session}"}],
+            "history_tokens": 80_000,
+            "cache_state": "expired",
+            "drift": drift,
+            "include_handoff": True,
+        },
+        {"X-TokenPak-Session": session},
+    )
+    assert response.status == 200
+    path = Path(result["handoff_pak_path"])
+    saved = json.loads(path.read_bytes())
+    assert Pak.from_dict(saved["pak"]).summary == saved["seed_prompt"]
+    assert saved == {"pak": result["tip_handoff_pak"], "seed_prompt": result["seed_prompt"]}
+    pak = saved["pak"]
+    values = {
+        "seed": saved["seed_prompt"],
+        "scope": pak["scope"]["project"],
+        "session": pak["reroute_metadata"]["source_session_id"],
+        "model": pak["reroute_metadata"]["model"],
+        "filename": path.name,
+    }
+    assert "synthetic-session" not in values[field]
+    assert "synthetic-model" not in values[field]
+
+
+@pytest.mark.parametrize("sessions", [("sample/a", "sample_a"), ("", "default")])
+def test_managed_handoff_paths_keep_sessions_distinct(monkeypatch, post_reroute, sessions):
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+    payload = {
+        "model": "claude-sonnet-4-6",
+        "history_tokens": 80_000,
+        "cache_state": "expired",
+        "include_handoff": True,
+    }
+    paths = []
+    for session in (*sessions, sessions[0]):
+        response, result = post_reroute(payload, {"X-TokenPak-Session": session})
+        assert response.status == 200
+        assert result["session_id"] == session
+        paths.append(Path(result["handoff_pak_path"]))
+    assert paths[0] == paths[2]
+    assert paths[0] != paths[1]
+    assert all(path.is_file() for path in paths)
+
+
+@pytest.mark.parametrize("field", ["session_id", "model"])
+def test_handoff_builder_refuses_unencodable_identifiers(tmp_path, field):
+    identifiers = {"session_id": "session", "model": "claude-sonnet-4-6"}
+    identifiers[field] = "\ud800"
+    with pytest.raises(ValueError, match=field):
+        evaluate_reroute(
+            {"model": identifiers["model"]},
+            session_id=identifiers["session_id"],
+            config=RerouteConfig(write_handoff_pak=True, handoff_dir=str(tmp_path)),
+            cache_state_override="expired",
+            history_tokens_override=80_000,
+        )
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(
