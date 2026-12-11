@@ -39,11 +39,11 @@ __all__ = (
 
 import logging
 import os
-import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional
 
+from tokenpak.core.config_validation import _ENV_VAR_NAME, _FORMAT_ALIASES
 from tokenpak.proxy.adapters.base import FormatAdapter, TokenCounter
 from tokenpak.proxy.adapters.canonical import CanonicalRequest
 from tokenpak.proxy.adapters.registry import AdapterRegistry
@@ -60,20 +60,6 @@ logger = logging.getLogger(__name__)
 # considered before the generic wire-format adapters, whose path predicates
 # (for example ``/v1/chat/completions``) intentionally match many providers.
 CUSTOM_PROVIDER_PRIORITY = 400
-
-# Supported format names → the source_format value of the built-in adapter
-# that handles normalise/denormalise for that wire format.
-_FORMAT_ALIASES: dict[str, str] = {
-    "openai": "openai-chat",
-    "openai-chat": "openai-chat",
-    "openai-responses": "openai-responses",
-    "anthropic": "anthropic-messages",
-    "anthropic-messages": "anthropic-messages",
-    "google": "google-generative-ai",
-    "google-generative-ai": "google-generative-ai",
-}
-
-_ENV_VAR_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 @dataclass

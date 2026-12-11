@@ -535,3 +535,50 @@ class TestFailoverConfig:
         write_default_config(path=p, overwrite=False)
         # Original content preserved
         assert "existing: true" in p.read_text()
+
+
+def test_default_failover_reads_and_writer_keep_their_own_paths(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    canonical = tmp_path / ".tpk" / "config.yaml"
+    legacy = tmp_path / ".tokenpak" / "config.yaml"
+    for path in (canonical, legacy):
+        path.parent.mkdir()
+    canonical.write_text(" ", encoding="utf-8")
+    legacy.write_text(
+        "failover:\n  enabled: true\n  chain:\n    - provider: openai\n", encoding="utf-8"
+    )
+    assert [entry.provider for entry in load_failover_config().chain] == ["openai"]
+    manager = FailoverManager()
+    assert manager.enabled
+
+    override = tmp_path / "override.yaml"
+    override.write_text(
+        "failover:\n  enabled: true\n  chain:\n    - provider: google\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(override))
+    assert [entry.provider for entry in load_failover_config().chain] == ["google"]
+    assert [entry.provider for entry in load_failover_config(legacy).chain] == ["openai"]
+
+    override.write_text("failover: [", encoding="utf-8")
+    manager.reload_config()
+    assert not manager.enabled
+    assert str(override) in caplog.text
+    for invalid_text in ("[unexpected]", "failover: {enabled: true, chain: null}"):
+        override.write_text(invalid_text, encoding="utf-8")
+        assert not load_failover_config().enabled
+    override.write_text("failover: [", encoding="utf-8")
+    manager.reload_config(legacy)
+    assert manager.enabled
+
+    assert write_default_config() == canonical
+    assert canonical.read_text(encoding="utf-8") == " "
+    assert write_default_config(overwrite=True) == canonical
+    assert "failover:" in canonical.read_text(encoding="utf-8")
+    assert override.read_text(encoding="utf-8") == "failover: ["
+    assert load_failover_config(legacy).chain[0].provider == "openai"
+    canonical.unlink()
+    assert write_default_config() == legacy
+    legacy.unlink()
+    assert write_default_config() == canonical

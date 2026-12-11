@@ -6562,9 +6562,6 @@ def cmd_config_validate(args: CommandArgs) -> int | None:
         # A file that exists but will not parse is its own state, distinct from
         # one that is absent — the repo carries EXIT_CORRUPT_STATE and a test
         # named test_corrupt_config_is_not_missing_config for exactly this.
-        # `config_read_path()` tests existence only, and its candidate list
-        # includes config.json, so probing with it would hand back the very file
-        # that just failed to parse and report success on it.
         if _TOKENPAK_CFG.exists():
             print(
                 _display_text(
@@ -6578,16 +6575,14 @@ def cmd_config_validate(args: CommandArgs) -> int | None:
         _modern = None
         try:
             from tokenpak import _paths as _vp_paths
+            from tokenpak.core.config_loader import config_read_path
 
-            _modern = _vp_paths.config_read_path()
+            _modern = config_read_path()
+            if not _modern.exists() and not os.environ.get("TOKENPAK_CONFIG", "").strip():
+                _modern = _vp_paths.resolve_existing("config.json")
         except Exception:
             _modern = None
         if _modern is not None and _modern != _TOKENPAK_CFG:
-            # config_read_path() is an EXISTENCE probe. Claiming "✓ configured
-            # at <file>" on the strength of it made `config validate` exit 0 on a
-            # config that `start` (8) and `status` both refuse to parse — a
-            # fail-open regression against merge-base, on the file every modern
-            # install has. Validate means read it.
             try:
                 import yaml as _v_yaml
 
@@ -6605,6 +6600,9 @@ def cmd_config_validate(args: CommandArgs) -> int | None:
                 print(_display_text(f"  This install is configured at {_modern}."))
                 print("  To validate a proxy config file: tokenpak config validate --config <file>")
                 return EXIT_OK
+        if os.environ.get("TOKENPAK_CONFIG", "").strip() and _modern is not None:
+            print(_display_text(f"✗ The config at {_modern} was not found."))
+            return EXIT_NOT_CONFIGURED
         print(_display_text(f"✗ Could not read the TokenPak meta config at {_TOKENPAK_CFG}: {exc}"))
         print("  This install has no configuration at all — run `tokenpak setup`.")
         print("  To validate a proxy config file instead: --config <file>")

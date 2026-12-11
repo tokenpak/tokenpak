@@ -281,3 +281,80 @@ def test_write_env_stub_idempotent(tmp_path):
     created, _ = config_env.write_env_stub(target_dir)  # second run
     assert created is False  # no-op without force
     assert (target_dir / ".env.example").stat().st_mtime_ns == before
+
+
+def _proxy_config(port):
+    return f"server: {{port: {port}}}\nproviders: {{example: {{endpoint: https://proxy.example.invalid/v1}}}}\n"
+
+
+@pytest.mark.parametrize(
+    ("canonical_text", "override_text", "expected_source", "valid"),
+    [
+        (_proxy_config(8766), None, "canonical", True),
+        (None, None, "legacy", True),
+        (" \n ", None, "legacy", True),
+        (_proxy_config(8766), _proxy_config(9123), "override", True),
+        (_proxy_config(8766), "port: [", "override", False),
+    ],
+)
+def test_config_doctor_click_validate_and_diagnose_use_effective_yaml(
+    tmp_path, monkeypatch, fake_home, canonical_text, override_text, expected_source, valid
+):
+    from click.testing import CliRunner
+
+    from tokenpak.cli.cli_diagnose import ERROR, _check_config
+    from tokenpak.cli.cli_validate_config import ConfigValidator
+    from tokenpak.cli.commands.config import config_validate_cmd
+
+    monkeypatch.setattr(ConfigValidator, "_is_port_available", lambda *_: True)
+
+    monkeypatch.delenv("TOKENPAK_HOME")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    canonical = tmp_path / ".tpk" / "config.yaml"
+    legacy = tmp_path / ".tokenpak" / "config.yaml"
+    override = tmp_path / "override.yaml"
+    for path, content in (
+        (canonical, canonical_text),
+        (legacy, _proxy_config(9000)),
+        (override, override_text),
+    ):
+        if content is not None:
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+    if override_text is not None:
+        monkeypatch.setenv("TOKENPAK_CONFIG", f"  {override}  ")
+    selected = {"canonical": canonical, "legacy": legacy, "override": override}[expected_source]
+
+    d2 = next(check for check in config_env.run_doctor()[0] if check.id == "D2")
+    assert str(selected) in d2.message
+    assert d2.status == ("ok" if valid else "fail")
+
+    result = CliRunner().invoke(config_validate_cmd)
+    assert str(selected) in result.output
+    assert (result.exit_code == 0) is valid
+    explicit = CliRunner().invoke(config_validate_cmd, [str(legacy)])
+    assert explicit.exit_code == 0
+    assert str(legacy) in explicit.output
+
+    diagnosis = _check_config(verbose=False)
+    assert diagnosis.data["path"] == str(selected)
+    assert (diagnosis.severity != ERROR) is valid
+
+
+def test_diagnose_json_fallback_without_yaml_override(fake_home, monkeypatch):
+    from tokenpak.cli.cli_diagnose import ERROR, _check_config
+
+    fake_home.mkdir()
+    fallback = fake_home / "config.json"
+    fallback.write_text(
+        json.dumps({"server": {"port": 8766}, "providers": {"openai": {"models": ["gpt-4o"]}}}),
+        encoding="utf-8",
+    )
+    result = _check_config(verbose=False)
+    assert result.data["path"] == str(fallback)
+    assert result.severity != ERROR
+
+    missing = fake_home / "missing.yaml"
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(missing))
+    result = _check_config(verbose=False)
+    assert result.data == {"path": str(missing), "found": False}
