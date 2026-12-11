@@ -6,6 +6,26 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.34.0] — 2026-12-11
+
+### Added
+
+- **Live split-pane TIP Control-Plane HUD (`tokenpak status --watch`)** and shared stdlib CLI visual helpers (`tokenpak/cli/_ui.py`) with `NO_COLOR`, `TERM=dumb`, non-TTY, and Windows cp1252-safe badges, aligned tables, thousands-formatted USD, and actionable next-step footers. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- **TIP Control-Plane web dashboard panels (`tokenpak/dashboard/index.html`)** — live **Spend Guard & Session Runway** (`POST /v1/messages/session-economics`), **Prompt-Cache Forensics (24h)** (`GET /v1/cache-audit?hours=24`), and **Session Reroute Handoff Paks** (`GET /v1/paks/handoffs`) with one-click **Copy seed** buttons; replaced placeholder zeros in `CLI`, `IDE`, and `cron` mode tabs with real live telemetry. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- **Estimated USD rewrite impact on cache invalidations** — `tokenpak cache-audit` and `GET /v1/cache-audit` estimate USD rewrite cost per invalidation cause when raw event rows do not record an explicit loss (`lost_savings_source: "estimated"`). ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- **`tokenpak setup` TIP Control-Plane options** — added `--reroute-mode {off,advise,enforce}` and `--budget-daily USD` flags and reframed onboarding around Spend Guard, Session Reroute, and Prompt-Cache Forensics. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+
+### Changed
+
+- Rebuilt `tokenpak demo` (and synced `README.md`) around the 3-pillar TIP Control-Plane offline fixture (Session Reroute break-even + Handoff Pak, Spend Guard HTTP `402`, Cache Audit, and optional compaction). ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- Upgraded `tokenpak reroute status` / `check` and `tokenpak cache-audit` terminal output with aligned tables, semantic status pills, and copy-pasteable next steps. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- Updated `docs/cli-reference.md` and `tokenpak/dashboard/README.md` to match the TIP Control-Plane CLI and dashboard. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+
+### Fixed
+
+- Fixed stale `OPENAI_PROXY_URL` default port (`8767` → `8766`) in `tokenpak/cli/commands/setup.py`. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- Silenced stray `Could not load plugin` warnings for malformed non-dotted plugin entries in `tokenpak/plugins/registry.py`. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+
 ## [1.33.0] — 2026-12-11
 
 ### Added
