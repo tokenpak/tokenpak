@@ -154,6 +154,7 @@ def list_promotion_candidates(
     Filters by session when ``session_id`` is supplied; otherwise returns
     candidates across all sessions, newest first. Results capped at
     ``limit`` (default 100, matching the existing journal API convention).
+    Entries with unreadable content or entry type are skipped before the limit.
 
     Used by the Pro daemon (Phase 2+) to enumerate entries it should
     consider for Interaction Pak promotion. Phase 1 OSS code only queries
@@ -163,6 +164,27 @@ def list_promotion_candidates(
     conn = _connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
+        encoding = conn.execute("PRAGMA encoding").fetchone()[0]
+
+        def is_readable_text(raw: Optional[bytes]) -> bool:
+            if raw is None:
+                return False
+            try:
+                raw.decode(encoding)
+            except UnicodeDecodeError:
+                return False
+            return True
+
+        # Pass TEXT as raw bytes so malformed text never reaches sqlite3's
+        # implicit decoder. CASE keeps BLOBs and other storage classes out.
+        conn.create_function("is_readable_text", 1, is_readable_text)
+        readable_fields = """
+            AND is_readable_text(CASE WHEN typeof(entry_type) = 'text'
+                                      THEN CAST(entry_type AS BLOB) END)
+            AND is_readable_text(CASE WHEN typeof(content) = 'text'
+                                      THEN CAST(content AS BLOB) END)
+            ORDER BY timestamp DESC LIMIT ?
+        """
         # SQLite has no JSON1 guarantee across distros, so we filter via
         # LIKE on the raw metadata_json text. The marker is a stable
         # JSON fragment (boolean true), so this is reliable.
@@ -170,15 +192,13 @@ def list_promotion_candidates(
         if session_id is None:
             rows = conn.execute(
                 "SELECT id, session_id, timestamp, entry_type, content, metadata_json "
-                "FROM entries WHERE metadata_json LIKE ? "
-                "ORDER BY timestamp DESC LIMIT ?",
+                "FROM entries WHERE metadata_json LIKE ? " + readable_fields,
                 (like_pattern, limit),
             ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT id, session_id, timestamp, entry_type, content, metadata_json "
-                "FROM entries WHERE session_id = ? AND metadata_json LIKE ? "
-                "ORDER BY timestamp DESC LIMIT ?",
+                "FROM entries WHERE session_id = ? AND metadata_json LIKE ? " + readable_fields,
                 (session_id, like_pattern, limit),
             ).fetchall()
     finally:
