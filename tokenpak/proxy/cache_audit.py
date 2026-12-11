@@ -115,11 +115,13 @@ def run_cache_audit(
         ttfb_col = "ttfb_ms" if "ttfb_ms" in cols else "NULL"
         dur_col = "stream_duration_ms" if "stream_duration_ms" in cols else "NULL"
 
-        rows = conn.execute(
-            f"SELECT {m_col}, {inp_col}, {cr_col}, {cc_col}, {ttfb_col}, {dur_col} "
-            f"FROM requests {where_sql}",
-            params,
-        ).fetchall()
+        query_sql = (
+            "SELECT "
+            + ", ".join((m_col, inp_col, cr_col, cc_col, ttfb_col, dur_col))
+            + " FROM requests "
+            + where_sql
+        )  # nosec B608 - column expressions and WHERE clauses are hardcoded constants; all values are bound via ?
+        rows = conn.execute(query_sql, params).fetchall()
 
         per_model: dict[str, dict[str, Any]] = {}
         tot_reqs = 0
@@ -227,11 +229,16 @@ def run_cache_audit(
                 if "estimated_lost_savings_usd" in tcols
                 else "0.0"
             )
-            for etype, cnt, lost in conn.execute(
-                f"SELECT event_type, COUNT(*), {loss_col} FROM {tbl} {t_where_sql} "
-                f"GROUP BY event_type ORDER BY COUNT(*) DESC",
-                t_params,
-            ).fetchall():
+            inv_sql = (
+                "SELECT event_type, COUNT(*), "
+                + loss_col
+                + " FROM "
+                + tbl
+                + " "
+                + t_where_sql
+                + " GROUP BY event_type ORDER BY COUNT(*) DESC"
+            )  # nosec B608 - tbl is from a hardcoded tuple and clauses are constant; all values are bound via ?
+            for etype, cnt, lost in conn.execute(inv_sql, t_params).fetchall():
                 key = str(etype or "unknown")
                 rec = inv_counts.setdefault(
                     key, {"event_type": key, "count": 0, "estimated_lost_savings_usd": 0.0}
