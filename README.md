@@ -105,7 +105,7 @@ Run `tokenpak demo` to inspect explicit context compaction on a built-in fixture
 └──────────────────────────────────────────────────────┘
 ```
 
-This is an illustrative offline fixture, not a measured request receipt.
+This is an illustrative offline fixture, not a measured request receipt. For local runnable scripts (which are not bundled in the PyPI wheel), clone `https://github.com/tokenpak/tokenpak.git`, run `python examples/basic_compression.py`, or browse [examples/README.md](examples/README.md).
 
 </details>
 

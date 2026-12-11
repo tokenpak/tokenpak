@@ -14,16 +14,10 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-from tokenpak.proxy.reroute import (
-    CacheWarmth,
-    RerouteDecision,
-    build_reroute_handoff_pak,
-    evaluate_reroute,
-    load_reroute_config,
-    scan_recent_reroute_opportunities,
-)
+if TYPE_CHECKING:
+    from tokenpak.proxy.reroute import CacheWarmth, RerouteDecision
 
 
 def _default_monitor_db() -> Path:
@@ -134,6 +128,8 @@ def _format_decision(
 
 
 def cmd_reroute_status(args: argparse.Namespace) -> int:
+    from tokenpak.proxy.reroute import load_reroute_config, scan_recent_reroute_opportunities
+
     cfg = load_reroute_config()
     db_path = Path(args.db) if getattr(args, "db", None) else _default_monitor_db()
     hours = 0 if getattr(args, "all", False) else int(getattr(args, "hours", 24))
@@ -194,6 +190,8 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
 
 
 def cmd_reroute_check(args: argparse.Namespace) -> int:
+    from tokenpak.proxy.reroute import evaluate_reroute, load_reroute_config
+
     try:
         payload = _load_request_json(getattr(args, "request_json", None))
     except Exception as exc:
@@ -239,6 +237,8 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
 
 
 def cmd_reroute_simulate(args: argparse.Namespace) -> int:
+    from tokenpak.proxy.reroute import evaluate_reroute, load_reroute_config
+
     cfg = load_reroute_config()
     payload = {
         "model": args.model,
@@ -267,6 +267,12 @@ def cmd_reroute_simulate(args: argparse.Namespace) -> int:
 
 
 def cmd_reroute_pack(args: argparse.Namespace) -> int:
+    from tokenpak.proxy.reroute import (
+        build_reroute_handoff_pak,
+        evaluate_reroute,
+        load_reroute_config,
+    )
+
     try:
         payload = _load_request_json(args.request_json)
     except Exception as exc:
