@@ -12,6 +12,8 @@ contract in :mod:`tokenpak.tip.pak`.
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -174,6 +176,74 @@ def test_list_respects_limit(journal):
 def test_list_empty_when_no_candidates(journal):
     _, db = journal
     assert list_promotion_candidates(db) == []
+
+
+@pytest.mark.parametrize("session_id", [None, "s1"], ids=["all-sessions", "one-session"])
+@pytest.mark.parametrize("field", ["content", "entry_type"])
+@pytest.mark.parametrize(
+    ("value_sql", "value", "eligible"),
+    [
+        ("?", "café 🌿", True),
+        ("?", "", True),
+        ("?", "café 🌿".encode(), False),
+        ("?", b"", False),
+        ("?", b"\xff", False),
+        ("CAST(? AS TEXT)", b"\xff", False),
+        ("?", None, False),
+        ("?", 42, False),
+        ("?", 1.25, False),
+    ],
+    ids=[
+        "text",
+        "empty-text",
+        "utf8-blob",
+        "empty-blob",
+        "invalid-blob",
+        "malformed-text",
+        "null",
+        "integer",
+        "real",
+    ],
+)
+def test_list_checks_candidate_text(tmp_path, session_id, field, value_sql, value, eligible):
+    db = tmp_path / "journal.db"
+    marker = json.dumps({KEY_IS_PROMOTION_CANDIDATE: True})
+    with closing(sqlite3.connect(db)) as conn, conn:
+        # Legacy schema without affinity or NOT NULL can retain numeric and NULL values.
+        conn.execute(
+            "CREATE TABLE entries (id, session_id, timestamp, entry_type, content, metadata_json)"
+        )
+        conn.executemany(
+            "INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (1, "s1", 5, "auto", "newest", marker),
+                (2, "s1", 4, "auto", "tested", marker),
+                (3, "s1", 3, "", "", marker),
+                (4, "s2", 2, "auto", "other session", marker),
+                (5, "s1", 6, "auto", "unmarked", "{}"),
+            ],
+        )
+        conn.execute(f"UPDATE entries SET {field} = {value_sql} WHERE id = 2", (value,))
+
+    def stored_value():
+        with closing(sqlite3.connect(db)) as conn:
+            return conn.execute(
+                f"SELECT typeof({field}), CAST({field} AS BLOB) FROM entries WHERE id = 2"
+            ).fetchone()
+
+    before = stored_value()
+    entries = list_promotion_candidates(db, session_id=session_id)
+    expected = [1, 2, 3] if eligible else [1, 3]
+    if session_id is None:
+        expected.append(4)
+    assert [entry.entry_id for entry in entries] == expected
+    assert (entries[0].entry_type, entries[0].content) == ("auto", "newest")
+    empty_entry = entries[2 if eligible else 1]
+    assert (empty_entry.entry_type, empty_entry.content) == ("", "")
+    if eligible:
+        assert getattr(entries[1], field) == value
+    assert list_promotion_candidates(db, session_id=session_id, limit=2) == entries[:2]
+    assert stored_value() == before
 
 
 def test_list_does_not_match_false_or_other_truthy_strings(journal):
