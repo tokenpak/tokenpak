@@ -10,11 +10,94 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.cli.test_home_migrate import _boundary_row, _doctor_row, _old_receipt, _split_fixture
+from tests.cli.test_home_migrate import (
+    _boundary_row,
+    _doctor_row,
+    _old_receipt,
+    _split_fixture,
+    run,
+)
 from tests.cli.test_home_migrate import homes as homes
 from tokenpak import _paths
 from tokenpak.cli.commands.doctor import run_doctor
 from tokenpak.core import config_loader
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param(b"[" * 100_000 + b"]" * 100_000, id="deep-array"),
+        pytest.param(b'{"a":' * 100_000 + b"0" + b"}" * 100_000, id="deep-object"),
+        pytest.param(b'{"epoch":' + b"1" * 5000 + b"}", id="large-integer"),
+        pytest.param(b"\xff", id="invalid-utf8"),
+        pytest.param(b"", id="empty-document"),
+        pytest.param(b"\xef\xbb\xbf", id="bom-only"),
+        pytest.param(b"[]", id="list-root"),
+        pytest.param(b"{}", id="empty-object-root"),
+        pytest.param(b"null", id="null-root"),
+        pytest.param(b'""', id="string-root"),
+        pytest.param(b"0", id="number-root"),
+        pytest.param(b"false", id="boolean-root"),
+    ],
+)
+def test_doctor_leaves_migration_unverified_for_unusable_receipt(homes, capsys, document):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    _paths.migration_receipt_path().write_bytes(document)
+
+    assert not _paths.migration_receipt_complete(_paths.read_migration_receipt())
+    assert _paths.legacy_written_since_migration() is None
+    assert _boundary_row(capsys)["status"] == "warn"
+
+
+@pytest.mark.parametrize(
+    "unresolved",
+    [
+        pytest.param(None, id="null"),
+        pytest.param({}, id="empty-object"),
+        pytest.param({"path": "config.yaml"}, id="object"),
+        pytest.param("", id="empty-string"),
+        pytest.param("config.yaml", id="string"),
+        pytest.param("\ud800", id="lone-surrogate"),
+        pytest.param(0, id="zero"),
+        pytest.param(-1, id="negative"),
+        pytest.param(0.5, id="fractional"),
+        pytest.param(10**400, id="integer-beyond-float-range"),
+        pytest.param(False, id="false"),
+        pytest.param(True, id="true"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="infinity"),
+        pytest.param(float("-inf"), id="negative-infinity"),
+    ],
+)
+def test_doctor_keeps_legacy_home_when_receipt_unresolved_is_not_a_list(homes, capsys, unresolved):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    assert run(apply=True) == 0
+    capsys.readouterr()
+    path = _paths.migration_receipt_path()
+    receipt = _paths.read_migration_receipt()
+    assert _paths.migration_receipt_complete(receipt)
+    receipt["unresolved"] = unresolved
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    (legacy / "config.yaml").write_text("a: 1\nb: 2\n", encoding="utf-8")
+    os.utime(legacy / "config.yaml", (1_700_000_000, 1_700_000_000))
+    row = _boundary_row(capsys)
+    assert "migration incomplete: items unresolved" in row["message"]
+    assert "Keep it." in row["detail"]
+    assert _doctor_row(capsys, "home_config") is not None
+    assert not _paths.migration_receipt_complete(_paths.read_migration_receipt())
+
+
+def test_doctor_reports_known_conflicts_even_when_unresolved_is_malformed(homes, capsys):
+    legacy, canonical = homes
+    _split_fixture(legacy, canonical)
+    _paths.migration_receipt_path().write_text(
+        '{"summary": {"CONFLICT": 2}, "unresolved": false}', encoding="utf-8"
+    )
+    assert "2 unresolved" in _boundary_row(capsys)["message"]
+    assert not _paths.migration_receipt_complete(_paths.read_migration_receipt())
 
 
 @pytest.mark.parametrize(
@@ -495,7 +578,7 @@ def test_doctor_displays_default_monitor_db_path_in_strict_utf8(
     if fixture == "posix-undecodable":
         home = request.getfixturevalue("surrogate_home") / ".tpk"
         home.mkdir()
-        expected_dir = str(home).replace("\udcff", "\\xff")
+        expected_path = str(home / "monitor.db").replace("\udcff", "\\xff")
     else:
         # A filesystem that rejects the name still gets the same check from a patched home.
         monkeypatch.delenv("TOKENPAK_DB", raising=False)
@@ -503,12 +586,12 @@ def test_doctor_displays_default_monitor_db_path_in_strict_utf8(
         home = tmp_path / "caf\u00e9-\ud800"
         monkeypatch.setattr(_paths, "home", lambda: home)
         monkeypatch.setattr(_paths, "monitor_db", lambda *a, **k: None)
-        expected_dir = str(home).replace("\ud800", "\\ud800")
+        expected_path = str(home / "monitor.db").replace("\ud800", "\\ud800")
 
     code, text, parsed = _doctor_strict_utf8(mode)
 
     assert code in (1, 2)
-    expected = f"Monitor DB          not found \u2014 {expected_dir}/monitor.db"
+    expected = f"Monitor DB          not found \u2014 {expected_path}"
     assert "caf\u00e9-" in expected
     _expect_in_mode(mode, parsed, text, "db_rowcount", message=expected)
     if mode == "json":

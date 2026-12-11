@@ -6,13 +6,41 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [1.32.0] — 2026-12-06
+## [1.32.0] — 2026-12-10
 
 ### Added
+
+- **TIP Session Reroute (`tokenpak reroute`, `POST /v1/messages/reroute`)** — automatic continue-vs-cold-start forecasting across warm prompt-cache reads, expired 5-minute TTL `1.25x` rewrite penalties, cold uncached routes, and off-topic topic pivots; generates validated local-only TIP-1.x Handoff Paks (`PakSubtype.HANDOFF`), emits `X-TokenPak-Reroute*` headers in `advise` mode, and supports opt-in `enforce` HTTP 402 circuit breaking with `[TIP: reroute=skip]` bypass. Reframed public documentation and CLI help around the TIP control plane. ([#720](https://github.com/tokenpak/tokenpak/pull/720))
+
+- **Calibrated per-request spend & time forecasting, `tokenpak cache-audit`, and `tokenpak ica hook`** — empirical-Bayes p50/p90 output token, cost, TTFB, and duration estimates blended from local session and model history (`/v1/messages/forecast`), read-only prompt-cache forensics (`tokenpak cache-audit`), and cache-stable lazy `ctx://` hook prompts. ([#719](https://github.com/tokenpak/tokenpak/pull/719))
+
+- The `tokenpak.ica` module and `tokenpak ica` CLI subcommand for hybrid structured context packs, lazy content-addressed context resolution, calibrated model-tier routing, and multi-arm fidelity gating. ([#716](https://github.com/tokenpak/tokenpak/pull/716))
+
+- Public token-counting and cache helpers are available from `tokenpak.core.tokens`; existing telemetry paths share the same callables and cache. ([#513](https://github.com/tokenpak/tokenpak/pull/513), [#533](https://github.com/tokenpak/tokenpak/pull/533))
 
 - A weekly CI warning flags seed pricing data before the PR freshness limit. ([#581](https://github.com/tokenpak/tokenpak/pull/581))
 
 ### Fixed
+
+- Harden Windows upstream recovery record handling and retry policy persistence. ([#461](https://github.com/tokenpak/tokenpak/pull/461))
+
+- Handle deeply nested Codex retention receipts. ([#620](https://github.com/tokenpak/tokenpak/pull/620))
+
+- Fix strict JSON output for live savings CLI responses. ([#712](https://github.com/tokenpak/tokenpak/pull/712))
+
+- Make migration diagnostic tests portable on Windows and preserve Tier-1 and integration coverage reports after CI failures. ([#714](https://github.com/tokenpak/tokenpak/pull/714), [#704](https://github.com/tokenpak/tokenpak/pull/704), [#702](https://github.com/tokenpak/tokenpak/pull/702))
+
+- Persist registry blocks from watch events, fix watcher initialization for unresolvable paths, isolate migration permission tests, and harden migration receipt validation and Windows write diagnostics. ([#699](https://github.com/tokenpak/tokenpak/pull/699), [#703](https://github.com/tokenpak/tokenpak/pull/703), [#707](https://github.com/tokenpak/tokenpak/pull/707), [#708](https://github.com/tokenpak/tokenpak/pull/708), [#709](https://github.com/tokenpak/tokenpak/pull/709))
+
+- Doctor displays undecodable legacy filenames and paths in default, verbose and JSON output without crashing. ([#644](https://github.com/tokenpak/tokenpak/pull/644))
+
+- Spend Guard receipts, audit and pending records and block responses write strict JSON, marking nonfinite receipt scalars unavailable and rendering nonfinite composite members as null, and the journal entry endpoint returns HTTP 400 for text or metadata that the journal read endpoint cannot return. ([#655](https://github.com/tokenpak/tokenpak/pull/655))
+
+- The Codex launcher routes through a local proxy that reports degraded health instead of bypassing it. ([#668](https://github.com/tokenpak/tokenpak/pull/668))
+
+- The vault ingest API answers a 422 error without writing entries when an entry holds non-UTF-8 text or a non-finite number. ([#669](https://github.com/tokenpak/tokenpak/pull/669))
+
+- The home, config, version, validate, preview and compress commands escape non-UTF-8 paths instead of stopping with an encoding error, and the test command omits malformed routed providers from its pickers. ([#671](https://github.com/tokenpak/tokenpak/pull/671), [#681](https://github.com/tokenpak/tokenpak/pull/681))
 
 - Soft uninstall preserves Claude Code gateway edits across install, integrate, and setup. ([#489](https://github.com/tokenpak/tokenpak/pull/489))
 

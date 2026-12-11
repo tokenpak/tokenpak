@@ -94,7 +94,9 @@ class Block:
     def __post_init__(self) -> None:
         """Auto-generate slice_id if not provided."""
         if not self.slice_id:
-            digest = hashlib.sha256(f"{self.path}:{self.content_hash}".encode()).hexdigest()[:8]
+            digest = hashlib.sha256(
+                f"{self.path}:{self.content_hash}".encode("utf-8", "surrogatepass")
+            ).hexdigest()[:8]
             self.slice_id = f"s_{digest}"
 
 
@@ -212,13 +214,41 @@ class BlockRegistry:
 
     def has_changed(self, path: str, content: str) -> bool:
         """Check if file content has changed since last processing."""
-        new_hash = hashlib.sha256(content.encode()).hexdigest()
+        new_hash = hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()
         conn = self._get_connection()
-        row = conn.execute("SELECT content_hash FROM blocks WHERE path = ?", (path,)).fetchone()
+        row = conn.execute(
+            "SELECT content_hash FROM blocks WHERE path = ?", (self._path_parameter(path),)
+        ).fetchone()
         if row is None:
             return True  # New file
         existing_hash: str = row[0]
         return existing_hash != new_hash
+
+    @staticmethod
+    def _path_parameter(path: str) -> str | bytes:
+        """Bind strings as TEXT or surrogatepass BLOBs, and pass other values to SQLite."""
+        if not isinstance(path, str):
+            return path
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError:
+            return path.encode("utf-8", "surrogatepass")
+        return path
+
+    @staticmethod
+    def _block_from_row(row: sqlite3.Row) -> Block:
+        values = dict(row)
+        path = values["path"]
+        if isinstance(path, bytes):
+            try:
+                path.decode("utf-8")
+            except UnicodeDecodeError:
+                # Only reinterpret BLOBs in the form written by _path_parameter.
+                try:
+                    values["path"] = path.decode("utf-8", "surrogatepass")
+                except UnicodeDecodeError:
+                    pass
+        return Block(**values)
 
     def add_block(self, block: Block) -> Block:
         """Add or update a block (auto-commit per call)."""
@@ -235,7 +265,7 @@ class BlockRegistry:
         """Internal upsert logic using INSERT OR REPLACE for atomicity."""
         # Check existing version
         existing = conn.execute(
-            "SELECT version FROM blocks WHERE path = ?", (block.path,)
+            "SELECT version FROM blocks WHERE path = ?", (self._path_parameter(block.path),)
         ).fetchone()
 
         if existing:
@@ -253,7 +283,7 @@ class BlockRegistry:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
             (
-                block.path,
+                self._path_parameter(block.path),
                 block.content_hash,
                 block.version,
                 block.file_type,
@@ -273,11 +303,13 @@ class BlockRegistry:
         """Retrieve a block by path."""
         conn = self._get_connection()
         conn.row_factory = sqlite3.Row
-        row = conn.execute("SELECT * FROM blocks WHERE path = ?", (path,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM blocks WHERE path = ?", (self._path_parameter(path),)
+        ).fetchone()
         conn.row_factory = None
         if not row:
             return None
-        return Block(**dict(row))
+        return self._block_from_row(row)
 
     def list_blocks(self, file_type: Optional[str] = None) -> List[Block]:
         """List all blocks, optionally filtered by type."""
@@ -290,7 +322,7 @@ class BlockRegistry:
         else:
             rows = conn.execute("SELECT * FROM blocks ORDER BY path").fetchall()
         conn.row_factory = None
-        return [Block(**dict(r)) for r in rows]
+        return [self._block_from_row(r) for r in rows]
 
     def search(self, query: str, top_k: int = 10) -> List[Block]:
         """Simple keyword search across compressed content."""
@@ -305,7 +337,7 @@ class BlockRegistry:
 
         scored = []
         for row in rows:
-            block = Block(**dict(row))
+            block = self._block_from_row(row)
             content_lower = block.compressed_content.lower()
             path_lower = block.path.lower()
             score = sum(1 for term in terms if term in content_lower or term in path_lower)

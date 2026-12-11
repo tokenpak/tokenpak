@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 import time
 from pathlib import Path
@@ -69,32 +70,32 @@ class TestWatcherStats:
 
 
 class TestShouldIgnore:
-    def _watcher(self):
-        cfg = WatcherConfig(watch_paths=["/tmp"])
+    def _watcher(self, tmp_path):
+        cfg = WatcherConfig(watch_paths=[str(tmp_path)])
         return VaultWatcher(cfg)
 
-    def test_ignores_pyc(self):
-        w = self._watcher()
+    def test_ignores_pyc(self, tmp_path):
+        w = self._watcher(tmp_path)
         assert w._should_ignore("/some/path/module.pyc")
 
-    def test_ignores_pycache_dir(self):
-        w = self._watcher()
+    def test_ignores_pycache_dir(self, tmp_path):
+        w = self._watcher(tmp_path)
         assert w._should_ignore("/project/__pycache__/mod.pyc")
 
-    def test_ignores_git(self):
-        w = self._watcher()
+    def test_ignores_git(self, tmp_path):
+        w = self._watcher(tmp_path)
         assert w._should_ignore("/project/.git/COMMIT_EDITMSG")
 
-    def test_does_not_ignore_py(self):
-        w = self._watcher()
+    def test_does_not_ignore_py(self, tmp_path):
+        w = self._watcher(tmp_path)
         assert not w._should_ignore("/project/main.py")
 
-    def test_does_not_ignore_md(self):
-        w = self._watcher()
+    def test_does_not_ignore_md(self, tmp_path):
+        w = self._watcher(tmp_path)
         assert not w._should_ignore("/project/README.md")
 
-    def test_custom_ignore_patterns(self):
-        cfg = WatcherConfig(watch_paths=["/tmp"], ignore_patterns=["*.log", "secrets"])
+    def test_custom_ignore_patterns(self, tmp_path):
+        cfg = WatcherConfig(watch_paths=[str(tmp_path)], ignore_patterns=["*.log", "secrets"])
         w = VaultWatcher(cfg)
         assert w._should_ignore("/var/app.log")
         assert w._should_ignore("/project/secrets/token.txt")
@@ -107,23 +108,23 @@ class TestShouldIgnore:
 
 
 class TestOnFsEvent:
-    def test_event_increments_counter(self):
-        cfg = WatcherConfig(watch_paths=["/tmp"])
+    def test_event_increments_counter(self, tmp_path):
+        cfg = WatcherConfig(watch_paths=[str(tmp_path)])
         w = VaultWatcher(cfg)
         w._on_fs_event("/tmp/test.py")
         assert w._stats.events_received == 1
         w._on_fs_event("/tmp/other.py")
         assert w._stats.events_received == 2
 
-    def test_pending_populated(self):
-        cfg = WatcherConfig(watch_paths=["/tmp"])
+    def test_pending_populated(self, tmp_path):
+        cfg = WatcherConfig(watch_paths=[str(tmp_path)])
         w = VaultWatcher(cfg)
         w._on_fs_event("/tmp/test.py")
         with w._debounce_lock:
             assert "/tmp/test.py" in w._pending
 
-    def test_ignored_file_not_counted(self):
-        cfg = WatcherConfig(watch_paths=["/tmp"])
+    def test_ignored_file_not_counted(self, tmp_path):
+        cfg = WatcherConfig(watch_paths=[str(tmp_path)])
         w = VaultWatcher(cfg)
         # .pyc should be ignored by _should_ignore but _on_fs_event
         # doesn't filter — caller (Handler) filters first
@@ -215,12 +216,214 @@ class TestStartStop:
                 w.start()
 
 
+@pytest.mark.parametrize("name", ["high\ud800", "low\udc00", "nul\x00", "missing", "file/child"])
+@pytest.mark.parametrize(
+    "entrypoint", ["init", "start", "status", "_load_ignore_files", "_run_blocking"]
+)
+@pytest.mark.timeout(5)
+def test_unresolvable_watch_paths_are_controlled(tmp_path, name, entrypoint):
+    """Use real OS resolution, including surrogates that surrogateescape cannot encode."""
+    (tmp_path / "file").write_text("not a directory", encoding="utf-8")
+    invalid_path = str(tmp_path / name)
+    config = WatcherConfig(watch_paths=[str(tmp_path)])
+    watcher = VaultWatcher(config)
+    config.watch_paths.append(invalid_path)
+    modules, observer = TestStartStop()._make_mock_watchdog()
+    try:
+        with patch.dict("sys.modules", modules), pytest.raises(ValueError) as error:
+            if entrypoint == "init":
+                VaultWatcher(config)
+            else:
+                getattr(watcher, entrypoint)()
+        assert type(error.value) is ValueError
+        assert "watch_paths" in str(error.value)
+        assert ascii(invalid_path) in str(error.value)
+        str(error.value).encode("utf-8")
+        assert not watcher.is_running
+        observer.schedule.assert_not_called()
+        observer.start.assert_not_called()
+        assert watcher._debounce_thread is None
+    finally:
+        watcher.stop()
+        watcher.stop()
+    assert not watcher.is_running
+
+
+@pytest.mark.parametrize("failure", [PermissionError, RuntimeError, ValueError])
+@pytest.mark.parametrize(
+    "entrypoint", ["init", "start", "status", "_load_ignore_files", "_run_blocking"]
+)
+@pytest.mark.timeout(5)
+def test_watch_path_resolution_errors_name_field(tmp_path, failure, entrypoint):
+    config = WatcherConfig(watch_paths=[str(tmp_path)])
+    watcher = VaultWatcher(config)
+    modules, observer = TestStartStop()._make_mock_watchdog()
+    cause = failure("resolution refused \ud800")
+    try:
+        with (
+            patch.dict("sys.modules", modules),
+            patch.object(Path, "resolve", side_effect=cause),
+            pytest.raises(ValueError) as error,
+        ):
+            if entrypoint == "init":
+                VaultWatcher(config)
+            else:
+                getattr(watcher, entrypoint)()
+        assert type(error.value) is ValueError
+        assert "watch_paths" in str(error.value)
+        assert error.value.__cause__ is cause
+        str(error.value).encode("utf-8")
+        assert not watcher.is_running
+        observer.schedule.assert_not_called()
+        observer.start.assert_not_called()
+    finally:
+        watcher.stop()
+
+
+@pytest.mark.parametrize(
+    "value", [None, 0, -1, 0.5, float("nan"), float("inf"), True, [], {}, object(), b"."]
+)
+def test_non_path_entries_remain_type_errors(value):
+    with pytest.raises(TypeError):
+        VaultWatcher(WatcherConfig(watch_paths=[value]))
+
+
+@pytest.mark.parametrize(
+    "kind", ["str", "path", "pathlike", "empty", "dot", "zero", "negative", "padded"]
+)
+def test_supported_watch_path_shapes(tmp_path, kind, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / {"zero": "0", "negative": "-0", "padded": " 0 "}.get(kind, "café")
+    folder.mkdir()
+
+    class StringPath:
+        def __fspath__(self):
+            return str(folder)
+
+    value = {
+        "str": str(folder),
+        "path": folder,
+        "pathlike": StringPath(),
+        "empty": "",
+        "dot": ".",
+    }.get(kind, str(folder))
+    expected = tmp_path if kind in ("empty", "dot") else folder
+    watcher = VaultWatcher(WatcherConfig(watch_paths=[value]))
+    assert watcher.status()["watched_paths"] == [str(expected.resolve())]
+    watcher.stop()
+
+
+def test_empty_watch_paths_remain_supported():
+    watcher = VaultWatcher(WatcherConfig(watch_paths=[]))
+    assert watcher.status()["watched_paths"] == []
+    watcher.stop()
+
+
+@pytest.mark.parametrize("name", ["café", "東京"])
+@pytest.mark.timeout(5)
+def test_unicode_watch_paths_lifecycle(tmp_path, name, monkeypatch, capsys):
+    folder = tmp_path / name
+    folder.mkdir()
+    (folder / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    modules, observer = TestStartStop()._make_mock_watchdog()
+    watcher = VaultWatcher(WatcherConfig(watch_paths=[str(folder)]))
+    assert watcher._gitignore_patterns == ["*.log"]
+    monkeypatch.setattr("tokenpak.vault.watcher.signal.signal", lambda *args: None)
+    monkeypatch.setattr("tokenpak.vault.watcher.time.sleep", lambda _: watcher.stop())
+    with patch.dict("sys.modules", modules), patch("tokenpak.vault.watcher.threading.Thread"):
+        try:
+            watcher.start(blocking=True)
+            assert watcher.status()["watched_paths"] == [str(folder.resolve())]
+            assert name in capsys.readouterr().out
+            assert observer.schedule.call_args.args[1] == str(folder.resolve())
+            observer.start.assert_called_once()
+        finally:
+            watcher.stop()
+    assert not watcher.is_running
+
+
+@pytest.mark.timeout(5)
+def test_blocking_resolution_failure_stops_started_observer(tmp_path):
+    folder = tmp_path / "watched"
+    folder.mkdir()
+    watcher = VaultWatcher(WatcherConfig(watch_paths=[str(folder)]))
+    modules, observer = TestStartStop()._make_mock_watchdog()
+    with patch.dict("sys.modules", modules), patch("tokenpak.vault.watcher.threading.Thread"):
+        try:
+            watcher.start()
+            assert watcher.is_running
+            folder.rmdir()
+            with pytest.raises(ValueError, match="watch_paths"):
+                watcher._run_blocking()
+            assert not watcher.is_running
+            observer.stop.assert_called_once()
+            observer.join.assert_called_once()
+            assert watcher._observer is None
+        finally:
+            watcher.stop()
+
+
 # ---------------------------------------------------------------------------
 # _reindex (integration-lite with mocked registry)
 # ---------------------------------------------------------------------------
 
 
 class TestReindex:
+    def test_reindex_persists_created_and_updated_blocks(self, tmp_path):
+        from tokenpak.compression.processors import get_processor
+        from tokenpak.core.registry import BlockRegistry
+        from tokenpak.core.tokens import count_tokens
+
+        file_path = tmp_path / "notes.md"
+        db_path = str(tmp_path / "registry.db")
+        cfg = WatcherConfig(watch_paths=[str(tmp_path)], db_path=db_path)
+        called = []
+        watcher = VaultWatcher(cfg, on_change=called.append)
+        processor = get_processor("text")
+        assert processor is not None
+
+        for version, content in enumerate(("First note.", "Second note."), start=1):
+            file_path.write_text(content, encoding="utf-8")
+            watcher._reindex([str(file_path)])
+
+            with BlockRegistry(db_path) as registry:
+                block = registry.get_block(str(file_path))
+            assert block is not None
+            compressed = processor.process(content, str(file_path))
+            assert block.path == str(file_path)
+            assert block.version == version
+            assert block.content_hash == hashlib.sha256(content.encode("utf-8")).hexdigest()
+            assert block.file_type == "text"
+            assert block.raw_tokens == count_tokens(content)
+            assert block.compressed_tokens == count_tokens(compressed)
+            assert block.compressed_content == compressed
+
+        assert called == [str(file_path)] * 2
+        assert watcher._stats.files_reindexed == 2
+
+    @pytest.mark.parametrize("write_error", [None, OSError("write failed")])
+    def test_reindex_closes_registry(self, tmp_path, caplog, write_error):
+        from tokenpak.core.registry import BlockRegistry
+
+        file_path = tmp_path / "notes.md"
+        file_path.write_text("First note.", encoding="utf-8")
+        db_path = str(tmp_path / "registry.db")
+        watcher = VaultWatcher(WatcherConfig(watch_paths=[str(tmp_path)], db_path=db_path))
+
+        with BlockRegistry(db_path) as writer:
+            with (
+                patch("tokenpak.core.registry.BlockRegistry", return_value=writer),
+                patch.object(writer, "add_block", side_effect=write_error),
+            ):
+                watcher._reindex([str(file_path)])
+            if write_error:
+                assert "Reindex error: write failed" in caplog.text
+                assert watcher._stats.files_reindexed == 0
+            else:
+                assert watcher._stats.files_reindexed == 1
+            with pytest.raises(RuntimeError, match="Registry is closed"):
+                writer.get_block(str(file_path))
+
     def test_reindex_skips_nonexistent(self, tmp_path):
         cfg = WatcherConfig(watch_paths=[str(tmp_path)])
         w = VaultWatcher(cfg)

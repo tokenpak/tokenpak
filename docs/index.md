@@ -1,14 +1,10 @@
 # TokenPak
 
-> **The open logistics layer for AI context.**
+> **The TIP control plane for coding agents — Spend Guard, Automatic Session Reroute, Prompt-Cache Forensics, Calibrated Forecasting, and Portable Knowledge Paks.**
 
-TokenPak is a local proxy for coding agents that records each request and shows how far the session can go: measured usage, estimated cost, burn and runway.
+TokenPak is a local proxy for Claude Code, Codex, and SDK-driven coding agents. It preserves conversation turns byte-for-byte by default so provider prompt caches stay intact, while giving you real-time session forecasting, automatic continue-vs-cold-start rerouting (`tokenpak reroute`), pre-send Spend Guard circuit breakers, and prompt-cache forensics (`tokenpak cache-audit`).
 
-**Know how far your agent can go.** Today, the open-source core ships the session trip computer (on by default in the Claude Code footer, the Codex pane and `tokenpak status`) and Spend Guard limits. Forecasts are estimates shown as ranges, not guarantees, and appear only for a model and effort combination with enough local history; the rest show `learning`. Calibrated forecasts for more model and effort combinations, and Pro reroute recommendations once calibration evidence exists, are planned.
-
-**Who it's for:** Developers and tech leads running long coding-agent sessions in Claude Code or Codex who want to see what a session has used, what finishing will likely cost, and how far it can go.
-
-The default proxy preserves conversation turns; a forwarded request can correctly report zero tokens saved. Explicit compression operations can reduce eligible content. Provider-bound requests still go to your chosen provider, with no TokenPak cloud relay.
+**Know how far your agent can go — and exactly when to start fresh.** Forecasts are empirical ranges derived from your own local history, not guarantees, and models without enough local history report `learning`. Provider-bound requests travel directly to your configured provider with no TokenPak cloud relay.
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://python.org)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -94,6 +90,8 @@ Then point your LLM client at `http://localhost:8766` (OpenAI-compatible clients
 | Document | Description |
 |----------|-------------|
 | [Getting Started](getting-started.md) | 5-minute setup guide |
+| [TIP Session Reroute](reroute.md) | Continue-vs-cold-start forecasting & TIP Handoff Paks |
+| [TIP Spend Guard](spend-guard.md) | Pre-send circuit breaker & rolling session caps |
 | [CLI Reference](cli-reference.md) | All commands and flags |
 | [REST API Reference](REST_API.md) | REST endpoints |
 | [Embedding API Reference](embedding-api-reference.md) | Embedding proxy: providers, failover, env vars |

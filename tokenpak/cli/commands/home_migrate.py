@@ -42,8 +42,11 @@ import stat
 import sys
 import tempfile
 import time
+import uuid
 from codecs import BOM_UTF8
+from contextlib import suppress
 from dataclasses import dataclass, field
+from os import fstat
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -1630,8 +1633,6 @@ def _write_receipt(
     now_ns = time.time_ns()
     body = {
         "migrated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ns // 10**9)),
-        # Decimal seconds as text preserve every nanosecond through JSON readers.
-        "epoch": f"{now_ns}e-9",
         "source": str(legacy),
         "target": str(canonical),
         "summary": counts,
@@ -1639,12 +1640,56 @@ def _write_receipt(
         "status": "incomplete" if unresolved else "complete",
         "unresolved": [_unresolved_entry(i) for i in unresolved],
     }
-    canonical.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = _paths.migration_receipt_path()
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    affected = canonical
+    tmp = None
+
+    def open_stage(_filename: str, flags: int) -> int:
+        nonlocal affected, tmp
+        for _ in range(10):
+            affected = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                fd = os.open(affected, flags, 0o600)
+            except FileExistsError:
+                pass
+            except PermissionError:
+                # Windows can report EACCES for an existing directory with O_EXCL.
+                if os.name != "nt" or not os.path.isdir(affected):
+                    raise
+            else:
+                tmp = affected
+                return fd
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), affected)
+
+    try:
+        canonical.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(path, "x", encoding="utf-8", opener=open_stage) as stream:
+            # Sample the filesystem clock when the staging file is created.
+            # Linux file mtimes can lag the higher-resolution wall clock.
+            cutoff_ns = fstat(stream.fileno()).st_mtime_ns
+            # Store exact decimal seconds in the format older readers understand.
+            body["epoch"] = f"{cutoff_ns}e-9"
+            stream.write(json.dumps(body, indent=2) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        tmp = None
+    except OSError as error:
+        filename = os.fsdecode(error.filename) if error.filename is not None else affected
+        detail = error.strerror
+        if not detail:
+            if error.errno is not None:
+                detail = os.strerror(error.errno)
+            elif error.filename is None and len(error.args) == 1:
+                detail = str(error)
+            detail = detail or type(error).__name__
+        message = f"{filename}: {detail}"
+        if error.errno is not None:
+            raise OSError(error.errno, message) from error
+        raise OSError(message) from error
+    finally:
+        if tmp is not None:
+            with suppress(OSError):
+                tmp.unlink()
 
 
 def add_arguments(parser: Any) -> None:

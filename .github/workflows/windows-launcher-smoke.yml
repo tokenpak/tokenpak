@@ -104,6 +104,12 @@ jobs:
           $python = Join-Path $env:RUNNER_TEMP 'launcher smoke venv/Scripts/python.exe'
           & $python -X utf8 -m pytest -q -rs tests/proxy/spend_guard/test_durable_reservations.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run upstream retry policy tests
+        if: ${{ !cancelled() && steps.smoke_setup.outcome == 'success' }}
+        run: |
+          $python = Join-Path $env:RUNNER_TEMP 'launcher smoke venv/Scripts/python.exe'
+          & $python -X utf8 -m pytest -q -rs tests/proxy/test_upstream_retry_policy.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload wheel and native execution evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
