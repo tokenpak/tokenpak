@@ -1,0 +1,1325 @@
+# SPDX-License-Identifier: Apache-2.0
+"""TIP Session Reroute — automatic continue-vs-cold-start forecasting and circuit breaker.
+
+Evaluates whether continuing an active coding-agent session (with warm, expired, or
+cold prompt cache) is cheaper or more expensive than cold-starting a fresh session
+seeded with a compact TIP Handoff Pak.
+
+Core economics:
+  - Continuing a warm cached session still pays ``cache_read_rate`` on the entire
+    accumulated history EVERY turn, and if the provider's cache TTL expires (e.g.,
+    5 min on Anthropic ephemeral cache), the very next turn pays a full
+    ``cache_write_rate`` (1.25x) rewrite penalty on the entire stale history.
+  - Pivoting off-topic drags irrelevant history into every cached read while
+    degrading answer quality; cold-starting drops stale history to ~0–250 tokens
+    (or a compact TIP Handoff Pak for on-topic continuation).
+
+Modes (mirrors TIP Spend Guard):
+  - ``off``: disabled.
+  - ``advise`` (default): evaluates every request with zero upstream calls,
+    emits ``X-TokenPak-Reroute*`` headers, and writes a ready-to-use TIP Handoff
+    Pak whenever cold-starting wins — never blocks.
+  - ``enforce``: pauses before upstream send with HTTP 402
+    (``error.type = "tokenpak_reroute_recommended"``) carrying the exact cost
+    comparison, break-even turns, and ready-to-paste TIP Handoff Pak; callers
+    can continue anyway with ``[TIP: reroute=skip]`` or ``[TIP: allow=once]``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import time
+import uuid
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal, Mapping, Optional, Union
+
+from tokenpak import _json_output, _paths
+
+RerouteMode = Literal["off", "advise", "enforce"]
+RerouteAction = Literal["continue", "warn_reroute", "reroute"]
+CacheWarmth = Literal["warm", "expired", "cold"]
+DriftLabel = Literal["on_topic", "partial_shift", "topic_pivot"]
+
+ERR_REROUTE_RECOMMENDED = "tokenpak_reroute_recommended"
+HTTP_REROUTE = 402
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "have",
+        "will",
+        "your",
+        "about",
+        "into",
+        "what",
+        "when",
+        "where",
+        "which",
+        "there",
+        "their",
+        "they",
+        "them",
+        "then",
+        "than",
+        "also",
+        "just",
+        "like",
+        "make",
+        "some",
+        "more",
+        "only",
+        "please",
+        "could",
+        "would",
+        "should",
+        "need",
+        "want",
+        "check",
+        "look",
+        "help",
+        "thanks",
+        "thank",
+        "okay",
+        "sure",
+        "done",
+        "here",
+        "does",
+        "dont",
+        "cant",
+        "file",
+        "code",
+        "line",
+        "function",
+        "method",
+        "class",
+        "test",
+        "tests",
+        "true",
+        "false",
+        "none",
+        "null",
+        "return",
+        "import",
+        "const",
+        "let",
+        "var",
+        "def",
+        "self",
+    }
+)
+
+_PIVOT_CUE_RE = re.compile(
+    r"\b("
+    r"switch(?:ing)?\s+(?:to|over\s+to|gears)"
+    r"|new\s+(?:task|topic|subject|project|question|issue|feature|repo)"
+    r"|different\s+(?:topic|subject|task|project|repo|question)"
+    r"|pivot(?:ing)?\s+to"
+    r"|unrelated(?:\s+question|\s+task)?"
+    r"|completely\s+separate"
+    r"|change\s+of\s+subject"
+    r"|forget\s+about\s+(?:that|earlier|the\s+above)"
+    r"|moving\s+on\s+to\s+something\s+else"
+    r"|separate\s+question"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FILE_PATH_RE = re.compile(
+    r"(?:[\w.-]+/)+[\w.-]+\.(?:py|ts|tsx|js|jsx|rs|go|java|cpp|c|h|md|json|yaml|yml|toml|sql|sh|ps1|astro|css|html)\b"
+    r"|\b[\w-]+\.(?:py|ts|tsx|js|jsx|rs|go|java|cpp|md|json|yaml|yml|toml|sql|sh|ps1|astro)\b",
+    re.IGNORECASE,
+)
+
+_IDENT_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b")
+_WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{2,}")
+_REROUTE_SKIP_RE = re.compile(
+    r"^\s*\[TIP:[^\]]*\b(?:reroute\s*=\s*(?:skip|off|no)|allow\s*=\s*(?:once|15m|session|on|true|1)|bypass(?:\s*=\s*(?:on|true|1|yes))?)\b[^\]]*\]",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class RerouteConfig:
+    """Configuration for TokenPak automatic Session Reroute."""
+
+    enabled: bool = True
+    mode: RerouteMode = "advise"
+    horizon_turns: int = 6
+    min_history_tokens: int = 12_000
+    min_savings_usd: float = 0.02
+    min_savings_pct: float = 15.0
+    drift_threshold: float = 0.72
+    cache_ttl_seconds: int = 300
+    handoff_compression_ratio: float = 0.08
+    min_handoff_tokens: int = 400
+    max_handoff_tokens: int = 2_500
+    pivot_handoff_tokens: int = 250
+    write_handoff_pak: bool = True
+    handoff_dir: str = ""
+
+    def resolved_handoff_dir(self) -> Path:
+        if self.handoff_dir:
+            return Path(self.handoff_dir)
+        return _paths.write_under("paks", "handoffs")
+
+
+def _parse_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> RerouteConfig:
+    """Load RerouteConfig from ``config.yaml`` / ``config.json`` (``reroute:``) + env overrides."""
+    raw: dict[str, Any] = {}
+    cfg_candidates: list[Path] = []
+    if config_path:
+        cfg_candidates.append(Path(config_path))
+    else:
+        yaml_cfg = _paths.resolve_existing("config.yaml")
+        if yaml_cfg is not None:
+            cfg_candidates.append(yaml_cfg)
+        read_cfg = _paths.config_read_path()
+        if read_cfg is not None and read_cfg not in cfg_candidates:
+            cfg_candidates.append(read_cfg)
+
+    for cfg_file in cfg_candidates:
+        if not cfg_file.is_file():
+            continue
+        try:
+            text = cfg_file.read_text(encoding="utf-8")
+            if cfg_file.suffix.lower() == ".json":
+                loaded = json.loads(text)
+            else:
+                import yaml  # type: ignore[import-untyped]
+
+                loaded = yaml.safe_load(text)
+            if isinstance(loaded, dict) and isinstance(loaded.get("reroute"), dict):
+                raw = dict(loaded["reroute"])
+                break
+        except Exception:
+            continue
+
+    enabled = _parse_bool(
+        os.environ.get("TOKENPAK_REROUTE_ENABLED", raw.get("enabled", True)),
+        True,
+    )
+    mode_raw = (
+        str(os.environ.get("TOKENPAK_REROUTE_MODE", raw.get("mode", "advise"))).strip().lower()
+    )
+    mode: RerouteMode = mode_raw if mode_raw in ("off", "advise", "enforce") else "advise"  # type: ignore[assignment]
+    if not enabled:
+        mode = "off"
+
+    def _int(env_k: str, key: str, default: int, lo: int = 0) -> int:
+        v = os.environ.get(env_k, raw.get(key, default))
+        try:
+            return max(lo, int(v))
+        except (TypeError, ValueError):
+            return default
+
+    def _float(env_k: str, key: str, default: float, lo: float = 0.0) -> float:
+        v = os.environ.get(env_k, raw.get(key, default))
+        try:
+            return max(lo, float(v))
+        except (TypeError, ValueError):
+            return default
+
+    return RerouteConfig(
+        enabled=enabled and mode != "off",
+        mode=mode,
+        horizon_turns=_int("TOKENPAK_REROUTE_HORIZON_TURNS", "horizon_turns", 6, lo=1),
+        min_history_tokens=_int(
+            "TOKENPAK_REROUTE_MIN_HISTORY_TOKENS", "min_history_tokens", 12_000, lo=0
+        ),
+        min_savings_usd=_float("TOKENPAK_REROUTE_MIN_SAVINGS_USD", "min_savings_usd", 0.02, lo=0.0),
+        min_savings_pct=_float("TOKENPAK_REROUTE_MIN_SAVINGS_PCT", "min_savings_pct", 15.0, lo=0.0),
+        drift_threshold=min(
+            1.0, _float("TOKENPAK_REROUTE_DRIFT_THRESHOLD", "drift_threshold", 0.72, lo=0.1)
+        ),
+        cache_ttl_seconds=_int(
+            "TOKENPAK_REROUTE_CACHE_TTL_SECONDS", "cache_ttl_seconds", 300, lo=30
+        ),
+        handoff_compression_ratio=min(
+            0.5,
+            _float("TOKENPAK_REROUTE_HANDOFF_RATIO", "handoff_compression_ratio", 0.08, lo=0.01),
+        ),
+        min_handoff_tokens=_int(
+            "TOKENPAK_REROUTE_MIN_HANDOFF_TOKENS", "min_handoff_tokens", 400, lo=0
+        ),
+        max_handoff_tokens=_int(
+            "TOKENPAK_REROUTE_MAX_HANDOFF_TOKENS", "max_handoff_tokens", 2_500, lo=100
+        ),
+        pivot_handoff_tokens=_int(
+            "TOKENPAK_REROUTE_PIVOT_HANDOFF_TOKENS", "pivot_handoff_tokens", 250, lo=0
+        ),
+        write_handoff_pak=_parse_bool(
+            os.environ.get("TOKENPAK_REROUTE_WRITE_HANDOFF", raw.get("write_handoff_pak", True)),
+            True,
+        ),
+        handoff_dir=str(
+            os.environ.get("TOKENPAK_REROUTE_HANDOFF_DIR", raw.get("handoff_dir", "")) or ""
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class TopicDriftResult:
+    """Lexical + file/identifier topic-drift assessment between prior history and current turn."""
+
+    score: float
+    label: DriftLabel
+    reason: str
+    explicit_pivot_cue: bool = False
+    shared_terms: int = 0
+    current_terms: int = 0
+    new_files: tuple[str, ...] = ()
+    history_files: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "score": round(self.score, 4),
+            "label": self.label,
+            "reason": self.reason,
+            "explicit_pivot_cue": self.explicit_pivot_cue,
+            "shared_terms": self.shared_terms,
+            "current_terms": self.current_terms,
+            "new_files": list(self.new_files),
+            "history_files": list(self.history_files),
+        }
+
+
+@dataclass(frozen=True)
+class TurnCostPoint:
+    """Cumulative continue-vs-cold-start cost at turn ``turn``."""
+
+    turn: int
+    continue_cum_usd: float
+    cold_start_cum_usd: float
+    net_savings_usd: float
+
+
+@dataclass(frozen=True)
+class RerouteDecision:
+    """Complete continue-vs-cold-start decision and break-even forecast."""
+
+    action: RerouteAction
+    model: str
+    session_id: str
+    cache_state: CacheWarmth
+    caching_active: bool
+    seconds_since_last_turn: Optional[float]
+    system_tokens: int
+    history_tokens: int
+    current_turn_tokens: int
+    total_input_tokens: int
+    effective_handoff_tokens: int
+    tokens_shed: int
+    output_tokens_p50: int
+    horizon_turns: int
+    continue_cost_usd: float
+    cold_start_cost_usd: float
+    turn1_continue_usd: float
+    turn1_cold_start_usd: float
+    turn1_savings_usd: float
+    savings_usd: float
+    savings_pct: float
+    break_even_turns: Optional[int]
+    context_utilization_pct: Optional[float]
+    topic_drift: TopicDriftResult
+    reasons: tuple[str, ...] = ()
+    turn_curve: tuple[TurnCostPoint, ...] = ()
+    handoff_pak_path: Optional[str] = None
+    seed_prompt: Optional[str] = None
+    tip_handoff_pak: Optional[dict[str, Any]] = None
+    bypassed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "model": self.model,
+            "session_id": self.session_id,
+            "cache_state": self.cache_state,
+            "caching_active": self.caching_active,
+            "seconds_since_last_turn": (
+                round(self.seconds_since_last_turn, 1)
+                if self.seconds_since_last_turn is not None
+                else None
+            ),
+            "tokens": {
+                "system_and_tools": self.system_tokens,
+                "history": self.history_tokens,
+                "current_turn": self.current_turn_tokens,
+                "total_input": self.total_input_tokens,
+                "handoff_pak_estimate": self.effective_handoff_tokens,
+                "tokens_shed": self.tokens_shed,
+                "output_p50": self.output_tokens_p50,
+            },
+            "horizon_turns": self.horizon_turns,
+            "break_even_turns": self.break_even_turns,
+            "savings_usd": round(self.savings_usd, 6),
+            "savings_pct": round(self.savings_pct, 2),
+            "economics": {
+                "continue_horizon_usd": round(self.continue_cost_usd, 6),
+                "cold_start_horizon_usd": round(self.cold_start_cost_usd, 6),
+                "turn1_continue_usd": round(self.turn1_continue_usd, 6),
+                "turn1_cold_start_usd": round(self.turn1_cold_start_usd, 6),
+                "turn1_savings_usd": round(self.turn1_savings_usd, 6),
+                "savings_usd": round(self.savings_usd, 6),
+                "savings_pct": round(self.savings_pct, 2),
+                "break_even_turns": self.break_even_turns,
+                "context_utilization_pct": (
+                    round(self.context_utilization_pct, 1)
+                    if self.context_utilization_pct is not None
+                    else None
+                ),
+            },
+            "topic_drift": self.topic_drift.to_dict(),
+            "reasons": list(self.reasons),
+            "turn_curve": [asdict(pt) for pt in self.turn_curve],
+            "handoff_pak_path": self.handoff_pak_path,
+            "seed_prompt": self.seed_prompt,
+            "tip_handoff_pak": self.tip_handoff_pak,
+            "bypassed": self.bypassed,
+        }
+
+    def response_headers(self) -> dict[str, str]:
+        """Compact advisory HTTP headers safe for every proxy response."""
+        hdrs = {
+            "X-TokenPak-Reroute": self.action,
+            "X-TokenPak-Reroute-Cache-State": self.cache_state,
+            "X-TokenPak-Reroute-Savings-Usd": f"{self.savings_usd:.4f}",
+            "X-TokenPak-Reroute-Savings-Pct": f"{self.savings_pct:.1f}",
+            "X-TokenPak-Reroute-Drift": f"{self.topic_drift.score:.2f}:{self.topic_drift.label}",
+        }
+        if self.break_even_turns is not None:
+            hdrs["X-TokenPak-Reroute-Break-Even-Turns"] = str(self.break_even_turns)
+        if self.handoff_pak_path:
+            hdrs["X-TokenPak-Reroute-Handoff-Path"] = self.handoff_pak_path
+        return hdrs
+
+
+# ---------------------------------------------------------------------------
+# Helpers: message text extraction, token breakdown, topic drift, history lookup
+# ---------------------------------------------------------------------------
+
+
+def _message_text(msg: Any) -> str:
+    if not isinstance(msg, Mapping):
+        return ""
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, Mapping):
+                txt = block.get("text") or block.get("content") or ""
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+        return "\n".join(parts)
+    return str(content) if content else ""
+
+
+def has_reroute_skip_directive(body: Mapping[str, Any]) -> bool:
+    """Return True if the latest user message starts with ``[TIP: reroute=skip]`` / ``allow=once``."""
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return False
+    for msg in reversed(msgs):
+        if isinstance(msg, Mapping) and msg.get("role") == "user":
+            txt = _message_text(msg)
+            return bool(_REROUTE_SKIP_RE.match(txt))
+    return False
+
+
+def _extract_terms_and_files(text: str) -> tuple[set[str], set[str], set[str]]:
+    files = {m.group(0).lower() for m in _FILE_PATH_RE.finditer(text)}
+    idents = {m.group(0).lower() for m in _IDENT_RE.finditer(text)}
+    words = {
+        m.group(0).lower() for m in _WORD_RE.finditer(text) if m.group(0).lower() not in _STOPWORDS
+    }
+    return words, files, idents
+
+
+def compute_topic_drift(
+    messages: list[Any],
+    *,
+    drift_threshold: float = 0.72,
+) -> TopicDriftResult:
+    """Detect whether the latest user turn pivots away from the session's cached history."""
+    if not messages or len(messages) < 2:
+        return TopicDriftResult(
+            score=0.0,
+            label="on_topic",
+            reason="insufficient_history",
+        )
+
+    # Locate latest user message and everything before it
+    last_user_idx = -1
+    for i in range(len(messages) - 1, -1, -1):
+        if isinstance(messages[i], Mapping) and messages[i].get("role") == "user":
+            last_user_idx = i
+            break
+    if last_user_idx <= 0:
+        return TopicDriftResult(
+            score=0.0,
+            label="on_topic",
+            reason="first_user_turn",
+        )
+
+    cur_text = _message_text(messages[last_user_idx])
+    hist_text = "\n".join(_message_text(m) for m in messages[:last_user_idx])
+
+    explicit_cue = bool(_PIVOT_CUE_RE.search(cur_text))
+    cur_words, cur_files, cur_idents = _extract_terms_and_files(cur_text)
+    hist_words, hist_files, hist_idents = _extract_terms_and_files(hist_text)
+
+    cur_all = cur_words | cur_idents | cur_files
+    hist_all = hist_words | hist_idents | hist_files
+
+    # Short follow-ups ("yes", "run pytest", "looks good") stay on-topic unless explicit pivot cue or brand-new files.
+    new_files = tuple(sorted(cur_files - hist_files))
+    if len(cur_all) <= 8 and not explicit_cue and not (new_files and hist_files):
+        return TopicDriftResult(
+            score=0.0,
+            label="on_topic",
+            reason="short_followup_protected",
+            explicit_pivot_cue=False,
+            shared_terms=len(cur_all & hist_all),
+            current_terms=len(cur_all),
+            new_files=new_files[:8],
+            history_files=tuple(sorted(hist_files)[:8]),
+        )
+
+    if not cur_all or not hist_all:
+        score = 0.85 if explicit_cue else 0.0
+        label: DriftLabel = "topic_pivot" if score >= drift_threshold else "on_topic"
+        return TopicDriftResult(
+            score=score,
+            label=label,
+            reason="explicit_pivot_cue" if explicit_cue else "empty_terms",
+            explicit_pivot_cue=explicit_cue,
+        )
+
+    shared_words = len(cur_all & hist_all)
+    word_sim = shared_words / max(1, len(cur_all))
+
+    # File-scope signal: referencing completely disjoint file paths vs established history files is strong drift.
+    file_penalty = 0.0
+    if cur_files and hist_files:
+        shared_files = len(cur_files & hist_files)
+        if shared_files == 0:
+            file_penalty = 0.25
+        else:
+            word_sim = min(1.0, word_sim + 0.25 * (shared_files / len(cur_files)))
+
+    score = min(1.0, max(0.0, (1.0 - word_sim) + file_penalty))
+    if explicit_cue:
+        score = max(score, 0.82)
+
+    if score >= drift_threshold:
+        label = "topic_pivot"
+        reason = (
+            "explicit_pivot_cue"
+            if explicit_cue
+            else ("disjoint_files_and_topic" if file_penalty > 0 else "low_lexical_overlap")
+        )
+    elif score >= 0.45:
+        label = "partial_shift"
+        reason = "moderate_topic_shift"
+    else:
+        label = "on_topic"
+        reason = "aligned_with_session_history"
+
+    return TopicDriftResult(
+        score=round(score, 4),
+        label=label,
+        reason=reason,
+        explicit_pivot_cue=explicit_cue,
+        shared_terms=shared_words,
+        current_terms=len(cur_all),
+        new_files=new_files[:8],
+        history_files=tuple(sorted(hist_files)[:8]),
+    )
+
+
+def decompose_request_tokens(body: Mapping[str, Any]) -> tuple[int, int, int, bool]:
+    """Return ``(system_and_tools_tokens, history_tokens, current_turn_tokens, has_cache_markers)``."""
+    from tokenpak.proxy.token_cache import count_tokens
+
+    has_cache_markers = False
+    sys_tokens = 0
+    system = body.get("system", "")
+    if isinstance(system, str):
+        sys_tokens += count_tokens(system)
+    elif isinstance(system, list):
+        for block in system:
+            if isinstance(block, Mapping):
+                if block.get("cache_control"):
+                    has_cache_markers = True
+                txt = block.get("text", "")
+                if isinstance(txt, str):
+                    sys_tokens += count_tokens(txt)
+            elif isinstance(block, str):
+                sys_tokens += count_tokens(block)
+
+    for tool in body.get("tools") or []:
+        if not isinstance(tool, Mapping):
+            continue
+        if tool.get("cache_control"):
+            has_cache_markers = True
+        sys_tokens += count_tokens(str(tool.get("name", "")))
+        sys_tokens += count_tokens(str(tool.get("description", "")))
+        schema = tool.get("input_schema") or tool.get("parameters")
+        if isinstance(schema, Mapping):
+            sys_tokens += count_tokens(json.dumps(schema, separators=(",", ":")))
+
+    msgs = body.get("messages") or []
+    hist_tokens = 0
+    cur_tokens = 0
+    if isinstance(msgs, list) and msgs:
+        for i, msg in enumerate(msgs):
+            if not isinstance(msg, Mapping):
+                continue
+            content = msg.get("content", "")
+            toks = 0
+            if isinstance(content, str):
+                toks = count_tokens(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, Mapping):
+                        if block.get("cache_control"):
+                            has_cache_markers = True
+                        txt = block.get("text") or block.get("content") or ""
+                        toks += count_tokens(str(txt))
+                    elif isinstance(block, str):
+                        toks += count_tokens(block)
+            if i < len(msgs) - 1:
+                hist_tokens += toks
+            else:
+                cur_tokens += toks
+
+    return sys_tokens, hist_tokens, cur_tokens, has_cache_markers
+
+
+def _parse_iso_epoch(ts: str) -> Optional[float]:
+    if not ts:
+        return None
+    try:
+        cleaned = ts.strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _read_session_cache_context(
+    db_path: Optional[Union[str, Path]],
+    session_id: str,
+    *,
+    now_epoch: Optional[float] = None,
+    cache_ttl_seconds: int = 300,
+) -> tuple[Optional[CacheWarmth], Optional[float], Optional[int], Optional[str]]:
+    """Inspect latest completed row in ``monitor.db`` for ``session_id`` (read-only static SQL).
+
+    Returns ``(inferred_cache_state, seconds_since_last_turn, last_input_tokens, last_model)``.
+    """
+    if not db_path or not session_id:
+        return None, None, None, None
+    path = Path(db_path)
+    if not path.is_file():
+        return None, None, None, None
+
+    try:
+        conn = sqlite3.connect(str(path), timeout=2.0)
+    except Exception:
+        return None, None, None, None
+
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
+        if not cols or "session_id" not in cols:
+            return None, None, None, None
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM requests WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return None, None, None, None
+
+        now = now_epoch if now_epoch is not None else time.time()
+        ts_epoch = (
+            _parse_iso_epoch(str(row["timestamp"]))
+            if "timestamp" in cols and row["timestamp"]
+            else None
+        )
+        age_s = max(0.0, now - ts_epoch) if ts_epoch is not None else None
+
+        cr = int(row["cache_read_tokens"] or 0) if "cache_read_tokens" in cols else 0
+        cc = int(row["cache_creation_tokens"] or 0) if "cache_creation_tokens" in cols else 0
+        last_in = int(row["input_tokens"] or 0) if "input_tokens" in cols else None
+        last_model = str(row["model"] or "") if "model" in cols else None
+
+        if cr > 0 or cc > 0:
+            if age_s is not None and age_s >= cache_ttl_seconds:
+                return "expired", age_s, last_in, last_model
+            return "warm", age_s, last_in, last_model
+        return "cold", age_s, last_in, last_model
+    except Exception:
+        return None, None, None, None
+    finally:
+        conn.close()
+
+
+def _model_rates(model: str) -> tuple[float, float, float, float, Optional[int]]:
+    """Return ``(input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, context_window)``."""
+    from tokenpak.models import get_pricing
+
+    pricing = get_pricing(model) if model else None
+    inp = float(pricing.input_per_mtok) if pricing is not None else 3.0
+    out = float(pricing.output_per_mtok) if pricing is not None else 15.0
+    cr = (
+        float(pricing.cache_read_per_mtok)
+        if pricing is not None and pricing.cache_read_per_mtok is not None
+        else inp * 0.10
+    )
+    cw = (
+        float(pricing.cache_write_per_mtok)
+        if pricing is not None and pricing.cache_write_per_mtok is not None
+        else inp * 1.25
+    )
+
+    ctx_win: Optional[int] = None
+    try:
+        from tokenpak.proxy.spend_guard._context_window import get_context_window
+
+        ctx_win = get_context_window(model)
+    except Exception:
+        ctx_win = None
+
+    return inp, out, cr, cw, ctx_win
+
+
+def _usd(tokens: float, rate_per_mtok: float) -> float:
+    return (max(0.0, tokens) * rate_per_mtok) / 1_000_000.0
+
+
+# ---------------------------------------------------------------------------
+# TIP-1.x Handoff Pak generation for cold starts
+# ---------------------------------------------------------------------------
+
+
+def build_reroute_handoff_pak(
+    body: Mapping[str, Any],
+    *,
+    session_id: str,
+    model: str,
+    topic_drift: TopicDriftResult,
+    tokens_shed: int,
+    savings_usd: float,
+    max_summary_chars: int = 2400,
+) -> tuple[dict[str, Any], str]:
+    """Build a local-only TIP-1.x ``handoff`` Pak and concise seed prompt for cold-starting."""
+    from tokenpak.tip.pak import (
+        Pak,
+        PakAuthority,
+        PakConfidence,
+        PakPrivacy,
+        PakPrivacyClass,
+        PakRetention,
+        PakRetentionPolicy,
+        PakScope,
+        PakSource,
+        PakSourceType,
+        PakStatus,
+        PakSubtype,
+    )
+
+    msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
+    last_user = ""
+    recent_assistant: list[str] = []
+    files_seen: set[str] = set()
+
+    for idx, msg in enumerate(msgs):
+        txt = _message_text(msg).strip()
+        if not txt:
+            continue
+        for m in _FILE_PATH_RE.finditer(txt):
+            files_seen.add(m.group(0))
+        role = msg.get("role") if isinstance(msg, Mapping) else ""
+        if role == "user":
+            last_user = txt
+        elif role == "assistant" and idx >= max(0, len(msgs) - 6):
+            first_lines = [ln.strip() for ln in txt.splitlines() if ln.strip()][:3]
+            if first_lines:
+                recent_assistant.append(" ".join(first_lines)[:320])
+
+    # Strip any leading [TIP: ...] header from the carryover task prompt
+    clean_task = re.sub(r"^\s*\[TIP:[^\]]*\]\s*", "", last_user, flags=re.IGNORECASE).strip()
+
+    seed_lines: list[str] = []
+    if topic_drift.label == "topic_pivot":
+        seed_lines.append("# Fresh Session Seed (TIP Handoff — Topic Pivot)")
+        seed_lines.append(
+            f"Prior session history ({tokens_shed:,} stale tokens) was dropped on topic pivot."
+        )
+        if topic_drift.new_files:
+            seed_lines.append("Active files: " + ", ".join(topic_drift.new_files[:8]))
+        if clean_task:
+            seed_lines.append(f"\nTask:\n{clean_task[:1200]}")
+    else:
+        seed_lines.append("# TIP Session Handoff Pak")
+        seed_lines.append(
+            f"Carried over from session `{session_id or 'local'}` (shed {tokens_shed:,} raw history tokens, est. savings ${savings_usd:.4f})."
+        )
+        if files_seen:
+            seed_lines.append("Referenced files: " + ", ".join(sorted(files_seen)[:12]))
+        if recent_assistant:
+            seed_lines.append("\nRecent established state:")
+            for snip in recent_assistant[-3:]:
+                seed_lines.append(f"- {snip}")
+        if clean_task:
+            seed_lines.append(f"\nNext request:\n{clean_task[:1000]}")
+
+    seed_prompt = "\n".join(seed_lines)[:max_summary_chars]
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    source_hash = hashlib.sha256(seed_prompt.encode("utf-8")).hexdigest()
+
+    pak = Pak(
+        pak_id=f"pak_reroute_{uuid.uuid4().hex[:12]}",
+        pak_type=PakSubtype.HANDOFF,
+        title=f"Session Reroute Handoff ({topic_drift.label})",
+        summary=seed_prompt,
+        scope=PakScope(
+            project=session_id or None,
+            topic=topic_drift.label,
+        ),
+        source=PakSource(
+            platform="tokenpak_reroute",
+            source_type=PakSourceType.LLM_RESPONSE,
+            created_at=now_iso,
+            source_hash=source_hash,
+        ),
+        status=PakStatus.PROPOSED,
+        authority=PakAuthority.LLM_GENERATED,
+        confidence=PakConfidence.HIGH
+        if topic_drift.label == "topic_pivot"
+        else PakConfidence.MEDIUM,
+        retention=PakRetentionPolicy(ttl=PakRetention.SESSION),
+        privacy=PakPrivacy(class_=PakPrivacyClass.LOCAL_ONLY),
+    )
+    pak_dict = pak.to_dict()
+    pak_dict["reroute_metadata"] = {
+        "source_session_id": session_id,
+        "model": model,
+        "topic_drift": topic_drift.to_dict(),
+        "referenced_files": sorted(files_seen)[:20],
+        "next_task": clean_task[:1200],
+        "tokens_shed": tokens_shed,
+        "estimated_savings_usd": round(savings_usd, 6),
+    }
+    return pak_dict, seed_prompt
+
+
+def persist_handoff_pak(
+    pak_dict: dict[str, Any], seed_prompt: str, cfg: RerouteConfig, session_id: str
+) -> Optional[str]:
+    """Write a TIP Handoff Pak to ``~/.tokenpak/handoffs/`` best-effort."""
+    if not cfg.write_handoff_pak:
+        return None
+    try:
+        out_dir = cfg.resolved_handoff_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe_sid = re.sub(r"[^a-zA-Z0-9_.-]+", "_", session_id or "default")[:48]
+        out_path = out_dir / f"reroute_{safe_sid}.pak.json"
+        payload = {"pak": pak_dict, "seed_prompt": seed_prompt}
+        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return str(out_path)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Core Evaluator
+# ---------------------------------------------------------------------------
+
+
+def evaluate_reroute(
+    body: Mapping[str, Any],
+    *,
+    db_path: Optional[Union[str, Path]] = None,
+    session_id: str = "",
+    config: Optional[RerouteConfig] = None,
+    cache_state_override: Optional[CacheWarmth] = None,
+    history_tokens_override: Optional[int] = None,
+    system_tokens_override: Optional[int] = None,
+    current_turn_tokens_override: Optional[int] = None,
+    drift_override: Optional[float] = None,
+    horizon_turns_override: Optional[int] = None,
+    now_epoch: Optional[float] = None,
+    include_handoff: bool = True,
+) -> RerouteDecision:
+    """Compute continue-vs-cold-start economics, topic drift, and reroute recommendation.
+
+    Works both on live ``/v1/messages`` proxy requests (with optional ``monitor.db``
+    session history) and offline simulations (via ``*_override`` parameters).
+    """
+    cfg = config or load_reroute_config()
+    model = str(body.get("model") or "")
+    horizon = max(
+        1, horizon_turns_override if horizon_turns_override is not None else cfg.horizon_turns
+    )
+
+    sys_tok, hist_tok, cur_tok, has_cache_markers = decompose_request_tokens(body)
+    if system_tokens_override is not None:
+        sys_tok = max(0, int(system_tokens_override))
+    if history_tokens_override is not None:
+        hist_tok = max(0, int(history_tokens_override))
+    if current_turn_tokens_override is not None:
+        cur_tok = max(1, int(current_turn_tokens_override))
+    total_in = sys_tok + hist_tok + cur_tok
+
+    # Check bypass directive ([TIP: reroute=skip] / [TIP: allow=once] / [TIP: bypass=on])
+    bypassed = has_reroute_skip_directive(body)
+
+    # Read monitor.db cache warmth & calibrated output estimate
+    db_cache_state, age_s, db_last_in, db_last_model = _read_session_cache_context(
+        db_path, session_id, now_epoch=now_epoch, cache_ttl_seconds=cfg.cache_ttl_seconds
+    )
+    if not model and db_last_model:
+        model = db_last_model
+    if (
+        hist_tok == 0
+        and history_tokens_override is None
+        and db_last_in
+        and db_last_in > sys_tok + cur_tok
+    ):
+        hist_tok = db_last_in - sys_tok
+        total_in = sys_tok + hist_tok + cur_tok
+
+    if cache_state_override is not None:
+        cache_state: CacheWarmth = cache_state_override
+    elif db_cache_state is not None:
+        cache_state = db_cache_state
+    elif has_cache_markers:
+        cache_state = "warm"
+    else:
+        cache_state = "cold"
+
+    caching_active = has_cache_markers or cache_state in ("warm", "expired")
+
+    # Calibrated per-turn output estimate (reuses PR #719 empirical-Bayes estimator)
+    output_p50 = 600
+    if db_path:
+        try:
+            from tokenpak.proxy.forecast_endpoint import estimate_output_tokens
+
+            out_50, _, _, _ = estimate_output_tokens(
+                model, body.get("max_tokens"), db_path, session_id=session_id
+            )
+            if out_50 > 0:
+                output_p50 = int(out_50)
+        except Exception:
+            output_p50 = 600
+
+    # Topic drift
+    if drift_override is not None:
+        d_score = min(1.0, max(0.0, float(drift_override)))
+        d_label: DriftLabel = (
+            "topic_pivot"
+            if d_score >= cfg.drift_threshold
+            else ("partial_shift" if d_score >= 0.45 else "on_topic")
+        )
+        drift = TopicDriftResult(
+            score=round(d_score, 4), label=d_label, reason="explicit_drift_override"
+        )
+    else:
+        msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
+        drift = compute_topic_drift(msgs, drift_threshold=cfg.drift_threshold)
+
+    # Effective compact TIP Handoff Pak size
+    if hist_tok == 0:
+        handoff_tok = 0
+    elif drift.label == "topic_pivot":
+        handoff_tok = 0 if drift.score >= 0.85 else min(hist_tok, cfg.pivot_handoff_tokens)
+    else:
+        raw_h = int(round(hist_tok * cfg.handoff_compression_ratio))
+        handoff_tok = min(hist_tok, max(cfg.min_handoff_tokens, min(cfg.max_handoff_tokens, raw_h)))
+    tokens_shed = max(0, hist_tok - handoff_tok)
+
+    # Provider pricing & context window
+    inp_rate, out_rate, cr_rate, cw_rate, ctx_win = _model_rates(model)
+    ctx_util_pct = (total_in * 100.0 / ctx_win) if (ctx_win and ctx_win > 0) else None
+
+    # Turn-by-turn cumulative cost simulation over horizon H
+    # Growth per subsequent turn: modest follow-up user turn + assistant output
+    followup_user_tok = min(max(120, cur_tok), 800)
+    growth_per_turn = followup_user_tok + output_p50
+
+    cont_cum = 0.0
+    cold_cum = 0.0
+    turn1_cont = 0.0
+    turn1_cold = 0.0
+    break_even: Optional[int] = None
+    curve: list[TurnCostPoint] = []
+
+    for t in range(1, horizon + 1):
+        added = (t - 1) * growth_per_turn
+
+        # --- Path A: Continue existing session ---
+        if t == 1:
+            if cache_state == "warm":
+                # Warm cache: read existing (system + history), write/pay new current turn
+                c_in = _usd(sys_tok + hist_tok, cr_rate) + _usd(
+                    cur_tok, cw_rate if caching_active else inp_rate
+                )
+            elif cache_state == "expired":
+                # Expired cache TTL bomb: entire (system + history + current_turn) rewritten at 1.25x!
+                c_in = _usd(sys_tok + hist_tok + cur_tok, cw_rate)
+            else:
+                # Cold / uncached provider: full regular input rate on entire prompt
+                c_in = _usd(sys_tok + hist_tok + cur_tok, inp_rate)
+            c_turn = c_in + _usd(output_p50, out_rate)
+            turn1_cont = c_turn
+        else:
+            prev_prefix = sys_tok + hist_tok + cur_tok + (t - 2) * growth_per_turn + output_p50
+            if caching_active:
+                c_in = _usd(prev_prefix, cr_rate) + _usd(followup_user_tok, cw_rate)
+            else:
+                c_in = _usd(prev_prefix + followup_user_tok, inp_rate)
+            c_turn = c_in + _usd(output_p50, out_rate)
+
+        # --- Path B: Cold-start fresh session with compact TIP Handoff Pak ---
+        if t == 1:
+            cold_prefix = sys_tok + handoff_tok + cur_tok
+            c_cold_in = _usd(cold_prefix, cw_rate if caching_active else inp_rate)
+            cold_turn = c_cold_in + _usd(output_p50, out_rate)
+            turn1_cold = cold_turn
+        else:
+            cold_prev = sys_tok + handoff_tok + cur_tok + (t - 2) * growth_per_turn + output_p50
+            if caching_active:
+                c_cold_in = _usd(cold_prev, cr_rate) + _usd(followup_user_tok, cw_rate)
+            else:
+                c_cold_in = _usd(cold_prev + followup_user_tok, inp_rate)
+            cold_turn = c_cold_in + _usd(output_p50, out_rate)
+
+        cont_cum += c_turn
+        cold_cum += cold_turn
+        net = cont_cum - cold_cum
+        if break_even is None and net > 1e-9:
+            break_even = t
+        curve.append(
+            TurnCostPoint(
+                turn=t,
+                continue_cum_usd=round(cont_cum, 6),
+                cold_start_cum_usd=round(cold_cum, 6),
+                net_savings_usd=round(net, 6),
+            )
+        )
+
+    savings_usd = cont_cum - cold_cum
+    savings_pct = (savings_usd / cont_cum * 100.0) if cont_cum > 0 else 0.0
+    turn1_savings_usd = turn1_cont - turn1_cold
+
+    # Decision rule
+    reasons: list[str] = []
+    action: RerouteAction = "continue"
+
+    if hist_tok < cfg.min_history_tokens:
+        reasons.append(
+            f"history_below_threshold ({hist_tok:,} < {cfg.min_history_tokens:,} tokens)"
+        )
+    else:
+        if cache_state == "expired" and turn1_savings_usd > 0:
+            reasons.append("cache_expired_rewrite_penalty")
+        if drift.label == "topic_pivot":
+            reasons.append(f"topic_pivot_detected (drift={drift.score:.2f})")
+        elif drift.label == "partial_shift":
+            reasons.append(f"partial_topic_shift (drift={drift.score:.2f})")
+        if ctx_util_pct is not None and ctx_util_pct >= 70.0:
+            reasons.append(f"high_context_utilization ({ctx_util_pct:.1f}%)")
+
+        meets_econ = (
+            savings_usd >= cfg.min_savings_usd
+            and savings_pct >= cfg.min_savings_pct
+            and break_even is not None
+            and break_even <= horizon
+        )
+        if meets_econ:
+            reasons.append(
+                f"cold_start_saves_${savings_usd:.4f} ({savings_pct:.1f}%)_break_even_turn_{break_even}"
+            )
+            if (
+                drift.label == "topic_pivot"
+                or (cache_state == "expired" and turn1_savings_usd > 0)
+                or (break_even <= 3 and savings_pct >= 25.0)
+                or (ctx_util_pct is not None and ctx_util_pct >= 70.0)
+            ):
+                action = "reroute"
+            else:
+                action = "warn_reroute"
+        elif (
+            drift.label == "topic_pivot"
+            and hist_tok >= cfg.min_history_tokens * 2
+            and savings_usd > 0
+        ):
+            reasons.append("topic_pivot_on_large_session_sheds_stale_context")
+            action = "warn_reroute"
+        else:
+            reasons.append("continuing_warm_cache_remains_cheaper")
+
+    # Build TIP Handoff Pak when recommending reroute (or when explicitly requested via include_handoff)
+    pak_dict: Optional[dict[str, Any]] = None
+    seed_prompt: Optional[str] = None
+    handoff_path: Optional[str] = None
+    if include_handoff and action in ("reroute", "warn_reroute"):
+        pak_dict, seed_prompt = build_reroute_handoff_pak(
+            body,
+            session_id=session_id,
+            model=model,
+            topic_drift=drift,
+            tokens_shed=tokens_shed,
+            savings_usd=savings_usd,
+        )
+        if action == "reroute":
+            handoff_path = persist_handoff_pak(pak_dict, seed_prompt, cfg, session_id)
+
+    return RerouteDecision(
+        action=action,
+        model=model,
+        session_id=session_id,
+        cache_state=cache_state,
+        caching_active=caching_active,
+        seconds_since_last_turn=age_s,
+        system_tokens=sys_tok,
+        history_tokens=hist_tok,
+        current_turn_tokens=cur_tok,
+        total_input_tokens=total_in,
+        effective_handoff_tokens=handoff_tok,
+        tokens_shed=tokens_shed,
+        output_tokens_p50=output_p50,
+        horizon_turns=horizon,
+        continue_cost_usd=cont_cum,
+        cold_start_cost_usd=cold_cum,
+        turn1_continue_usd=turn1_cont,
+        turn1_cold_start_usd=turn1_cold,
+        turn1_savings_usd=turn1_savings_usd,
+        savings_usd=savings_usd,
+        savings_pct=savings_pct,
+        break_even_turns=break_even,
+        context_utilization_pct=ctx_util_pct,
+        topic_drift=drift,
+        reasons=tuple(reasons),
+        turn_curve=tuple(curve),
+        handoff_pak_path=handoff_path,
+        seed_prompt=seed_prompt,
+        tip_handoff_pak=pak_dict,
+        bypassed=bypassed,
+    )
+
+
+def build_reroute_block_response(decision: RerouteDecision) -> bytes:
+    """Build structured HTTP 402 JSON response for ``reroute.mode == 'enforce'``."""
+    payload = {
+        "error": {
+            "type": ERR_REROUTE_RECOMMENDED,
+            "message": (
+                f"TIP Session Reroute paused this request before provider send: "
+                f"starting a fresh session with the generated TIP Handoff Pak saves "
+                f"~${decision.savings_usd:.4f} ({decision.savings_pct:.1f}%) over the next "
+                f"{decision.horizon_turns} turns (break-even: turn {decision.break_even_turns}, "
+                f"cache={decision.cache_state}, drift={decision.topic_drift.label}). "
+                f"Start a new session with the seed_prompt below, or prepend "
+                f"'[TIP: reroute=skip]' / '[TIP: allow=once]' to continue this session anyway."
+            ),
+            "action": decision.action,
+            "cache_state": decision.cache_state,
+            "continue_horizon_usd": round(decision.continue_cost_usd, 6),
+            "cold_start_horizon_usd": round(decision.cold_start_cost_usd, 6),
+            "savings_usd": round(decision.savings_usd, 6),
+            "savings_pct": round(decision.savings_pct, 2),
+            "break_even_turns": decision.break_even_turns,
+            "tokens_shed": decision.tokens_shed,
+            "topic_drift": decision.topic_drift.to_dict(),
+            "reasons": list(decision.reasons),
+            "handoff_pak_path": decision.handoff_pak_path,
+            "seed_prompt": decision.seed_prompt,
+            "retryable": True,
+            "bypass_directive": "[TIP: reroute=skip]",
+        }
+    }
+    return _json_output.dumps(payload).encode()
+
+
+def scan_recent_reroute_opportunities(
+    db_path: Union[str, Path],
+    *,
+    hours: int = 24,
+    config: Optional[RerouteConfig] = None,
+) -> dict[str, Any]:
+    """Read-only retrospective scan of ``monitor.db`` sessions to quantify reroute savings."""
+    cfg = config or load_reroute_config()
+    path = Path(db_path)
+    empty = {
+        "db_path": str(path),
+        "window_hours": hours,
+        "sessions_scanned": 0,
+        "reroute_candidates": 0,
+        "estimated_saveable_usd": 0.0,
+        "sessions": [],
+    }
+    if not path.is_file():
+        return empty
+
+    try:
+        conn = sqlite3.connect(str(path), timeout=3.0)
+    except Exception:
+        return empty
+
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
+        if not cols or "session_id" not in cols or "input_tokens" not in cols:
+            return empty
+        conn.row_factory = sqlite3.Row
+        has_ts = "timestamp" in cols
+        if has_ts and hours > 0:
+            rows = conn.execute(
+                "SELECT * FROM requests "
+                "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
+                "AND REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= datetime('now', ?) "
+                "ORDER BY id ASC",
+                (f"-{int(hours)} hours",),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM requests "
+                "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
+                "ORDER BY id ASC LIMIT 2000"
+            ).fetchall()
+
+        by_sess: dict[str, list[sqlite3.Row]] = {}
+        for r in rows:
+            sid = str(r["session_id"]).strip()
+            by_sess.setdefault(sid, []).append(r)
+
+        sess_rows: list[dict[str, Any]] = []
+        total_saveable = 0.0
+        n_cand = 0
+        now_ep = time.time()
+        for sid, srows in by_sess.items():
+            last = srows[-1]
+            model = str(last["model"] or "") if "model" in cols else ""
+            in_tok = int(last["input_tokens"] or 0)
+            cr_tok = int(last["cache_read_tokens"] or 0) if "cache_read_tokens" in cols else 0
+            cc_tok = (
+                int(last["cache_creation_tokens"] or 0) if "cache_creation_tokens" in cols else 0
+            )
+            first_in = int(srows[0]["input_tokens"] or 0)
+            if len(srows) == 1:
+                est_sys = min(12_000, max(2_000, int(first_in * 0.25)))
+            else:
+                est_sys = min(16_000, max(2_000, int(first_in * 0.7)))
+            est_sys = min(est_sys, in_tok)
+            est_hist = max(0, in_tok - est_sys - 300)
+            age_s: Optional[float] = None
+            if has_ts and last["timestamp"]:
+                ep = _parse_iso_epoch(str(last["timestamp"]))
+                if ep is not None:
+                    age_s = max(0.0, now_ep - ep)
+            if cr_tok > 0 or cc_tok > 0:
+                if age_s is not None and age_s > cfg.cache_ttl_seconds:
+                    c_state: CacheWarmth = "expired"
+                elif cr_tok > 0:
+                    c_state = "warm"
+                else:
+                    c_state = "expired" if len(srows) > 1 else "warm"
+            else:
+                c_state = "cold"
+            dec = evaluate_reroute(
+                {"model": model, "messages": []},
+                db_path=None,
+                session_id=sid,
+                config=cfg,
+                cache_state_override=c_state,
+                system_tokens_override=est_sys,
+                history_tokens_override=est_hist,
+                current_turn_tokens_override=300,
+                include_handoff=False,
+            )
+            if dec.action in ("reroute", "warn_reroute") and dec.savings_usd > 0:
+                n_cand += 1
+                total_saveable += dec.savings_usd
+            sess_rows.append(
+                {
+                    "session_id": sid,
+                    "model": model,
+                    "turns": len(srows),
+                    "latest_input_tokens": in_tok,
+                    "cache_state": c_state,
+                    "action": dec.action,
+                    "savings_usd": round(dec.savings_usd, 4),
+                    "savings_pct": round(dec.savings_pct, 1),
+                    "break_even_turns": dec.break_even_turns,
+                }
+            )
+        sess_rows.sort(key=lambda x: -float(x["savings_usd"]))
+        return {
+            "db_path": str(path),
+            "window_hours": hours,
+            "sessions_scanned": len(by_sess),
+            "reroute_candidates": n_cand,
+            "estimated_saveable_usd": round(total_saveable, 4),
+            "sessions": sess_rows[:20],
+        }
+    except Exception:
+        return empty
+    finally:
+        conn.close()
+
+
+__all__ = (
+    "CacheWarmth",
+    "DriftLabel",
+    "ERR_REROUTE_RECOMMENDED",
+    "HTTP_REROUTE",
+    "RerouteAction",
+    "RerouteConfig",
+    "RerouteDecision",
+    "RerouteMode",
+    "TopicDriftResult",
+    "TurnCostPoint",
+    "build_reroute_block_response",
+    "build_reroute_handoff_pak",
+    "compute_topic_drift",
+    "decompose_request_tokens",
+    "evaluate_reroute",
+    "has_reroute_skip_directive",
+    "load_reroute_config",
+    "persist_handoff_pak",
+    "scan_recent_reroute_opportunities",
+)

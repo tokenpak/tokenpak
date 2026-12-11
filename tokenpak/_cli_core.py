@@ -480,6 +480,8 @@ _COMMAND_GROUPS = {
         ("doctor", "Run diagnostics"),
         ("diagnose", "Full health check"),
         ("dashboard", "Live dashboard"),
+        ("reroute", "Continue-vs-cold-start session rerouting & Handoff Paks"),
+        ("cache-audit", "Prompt-cache forensics & invalidation root causes"),
         ("timeline", "View savings trend"),
         ("attribution", "Savings by source"),
         ("recommendations", "Ranked, telemetry-backed actions"),
@@ -566,6 +568,9 @@ _EXTRA_KNOWN_COMMANDS = {
     "init",
     "monitor",
     "tip",
+    "reroute",
+    "cache-audit",
+    "ica",
     "features",
     "pakplan",
     "home",
@@ -765,29 +770,29 @@ def _print_quick_help() -> None:
     print(
         "Usage: tokenpak <command> [options]\n"
         "\n"
-        "TokenPak — LLM Proxy with Prompt Packing\n"
+        "TokenPak — TIP Control Plane for Coding Agents\n"
+        "  Spend Guard • Automatic Session Reroute • Prompt-Cache Forensics • Portable Paks\n"
         "\n"
         "Quick Start:\n"
         "  setup        Guided first-run setup\n"
-        "  start        Start the proxy (localhost:8766)\n"
+        "  start        Start the local proxy (localhost:8766)\n"
         "  stop         Stop the running proxy\n"
         "  restart      Restart the proxy\n"
+        "  status       Check proxy health, Spend Guard & savings\n"
+        "  reroute      Continue-vs-cold-start session forecasting & Handoff Paks\n"
+        "  cache-audit  Prompt-cache hit rate & invalidation forensics\n"
+        "  cost         View API spend & token telemetry\n"
+        "  savings      View verified savings ledger\n"
         "  logs         Show recent proxy logs\n"
-        "  serve        Serve the proxy (alias for start)\n"
-        "  demo         See Prompt Packing in action\n"
-        "  cost         View your API spend\n"
-        "  savings      View Savings Ledger\n"
-        "  status       Check proxy health\n"
         "\n"
         "Tools:\n"
-        "  index        Index a directory for compression\n"
-        "  config       Config management (sync, validate, migrate)\n"
-        "  dashboard    Real-time health dashboard\n"
+        "  dashboard    Real-time telemetry & Spend Guard dashboard\n"
         "  doctor       Run diagnostics & auto-fix issues\n"
-        "  preview      Preview compression dry-run (see token savings)\n"
-        "  compress     Compress text/JSON/code directly\n"
+        "  config       Config management (sync, validate, migrate)\n"
+        "  ica          TIP handoff (CTP), lazy ctx:// store & calibrated router\n"
+        "  index        Index a directory into your local context vault\n"
+        "  compress     Optional cache-safe text/JSON/code compaction\n"
         "  vault        Vault index health diagnostic and repair\n"
-        "  diff         Show context changes (Pro)\n"
         "  version      Show current version\n"
         "\n"
         "Run `tokenpak help` for all commands.\n"
@@ -820,7 +825,7 @@ def _print_full_help() -> None:
         print_full_help()
     except Exception:
         # Fallback to static help
-        print("TokenPak — LLM Proxy with Context Compression\n")
+        print("TokenPak — TIP Control Plane for Coding Agents\n")
         print("All Commands:\n")
         for group_name, commands in _COMMAND_GROUPS.items():
             print(f"  {group_name}:")
@@ -4519,6 +4524,7 @@ def build_parser() -> argparse.ArgumentParser:
     _build_pak_parser(sub)
     _build_ica_parser(sub)
     _build_cache_audit_parser(sub)
+    _build_reroute_parser(sub)
     _build_tip_parser(sub)
     _build_features_parser(sub)
     _build_pakplan_parser(sub)
@@ -8673,6 +8679,13 @@ def _build_cache_audit_parser(sub: Subparsers) -> None:
     from tokenpak.cli.commands.cache_audit import build_cache_audit_parser
 
     build_cache_audit_parser(sub)
+
+
+def _build_reroute_parser(sub: Subparsers) -> None:
+    """Register the ``tokenpak reroute`` session continue-vs-cold-start command."""
+    from tokenpak.cli.commands.reroute import build_reroute_parser
+
+    build_reroute_parser(sub)
 
 
 def _build_tip_parser(sub: Subparsers) -> None:
