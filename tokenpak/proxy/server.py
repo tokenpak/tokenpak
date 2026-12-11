@@ -4022,9 +4022,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         ``horizon_turns``, ``cache_state``, ``drift``, ``history_tokens``,
         ``system_tokens``, ``include_handoff``). Zero upstream calls; no API key required.
         """
+        from dataclasses import replace
+
         from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.request_pipeline import _resolve_session_id
-        from tokenpak.proxy.reroute import evaluate_reroute
+        from tokenpak.proxy.reroute import evaluate_reroute, load_reroute_config
 
         def _send_err(msg: str) -> None:
             body = json.dumps({"error": {"type": "invalid_request_error", "message": msg}}).encode()
@@ -4034,11 +4036,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
 
-        content_length = int(self.headers.get("Content-Length", 0))
         try:
+            content_length = int(self.headers.get("Content-Length", 0))
             body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
             payload = json.loads(body_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        except (ValueError, RecursionError) as exc:
             _send_err(f"Request body is not valid JSON: {exc}")
             return
 
@@ -4050,6 +4052,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         try:
             session_id = _resolve_session_id(self.headers, "")
+            model = payload.get("model")
+            if isinstance(model, str):
+                try:
+                    model.encode("utf-8")
+                except UnicodeEncodeError:
+                    _send_err("model must be valid UTF-8 text")
+                    return
             cache_override = payload.get("cache_state")
             if cache_override not in ("warm", "expired", "cold"):
                 cache_override = None
@@ -4061,18 +4070,21 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             hist_override = int(hist_raw) if hist_raw is not None else None
             sys_raw = payload.get("system_tokens")
             sys_override = int(sys_raw) if sys_raw is not None else None
-            include_handoff = bool(payload.get("include_handoff", True))
+            cfg = load_reroute_config()
+            if payload.get("include_handoff") is not True:
+                cfg = replace(cfg, write_handoff_pak=False)
 
             decision = evaluate_reroute(
                 payload,
                 db_path=MONITOR_DB,
                 session_id=session_id,
+                config=cfg,
                 cache_state_override=cache_override,
                 horizon_turns_override=horizon_override,
                 drift_override=drift_override,
                 history_tokens_override=hist_override,
                 system_tokens_override=sys_override,
-                include_handoff=include_handoff,
+                include_handoff=payload.get("include_handoff", True) is True,
             )
             result = decision.to_dict()
         except Exception as exc:
@@ -4083,7 +4095,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp_body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         for rk, rv in decision.response_headers().items():
             self.send_header(rk, rv)
         self.end_headers()
