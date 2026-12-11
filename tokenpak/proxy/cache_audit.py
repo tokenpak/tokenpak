@@ -13,6 +13,7 @@ Reads ``monitor.db`` strictly read-only to report:
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,17 @@ def _model_rates(model: str) -> tuple[float, float, float]:
         else inp * 1.25
     )
     return inp, cr, cw
+
+
+def _norm_ts(raw: Any) -> str:
+    """Normalize an ISO-8601 / SQLite timestamp to ``YYYY-MM-DD HH:MM:SS``."""
+    return str(raw or "").replace("T", " ")[:19]
+
+
+_INVALIDATION_QUERIES: tuple[tuple[str, str], ...] = (
+    ("cache_invalidations", "SELECT * FROM cache_invalidations"),
+    ("cache_invalidator_events", "SELECT * FROM cache_invalidator_events"),
+)
 
 
 def run_cache_audit(
@@ -82,7 +94,13 @@ def run_cache_audit(
         )
         return empty
 
+    cutoff_str: str | None = None
+    if hours is not None and hours > 0:
+        cutoff_dt = datetime.now(timezone.utc) - timedelta(hours=int(hours))
+        cutoff_str = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S")
+
     conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA query_only = ON")
         tables = {
@@ -92,36 +110,7 @@ def run_cache_audit(
         if "requests" not in tables:
             return empty
 
-        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
-        where_parts: list[str] = []
-        params: list[Any] = []
-        if "status_code" in cols:
-            where_parts.append("status_code BETWEEN 200 AND 299")
-        if hours is not None and hours > 0 and "timestamp" in cols:
-            where_parts.append("REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= datetime('now', ?)")
-            params.append(f"-{int(hours)} hours")
-        if model and "model" in cols:
-            where_parts.append("model = ?")
-            params.append(model)
-        if session_id and "session_id" in cols:
-            where_parts.append("session_id = ?")
-            params.append(session_id)
-        where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
-
-        m_col = "COALESCE(model, 'unknown')" if "model" in cols else "'unknown'"
-        inp_col = "COALESCE(input_tokens, 0)" if "input_tokens" in cols else "0"
-        cr_col = "COALESCE(cache_read_tokens, 0)" if "cache_read_tokens" in cols else "0"
-        cc_col = "COALESCE(cache_creation_tokens, 0)" if "cache_creation_tokens" in cols else "0"
-        ttfb_col = "ttfb_ms" if "ttfb_ms" in cols else "NULL"
-        dur_col = "stream_duration_ms" if "stream_duration_ms" in cols else "NULL"
-
-        query_sql = (
-            "SELECT "
-            + ", ".join((m_col, inp_col, cr_col, cc_col, ttfb_col, dur_col))
-            + " FROM requests "
-            + where_sql
-        )  # nosec B608 - column expressions and WHERE clauses are hardcoded constants; all values are bound via ?
-        rows = conn.execute(query_sql, params).fetchall()
+        raw_rows = conn.execute("SELECT * FROM requests").fetchall()
 
         per_model: dict[str, dict[str, Any]] = {}
         tot_reqs = 0
@@ -132,7 +121,28 @@ def run_cache_audit(
         tot_saved = 0.0
         tot_write_overhead = 0.0
 
-        for m_raw, inp_v, cr_v, cc_v, ttfb_v, dur_v in rows:
+        for row in raw_rows:
+            keys = set(row.keys())
+            if "status_code" in keys:
+                sc = row["status_code"]
+                if sc is None or not (200 <= int(sc) <= 299):
+                    continue
+            if cutoff_str is not None and "timestamp" in keys:
+                ts_norm = _norm_ts(row["timestamp"])
+                if ts_norm < cutoff_str:
+                    continue
+            if model and "model" in keys and str(row["model"] or "") != model:
+                continue
+            if session_id and "session_id" in keys and str(row["session_id"] or "") != session_id:
+                continue
+
+            m_raw = row["model"] if "model" in keys else "unknown"
+            inp_v = row["input_tokens"] if "input_tokens" in keys else 0
+            cr_v = row["cache_read_tokens"] if "cache_read_tokens" in keys else 0
+            cc_v = row["cache_creation_tokens"] if "cache_creation_tokens" in keys else 0
+            ttfb_v = row["ttfb_ms"] if "ttfb_ms" in keys else None
+            dur_v = row["stream_duration_ms"] if "stream_duration_ms" in keys else None
+
             m_name = str(m_raw or "unknown").strip() or "unknown"
             inp_i = max(0, int(inp_v or 0))
             cr_i = max(0, int(cr_v or 0))
@@ -207,45 +217,36 @@ def run_cache_audit(
                 }
             )
 
-        # Invalidation root-cause forensics
+        # Invalidation root-cause forensics (static queries, zero SQL interpolation)
         inv_counts: dict[str, dict[str, Any]] = {}
-        for tbl in ("cache_invalidations", "cache_invalidator_events"):
+        for tbl, static_sql in _INVALIDATION_QUERIES:
             if tbl not in tables:
                 continue
-            tcols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
-            if "event_type" not in tcols:
-                continue
-            t_where: list[str] = []
-            t_params: list[Any] = []
-            if hours is not None and hours > 0 and "timestamp" in tcols:
-                t_where.append("REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= datetime('now', ?)")
-                t_params.append(f"-{int(hours)} hours")
-            if session_id and "session_id" in tcols:
-                t_where.append("session_id = ?")
-                t_params.append(session_id)
-            t_where_sql = ("WHERE " + " AND ".join(t_where)) if t_where else ""
-            loss_col = (
-                "COALESCE(SUM(estimated_lost_savings_usd), 0.0)"
-                if "estimated_lost_savings_usd" in tcols
-                else "0.0"
-            )
-            inv_sql = (
-                "SELECT event_type, COUNT(*), "
-                + loss_col
-                + " FROM "
-                + tbl
-                + " "
-                + t_where_sql
-                + " GROUP BY event_type ORDER BY COUNT(*) DESC"
-            )  # nosec B608 - tbl is from a hardcoded tuple and clauses are constant; all values are bound via ?
-            for etype, cnt, lost in conn.execute(inv_sql, t_params).fetchall():
-                key = str(etype or "unknown")
+            for inv_row in conn.execute(static_sql).fetchall():
+                ik = set(inv_row.keys())
+                if "event_type" not in ik:
+                    continue
+                if cutoff_str is not None and "timestamp" in ik:
+                    if _norm_ts(inv_row["timestamp"]) < cutoff_str:
+                        continue
+                if (
+                    session_id
+                    and "session_id" in ik
+                    and str(inv_row["session_id"] or "") != session_id
+                ):
+                    continue
+                key = str(inv_row["event_type"] or "unknown")
+                lost_val = (
+                    float(inv_row["estimated_lost_savings_usd"] or 0.0)
+                    if "estimated_lost_savings_usd" in ik
+                    else 0.0
+                )
                 rec = inv_counts.setdefault(
                     key, {"event_type": key, "count": 0, "estimated_lost_savings_usd": 0.0}
                 )
-                rec["count"] += int(cnt or 0)
+                rec["count"] += 1
                 rec["estimated_lost_savings_usd"] = round(
-                    rec["estimated_lost_savings_usd"] + float(lost or 0.0), 4
+                    rec["estimated_lost_savings_usd"] + lost_val, 4
                 )
 
         invalidations = sorted(inv_counts.values(), key=lambda x: -x["count"])
