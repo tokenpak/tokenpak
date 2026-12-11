@@ -15,11 +15,17 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
     assert artifact == {
         "name": "Preserve failed combined coverage report",
         "if": (
-            "${{ failure() && !cancelled() && steps.combined-coverage.outcome == 'failure' "
+            "${{ failure() && !cancelled() && (steps.combined-coverage.outcome == 'failure' "
+            "|| steps.upload-combined-coverage.outcome == 'failure') "
             "&& hashFiles('coverage-combined.xml') != '' }}"
         ),
         "uses": artifact["uses"],
-        "with": {"name": "coverage-combined", "path": REPORT, "if-no-files-found": "ignore"},
+        "with": {
+            "name": "coverage-combined",
+            "path": REPORT,
+            "if-no-files-found": "ignore",
+            "retention-days": "30",
+        },
     }
     for action, step in (
         ("actions/checkout", checkout),
@@ -62,6 +68,7 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
     }
     assert codecov == {
         "name": "Upload combined coverage",
+        "id": "upload-combined-coverage",
         "uses": codecov["uses"],
         "with": {
             "files": REPORT,
