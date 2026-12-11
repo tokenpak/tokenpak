@@ -8,759 +8,799 @@
         * { margin: 0; padding: 0; box-sizing: border-box; }
 
         :root {
-            /* Brand signal tokens — single source of truth for the four
-               dashboard states and the hero savings color. Do not
-               hand-copy these hexes elsewhere. */
+            /* Brand signal tokens — single source of truth */
             --tp-accent: #00B4AA;
             --tp-signal-value: #EDE085;
             --tp-warn: #F5A623;
             --tp-danger: #E5484D;
             --tp-mute: #6B7280;
+
+            --bg-page: #090a0d;
+            --bg-card: #111318;
+            --bg-elevated: #171a21;
+            --border-subtle: #1f242d;
+            --border-hover: #2d3544;
+            --text-primary: #f4f4f6;
+            --text-secondary: #a1a7b3;
+            --text-muted: #6c7382;
+            --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
+            --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         }
 
         body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: #0a0a0a;
-            color: #e4e4e7;
-            padding: 2rem;
+            font-family: var(--font-sans);
+            background: var(--bg-page);
+            color: var(--text-primary);
+            line-height: 1.45;
             min-height: 100vh;
+            padding: 1.5rem 2rem 3rem;
         }
 
         .container {
-            max-width: 1400px;
+            max-width: 1440px;
             margin: 0 auto;
         }
 
-        h1 {
-            font-size: 2rem;
-            margin-bottom: 0.5rem;
-            color: #fafafa;
-        }
-
-        .subtitle {
-            font-size: 0.875rem;
-            color: #71717a;
-            margin-bottom: 2rem;
-        }
-
-        .grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-            gap: 1.5rem;
-            margin-bottom: 2rem;
-        }
-
-        .card {
-            background: #18181b;
-            border: 1px solid #27272a;
-            border-radius: 0.5rem;
-            padding: 1.5rem;
-            transition: border-color 0.2s;
-        }
-
-        .card:hover {
-            border-color: #3f3f46;
-        }
-
-        .card-title {
-            font-size: 0.875rem;
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            color: #a1a1a6;
-            margin-bottom: 0.75rem;
-        }
-
-        .card-value {
-            font-size: 2rem;
-            font-weight: 600;
-            color: #10b981;
-            font-variant-numeric: tabular-nums;
-        }
-
-        .card-subtext {
-            font-size: 0.75rem;
-            color: #71717a;
-            margin-top: 0.5rem;
-        }
-
-        .card.alert { border-color: #dc2626; }
-        .card.alert .card-value { color: #ef4444; }
-
-        .card.warning { border-color: #f59e0b; }
-        .card.warning .card-value { color: #fbbf24; }
-
-        .wide { grid-column: 1 / -1; }
-        .block { margin-bottom: 2rem; }
-
-        .chart {
-            width: 100%;
-            height: 200px;
-            margin-top: 1rem;
-        }
-
-        .status {
+        /* ── Top Command Bar ───────────────────────────────────────────── */
+        .topbar {
             display: flex;
             align-items: center;
-            gap: 0.5rem;
-            font-size: 0.75rem;
-            color: #71717a;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 1rem;
+            padding-bottom: 1.25rem;
+            margin-bottom: 1.25rem;
+            border-bottom: 1px solid var(--border-subtle);
         }
 
-        canvas { max-width: 100%; }
-
-        .loading {
-            opacity: 0.5;
-            pointer-events: none;
+        .brand-wrap {
+            display: flex;
+            align-items: baseline;
+            gap: 0.75rem;
+            flex-wrap: wrap;
         }
 
-        .footer {
-            text-align: center;
-            font-size: 0.75rem;
-            color: #71717a;
-            margin-top: 3rem;
-            padding-top: 2rem;
-            border-top: 1px solid #27272a;
-        }
-
-        .sessions-table {
-            width: 100%;
-            border-collapse: collapse;
-            font-size: 0.8125rem;
-            margin-top: 0.75rem;
-        }
-
-        .sessions-table th {
-            text-align: left;
-            color: #a1a1a6;
-            font-weight: 500;
-            padding: 0.5rem 0.75rem;
-            border-bottom: 1px solid #27272a;
-            white-space: nowrap;
-        }
-
-        .sessions-table td {
-            padding: 0.5rem 0.75rem;
-            border-bottom: 1px solid #18181b;
-            font-variant-numeric: tabular-nums;
-            color: #d4d4d8;
-        }
-
-        .sessions-table tr:last-child td { border-bottom: none; }
-
-        /* Block 1 — Hero savings metric. Nothing else on the page shares
-           this visual rank. */
-        .hero {
-            text-align: center;
-            padding: 2.5rem 1rem;
-            margin-bottom: 2rem;
-        }
-
-        .hero-label {
-            font-size: 0.875rem;
-            text-transform: uppercase;
-            letter-spacing: 0.08em;
-            color: #a1a1a6;
-            margin-bottom: 0.75rem;
-        }
-
-        .hero-value {
-            font-size: 3.5rem;
+        .brand-title {
+            font-size: 1.375rem;
             font-weight: 700;
-            color: var(--tp-signal-value);
+            letter-spacing: -0.02em;
+            color: var(--text-primary);
+        }
+
+        .brand-sub {
+            font-size: 0.875rem;
+            color: var(--text-secondary);
+        }
+
+        .version-pill {
+            font-family: var(--font-mono);
+            font-size: 0.72rem;
+            color: var(--tp-accent);
+            background: rgba(0, 180, 170, 0.10);
+            border: 1px solid rgba(0, 180, 170, 0.30);
+            padding: 0.12rem 0.5rem;
+            border-radius: 999px;
+        }
+
+        .topbar-controls {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            flex-wrap: wrap;
+        }
+
+        .window-group {
+            display: inline-flex;
+            background: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: 0.5rem;
+            padding: 0.18rem;
+            gap: 0.18rem;
+        }
+
+        .win-btn {
+            background: transparent;
+            border: none;
+            color: var(--text-secondary);
+            font-size: 0.78rem;
+            font-weight: 600;
+            padding: 0.3rem 0.65rem;
+            border-radius: 0.35rem;
+            cursor: pointer;
+            transition: background 0.15s, color 0.15s;
+        }
+
+        .win-btn:hover { color: var(--text-primary); }
+        .win-btn.active {
+            background: rgba(0, 180, 170, 0.16);
+            color: var(--tp-accent);
+        }
+
+        .action-btn {
+            background: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            color: var(--text-secondary);
+            font-size: 0.78rem;
+            font-weight: 500;
+            padding: 0.38rem 0.75rem;
+            border-radius: 0.45rem;
+            cursor: pointer;
+            transition: border-color 0.15s, color 0.15s;
+        }
+
+        .action-btn:hover {
+            border-color: var(--tp-accent);
+            color: var(--text-primary);
+        }
+
+        .refresh-meta {
+            font-size: 0.75rem;
+            color: var(--text-muted);
             font-variant-numeric: tabular-nums;
-            line-height: 1.1;
         }
 
-        .hero-dollars {
-            font-size: 1.75rem;
-            margin-top: 0.25rem;
+        /* ── Banners & Status Strip ────────────────────────────────────── */
+        .empty-banner {
+            background: rgba(229, 72, 77, 0.12);
+            border: 1px solid rgba(229, 72, 77, 0.55);
+            color: #fca5a5;
+            border-radius: 0.5rem;
+            padding: 0.8rem 1.15rem;
+            margin-bottom: 1.25rem;
+            font-size: 0.875rem;
         }
 
-        .hero-empty {
-            margin-top: 1rem;
-            font-size: 0.9375rem;
-            color: #a1a1a6;
-        }
-
-        /* Block 2 — Status strip. One combined signal (dot + label + cause)
-           across the four dashboard states (healthy/idle/degraded/error),
-           plus the three supporting facts it is derived from, shown
-           alongside it. */
         .status-strip {
             display: flex;
             align-items: center;
             flex-wrap: wrap;
-            gap: 0.75rem 1.5rem;
-            background: #18181b;
-            border: 1px solid #27272a;
-            border-radius: 0.5rem;
-            padding: 1rem 1.5rem;
-            margin-bottom: 2rem;
+            gap: 0.65rem 1.5rem;
+            background: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: 0.6rem;
+            padding: 0.75rem 1.15rem;
+            margin-bottom: 1.5rem;
+            font-size: 0.82rem;
         }
 
         .status-dot {
-            width: 12px;
-            height: 12px;
+            width: 10px;
+            height: 10px;
             border-radius: 50%;
             flex-shrink: 0;
             background: var(--tp-mute);
         }
-
-        .status-dot.healthy { background: var(--tp-accent); }
+        .status-dot.healthy { background: var(--tp-accent); box-shadow: 0 0 8px rgba(0, 180, 170, 0.55); }
         .status-dot.idle { background: var(--tp-mute); }
-        .status-dot.degraded { background: var(--tp-warn); }
-        .status-dot.error { background: var(--tp-danger); }
+        .status-dot.degraded { background: var(--tp-warn); box-shadow: 0 0 8px rgba(245, 166, 35, 0.45); }
+        .status-dot.error { background: var(--tp-danger); box-shadow: 0 0 8px rgba(229, 72, 77, 0.55); }
 
         .status-main {
             display: flex;
             align-items: baseline;
-            gap: 0.5rem;
-            font-size: 0.9375rem;
+            gap: 0.55rem;
         }
 
-        .status-label { font-weight: 600; color: #fafafa; }
-        .status-cause { color: #a1a1a6; font-size: 0.8125rem; }
+        .status-label { font-weight: 600; color: var(--text-primary); }
+        .status-cause { color: var(--text-secondary); }
 
         .status-details {
             display: flex;
             flex-wrap: wrap;
-            gap: 0.5rem 1.25rem;
-            font-size: 0.8125rem;
-            color: #a1a1a6;
+            gap: 0.4rem 1.25rem;
+            color: var(--text-secondary);
             margin-left: auto;
-        }
-
-        /* Page-level empty-state banner — Proxy down / Dashboard
-           disconnected. Distinct from per-block empty states below,
-           which apply when the dashboard IS reachable but has no data yet. */
-        .empty-banner {
-            background: #2a1414;
-            border: 1px solid var(--tp-danger);
-            color: #f4b8ba;
-            border-radius: 0.5rem;
-            padding: 0.875rem 1.25rem;
-            margin-bottom: 2rem;
-            font-size: 0.9375rem;
-        }
-
-        /* Block 4 — Cache strip. */
-        .cache-strip-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-            gap: 1.25rem;
-            margin-top: 0.5rem;
-        }
-
-        .cache-metric-label {
-            font-size: 0.75rem;
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            color: #a1a1a6;
-            margin-bottom: 0.35rem;
-        }
-
-        .cache-metric-value {
-            font-size: 1.375rem;
-            font-weight: 600;
-            color: #e4e4e7;
             font-variant-numeric: tabular-nums;
         }
 
-        /* Block 7 — Quick actions. */
-        .quick-actions {
-            display: flex;
-            gap: 0.75rem;
-            flex-wrap: wrap;
-            margin-bottom: 2rem;
-        }
-
-        .shared-header {
+        /* ── Row 1: Executive KPI Strip ────────────────────────────────── */
+        .kpi-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+            grid-template-columns: repeat(4, minmax(0, 1fr));
             gap: 1rem;
-            margin-bottom: 1rem;
-        }
-
-        .mode-selector {
-            display: flex;
-            gap: 0.5rem;
-            flex-wrap: wrap;
             margin-bottom: 1.5rem;
         }
 
-        .mode-btn {
-            display: inline-block;
-            padding: 0.5rem 0.875rem;
-            border: 1px solid #27272a;
-            border-radius: 0.5rem;
-            color: #a1a1a6;
-            text-decoration: none;
-            font-size: 0.875rem;
-            background: #18181b;
+        @media (max-width: 1100px) {
+            .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+        @media (max-width: 640px) {
+            .kpi-grid { grid-template-columns: 1fr; }
         }
 
-        .mode-btn:hover { border-color: #3f3f46; color: #fafafa; }
-        .mode-btn.active { border-color: #10b981; color: #10b981; background: #052e24; }
-
-        .mode-panel-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-            gap: 1rem;
-            margin: 1rem 0;
+        .kpi-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: 0.65rem;
+            padding: 1.15rem 1.25rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.4rem;
+            transition: border-color 0.15s;
         }
 
-        .mode-metric {
-            background: #09090b;
-            border: 1px solid #27272a;
-            border-radius: 0.5rem;
-            padding: 1rem;
+        .kpi-card:hover { border-color: var(--border-hover); }
+
+        .kpi-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.5rem;
         }
 
-        .mode-metric-label {
-            font-size: 0.7rem;
-            color: #71717a;
-            letter-spacing: 0.05em;
-            text-transform: uppercase;
-            margin-bottom: 0.35rem;
-        }
-
-        .mode-metric-value {
-            font-size: 1.5rem;
+        .kpi-label {
+            font-size: 0.73rem;
             font-weight: 600;
-            color: #10b981;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--text-secondary);
+        }
+
+        .kpi-value {
+            font-size: 2rem;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+            font-variant-numeric: tabular-nums;
+            line-height: 1.15;
+            color: var(--text-primary);
+        }
+
+        .kpi-value.signal-gold { color: var(--tp-signal-value); }
+        .kpi-value.signal-teal { color: var(--tp-accent); }
+        .kpi-value.signal-warn { color: var(--tp-warn); }
+
+        .kpi-sub {
+            font-size: 0.78rem;
+            color: var(--text-secondary);
             font-variant-numeric: tabular-nums;
         }
 
-        .mode-section {
-            margin-top: 1rem;
-            padding-top: 1rem;
-            border-top: 1px solid #27272a;
-        }
-
-        .mode-section h3 {
-            font-size: 0.875rem;
-            color: #a1a1a6;
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            margin-bottom: 0.75rem;
-        }
-
-        .mode-table {
-            width: 100%;
-            border-collapse: collapse;
-            font-size: 0.8125rem;
-        }
-
-        .mode-table th,
-        .mode-table td {
-            text-align: left;
-            padding: 0.45rem 0.6rem;
-            border-bottom: 1px solid #27272a;
-            color: #d4d4d8;
-        }
-
-        .mode-table th { color: #a1a1a6; font-weight: 500; }
-        .empty-state { color: #71717a; font-style: italic; font-size: 0.875rem; }
-
-        /* TIP Control-Plane live panels (Spend Guard, Cache Forensics, Handoff Paks) */
-        .tip-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-            gap: 1.5rem;
-            margin-bottom: 2rem;
-        }
-
-        .tip-pill {
-            display: inline-block;
-            padding: 0.15rem 0.55rem;
+        /* ── Pills / Badges ────────────────────────────────────────────── */
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            padding: 0.12rem 0.52rem;
             border-radius: 999px;
-            font-size: 0.72rem;
+            font-size: 0.7rem;
             font-weight: 600;
             letter-spacing: 0.04em;
             text-transform: uppercase;
-            border: 1px solid #27272a;
-            background: #09090b;
-            color: #d4d4d8;
+            border: 1px solid var(--border-subtle);
+            background: var(--bg-elevated);
+            color: var(--text-secondary);
+            white-space: nowrap;
         }
-        .tip-pill.ok { border-color: var(--tp-accent); color: var(--tp-accent); }
-        .tip-pill.warn { border-color: var(--tp-warn); color: var(--tp-warn); }
-        .tip-pill.danger { border-color: var(--tp-danger); color: var(--tp-danger); }
+        .pill.ok { border-color: rgba(0, 180, 170, 0.45); color: var(--tp-accent); background: rgba(0, 180, 170, 0.10); }
+        .pill.warn { border-color: rgba(245, 166, 35, 0.45); color: var(--tp-warn); background: rgba(245, 166, 35, 0.10); }
+        .pill.danger { border-color: rgba(229, 72, 77, 0.50); color: var(--tp-danger); background: rgba(229, 72, 77, 0.12); }
 
-        .tip-kv-row {
+        /* ── Cards & Analytical Grids ──────────────────────────────────── */
+        .workspace-grid {
+            display: grid;
+            grid-template-columns: 1.15fr 0.85fr;
+            gap: 1.25rem;
+            margin-bottom: 1.5rem;
+        }
+
+        @media (max-width: 1120px) {
+            .workspace-grid { grid-template-columns: 1fr; }
+        }
+
+        .card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: 0.65rem;
+            padding: 1.25rem 1.35rem;
+        }
+
+        .card-head {
             display: flex;
+            align-items: center;
             justify-content: space-between;
-            align-items: baseline;
-            padding: 0.4rem 0;
-            border-bottom: 1px solid #27272a;
-            font-size: 0.84rem;
+            flex-wrap: wrap;
+            gap: 0.75rem;
+            margin-bottom: 1rem;
         }
-        .tip-kv-row:last-child { border-bottom: none; }
-        .tip-kv-key { color: #a1a1a6; }
-        .tip-kv-val { color: #fafafa; font-weight: 500; font-variant-numeric: tabular-nums; }
 
-        .copy-seed-btn {
-            background: #09090b;
-            border: 1px solid #3f3f46;
-            color: #e4e4e7;
-            border-radius: 0.375rem;
-            padding: 0.25rem 0.6rem;
-            font-size: 0.75rem;
+        .card-title {
+            font-size: 0.82rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--text-secondary);
+        }
+
+        .card-subtitle {
+            font-size: 0.78rem;
+            color: var(--text-muted);
+        }
+
+        .section-divider {
+            margin: 1.1rem 0 0.8rem;
+            padding-top: 0.9rem;
+            border-top: 1px solid var(--border-subtle);
+            font-size: 0.74rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--text-muted);
+        }
+
+        /* ── Stacked Cache Mix Bar ─────────────────────────────────────── */
+        .mix-bar-track {
+            display: flex;
+            width: 100%;
+            height: 12px;
+            border-radius: 999px;
+            overflow: hidden;
+            background: var(--bg-elevated);
+            margin: 0.5rem 0 0.65rem;
+        }
+        .mix-seg-read { background: var(--tp-accent); height: 100%; transition: width 0.3s; }
+        .mix-seg-write { background: var(--tp-warn); height: 100%; transition: width 0.3s; }
+        .mix-seg-uncached { background: #3b4252; height: 100%; transition: width 0.3s; }
+
+        .mix-legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem 1.25rem;
+            font-size: 0.78rem;
+            color: var(--text-secondary);
+            font-variant-numeric: tabular-nums;
+            margin-bottom: 0.75rem;
+        }
+        .legend-dot {
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            border-radius: 2px;
+            margin-right: 0.35rem;
+        }
+
+        /* ── Callouts & KV Rows ────────────────────────────────────────── */
+        .callout {
+            background: rgba(245, 166, 35, 0.08);
+            border: 1px solid rgba(245, 166, 35, 0.28);
+            border-radius: 0.45rem;
+            padding: 0.65rem 0.85rem;
+            font-size: 0.8rem;
+            color: #fcd38d;
+            margin-top: 0.85rem;
+        }
+        .callout.ok {
+            background: rgba(0, 180, 170, 0.08);
+            border-color: rgba(0, 180, 170, 0.28);
+            color: #7ee3dc;
+        }
+
+        .kv-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 0.75rem;
+            margin-bottom: 1rem;
+        }
+
+        .kv-box {
+            background: var(--bg-elevated);
+            border: 1px solid var(--border-subtle);
+            border-radius: 0.5rem;
+            padding: 0.75rem 0.9rem;
+        }
+        .kv-box-label {
+            font-size: 0.7rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--text-muted);
+            margin-bottom: 0.25rem;
+        }
+        .kv-box-val {
+            font-size: 1rem;
+            font-weight: 600;
+            color: var(--text-primary);
+            font-variant-numeric: tabular-nums;
+        }
+
+        /* ── Tabs ──────────────────────────────────────────────────────── */
+        .tab-bar {
+            display: inline-flex;
+            gap: 0.35rem;
+            flex-wrap: wrap;
+        }
+
+        .tab-btn {
+            background: var(--bg-elevated);
+            border: 1px solid var(--border-subtle);
+            color: var(--text-secondary);
+            font-size: 0.78rem;
+            font-weight: 600;
+            padding: 0.35rem 0.75rem;
+            border-radius: 0.4rem;
+            cursor: pointer;
+            transition: border-color 0.15s, color 0.15s, background 0.15s;
+        }
+        .tab-btn:hover { color: var(--text-primary); border-color: var(--border-hover); }
+        .tab-btn.active {
+            border-color: var(--tp-accent);
+            color: var(--tp-accent);
+            background: rgba(0, 180, 170, 0.12);
+        }
+
+        /* ── Tables ────────────────────────────────────────────────────── */
+        .table-wrap {
+            width: 100%;
+            overflow-x: auto;
+        }
+
+        table.data-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.81rem;
+        }
+
+        table.data-table th {
+            text-align: left;
+            color: var(--text-muted);
+            font-weight: 600;
+            font-size: 0.72rem;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            padding: 0.5rem 0.65rem;
+            border-bottom: 1px solid var(--border-subtle);
+            white-space: nowrap;
+        }
+
+        table.data-table td {
+            padding: 0.55rem 0.65rem;
+            border-bottom: 1px solid rgba(31, 36, 45, 0.65);
+            color: #d4d8e1;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }
+
+        table.data-table tr:last-child td { border-bottom: none; }
+        table.data-table tbody tr:hover td { background: rgba(255, 255, 255, 0.02); }
+        .num { text-align: right !important; }
+        .mono { font-family: var(--font-mono); font-size: 0.77rem; }
+        .teal { color: var(--tp-accent); }
+        .gold { color: var(--tp-signal-value); }
+        .warn-txt { color: var(--tp-warn); }
+        .danger-txt { color: var(--tp-danger); }
+
+        .copy-btn {
+            background: var(--bg-elevated);
+            border: 1px solid var(--border-hover);
+            color: var(--text-primary);
+            border-radius: 0.35rem;
+            padding: 0.22rem 0.55rem;
+            font-size: 0.72rem;
+            font-weight: 500;
             cursor: pointer;
         }
-        .copy-seed-btn:hover { border-color: var(--tp-accent); color: var(--tp-accent); }
+        .copy-btn:hover { border-color: var(--tp-accent); color: var(--tp-accent); }
+
+        .filter-input {
+            background: var(--bg-elevated);
+            border: 1px solid var(--border-subtle);
+            color: var(--text-primary);
+            border-radius: 0.4rem;
+            padding: 0.32rem 0.65rem;
+            font-size: 0.8rem;
+            min-width: 210px;
+        }
+        .filter-input:focus { outline: none; border-color: var(--tp-accent); }
+
+        .chip-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+            margin-top: 0.5rem;
+        }
+
+        .directive-chip {
+            font-family: var(--font-mono);
+            font-size: 0.76rem;
+            background: var(--bg-elevated);
+            border: 1px solid var(--border-subtle);
+            color: var(--tp-accent);
+            border-radius: 0.4rem;
+            padding: 0.3rem 0.6rem;
+            cursor: pointer;
+        }
+        .directive-chip:hover { border-color: var(--tp-accent); }
+
+        .empty-state {
+            color: var(--text-muted);
+            font-size: 0.84rem;
+            padding: 0.75rem 0;
+        }
+
+        code {
+            font-family: var(--font-mono);
+            font-size: 0.82em;
+            color: #cbd5e1;
+            background: rgba(255, 255, 255, 0.05);
+            padding: 0.1rem 0.32rem;
+            border-radius: 0.25rem;
+        }
+
+        .footer {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 0.75rem;
+            margin-top: 1.75rem;
+            padding-top: 1.25rem;
+            border-top: 1px solid var(--border-subtle);
+            font-size: 0.76rem;
+            color: var(--text-muted);
+        }
+
+        .quick-cmds {
+            display: flex;
+            gap: 0.6rem;
+            flex-wrap: wrap;
+        }
     </style>
 </head>
 <body>
     <div class="container">
-        <h1>TokenPak — TIP Control Plane</h1>
-        <p class="subtitle">Spend Guard · Session Reroute · Prompt-Cache Forensics · Portable Paks</p>
+        <!-- ── Top Command Bar ────────────────────────────────────────── -->
+        <header class="topbar" id="topbar">
+            <div class="brand-wrap">
+                <span class="brand-title">TokenPak</span>
+                <span class="brand-sub">TIP Control Plane</span>
+                <span class="version-pill" id="proxy-version">local</span>
+            </div>
+            <div class="topbar-controls">
+                <div class="window-group" id="window-selector" role="group" aria-label="Time window">
+                    <button class="win-btn" type="button" data-hours="1">1h</button>
+                    <button class="win-btn active" type="button" data-hours="24">24h</button>
+                    <button class="win-btn" type="button" data-hours="168">7d</button>
+                    <button class="win-btn" type="button" data-hours="all">All</button>
+                </div>
+                <button class="action-btn" type="button" id="refresh-now-btn">Refresh</button>
+                <span class="refresh-meta" id="last-update">Connecting…</span>
+            </div>
+        </header>
 
         <div class="empty-banner" id="empty-banner" hidden></div>
 
-        <!-- Block 1: Hero savings metric. Today's savings only —
-             nothing else on the page shares this visual rank. -->
-        <section class="hero" id="hero-section" aria-label="Today's savings">
-            <div class="hero-label">Today's savings</div>
-            <div class="hero-value" id="hero-tokens">not yet measured</div>
-            <div class="hero-value hero-dollars" id="hero-dollars"></div>
-            <div class="hero-empty" id="hero-empty" hidden></div>
-        </section>
-
-        <!-- Block 2: Status strip. One combined signal element:
-             proxy up/down, credentials OK, last request timestamp, queue
-             depth — across the four dashboard states. -->
+        <!-- ── Live Proxy Status Strip ────────────────────────────────── -->
         <section class="status-strip" id="status-strip" aria-live="polite" aria-label="Proxy status">
             <div class="status-dot" id="status-dot"></div>
             <div class="status-main">
-                <span class="status-label" id="status-label">—</span>
+                <span class="status-label" id="status-label">Checking proxy…</span>
                 <span class="status-cause" id="status-cause"></span>
             </div>
             <div class="status-details">
-                <span id="status-creds">Credentials: —</span>
+                <span id="status-auth">Auth: —</span>
                 <span id="status-last-request">Last request: —</span>
-                <span id="status-queue">Queue: —</span>
+                <span id="status-inflight">In-flight: 0</span>
+                <span id="status-uptime">Uptime: —</span>
             </div>
         </section>
 
-        <!-- Block 3: Compression chart. Last 24h of original vs
-             compressed tokens, stacked bar. -->
-        <section class="card wide block" id="compression-section">
-            <div class="card-title">Compression — last 24h</div>
-            <canvas id="compression-chart" class="chart"></canvas>
-            <div class="card-subtext" id="compression-subtext">not yet measured</div>
-        </section>
-
-        <!-- Block 4: Cache strip. A card may not be labeled a
-             cache-performance term unless its value is derived from
-             cache_origin / cache-token data. -->
-        <section class="card wide block" id="cache-strip">
-            <div class="card-title">Cache — last 24h</div>
-            <div class="cache-strip-grid">
-                <div class="cache-metric">
-                    <div class="cache-metric-label">TokenPak cache hit rate</div>
-                    <div class="cache-metric-value" id="tokenpak-cache-hit-rate">not yet measured</div>
+        <!-- ── Row 1: Executive TIP Control-Plane KPIs ────────────────── -->
+        <section class="kpi-grid" id="kpi-strip" aria-label="Control-plane summary">
+            <div class="kpi-card" id="kpi-spend-card">
+                <div class="kpi-header">
+                    <span class="kpi-label" id="kpi-spend-label">API Spend (24h)</span>
+                    <span class="pill" id="kpi-errors-pill">0 errors</span>
                 </div>
-                <div class="cache-metric">
-                    <div class="cache-metric-label">Provider cache hit rate</div>
-                    <div class="cache-metric-value" id="provider-cache-hit-rate">not yet measured</div>
+                <div class="kpi-value" id="kpi-spend-value">$0.00</div>
+                <div class="kpi-sub" id="kpi-spend-sub">Waiting for telemetry…</div>
+            </div>
+
+            <div class="kpi-card" id="kpi-cache-card">
+                <div class="kpi-header">
+                    <span class="kpi-label" id="kpi-cache-label">Prompt-Cache Value (24h)</span>
+                    <span class="pill ok" id="kpi-cache-hit-pill">0% hit</span>
                 </div>
-                <div class="cache-metric">
-                    <div class="cache-metric-label">Cache reads by origin</div>
-                    <div class="cache-metric-value" id="cache-origin-breakdown">not yet measured</div>
+                <div class="kpi-value signal-gold" id="kpi-cache-value">$0.00</div>
+                <div class="kpi-sub" id="kpi-cache-sub">Waiting for cache audit…</div>
+            </div>
+
+            <div class="kpi-card" id="kpi-guard-card">
+                <div class="kpi-header">
+                    <span class="kpi-label">Spend Guard</span>
+                    <span class="pill" id="kpi-guard-pill">Checking</span>
+                </div>
+                <div class="kpi-value signal-teal" id="kpi-guard-value">Active</div>
+                <div class="kpi-sub" id="kpi-guard-sub">Loading guard policy…</div>
+            </div>
+
+            <div class="kpi-card" id="kpi-reroute-card">
+                <div class="kpi-header">
+                    <span class="kpi-label">Reroute Saveable</span>
+                    <span class="pill" id="kpi-reroute-pill">Scanning</span>
+                </div>
+                <div class="kpi-value signal-warn" id="kpi-reroute-value">$0.00</div>
+                <div class="kpi-sub" id="kpi-reroute-sub">Scanning sessions…</div>
+            </div>
+        </section>
+
+        <!-- ── Row 2: Prompt-Cache Forensics + Session Reroute Radar ──── -->
+        <section class="workspace-grid" id="control-plane-workspace">
+            <!-- Left: Prompt-Cache Forensics -->
+            <div class="card" id="cache-forensics-panel">
+                <div class="card-head">
+                    <div>
+                        <div class="card-title">Prompt-Cache Forensics</div>
+                        <div class="card-subtitle" id="cache-forensics-sub">Provider cache hit rate, write overhead &amp; prefix invalidation causes</div>
+                    </div>
+                    <span class="pill" id="cache-origin-pill">—</span>
+                </div>
+
+                <div class="mix-bar-track" aria-label="Prompt token mix">
+                    <div class="mix-seg-read" id="mix-read" style="width: 0%;"></div>
+                    <div class="mix-seg-write" id="mix-write" style="width: 0%;"></div>
+                    <div class="mix-seg-uncached" id="mix-uncached" style="width: 0%;"></div>
+                </div>
+                <div class="mix-legend" id="mix-legend">
+                    <span><i class="legend-dot" style="background: var(--tp-accent);"></i>Cache read: —</span>
+                    <span><i class="legend-dot" style="background: var(--tp-warn);"></i>Cache write: —</span>
+                    <span><i class="legend-dot" style="background: #3b4252;"></i>Uncached in: —</span>
+                </div>
+
+                <div class="section-divider">By Model</div>
+                <div class="table-wrap" id="cache-models-wrap">
+                    <p class="empty-state">Loading per-model cache metrics…</p>
+                </div>
+
+                <div class="section-divider">Top Cache-Invalidation Causes</div>
+                <div class="table-wrap" id="cache-invalidations-wrap">
+                    <p class="empty-state">Checking prefix invalidations…</p>
+                </div>
+
+                <div id="cache-findings-wrap"></div>
+            </div>
+
+            <!-- Right: Session Reroute Radar + Saved Handoff Paks -->
+            <div class="card" id="reroute-panel">
+                <div class="card-head">
+                    <div>
+                        <div class="card-title">Session Reroute &amp; Handoff Paks</div>
+                        <div class="card-subtitle" id="reroute-sub">Continue-vs-cold-start break-even radar</div>
+                    </div>
+                    <div class="tab-bar" role="tablist" aria-label="Reroute view">
+                        <button class="tab-btn active" type="button" data-rr-tab="radar">Radar</button>
+                        <button class="tab-btn" type="button" data-rr-tab="paks">Handoff Paks <span id="paks-count-badge"></span></button>
+                    </div>
+                </div>
+
+                <div id="rr-tab-radar">
+                    <div class="table-wrap" id="reroute-radar-wrap">
+                        <p class="empty-state">Scanning sessions for cold-start savings…</p>
+                    </div>
+                </div>
+
+                <div id="rr-tab-paks" hidden>
+                    <div class="table-wrap" id="handoff-paks-wrap">
+                        <p class="empty-state">No saved TIP Handoff Paks yet.</p>
+                    </div>
                 </div>
             </div>
         </section>
 
-        <!-- Block 5: Recent requests. Last 20 requests. -->
-        <section class="card wide block" id="recent-requests-section">
-            <div class="card-title">Recent requests</div>
-            <table class="sessions-table" id="recentTable">
-                <thead>
-                    <tr>
-                        <th>Time</th>
-                        <th>Client</th>
-                        <th>Model</th>
-                        <th>Tokens in</th>
-                        <th>Tokens out</th>
-                        <th>Savings</th>
-                        <th>Origin</th>
-                    </tr>
-                </thead>
-                <tbody id="recentBody">
-                    <tr><td colspan="7" class="empty-state">Loading…</td></tr>
-                </tbody>
-            </table>
-        </section>
-
-        <!-- TIP Control-Plane live panels: Spend Guard, Cache Forensics (/v1/cache-audit),
-             and Session Reroute Handoff Paks (/v1/paks/handoffs). -->
-        <section class="tip-grid" id="tip-control-plane" aria-label="TIP Control Plane">
-            <div class="card" id="spend-guard-card">
-                <div class="card-title">
-                    Spend Guard &amp; Session Runway
-                    <span class="tip-pill" id="sg-state-pill" style="float: right;">—</span>
+        <!-- ── Row 3: Flight Recorder, Top Sessions, Spend Guard & Compaction -->
+        <section class="card" id="flight-recorder-panel">
+            <div class="card-head">
+                <div class="tab-bar" role="tablist" aria-label="Telemetry views">
+                    <button class="tab-btn active" type="button" data-main-tab="recent">Recent Requests</button>
+                    <button class="tab-btn" type="button" data-main-tab="sessions">Top Sessions</button>
+                    <button class="tab-btn" type="button" data-main-tab="guard">Spend Guard Policy &amp; Log</button>
+                    <button class="tab-btn" type="button" data-main-tab="compaction">Optional Compaction</button>
                 </div>
-                <div id="sg-body" class="empty-state">Waiting for session telemetry…</div>
-            </div>
-
-            <div class="card" id="cache-forensics-card">
-                <div class="card-title">Prompt-Cache Forensics (24h)</div>
-                <div id="cache-forensics-body" class="empty-state">Loading cache audit…</div>
-            </div>
-
-            <div class="card" id="reroute-handoffs-card">
-                <div class="card-title">Session Reroute Handoff Paks</div>
-                <div id="reroute-handoffs-body" class="empty-state">No saved Handoff Paks yet.</div>
-            </div>
-        </section>
-
-        <!-- Block 6: Mode / session breakdown, additive to the recent
-             requests block above. Per-client-type view plus the
-             session-rollup table. -->
-        <div class="shared-header" aria-label="Shared dashboard header">
-            <div class="card">
-                <div class="card-title">Active Profile</div>
-                <div class="card-value" id="active-profile" style="font-size: 1.25rem;">balanced</div>
-            </div>
-            <div class="card">
-                <div class="card-title">Total Cost Today</div>
-                <div class="card-value" id="mode-total-cost">—</div>
-            </div>
-            <div class="card">
-                <div class="card-title">Requests Today</div>
-                <div class="card-value" id="mode-request-count">—</div>
-            </div>
-        </div>
-
-        <nav class="mode-selector" aria-label="Consumption mode selector" id="mode-selector"></nav>
-
-        <section class="card wide" id="mode-panel" aria-live="polite" style="margin-bottom: 2rem;">
-            <div class="card-title" id="mode-title">CLI Mode</div>
-            <div class="mode-panel-grid" id="mode-metrics"></div>
-            <div id="mode-sections"></div>
-        </section>
-
-        <div class="grid">
-            <!-- Request Count (session) -->
-            <div class="card">
-                <div class="card-title">Requests (Session)</div>
-                <div class="card-value" id="request-count">—</div>
-                <div class="card-subtext" id="request-errors"></div>
-            </div>
-
-            <!-- Compression Ratio -->
-            <div class="card">
-                <div class="card-title">Compression Ratio</div>
-                <div class="card-value" id="compression-ratio">—</div>
-                <div class="card-subtext" id="compression-info"></div>
-            </div>
-
-            <!-- Token Savings -->
-            <div class="card">
-                <div class="card-title">Tokens Saved</div>
-                <div class="card-value" id="tokens-saved">—</div>
-                <div class="card-subtext" id="tokens-info"></div>
-            </div>
-
-            <!-- Cost -->
-            <div class="card">
-                <div class="card-title">Session Cost</div>
-                <div class="card-value" id="cost">—</div>
-                <div class="card-subtext" id="cost-info"></div>
-            </div>
-
-            <!-- Error Rate -->
-            <div class="card alert" id="error-card">
-                <div class="card-title">Error Rate</div>
-                <div class="card-value" id="error-rate">—</div>
-                <div class="card-subtext" id="error-info"></div>
-            </div>
-
-            <!-- Cost by Model Chart -->
-            <div class="card wide">
-                <div class="card-title">Cost by Model</div>
-                <canvas id="cost-chart" class="chart"></canvas>
-                <div class="status">
-                    <span id="proxy-health">Last updated: —</span>
+                <div id="recent-filter-wrap">
+                    <input class="filter-input" type="search" id="recent-filter" placeholder="Filter by model or session…" aria-label="Filter recent requests">
                 </div>
             </div>
 
-            <!-- Session compression chart (sent vs saved). Renamed from
-                 "Cache Behavior" — this draws compression token totals, not
-                 cache data; the real, attributable cache metrics live in
-                 the Cache strip above. -->
-            <div class="card wide">
-                <div class="card-title">Compression — session (sent vs saved)</div>
-                <canvas id="cache-chart" class="chart"></canvas>
+            <!-- Tab 1: Recent Requests (Flight Recorder) -->
+            <div id="main-tab-recent">
+                <div class="table-wrap">
+                    <table class="data-table" id="recentTable">
+                        <thead>
+                            <tr>
+                                <th>Time</th>
+                                <th>Model</th>
+                                <th class="num">Uncached In</th>
+                                <th class="num">Cache Read</th>
+                                <th class="num">Cache Write</th>
+                                <th class="num">Out</th>
+                                <th class="num">Cost</th>
+                                <th class="num">Latency</th>
+                                <th>Origin</th>
+                                <th>Session</th>
+                            </tr>
+                        </thead>
+                        <tbody id="recentBody">
+                            <tr><td colspan="10" class="empty-state">Loading recent requests…</td></tr>
+                        </tbody>
+                    </table>
+                </div>
             </div>
-        </div>
 
-        <div class="card wide" id="sessions-panel" style="margin-bottom: 2rem;">
-            <div class="card-title">Top Sessions — by request count (top 20)</div>
-            <table class="sessions-table" id="sessionsTable">
-                <thead>
-                    <tr>
-                        <th>Session ID</th>
-                        <th>Requests</th>
-                        <th>Input Tokens</th>
-                        <th>Output Tokens</th>
-                        <th>Cache Read</th>
-                        <th>Cache Creation</th>
-                        <th>Cost (USD)</th>
-                        <th>p50 Latency</th>
-                        <th>Platform</th>
-                    </tr>
-                </thead>
-                <tbody id="sessionsBody">
-                    <tr><td colspan="9" style="opacity: 0.5;">Loading…</td></tr>
-                </tbody>
-            </table>
-        </div>
+            <!-- Tab 2: Top Sessions -->
+            <div id="main-tab-sessions" hidden>
+                <div class="table-wrap">
+                    <table class="data-table" id="sessionsTable">
+                        <thead>
+                            <tr>
+                                <th>Session ID</th>
+                                <th class="num">Requests</th>
+                                <th class="num">Uncached In</th>
+                                <th class="num">Cache Read</th>
+                                <th class="num">Output</th>
+                                <th class="num">Cost</th>
+                                <th class="num">p50 Latency</th>
+                                <th>Client</th>
+                            </tr>
+                        </thead>
+                        <tbody id="sessionsBody">
+                            <tr><td colspan="8" class="empty-state">Loading top sessions…</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
 
-        <!-- Block 7: Quick actions. -->
-        <section class="quick-actions" id="quick-actions" aria-label="Quick actions">
-            <span class="mode-btn">Run <code>tokenpak cache-audit</code> for prompt-cache forensics</span>
-            <span class="mode-btn">Run <code>tokenpak reroute status</code> for cold-start savings</span>
-            <span class="mode-btn">Run <code>tokenpak status --watch</code> for live terminal HUD</span>
-            <span class="mode-btn">Run <code>tokenpak doctor</code> for diagnostics</span>
+            <!-- Tab 3: Spend Guard Policy & Audit Log -->
+            <div id="main-tab-guard" hidden>
+                <div class="kv-grid" id="guard-policy-grid"></div>
+                <div class="section-divider">Quick Inline Directives (click to copy)</div>
+                <div class="chip-row">
+                    <button class="directive-chip" type="button" data-copy="[TIP: allow=once]">[TIP: allow=once]</button>
+                    <button class="directive-chip" type="button" data-copy="[TIP: reroute=skip]">[TIP: reroute=skip]</button>
+                    <button class="directive-chip" type="button" data-copy="[TIP: max=$5]">[TIP: max=$5]</button>
+                    <button class="directive-chip" type="button" data-copy="[TIP: estimate=on]">[TIP: estimate=on]</button>
+                    <button class="directive-chip" type="button" data-copy="[TIP: cancel]">[TIP: cancel]</button>
+                </div>
+                <div class="section-divider">Recent Spend Guard Interventions</div>
+                <div class="table-wrap" id="guard-events-wrap">
+                    <p class="empty-state">No Spend Guard interventions recorded in this window.</p>
+                </div>
+            </div>
+
+            <!-- Tab 4: Optional Context Compaction -->
+            <div id="main-tab-compaction" hidden>
+                <div class="kv-grid" id="compaction-grid"></div>
+                <p class="empty-state" id="compaction-note">
+                    TokenPak runs in cache-safe passthrough mode by default so provider prompt caches stay intact.
+                    Use <code>tokenpak compress</code> or <code>tokenpak setup --profile aggressive</code> when you explicitly want prompt compaction.
+                </p>
+            </div>
         </section>
 
-        <div class="footer">
-            Auto-refreshing every 5 seconds · <span id="last-update">Never</span>
-        </div>
+        <!-- ── Footer Quick Commands ──────────────────────────────────── -->
+        <footer class="footer" id="quick-actions">
+            <div class="quick-cmds">
+                <span>CLI:</span>
+                <code>tokenpak status --watch</code>
+                <code>tokenpak cache-audit</code>
+                <code>tokenpak reroute status</code>
+                <code>tokenpak doctor</code>
+            </div>
+            <span>Local-only telemetry · auto-refreshes every 5s when visible</span>
+        </footer>
     </div>
 
-    <script src="sessions.js"></script>
     <script>
-        const STATS_URL = '/stats/session';
         const REFRESH_INTERVAL = 5000;
+        const FETCH_TIMEOUT_MS = 4500;
 
-        // Empty-state copy — verbatim, single source of truth for this
-        // page. Every trigger below reuses these strings rather than
-        // inventing ad hoc text.
         const EMPTY_STATES = {
-            no_requests: "Send a request through TokenPak to see savings here. Run `tokenpak demo` to try it now.",
-            no_creds: "No provider credentials discovered. Run `tokenpak creds doctor` to see what TokenPak found.",
-            proxy_down: "Proxy is not running. Start it with `tokenpak serve`.",
-            disconnected: "Can't reach `127.0.0.1:8766`. Check the proxy, or your firewall.",
+            no_requests: "No requests routed through TokenPak yet. Run `tokenpak setup` then `tokenpak start`.",
+            proxy_down: "Proxy is not running. Start it with `tokenpak start`.",
+            disconnected: "Can't reach `127.0.0.1:8766`. Start the proxy with `tokenpak start` or check your port.",
         };
 
-        let costCtx, cacheCtx, compressionCtx;
+        let activeHours = '24';
+        let cachedRecentRows = [];
+        let cachedHandoffSeeds = [];
+        let cachedRerouteCmds = [];
 
-        const MODE_PANELS = [
-            { mode: 'cli', label: 'CLI', title: 'CLI Mode — Repo Cost + Doctor Runs' },
-            { mode: 'tui', label: 'TUI', title: 'TUI Mode — Live Session Cost' },
-            { mode: 'tmux', label: 'tmux', title: 'tmux Mode — Agent Fairness' },
-            { mode: 'sdk', label: 'SDK', title: 'SDK Mode — API Usage' },
-            { mode: 'ide', label: 'IDE', title: 'IDE Mode — Workspace Savings' },
-            { mode: 'cron', label: 'cron', title: 'cron Mode — Job Reliability' },
-        ];
-        const VALID_MODES = new Set(MODE_PANELS.map((p) => p.mode));
-
-        function activeModeFromQuery() {
-            const mode = new URLSearchParams(window.location.search).get('mode') || 'cli';
-            return VALID_MODES.has(mode) ? mode : 'cli';
-        }
-
-        function metric(label, value) {
-            return `<div class="mode-metric"><div class="mode-metric-label">${label}</div><div class="mode-metric-value">${value}</div></div>`;
-        }
-
-        function table(headers, rows) {
-            if (!rows || rows.length === 0) return '<p class="empty-state">No telemetry for this lens yet.</p>';
-            return `<table class="mode-table"><thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
-        }
-
-        function renderModeSelector(activeMode) {
-            const nav = document.getElementById('mode-selector');
-            if (!nav) return;
-            nav.innerHTML = MODE_PANELS.map((panel) => {
-                const active = panel.mode === activeMode ? ' active' : '';
-                const current = panel.mode === activeMode ? ' aria-current="page"' : '';
-                return `<a class="mode-btn${active}" href="/dashboard?mode=${panel.mode}"${current}>${panel.label}</a>`;
-            }).join('');
-        }
-
-        function updateSharedHeader(stats) {
-            // Show the real active profile when the payload carries one;
-            // otherwise keep the server-rendered default rather than
-            // synthesizing a profile name from the consumption mode.
-            const profileEl = document.getElementById('active-profile');
-            profileEl.textContent = stats?.active_profile || profileEl.textContent;
-            document.getElementById('mode-total-cost').textContent = formatCost(stats?.total_cost || 0);
-            document.getElementById('mode-request-count').textContent = formatNumber(stats?.session_requests || 0);
-        }
-
-        function buildModeSections(activeMode, stats, dashboard, tipData) {
-            const sessions = Array.isArray(dashboard?.sessions) ? dashboard.sessions : [];
-            const totalCost = stats?.total_cost || sessions.reduce((sum, s) => sum + (s.cost || 0), 0);
-            const totalTokens = stats?.tokens_sent || sessions.reduce((sum, s) => sum + (s.input_tokens || 0) + (s.output_tokens || 0), 0);
-            const errors = stats?.errors || 0;
-            const auditSummary = tipData?.cacheAudit?.summary || {};
-            const handoffCount = Number(tipData?.handoffs?.count || 0);
-            const invCount = Array.isArray(tipData?.cacheAudit?.invalidations)
-                ? tipData.cacheAudit.invalidations.reduce((acc, i) => acc + Number(i.count || 0), 0)
-                : 0;
-
-            if (activeMode === 'cli') {
-                const hitPct = auditSummary.requests ? `${(Number(auditSummary.cache_hit_rate || 0) * 100).toFixed(1)}%` : 'not yet measured';
-                const rows = sessions.slice(0, 8).map((s) => `<tr><td>${_escSess(s.session_id)}</td><td>${s.request_count || 0}</td><td>$${(s.cost || 0).toFixed(4)}</td></tr>`);
-                return {
-                    metrics: [
-                        metric('Session cost', formatCost(totalCost)),
-                        metric('Cache hit rate (24h)', hitPct),
-                        metric('Saved Handoff Paks', String(handoffCount)),
-                    ].join(''),
-                    sections: `<div class="mode-section"><h3>Active CLI Sessions</h3>${table(['Session', 'Requests', 'Cost'], rows)}</div>`,
-                };
-            }
-            if (activeMode === 'tui') {
-                const rows = sessions.slice(0, 8).map((s) => `<tr><td>${_escSess(s.session_id)}</td><td>${(s.input_tokens || 0) + (s.output_tokens || 0)}</td><td>$${(s.cost || 0).toFixed(4)}</td></tr>`);
-                return {
-                    metrics: [metric('Live cost meter', `<span id="tui-live-cost" data-refresh="5s">${formatCost(totalCost)}</span>`), metric('Current session tokens', formatNumber(totalTokens)), metric('Tracked sessions', sessions.length)].join(''),
-                    sections: `<div class="mode-section"><h3>Session Cost Tape</h3>${table(['Session', 'Tokens', 'Cost'], rows)}</div>`,
-                };
-            }
-            if (activeMode === 'tmux') {
-                const maxPct = totalCost > 0 ? Math.max(...sessions.map((s) => ((s.cost || 0) / totalCost) * 100), 0) : 0;
-                const rows = sessions.slice(0, 10).map((s) => `<tr><td>${_escSess(s.session_id)}</td><td>${s.request_count || 0}</td><td>$${(s.cost || 0).toFixed(4)}</td></tr>`);
-                return {
-                    metrics: [metric('Concurrent sessions', sessions.length), metric('Fairness check', maxPct <= 70 ? 'OK' : 'Watch'), metric('Max budget share', `${maxPct.toFixed(1)}%`)].join(''),
-                    sections: `<div class="mode-section"><h3>Per-Agent Attribution</h3>${table(['Agent / Session', 'Requests', 'Cost'], rows)}</div>`,
-                };
-            }
-            if (activeMode === 'sdk') {
-                const rows = sessions.slice(0, 10).map((s) => `<tr><td>${_escSess(s.session_id)}</td><td>${s.request_count || 0}</td><td>${(s.input_tokens || 0) + (s.output_tokens || 0)}</td><td>$${(s.cost || 0).toFixed(4)}</td></tr>`);
-                return {
-                    metrics: [metric('Structured errors', errors), metric('Cache invalidations (24h)', String(invCount)), metric('API requests', stats?.session_requests || 0)].join(''),
-                    sections: `<div class="mode-section"><h3>API Usage</h3>${table(['Model / Session', 'Requests', 'Tokens', 'Cost'], rows)}</div>`,
-                };
-            }
-            if (activeMode === 'ide') {
-                const netCache = formatCost(Number(auditSummary.net_cache_savings_usd || 0));
-                return {
-                    metrics: [metric('Control plane', 'Local (:8766)'), metric('Net cache savings (24h)', netCache), metric('Saved Handoff Paks', String(handoffCount))].join(''),
-                    sections: `<div class="mode-section"><h3>IDE Integration</h3><p class="empty-state">Use <code>wrap_anthropic()</code>, <code>wrap_openai()</code>, or <code>tokenpak integrate</code> to route IDE traffic through the local proxy.</p></div>`,
-                };
-            }
-            return {
-                metrics: [metric('Requests (24h)', formatNumber(Number(auditSummary.requests || 0))), metric('Cache invalidations', String(invCount)), metric('Errors (session)', String(errors))].join(''),
-                sections: `<div class="mode-section"><h3>Automated Job Attribution</h3><p class="empty-state">Pass <code>X-TokenPak-Session</code> / <code>X-TokenPak-Agent</code> headers from scheduled jobs to attribute spend and guard caps per job.</p></div>`,
-            };
-        }
-
-        function updateModeDashboard(stats, dashboardPayload, tipData) {
-            const activeMode = activeModeFromQuery();
-            const panel = MODE_PANELS.find((p) => p.mode === activeMode) || MODE_PANELS[0];
-            renderModeSelector(activeMode);
-            updateSharedHeader(stats || {});
-            document.getElementById('mode-title').textContent = panel.title;
-            const content = buildModeSections(activeMode, stats || {}, dashboardPayload || {}, tipData || {});
-            document.getElementById('mode-metrics').innerHTML = content.metrics;
-            document.getElementById('mode-sections').innerHTML = content.sections;
-        }
-
-        function _escHtml(raw) {
+        function esc(raw) {
             return String(raw ?? '')
                 .replace(/&/g, '&amp;')
                 .replace(/</g, '&lt;')
@@ -768,542 +808,556 @@
                 .replace(/"/g, '&quot;');
         }
 
-        let _cachedHandoffSeeds = [];
+        function fmtNum(n) {
+            const v = Number(n || 0);
+            if (!Number.isFinite(v)) return '0';
+            if (Math.abs(v) >= 1e9) return (v / 1e9).toFixed(2) + 'B';
+            if (Math.abs(v) >= 1e6) return (v / 1e6).toFixed(1) + 'M';
+            if (Math.abs(v) >= 1e4) return (v / 1e3).toFixed(1) + 'k';
+            return Math.round(v).toLocaleString();
+        }
 
-        window.copyHandoffSeed = async function copyHandoffSeed(idx, btn) {
-            const text = _cachedHandoffSeeds[idx] || '';
+        function fmtUsd(n) {
+            const v = Number(n || 0);
+            if (!Number.isFinite(v)) return '$0.00';
+            const neg = v < 0 ? '-' : '';
+            const mag = Math.abs(v);
+            if (mag > 0 && mag < 0.01) return `${neg}$${mag.toFixed(4)}`;
+            return `${neg}$${mag.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        }
+
+        function fmtPct(ratio) {
+            const v = Number(ratio || 0) * 100;
+            return `${v.toFixed(1)}%`;
+        }
+
+        function fmtDuration(sec) {
+            const s = Math.max(0, Math.floor(Number(sec || 0)));
+            const d = Math.floor(s / 86400);
+            const h = Math.floor((s % 86400) / 3600);
+            const m = Math.floor((s % 3600) / 60);
+            if (d > 0) return `${d}d ${h}h`;
+            if (h > 0) return `${h}h ${m}m`;
+            return `${m}m ${s % 60}s`;
+        }
+
+        function fmtRelTime(rawTs) {
+            if (!rawTs) return '—';
+            const d = typeof rawTs === 'number' ? new Date(rawTs * 1000) : new Date(rawTs);
+            if (isNaN(d.getTime())) return '—';
+            const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+            if (diffSec < 60) return `${diffSec}s ago`;
+            const min = Math.floor(diffSec / 60);
+            if (min < 60) return `${min}m ago`;
+            const hr = Math.floor(min / 60);
+            if (hr < 24) return `${hr}h ago`;
+            return `${Math.floor(hr / 24)}d ago`;
+        }
+
+        function windowLabel() {
+            if (activeHours === '1') return '1h';
+            if (activeHours === '24') return '24h';
+            if (activeHours === '168') return '7d';
+            return 'All time';
+        }
+
+        async function fetchJSON(url) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+            try {
+                const resp = await fetch(url, { signal: ctrl.signal });
+                if (!resp.ok) return null;
+                return await resp.json();
+            } catch (_) {
+                return null;
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        async function copyText(text, btn) {
             if (!text) return;
             try {
                 await navigator.clipboard.writeText(text);
                 if (btn) {
                     const prev = btn.textContent;
                     btn.textContent = 'Copied!';
-                    setTimeout(() => { btn.textContent = prev; }, 1500);
+                    setTimeout(() => { btn.textContent = prev; }, 1400);
                 }
             } catch (_) {
                 if (btn) btn.textContent = 'Copy failed';
             }
-        };
-
-        function updateTipControlPlane(econ, cacheAudit, handoffs) {
-            // 1. Spend Guard & Session Runway
-            const sgPill = document.getElementById('sg-state-pill');
-            const sgBody = document.getElementById('sg-body');
-            if (sgBody) {
-                if (!econ || econ.error) {
-                    if (sgPill) { sgPill.textContent = 'IDLE'; sgPill.className = 'tip-pill'; }
-                    sgBody.innerHTML = '<p class="empty-state">Send a request through the proxy to populate live session economics and Spend Guard runway.</p>';
-                } else {
-                    const guard = econ.guard || {};
-                    const spent = econ.spent || {};
-                    const runway = econ.runway || {};
-                    const stateRaw = String(guard.state || 'ok').toUpperCase();
-                    const pillCls = stateRaw.includes('BLOCK') ? 'danger' : (stateRaw.includes('WARN') ? 'warn' : 'ok');
-                    if (sgPill) { sgPill.textContent = stateRaw; sgPill.className = `tip-pill ${pillCls}`; }
-                    const turnsLeft = runway.remaining_turns != null ? `${runway.remaining_turns} turns` : 'unbounded';
-                    sgBody.innerHTML = [
-                        `<div class="tip-kv-row"><span class="tip-kv-key">Session spent</span><span class="tip-kv-val">${formatCost(spent.cost_usd || 0)} (${spent.turns || 0} turns)</span></div>`,
-                        `<div class="tip-kv-row"><span class="tip-kv-key">Input / Output tokens</span><span class="tip-kv-val">${formatNumber(spent.input_tokens || 0)} / ${formatNumber(spent.output_tokens || 0)}</span></div>`,
-                        `<div class="tip-kv-row"><span class="tip-kv-key">Binding runway</span><span class="tip-kv-val">${_escHtml(turnsLeft)}</span></div>`,
-                        `<div class="tip-kv-row"><span class="tip-kv-key">Override directive</span><span class="tip-kv-val"><code>[TIP: allow=once]</code></span></div>`,
-                    ].join('');
-                }
-            }
-
-            // 2. Prompt-Cache Forensics (/v1/cache-audit)
-            const cfBody = document.getElementById('cache-forensics-body');
-            if (cfBody) {
-                const s = cacheAudit?.summary;
-                if (!s || !s.requests) {
-                    cfBody.innerHTML = '<p class="empty-state">No completed requests in the last 24h yet. Run <code>tokenpak cache-audit</code> once traffic flows.</p>';
-                } else {
-                    const hitPct = (Number(s.cache_hit_rate || 0) * 100).toFixed(1);
-                    const invs = Array.isArray(cacheAudit.invalidations) ? cacheAudit.invalidations.slice(0, 4) : [];
-                    const invHtml = invs.length
-                        ? `<table class="mode-table" style="margin-top:0.75rem;"><thead><tr><th>Invalidation Cause</th><th>Events</th><th>Est. Impact</th></tr></thead><tbody>${
-                            invs.map((inv) => {
-                                const loss = Number(inv.estimated_lost_savings_usd || 0);
-                                const lossStr = loss > 0 ? `-$${loss.toFixed(2)}` : '—';
-                                return `<tr><td>${_escHtml(inv.event_type)}</td><td>${Number(inv.count || 0)}</td><td>${lossStr}</td></tr>`;
-                            }).join('')
-                        }</tbody></table>`
-                        : '<p class="empty-state" style="margin-top:0.5rem;">Zero cache invalidations recorded in the last 24h.</p>';
-                    cfBody.innerHTML = [
-                        `<div class="tip-kv-row"><span class="tip-kv-key">Cache hit rate</span><span class="tip-kv-val">${hitPct}% (${Number(s.cache_hit_requests || 0).toLocaleString()} / ${Number(s.requests || 0).toLocaleString()})</span></div>`,
-                        `<div class="tip-kv-row"><span class="tip-kv-key">Net provider cache savings</span><span class="tip-kv-val" style="color: var(--tp-accent);">$${Number(s.net_cache_savings_usd || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span></div>`,
-                        `<div class="tip-kv-row"><span class="tip-kv-key">Write overhead</span><span class="tip-kv-val">-$${Number(s.cache_write_overhead_usd || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span></div>`,
-                        invHtml,
-                    ].join('');
-                }
-            }
-
-            // 3. Session Reroute Handoff Paks (/v1/paks/handoffs)
-            const hfBody = document.getElementById('reroute-handoffs-body');
-            if (hfBody) {
-                const items = Array.isArray(handoffs?.handoffs) ? handoffs.handoffs.slice(0, 5) : [];
-                _cachedHandoffSeeds = items.map((h) => String(h.seed_prompt || ''));
-                if (items.length === 0) {
-                    hfBody.innerHTML = '<p class="empty-state">No saved reroute Handoff Paks yet. Run <code>tokenpak reroute status</code> to scan active sessions.</p>';
-                } else {
-                    const rows = items.map((h, i) => {
-                        const title = _escHtml(h.title || h.pak_id || 'Handoff Pak');
-                        const sid = _escHtml(String(h.source_session_id || '—').slice(0, 14));
-                        const btn = _cachedHandoffSeeds[i]
-                            ? `<button class="copy-seed-btn" type="button" onclick="copyHandoffSeed(${i}, this)">Copy seed</button>`
-                            : '—';
-                        return `<tr><td title="${title}">${title.slice(0, 26)}</td><td><code>${sid}</code></td><td>${btn}</td></tr>`;
-                    }).join('');
-                    hfBody.innerHTML = `<table class="mode-table"><thead><tr><th>Pak</th><th>Session</th><th>Resume</th></tr></thead><tbody>${rows}</tbody></table>`;
-                }
-            }
         }
 
-        async function fetchJSON(url) {
-            try {
-                const response = await fetch(url);
-                if (!response.ok) return null;
-                return await response.json();
-            } catch (error) {
-                return null;
-            }
-        }
-
-        async function fetchStats() {
-            const data = await fetchJSON(STATS_URL);
-            if (data === null) {
-                document.documentElement.classList.add('loading');
-            }
-            return data;
-        }
-
-        function formatNumber(num) {
-            num = num || 0;
-            if (num >= 1e6) return (num / 1e6).toFixed(1) + 'M';
-            if (num >= 1e3) return (num / 1e3).toFixed(1) + 'K';
-            return Math.round(num).toString();
-        }
-
-        function formatCost(cost) {
-            return '$' + (cost || 0).toFixed(3);
-        }
-
-        function formatPercent(pct) {
-            return ((pct || 0) * 100).toFixed(1) + '%';
-        }
-
-        function formatRelativeTime(date) {
-            if (!date || isNaN(date.getTime())) return '—';
-            const diffMs = Date.now() - date.getTime();
-            const diffMin = Math.floor(diffMs / 60000);
-            if (diffMin < 1) return 'moments ago';
-            if (diffMin < 60) return `${diffMin} min ago`;
-            const diffHr = Math.floor(diffMin / 60);
-            if (diffHr < 24) return `${diffHr} h ago`;
-            const diffDay = Math.floor(diffHr / 24);
-            if (diffDay === 1) return 'yesterday';
-            return `${diffDay} d ago`;
-        }
-
-        // ------------------------------------------------------------------
-        // Block 2 — Status strip. Combines /health + /status into ONE
-        // signal (dot + label + cause) across the four dashboard states,
-        // plus the three supporting facts (creds, last request, queue).
-        // ------------------------------------------------------------------
-        function computeStatusSignal(health, status, disconnected) {
-            if (disconnected || !health || !status) {
-                return { state: 'error', label: 'Error', cause: EMPTY_STATES.disconnected };
-            }
-            if (health.is_shutting_down || health.status === 'shutting_down') {
-                return { state: 'error', label: 'Error', cause: EMPTY_STATES.proxy_down };
-            }
-            const providers = status.providers || {};
-            const providerVals = Object.values(providers);
-            const configured = providerVals.filter((v) => v !== 'no-key');
-            if (providerVals.length > 0 && configured.length === 0) {
-                return { state: 'error', label: 'Error', cause: EMPTY_STATES.no_creds };
-            }
-            const unreachable = providerVals.filter((v) => v === 'unreachable');
-            if (health.is_degraded || unreachable.length > 0) {
-                const cause = unreachable.length > 0
-                    ? `proxy up, ${unreachable.length} provider${unreachable.length === 1 ? '' : 's'} unreachable`
-                    : 'proxy up, degraded';
-                return { state: 'degraded', label: 'Degraded', cause };
-            }
-            const lastReq = status.last_request_at ? new Date(status.last_request_at) : null;
-            const minsSince = lastReq ? (Date.now() - lastReq.getTime()) / 60000 : Infinity;
-            if (!lastReq || minsSince > 5) {
-                return { state: 'idle', label: 'Idle', cause: 'no requests in the last 5 min' };
-            }
-            return { state: 'healthy', label: 'Healthy', cause: `up · last request ${formatRelativeTime(lastReq)}` };
-        }
-
-        function updateStatusStrip(health, status, disconnected) {
-            const signal = computeStatusSignal(health, status, disconnected);
-            const dot = document.getElementById('status-dot');
-            dot.className = `status-dot ${signal.state}`;
-            document.getElementById('status-label').textContent = signal.label;
-            document.getElementById('status-cause').textContent = signal.cause;
-
-            const providers = (status && status.providers) || {};
-            const providerVals = Object.values(providers);
-            const reachable = providerVals.filter((v) => v === 'reachable').length;
-            const unreachable = providerVals.filter((v) => v === 'unreachable').length;
-            const noKey = providerVals.filter((v) => v === 'no-key').length;
-            const credsEl = document.getElementById('status-creds');
-            if (providerVals.length === 0) {
-                credsEl.textContent = `Credentials: ${EMPTY_STATES.no_creds}`;
-            } else {
-                const parts = [];
-                if (reachable) parts.push(`${reachable} ok`);
-                if (unreachable) parts.push(`${unreachable} unreachable`);
-                if (noKey) parts.push(`${noKey} not set`);
-                credsEl.textContent = `Credentials: ${parts.join(', ') || 'not yet measured'}`;
-            }
-
-            const lastReq = status && status.last_request_at ? new Date(status.last_request_at) : null;
-            document.getElementById('status-last-request').textContent =
-                `Last request: ${lastReq ? formatRelativeTime(lastReq) : 'not yet measured'}`;
-
-            const queue = health && health.agent_concurrency ? (health.agent_concurrency.queued ?? null) : null;
-            document.getElementById('status-queue').textContent =
-                `Queue: ${queue === null ? 'not yet measured' : queue}`;
-        }
-
-        function updateEmptyBanner(health, status, disconnected) {
+        // ── Status Strip (OAuth-aware: no false red errors when traffic flows) ──
+        function renderStatus(health, status) {
             const banner = document.getElementById('empty-banner');
-            if (disconnected) {
+            const dot = document.getElementById('status-dot');
+            const label = document.getElementById('status-label');
+            const cause = document.getElementById('status-cause');
+            const verEl = document.getElementById('proxy-version');
+
+            if (!health && !status) {
                 banner.textContent = EMPTY_STATES.disconnected;
                 banner.hidden = false;
+                dot.className = 'status-dot error';
+                label.textContent = 'Offline';
+                cause.textContent = 'cannot reach local proxy';
                 return;
             }
+
             if (health && (health.is_shutting_down || health.status === 'shutting_down')) {
                 banner.textContent = EMPTY_STATES.proxy_down;
                 banner.hidden = false;
+                dot.className = 'status-dot error';
+                label.textContent = 'Stopping';
+                cause.textContent = 'proxy is shutting down';
                 return;
             }
+
             banner.hidden = true;
+            if (health?.version || status?.version) {
+                verEl.textContent = `v${health?.version || status?.version}`;
+            }
+
+            const providers = (status && status.providers) || {};
+            const vals = Object.values(providers);
+            const reachable = vals.filter((v) => v === 'reachable').length;
+            const unreachable = vals.filter((v) => v === 'unreachable').length;
+            const reqTotal = Number(health?.requests_total ?? status?.requests_total ?? 0);
+
+            let state = 'healthy';
+            let stateLabel = 'Healthy';
+            let stateCause = 'proxy active';
+
+            if (health?.is_degraded || unreachable > 0) {
+                state = 'degraded';
+                stateLabel = 'Degraded';
+                stateCause = unreachable > 0 ? `${unreachable} provider unreachable` : 'proxy degraded';
+            } else if (reqTotal === 0) {
+                state = 'idle';
+                stateLabel = 'Idle';
+                stateCause = 'waiting for first request';
+            } else {
+                const authMode = reachable > 0 ? `${reachable} API key(s)` : 'client OAuth / passthrough';
+                stateCause = `routing active · ${authMode}`;
+            }
+
+            dot.className = `status-dot ${state}`;
+            label.textContent = stateLabel;
+            cause.textContent = stateCause;
+
+            document.getElementById('status-auth').textContent =
+                reachable > 0 ? `Auth: ${reachable} env key(s)` : 'Auth: client OAuth / passthrough';
+            document.getElementById('status-last-request').textContent =
+                `Last request: ${fmtRelTime(status?.last_request_at)}`;
+            document.getElementById('status-inflight').textContent =
+                `In-flight: ${Number(health?.in_flight_requests || 0)}`;
+            document.getElementById('status-uptime').textContent =
+                `Uptime: ${fmtDuration(health?.uptime_seconds ?? status?.uptime_seconds ?? 0)}`;
         }
 
-        // ------------------------------------------------------------------
-        // Block 1 — Hero savings metric.
-        // ------------------------------------------------------------------
-        function updateHero(savings) {
-            const tokensEl = document.getElementById('hero-tokens');
-            const dollarsEl = document.getElementById('hero-dollars');
-            const emptyEl = document.getElementById('hero-empty');
-            const noData = !savings || !savings.available || (savings.total_requests || 0) === 0;
-            if (noData) {
-                tokensEl.textContent = 'not yet measured';
-                dollarsEl.textContent = '';
-                emptyEl.textContent = EMPTY_STATES.no_requests;
-                emptyEl.hidden = false;
+        // ── KPI 1 + KPI 3 + Spend Guard Tab ──────────────────────────────
+        function renderSpendGuard(sg, stats, health) {
+            const winLbl = windowLabel();
+            document.getElementById('kpi-spend-label').textContent = `API Spend (${winLbl})`;
+
+            const w = sg?.window;
+            const spendUsd = w ? Number(w.spend_usd || 0) : Number(stats?.total_cost || 0);
+            const reqs = w ? Number(w.requests || 0) : Number(stats?.session_requests || 0);
+            const errs = w ? Number(w.errors || 0) : Number(stats?.errors || 0);
+            const burn = w ? Number(w.burn_usd_per_hr || 0) : 0;
+
+            document.getElementById('kpi-spend-value').textContent = fmtUsd(spendUsd);
+            document.getElementById('kpi-spend-sub').textContent =
+                `${reqs.toLocaleString()} reqs · ${fmtUsd(burn)}/hr burn`;
+
+            const errPill = document.getElementById('kpi-errors-pill');
+            errPill.textContent = `${errs} error${errs === 1 ? '' : 's'}`;
+            errPill.className = `pill ${errs > 0 ? 'danger' : 'ok'}`;
+
+            // Spend Guard KPI
+            const cfg = sg?.config || {};
+            const counts = sg?.counts || {};
+            const enabled = cfg.enabled !== false;
+            const guardPill = document.getElementById('kpi-guard-pill');
+            guardPill.textContent = enabled ? 'ACTIVE' : 'OFF';
+            guardPill.className = `pill ${enabled ? 'ok' : 'warn'}`;
+
+            const blocks = Number(counts.blocks || 0) + Number(counts.hard_blocks || 0);
+            const warns = Number(counts.warns || 0);
+            const softPct = cfg.soft_context_pct ?? 90;
+            const hardPct = cfg.hard_context_pct ?? 100;
+            const dollarCap = Number(cfg.block_cost_usd || cfg.session_block_cost_usd || 0);
+
+            document.getElementById('kpi-guard-value').textContent =
+                blocks > 0 ? `${blocks} blocked` : (dollarCap > 0 ? `${fmtUsd(dollarCap)} cap` : `${softPct}% / ${hardPct}% ctx`);
+            document.getElementById('kpi-guard-sub').textContent =
+                `${blocks} pauses · ${warns} warns · ${Number(health?.in_flight_requests || 0)} in-flight`;
+
+            // Spend Guard Policy Tab
+            const policyGrid = document.getElementById('guard-policy-grid');
+            policyGrid.innerHTML = [
+                `<div class="kv-box"><div class="kv-box-label">Guard Status</div><div class="kv-box-val">${enabled ? 'Enabled (pre-send)' : 'Disabled'}</div></div>`,
+                `<div class="kv-box"><div class="kv-box-label">Context Window Bands</div><div class="kv-box-val">${softPct}% soft · ${hardPct}% hard stop</div></div>`,
+                `<div class="kv-box"><div class="kv-box-label">Fallback Token Caps</div><div class="kv-box-val">${fmtNum(cfg.warn_tokens || 100000)} warn · ${fmtNum(cfg.block_tokens || 500000)} block</div></div>`,
+                `<div class="kv-box"><div class="kv-box-label">Optional USD Caps</div><div class="kv-box-val">${dollarCap > 0 ? fmtUsd(dollarCap) : 'Not set (context-% mode)'}</div></div>`,
+            ].join('');
+
+            const eventsWrap = document.getElementById('guard-events-wrap');
+            const evs = Array.isArray(sg?.recent_events) ? sg.recent_events : [];
+            if (evs.length === 0) {
+                eventsWrap.innerHTML = `<p class="empty-state">Zero Spend Guard blocks or warnings in the last ${esc(winLbl)}. Run <code>tokenpak setup --budget-daily 25 --yes</code> to add an optional daily dollar cap.</p>`;
+            } else {
+                const rows = evs.map((e) => {
+                    const et = String(e.event_type || '');
+                    const pCls = et.includes('block') ? 'danger' : (et === 'warn' ? 'warn' : 'ok');
+                    return `<tr>
+                        <td>${esc(fmtRelTime(e.ts))}</td>
+                        <td><span class="pill ${pCls}">${esc(et)}</span></td>
+                        <td>${esc(e.reason || e.decision || '—')}</td>
+                        <td class="num">${fmtNum(e.projected_tokens || 0)}</td>
+                        <td class="num">${fmtUsd(e.projected_cost_usd || 0)}</td>
+                        <td class="mono">${esc(String(e.session_id || '—').slice(0, 14))}</td>
+                    </tr>`;
+                }).join('');
+                eventsWrap.innerHTML = `<table class="data-table"><thead><tr><th>Time</th><th>Event</th><th>Reason</th><th class="num">Proj. Tokens</th><th class="num">Proj. Cost</th><th>Session</th></tr></thead><tbody>${rows}</tbody></table>`;
+            }
+        }
+
+        // ── KPI 2 + Prompt-Cache Forensics Panel ─────────────────────────
+        function renderCacheForensics(audit, cacheStats) {
+            const winLbl = windowLabel();
+            document.getElementById('kpi-cache-label').textContent = `Prompt-Cache Value (${winLbl})`;
+
+            const s = audit?.summary;
+            const hitPill = document.getElementById('kpi-cache-hit-pill');
+            const valEl = document.getElementById('kpi-cache-value');
+            const subEl = document.getElementById('kpi-cache-sub');
+
+            if (!s || !s.requests) {
+                hitPill.textContent = '0% hit';
+                hitPill.className = 'pill';
+                valEl.textContent = '$0.00';
+                subEl.textContent = `No cached requests in ${winLbl}`;
+                document.getElementById('cache-models-wrap').innerHTML = '<p class="empty-state">No requests recorded in this window yet.</p>';
+                document.getElementById('cache-invalidations-wrap').innerHTML = '<p class="empty-state">No cache invalidations recorded.</p>';
+                document.getElementById('cache-findings-wrap').innerHTML = '';
                 return;
             }
-            emptyEl.hidden = true;
-            tokensEl.textContent = `${formatNumber(savings.total_tokens_saved || 0)} tokens saved today`;
-            dollarsEl.textContent = `${formatCost(savings.total_cost_saved_usd || 0)} saved today`;
-        }
 
-        // ------------------------------------------------------------------
-        // Block 4 — Cache strip. TokenPak cache hit rate is attributed
-        // (cache_origin == 'proxy'); provider cache hit rate counts any
-        // origin. Never conflate the two.
-        // ------------------------------------------------------------------
-        function updateCacheStrip(cacheData) {
-            const w = cacheData && cacheData.window_24h;
-            const tkEl = document.getElementById('tokenpak-cache-hit-rate');
-            const provEl = document.getElementById('provider-cache-hit-rate');
-            const originEl = document.getElementById('cache-origin-breakdown');
-            if (!w || w.error || (w.total_requests || 0) === 0) {
-                tkEl.textContent = 'not yet measured';
-                provEl.textContent = 'not yet measured';
-                originEl.textContent = 'not yet measured';
-                return;
-            }
-            tkEl.textContent = formatPercent(w.tokenpak_hit_rate || 0);
-            provEl.textContent = formatPercent(w.hit_rate || 0);
-            const origin = w.cache_read_by_origin || {};
-            originEl.textContent =
-                `client ${formatNumber(origin.client || 0)} · proxy ${formatNumber(origin.proxy || 0)} · unknown ${formatNumber(origin.unknown || 0)}`;
-        }
+            const hitRate = Number(s.cache_hit_rate || 0);
+            const hitCls = hitRate >= 0.75 ? 'ok' : (hitRate >= 0.4 ? 'warn' : 'danger');
+            hitPill.textContent = `${fmtPct(hitRate)} hit`;
+            hitPill.className = `pill ${hitCls}`;
+            valEl.textContent = fmtUsd(s.net_cache_savings_usd || 0);
+            subEl.textContent = `${fmtNum(s.cache_read_tokens)} read · -${fmtUsd(s.cache_write_overhead_usd || 0)} write overhead`;
 
-        // ------------------------------------------------------------------
-        // Block 3 — Compression chart. Last 24h original vs compressed
-        // tokens, one stacked bar.
-        // ------------------------------------------------------------------
-        function updateCompressionChart(dashboardPayload) {
-            const w = dashboardPayload && dashboardPayload.window_24h;
-            const subtext = document.getElementById('compression-subtext');
-            const ctx = document.getElementById('compression-chart');
-            if (!compressionCtx) {
-                ctx.width = ctx.offsetWidth;
-                ctx.height = 200;
-                compressionCtx = ctx.getContext('2d');
-            }
-            compressionCtx.fillStyle = '#0a0a0a';
-            compressionCtx.fillRect(0, 0, ctx.width, ctx.height);
-
-            if (!w || !w.available || (w.requests || 0) === 0) {
-                subtext.textContent = 'not yet measured';
-                return;
+            // Origin pill from /cache-stats
+            const orig = cacheStats?.window_24h?.cache_read_by_origin || {};
+            const origPill = document.getElementById('cache-origin-pill');
+            if ((orig.client || 0) + (orig.proxy || 0) > 0) {
+                origPill.textContent = `client ${fmtNum(orig.client || 0)} · proxy ${fmtNum(orig.proxy || 0)}`;
+                origPill.className = 'pill ok';
+            } else {
+                origPill.textContent = `${Number(s.cache_hit_requests || 0).toLocaleString()} / ${Number(s.requests || 0).toLocaleString()} hits`;
+                origPill.className = `pill ${hitCls}`;
             }
 
-            const original = w.input_tokens || 0;
-            const saved = w.compressed_tokens || 0;
-            const sent = Math.max(0, original - saved);
-            subtext.textContent =
-                `${formatNumber(original)} original → ${formatNumber(sent)} sent (${formatNumber(saved)} saved) over ${w.requests} requests`;
+            // Stacked mix bar
+            const cr = Number(s.cache_read_tokens || 0);
+            const cw = Number(s.cache_creation_tokens || 0);
+            const unc = Number(s.uncached_input_tokens || 0);
+            const tot = Math.max(1, cr + cw + unc);
+            document.getElementById('mix-read').style.width = `${(cr / tot) * 100}%`;
+            document.getElementById('mix-write').style.width = `${(cw / tot) * 100}%`;
+            document.getElementById('mix-uncached').style.width = `${(unc / tot) * 100}%`;
+            document.getElementById('mix-legend').innerHTML = [
+                `<span><i class="legend-dot" style="background: var(--tp-accent);"></i>Cache read: <strong>${fmtNum(cr)}</strong> (${((cr / tot) * 100).toFixed(1)}%)</span>`,
+                `<span><i class="legend-dot" style="background: var(--tp-warn);"></i>Cache write: <strong>${fmtNum(cw)}</strong> (${((cw / tot) * 100).toFixed(1)}%)</span>`,
+                `<span><i class="legend-dot" style="background: #3b4252;"></i>Uncached in: <strong>${fmtNum(unc)}</strong> (${((unc / tot) * 100).toFixed(1)}%)</span>`,
+            ].join('');
 
-            const total = original || 1;
-            const barX = 80;
-            const barWidth = 80;
-            const trackHeight = 150;
-            const trackY = 170 - trackHeight;
-            const sentHeight = (sent / total) * trackHeight;
-            const savedHeight = (saved / total) * trackHeight;
+            // By-model table
+            const models = Array.isArray(audit.models) ? audit.models.slice(0, 8) : [];
+            if (models.length === 0) {
+                document.getElementById('cache-models-wrap').innerHTML = '<p class="empty-state">No per-model data yet.</p>';
+            } else {
+                const mRows = models.map((m) => {
+                    const hr = Number(m.cache_hit_rate || 0);
+                    const cls = hr >= 0.75 ? 'ok' : (hr >= 0.4 ? 'warn' : 'danger');
+                    const ttfb = m.ttfb_p50_ms != null ? `${Number(m.ttfb_p50_ms).toLocaleString()}ms` : '—';
+                    return `<tr>
+                        <td class="mono">${esc(m.model)}</td>
+                        <td class="num">${Number(m.requests || 0).toLocaleString()}</td>
+                        <td class="num"><span class="pill ${cls}">${fmtPct(hr)}</span></td>
+                        <td class="num">${fmtPct(m.median_cache_read_share || 0)}</td>
+                        <td class="num teal">${fmtUsd(m.net_cache_savings_usd || 0)}</td>
+                        <td class="num">${esc(ttfb)}</td>
+                    </tr>`;
+                }).join('');
+                document.getElementById('cache-models-wrap').innerHTML =
+                    `<table class="data-table"><thead><tr><th>Model</th><th class="num">Reqs</th><th class="num">Hit %</th><th class="num">Read Share</th><th class="num">Net Saved</th><th class="num">TTFB p50</th></tr></thead><tbody>${mRows}</tbody></table>`;
+            }
 
-            compressionCtx.strokeStyle = '#27272a';
-            compressionCtx.lineWidth = 1;
-            compressionCtx.beginPath();
-            compressionCtx.moveTo(40, 10);
-            compressionCtx.lineTo(40, 170);
-            compressionCtx.lineTo(ctx.width - 10, 170);
-            compressionCtx.stroke();
+            // Invalidation causes
+            const invs = Array.isArray(audit.invalidations) ? audit.invalidations.slice(0, 6) : [];
+            if (invs.length === 0) {
+                document.getElementById('cache-invalidations-wrap').innerHTML =
+                    '<p class="empty-state">Zero prefix invalidation events detected in this window.</p>';
+            } else {
+                const iRows = invs.map((inv) => {
+                    const loss = Number(inv.estimated_lost_savings_usd || 0);
+                    const estTag = inv.lost_savings_source === 'estimated' ? ' (est.)' : '';
+                    const lossCell = loss > 0 ? `<span class="warn-txt">-${fmtUsd(loss)}${estTag}</span>` : '—';
+                    return `<tr>
+                        <td class="mono">${esc(inv.event_type)}</td>
+                        <td class="num">${Number(inv.count || 0).toLocaleString()}</td>
+                        <td class="num">${lossCell}</td>
+                    </tr>`;
+                }).join('');
+                document.getElementById('cache-invalidations-wrap').innerHTML =
+                    `<table class="data-table"><thead><tr><th>Cause</th><th class="num">Events</th><th class="num">Est. Rewrite Impact</th></tr></thead><tbody>${iRows}</tbody></table>`;
+            }
 
-            // Stacked bar: sent (tp-accent) below, saved (tp-signal-value) above.
-            compressionCtx.fillStyle = '#00B4AA';
-            compressionCtx.fillRect(barX, 170 - sentHeight, barWidth, sentHeight);
-            compressionCtx.fillStyle = '#EDE085';
-            compressionCtx.fillRect(barX, trackY, barWidth, savedHeight);
-
-            compressionCtx.fillStyle = '#71717a';
-            compressionCtx.font = '12px sans-serif';
-            compressionCtx.textAlign = 'center';
-            compressionCtx.fillText('Sent / Saved — last 24h', barX + barWidth / 2, 190);
+            // Findings banner
+            const recs = Array.isArray(audit.recommendations) ? audit.recommendations : [];
+            const findingsEl = document.getElementById('cache-findings-wrap');
+            if (recs.length > 0) {
+                const isHealthy = recs.length === 1 && recs[0].startsWith('Healthy');
+                findingsEl.innerHTML = `<div class="callout ${isHealthy ? 'ok' : ''}">${recs.map(esc).join('<br>')}</div>`;
+            } else {
+                findingsEl.innerHTML = '';
+            }
         }
 
-        // ------------------------------------------------------------------
-        // Block 5 — Recent requests.
-        // ------------------------------------------------------------------
-        function updateRecentRequests(recentData) {
+        // ── KPI 4 + Session Reroute Radar & Handoff Paks ─────────────────
+        function renderReroute(rrData, handoffs) {
+            const cfg = rrData?.config || {};
+            const scan = rrData?.scan || {};
+            const mode = String(cfg.mode || 'advise').toUpperCase();
+            const rrPill = document.getElementById('kpi-reroute-pill');
+            rrPill.textContent = cfg.enabled === false ? 'OFF' : mode;
+            rrPill.className = `pill ${cfg.enabled === false ? '' : (mode === 'ENFORCE' ? 'warn' : 'ok')}`;
+
+            const saveable = Number(scan.estimated_saveable_usd || 0);
+            const candidates = Number(scan.reroute_candidates || 0);
+            const scanned = Number(scan.sessions_scanned || 0);
+            document.getElementById('kpi-reroute-value').textContent = fmtUsd(saveable);
+            document.getElementById('kpi-reroute-sub').textContent =
+                `${candidates} candidate${candidates === 1 ? '' : 's'} of ${scanned} sessions scanned`;
+
+            const sessions = Array.isArray(scan.sessions) ? scan.sessions.slice(0, 10) : [];
+            cachedRerouteCmds = sessions.map((s) => `tokenpak reroute check --session ${s.session_id}`);
+            const radarWrap = document.getElementById('reroute-radar-wrap');
+            if (sessions.length === 0) {
+                radarWrap.innerHTML =
+                    `<p class="empty-state">No reroute opportunities in this window. Test break-even math anytime with <code>tokenpak reroute simulate --history-tokens 80000 --cache expired</code>.</p>`;
+            } else {
+                const rows = sessions.map((s, idx) => {
+                    const sid = String(s.session_id || '');
+                    const sidShort = sid.length > 14 ? sid.slice(0, 14) + '…' : sid;
+                    const cState = String(s.cache_state || 'unknown');
+                    const cCls = cState === 'warm' ? 'ok' : (cState === 'expired' ? 'warn' : '');
+                    const act = String(s.action || 'continue');
+                    const aCls = act === 'reroute' ? 'warn' : (act === 'warn_reroute' ? 'warn' : 'ok');
+                    return `<tr>
+                        <td class="mono" title="${esc(sid)}">${esc(sidShort)}</td>
+                        <td class="num">${fmtNum(s.latest_input_tokens || 0)}</td>
+                        <td><span class="pill ${cCls}">${esc(cState)}</span></td>
+                        <td><span class="pill ${aCls}">${esc(act)}</span></td>
+                        <td class="num gold">${fmtUsd(s.savings_usd || 0)}</td>
+                        <td class="num"><button class="copy-btn" type="button" onclick="window.__copyRrCmd(${idx}, this)">Copy CLI</button></td>
+                    </tr>`;
+                }).join('');
+                radarWrap.innerHTML =
+                    `<table class="data-table"><thead><tr><th>Session</th><th class="num">In Tok</th><th>Cache</th><th>Verdict</th><th class="num">Est. Save</th><th class="num">Inspect</th></tr></thead><tbody>${rows}</tbody></table>`;
+            }
+
+            // Saved Handoff Paks
+            const items = Array.isArray(handoffs?.handoffs) ? handoffs.handoffs : [];
+            const badgeEl = document.getElementById('paks-count-badge');
+            badgeEl.textContent = items.length > 0 ? `(${items.length})` : '';
+            cachedHandoffSeeds = items.map((h) => String(h.seed_prompt || ''));
+            const paksWrap = document.getElementById('handoff-paks-wrap');
+            if (items.length === 0) {
+                paksWrap.innerHTML =
+                    '<p class="empty-state">No saved TIP Handoff Paks on disk yet. Paks are written automatically when Session Reroute triggers, or on demand via <code>tokenpak reroute pack</code>.</p>';
+            } else {
+                const pRows = items.slice(0, 10).map((h, i) => {
+                    const title = String(h.title || h.pak_id || 'Handoff Pak');
+                    const sid = String(h.source_session_id || '—');
+                    const btn = cachedHandoffSeeds[i]
+                        ? `<button class="copy-btn" type="button" onclick="window.__copySeed(${i}, this)">Copy Seed</button>`
+                        : '—';
+                    return `<tr>
+                        <td title="${esc(title)}">${esc(title.slice(0, 28))}</td>
+                        <td class="mono">${esc(sid.slice(0, 14))}</td>
+                        <td>${esc(fmtRelTime(h.created_at))}</td>
+                        <td class="num">${btn}</td>
+                    </tr>`;
+                }).join('');
+                paksWrap.innerHTML =
+                    `<table class="data-table"><thead><tr><th>Handoff Pak</th><th>Source Session</th><th>Created</th><th class="num">Resume</th></tr></thead><tbody>${pRows}</tbody></table>`;
+            }
+        }
+
+        window.__copySeed = (idx, btn) => copyText(cachedHandoffSeeds[idx], btn);
+        window.__copyRrCmd = (idx, btn) => copyText(cachedRerouteCmds[idx], btn);
+
+        // ── Flight Recorder (Recent Requests) ────────────────────────────
+        function renderRecentTable() {
             const tbody = document.getElementById('recentBody');
-            const rows = (recentData && Array.isArray(recentData.requests)) ? recentData.requests : [];
-            if (rows.length === 0) {
-                tbody.innerHTML = `<tr><td colspan="7" class="empty-state">${_escSess(EMPTY_STATES.no_requests)}</td></tr>`;
+            const q = (document.getElementById('recent-filter')?.value || '').trim().toLowerCase();
+            const filtered = q
+                ? cachedRecentRows.filter((r) =>
+                    String(r.model || '').toLowerCase().includes(q) ||
+                    String(r.session_id || '').toLowerCase().includes(q) ||
+                    String(r.cache_origin || '').toLowerCase().includes(q)
+                )
+                : cachedRecentRows;
+
+            if (filtered.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="10" class="empty-state">${q ? 'No matching requests.' : esc(EMPTY_STATES.no_requests)}</td></tr>`;
                 return;
             }
-            tbody.innerHTML = rows.map((r) => {
-                const time = r.timestamp ? formatRelativeTime(new Date(r.timestamp)) : '—';
-                const client = r.attribution_source || 'unknown';
-                const model = r.model || 'unknown';
-                const tokensIn = formatNumber(r.input_tokens || 0);
-                const tokensOut = formatNumber(r.output_tokens || 0);
-                const savings = formatNumber(r.would_have_saved || 0);
-                const origin = r.cache_origin || 'unknown';
-                return `<tr><td>${_escSess(time)}</td><td>${_escSess(client)}</td><td>${_escSess(model)}</td>` +
-                    `<td>${tokensIn}</td><td>${tokensOut}</td><td>${savings}</td><td>${_escSess(origin)}</td></tr>`;
+            tbody.innerHTML = filtered.map((r) => {
+                const cr = Number(r.cache_read_tokens || 0);
+                const cw = Number(r.cache_creation_tokens || 0);
+                const latMs = Number(r.latency_ms || 0);
+                const latStr = latMs >= 1000 ? `${(latMs / 1000).toFixed(2)}s` : `${latMs}ms`;
+                const sid = String(r.session_id || '—');
+                return `<tr>
+                    <td>${esc(fmtRelTime(r.timestamp))}</td>
+                    <td class="mono">${esc(r.model || 'unknown')}</td>
+                    <td class="num">${fmtNum(r.input_tokens || 0)}</td>
+                    <td class="num ${cr > 0 ? 'teal' : ''}">${fmtNum(cr)}</td>
+                    <td class="num ${cw > 0 ? 'warn-txt' : ''}">${fmtNum(cw)}</td>
+                    <td class="num">${fmtNum(r.output_tokens || 0)}</td>
+                    <td class="num">${fmtUsd(r.estimated_cost || 0)}</td>
+                    <td class="num">${esc(latStr)}</td>
+                    <td><span class="pill ${r.cache_origin === 'proxy' ? 'ok' : ''}">${esc(r.cache_origin || 'none')}</span></td>
+                    <td class="mono" title="${esc(sid)}">${esc(sid.slice(0, 12))}</td>
+                </tr>`;
             }).join('');
         }
 
-        function getStatusColor(errorRate) {
-            if (errorRate > 0.05) return '#dc2626';
-            if (errorRate > 0.01) return '#f59e0b';
-            return '#10b981';
-        }
-
-        function updateDashboard(stats) {
-            if (!stats) return;
-
-            const s = stats;
-            const now = new Date();
-
-            // Request count
-            document.getElementById('request-count').textContent = formatNumber(s.session_requests || 0);
-            document.getElementById('request-errors').textContent = `${s.errors || 0} error${(s.errors || 0) !== 1 ? 's' : ''}`;
-
-            // Compression ratio
-            const savedTokens = s.tokens_saved || 0;
-            const totalInput = s.tokens_sent || 0;
-            const compressionRatio = totalInput > 0 ? savedTokens / totalInput : 0;
-            document.getElementById('compression-ratio').textContent = formatPercent(compressionRatio);
-            document.getElementById('compression-info').textContent = `${formatNumber(savedTokens)} of ${formatNumber(totalInput)} tokens`;
-
-            // Token savings
-            document.getElementById('tokens-saved').textContent = formatNumber(savedTokens);
-            document.getElementById('tokens-info').textContent = `compression rate: ${(s.avg_savings_pct || 0).toFixed(1)}%`;
-
-            // Cost
-            document.getElementById('cost').textContent = formatCost(s.total_cost || 0);
-            document.getElementById('cost-info').textContent = `${formatNumber(s.session_requests || 0)} requests`;
-
-            // Error rate
-            const errorRate = (s.session_requests || 0) > 0 ? (s.errors || 0) / (s.session_requests || 0) : 0;
-            document.getElementById('error-rate').textContent = formatPercent(errorRate);
-            document.getElementById('error-info').textContent = `${s.errors || 0} of ${s.session_requests || 0} requests`;
-
-            // Style error card
-            const errorCard = document.getElementById('error-card');
-            errorCard.classList.remove('alert', 'warning');
-            if (errorRate > 0.05) errorCard.classList.add('alert');
-            else if (errorRate > 0.01) errorCard.classList.add('warning');
-
-            // Last updated
-            document.getElementById('proxy-health').textContent = `Last updated: ${now.toLocaleTimeString()}`;
-            document.getElementById('last-update').textContent = now.toLocaleTimeString();
-
-            // Charts
-            updateCostChart(s);
-            updateCacheChart(s);
-
-            // Clear loading state
-            document.documentElement.classList.remove('loading');
-        }
-
-        function updateCostChart(s) {
-            const ctx = document.getElementById('cost-chart');
-
-            if (!costCtx) {
-                ctx.width = ctx.offsetWidth;
-                ctx.height = 200;
-                costCtx = ctx.getContext('2d');
+        // ── Top Sessions & Optional Compaction Tabs ──────────────────────
+        function renderTopSessions(dashPayload) {
+            const tbody = document.getElementById('sessionsBody');
+            const sessions = Array.isArray(dashPayload?.sessions) ? dashPayload.sessions : [];
+            if (sessions.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No session telemetry recorded yet.</td></tr>';
+                return;
             }
-
-            const barWidth = 60;
-            const maxCost = Math.max(s.total_cost || 0.1, 0.1);
-            const scale = 150 / maxCost;
-
-            costCtx.fillStyle = '#0a0a0a';
-            costCtx.fillRect(0, 0, ctx.width, ctx.height);
-
-            costCtx.strokeStyle = '#27272a';
-            costCtx.lineWidth = 1;
-            costCtx.beginPath();
-            costCtx.moveTo(40, 10);
-            costCtx.lineTo(40, 170);
-            costCtx.lineTo(ctx.width - 10, 170);
-            costCtx.stroke();
-
-            const barHeight = (s.total_cost || 0) * scale;
-            const barX = 60;
-            const barY = 170 - barHeight;
-            costCtx.fillStyle = '#10b981';
-            costCtx.fillRect(barX, barY, barWidth, barHeight);
-
-            costCtx.fillStyle = '#71717a';
-            costCtx.font = '12px sans-serif';
-            costCtx.textAlign = 'center';
-            costCtx.fillText('Session', barX + barWidth / 2, 190);
-            costCtx.textAlign = 'right';
-            costCtx.fillText(formatCost(s.total_cost || 0), 35, 175);
+            const sorted = [...sessions].sort((a, b) => Number(b.cost || 0) - Number(a.cost || 0));
+            tbody.innerHTML = sorted.map((s) => {
+                const sid = String(s.session_id || '—');
+                const p50 = Number(s.latency_p50 || 0);
+                const latStr = p50 >= 1000 ? `${(p50 / 1000).toFixed(2)}s` : `${p50}ms`;
+                return `<tr>
+                    <td class="mono" title="${esc(sid)}">${esc(sid.slice(0, 22))}</td>
+                    <td class="num">${Number(s.request_count || 0).toLocaleString()}</td>
+                    <td class="num">${fmtNum(s.input_tokens || 0)}</td>
+                    <td class="num teal">${fmtNum(s.cache_read_input_tokens || 0)}</td>
+                    <td class="num">${fmtNum(s.output_tokens || 0)}</td>
+                    <td class="num gold">${fmtUsd(s.cost || 0)}</td>
+                    <td class="num">${esc(latStr)}</td>
+                    <td>${esc(s.platform || 'unknown')}</td>
+                </tr>`;
+            }).join('');
         }
 
-        function updateCacheChart(s) {
-            const ctx = document.getElementById('cache-chart');
-
-            if (!cacheCtx) {
-                ctx.width = ctx.offsetWidth;
-                ctx.height = 200;
-                cacheCtx = ctx.getContext('2d');
-            }
-
-            const raw = s.tokens_raw || 0;
-            const sent = s.tokens_sent || 0;
-            const saved = raw - sent;
-            const total = raw || 1;
-
-            cacheCtx.fillStyle = '#0a0a0a';
-            cacheCtx.fillRect(0, 0, ctx.width, ctx.height);
-
-            cacheCtx.strokeStyle = '#27272a';
-            cacheCtx.lineWidth = 1;
-            cacheCtx.beginPath();
-            cacheCtx.moveTo(40, 10);
-            cacheCtx.lineTo(40, 170);
-            cacheCtx.lineTo(ctx.width - 10, 170);
-            cacheCtx.stroke();
-
-            const barWidth = 50;
-            const sentHeight = (sent / total) * 150;
-            const savedHeight = (saved / total) * 150;
-
-            cacheCtx.fillStyle = '#3b82f6';
-            cacheCtx.fillRect(60, 170 - sentHeight, barWidth, sentHeight);
-
-            cacheCtx.fillStyle = '#10b981';
-            cacheCtx.fillRect(130, 170 - savedHeight, barWidth, savedHeight);
-
-            cacheCtx.fillStyle = '#71717a';
-            cacheCtx.font = '12px sans-serif';
-            cacheCtx.textAlign = 'center';
-            cacheCtx.fillText('Sent', 85, 190);
-            cacheCtx.fillText('Saved', 155, 190);
-            cacheCtx.fillStyle = '#e4e4e7';
-            cacheCtx.fillText(formatNumber(sent), 85, 160);
-            cacheCtx.fillText(formatNumber(saved), 155, 160);
+        function renderCompaction(stats, savings) {
+            const savedTok = Number(savings?.total_tokens_saved ?? stats?.tokens_saved ?? 0);
+            const savedUsd = Number(savings?.total_cost_saved_usd ?? stats?.session_total_saved ?? 0);
+            const rawTok = Number(stats?.tokens_raw || 0);
+            const pct = rawTok > 0 ? (savedTok / rawTok) * 100 : 0;
+            document.getElementById('compaction-grid').innerHTML = [
+                `<div class="kv-box"><div class="kv-box-label">Explicit Compaction Saved</div><div class="kv-box-val">${fmtNum(savedTok)} tokens (${pct.toFixed(1)}%)</div></div>`,
+                `<div class="kv-box"><div class="kv-box-label">Explicit Compaction USD</div><div class="kv-box-val">${fmtUsd(savedUsd)}</div></div>`,
+                `<div class="kv-box"><div class="kv-box-label">Provider Cache Value (Separate)</div><div class="kv-box-val teal">${fmtUsd(savings?.client_cache_read_est_usd_not_counted || 0)}</div></div>`,
+            ].join('');
         }
 
-        async function postJSON(url, body) {
-            try {
-                const response = await fetch(url, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body || {}),
-                });
-                if (!response.ok) return null;
-                return await response.json();
-            } catch (error) {
-                return null;
-            }
-        }
+        // ── Independent Non-Blocking Refresh Loop ────────────────────────
+        async function refreshAll() {
+            const hParam = encodeURIComponent(activeHours);
 
-        async function refresh() {
-            const [stats, dashboardPayload, health, status, savings, recent, cacheData, econ, cacheAudit, handoffs] = await Promise.all([
-                fetchStats(),
-                fetchJSON('/metrics/dashboard'),
-                fetchJSON('/health'),
-                fetchJSON('/status'),
-                fetchJSON('/savings'),
-                fetchJSON('/recent?limit=20'),
-                fetchJSON('/cache-stats'),
-                postJSON('/v1/messages/session-economics', {}),
-                fetchJSON('/v1/cache-audit?hours=24'),
-                fetchJSON('/v1/paks/handoffs?limit=8'),
+            const pHealth = fetchJSON('/health');
+            const pStatus = fetchJSON('/status');
+            const pStats = fetchJSON('/stats/session');
+            const pSavings = fetchJSON('/savings');
+            const pCacheStats = fetchJSON('/cache-stats');
+            const pAudit = fetchJSON(`/v1/cache-audit?hours=${hParam}`);
+            const pReroute = fetchJSON(`/v1/reroute/scan?hours=${hParam}`);
+            const pHandoffs = fetchJSON('/v1/paks/handoffs?limit=12');
+            const pGuard = fetchJSON(`/v1/spend-guard/summary?hours=${hParam}`);
+            const pRecent = fetchJSON('/recent?limit=20');
+            const pDash = fetchJSON('/metrics/dashboard');
+
+            Promise.all([pHealth, pStatus]).then(([h, st]) => renderStatus(h, st));
+            Promise.all([pGuard, pStats, pHealth]).then(([sg, s, h]) => renderSpendGuard(sg, s, h));
+            Promise.all([pAudit, pCacheStats]).then(([au, cs]) => renderCacheForensics(au, cs));
+            Promise.all([pReroute, pHandoffs]).then(([rr, hf]) => renderReroute(rr, hf));
+            pRecent.then((rec) => {
+                cachedRecentRows = Array.isArray(rec?.requests) ? rec.requests : [];
+                renderRecentTable();
+            });
+            pDash.then((d) => renderTopSessions(d));
+            Promise.all([pStats, pSavings]).then(([s, sv]) => renderCompaction(s, sv));
+
+            await Promise.allSettled([
+                pHealth, pStatus, pStats, pSavings, pCacheStats,
+                pAudit, pReroute, pHandoffs, pGuard, pRecent, pDash,
             ]);
-            const disconnected = health === null && status === null;
-
-            updateEmptyBanner(health, status, disconnected);
-            updateStatusStrip(health, status, disconnected);
-            updateHero(savings);
-            updateCompressionChart(dashboardPayload);
-            updateCacheStrip(cacheData);
-            updateRecentRequests(recent);
-            updateTipControlPlane(econ, cacheAudit, handoffs);
-            updateDashboard(stats);
-            updateModeDashboard(stats, dashboardPayload, { econ, cacheAudit, handoffs });
-            if (typeof fetchAndUpdateSessionsDashboard === "function") {
-                fetchAndUpdateSessionsDashboard();
-            }
+            document.getElementById('last-update').textContent = `Updated ${new Date().toLocaleTimeString()}`;
         }
 
-        async function init() {
-            await refresh();
+        // ── Wire Interactive Controls ────────────────────────────────────
+        document.querySelectorAll('.win-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                document.querySelectorAll('.win-btn').forEach((b) => b.classList.remove('active'));
+                btn.classList.add('active');
+                activeHours = btn.dataset.hours || '24';
+                refreshAll();
+            });
+        });
 
-            setInterval(() => {
-                // Polling stops while the tab is backgrounded, to stay
-                // inside the page's performance budget.
-                if (document.hidden) return;
-                refresh();
-            }, REFRESH_INTERVAL);
+        document.getElementById('refresh-now-btn').addEventListener('click', () => refreshAll());
 
-            setInterval(async () => {
-                if (document.hidden || activeModeFromQuery() !== 'tui') return;
-                const stats = await fetchStats();
-                const liveCost = document.getElementById('tui-live-cost');
-                if (liveCost) liveCost.textContent = formatCost(stats?.total_cost || 0);
-            }, 5000);
-        }
+        document.querySelectorAll('[data-rr-tab]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const target = btn.dataset.rrTab;
+                document.querySelectorAll('[data-rr-tab]').forEach((b) => b.classList.remove('active'));
+                btn.classList.add('active');
+                document.getElementById('rr-tab-radar').hidden = target !== 'radar';
+                document.getElementById('rr-tab-paks').hidden = target !== 'paks';
+            });
+        });
 
-        init();
+        document.querySelectorAll('[data-main-tab]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const target = btn.dataset.mainTab;
+                document.querySelectorAll('[data-main-tab]').forEach((b) => b.classList.remove('active'));
+                btn.classList.add('active');
+                ['recent', 'sessions', 'guard', 'compaction'].forEach((k) => {
+                    document.getElementById(`main-tab-${k}`).hidden = k !== target;
+                });
+                document.getElementById('recent-filter-wrap').hidden = target !== 'recent';
+            });
+        });
+
+        document.getElementById('recent-filter').addEventListener('input', () => renderRecentTable());
+
+        document.querySelectorAll('.directive-chip').forEach((chip) => {
+            chip.addEventListener('click', () => copyText(chip.dataset.copy, chip));
+        });
+
+        refreshAll();
+        setInterval(() => {
+            if (!document.hidden) refreshAll();
+        }, REFRESH_INTERVAL);
     </script>
 </body>
 </html>
