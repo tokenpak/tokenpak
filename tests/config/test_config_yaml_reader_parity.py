@@ -1,15 +1,18 @@
 import argparse
 import builtins
 import codecs
+import json
 import math
+import sys
 from pathlib import Path
 
 import pytest
 import yaml
 
-from tokenpak import _cli_core, alerts
+from tokenpak import _cli_core, _paths, alerts
 from tokenpak.alerts.channels import _load_channel_configs
 from tokenpak.cli.commands.config_env import run_doctor
+from tokenpak.cli.commands.doctor import run_doctor as run_system_doctor
 from tokenpak.core import config_loader
 from tokenpak.proxy.guard_snapshot_endpoint import _raw_config
 
@@ -123,6 +126,106 @@ def test_config_yaml_readers(tmp_path, monkeypatch, capsys, caplog, reader, case
     if case in {"top_nan", "nested_nan"} and reader in {"runtime", "migrate", "guard"}:
         metric = result["metric"]
         assert math.isnan(metric if case == "top_nan" else metric["samples"][0])
+
+
+@pytest.mark.parametrize(
+    ("selector", "case"),
+    [
+        ("override", "malformed"),
+        ("override", "mixed"),
+        ("override", "valid"),
+        ("override", "missing"),
+        ("other-home", "denied"),
+        ("other-home", "missing"),
+        ("other-home", "empty"),
+    ],
+)
+def test_config_doctor_checks_resolved_home(tmp_path, monkeypatch, capsys, selector, case):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    home = tmp_path / "scoped"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    path = home / "config.yaml"
+    if selector == "override":
+        selected = tmp_path / "alternate.yaml"
+        monkeypatch.setenv("TOKENPAK_CONFIG", str(selected))
+    else:
+        selected = tmp_path / ".tpk" / "config.yaml"
+        selected.parent.mkdir()
+        monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    selected.write_bytes(b"alternate: [" if case == "valid" else b"alternate: true\n")
+
+    if case != "missing":
+        path.write_bytes(
+            {
+                "malformed": b"setting: [",
+                "mixed": codecs.BOM_UTF8
+                + b"setting: true\n7: int\ntrue: bool\nnull: null\n2.5: float\n",
+                "valid": b"setting: true\n",
+                "denied": b"setting: true\n",
+                "empty": b"",
+            }[case]
+        )
+    if case == "denied":
+
+        def deny_home_read(opener):
+            def open_config(file, *args, **kwargs):
+                if file == path:
+                    raise PermissionError(path)
+                return opener(file, *args, **kwargs)
+
+            return open_config
+
+        monkeypatch.setattr(builtins, "open", deny_home_read(builtins.open))
+        monkeypatch.setattr(Path, "open", deny_home_read(Path.open))
+
+    assert _paths.home() == home
+    assert config_loader.config_read_path() == selected
+    monkeypatch.setattr(sys, "argv", ["tokenpak", "config", "doctor", "--json"])
+    with pytest.raises(SystemExit):
+        _cli_core.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["home"]["path"] == str(home)
+    check = next(check for check in report["checks"] if check["id"] == "D2")
+    expected = {
+        "malformed": ("fail", f"config.yaml present but unparseable ({path})"),
+        "mixed": ("warn", f"Ignoring non-string top-level keys in {path}: 7, True, None, 2.5"),
+        "valid": ("ok", f"config.yaml present + parses ({path})"),
+        "denied": ("fail", f"config.yaml present but unparseable ({path})"),
+        "missing": ("info", "no config.yaml — built-in defaults in effect"),
+        "empty": ("ok", f"config.yaml present + parses ({path})"),
+    }
+    assert (check["status"], check["message"]) == expected[case]
+
+
+@pytest.mark.parametrize("reader", ["rules", "channels", "failover-doctor"])
+def test_resolved_home_readers_keep_existing_path(tmp_path, monkeypatch, capsys, reader):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    path = tmp_path / "config.yaml"
+    path.write_bytes(
+        b"alerts: {marker: home, channels: [{type: email}]}\n"
+        b"failover: {enabled: true, chain: [home]}\n"
+    )
+    selected = tmp_path / "alternate.yaml"
+    selected.write_bytes(
+        b"alerts: {marker: alternate, channels: [{type: slack}]}\nfailover: {enabled: false}\n"
+    )
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(selected))
+    assert config_loader.config_read_path() == selected
+
+    if reader == "rules":
+        assert alerts.load_config()["marker"] == "home"
+    elif reader == "channels":
+        assert _load_channel_configs() == [{"type": "email"}]
+    else:
+        run_system_doctor(output_json=True)
+        out = capsys.readouterr().out
+        report = json.loads(out[out.index("{") :])
+        checks = report["checks"]
+        rows = checks.values() if isinstance(checks, dict) else checks
+        check = next(check for check in rows if check["check"] == "failover_config")
+        assert check["message"] == f"Failover config     {path} — 1 provider(s)"
 
 
 @pytest.mark.parametrize(

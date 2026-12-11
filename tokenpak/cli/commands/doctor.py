@@ -1883,7 +1883,7 @@ def run_doctor(
         pass
 
     # Failover config
-    failover_cfg_path = effective_config_path
+    failover_cfg_path = tokenpak_dir / "config.yaml"
     if failover_cfg_path.exists():
         try:
             _fc, _, _ = _read_config_yaml(failover_cfg_path)

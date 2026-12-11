@@ -60,9 +60,9 @@ class AlertRuleState:
 
 def _get_config_path() -> Path:
     """Return path to config file (canonical home-directory layout)."""
-    from tokenpak.core.config_loader import config_read_path
+    from tokenpak import _paths
 
-    return config_read_path()
+    return _paths.under("config.yaml")
 
 
 def _get_state_path() -> Path:
