@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import socket
 import sqlite3
+import stat
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -30,7 +33,7 @@ from tokenpak.proxy.reroute import (
     load_reroute_config,
     scan_recent_reroute_opportunities,
 )
-from tokenpak.proxy.server import ProxyServer
+from tokenpak.proxy.server import ProxyServer, _ProxyHandler
 from tokenpak.tip.pak import Pak, PakPrivacyClass, PakSubtype
 
 
@@ -231,6 +234,145 @@ def test_reroute_emits_valid_tip_handoff_pak_and_persists(tmp_path: Path):
     assert pak.pak_id.startswith("pak_reroute_")
 
 
+def test_default_handoff_returns_seed_without_writing(monkeypatch, tmp_path):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    cfg = load_reroute_config(tmp_path / "absent.yaml")
+    decision = evaluate_reroute(
+        {
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "Continue testing"}],
+        },
+        config=cfg,
+        cache_state_override="expired",
+        history_tokens_override=80_000,
+    )
+    assert decision.action == "reroute"
+    assert "Continue testing" in decision.seed_prompt
+    assert not (tmp_path / "paks" / "handoffs").exists()
+    assert decision.handoff_pak_path is None
+    assert RerouteConfig().write_handoff_pak is False
+    assert cfg.write_handoff_pak is False
+
+
+@pytest.mark.parametrize("value", [False, None, [], {}, 0, 1, -1, 1.5, "unknown", "\ud800"])
+def test_persistence_config_requires_recognized_opt_in(tmp_path, value):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"reroute": {"write_handoff_pak": value}}), encoding="utf-8")
+    assert not load_reroute_config(path).write_handoff_pak
+
+
+@pytest.mark.parametrize("drift", [0.0, 0.9])
+def test_configured_handoff_redacts_before_truncating(monkeypatch, tmp_path, drift):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    config = tmp_path / "config.json"
+    config.write_text('{"reroute": {"write_handoff_pak": true}}', encoding="utf-8")
+    secret = "synthetic" * 4
+    standalone = "sk" + "-" + "dummy" * 6
+    body = {
+        "model": "claude-sonnet-4-6",
+        "messages": [
+            {"role": "assistant", "content": "Earlier state " + standalone},
+            {"role": "assistant", "content": "State " + "a" * 295 + "\napi_key=" + secret},
+            {"role": "user", "content": "Next task " + "b" * 975 + "\napi_key=" + secret},
+        ],
+    }
+    decision = evaluate_reroute(
+        body,
+        config=load_reroute_config(config),
+        session_id="test",
+        cache_state_override="expired",
+        history_tokens_override=80_000,
+        drift_override=drift,
+    )
+    path = tmp_path / "paks" / "handoffs" / "reroute_test.pak.json"
+    assert decision.handoff_pak_path == str(path)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert Pak.from_dict(saved["pak"]).summary == decision.seed_prompt == saved["seed_prompt"]
+    assert "Next task " in decision.seed_prompt
+    if drift == 0.0:
+        assert "State " in decision.seed_prompt
+        assert "Earlier state [REDACTED-SK]" in decision.seed_prompt
+    assert secret[:5] not in decision.seed_prompt
+    assert secret[:5] not in json.dumps(saved)
+    assert "[REDACTED:generic-api-key]" in saved["pak"]["reroute_metadata"]["next_task"]
+
+
+def test_topic_drift_reports_only_redacted_file_references():
+    secret = "synthetic" * 4
+    result = compute_topic_drift(
+        [
+            {"role": "user", "content": "Review tests/old.py"},
+            {"role": "assistant", "content": 'password="' + secret + '.json"'},
+            {
+                "role": "user",
+                "content": 'Switch gears to tests/new.py\npassword="' + secret + '.py"',
+            },
+        ]
+    )
+    assert result.label == "topic_pivot"
+    assert result.new_files == ("tests/new.py",)
+    assert result.history_files == ("tests/old.py",)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX file modes")
+@pytest.mark.parametrize("existing", [None, b"", b"\xef\xbb\xbf", b"old content", "link"])
+def test_handoff_file_modes(monkeypatch, tmp_path, existing):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+    directory = tmp_path / "paks" / "handoffs"
+    path = directory / "reroute_default.pak.json"
+    target = path
+    if existing is not None:
+        directory.mkdir(parents=True, mode=0o755)
+        if existing == "link":
+            target = tmp_path / "existing.pak.json"
+            path.symlink_to(target)
+            target.write_bytes(b"old content")
+        else:
+            target.write_bytes(existing)
+        target.chmod(0o644)
+    decision = evaluate_reroute(
+        {"model": "claude-sonnet-4-6", "messages": []},
+        cache_state_override="expired",
+        history_tokens_override=80_000,
+    )
+    assert decision.handoff_pak_path == str(path)
+    assert path.is_symlink() is (existing == "link")
+    assert path.read_bytes() == target.read_bytes()
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert Pak.from_dict(json.loads(path.read_bytes())["pak"]).summary == decision.seed_prompt
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX file modes")
+@pytest.mark.parametrize("denied", ["directory", "file"])
+def test_handoff_write_preserves_existing_file_when_mode_cannot_be_set(
+    monkeypatch, tmp_path, denied
+):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+    directory = tmp_path / "paks" / "handoffs"
+    directory.mkdir(parents=True)
+    path = directory / "reroute_default.pak.json"
+    path.write_bytes(b"old content")
+
+    def deny(*args, **kwargs):
+        raise PermissionError("test mode change denied")
+
+    if denied == "directory":
+        monkeypatch.setattr(Path, "chmod", deny)
+    else:
+        monkeypatch.setattr(os, "fchmod", deny)
+    decision = evaluate_reroute(
+        {"model": "claude-sonnet-4-6", "messages": []},
+        cache_state_override="expired",
+        history_tokens_override=80_000,
+    )
+    assert decision.seed_prompt
+    assert decision.handoff_pak_path is None
+    assert path.read_bytes() == b"old content"
+
+
 def test_bypass_directive_detection():
     body_skip = {"messages": [{"role": "user", "content": "[TIP: reroute=skip] Keep going here."}]}
     body_allow = {"messages": [{"role": "user", "content": "[TIP: allow=once] Continue please."}]}
@@ -387,12 +529,16 @@ def test_cli_reroute_simulate_check_pack_status(tmp_path: Path, capsys: pytest.C
 
     # check --request-json --pack --json
     req_file = tmp_path / "req.json"
+    secret = "synthetic" * 4
     req_file.write_text(
         json.dumps(
             {
                 "model": "claude-sonnet-4-6",
                 "messages": _make_large_session_messages(
-                    last_prompt="Switch gears to Kubernetes ingress in infra/k8s/ingress.yaml",
+                    last_prompt=(
+                        "Switch gears to Kubernetes ingress in infra/k8s/ingress.yaml\napi_key="
+                        + secret
+                    ),
                     repeat=40,
                 ),
             }
@@ -435,11 +581,132 @@ def test_cli_reroute_simulate_check_pack_status(tmp_path: Path, capsys: pytest.C
     st_json = json.loads(capsys.readouterr().out)
     assert st_json["config"]["mode"] in ("advise", "enforce", "off")
     assert st_json["scan"]["sessions_scanned"] == 0
+    disk_pack = json.loads(pak_out.read_bytes())
+    assert Pak.from_dict(disk_pack["pak"]).summary == disk_pack["seed_prompt"]
+    assert secret not in chk_out["seed_prompt"]
+    assert secret not in pack_json["seed_prompt"]
+    assert secret not in disk_pack["seed_prompt"]
 
 
 # ---------------------------------------------------------------------------
 # Live Proxy HTTP Integration Tests (/v1/messages/reroute + advise/enforce)
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def post_reroute(monkeypatch, tmp_path):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setattr("tokenpak.proxy.config.MONITOR_DB", tmp_path / "monitor.db")
+
+    class RerouteServer(HTTPServer):
+        proxy_server = SimpleNamespace(shutdown=SimpleNamespace(is_shutting_down=False))
+
+    with RerouteServer(("127.0.0.1", 0), _ProxyHandler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+
+        def post(payload, headers=None):
+            conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/messages/reroute",
+                    payload if isinstance(payload, bytes) else json.dumps(payload).encode(),
+                    {
+                        "Content-Type": "application/json",
+                        "Origin": "https://example.test",
+                        **(headers or {}),
+                    },
+                )
+                response = conn.getresponse()
+                return response, json.loads(response.read())
+            finally:
+                conn.close()
+
+        try:
+            yield post
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize(
+    ("enabled", "opt_in", "writes", "includes_seed"),
+    [
+        (True, {}, False, True),
+        (True, {"include_handoff": True}, True, True),
+        (False, {"include_handoff": True}, False, True),
+        *[
+            (True, {"include_handoff": value}, False, False)
+            for value in (
+                False,
+                "true",
+                1,
+                0,
+                None,
+                [],
+                {},
+                [True],
+                -1,
+                1.5,
+                float("nan"),
+                float("inf"),
+                "\ud800",
+            )
+        ],
+    ],
+)
+def test_reroute_endpoint_handoff_opt_in(
+    monkeypatch, tmp_path, post_reroute, enabled, opt_in, writes, includes_seed
+):
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", str(int(enabled)))
+    secret = "synthetic" * 4
+    payload = {
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "Continue\napi_key=" + secret}],
+        "history_tokens": 80_000,
+        "cache_state": "expired",
+        **opt_in,
+    }
+
+    response, result = post_reroute(payload)
+    assert response.status == 200
+    assert result["action"] == "reroute"
+    paths = list((tmp_path / "paks" / "handoffs").glob("*.pak.json"))
+    assert bool(paths) is writes
+    assert bool(result["handoff_pak_path"]) is writes
+    assert bool(result["seed_prompt"]) is includes_seed
+    assert secret not in json.dumps(result)
+    if writes:
+        saved = json.loads(paths[0].read_bytes())
+        assert Pak.from_dict(saved["pak"]).summary == result["seed_prompt"]
+        assert secret not in json.dumps(saved)
+    assert response.getheader("Access-Control-Allow-Origin") is None
+
+
+@pytest.mark.parametrize("field", ["model", "messages"])
+def test_reroute_endpoint_refuses_invalid_utf8_text(post_reroute, field):
+    payload = {"model": "claude-sonnet-4-6", "messages": [], "history_tokens": 80_000}
+    payload[field] = "\ud800" if field == "model" else [{"role": "user", "content": "\ud800"}]
+    response, result = post_reroute(payload)
+    assert response.status == 400
+    assert result["error"]["message"].endswith("valid UTF-8 text")
+    assert field in result["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("body", "headers"),
+    [
+        (b"[]", {"Content-Length": "bad"}),
+        (b"[" * 100_000 + b"]" * 100_000, {}),
+    ],
+    ids=["bad-length", "deep-json"],
+)
+def test_reroute_endpoint_returns_json_for_parse_errors(post_reroute, body, headers):
+    response, result = post_reroute(body, headers)
+    assert response.status == 400
+    assert result["error"]["type"] == "invalid_request_error"
+    assert response.getheader("Access-Control-Allow-Origin") is None
 
 
 @pytest.mark.timeout(60)
@@ -566,6 +833,8 @@ def test_proxy_reroute_endpoint_and_enforce_advise_modes(
         assert resp.status == HTTP_REROUTE
         assert err_json["error"]["type"] == ERR_REROUTE_RECOMMENDED
         assert resp.getheader("X-TokenPak-Reroute-Mode") == "enforce"
+        assert "Switch gears to Kubernetes ingress" in err_json["error"]["seed_prompt"]
+        assert err_json["error"]["handoff_pak_path"] is None
         assert len(received_bodies) == 1  # NOT forwarded upstream!
         conn.close()
 

@@ -17,8 +17,8 @@ Core economics:
 Modes (mirrors TIP Spend Guard):
   - ``off``: disabled.
   - ``advise`` (default): evaluates every request with zero upstream calls,
-    emits ``X-TokenPak-Reroute*`` headers, and writes a ready-to-use TIP Handoff
-    Pak whenever cold-starting wins — never blocks.
+    emits ``X-TokenPak-Reroute*`` headers, and can save a TIP Handoff Pak when
+    configured to do so — never blocks.
   - ``enforce``: pauses before upstream send with HTTP 402
     (``error.type = "tokenpak_reroute_recommended"``) carrying the exact cost
     comparison, break-even turns, and ready-to-paste TIP Handoff Pak; callers
@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Literal, Mapping, Optional, Union
 
 from tokenpak import _json_output, _paths
+from tokenpak.security import DLPScanner, redact_pii
 
 RerouteMode = Literal["off", "advise", "enforce"]
 RerouteAction = Literal["continue", "warn_reroute", "reroute"]
@@ -166,7 +167,7 @@ class RerouteConfig:
     min_handoff_tokens: int = 400
     max_handoff_tokens: int = 2_500
     pivot_handoff_tokens: int = 250
-    write_handoff_pak: bool = True
+    write_handoff_pak: bool = False
     handoff_dir: str = ""
 
     def resolved_handoff_dir(self) -> Path:
@@ -272,8 +273,8 @@ def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> Rerou
             "TOKENPAK_REROUTE_PIVOT_HANDOFF_TOKENS", "pivot_handoff_tokens", 250, lo=0
         ),
         write_handoff_pak=_parse_bool(
-            os.environ.get("TOKENPAK_REROUTE_WRITE_HANDOFF", raw.get("write_handoff_pak", True)),
-            True,
+            os.environ.get("TOKENPAK_REROUTE_WRITE_HANDOFF", raw.get("write_handoff_pak")),
+            False,
         ),
         handoff_dir=str(
             os.environ.get("TOKENPAK_REROUTE_HANDOFF_DIR", raw.get("handoff_dir", "")) or ""
@@ -462,6 +463,18 @@ def _extract_terms_and_files(text: str) -> tuple[set[str], set[str], set[str]]:
     return words, files, idents
 
 
+def _redact_handoff_text(text: str) -> str:
+    return redact_pii(DLPScanner("redact").redact(text))
+
+
+def _reported_drift_files(text: str, candidates: set[str]) -> tuple[str, ...]:
+    if not candidates:
+        return ()
+    # A file name can itself be part of a credential in the source text.
+    safe_files = {m.group(0).lower() for m in _FILE_PATH_RE.finditer(_redact_handoff_text(text))}
+    return tuple(sorted(candidates & safe_files)[:8])
+
+
 def compute_topic_drift(
     messages: list[Any],
     *,
@@ -499,7 +512,9 @@ def compute_topic_drift(
     hist_all = hist_words | hist_idents | hist_files
 
     # Short follow-ups ("yes", "run pytest", "looks good") stay on-topic unless explicit pivot cue or brand-new files.
-    new_files = tuple(sorted(cur_files - hist_files))
+    new_files = cur_files - hist_files
+    reported_new_files = _reported_drift_files(cur_text, new_files)
+    reported_history_files = _reported_drift_files(hist_text, hist_files)
     if len(cur_all) <= 8 and not explicit_cue and not (new_files and hist_files):
         return TopicDriftResult(
             score=0.0,
@@ -508,8 +523,8 @@ def compute_topic_drift(
             explicit_pivot_cue=False,
             shared_terms=len(cur_all & hist_all),
             current_terms=len(cur_all),
-            new_files=new_files[:8],
-            history_files=tuple(sorted(hist_files)[:8]),
+            new_files=reported_new_files,
+            history_files=reported_history_files,
         )
 
     if not cur_all or not hist_all:
@@ -559,8 +574,8 @@ def compute_topic_drift(
         explicit_pivot_cue=explicit_cue,
         shared_terms=shared_words,
         current_terms=len(cur_all),
-        new_files=new_files[:8],
-        history_files=tuple(sorted(hist_files)[:8]),
+        new_files=reported_new_files,
+        history_files=reported_history_files,
     )
 
 
@@ -765,7 +780,12 @@ def build_reroute_handoff_pak(
     files_seen: set[str] = set()
 
     for idx, msg in enumerate(msgs):
-        txt = _message_text(msg).strip()
+        txt = _message_text(msg)
+        try:
+            txt.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("messages must contain valid UTF-8 text") from exc
+        txt = _redact_handoff_text(txt).strip()
         if not txt:
             continue
         for m in _FILE_PATH_RE.finditer(txt):
@@ -782,13 +802,18 @@ def build_reroute_handoff_pak(
     clean_task = re.sub(r"^\s*\[TIP:[^\]]*\]\s*", "", last_user, flags=re.IGNORECASE).strip()
 
     seed_lines: list[str] = []
+    drift_metadata = topic_drift.to_dict()
+    drift_metadata["new_files"] = [_redact_handoff_text(name) for name in topic_drift.new_files]
+    drift_metadata["history_files"] = [
+        _redact_handoff_text(name) for name in topic_drift.history_files
+    ]
     if topic_drift.label == "topic_pivot":
         seed_lines.append("# Fresh Session Seed (TIP Handoff — Topic Pivot)")
         seed_lines.append(
             f"Prior session history ({tokens_shed:,} stale tokens) was dropped on topic pivot."
         )
-        if topic_drift.new_files:
-            seed_lines.append("Active files: " + ", ".join(topic_drift.new_files[:8]))
+        if drift_metadata["new_files"]:
+            seed_lines.append("Active files: " + ", ".join(drift_metadata["new_files"][:8]))
         if clean_task:
             seed_lines.append(f"\nTask:\n{clean_task[:1200]}")
     else:
@@ -836,7 +861,7 @@ def build_reroute_handoff_pak(
     pak_dict["reroute_metadata"] = {
         "source_session_id": session_id,
         "model": model,
-        "topic_drift": topic_drift.to_dict(),
+        "topic_drift": drift_metadata,
         "referenced_files": sorted(files_seen)[:20],
         "next_task": clean_task[:1200],
         "tokens_shed": tokens_shed,
@@ -853,11 +878,25 @@ def persist_handoff_pak(
         return None
     try:
         out_dir = cfg.resolved_handoff_dir()
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         safe_sid = re.sub(r"[^a-zA-Z0-9_.-]+", "_", session_id or "default")[:48]
         out_path = out_dir / f"reroute_{safe_sid}.pak.json"
         payload = {"pak": pak_dict, "seed_prompt": seed_prompt}
-        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        contents = json.dumps(payload, indent=2)
+        if os.name == "posix":
+            out_dir.chmod(0o700)
+
+            def secure_open(path: str, flags: int) -> int:
+                # Tighten an existing file on the opened descriptor before
+                # truncating it or writing any new handoff data.
+                return os.open(path, flags & ~os.O_TRUNC, 0o600)
+
+            with open(out_path, "w", encoding="utf-8", opener=secure_open) as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.truncate(0)
+                handle.write(contents)
+        else:
+            out_path.write_text(contents, encoding="utf-8")
         return str(out_path)
     except Exception:
         return None
