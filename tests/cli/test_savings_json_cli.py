@@ -26,6 +26,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from tokenpak import __version__
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -382,7 +384,7 @@ def test_monitor_query_conversion_failures_fall_back(dispatch_savings, monitor_q
     _assert_fallback(*dispatch_savings(None, "--json", reader=reader))
 
 
-def _run_savings(home: Path, *argv: str) -> subprocess.CompletedProcess:
+def _run_savings(home: Path, *argv: str, encoding: str = "utf-8") -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["HOME"] = str(home)
     env["TOKENPAK_HOME"] = str(home / ".tpk")
@@ -397,6 +399,7 @@ def _run_savings(home: Path, *argv: str) -> subprocess.CompletedProcess:
     env.pop("TOKENPAK_DB", None)
     env.pop("TOKENPAK_MONITOR_DB", None)
     env["TOKENPAK_PORT"] = "8899"  # nothing listens here
+    env["PYTHONIOENCODING"] = f"{encoding}:strict"
     fake_deps = home / "fake-deps"
     if fake_deps.exists():
         existing_pythonpath = env.get("PYTHONPATH")
@@ -408,7 +411,7 @@ def _run_savings(home: Path, *argv: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "tokenpak.cli", "savings", *argv],
         capture_output=True,
-        text=True,
+        encoding=encoding,
         cwd=str(REPO_ROOT),
         env=env,
         timeout=90,
@@ -598,13 +601,15 @@ def test_human_empty_state_output_unchanged(tmp_path):
     assert not _is_json(result.stdout), "human-readable output must not be a JSON document"
 
 
-def test_human_output_with_data_unchanged(tmp_path):
+@pytest.mark.parametrize("encoding, divider", [("cp1252", "-"), ("utf-8", "─")])
+def test_human_output_with_data_unchanged(tmp_path, encoding, divider):
     home = _fresh_home(tmp_path)
     _seed_monitor_db(home)
 
-    result = _run_savings(home)
+    result = _run_savings(home, encoding=encoding)
 
     assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[:2] == [f"TOKENPAK v{__version__}  |  Savings", divider * 40]
     assert "Actual Cost" in result.stdout
     assert "Est. Savings" in result.stdout
 

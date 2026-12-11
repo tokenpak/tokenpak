@@ -1,10 +1,12 @@
+import io
+import sys
+import types
+
 import pytest
 
 pytest.importorskip(
     "tokenpak._formatting.formatter", reason="module not available in current build"
 )
-import types
-
 from tokenpak import cli
 from tokenpak._formatting import symbols as FS
 from tokenpak._formatting.formatter import OutputFormatter
@@ -21,14 +23,26 @@ def test_symbols_are_semantic_set():
     assert FS.SUCCESS == "✓"
 
 
-def test_formatter_header_and_divider():
+@pytest.mark.parametrize(
+    "encoding, divider", [(None, "─"), ("utf-8", "─"), ("cp1252", "-"), ("ascii", "-")]
+)
+def test_formatter_header_and_divider(monkeypatch, encoding, divider):
     import tokenpak
 
-    f = OutputFormatter("Status")
-    out = f.header()
-    # Banner must reflect the live package version, not a hardcoded string.
-    assert f"TOKENPAK v{tokenpak.__version__}  |  Status" in out
-    assert "─" * 40 in out
+    stream = (
+        io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict")
+        if encoding
+        else io.StringIO()
+    )
+    with stream, monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", stream)
+        print(OutputFormatter("Status").header())
+        if encoding:
+            stream.flush()
+            output = stream.buffer.getvalue().decode(encoding)
+        else:
+            output = stream.getvalue()
+    assert output.splitlines() == [f"TOKENPAK v{tokenpak.__version__}  |  Status", divider * 40]
 
 
 def test_kv_alignment_contains_colon_rows():
