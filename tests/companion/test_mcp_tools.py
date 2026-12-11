@@ -23,12 +23,15 @@ from tokenpak.companion.config import CompanionConfig
 from tokenpak.companion.mcp.tools import (
     TOOLS,
     CompanionState,
+    _handle_cache_audit,
     _handle_check_budget,
+    _handle_check_reroute,
     _handle_estimate_tokens,
     _handle_journal_read,
     _handle_journal_write,
     _handle_load_capsule,
     _handle_prune_context,
+    _handle_resolve_ctx,
     _handle_session_info,
     active_tools,
 )
@@ -75,6 +78,13 @@ def fake_proxy(monkeypatch):
             return 200, {"session_id": session_id, "entries": entries}
         if path == "/tpk/v1/session/info":
             return 200, {"version": "test-proxy", "mode": "fixture"}
+        if path == "/v1/cache-audit":
+            return 200, {
+                "window_hours": params.get("hours", 24),
+                "total_requests": 12,
+                "hit_rate": 0.75,
+                "invalidation_causes": [],
+            }
         raise AssertionError(f"unexpected proxy GET: {path} {params}")
 
     def fake_post(
@@ -118,6 +128,17 @@ def fake_proxy(monkeypatch):
             }
             journal_entries.setdefault(session_id, []).append(entry)
             return 200, {"status": "ok", "session_id": session_id}
+        if path == "/v1/messages/reroute":
+            return 200, {
+                "action": "reroute",
+                "recommendation": "cold_start",
+                "cache_state": "expired",
+                "continue_horizon_usd": 0.42,
+                "cold_start_horizon_usd": 0.09,
+                "savings_usd": 0.33,
+                "savings_pct": 78.6,
+                "session_id": body.get("session_id", ""),
+            }
         raise AssertionError(f"unexpected proxy POST: {path} {body} {params}")
 
     monkeypatch.setattr("tokenpak.companion.mcp.tools._proxy_get", fake_get)
@@ -150,6 +171,9 @@ def test_tools_registry_has_expected_entries():
         "estimate_tokens",
         "session_economics",
         "check_budget",
+        "check_reroute",
+        "cache_audit",
+        "resolve_ctx",
         "load_pak",
         "load_capsule",
         "prune_context",
@@ -596,3 +620,96 @@ def test_session_info_call_count_increments(tmp_path):
     state.call_count = 7
     result = json.loads(_handle_session_info(state, {}))
     assert result["call_count"] == 7
+
+
+# ---------------------------------------------------------------------------
+# TIP Control-Plane MCP tools (check_reroute, cache_audit, resolve_ctx,
+# and load_pak reroute Handoff Pak resume)
+# ---------------------------------------------------------------------------
+
+
+def test_check_reroute_calls_proxy_and_returns_decision(tmp_path):
+    state = _make_state(tmp_path, session_id="sess-drift")
+    result = json.loads(
+        _handle_check_reroute(
+            state,
+            {"prompt": "Now help me debug a completely unrelated Kubernetes ingress issue"},
+        )
+    )
+    assert result["action"] == "reroute"
+    assert result["savings_usd"] == pytest.approx(0.33)
+    assert result["session_id"] == "sess-drift"
+
+
+def test_cache_audit_calls_proxy_endpoint(tmp_path):
+    state = _make_state(tmp_path)
+    result = json.loads(_handle_cache_audit(state, {"hours": 48}))
+    assert result["window_hours"] == 48
+    assert result["hit_rate"] == pytest.approx(0.75)
+
+
+def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path):
+    from tokenpak.ica.ctx import ContextStore
+
+    db_path = tmp_path / "ctx_store.db"
+    store = ContextStore(db_path)
+    entry = store.put(
+        b"exact-tier-1-payload",
+        writer="planner",
+        recipients=["worker-a"],
+        kind="plan",
+        summary="Refactor plan",
+    )
+
+    state = _make_state(tmp_path, session_id="worker-a")
+    res = json.loads(
+        _handle_resolve_ctx(
+            state,
+            {"sha256": f"ctx://{entry.sha256}", "store_path": str(db_path)},
+        )
+    )
+    assert res["sha256"] == entry.sha256
+    assert res["encoding"] == "utf-8"
+    assert res["content"] == "exact-tier-1-payload"
+
+    # Unauthorized recipient receives uniform not_resolvable refusal
+    denied = json.loads(
+        _handle_resolve_ctx(
+            _make_state(tmp_path, session_id="worker-b"),
+            {"sha256": entry.sha256, "store_path": str(db_path)},
+        )
+    )
+    assert denied["error"] == "not_resolvable"
+
+
+def test_load_pak_lists_and_resumes_saved_reroute_handoff_pak(tmp_path, monkeypatch):
+    handoff_dir = tmp_path / "handoffs"
+    handoff_dir.mkdir()
+    pak_file = handoff_dir / "reroute_20261211_sess_pivot.pak.json"
+    pak_file.write_text(
+        json.dumps(
+            {
+                "pak": {
+                    "pak_id": "pak_reroute_001",
+                    "pak_type": "handoff",
+                    "title": "Handoff from sess-pivot",
+                    "source": {"created_at": "2026-12-11T00:00:00Z"},
+                    "reroute_metadata": {"source_session_id": "sess-pivot"},
+                },
+                "seed_prompt": "## Resumed TIP Handoff Pak\nContinue auth migration.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TOKENPAK_REROUTE_HANDOFF_DIR", str(handoff_dir))
+
+    state = _make_state(tmp_path)
+    listed = json.loads(_handle_load_capsule(state, {}))
+    assert "handoff_paks" in listed
+    assert listed["handoff_paks"][0]["source_session_id"] == "sess-pivot"
+
+    resumed = _handle_load_capsule(state, {"session_id": "sess-pivot"})
+    assert "Resumed TIP Handoff Pak" in resumed
+
+    latest = _handle_load_capsule(state, {"session_id": "latest"})
+    assert "Resumed TIP Handoff Pak" in latest

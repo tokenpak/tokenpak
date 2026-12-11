@@ -1,11 +1,15 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-11T06:16:56Z",
+  "generated_at": "2026-12-11T14:57:08Z",
   "package_version": "1.32.0",
   "symbols": [
     {
       "module": "tokenpak",
       "name": "Action"
+    },
+    {
+      "module": "tokenpak",
+      "name": "AsyncTokenPakClient"
     },
     {
       "module": "tokenpak",
@@ -85,6 +89,26 @@
     },
     {
       "module": "tokenpak",
+      "name": "Pak"
+    },
+    {
+      "module": "tokenpak",
+      "name": "PakSubtype"
+    },
+    {
+      "module": "tokenpak",
+      "name": "RerouteDecision"
+    },
+    {
+      "module": "tokenpak",
+      "name": "SessionRerouteError"
+    },
+    {
+      "module": "tokenpak",
+      "name": "SpendGuardBlockedError"
+    },
+    {
+      "module": "tokenpak",
       "name": "TelemetryCollector"
     },
     {
@@ -93,11 +117,19 @@
     },
     {
       "module": "tokenpak",
+      "name": "TokenPakClient"
+    },
+    {
+      "module": "tokenpak",
       "name": "connectors"
     },
     {
       "module": "tokenpak",
       "name": "count_tokens"
+    },
+    {
+      "module": "tokenpak",
+      "name": "evaluate_reroute"
     },
     {
       "module": "tokenpak",
@@ -117,7 +149,19 @@
     },
     {
       "module": "tokenpak",
+      "name": "tip_directive"
+    },
+    {
+      "module": "tokenpak",
       "name": "watchdog"
+    },
+    {
+      "module": "tokenpak",
+      "name": "wrap_anthropic"
+    },
+    {
+      "module": "tokenpak",
+      "name": "wrap_openai"
     },
     {
       "module": "tokenpak.agent.cli.commands.metrics",
@@ -13133,6 +13177,14 @@
     },
     {
       "module": "tokenpak.sdk",
+      "name": "AsyncTokenPakClient"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "DEFAULT_PROXY_URL"
+    },
+    {
+      "module": "tokenpak.sdk",
       "name": "LangChainAdapter"
     },
     {
@@ -13145,6 +13197,18 @@
     },
     {
       "module": "tokenpak.sdk",
+      "name": "RerouteHeaderSummary"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "SessionRerouteError"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "SpendGuardBlockedError"
+    },
+    {
+      "module": "tokenpak.sdk",
       "name": "TokenPakAdapter"
     },
     {
@@ -13154,6 +13218,10 @@
     {
       "module": "tokenpak.sdk",
       "name": "TokenPakAuthError"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "TokenPakClient"
     },
     {
       "module": "tokenpak.sdk",
@@ -13178,6 +13246,10 @@
     {
       "module": "tokenpak.sdk",
       "name": "claude_cli"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "client"
     },
     {
       "module": "tokenpak.sdk",
@@ -13217,7 +13289,35 @@
     },
     {
       "module": "tokenpak.sdk",
+      "name": "parse_control_plane_error"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "parse_reroute_headers"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "prepend_tip_directive"
+    },
+    {
+      "module": "tokenpak.sdk",
       "name": "registry"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "tip_directive"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "wrap_anthropic"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "wrap_openai"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "wrappers"
     },
     {
       "module": "tokenpak.sdk.anthropic",
@@ -13358,6 +13458,46 @@
     {
       "module": "tokenpak.sdk.claude_cli",
       "name": "ClaudeCLIAdapter"
+    },
+    {
+      "module": "tokenpak.sdk.client",
+      "name": "AsyncTokenPakClient"
+    },
+    {
+      "module": "tokenpak.sdk.client",
+      "name": "DEFAULT_PROXY_URL"
+    },
+    {
+      "module": "tokenpak.sdk.client",
+      "name": "RerouteHeaderSummary"
+    },
+    {
+      "module": "tokenpak.sdk.client",
+      "name": "SessionRerouteError"
+    },
+    {
+      "module": "tokenpak.sdk.client",
+      "name": "SpendGuardBlockedError"
+    },
+    {
+      "module": "tokenpak.sdk.client",
+      "name": "TokenPakClient"
+    },
+    {
+      "module": "tokenpak.sdk.client",
+      "name": "parse_control_plane_error"
+    },
+    {
+      "module": "tokenpak.sdk.client",
+      "name": "parse_reroute_headers"
+    },
+    {
+      "module": "tokenpak.sdk.client",
+      "name": "prepend_tip_directive"
+    },
+    {
+      "module": "tokenpak.sdk.client",
+      "name": "tip_directive"
     },
     {
       "module": "tokenpak.sdk.crewai",
@@ -14098,6 +14238,14 @@
     {
       "module": "tokenpak.sdk.registry",
       "name": "setup_platform"
+    },
+    {
+      "module": "tokenpak.sdk.wrappers",
+      "name": "wrap_anthropic"
+    },
+    {
+      "module": "tokenpak.sdk.wrappers",
+      "name": "wrap_openai"
     },
     {
       "module": "tokenpak.security",
@@ -18169,6 +18317,14 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "CONTROL_PLANE_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "CacheInvalidationReason"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "CacheMissReason"
     },
     {
@@ -18210,6 +18366,18 @@
     {
       "module": "tokenpak.tip",
       "name": "CoverageState"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "ERR_SESSION_REROUTE_RECOMMENDED"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "ERR_SPEND_GUARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "ERR_SPEND_GUARD_HARD_BLOCKED"
     },
     {
       "module": "tokenpak.tip",
@@ -18301,7 +18469,15 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "REROUTE_HEADER_NAMES"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "Recommendation"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "RerouteHeaderContract"
     },
     {
       "module": "tokenpak.tip",
@@ -18313,7 +18489,19 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "SessionReroutePayload"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "SpendGuardBlockPayload"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "StageTrace"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TIP_CACHE_AUDIT_V1"
     },
     {
       "module": "tokenpak.tip",
@@ -18365,6 +18553,14 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "TIP_CONTROL_PLANE_VERSION"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TIP_DIRECTIVE_KEYS"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "TIP_FIDELITY_POLICY_V1"
     },
     {
@@ -18398,6 +18594,14 @@
     {
       "module": "tokenpak.tip",
       "name": "TIP_ROUTE_CLASS_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TIP_SESSION_REROUTE_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TIP_SPEND_GUARD_V1"
     },
     {
       "module": "tokenpak.tip",
@@ -18445,7 +18649,15 @@
     },
     {
       "module": "tokenpak.tip.capabilities",
+      "name": "CONTROL_PLANE_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
       "name": "MULTIPAK_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TIP_CACHE_AUDIT_V1"
     },
     {
       "module": "tokenpak.tip.capabilities",
@@ -18530,6 +18742,14 @@
     {
       "module": "tokenpak.tip.capabilities",
       "name": "TIP_ROUTE_CLASS_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TIP_SESSION_REROUTE_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TIP_SPEND_GUARD_V1"
     },
     {
       "module": "tokenpak.tip.capabilities",
@@ -18590,6 +18810,46 @@
     {
       "module": "tokenpak.tip.context_package",
       "name": "parse_context_level"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "CacheInvalidationReason"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "ERR_SESSION_REROUTE_RECOMMENDED"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "ERR_SPEND_GUARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "ERR_SPEND_GUARD_HARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "REROUTE_HEADER_NAMES"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "RerouteHeaderContract"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "SessionReroutePayload"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "SpendGuardBlockPayload"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "TIP_CONTROL_PLANE_VERSION"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "TIP_DIRECTIVE_KEYS"
     },
     {
       "module": "tokenpak.tip.fidelity_contract",

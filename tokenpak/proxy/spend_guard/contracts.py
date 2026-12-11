@@ -99,6 +99,7 @@ class TIPDirective:
     max_tokens: Optional[int] = None
     estimate_only: bool = False
     cancel: bool = False
+    reroute_skip: bool = False
     reason: Optional[str] = None
     unknown_keys: list[str] = field(default_factory=list)  # for warning audit
 

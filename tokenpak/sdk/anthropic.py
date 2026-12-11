@@ -23,6 +23,7 @@ Anthropic reports exact usage in every non-streaming response:
 Error handling
 --------------
 - 401/403 → TokenPakAuthError
+- 402 → SpendGuardBlockedError / SessionRerouteError (subclasses of TokenPakAdapterError)
 - timeout → TokenPakTimeoutError
 - provider error block in response → TokenPakAdapterError
 """
@@ -48,6 +49,12 @@ from tokenpak.sdk.base import (
     TokenPakConfigError,
     TokenPakTimeoutError,
 )
+from tokenpak.sdk.client import (
+    parse_control_plane_error as _parse_control_plane_error,
+)
+from tokenpak.sdk.client import (
+    parse_reroute_headers as _parse_reroute_headers,
+)
 
 _log = logging.getLogger("tokenpak.sdk.anthropic")
 
@@ -69,7 +76,7 @@ class AnthropicAdapter(TokenPakAdapter):
     Usage
     -----
     >>> adapter = AnthropicAdapter(
-    ...     base_url="http://127.0.0.1:8767",
+    ...     base_url="http://127.0.0.1:8766",
     ...     api_key="sk-ant-...",
     ... )
     >>> response = adapter.call({
@@ -147,6 +154,7 @@ class AnthropicAdapter(TokenPakAdapter):
             "Content-Type": "application/json",
             "x-api-key": self.api_key,
             "anthropic-version": self.ANTHROPIC_VERSION,
+            **self._tip_request_headers(),
         }
 
         self.logger.debug("send POST %s model=%s", url, prepared_request.get("model"))
@@ -171,6 +179,15 @@ class AnthropicAdapter(TokenPakAdapter):
         elapsed_ms = (time.monotonic() - t0) * 1000
         self.logger.info("send complete status=%d elapsed_ms=%.1f", resp.status_code, elapsed_ms)
 
+        resp_headers = getattr(resp, "headers", None) or {}
+        if hasattr(resp_headers, "items"):
+            self.last_reroute = _parse_reroute_headers(resp_headers)
+            req_id = resp_headers.get("X-TokenPak-Request-ID") or resp_headers.get(
+                "x-tokenpak-request-id"
+            )
+            if req_id:
+                self.last_request_id = str(req_id)
+
         if resp.status_code in (401, 403):
             raise TokenPakAuthError(
                 f"AnthropicAdapter.send: authentication failed (HTTP {resp.status_code}).",
@@ -182,6 +199,10 @@ class AnthropicAdapter(TokenPakAdapter):
                 err_body = resp.json()
             except Exception:
                 err_body = resp.text
+            if resp.status_code == 402:
+                typed = _parse_control_plane_error(402, err_body)
+                if typed is not None:
+                    raise typed
             raise TokenPakAdapterError(
                 f"AnthropicAdapter.send: proxy returned HTTP {resp.status_code}.",
                 status_code=resp.status_code,
