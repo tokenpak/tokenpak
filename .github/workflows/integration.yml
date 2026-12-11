@@ -192,6 +192,7 @@ jobs:
             --cov-fail-under=56
 
       - name: Upload combined coverage
+        id: upload-combined-coverage
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: coverage-combined.xml
@@ -200,9 +201,13 @@ jobs:
           use_oidc: true
 
       - name: Preserve failed combined coverage report
-        if: ${{ failure() && !cancelled() && steps.combined-coverage.outcome == 'failure' && hashFiles('coverage-combined.xml') != '' }}
+        if: >-
+          ${{ failure() && !cancelled() && (steps.combined-coverage.outcome == 'failure'
+          || steps.upload-combined-coverage.outcome == 'failure')
+          && hashFiles('coverage-combined.xml') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage-combined
           path: coverage-combined.xml
           if-no-files-found: ignore
+          retention-days: 30
