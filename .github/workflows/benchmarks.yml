@@ -24,6 +24,7 @@ concurrency:
 # only checks out the repo.
 permissions:
   contents: read
+  actions: read
   pull-requests: write
 
 jobs:
@@ -69,6 +70,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -76,21 +80,18 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
+        id: setup
         run: |
           pip install -e ".[dev]"
           pip install pytest-benchmark
 
       # ── Download baseline from previous run (main branch only) ────────
       - name: Download baseline benchmarks
-        uses: dawidd6/action-download-artifact@a92c7ae74cf1df8810783758581e485ac3aaa309 # v28
         if: github.event_name == 'pull_request'
-        with:
-          name: benchmark-baseline
-          branch: ${{ github.base_ref }}
-          workflow: benchmarks.yml
-          if_no_artifact_found: warn
-          path: baseline/
-        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python scripts/compare_compile_benchmarks.py fetch --base "$BASE_SHA" --output comparison-history
 
       # ── Run benchmark suite ───────────────────────────────────────────
       # The compile and comparison steps record the exit status of their
@@ -112,6 +113,7 @@ jobs:
 
       # ── Enforce thresholds (hard gate) ───────────────────────────────
       - name: Check latency thresholds
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           python scripts/check_benchmark_thresholds.py benchmark.json
           echo "✅ All compile-time thresholds passed"
@@ -125,50 +127,20 @@ jobs:
       # ── Regression detection (compare to baseline) ───────────────────
       - name: Regression detection vs baseline
         id: comparison
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          if [ -f "baseline/benchmark.json" ]; then
-            echo "Comparing against baseline..."
-            status=0
-            output=$(pytest tests/benchmarks/ \
-              --benchmark-json=benchmark.json \
-              --benchmark-compare=baseline/benchmark.json \
-              --benchmark-compare-fail=mean:5% \
-              --no-header -q 2>&1) || status=$?
-            printf '%s\n' "$output" | tail -20
-            if [ "$status" -eq 0 ] && grep -q -F -e "Can't compare. No benchmark files in" <<< "$output"; then
-              # pytest-benchmark warns when it cannot load the baseline, and
-              # exits 0 when no benchmark ran to compare with it.
-              echo "::group::Full output of the comparison run"
-              printf '%s\n' "$output"
-              echo "::endgroup::"
-              echo "::error::pytest-benchmark could not load baseline/benchmark.json and compared nothing, although its run exited 0; see its warning above"
-              status=1
-            elif [ "$status" -ne 0 ]; then
-              # pytest exits 1 for a regression and for a failed test, and
-              # pytest-benchmark names a regression in its output.
-              echo "::group::Full output of the comparison run"
-              printf '%s\n' "$output"
-              echo "::endgroup::"
-              if grep -q -e 'Performance has regressed:' <<< "$output"; then
-                echo "::error::Regression detected vs baseline (>5% mean latency increase)"
-              fi
-              echo "::error::The baseline comparison run (pytest tests/benchmarks/ --benchmark-compare=baseline/benchmark.json) failed with exit $status; see its output above"
-            fi
-            echo "status=$status" >> "$GITHUB_OUTPUT"
-          else
-            echo "No baseline found — skipping regression comparison"
-          fi
+          status=0
+          python scripts/compare_compile_benchmarks.py run --base "$BASE_SHA" --head "$HEAD_SHA" --output comparison || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
 
       # ── Post benchmark results as PR comment ─────────────────────────
       - name: Format PR comment
         if: github.event_name == 'pull_request'
         run: |
-          COMPARE_FLAG=()
-          if [ -f "baseline/benchmark.json" ]; then
-            COMPARE_FLAG=(--compare baseline/benchmark.json)
-          fi
-          python scripts/benchmark_comment.py benchmark.json "${COMPARE_FLAG[@]}" > pr_comment.md
+          python scripts/benchmark_comment.py benchmark.json > pr_comment.md
           cat pr_comment.md
 
       - name: Post comment on PR
@@ -189,14 +161,17 @@ jobs:
             benchmark_output.txt
             artifacts/benchmark-summary.json
             docs/BENCHMARKS.md
+            comparison/
+            comparison-history/
 
       # Save as new baseline when merging to main
       - name: Save baseline (main branch only)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+        if: ${{ success() && steps.comparison.outputs.status == '0' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') }}
         with:
           name: benchmark-baseline
-          path: benchmark.json
+          path: comparison/reference.json
+          if-no-files-found: error
           overwrite: true
 
       - name: Fail on a failed benchmark run
