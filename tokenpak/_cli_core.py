@@ -6665,6 +6665,14 @@ def cmd_config_migrate(args: CommandArgs) -> None:
     recognised sections (logging, validation, plugins) into config.yaml
     under the canonical keys, then renames config.json to config.json.bak.
     """
+
+    def _say(text: str = "") -> None:
+        # Text the stream cannot encode (a lone surrogate, or a symbol on a
+        # legacy code page) is escaped so output never stops a migration
+        # between writing config.yaml and renaming config.json.
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(text.encode(encoding, "backslashreplace").decode(encoding))
+
     import json as _json
 
     try:
@@ -6689,25 +6697,28 @@ def cmd_config_migrate(args: CommandArgs) -> None:
     )
     dry_run = getattr(args, "dry_run", False)
 
-    print("TokenPak Config Migration")
-    print(f"  Source : {json_path}")
-    print(f"  Target : {config_path}")
-    print()
+    _say("TokenPak Config Migration")
+    _say(f"  Source : {json_path}")
+    _say(f"  Target : {config_path}")
+    _say()
 
     if not json_path.exists():
-        print(f"✗ Legacy config not found: {json_path}")
-        print("  Nothing to migrate.")
+        _say(f"✗ Legacy config not found: {json_path}")
+        _say("  Nothing to migrate.")
         return
 
     # Load legacy JSON
     try:
-        legacy = _json.loads(json_path.read_text())
+        legacy = _json.loads(json_path.read_text(encoding="utf-8"))
     except Exception as e:
-        print(f"✗ Could not read {json_path}: {e}")
+        _say(f"✗ Could not read {json_path}: {e}")
         return
 
     if not legacy:
-        print("✓ Legacy config.json is empty — nothing to migrate.")
+        _say("✓ Legacy config.json is empty — nothing to migrate.")
+        return
+    if not isinstance(legacy, dict):
+        _say(f"✗ Could not read {json_path}: config.json must be a JSON object")
         return
 
     # Build migration mapping: legacy JSON key → config.yaml dot-path
@@ -6717,23 +6728,69 @@ def cmd_config_migrate(args: CommandArgs) -> None:
         "plugins": "plugins.enabled",
     }
 
-    # Load existing config.yaml before writing either file.
+    # Load existing config.yaml before writing either file. An empty,
+    # whitespace-only, comment-only, null or BOM-only document is an empty
+    # mapping; any other non-mapping document is refused without a write.
     if config_path.exists():
         try:
             yaml_cfg, _, _ = _read_config_yaml(
-                config_path, preserve_keys=True, reject_key_collisions=True, allow_empty=False
+                config_path, preserve_keys=True, reject_key_collisions=True
             )
         except Exception as exc:
-            print(f"✗ Could not read {config_path}: {exc}")
+            _say(f"✗ Could not read {config_path}: {exc}")
             return
     else:
         yaml_cfg = {}
+
+    # Legacy logging is merged as dict.update merges it (an object or a list
+    # of key-value pairs). Each config.yaml section merged into must be a
+    # mapping. Any other value is refused before either file is written.
+    if "logging" in legacy:
+        try:
+            legacy_logging = dict(legacy["logging"])
+        except (TypeError, ValueError):
+            _say(f"✗ Could not read {json_path}: 'logging' must be a JSON object")
+            return
+    targets = [
+        key
+        for key, wanted in (
+            ("logging", "logging" in legacy),
+            ("validation", "request_validation" in legacy),
+            ("plugins", "plugins" in legacy and isinstance(legacy["plugins"], list)),
+        )
+        if wanted and key in yaml_cfg and not isinstance(yaml_cfg[key], dict)
+    ]
+    if targets:
+        _say(f"✗ Could not read {config_path}: '{targets[0]}' must be a mapping")
+        return
+
+    # A migrated value must be text that config.yaml can hold as UTF-8.
+    pending: list[tuple[str, object]] = [
+        (key, legacy[key])
+        for key in ("logging", "request_validation", "plugins")
+        if key in legacy and (key != "plugins" or isinstance(legacy[key], list))
+    ]
+    while pending:
+        field, value = pending.pop()
+        items: list[tuple[object, object]] = []
+        if isinstance(value, dict):
+            items = list(value.items())
+        elif isinstance(value, list):
+            items = list(enumerate(value))
+        for name, item in items:
+            pending += [(f"{field}.{name}", name), (f"{field}.{name}", item)]
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                _say(f"✗ Could not read {json_path}: '{field}' holds text UTF-8 cannot encode")
+                return
 
     changes = []
 
     # Merge logging section
     if "logging" in legacy:
-        yaml_cfg.setdefault("logging", {}).update(legacy["logging"])
+        yaml_cfg.setdefault("logging", {}).update(legacy_logging)
         changes.append(f"  logging: {legacy['logging']}")
 
     # Merge request_validation → validation.mode
@@ -6747,41 +6804,56 @@ def cmd_config_migrate(args: CommandArgs) -> None:
         changes.append(f"  plugins.enabled: {legacy['plugins']}")
 
     if not changes:
-        print("✓ No migratable sections found in config.json (logging/validation/plugins).")
-        print("  config.json may contain agent-specific settings — those remain in place.")
+        _say("✓ No migratable sections found in config.json (logging/validation/plugins).")
+        _say("  config.json may contain agent-specific settings — those remain in place.")
         return
 
-    print("Changes to apply to config.yaml:")
+    # Refuse before writing anything: an earlier backup is kept, and the new
+    # text is built before config.yaml is opened, so a value the writer
+    # cannot represent (such as very deep nesting) cannot empty the file.
+    bak_path = json_path.with_suffix(".json.bak")
+    if os.path.lexists(bak_path):
+        _say(f"✗ {bak_path} already exists from an earlier migration.")
+        _say("  Move it away and run the migration again; nothing was changed.")
+        return
+    text = None
+    if _has_yaml:
+        try:
+            text = _yaml.safe_dump(
+                yaml_cfg, default_flow_style=False, allow_unicode=True, sort_keys=False
+            )
+        except Exception as exc:
+            _say(f"✗ Could not write {config_path}: {type(exc).__name__}: {exc}")
+            return
+
+    _say("Changes to apply to config.yaml:")
     for c in changes:
-        print(c)
-    print()
+        _say(c)
+    _say()
 
     if dry_run:
-        print("(dry-run) — no changes written")
+        _say("(dry-run) — no changes written")
         return
 
     # Write updated config.yaml
-    if _has_yaml:
+    if text is not None:
         config_path.parent.mkdir(parents=True, exist_ok=True)
         with open(config_path, "w", encoding="utf-8") as f:
-            _yaml.safe_dump(
-                yaml_cfg, f, default_flow_style=False, allow_unicode=True, sort_keys=False
-            )
-        print("✓ config.yaml updated")
+            f.write(text)
+        _say("✓ config.yaml updated")
     else:
-        print("✗ PyYAML not installed — cannot write config.yaml (pip install pyyaml)")
+        _say("✗ PyYAML not installed — cannot write config.yaml (pip install pyyaml)")
         return
 
     # Rename legacy config.json → config.json.bak
-    bak_path = json_path.with_suffix(".json.bak")
     try:
         json_path.rename(bak_path)
-        print(f"✓ {json_path.name} → {bak_path.name} (backup kept)")
+        _say(f"✓ {json_path.name} → {bak_path.name} (backup kept)")
     except Exception as e:
-        print(f"⚠  Could not rename config.json: {e}")
+        _say(f"⚠  Could not rename config.json: {e}")
 
-    print()
-    print("✓ Migration complete. Run 'tokenpak config show' to verify.")
+    _say()
+    _say("✓ Migration complete. Run 'tokenpak config show' to verify.")
 
 
 # ── Parser builders for new commands ─────────────────────────────────────────
