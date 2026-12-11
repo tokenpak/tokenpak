@@ -1320,6 +1320,89 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             payload["window_24h"] = _get_cache_stats_by_window(hours=24, db_path=db_path)
             self._send_json(payload)
             return
+        if path == "/v1/cache-audit" or path.startswith("/v1/cache-audit?"):
+            from urllib.parse import parse_qs as _pqs_ca
+            from urllib.parse import urlparse as _up_ca
+
+            from tokenpak.proxy.cache_audit import run_cache_audit as _run_ca
+            from tokenpak.proxy.config import MONITOR_DB as _CA_DB
+
+            qs = _pqs_ca(_up_ca(path).query)
+            hours_raw = qs.get("hours", ["24"])[0]
+            try:
+                hours_v = (
+                    None
+                    if str(hours_raw).lower() in ("all", "none", "0")
+                    else max(1, int(hours_raw))
+                )
+            except (ValueError, TypeError):
+                hours_v = 24
+            model_q = str(qs.get("model", [""])[0] or "").strip()
+            sess_q = str(qs.get("session_id", [""])[0] or "").strip()
+            db_target = str(ps.monitor.db_path) if ps.monitor is not None else str(_CA_DB)
+            try:
+                audit_report = _run_ca(
+                    db_target,
+                    hours=hours_v,
+                    model=model_q,
+                    session_id=sess_q,
+                )
+                self._send_json(audit_report)
+            except Exception as exc:
+                self._send_json({"error": str(exc)})
+            return
+        if path == "/v1/paks/handoffs" or path.startswith("/v1/paks/handoffs?"):
+            from urllib.parse import parse_qs as _pqs_hf
+            from urllib.parse import urlparse as _up_hf
+
+            from tokenpak.proxy.reroute import load_reroute_config as _rr_cfg_load
+
+            qs = _pqs_hf(_up_hf(path).query)
+            try:
+                limit_v = max(1, min(100, int(qs.get("limit", ["20"])[0])))
+            except (ValueError, TypeError):
+                limit_v = 20
+            sess_filter = str(qs.get("session_id", [""])[0] or "").strip()
+            hdir = _rr_cfg_load().resolved_handoff_dir()
+            items: list[dict[str, Any]] = []
+            if hdir.is_dir():
+                files = sorted(
+                    hdir.glob("reroute_*.pak.json"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for fp in files:
+                    try:
+                        raw_obj = json.loads(fp.read_text(encoding="utf-8"))
+                        pak_obj = raw_obj.get("pak") if isinstance(raw_obj, dict) else None
+                        if not isinstance(pak_obj, dict):
+                            continue
+                        meta = pak_obj.get("reroute_metadata") or {}
+                        src_sid = str(meta.get("source_session_id") or "")
+                        if sess_filter and sess_filter not in (
+                            src_sid,
+                            fp.stem,
+                            str(pak_obj.get("pak_id") or ""),
+                        ):
+                            continue
+                        items.append(
+                            {
+                                "path": str(fp),
+                                "pak_id": pak_obj.get("pak_id"),
+                                "pak_type": pak_obj.get("pak_type"),
+                                "title": pak_obj.get("title"),
+                                "source_session_id": src_sid,
+                                "created_at": (pak_obj.get("source") or {}).get("created_at"),
+                                "seed_prompt": raw_obj.get("seed_prompt", ""),
+                                "pak": pak_obj,
+                            }
+                        )
+                        if len(items) >= limit_v:
+                            break
+                    except Exception:
+                        continue
+            self._send_json({"handoffs": items, "count": len(items), "handoff_dir": str(hdir)})
+            return
         if path == "/savings" or path.startswith("/savings?"):
             from datetime import date as _date
 

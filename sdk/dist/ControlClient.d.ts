@@ -1,0 +1,189 @@
+/**
+ * TokenPak TIP Control-Plane TypeScript Client.
+ *
+ * Targets the live local TokenPak proxy (default: http://127.0.0.1:8766):
+ *   - POST /v1/messages/forecast           (calibrated spend & latency bands)
+ *   - POST /v1/messages/reroute            (continue-vs-cold-start + TIP Handoff Pak)
+ *   - POST /v1/messages/session-economics  (deterministic session runway)
+ *   - POST /v1/messages/count_tokens       (local token count)
+ *   - GET  /v1/cache-audit                 (prompt-cache hit rate & invalidation forensics)
+ *   - GET  /v1/paks/handoffs               (saved TIP-1.x Handoff Paks)
+ *   - GET  /health, /status, /stats, /savings
+ *
+ * Also exports typed HTTP 402 control-plane errors (SpendGuardBlockedError,
+ * SessionRerouteError), X-TokenPak-Reroute* header parsing, and [TIP: ...]
+ * directive formatting helpers.
+ */
+import { HealthStatus, TokenPakError } from './types';
+export declare const DEFAULT_PROXY_URL = "http://127.0.0.1:8766";
+export interface ControlClientConfig {
+    /** Base URL of the local TokenPak proxy (default: http://127.0.0.1:8766). */
+    baseUrl?: string;
+    /** Request timeout in milliseconds (default: 10000). */
+    timeout?: number;
+    /** Optional Bearer token for proxy authentication. */
+    authToken?: string;
+    /** Optional default X-TokenPak-Session header value. */
+    sessionId?: string;
+    /** Optional default X-TokenPak-Agent header value. */
+    agentId?: string;
+    /** Additional HTTP headers to include on every request. */
+    headers?: Record<string, string>;
+}
+export interface ChatMessage {
+    role: string;
+    content: unknown;
+}
+export interface ForecastRequest {
+    model: string;
+    messages: ChatMessage[];
+    system?: unknown;
+    tools?: unknown[];
+    maxTokens?: number;
+    sessionId?: string;
+    extra?: Record<string, unknown>;
+}
+export interface RerouteRequest {
+    model: string;
+    messages: ChatMessage[];
+    system?: unknown;
+    tools?: unknown[];
+    sessionId?: string;
+    horizonTurns?: number;
+    emitHandoffPak?: boolean;
+    cacheWarmth?: 'warm' | 'expired' | 'cold';
+    extra?: Record<string, unknown>;
+}
+export interface SessionEconomicsRequest {
+    sessionId?: string;
+}
+export interface CacheAuditOptions {
+    hours?: number | null;
+    model?: string;
+    sessionId?: string;
+}
+export interface HandoffListOptions {
+    limit?: number;
+    sessionId?: string;
+}
+export interface RerouteHeaderSummary {
+    action: string;
+    savingsUsd: number | null;
+    savingsPct: number | null;
+    cacheState: string | null;
+    topicDrift: string | null;
+    handoffPakPath: string | null;
+}
+export interface TipDirectiveOptions {
+    allow?: 'once' | '15m' | 'session';
+    bypass?: boolean;
+    maxCostUsd?: number;
+    maxTokens?: number;
+    estimate?: boolean;
+    cancel?: boolean;
+    reroute?: 'skip' | 'on';
+    reason?: string;
+}
+export interface SpendGuardErrorDetails {
+    errorType: string;
+    reason: string;
+    thresholdHit?: string | null;
+    projectedInputTokens?: number | null;
+    projectedOutputTokens?: number | null;
+    projectedCostUsd?: number | null;
+    pendingId?: string | null;
+    approvalPrompt?: string | null;
+    retryable: boolean;
+    raw?: unknown;
+}
+export declare class SpendGuardBlockedError extends TokenPakError {
+    readonly errorType: string;
+    readonly reason: string;
+    readonly thresholdHit: string | null;
+    readonly projectedInputTokens: number | null;
+    readonly projectedOutputTokens: number | null;
+    readonly projectedCostUsd: number | null;
+    readonly pendingId: string | null;
+    readonly approvalPrompt: string | null;
+    readonly retryable: boolean;
+    constructor(message: string, details: SpendGuardErrorDetails);
+    get isHardStop(): boolean;
+}
+export interface SessionRerouteErrorDetails {
+    action: string;
+    cacheState: string;
+    continueHorizonUsd: number;
+    coldStartHorizonUsd: number;
+    savingsUsd: number;
+    savingsPct: number;
+    breakEvenTurns?: number | null;
+    tokensShed: number;
+    topicDrift?: Record<string, unknown>;
+    reasons: string[];
+    handoffPakPath?: string | null;
+    seedPrompt?: string | null;
+    bypassDirective: string;
+    raw?: unknown;
+}
+export declare class SessionRerouteError extends TokenPakError {
+    readonly errorType = "tokenpak_reroute_recommended";
+    readonly action: string;
+    readonly cacheState: string;
+    readonly continueHorizonUsd: number;
+    readonly coldStartHorizonUsd: number;
+    readonly savingsUsd: number;
+    readonly savingsPct: number;
+    readonly breakEvenTurns: number | null;
+    readonly tokensShed: number;
+    readonly topicDrift: Record<string, unknown>;
+    readonly reasons: string[];
+    readonly handoffPakPath: string | null;
+    readonly seedPrompt: string | null;
+    readonly bypassDirective: string;
+    readonly retryable = true;
+    constructor(message: string, details: SessionRerouteErrorDetails);
+}
+/**
+ * Translate a TokenPak HTTP 402 JSON body into a typed SpendGuardBlockedError
+ * or SessionRerouteError, or return null if the payload is not a TIP 402 error.
+ */
+export declare function parseControlPlaneError(statusCode: number | undefined, body: unknown): SpendGuardBlockedError | SessionRerouteError | null;
+/**
+ * Parse ``X-TokenPak-Reroute*`` headers from a proxy response.
+ */
+export declare function parseRerouteHeaders(headers: Record<string, string | string[] | undefined>): RerouteHeaderSummary | null;
+/**
+ * Format a canonical ``[TIP: ...]`` inline directive prefix.
+ */
+export declare function tipDirective(options: TipDirectiveOptions): string;
+/**
+ * Prepend a canonical ``[TIP: ...]`` directive to a user prompt string.
+ */
+export declare function prependTipDirective(text: string, options: TipDirectiveOptions): string;
+export declare class TokenPakControlClient {
+    private readonly http;
+    private readonly timeoutMs;
+    readonly baseUrl: string;
+    readonly sessionId?: string;
+    readonly agentId?: string;
+    constructor(config?: ControlClientConfig);
+    private wrapError;
+    private get;
+    private post;
+    health(deep?: boolean): Promise<HealthStatus>;
+    status(): Promise<Record<string, unknown>>;
+    stats(): Promise<Record<string, unknown>>;
+    savings(): Promise<Record<string, unknown>>;
+    forecast(req: ForecastRequest): Promise<Record<string, unknown>>;
+    reroute(req: RerouteRequest): Promise<Record<string, unknown>>;
+    sessionEconomics(req?: SessionEconomicsRequest): Promise<Record<string, unknown>>;
+    countTokens(req: {
+        model: string;
+        messages: ChatMessage[];
+        system?: unknown;
+        tools?: unknown[];
+    }): Promise<Record<string, unknown>>;
+    cacheAudit(options?: CacheAuditOptions): Promise<Record<string, unknown>>;
+    handoffs(options?: HandoffListOptions): Promise<Record<string, unknown>>;
+}
+//# sourceMappingURL=ControlClient.d.ts.map
