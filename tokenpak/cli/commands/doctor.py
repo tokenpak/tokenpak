@@ -1033,8 +1033,8 @@ def run_doctor(
             names = ", ".join(shadowed[:5]) + (
                 f" and {len(shadowed) - 5} more" if len(shadowed) > 5 else ""
             )
-            legacy_config = legacy / config_name
-            canonical_config = canonical / config_name
+            legacy_config = legacy / "config.yaml"
+            canonical_config = canonical / "config.yaml"
             effective = yaml_path
             if effective == legacy_config:
                 label = "Active legacy settings"
