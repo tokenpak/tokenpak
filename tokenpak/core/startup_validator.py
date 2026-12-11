@@ -34,7 +34,7 @@ def validate_on_startup(config_path: Optional[str] = None, warn_only: bool = Tru
     Returns:
         True if valid, False if errors (but True if warn_only=True and errors exist)
     """
-    from tokenpak.cli.cli_validate_config import format_errors, validate_config_file
+    from tokenpak.core.config_validation import format_errors, validate_config_file
 
     if config_path is None:
         config_path = str(config_read_path())

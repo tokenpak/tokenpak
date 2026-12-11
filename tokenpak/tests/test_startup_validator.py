@@ -24,7 +24,7 @@ from tokenpak.core.startup_validator import setup_validation_logging, validate_o
 class TestValidateOnStartupValid:
     """Tests for valid configurations."""
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
+    @patch("tokenpak.core.config_validation.validate_config_file")
     def test_valid_config_passes(self, mock_validate):
         """Valid config returns True and logs info."""
         mock_validate.return_value = (True, [])
@@ -34,7 +34,7 @@ class TestValidateOnStartupValid:
         assert result is True
         mock_validate.assert_called_once()
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
+    @patch("tokenpak.core.config_validation.validate_config_file")
     @patch("tokenpak.core.startup_validator.logger")
     def test_valid_config_logs_info(self, mock_logger, mock_validate):
         """Valid config logs info message."""
@@ -45,7 +45,7 @@ class TestValidateOnStartupValid:
         # Should call logger.info() exactly once
         assert mock_logger.info.called
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
+    @patch("tokenpak.core.config_validation.validate_config_file")
     def test_valid_config_with_custom_path(self, mock_validate):
         """Custom config path is passed to validator."""
         mock_validate.return_value = (True, [])
@@ -59,8 +59,8 @@ class TestValidateOnStartupValid:
 class TestValidateOnStartupInvalidWarnOnly:
     """Tests for invalid configs with warn_only=True (default)."""
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.cli.cli_validate_config.format_errors")
+    @patch("tokenpak.core.config_validation.validate_config_file")
+    @patch("tokenpak.core.config_validation.format_errors")
     def test_invalid_config_returns_true_warn_only(self, mock_format, mock_validate):
         """Invalid config with warn_only=True returns True (doesn't block)."""
         mock_validate.return_value = (False, [{"field": "api_keys", "message": "Missing"}])
@@ -70,8 +70,8 @@ class TestValidateOnStartupInvalidWarnOnly:
 
         assert result is True
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.cli.cli_validate_config.format_errors")
+    @patch("tokenpak.core.config_validation.validate_config_file")
+    @patch("tokenpak.core.config_validation.format_errors")
     @patch("tokenpak.core.startup_validator.logger")
     def test_invalid_config_logs_warning_warn_only(self, mock_logger, mock_format, mock_validate):
         """Invalid config with warn_only=True logs warning."""
@@ -85,8 +85,8 @@ class TestValidateOnStartupInvalidWarnOnly:
         call_args = str(mock_logger.warning.call_args)
         assert "validation" in call_args.lower()
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.cli.cli_validate_config.format_errors")
+    @patch("tokenpak.core.config_validation.validate_config_file")
+    @patch("tokenpak.core.config_validation.format_errors")
     def test_multiple_errors_warn_only(self, mock_format, mock_validate):
         """Multiple validation errors handled in warn mode."""
         errors = [
@@ -105,8 +105,8 @@ class TestValidateOnStartupInvalidWarnOnly:
 class TestValidateOnStartupInvalidStrict:
     """Tests for invalid configs with warn_only=False (strict mode)."""
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.cli.cli_validate_config.format_errors")
+    @patch("tokenpak.core.config_validation.validate_config_file")
+    @patch("tokenpak.core.config_validation.format_errors")
     def test_invalid_config_raises_strict(self, mock_format, mock_validate):
         """Invalid config with warn_only=False raises ValueError."""
         mock_validate.return_value = (False, [{"field": "api_keys", "message": "Missing"}])
@@ -115,8 +115,8 @@ class TestValidateOnStartupInvalidStrict:
         with pytest.raises(ValueError, match="Invalid config"):
             validate_on_startup(warn_only=False)
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.cli.cli_validate_config.format_errors")
+    @patch("tokenpak.core.config_validation.validate_config_file")
+    @patch("tokenpak.core.config_validation.format_errors")
     @patch("tokenpak.core.startup_validator.logger")
     def test_invalid_config_logs_error_strict(self, mock_logger, mock_format, mock_validate):
         """Invalid config with warn_only=False logs error."""
@@ -129,8 +129,8 @@ class TestValidateOnStartupInvalidStrict:
         # Should log error
         mock_logger.error.assert_called()
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.cli.cli_validate_config.format_errors")
+    @patch("tokenpak.core.config_validation.validate_config_file")
+    @patch("tokenpak.core.config_validation.format_errors")
     def test_strict_mode_includes_error_count(self, mock_format, mock_validate):
         """ValueError message includes count of errors."""
         errors = [
@@ -147,7 +147,7 @@ class TestValidateOnStartupInvalidStrict:
 class TestValidateOnStartupExceptions:
     """Tests for exception handling during validation."""
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
+    @patch("tokenpak.core.config_validation.validate_config_file")
     @patch("tokenpak.core.startup_validator.logger")
     def test_validation_exception_warn_only(self, mock_logger, mock_validate):
         """Exception during validation is caught in warn mode."""
@@ -159,7 +159,7 @@ class TestValidateOnStartupExceptions:
         assert result is True
         mock_logger.warning.assert_called()
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
+    @patch("tokenpak.core.config_validation.validate_config_file")
     @patch("tokenpak.core.startup_validator.logger")
     def test_validation_exception_strict(self, mock_logger, mock_validate):
         """Exception during validation is raised in strict mode."""
@@ -171,7 +171,7 @@ class TestValidateOnStartupExceptions:
         # Should log error
         mock_logger.error.assert_called()
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
+    @patch("tokenpak.core.config_validation.validate_config_file")
     def test_ioerror_on_config_file(self, mock_validate):
         """IOError from config file access is handled."""
         mock_validate.side_effect = IOError("Permission denied")
@@ -214,7 +214,7 @@ class TestSetupValidationLogging:
 class TestConfigPathExpansion:
     """Tests for config path handling."""
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
+    @patch("tokenpak.core.config_validation.validate_config_file")
     def test_tilde_expansion_in_path(self, mock_validate):
         """Tilde (~) in path is expanded."""
         mock_validate.return_value = (True, [])
@@ -224,7 +224,7 @@ class TestConfigPathExpansion:
         # Should have been called once (path expansion happens internally)
         mock_validate.assert_called_once()
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
+    @patch("tokenpak.core.config_validation.validate_config_file")
     def test_absolute_path_preserved(self, mock_validate):
         """Absolute paths are preserved."""
         mock_validate.return_value = (True, [])
@@ -233,7 +233,7 @@ class TestConfigPathExpansion:
 
         mock_validate.assert_called_once()
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
+    @patch("tokenpak.core.config_validation.validate_config_file")
     def test_relative_path_accepted(self, mock_validate):
         """Relative paths are accepted."""
         mock_validate.return_value = (True, [])
@@ -246,7 +246,7 @@ class TestConfigPathExpansion:
 class TestReturnValues:
     """Tests for return value semantics."""
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
+    @patch("tokenpak.core.config_validation.validate_config_file")
     def test_valid_returns_true(self, mock_validate):
         """Valid config always returns True."""
         mock_validate.return_value = (True, [])
@@ -254,8 +254,8 @@ class TestReturnValues:
         assert validate_on_startup(warn_only=True) is True
         assert validate_on_startup(warn_only=False) is True
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.cli.cli_validate_config.format_errors")
+    @patch("tokenpak.core.config_validation.validate_config_file")
+    @patch("tokenpak.core.config_validation.format_errors")
     def test_invalid_warn_only_returns_true(self, mock_format, mock_validate):
         """Invalid config with warn_only=True returns True."""
         mock_validate.return_value = (False, [{"field": "x"}])
@@ -263,8 +263,8 @@ class TestReturnValues:
 
         assert validate_on_startup(warn_only=True) is True
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.cli.cli_validate_config.format_errors")
+    @patch("tokenpak.core.config_validation.validate_config_file")
+    @patch("tokenpak.core.config_validation.format_errors")
     def test_invalid_strict_raises_not_returns(self, mock_format, mock_validate):
         """Invalid config with warn_only=False raises, doesn't return False."""
         mock_validate.return_value = (False, [{"field": "x"}])
@@ -279,8 +279,8 @@ class TestReturnValues:
 class TestEdgeCases:
     """Tests for edge cases and boundary conditions."""
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.cli.cli_validate_config.format_errors")
+    @patch("tokenpak.core.config_validation.validate_config_file")
+    @patch("tokenpak.core.config_validation.format_errors")
     def test_empty_error_list(self, mock_format, mock_validate):
         """Empty error list is treated as valid."""
         mock_validate.return_value = (False, [])  # Invalid flag but no errors
@@ -290,8 +290,8 @@ class TestEdgeCases:
         result = validate_on_startup(warn_only=True)
         assert result is True
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
-    @patch("tokenpak.cli.cli_validate_config.format_errors")
+    @patch("tokenpak.core.config_validation.validate_config_file")
+    @patch("tokenpak.core.config_validation.format_errors")
     def test_very_long_error_message(self, mock_format, mock_validate):
         """Long error messages are handled."""
         long_error = "x" * 10000
@@ -301,7 +301,7 @@ class TestEdgeCases:
         result = validate_on_startup(warn_only=True)
         assert result is True
 
-    @patch("tokenpak.cli.cli_validate_config.validate_config_file")
+    @patch("tokenpak.core.config_validation.validate_config_file")
     def test_none_config_path_defaults(self, mock_validate):
         """None config_path uses default."""
         mock_validate.return_value = (True, [])
@@ -351,3 +351,23 @@ def test_startup_validates_effective_yaml_and_preserves_explicit_path(
     caplog.clear()
     assert validate_on_startup(str(legacy), warn_only=False)
     assert str(legacy) in caplog.text
+
+
+def test_startup_and_cli_compatibility_report_the_same_validation_errors(tmp_path, caplog):
+    from tokenpak.cli.cli_validate_config import format_errors, validate_config_file
+
+    path = tmp_path / "config.yaml"
+    path.write_text("{}", encoding="utf-8")
+    valid, errors = validate_config_file(str(path))
+
+    assert not valid
+    assert [error["path"] for error in errors] == [
+        "server",
+        "providers",
+        "server.port",
+        "providers",
+    ]
+    assert validate_on_startup(str(path), warn_only=True)
+    assert format_errors(errors, str(path)).rstrip() in caplog.text
+    with pytest.raises(ValueError, match=r"^Invalid config: 4 error\(s\)$"):
+        validate_on_startup(str(path), warn_only=False)

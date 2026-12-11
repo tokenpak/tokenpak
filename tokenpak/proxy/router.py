@@ -11,6 +11,17 @@ from dataclasses import dataclass
 from typing import Collection, Dict, Mapping, Optional, cast
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
+from tokenpak.core.config_validation import (
+    _endpoint_identity,
+    _normalize_endpoint_host,
+)
+from tokenpak.core.config_validation import (
+    _endpoint_parts as _endpoint_parts,
+)
+from tokenpak.core.config_validation import (
+    _normalize_configured_endpoint as _normalize_configured_endpoint,
+)
+
 # Provider base URLs
 PROVIDER_URLS = {
     "anthropic": "https://api.anthropic.com",
@@ -29,100 +40,6 @@ INTERCEPT_HOSTS = {
     "chatgpt.com",
     "generativelanguage.googleapis.com",
 }
-
-_DEFAULT_ENDPOINT_PORTS = {"http": 80, "https": 443}
-_SENSITIVE_ENDPOINT_QUERY_KEYS = frozenset(
-    {
-        "access_token",
-        "api_key",
-        "apikey",
-        "authorization",
-        "key",
-        "token",
-    }
-)
-
-
-def _normalize_endpoint_host(hostname: str) -> str:
-    """Normalize a DNS/IP host for endpoint identity comparisons."""
-    normalized = hostname.lower().rstrip(".")
-    if not normalized:
-        return ""
-    try:
-        return normalized.encode("idna").decode("ascii")
-    except UnicodeError:
-        return ""
-
-
-def _endpoint_parts(value: str) -> tuple[str, str, int] | None:
-    """Return ``(scheme, host, effective_port)`` for a safe HTTP endpoint.
-
-    Userinfo and fragments are intentionally excluded from endpoint identity:
-    accepting either would make credentials/log-only material part of routing.
-    """
-    candidate = str(value).strip()
-    if not candidate or any(character.isspace() for character in candidate):
-        return None
-    try:
-        parsed = urlsplit(candidate)
-        scheme = parsed.scheme.lower()
-        hostname = _normalize_endpoint_host(parsed.hostname or "")
-        if (
-            scheme not in _DEFAULT_ENDPOINT_PORTS
-            or not hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or "#" in candidate
-        ):
-            return None
-        port = parsed.port or _DEFAULT_ENDPOINT_PORTS[scheme]
-    except (TypeError, ValueError):
-        return None
-    return scheme, hostname, port
-
-
-def _endpoint_identity(value: str) -> str:
-    """Return normalized ``scheme://host:effective-port`` or ``""``."""
-    parts = _endpoint_parts(value)
-    if parts is None:
-        return ""
-    scheme, hostname, port = parts
-    rendered_host = f"[{hostname}]" if ":" in hostname else hostname
-    return f"{scheme}://{rendered_host}:{port}"
-
-
-def _normalize_configured_endpoint(value: str) -> tuple[str, str]:
-    """Validate and canonicalize a configured custom-provider endpoint.
-
-    The returned pair is ``(canonical_url, endpoint_identity)``. Query
-    parameters are allowed for fixed gateway routing, but credential-shaped
-    parameters are rejected because custom credentials belong in
-    ``api_key_env`` and headers, not URLs that can enter logs.
-    """
-    candidate = str(value).strip()
-    parts = _endpoint_parts(candidate)
-    if parts is None:
-        raise ValueError(
-            "endpoint must be an absolute http(s) URL without userinfo, fragments, or whitespace"
-        )
-    parsed = urlsplit(candidate)
-    scheme, hostname, effective_port = parts
-    for key, _value in parse_qsl(parsed.query, keep_blank_values=True):
-        normalized_key = key.lower().replace("-", "_")
-        if normalized_key in _SENSITIVE_ENDPOINT_QUERY_KEYS:
-            raise ValueError(
-                f"endpoint query parameter {key!r} looks like a credential; use api_key_env"
-            )
-
-    rendered_host = f"[{hostname}]" if ":" in hostname else hostname
-    explicit_port = parsed.port
-    netloc = rendered_host
-    if explicit_port is not None and explicit_port != _DEFAULT_ENDPOINT_PORTS[scheme]:
-        netloc = f"{rendered_host}:{explicit_port}"
-    path = parsed.path.rstrip("/")
-    canonical = urlunsplit((scheme, netloc, path, parsed.query, ""))
-    identity = f"{scheme}://{rendered_host}:{effective_port}"
-    return canonical, identity
 
 
 def _host_header_parts(value: str) -> tuple[str, int | None] | None:
