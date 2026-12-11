@@ -93,10 +93,17 @@ def _cors_allow_origin(handler: Any) -> Optional[str]:
     return origin if origin in allowed else None
 
 
+_STRICT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False)
+
+
+def _encode_json(payload: dict[str, Any]) -> bytes:
+    # Calling the encoder directly uses the same stack depth as json.dumps
+    # used inside _send_json, including the frame occupied by this helper.
+    return _STRICT_JSON_ENCODER.encode(payload).encode("utf-8")
+
+
 def _send_json(handler: Any, status: int, payload: dict[str, Any]) -> None:
-    # allow_nan=False → strict JSON; NaN/Infinity raise ValueError. Callers
-    # must sanitize unbounded floats before passing to this helper.
-    body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    body = _encode_json(payload)
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
@@ -524,24 +531,24 @@ def _require_utf8(value: str, field: str) -> None:
         raise ValueError(f"{field} must be valid UTF-8 text") from exc
 
 
-def _require_journal_metadata(metadata: dict[str, Any]) -> None:
-    """Raise ValueError unless the journal GET response can render ``metadata``.
+def _require_journal_metadata(metadata: Any) -> str | None:
+    """Return the reason a journal GET response cannot render the metadata.
 
     Renders metadata inside the same envelope as ``_handle_journal_get``. This
     call is as deep in the stack as ``_send_json``, so a nesting depth that the
     GET response cannot encode also fails here.
     """
     try:
-        json.dumps(
-            {"entries": [{"metadata": metadata}]},
-            ensure_ascii=False,
-            allow_nan=False,
-            default=str,
-        ).encode("utf-8")
-    except RecursionError as exc:
-        raise ValueError("metadata is nested too deeply to return") from exc
-    except (TypeError, ValueError) as exc:
-        raise ValueError("metadata must be valid UTF-8 JSON without NaN or Infinity") from exc
+        _encode_json({"entries": [{"metadata": metadata}]})
+    except RecursionError:
+        return "too_deep"
+    except UnicodeEncodeError:
+        return "invalid_text"
+    except ValueError:
+        return "not_finite"
+    if not isinstance(metadata, dict):
+        return "not_object"
+    return None
 
 
 def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
@@ -681,22 +688,24 @@ def _handle_journal_get(handler: Any, session_id: str, qs: dict[str, list[str]])
     except Exception as exc:
         _send_error(handler, 500, "journal_unavailable", str(exc))
         return
-    _send_json(
-        handler,
-        200,
-        {
-            "session_id": session_id,
-            "entries": [
-                {
-                    "timestamp": getattr(e, "timestamp", 0),
-                    "type": getattr(e, "entry_type", ""),
-                    "content": getattr(e, "content", ""),
-                    "metadata": getattr(e, "metadata", {}),
-                }
-                for e in entries
-            ],
-        },
-    )
+    out = []
+    for entry in entries:
+        unavailable = dict(getattr(entry, "_unavailable", None) or {})
+        metadata = getattr(entry, "metadata", {})
+        reason = _require_journal_metadata(metadata)
+        if reason is not None:
+            unavailable["metadata"] = reason
+            metadata = {}
+        item = {
+            "timestamp": getattr(entry, "timestamp", 0),
+            "type": getattr(entry, "entry_type", ""),
+            "content": getattr(entry, "content", ""),
+            "metadata": metadata,
+        }
+        if unavailable:
+            item["unavailable"] = unavailable
+        out.append(item)
+    _send_json(handler, 200, {"session_id": session_id, "entries": out})
 
 
 def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) -> None:
@@ -712,10 +721,14 @@ def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) ->
     if not isinstance(metadata, dict):
         _send_error(handler, 400, "invalid_metadata", "metadata must be an object")
         return
-    try:
-        _require_journal_metadata(metadata)
-    except ValueError as exc:
-        _send_error(handler, 400, "invalid_metadata", str(exc))
+    reason = _require_journal_metadata(metadata)
+    if reason is not None:
+        detail = (
+            "metadata is nested too deeply to return"
+            if reason == "too_deep"
+            else "metadata must be valid UTF-8 JSON without NaN or Infinity"
+        )
+        _send_error(handler, 400, "invalid_metadata", detail)
         return
     try:
         _require_utf8(session_id, "session_id")
