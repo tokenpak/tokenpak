@@ -162,11 +162,12 @@ def test_setup_writes_reroute_mode_and_daily_budget(tmp_path: Path, monkeypatch)
 
 def test_dashboard_exposes_tip_control_plane_panels():
     html = (DASHBOARD_DIR / "index.html").read_text(encoding="utf-8")
-    assert 'id="tip-control-plane"' in html
-    assert 'id="spend-guard-card"' in html
-    assert 'id="cache-forensics-card"' in html
-    assert 'id="reroute-handoffs-card"' in html
-    assert "/v1/cache-audit?hours=24" in html
-    assert "/v1/paks/handoffs?limit=8" in html
-    assert "/v1/messages/session-economics" in html
-    assert "copyHandoffSeed" in html
+    assert 'id="kpi-strip"' in html
+    assert 'id="cache-forensics-panel"' in html
+    assert 'id="reroute-panel"' in html
+    assert 'id="flight-recorder-panel"' in html
+    assert "/v1/cache-audit" in html
+    assert "/v1/reroute/scan" in html
+    assert "/v1/paks/handoffs" in html
+    assert "/v1/spend-guard/summary" in html
+    assert "__copySeed" in html

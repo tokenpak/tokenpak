@@ -54,6 +54,21 @@ def _norm_ts(raw: Any) -> str:
     return str(raw or "").replace("T", " ")[:19]
 
 
+def _ts_in_window(raw: Any, cutoff_local: str, cutoff_utc: str) -> bool:
+    """Return True if raw timestamp is on or after the window cutoff.
+
+    ``Monitor`` stamps ``requests.timestamp`` with naive local ISO strings
+    (``YYYY-MM-DDTHH:MM:SS...``), whereas SQLite ``datetime('now')`` and
+    ``Z``/offset ISO strings are UTC.
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return True
+    norm = s.replace("T", " ")[:19]
+    is_local_iso = "T" in s and not (s.endswith("Z") or "+" in s[10:])
+    return norm >= (cutoff_local if is_local_iso else cutoff_utc)
+
+
 _INVALIDATION_QUERIES: tuple[tuple[str, str], ...] = (
     ("cache_invalidations", "SELECT * FROM cache_invalidations"),
     ("cache_invalidator_events", "SELECT * FROM cache_invalidator_events"),
@@ -94,10 +109,14 @@ def run_cache_audit(
         )
         return empty
 
-    cutoff_str: str | None = None
+    cutoff_local: str | None = None
+    cutoff_utc: str | None = None
+    cutoff_sql: str | None = None
     if hours is not None and hours > 0:
-        cutoff_dt = datetime.now(timezone.utc) - timedelta(hours=int(hours))
-        cutoff_str = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S")
+        delta = timedelta(hours=int(hours))
+        cutoff_local = (datetime.now() - delta).strftime("%Y-%m-%d %H:%M:%S")
+        cutoff_utc = (datetime.now(timezone.utc) - delta).strftime("%Y-%m-%d %H:%M:%S")
+        cutoff_sql = min(cutoff_local, cutoff_utc)
 
     conn = sqlite3.connect(str(path), timeout=5.0)
     conn.row_factory = sqlite3.Row
@@ -110,7 +129,14 @@ def run_cache_audit(
         if "requests" not in tables:
             return empty
 
-        raw_rows = conn.execute("SELECT * FROM requests").fetchall()
+        req_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
+        if cutoff_sql is not None and "timestamp" in req_cols:
+            raw_rows = conn.execute(
+                "SELECT * FROM requests WHERE REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= ?",
+                (cutoff_sql,),
+            ).fetchall()
+        else:
+            raw_rows = conn.execute("SELECT * FROM requests").fetchall()
 
         per_model: dict[str, dict[str, Any]] = {}
         tot_reqs = 0
@@ -127,9 +153,8 @@ def run_cache_audit(
                 sc = row["status_code"]
                 if sc is None or not (200 <= int(sc) <= 299):
                     continue
-            if cutoff_str is not None and "timestamp" in keys:
-                ts_norm = _norm_ts(row["timestamp"])
-                if ts_norm < cutoff_str:
+            if cutoff_local is not None and cutoff_utc is not None and "timestamp" in keys:
+                if not _ts_in_window(row["timestamp"], cutoff_local, cutoff_utc):
                     continue
             if model and "model" in keys and str(row["model"] or "") != model:
                 continue
@@ -241,8 +266,8 @@ def run_cache_audit(
                 ik = set(inv_row.keys())
                 if "event_type" not in ik:
                     continue
-                if cutoff_str is not None and "timestamp" in ik:
-                    if _norm_ts(inv_row["timestamp"]) < cutoff_str:
+                if cutoff_local is not None and cutoff_utc is not None and "timestamp" in ik:
+                    if not _ts_in_window(inv_row["timestamp"], cutoff_local, cutoff_utc):
                         continue
                 if (
                     session_id
