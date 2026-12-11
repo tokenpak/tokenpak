@@ -6134,7 +6134,7 @@ def main() -> None:
         "--config",
         default=None,
         metavar="PATH",
-        help="Path to config YAML (env: TOKENPAK_CONFIG, default: <TOKENPAK_HOME>/config.yaml, i.e. ~/.tokenpak/config.yaml)",
+        help="Path to config YAML (env: TOKENPAK_CONFIG, default: runtime config discovery)",
     )
     parser.add_argument(
         "--log-level",
@@ -6160,12 +6160,6 @@ def main() -> None:
         os.environ["TOKENPAK_PROFILE"] = args.profile
     if args.config is not None:
         os.environ["TOKENPAK_CONFIG"] = args.config
-    elif "TOKENPAK_CONFIG" not in os.environ:
-        # Default config path honors TOKENPAK_HOME so a scoped-home proxy resolves
-        # its own config; unchanged (~/.tokenpak/config.yaml) when TOKENPAK_HOME is
-        # unset. NOTE: config.py's import-time loader may resolve the config file
-        # independently of this — full config scoping is a config.py residual.
-        os.environ["TOKENPAK_CONFIG"] = str(_paths.under("config.yaml"))
 
     _log_level = (args.log_level or os.environ.get("TOKENPAK_LOG_LEVEL", "warning")).upper()
     logging.basicConfig(level=_log_level, format="%(levelname)s %(name)s: %(message)s")
