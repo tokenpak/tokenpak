@@ -142,6 +142,46 @@ def test_isolated_sessions_always_receive_unique_homes(
     assert first.home.parent == tokenpak_home / "companion" / "codex" / "sessions"
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(b"[" * 100_000 + b"0" + b"]" * 100_000, id="nested-arrays"),
+        pytest.param(b'{"a":' * 100_000 + b"0" + b"}" * 100_000, id="nested-objects"),
+        pytest.param(
+            b'{"a":' + b"9" * 5000 + b"}",
+            marks=pytest.mark.skipif(
+                not 0 < getattr(sys, "get_int_max_str_digits", lambda: 0)() < 5000,
+                reason="decoder accepts 5000-digit integers",
+            ),
+            id="oversized-integer",
+        ),
+        pytest.param(b'{"a":"\xff"}', id="invalid-utf8"),
+        pytest.param(b"", id="empty"),
+        pytest.param(b"[]", id="empty-list"),
+        pytest.param(b"[{}]", id="list"),
+        pytest.param(b"null", id="null"),
+        pytest.param(b'""', id="string"),
+        pytest.param(b"0", id="number"),
+        pytest.param(b"false", id="bool"),
+    ],
+)
+def test_provision_skips_unreadable_credentials(
+    homes: tuple[Path, Path], tmp_path: Path, payload: bytes
+) -> None:
+    source, tokenpak_home = homes
+    (source / "auth.json").write_bytes(payload)
+    paths = sh.select_paths(
+        "isolated",
+        workspace_dir=tmp_path,
+        session_id="unreadable-auth",
+        tokenpak_home=tokenpak_home,
+        source_home=source,
+    )
+
+    assert sh.provision(paths).linked_credentials == ()
+    assert not paths.auth.is_symlink()
+
+
 def test_provision_uses_closed_allowlist_and_never_copies_runtime_state(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
