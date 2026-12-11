@@ -1,0 +1,594 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for TIP Session Reroute (continue-vs-cold-start forecasting, topic drift,
+TIP Handoff Paks, proxy advise/enforce hook, POST /v1/messages/reroute, and CLI).
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import sqlite3
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tokenpak._cli_core import build_parser
+from tokenpak.proxy.reroute import (
+    ERR_REROUTE_RECOMMENDED,
+    HTTP_REROUTE,
+    RerouteConfig,
+    build_reroute_block_response,
+    compute_topic_drift,
+    decompose_request_tokens,
+    evaluate_reroute,
+    has_reroute_skip_directive,
+    load_reroute_config,
+    scan_recent_reroute_opportunities,
+)
+from tokenpak.proxy.server import ProxyServer
+from tokenpak.tip.pak import Pak, PakPrivacyClass, PakSubtype
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _make_large_session_messages(*, last_prompt: str, repeat: int = 240) -> list[dict[str, Any]]:
+    """Create a realistic long coding-agent conversation focused on billing/SQLite."""
+    chunk = (
+        "We are refactoring billing_ledger.py and proxy/spend_guard/policy.py to enforce "
+        "SQLite WAL transaction locks, idempotent ledger commits, and Stripe invoice reconciliation. "
+        "Check reconcile_invoice() and verify rollback semantics on sqlite3 OperationalError. "
+    )
+    msgs: list[dict[str, Any]] = [
+        {"role": "user", "content": "Audit billing_ledger.py and proxy/spend_guard/policy.py."},
+        {"role": "assistant", "content": chunk * repeat},
+        {"role": "user", "content": "Add unit tests for reconcile_invoice rollback semantics."},
+        {"role": "assistant", "content": chunk * repeat},
+        {"role": "user", "content": last_prompt},
+    ]
+    return msgs
+
+
+# ---------------------------------------------------------------------------
+# Topic Drift Tests
+# ---------------------------------------------------------------------------
+
+
+def test_topic_drift_protects_short_followups():
+    msgs = _make_large_session_messages(last_prompt="looks good, run pytest now", repeat=10)
+    res = compute_topic_drift(msgs)
+    assert res.label == "on_topic"
+    assert res.reason == "short_followup_protected"
+    assert res.score <= 0.2
+
+
+def test_topic_drift_stays_on_topic_for_same_files():
+    msgs = _make_large_session_messages(
+        last_prompt=(
+            "Update reconcile_invoice in billing_ledger.py to also log sqlite3 rollback "
+            "attempts in proxy/spend_guard/policy.py."
+        ),
+        repeat=10,
+    )
+    res = compute_topic_drift(msgs)
+    assert res.label == "on_topic"
+    assert res.score < 0.45
+
+
+def test_topic_drift_detects_explicit_pivot_and_new_files():
+    msgs = _make_large_session_messages(
+        last_prompt=(
+            "Unrelated question — let's switch gears and debug our Kubernetes ingress TLS "
+            "certificate renewal in infra/k8s/cert_manager.yaml and helm/charts/gateway.yaml."
+        ),
+        repeat=10,
+    )
+    res = compute_topic_drift(msgs)
+    assert res.label == "topic_pivot"
+    assert res.score >= 0.72
+    assert res.explicit_pivot_cue is True
+
+
+# ---------------------------------------------------------------------------
+# Continue-vs-Cold-Start Economics Tests
+# ---------------------------------------------------------------------------
+
+
+def test_small_history_always_continues():
+    cfg = RerouteConfig(write_handoff_pak=False)
+    dec = evaluate_reroute(
+        {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]},
+        config=cfg,
+        cache_state_override="warm",
+        system_tokens_override=8_000,
+        history_tokens_override=2_500,
+    )
+    assert dec.action == "continue"
+    assert any("history_below_threshold" in r for r in dec.reasons)
+
+
+def test_warm_cache_on_topic_moderate_history_stays_cheaper():
+    """With a warm cache and on-topic modest history over a short horizon, continuing beats cold-start."""
+    cfg = RerouteConfig(write_handoff_pak=False, horizon_turns=4)
+    dec = evaluate_reroute(
+        {"model": "claude-sonnet-4-6", "messages": []},
+        config=cfg,
+        cache_state_override="warm",
+        system_tokens_override=12_000,
+        history_tokens_override=15_000,
+        current_turn_tokens_override=300,
+        drift_override=0.05,
+    )
+    assert dec.action == "continue"
+    assert dec.turn1_continue_usd < dec.turn1_cold_start_usd
+
+
+def test_expired_cache_ttl_bomb_triggers_immediate_turn1_reroute():
+    """When the 5-min prompt cache TTL expires, rewriting 80k history at 1.25x loses on Turn 1."""
+    cfg = RerouteConfig(write_handoff_pak=False, horizon_turns=6)
+    dec = evaluate_reroute(
+        {"model": "claude-sonnet-4-6", "messages": []},
+        config=cfg,
+        cache_state_override="expired",
+        system_tokens_override=8_000,
+        history_tokens_override=80_000,
+        current_turn_tokens_override=400,
+        drift_override=0.1,
+    )
+    assert dec.action == "reroute"
+    assert dec.break_even_turns == 1
+    assert dec.turn1_savings_usd > 0.0
+    assert dec.savings_usd > 0.25
+    assert "cache_expired_rewrite_penalty" in dec.reasons
+
+
+def test_warm_cache_off_topic_pivot_triggers_reroute_even_while_cached():
+    """Even with a WARM cache, pivoting off-topic on a large session beats continuing."""
+    cfg = RerouteConfig(write_handoff_pak=False, horizon_turns=6)
+    msgs = _make_large_session_messages(
+        last_prompt=(
+            "Completely different task now: write a Terraform module in infra/aws/eks_cluster.tf "
+            "for VPC peering, NAT gateways, and Prometheus scrape annotations."
+        ),
+        repeat=180,
+    )
+    dec = evaluate_reroute(
+        {
+            "model": "claude-sonnet-4-6",
+            "system": [
+                {
+                    "type": "text",
+                    "text": "You are a coding assistant.",
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            "messages": msgs,
+        },
+        config=cfg,
+        cache_state_override="warm",
+        system_tokens_override=6_000,
+        history_tokens_override=95_000,
+    )
+    assert dec.topic_drift.label == "topic_pivot"
+    assert dec.action == "reroute"
+    assert dec.effective_handoff_tokens <= cfg.pivot_handoff_tokens
+    assert dec.savings_usd > 0.05
+    assert dec.break_even_turns is not None and dec.break_even_turns <= 6
+
+
+def test_cold_uncached_session_triggers_turn1_reroute():
+    cfg = RerouteConfig(write_handoff_pak=False, horizon_turns=5)
+    dec = evaluate_reroute(
+        {"model": "claude-sonnet-4-6", "messages": []},
+        config=cfg,
+        cache_state_override="cold",
+        system_tokens_override=6_000,
+        history_tokens_override=55_000,
+        current_turn_tokens_override=350,
+    )
+    assert dec.action == "reroute"
+    assert dec.break_even_turns == 1
+    assert dec.savings_usd > 0.5
+
+
+# ---------------------------------------------------------------------------
+# TIP Handoff Pak Validation, Bypass Directives & SQLite Warmth
+# ---------------------------------------------------------------------------
+
+
+def test_reroute_emits_valid_tip_handoff_pak_and_persists(tmp_path: Path):
+    handoff_dir = tmp_path / "handoffs"
+    cfg = RerouteConfig(write_handoff_pak=True, handoff_dir=str(handoff_dir))
+    msgs = _make_large_session_messages(
+        last_prompt="Switch gears to Kubernetes cert renewal in infra/k8s/cert_manager.yaml.",
+        repeat=80,
+    )
+    dec = evaluate_reroute(
+        {"model": "claude-sonnet-4-6", "messages": msgs},
+        session_id="sess-test-42",
+        config=cfg,
+        cache_state_override="expired",
+        history_tokens_override=70_000,
+        include_handoff=True,
+    )
+    assert dec.action == "reroute"
+    assert dec.tip_handoff_pak is not None
+    assert dec.seed_prompt is not None and "cert_manager.yaml" in dec.seed_prompt
+    assert dec.handoff_pak_path is not None and Path(dec.handoff_pak_path).is_file()
+
+    # Validate against official TIP Pak v1 wire contract
+    pak = Pak.from_dict(dec.tip_handoff_pak)
+    assert pak.pak_type == PakSubtype.HANDOFF
+    assert pak.privacy.class_ == PakPrivacyClass.LOCAL_ONLY
+    assert pak.pak_id.startswith("pak_reroute_")
+
+
+def test_bypass_directive_detection():
+    body_skip = {"messages": [{"role": "user", "content": "[TIP: reroute=skip] Keep going here."}]}
+    body_allow = {"messages": [{"role": "user", "content": "[TIP: allow=once] Continue please."}]}
+    body_normal = {
+        "messages": [{"role": "user", "content": "Mention [TIP: reroute=skip] mid-text."}]
+    }
+    assert has_reroute_skip_directive(body_skip) is True
+    assert has_reroute_skip_directive(body_allow) is True
+    assert has_reroute_skip_directive(body_normal) is False
+
+
+def test_monitor_db_detects_expired_cache_ttl_and_retrospective_scan(tmp_path: Path):
+    db = tmp_path / "monitor.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        """CREATE TABLE requests (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               timestamp TEXT,
+               model TEXT,
+               session_id TEXT,
+               input_tokens INTEGER,
+               output_tokens INTEGER,
+               cache_read_tokens INTEGER,
+               cache_creation_tokens INTEGER,
+               status_code INTEGER
+           )"""
+    )
+    # Row from 10 minutes ago (expired Anthropic 5-minute TTL)
+    conn.execute(
+        """INSERT INTO requests
+           (timestamp, model, session_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, status_code)
+           VALUES (datetime('now', '-10 minutes'), ?, ?, ?, ?, ?, ?, 200)""",
+        ("claude-sonnet-4-6", "sess-stale", 85_000, 600, 75_000, 0),
+    )
+    # Recent warm row (30 seconds ago)
+    conn.execute(
+        """INSERT INTO requests
+           (timestamp, model, session_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, status_code)
+           VALUES (datetime('now', '-30 seconds'), ?, ?, ?, ?, ?, ?, 200)""",
+        ("claude-sonnet-4-6", "sess-warm", 14_000, 400, 10_000, 0),
+    )
+    conn.commit()
+    conn.close()
+
+    cfg = RerouteConfig(write_handoff_pak=False, cache_ttl_seconds=300.0)
+    dec_stale = evaluate_reroute(
+        {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "Next step"}]},
+        db_path=db,
+        session_id="sess-stale",
+        config=cfg,
+        include_handoff=False,
+    )
+    assert dec_stale.cache_state == "expired"
+    assert dec_stale.action == "reroute"
+
+    dec_warm = evaluate_reroute(
+        {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "Next step"}]},
+        db_path=db,
+        session_id="sess-warm",
+        config=cfg,
+        history_tokens_override=10_000,
+        include_handoff=False,
+    )
+    assert dec_warm.cache_state == "warm"
+    assert dec_warm.action == "continue"
+
+    scan = scan_recent_reroute_opportunities(db, hours=24, config=cfg)
+    assert scan["sessions_scanned"] == 2
+    assert scan["reroute_candidates"] >= 1
+    assert scan["estimated_saveable_usd"] > 0.0
+
+
+def test_config_env_overrides(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setenv("TOKENPAK_REROUTE_HORIZON_TURNS", "10")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MIN_HISTORY_TOKENS", "30000")
+    cfg = load_reroute_config(config_path=Path("/nonexistent/config.yaml"))
+    assert cfg.mode == "enforce"
+    assert cfg.enabled is True
+    assert cfg.horizon_turns == 10
+    assert cfg.min_history_tokens == 30_000
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    cfg_off = load_reroute_config(config_path=Path("/nonexistent/config.yaml"))
+    assert cfg_off.mode == "off"
+    assert cfg_off.enabled is False
+
+
+def test_block_response_contract():
+    cfg = RerouteConfig(write_handoff_pak=False)
+    dec = evaluate_reroute(
+        {
+            "model": "claude-sonnet-4-6",
+            "messages": _make_large_session_messages(last_prompt="Switch to Docker.", repeat=50),
+        },
+        config=cfg,
+        cache_state_override="expired",
+        history_tokens_override=75_000,
+        include_handoff=True,
+    )
+    raw = build_reroute_block_response(dec)
+    parsed = json.loads(raw.decode("utf-8"))
+    err = parsed["error"]
+    assert err["type"] == ERR_REROUTE_RECOMMENDED
+    assert err["retryable"] is True
+    assert err["bypass_directive"] == "[TIP: reroute=skip]"
+    assert err["savings_usd"] > 0
+    assert err["seed_prompt"]
+
+
+def test_decompose_request_tokens():
+    body = {
+        "system": [
+            {
+                "type": "text",
+                "text": "You are a careful systems engineer auditing proxy routing. " * 12,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ],
+        "messages": [
+            {"role": "user", "content": "Inspect billing ledger invariants across workers. " * 25},
+            {"role": "assistant", "content": "Audited ledger commit semantics and WAL mode. " * 25},
+            {
+                "role": "user",
+                "content": "Summarize the remaining database lock issues concisely. " * 5,
+            },
+        ],
+    }
+    sys_t, hist_t, cur_t, has_cc = decompose_request_tokens(body)
+    assert has_cc is True
+    assert sys_t >= 90
+    assert hist_t >= 350
+    assert cur_t >= 35
+
+
+# ---------------------------------------------------------------------------
+# CLI Tests (`tokenpak reroute ...`)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_reroute_simulate_check_pack_status(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    parser = build_parser()
+
+    # simulate --json
+    args_sim = parser.parse_args(
+        ["reroute", "simulate", "--history-tokens", "80000", "--cache", "expired", "--json"]
+    )
+    rc = args_sim.func(args_sim)
+    assert rc == 0
+    sim_out = json.loads(capsys.readouterr().out)
+    assert sim_out["action"] == "reroute"
+    assert sim_out["break_even_turns"] == 1
+    assert len(sim_out["turn_curve"]) == 8
+
+    # check --request-json --pack --json
+    req_file = tmp_path / "req.json"
+    req_file.write_text(
+        json.dumps(
+            {
+                "model": "claude-sonnet-4-6",
+                "messages": _make_large_session_messages(
+                    last_prompt="Switch gears to Kubernetes ingress in infra/k8s/ingress.yaml",
+                    repeat=40,
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+    args_chk = parser.parse_args(
+        [
+            "reroute",
+            "check",
+            "--request-json",
+            str(req_file),
+            "--history-tokens",
+            "85000",
+            "--cache",
+            "warm",
+            "--pack",
+            "--json",
+        ]
+    )
+    assert args_chk.func(args_chk) == 0
+    chk_out = json.loads(capsys.readouterr().out)
+    assert chk_out["action"] == "reroute"
+    assert chk_out["topic_drift"]["label"] == "topic_pivot"
+    assert chk_out["tip_handoff_pak"]["pak_type"] == "handoff"
+
+    # pack --out
+    pak_out = tmp_path / "handoff.pak.json"
+    args_pack = parser.parse_args(
+        ["reroute", "pack", "--request-json", str(req_file), "--out", str(pak_out), "--json"]
+    )
+    assert args_pack.func(args_pack) == 0
+    pack_json = json.loads(capsys.readouterr().out)
+    assert pak_out.is_file()
+    assert Pak.from_dict(pack_json["pak"]).pak_type == PakSubtype.HANDOFF
+
+    # status --json
+    args_st = parser.parse_args(["reroute", "status", "--db", str(tmp_path / "empty.db"), "--json"])
+    assert args_st.func(args_st) == 0
+    st_json = json.loads(capsys.readouterr().out)
+    assert st_json["config"]["mode"] in ("advise", "enforce", "off")
+    assert st_json["scan"]["sessions_scanned"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Live Proxy HTTP Integration Tests (/v1/messages/reroute + advise/enforce)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.timeout(60)
+def test_proxy_reroute_endpoint_and_enforce_advise_modes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    received_bodies: list[dict[str, Any]] = []
+
+    class _StubUpstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                received_bodies.append(json.loads(raw.decode("utf-8")))
+            except Exception:
+                pass
+            resp = json.dumps(
+                {
+                    "id": "msg_test_reroute",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 100, "output_tokens": 10},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    up_port = _free_port()
+    upstream = HTTPServer(("127.0.0.1", up_port), _StubUpstream)
+    up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    up_thread.start()
+
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_VAULT_INDEX", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "0")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{up_port}")
+
+    proxy_port = _free_port()
+    server = ProxyServer(host="127.0.0.1", port=proxy_port, intercept_hosts={"127.0.0.1"})
+    server.start(blocking=False)
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        try:
+            s = socket.create_connection(("127.0.0.1", proxy_port), timeout=0.5)
+            s.close()
+            break
+        except OSError:
+            time.sleep(0.05)
+
+    try:
+        # 1. Direct local endpoint: POST /v1/messages/reroute (zero upstream calls)
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
+        ep_body = json.dumps(
+            {
+                "model": "claude-sonnet-4-6",
+                "messages": [{"role": "user", "content": "Unrelated Kubernetes task"}],
+                "history_tokens": 80_000,
+                "system_tokens": 8_000,
+                "cache_state": "expired",
+            }
+        ).encode("utf-8")
+        conn.request(
+            "POST",
+            "/v1/messages/reroute",
+            body=ep_body,
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        data = json.loads(resp.read().decode("utf-8"))
+        assert resp.status == 200
+        assert resp.getheader("X-TokenPak-Reroute") == "reroute"
+        assert data["action"] == "reroute"
+        assert data["break_even_turns"] == 1
+        assert len(received_bodies) == 0
+        conn.close()
+
+        # Build a large uncached request (> 60k tokens) that triggers reroute cleanly
+        big_req = {
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "messages": _make_large_session_messages(
+                last_prompt="Switch gears to Kubernetes ingress in infra/k8s/ingress.yaml",
+                repeat=360,
+            ),
+        }
+        big_bytes = json.dumps(big_req).encode("utf-8")
+
+        # 2. Proxy in ADVISE mode -> forwards upstream and stamps X-TokenPak-Reroute headers
+        monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
+        conn.request(
+            "POST",
+            f"http://127.0.0.1:{up_port}/v1/messages",
+            body=big_bytes,
+            headers={"Content-Type": "application/json", "x-api-key": "sk-ant-test"},
+        )
+        resp = conn.getresponse()
+        _ = resp.read()
+        assert resp.status == 200
+        assert resp.getheader("X-TokenPak-Reroute") == "reroute"
+        assert resp.getheader("X-TokenPak-Reroute-Mode") == "advise"
+        assert len(received_bodies) == 1
+        conn.close()
+
+        # 3. Proxy in ENFORCE mode -> pauses before provider send with HTTP 402
+        monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
+        conn.request(
+            "POST",
+            f"http://127.0.0.1:{up_port}/v1/messages",
+            body=big_bytes,
+            headers={"Content-Type": "application/json", "x-api-key": "sk-ant-test"},
+        )
+        resp = conn.getresponse()
+        err_json = json.loads(resp.read().decode("utf-8"))
+        assert resp.status == HTTP_REROUTE
+        assert err_json["error"]["type"] == ERR_REROUTE_RECOMMENDED
+        assert resp.getheader("X-TokenPak-Reroute-Mode") == "enforce"
+        assert len(received_bodies) == 1  # NOT forwarded upstream!
+        conn.close()
+
+        # 4. Proxy in ENFORCE mode with [TIP: reroute=skip] -> bypasses and strips TIP prefix
+        bypass_req = json.loads(big_bytes.decode("utf-8"))
+        bypass_req["messages"][-1]["content"] = (
+            "[TIP: reroute=skip] " + bypass_req["messages"][-1]["content"]
+        )
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
+        conn.request(
+            "POST",
+            f"http://127.0.0.1:{up_port}/v1/messages",
+            body=json.dumps(bypass_req).encode("utf-8"),
+            headers={"Content-Type": "application/json", "x-api-key": "sk-ant-test"},
+        )
+        resp = conn.getresponse()
+        _ = resp.read()
+        assert resp.status == 200
+        assert resp.getheader("X-TokenPak-Reroute-Bypassed") == "true"
+        assert len(received_bodies) == 2
+        forwarded_last = received_bodies[-1]["messages"][-1]["content"]
+        assert "[TIP:" not in forwarded_last
+        conn.close()
+    finally:
+        server.stop()
+        upstream.shutdown()

@@ -22,13 +22,15 @@ from typing import Any, Optional, cast
 
 _ESSENTIAL_COMMANDS = {
     "setup": "Guided first-run configuration",
-    "start": "Start the proxy",
+    "start": "Start the local proxy",
     "stop": "Stop the proxy",
-    "status": "Health, stats, and savings summary",
+    "status": "Health, Spend Guard, and savings summary",
+    "reroute": "Continue-vs-cold-start forecasting & TIP Handoff Paks",
+    "cache-audit": "Prompt-cache hit rate & invalidation forensics",
     "cost": "API spend and token usage",
-    "savings": "What TokenPak saved you",
+    "savings": "Verified savings ledger",
     "doctor": "Run diagnostics and health checks",
-    "dashboard": "Open web metrics dashboard",
+    "dashboard": "Open web telemetry dashboard",
 }
 
 _INTERMEDIATE_COMMANDS = {
@@ -100,7 +102,7 @@ def _group_commands(
 def print_essential_help() -> None:
     """Print essential commands only (default view for new users)."""
     n = len(discoverable_commands())
-    print("TokenPak — LLM Proxy with Prompt Packing\n")
+    print("TokenPak — TIP Control Plane for Coding Agents\n")
     print("Essential Commands:\n")
     for cmd, desc in _ESSENTIAL_COMMANDS.items():
         print(f"  {cmd:<14} {desc}")
@@ -114,7 +116,7 @@ def print_essential_help() -> None:
 def print_intermediate_help() -> None:
     """Print essential + intermediate commands."""
     n = len(discoverable_commands())
-    print("TokenPak — LLM Proxy with Prompt Packing\n")
+    print("TokenPak — TIP Control Plane for Coding Agents\n")
 
     print("Essential Commands:\n")
     for cmd, desc in _ESSENTIAL_COMMANDS.items():
@@ -191,7 +193,7 @@ def print_full_help(tier: Optional[str] = None) -> None:
     other = [c for c in commands if not beta_surface.is_supported(c.get("command", ""))]
     groups = _group_commands(supported)
 
-    print("TokenPak — LLM Proxy with Prompt Packing\n")
+    print("TokenPak — TIP Control Plane for Coding Agents\n")
     print("Supported Commands:\n")
 
     for group_name, cmds in groups.items():

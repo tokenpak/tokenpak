@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 name = "tokenpak"
 dynamic = ["version"]
 # version sourced from tokenpak/__init__.py via [tool.setuptools.dynamic]
-description = "Local proxy for coding agents that records each request and shows how far the session can go: measured usage, estimated cost, burn and runway."
+description = "Local TIP control plane for coding agents: pre-send Spend Guard, automatic Session Reroute, prompt-cache forensics, calibrated forecasting, and portable Knowledge Paks."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
@@ -261,6 +261,8 @@ tokenpak = [
     "models/data/*.json",
     "telemetry/data/*.json",
     "tip/schemas/*.json",
+    "ica/schemas/*.json",
+    "ica/codebooks/*.json",
     "dashboard/*.html",
     "dashboard/*.js",
     "dashboard/*.css",
