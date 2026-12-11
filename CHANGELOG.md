@@ -10,6 +10,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **TIP Session Reroute (`tokenpak reroute`, `POST /v1/messages/reroute`)** — automatic continue-vs-cold-start forecasting across warm prompt-cache reads, expired 5-minute TTL `1.25x` rewrite penalties, cold uncached routes, and off-topic topic pivots; generates validated local-only TIP-1.x Handoff Paks (`PakSubtype.HANDOFF`), emits `X-TokenPak-Reroute*` headers in `advise` mode, and supports opt-in `enforce` HTTP 402 circuit breaking with `[TIP: reroute=skip]` bypass. Reframed public documentation and CLI help around the TIP control plane. ([#720](https://github.com/tokenpak/tokenpak/pull/720))
+
+- **Calibrated per-request spend & time forecasting, `tokenpak cache-audit`, and `tokenpak ica hook`** — empirical-Bayes p50/p90 output token, cost, TTFB, and duration estimates blended from local session and model history (`/v1/messages/forecast`), read-only prompt-cache forensics (`tokenpak cache-audit`), and cache-stable lazy `ctx://` hook prompts. ([#719](https://github.com/tokenpak/tokenpak/pull/719))
+
 - The `tokenpak.ica` module and `tokenpak ica` CLI subcommand for hybrid structured context packs, lazy content-addressed context resolution, calibrated model-tier routing, and multi-arm fidelity gating. ([#716](https://github.com/tokenpak/tokenpak/pull/716))
 
 - Public token-counting and cache helpers are available from `tokenpak.core.tokens`; existing telemetry paths share the same callables and cache. ([#513](https://github.com/tokenpak/tokenpak/pull/513), [#533](https://github.com/tokenpak/tokenpak/pull/533))
