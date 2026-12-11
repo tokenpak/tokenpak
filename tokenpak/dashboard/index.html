@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>TokenPak — Telemetry Dashboard</title>
+    <title>TokenPak — TIP Control Plane</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -361,12 +361,59 @@
 
         .mode-table th { color: #a1a1a6; font-weight: 500; }
         .empty-state { color: #71717a; font-style: italic; font-size: 0.875rem; }
+
+        /* TIP Control-Plane live panels (Spend Guard, Cache Forensics, Handoff Paks) */
+        .tip-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+            gap: 1.5rem;
+            margin-bottom: 2rem;
+        }
+
+        .tip-pill {
+            display: inline-block;
+            padding: 0.15rem 0.55rem;
+            border-radius: 999px;
+            font-size: 0.72rem;
+            font-weight: 600;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+            border: 1px solid #27272a;
+            background: #09090b;
+            color: #d4d4d8;
+        }
+        .tip-pill.ok { border-color: var(--tp-accent); color: var(--tp-accent); }
+        .tip-pill.warn { border-color: var(--tp-warn); color: var(--tp-warn); }
+        .tip-pill.danger { border-color: var(--tp-danger); color: var(--tp-danger); }
+
+        .tip-kv-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            padding: 0.4rem 0;
+            border-bottom: 1px solid #27272a;
+            font-size: 0.84rem;
+        }
+        .tip-kv-row:last-child { border-bottom: none; }
+        .tip-kv-key { color: #a1a1a6; }
+        .tip-kv-val { color: #fafafa; font-weight: 500; font-variant-numeric: tabular-nums; }
+
+        .copy-seed-btn {
+            background: #09090b;
+            border: 1px solid #3f3f46;
+            color: #e4e4e7;
+            border-radius: 0.375rem;
+            padding: 0.25rem 0.6rem;
+            font-size: 0.75rem;
+            cursor: pointer;
+        }
+        .copy-seed-btn:hover { border-color: var(--tp-accent); color: var(--tp-accent); }
     </style>
 </head>
 <body>
     <div class="container">
-        <h1>✨ TokenPak Telemetry</h1>
-        <p class="subtitle">Real-time Prompt Packing &amp; cost metrics</p>
+        <h1>TokenPak — TIP Control Plane</h1>
+        <p class="subtitle">Spend Guard · Session Reroute · Prompt-Cache Forensics · Portable Paks</p>
 
         <div class="empty-banner" id="empty-banner" hidden></div>
 
@@ -443,6 +490,28 @@
                     <tr><td colspan="7" class="empty-state">Loading…</td></tr>
                 </tbody>
             </table>
+        </section>
+
+        <!-- TIP Control-Plane live panels: Spend Guard, Cache Forensics (/v1/cache-audit),
+             and Session Reroute Handoff Paks (/v1/paks/handoffs). -->
+        <section class="tip-grid" id="tip-control-plane" aria-label="TIP Control Plane">
+            <div class="card" id="spend-guard-card">
+                <div class="card-title">
+                    Spend Guard &amp; Session Runway
+                    <span class="tip-pill" id="sg-state-pill" style="float: right;">—</span>
+                </div>
+                <div id="sg-body" class="empty-state">Waiting for session telemetry…</div>
+            </div>
+
+            <div class="card" id="cache-forensics-card">
+                <div class="card-title">Prompt-Cache Forensics (24h)</div>
+                <div id="cache-forensics-body" class="empty-state">Loading cache audit…</div>
+            </div>
+
+            <div class="card" id="reroute-handoffs-card">
+                <div class="card-title">Session Reroute Handoff Paks</div>
+                <div id="reroute-handoffs-body" class="empty-state">No saved Handoff Paks yet.</div>
+            </div>
         </section>
 
         <!-- Block 6: Mode / session breakdown, additive to the recent
@@ -550,9 +619,10 @@
 
         <!-- Block 7: Quick actions. -->
         <section class="quick-actions" id="quick-actions" aria-label="Quick actions">
+            <span class="mode-btn">Run <code>tokenpak cache-audit</code> for prompt-cache forensics</span>
+            <span class="mode-btn">Run <code>tokenpak reroute status</code> for cold-start savings</span>
+            <span class="mode-btn">Run <code>tokenpak status --watch</code> for live terminal HUD</span>
             <span class="mode-btn">Run <code>tokenpak doctor</code> for diagnostics</span>
-            <span class="mode-btn">Run <code>tokenpak creds</code> to manage credentials</span>
-            <span class="mode-btn">Run <code>tokenpak demo</code> to see savings live</span>
         </section>
 
         <div class="footer">
@@ -621,23 +691,34 @@
             document.getElementById('mode-request-count').textContent = formatNumber(stats?.session_requests || 0);
         }
 
-        function buildModeSections(activeMode, stats, dashboard) {
+        function buildModeSections(activeMode, stats, dashboard, tipData) {
             const sessions = Array.isArray(dashboard?.sessions) ? dashboard.sessions : [];
             const totalCost = stats?.total_cost || sessions.reduce((sum, s) => sum + (s.cost || 0), 0);
             const totalTokens = stats?.tokens_sent || sessions.reduce((sum, s) => sum + (s.input_tokens || 0) + (s.output_tokens || 0), 0);
             const errors = stats?.errors || 0;
+            const auditSummary = tipData?.cacheAudit?.summary || {};
+            const handoffCount = Number(tipData?.handoffs?.count || 0);
+            const invCount = Array.isArray(tipData?.cacheAudit?.invalidations)
+                ? tipData.cacheAudit.invalidations.reduce((acc, i) => acc + Number(i.count || 0), 0)
+                : 0;
 
             if (activeMode === 'cli') {
+                const hitPct = auditSummary.requests ? `${(Number(auditSummary.cache_hit_rate || 0) * 100).toFixed(1)}%` : 'not yet measured';
+                const rows = sessions.slice(0, 8).map((s) => `<tr><td>${_escSess(s.session_id)}</td><td>${s.request_count || 0}</td><td>$${(s.cost || 0).toFixed(4)}</td></tr>`);
                 return {
-                    metrics: [metric('Budget burn rate', formatCost(totalCost)), metric('Repos tracked', '0'), metric('Doctor runs', '0')].join(''),
-                    sections: `<div class="mode-section"><h3>Cost by Repo</h3><p class="empty-state">Repo-level attribution requires working-directory telemetry. This panel is ready once extra.working_dir is emitted.</p></div><div class="mode-section"><h3>Recent Doctor Runs</h3><p class="empty-state">No doctor command runs recorded today.</p></div>`,
+                    metrics: [
+                        metric('Session cost', formatCost(totalCost)),
+                        metric('Cache hit rate (24h)', hitPct),
+                        metric('Saved Handoff Paks', String(handoffCount)),
+                    ].join(''),
+                    sections: `<div class="mode-section"><h3>Active CLI Sessions</h3>${table(['Session', 'Requests', 'Cost'], rows)}</div>`,
                 };
             }
             if (activeMode === 'tui') {
                 const rows = sessions.slice(0, 8).map((s) => `<tr><td>${_escSess(s.session_id)}</td><td>${(s.input_tokens || 0) + (s.output_tokens || 0)}</td><td>$${(s.cost || 0).toFixed(4)}</td></tr>`);
                 return {
-                    metrics: [metric('Live cost meter', `<span id="tui-live-cost" data-refresh="5s">${formatCost(totalCost)}</span>`), metric('Current session tokens', formatNumber(totalTokens)), metric('Savings tape entries', sessions.length)].join(''),
-                    sections: `<div class="mode-section"><h3>Savings Tape History</h3>${table(['Session', 'Tokens', 'Cost'], rows)}</div>`,
+                    metrics: [metric('Live cost meter', `<span id="tui-live-cost" data-refresh="5s">${formatCost(totalCost)}</span>`), metric('Current session tokens', formatNumber(totalTokens)), metric('Tracked sessions', sessions.length)].join(''),
+                    sections: `<div class="mode-section"><h3>Session Cost Tape</h3>${table(['Session', 'Tokens', 'Cost'], rows)}</div>`,
                 };
             }
             if (activeMode === 'tmux') {
@@ -651,31 +732,130 @@
             if (activeMode === 'sdk') {
                 const rows = sessions.slice(0, 10).map((s) => `<tr><td>${_escSess(s.session_id)}</td><td>${s.request_count || 0}</td><td>${(s.input_tokens || 0) + (s.output_tokens || 0)}</td><td>$${(s.cost || 0).toFixed(4)}</td></tr>`);
                 return {
-                    metrics: [metric('Structured errors', errors), metric('OTLP export', 'Not configured'), metric('API requests', stats?.session_requests || 0)].join(''),
+                    metrics: [metric('Structured errors', errors), metric('Cache invalidations (24h)', String(invCount)), metric('API requests', stats?.session_requests || 0)].join(''),
                     sections: `<div class="mode-section"><h3>API Usage</h3>${table(['Model / Session', 'Requests', 'Tokens', 'Cost'], rows)}</div>`,
                 };
             }
             if (activeMode === 'ide') {
+                const netCache = formatCost(Number(auditSummary.net_cache_savings_usd || 0));
                 return {
-                    metrics: [metric('Workspace status', 'Local'), metric('Inline savings', formatNumber(stats?.tokens_saved || 0)), metric('Timeout events', '0')].join(''),
-                    sections: `<div class="mode-section"><h3>IDE Timeout Events</h3><p class="empty-state">No IDE-specific timeout events recorded today.</p></div>`,
+                    metrics: [metric('Control plane', 'Local (:8766)'), metric('Net cache savings (24h)', netCache), metric('Saved Handoff Paks', String(handoffCount))].join(''),
+                    sections: `<div class="mode-section"><h3>IDE Integration</h3><p class="empty-state">Use <code>wrap_anthropic()</code>, <code>wrap_openai()</code>, or <code>tokenpak integrate</code> to route IDE traffic through the local proxy.</p></div>`,
                 };
             }
             return {
-                metrics: [metric('Job success rate', '—'), metric('Telegram alerts sent', '0'), metric('Hard budget enforcements', '0')].join(''),
-                sections: `<div class="mode-section"><h3>Job Success / Failure Rate</h3><p class="empty-state">Cron job attribution requires TOKENPAK_JOB_NAME or SDK annotation.</p></div>`,
+                metrics: [metric('Requests (24h)', formatNumber(Number(auditSummary.requests || 0))), metric('Cache invalidations', String(invCount)), metric('Errors (session)', String(errors))].join(''),
+                sections: `<div class="mode-section"><h3>Automated Job Attribution</h3><p class="empty-state">Pass <code>X-TokenPak-Session</code> / <code>X-TokenPak-Agent</code> headers from scheduled jobs to attribute spend and guard caps per job.</p></div>`,
             };
         }
 
-        function updateModeDashboard(stats, dashboardPayload) {
+        function updateModeDashboard(stats, dashboardPayload, tipData) {
             const activeMode = activeModeFromQuery();
             const panel = MODE_PANELS.find((p) => p.mode === activeMode) || MODE_PANELS[0];
             renderModeSelector(activeMode);
             updateSharedHeader(stats || {});
             document.getElementById('mode-title').textContent = panel.title;
-            const content = buildModeSections(activeMode, stats || {}, dashboardPayload || {});
+            const content = buildModeSections(activeMode, stats || {}, dashboardPayload || {}, tipData || {});
             document.getElementById('mode-metrics').innerHTML = content.metrics;
             document.getElementById('mode-sections').innerHTML = content.sections;
+        }
+
+        function _escHtml(raw) {
+            return String(raw ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
+        }
+
+        let _cachedHandoffSeeds = [];
+
+        window.copyHandoffSeed = async function copyHandoffSeed(idx, btn) {
+            const text = _cachedHandoffSeeds[idx] || '';
+            if (!text) return;
+            try {
+                await navigator.clipboard.writeText(text);
+                if (btn) {
+                    const prev = btn.textContent;
+                    btn.textContent = 'Copied!';
+                    setTimeout(() => { btn.textContent = prev; }, 1500);
+                }
+            } catch (_) {
+                if (btn) btn.textContent = 'Copy failed';
+            }
+        };
+
+        function updateTipControlPlane(econ, cacheAudit, handoffs) {
+            // 1. Spend Guard & Session Runway
+            const sgPill = document.getElementById('sg-state-pill');
+            const sgBody = document.getElementById('sg-body');
+            if (sgBody) {
+                if (!econ || econ.error) {
+                    if (sgPill) { sgPill.textContent = 'IDLE'; sgPill.className = 'tip-pill'; }
+                    sgBody.innerHTML = '<p class="empty-state">Send a request through the proxy to populate live session economics and Spend Guard runway.</p>';
+                } else {
+                    const guard = econ.guard || {};
+                    const spent = econ.spent || {};
+                    const runway = econ.runway || {};
+                    const stateRaw = String(guard.state || 'ok').toUpperCase();
+                    const pillCls = stateRaw.includes('BLOCK') ? 'danger' : (stateRaw.includes('WARN') ? 'warn' : 'ok');
+                    if (sgPill) { sgPill.textContent = stateRaw; sgPill.className = `tip-pill ${pillCls}`; }
+                    const turnsLeft = runway.remaining_turns != null ? `${runway.remaining_turns} turns` : 'unbounded';
+                    sgBody.innerHTML = [
+                        `<div class="tip-kv-row"><span class="tip-kv-key">Session spent</span><span class="tip-kv-val">${formatCost(spent.cost_usd || 0)} (${spent.turns || 0} turns)</span></div>`,
+                        `<div class="tip-kv-row"><span class="tip-kv-key">Input / Output tokens</span><span class="tip-kv-val">${formatNumber(spent.input_tokens || 0)} / ${formatNumber(spent.output_tokens || 0)}</span></div>`,
+                        `<div class="tip-kv-row"><span class="tip-kv-key">Binding runway</span><span class="tip-kv-val">${_escHtml(turnsLeft)}</span></div>`,
+                        `<div class="tip-kv-row"><span class="tip-kv-key">Override directive</span><span class="tip-kv-val"><code>[TIP: allow=once]</code></span></div>`,
+                    ].join('');
+                }
+            }
+
+            // 2. Prompt-Cache Forensics (/v1/cache-audit)
+            const cfBody = document.getElementById('cache-forensics-body');
+            if (cfBody) {
+                const s = cacheAudit?.summary;
+                if (!s || !s.requests) {
+                    cfBody.innerHTML = '<p class="empty-state">No completed requests in the last 24h yet. Run <code>tokenpak cache-audit</code> once traffic flows.</p>';
+                } else {
+                    const hitPct = (Number(s.cache_hit_rate || 0) * 100).toFixed(1);
+                    const invs = Array.isArray(cacheAudit.invalidations) ? cacheAudit.invalidations.slice(0, 4) : [];
+                    const invHtml = invs.length
+                        ? `<table class="mode-table" style="margin-top:0.75rem;"><thead><tr><th>Invalidation Cause</th><th>Events</th><th>Est. Impact</th></tr></thead><tbody>${
+                            invs.map((inv) => {
+                                const loss = Number(inv.estimated_lost_savings_usd || 0);
+                                const lossStr = loss > 0 ? `-$${loss.toFixed(2)}` : '—';
+                                return `<tr><td>${_escHtml(inv.event_type)}</td><td>${Number(inv.count || 0)}</td><td>${lossStr}</td></tr>`;
+                            }).join('')
+                        }</tbody></table>`
+                        : '<p class="empty-state" style="margin-top:0.5rem;">Zero cache invalidations recorded in the last 24h.</p>';
+                    cfBody.innerHTML = [
+                        `<div class="tip-kv-row"><span class="tip-kv-key">Cache hit rate</span><span class="tip-kv-val">${hitPct}% (${Number(s.cache_hit_requests || 0).toLocaleString()} / ${Number(s.requests || 0).toLocaleString()})</span></div>`,
+                        `<div class="tip-kv-row"><span class="tip-kv-key">Net provider cache savings</span><span class="tip-kv-val" style="color: var(--tp-accent);">$${Number(s.net_cache_savings_usd || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span></div>`,
+                        `<div class="tip-kv-row"><span class="tip-kv-key">Write overhead</span><span class="tip-kv-val">-$${Number(s.cache_write_overhead_usd || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span></div>`,
+                        invHtml,
+                    ].join('');
+                }
+            }
+
+            // 3. Session Reroute Handoff Paks (/v1/paks/handoffs)
+            const hfBody = document.getElementById('reroute-handoffs-body');
+            if (hfBody) {
+                const items = Array.isArray(handoffs?.handoffs) ? handoffs.handoffs.slice(0, 5) : [];
+                _cachedHandoffSeeds = items.map((h) => String(h.seed_prompt || ''));
+                if (items.length === 0) {
+                    hfBody.innerHTML = '<p class="empty-state">No saved reroute Handoff Paks yet. Run <code>tokenpak reroute status</code> to scan active sessions.</p>';
+                } else {
+                    const rows = items.map((h, i) => {
+                        const title = _escHtml(h.title || h.pak_id || 'Handoff Pak');
+                        const sid = _escHtml(String(h.source_session_id || '—').slice(0, 14));
+                        const btn = _cachedHandoffSeeds[i]
+                            ? `<button class="copy-seed-btn" type="button" onclick="copyHandoffSeed(${i}, this)">Copy seed</button>`
+                            : '—';
+                        return `<tr><td title="${title}">${title.slice(0, 26)}</td><td><code>${sid}</code></td><td>${btn}</td></tr>`;
+                    }).join('');
+                    hfBody.innerHTML = `<table class="mode-table"><thead><tr><th>Pak</th><th>Session</th><th>Resume</th></tr></thead><tbody>${rows}</tbody></table>`;
+                }
+            }
         }
 
         async function fetchJSON(url) {
@@ -1062,8 +1242,22 @@
             cacheCtx.fillText(formatNumber(saved), 155, 160);
         }
 
+        async function postJSON(url, body) {
+            try {
+                const response = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body || {}),
+                });
+                if (!response.ok) return null;
+                return await response.json();
+            } catch (error) {
+                return null;
+            }
+        }
+
         async function refresh() {
-            const [stats, dashboardPayload, health, status, savings, recent, cacheData] = await Promise.all([
+            const [stats, dashboardPayload, health, status, savings, recent, cacheData, econ, cacheAudit, handoffs] = await Promise.all([
                 fetchStats(),
                 fetchJSON('/metrics/dashboard'),
                 fetchJSON('/health'),
@@ -1071,6 +1265,9 @@
                 fetchJSON('/savings'),
                 fetchJSON('/recent?limit=20'),
                 fetchJSON('/cache-stats'),
+                postJSON('/v1/messages/session-economics', {}),
+                fetchJSON('/v1/cache-audit?hours=24'),
+                fetchJSON('/v1/paks/handoffs?limit=8'),
             ]);
             const disconnected = health === null && status === null;
 
@@ -1080,8 +1277,9 @@
             updateCompressionChart(dashboardPayload);
             updateCacheStrip(cacheData);
             updateRecentRequests(recent);
+            updateTipControlPlane(econ, cacheAudit, handoffs);
             updateDashboard(stats);
-            updateModeDashboard(stats, dashboardPayload);
+            updateModeDashboard(stats, dashboardPayload, { econ, cacheAudit, handoffs });
             if (typeof fetchAndUpdateSessionsDashboard === "function") {
                 fetchAndUpdateSessionsDashboard();
             }

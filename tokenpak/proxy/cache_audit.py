@@ -217,6 +217,21 @@ def run_cache_audit(
                 }
             )
 
+        # Estimate per-invalidation rewrite penalty from observed cached prefix
+        # when invalidation rows do not record an explicit USD loss figure.
+        avg_prefix_tokens = (
+            (tot_cr / max(1, tot_hits))
+            if tot_hits > 0
+            else (tot_cc / max(1, tot_reqs) if tot_reqs > 0 else 0.0)
+        )
+        dominant_model = models_out[0]["model"] if models_out else ""
+        _dom_inp, _dom_cr, _dom_cw = _model_rates(dominant_model)
+        est_per_bust_usd = (
+            avg_prefix_tokens * max(0.0, _dom_cw - _dom_cr) / 1_000_000.0
+            if avg_prefix_tokens > 0
+            else 0.0
+        )
+
         # Invalidation root-cause forensics (static queries, zero SQL interpolation)
         inv_counts: dict[str, dict[str, Any]] = {}
         for tbl, static_sql in _INVALIDATION_QUERIES:
@@ -242,12 +257,23 @@ def run_cache_audit(
                     else 0.0
                 )
                 rec = inv_counts.setdefault(
-                    key, {"event_type": key, "count": 0, "estimated_lost_savings_usd": 0.0}
+                    key,
+                    {
+                        "event_type": key,
+                        "count": 0,
+                        "estimated_lost_savings_usd": 0.0,
+                        "lost_savings_source": "recorded",
+                    },
                 )
                 rec["count"] += 1
                 rec["estimated_lost_savings_usd"] = round(
                     rec["estimated_lost_savings_usd"] + lost_val, 4
                 )
+
+        for rec in inv_counts.values():
+            if rec["estimated_lost_savings_usd"] <= 0.0 and est_per_bust_usd > 0.0:
+                rec["estimated_lost_savings_usd"] = round(rec["count"] * est_per_bust_usd, 4)
+                rec["lost_savings_source"] = "estimated"
 
         invalidations = sorted(inv_counts.values(), key=lambda x: -x["count"])
         hit_rate = round(tot_hits / max(1, tot_reqs), 4)
