@@ -6,6 +6,25 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.33.0] — 2026-12-11
+
+### Added
+
+- **TIP Control-Plane Python SDK & 1-line drop-in wrappers (`tokenpak.sdk`)** — added `TokenPakClient` and `AsyncTokenPakClient` (`http://127.0.0.1:8766`), typed HTTP `402` exceptions (`SpendGuardBlockedError`, `SessionRerouteError`), `parse_control_plane_error()`, `parse_reroute_headers()`, `tip_directive()`, `prepend_tip_directive()`, and 1-line wrappers `wrap_anthropic()` / `wrap_openai()` (sync, async, streaming, and OpenAI Responses API). Upgraded `AnthropicAdapter` and `OpenAIAdapter` with typed `402` decoding, `X-TokenPak-Reroute*` header capture, optional `session_id`/`agent_id` headers, and `OpenAIAdapter.call_responses()`. ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+- **Proxy control-plane read endpoints** — added `GET /v1/cache-audit` (`?hours=24&model=&session_id=`) backed by `tokenpak.proxy.cache_audit.run_cache_audit` and `GET /v1/paks/handoffs` (`?limit=20&session_id=`) to query prompt-cache forensics and saved TIP-1.x Session Reroute Handoff Paks over HTTP. ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+- **Companion MCP control-plane tools & Handoff Pak resume** — added `check_reroute`, `cache_audit`, and `resolve_ctx` (Tier-1 selective pull from `tokenpak.ica.ContextStore`) with `core=False` for zero lean-profile prompt overhead, and upgraded `load_pak` to list and resume saved TIP-1.x reroute Handoff Paks (including `session_id="latest"`). ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+- **Formal TIP-1.x control-plane wire contracts & TypeScript SDK parity** — added `tokenpak.tip.control_plane_contract` (`SpendGuardBlockPayload`, `SessionReroutePayload`, `RerouteHeaderContract`, `CacheInvalidationReason`, `TIP_DIRECTIVE_KEYS`), registered `tip.spend-guard.v1` / `tip.reroute.v1` / `tip.cache.audit.v1`, officially registered `reroute` (`[TIP: reroute=skip]`) in `DIRECTIVE_REGISTRY`, and added `TokenPakControlClient` targeting `127.0.0.1:8766` to the TypeScript SDK (`sdk/`). ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+### Fixed
+
+- Render shared CLI headings safely on legacy terminal encodings. ([#726](https://github.com/tokenpak/tokenpak/pull/726))
+- Keep readable entries intact in journal responses. ([#698](https://github.com/tokenpak/tokenpak/pull/698))
+- Run upstream retry policy tests in Windows CI. ([#723](https://github.com/tokenpak/tokenpak/pull/723))
+- Remove hardcoded agent names from `tokenpak.orchestration.handoff` (open by default with optional `allowed_agents` / `TOKENPAK_REGISTERED_AGENTS`) and align `packages/README.md`. ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
 ## [1.32.0] — 2026-12-10
 
 ### Added

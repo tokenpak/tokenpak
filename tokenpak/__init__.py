@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-__version__ = "1.32.0"
+__version__ = "1.33.0"
 __author__ = "TokenPak Contributors"
 __license__ = "Apache-2.0"
 __description__ = "Local TIP control plane for coding agents: pre-send Spend Guard, automatic Session Reroute, prompt-cache forensics, calibrated forecasting, and portable Knowledge Paks."
