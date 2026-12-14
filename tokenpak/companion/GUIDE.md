@@ -5,8 +5,38 @@
 ```bash
 pip install tokenpak         # or: pip install -e .
 tokenpak claude              # launches Claude Code with companion active
+tokenpak codex               # launches Codex CLI with companion active
+tokenpak gemini              # launches Antigravity (agy) or Gemini CLI (gemini)
 tokenpak claude --print "Fix the auth bug in server.py"   # non-interactive
 ```
+
+### Antigravity & Gemini CLI (`tokenpak gemini`)
+
+`tokenpak gemini` integrates both **Google Antigravity CLI (`agy`)** and
+**Google Gemini CLI (`gemini`)** into the TokenPak companion:
+
+```bash
+tokenpak gemini                              # auto-detect: prefers agy, falls back to gemini
+tokenpak gemini --client antigravity         # explicitly launch Antigravity CLI (agy)
+tokenpak gemini --client gemini              # explicitly launch Gemini CLI (gemini)
+tokenpak gemini --install-only               # provision MCP, hooks, GEMINI.md, and skills
+tokenpak gemini doctor                       # verify installation for detected client(s)
+tokenpak gemini uninstall                    # cleanly remove TokenPak config (keeps user data)
+tokenpak gemini --budget 5.00 -p "Review PR" # daily budget cap + passthrough flags
+```
+
+What `tokenpak gemini` configures per client:
+
+| Surface | Antigravity (`agy` / Desktop / IDE) | Gemini CLI (`gemini`) |
+|---|---|---|
+| MCP server | `~/.gemini/config/mcp_config.json` (`tokenpak-companion`) | `~/.gemini/settings.json` (`mcpServers.tokenpak-companion`) |
+| Lifecycle hooks | `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) | `~/.gemini/settings.json` (`SessionStart`, `BeforeAgent`, `AfterAgent`) |
+| Global rules | `~/.gemini/GEMINI.md` (`# TokenPak Companion` section) | `~/.gemini/GEMINI.md` (`# TokenPak Companion` section) |
+| Bundled skills | `~/.gemini/config/skills/` | `~/.gemini/skills/` |
+| Proxy routing | `TOKENPAK_PROXY_URL` passed to MCP tools (`check_reroute`, `cache_audit`, etc.) | `GOOGLE_GEMINI_BASE_URL` routed to healthy local proxy (preserves inherited overrides) |
+
+Set `TOKENPAK_GEMINI_CLIENT=antigravity|gemini|auto` to pin a default client, or
+`TOKENPAK_ANTIGRAVITY_BINARY` / `TOKENPAK_GEMINI_BINARY` for non-PATH executables.
 
 The companion starts, prints a startup banner to stderr, then execs into the
 `claude` binary with MCP tools, a settings overlay, and a system prompt

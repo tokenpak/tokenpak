@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Reverse ``tokenpak gemini`` companion provisioning for Antigravity and Gemini CLI.
+
+Removes only TokenPak-owned entries (MCP server, lifecycle hooks, the
+``# TokenPak Companion`` section of ``GEMINI.md``, and unmodified bundled
+skills). Preserves all user-owned configuration, other MCP servers/hooks, and
+session data (``journal.db``, ``budget.db``, ``capsules/``). Idempotent.
+"""
+
+from __future__ import annotations
+
+import sys
+from collections.abc import Mapping
+
+from .clients import (
+    AUTO_PRIORITY,
+    CLIENT_LABELS,
+    resolve_paths,
+    resolve_target_clients,
+)
+from .gemini_md import clean_gemini_md
+from .hooks import check_antigravity_hooks, check_gemini_hooks, clean_hooks
+from .mcp_config import is_mcp_registered, unregister_mcp
+from .skills import uninstall_client_skills
+
+__all__ = ["main", "run"]
+
+
+def _peer_still_configured(
+    removed_clients: list[str],
+    environ: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return peer clients outside *removed_clients* that still have TokenPak active."""
+    active_peers: list[str] = []
+    for peer in AUTO_PRIORITY:
+        if peer in removed_clients:
+            continue
+        hook_ok = (
+            check_antigravity_hooks(environ=environ)[0]
+            if peer == "antigravity"
+            else check_gemini_hooks(environ=environ)[0]
+        )
+        if is_mcp_registered(peer, environ=environ) or hook_ok:
+            active_peers.append(peer)
+    return active_peers
+
+
+def run(
+    *,
+    client: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    """Remove TokenPak companion state for Antigravity and/or Gemini CLI."""
+    try:
+        targets = resolve_target_clients(client, environ=environ, include_config_only=True)
+    except ValueError as exc:
+        print(f"tokenpak gemini uninstall: {exc}", file=sys.stderr)
+        return 2
+
+    if not targets:
+        # Clean both surfaces idempotently even if binaries were uninstalled first.
+        targets = list(AUTO_PRIORITY)
+
+    paths = resolve_paths(environ)
+    errors: list[str] = []
+
+    print("tokenpak gemini uninstall:")
+    print(f"  clients: {', '.join(CLIENT_LABELS[c] for c in targets)}")
+    print(f"  GEMINI.md: {paths.gemini_md}")
+    print()
+
+    for target_client in targets:
+        label = CLIENT_LABELS[target_client]
+        for step_label, fn in (
+            (
+                f"{label} MCP",
+                lambda c=target_client: unregister_mcp(c, environ=environ),
+            ),
+            (
+                f"{label} hooks",
+                lambda c=target_client: clean_hooks(c, environ=environ),
+            ),
+        ):
+            try:
+                changed, detail = fn()
+                tag = "ok" if changed else "--"
+                print(f"  [{tag}] {step_label}: {detail}")
+            except Exception as exc:
+                errors.append(f"{step_label}: {exc}")
+                print(f"  [!!] {step_label}: {exc}")
+
+        try:
+            removed = uninstall_client_skills(target_client, environ=environ)
+            detail = f"removed {len(removed)}" if removed else "nothing to remove"
+            tag = "ok" if removed else "--"
+            print(f"  [{tag}] {label} skills: {detail}")
+        except Exception as exc:
+            errors.append(f"{label} skills: {exc}")
+            print(f"  [!!] {label} skills: {exc}")
+
+    active_peers = _peer_still_configured(targets, environ=environ)
+    if active_peers:
+        peer_names = ", ".join(CLIENT_LABELS[p] for p in active_peers)
+        print(f"  [--] GEMINI.md: retained (still used by {peer_names})")
+    else:
+        try:
+            changed, detail = clean_gemini_md(environ=environ)
+            tag = "ok" if changed else "--"
+            print(f"  [{tag}] GEMINI.md: {detail}")
+        except Exception as exc:
+            errors.append(f"GEMINI.md: {exc}")
+            print(f"  [!!] GEMINI.md: {exc}")
+
+    print()
+    print("journal.db + budget.db retained (user data)")
+    if errors:
+        print(f"{len(errors)} error(s) during uninstall", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _parse_client_arg(argv: list[str]) -> str | None:
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--client" and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if tok.startswith("--client="):
+            return tok.split("=", 1)[1]
+        idx += 1
+    return None
+
+
+def main(argv: list[str] | None = None, *, client: str | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    selected = _parse_client_arg(args) or client
+    return run(client=selected)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

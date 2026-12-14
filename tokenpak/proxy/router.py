@@ -484,11 +484,19 @@ class ProviderRouter:
             return "openai-codex" if _is_codex_oauth_authorization(headers) else "openai"
         if "/chat/completions" in path:
             return "openai"
-        if "/models/" in path and "generateContent" in path:
+        path_lower = path.lower()
+        if "/models/" in path_lower and (
+            "generatecontent" in path_lower
+            or "counttokens" in path_lower
+            or "embedcontent" in path_lower
+            or "/v1beta/models/" in path_lower
+        ):
             return "google"
 
-        # Anthropic-specific header detection
+        # Provider-specific header detection
         lower_headers = {k.lower(): v for k, v in headers.items()}
+        if lower_headers.get("x-goog-api-key"):
+            return "google"
         if lower_headers.get("x-api-key") or lower_headers.get("anthropic-version"):
             return "anthropic"
 
