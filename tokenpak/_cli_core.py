@@ -498,6 +498,7 @@ _COMMAND_GROUPS = {
     "Companion": [
         ("claude", "Launch with Claude Code"),
         ("codex", "Launch with Codex"),
+        ("gemini", "Launch with Antigravity / Gemini CLI"),
         ("creds", "Discover credentials + doctor"),
         ("pak", "Inspect/export/import Paks (MultiPak Pro Phase 1)"),
         ("test", "Interactive A/B test"),
@@ -3052,6 +3053,7 @@ def cmd_diagnose(args: CommandArgs) -> None:
 _COMPANION_CLIENTS = {
     "claude": ("Claude Code", "claude"),
     "codex": ("Codex", "codex"),
+    "gemini": ("Antigravity / Gemini CLI", "agy | gemini"),
 }
 
 #: TokenPak-owned flags per wrapper. Everything else is passed through
@@ -3064,6 +3066,14 @@ _COMPANION_WRAPPER_FLAGS = {
         ("--receipt-out PATH", "Write an accounting receipt to PATH"),
         ("--run-id ID", "Correlation id recorded on the receipt"),
         ("--receipt-only", "Emit the receipt without launching"),
+    ],
+    "gemini": [
+        (
+            "--client NAME",
+            "Target client: auto (default: agy then gemini), antigravity/agy, gemini/gemini-cli",
+        ),
+        ("--budget USD", "Daily companion spend ceiling"),
+        ("--install-only", "Provision companion state and exit without launching"),
     ],
 }
 
@@ -3090,14 +3100,38 @@ def _print_companion_wrapper_help(name: str) -> None:
     print("TokenPak flags:")
     for flag, desc in _COMPANION_WRAPPER_FLAGS[name]:
         print(f"  {flag:<22} {desc}")
-    print(f"  -h, --help             Show this message ({binary}'s own help: `{binary} --help`)")
+    if name == "gemini":
+        print(
+            "  -h, --help             Show this message (client help: `agy --help` / `gemini --help`)"
+        )
+    else:
+        print(
+            f"  -h, --help             Show this message ({binary}'s own help: `{binary} --help`)"
+        )
     if name == "codex":
         print()
         print("Subcommands:")
         print("  doctor                 Diagnose the Codex companion installation")
         print("  uninstall              Remove companion state Codex provisioning created")
+    elif name == "gemini":
+        print()
+        print("Subcommands:")
+        print("  doctor                 Diagnose Antigravity / Gemini CLI companion installation")
+        print(
+            "  uninstall              Remove companion state Gemini/Antigravity provisioning created"
+        )
     print()
-    if _which(binary) is None:
+    if name == "gemini":
+        from .companion.gemini.clients import find_antigravity_binary, find_gemini_cli_binary
+
+        agy_bin = find_antigravity_binary()
+        gemini_bin = find_gemini_cli_binary()
+        if not agy_bin and not gemini_bin:
+            print(
+                "Note: neither `agy` (Antigravity CLI) nor `gemini` (Gemini CLI) was found — "
+                "install Antigravity CLI or `@google/gemini-cli` before launching."
+            )
+    elif _which(binary) is None:
         print(f"Note: `{binary}` was not found on PATH — install {label} before launching.")
 
 
@@ -3305,6 +3339,109 @@ def _codex_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
         receipt_only=receipt_only,
         receipt_out=receipt_out,
         run_id=run_id,
+        args=passthrough,
+        db=".tokenpak/registry.db",
+    )
+
+
+def _parse_companion_budget(raw: str, command_name: str) -> float:
+    """Parse a finite non-negative USD budget flag or exit with usage error 2."""
+    import math
+
+    try:
+        value = float(raw)
+    except ValueError:
+        print(f"tokenpak {command_name}: --budget must be numeric", file=sys.stderr)
+        sys.exit(2)
+    if not math.isfinite(value) or value < 0:
+        print(
+            f"tokenpak {command_name}: --budget must be a finite non-negative number",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return value
+
+
+def cmd_gemini(args: CommandArgs) -> None:
+    """Launch Antigravity (`agy`) or Gemini CLI (`gemini`) with TokenPak companion active.
+
+    Also routes the ``doctor`` and ``uninstall`` subcommands when they appear
+    as the first positional argument.
+    """
+    import os
+
+    client = getattr(args, "client", None)
+    budget = getattr(args, "budget", None)
+    if budget is not None:
+        os.environ["TOKENPAK_COMPANION_BUDGET"] = str(budget)
+
+    forwarded = list(args.args)
+    if forwarded[:1] == ["--"]:
+        forwarded = forwarded[1:]
+
+    if forwarded and forwarded[0] == "doctor":
+        from .companion.gemini.doctor import main as doctor_main
+
+        sys.exit(doctor_main(forwarded[1:], client=client))
+    if forwarded and forwarded[0] == "uninstall":
+        from .companion.gemini.uninstall import main as uninstall_main
+
+        sys.exit(uninstall_main(forwarded[1:], client=client))
+
+    install_only = bool(getattr(args, "install_only", False))
+    from .companion.gemini.launcher import main as gemini_launch
+
+    sys.exit(gemini_launch(args=forwarded, client=client, install_only=install_only))
+
+
+def _gemini_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
+    """Parse TokenPak-owned ``gemini`` flags while preserving client-native flags."""
+    budget: float | None = None
+    client: str | None = None
+    install_only = False
+    passthrough: list[str] = []
+
+    index = 0
+    while index < len(tail):
+        token = tail[index]
+        if token == "--":
+            passthrough.extend(tail[index + 1 :])
+            break
+        if token == "--budget":
+            if index + 1 >= len(tail):
+                print("tokenpak gemini: --budget requires USD", file=sys.stderr)
+                sys.exit(2)
+            budget = _parse_companion_budget(tail[index + 1], "gemini")
+            index += 2
+            continue
+        if token.startswith("--budget="):
+            budget = _parse_companion_budget(token.split("=", 1)[1], "gemini")
+            index += 1
+            continue
+        if token == "--client":
+            if index + 1 >= len(tail):
+                print("tokenpak gemini: --client requires a client name", file=sys.stderr)
+                sys.exit(2)
+            client = tail[index + 1]
+            index += 2
+            continue
+        if token.startswith("--client="):
+            client = token.split("=", 1)[1]
+            index += 1
+            continue
+        if token == "--install-only":
+            install_only = True
+            index += 1
+            continue
+        passthrough.append(token)
+        index += 1
+
+    return argparse.Namespace(
+        command="gemini",
+        func=cmd_gemini,
+        budget=budget,
+        client=client,
+        install_only=install_only,
         args=passthrough,
         db=".tokenpak/registry.db",
     )
@@ -3548,6 +3685,58 @@ def _build_codex_parser(sub: Subparsers) -> None:
     p.set_defaults(func=cmd_codex)
 
 
+def _build_gemini_parser(sub: Subparsers) -> None:
+    p = sub.add_parser(
+        "gemini",
+        help="Launch Antigravity or Gemini CLI with companion active",
+        description=(
+            "Launch Google Antigravity CLI (`agy`) or Google Gemini CLI (`gemini`)\n"
+            "with the TokenPak companion active.\n\n"
+            "Auto-detects installed clients (preferring Antigravity `agy` over\n"
+            "Gemini CLI `gemini` when both are installed), registers the companion\n"
+            "MCP server, installs lifecycle hooks, updates GEMINI.md, installs\n"
+            "companion skills, routes Gemini CLI traffic through the local proxy\n"
+            "when healthy, and forwards all other arguments verbatim.\n\n"
+            "Examples:\n"
+            "  tokenpak gemini                              # auto-detect (agy -> gemini)\n"
+            "  tokenpak gemini --client antigravity         # launch Antigravity CLI\n"
+            "  tokenpak gemini --client gemini              # launch Gemini CLI\n"
+            "  tokenpak gemini --install-only               # provision without launching\n"
+            "  tokenpak gemini doctor                       # verify installation\n"
+            "  tokenpak gemini uninstall                    # remove TokenPak config\n"
+            '  tokenpak gemini --budget 5.00 -p "Review PR"'
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        "--client",
+        default=None,
+        metavar="CLIENT",
+        help=(
+            "Target client: auto (default: antigravity then gemini), "
+            "antigravity|agy, gemini|gemini-cli, or all (for --install-only/doctor/uninstall)"
+        ),
+    )
+    p.add_argument(
+        "--budget",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="Daily spend cap in USD; sets TOKENPAK_COMPANION_BUDGET env var",
+    )
+    p.add_argument(
+        "--install-only",
+        action="store_true",
+        help="Provision MCP, hooks, GEMINI.md, and skills without launching a client",
+    )
+    p.add_argument(
+        "args",
+        nargs=argparse.REMAINDER,
+        help="Arguments forwarded verbatim to `agy` or `gemini` (or `doctor` / `uninstall`)",
+    )
+    p.set_defaults(func=cmd_gemini)
+
+
 def cmd_creds(args: CommandArgs) -> None:
     """Discover and inspect credentials across platforms."""
     import sys
@@ -3750,7 +3939,7 @@ def _build_stub_parsers(sub: Subparsers) -> None:
         "client",
         nargs="?",
         default=None,
-        help="Client key: claude-code | cursor | cline | continue | aider | codex | openai-sdk | anthropic-sdk | litellm",
+        help="Client key: claude-code | cursor | cline | continue | aider | codex | antigravity | gemini | openai-sdk | anthropic-sdk | litellm",
     )
     p_integrate.add_argument(
         "--all",
@@ -4545,6 +4734,7 @@ def build_parser() -> argparse.ArgumentParser:
     _build_retrieval_parser(sub)
     _build_claude_parser(sub)
     _build_codex_parser(sub)
+    _build_gemini_parser(sub)
     _build_creds_parser(sub)
     _build_pak_parser(sub)
     _build_ica_parser(sub)
@@ -7269,6 +7459,13 @@ def main() -> None:
             _print_companion_wrapper_help("codex")
             sys.exit(0)
         args = _codex_namespace_from_tail(codex_tail)
+    elif raw_cmd == "gemini":
+        gemini_idx = sys.argv.index("gemini")
+        gemini_tail = sys.argv[gemini_idx + 1 :]
+        if _wants_wrapper_help(gemini_tail):
+            _print_companion_wrapper_help("gemini")
+            sys.exit(0)
+        args = _gemini_namespace_from_tail(gemini_tail)
     else:
         args = parser.parse_args()
 

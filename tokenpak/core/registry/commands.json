@@ -708,6 +708,23 @@
       "detail": "Launch Codex with the TokenPak companion active so requests route through the proxy.",
       "related": [
         "claude",
+        "gemini",
+        "start",
+        "status"
+      ]
+    },
+    {
+      "command": "gemini",
+      "tier": "oss",
+      "category": "Control",
+      "description": "Launch Antigravity or Gemini CLI with the companion active",
+      "aliases": [],
+      "usage": "/tokenpak gemini [--client auto|antigravity|gemini] [--install-only|doctor|uninstall]",
+      "detail": "Launch Google Antigravity CLI (agy) or Google Gemini CLI (gemini) with the TokenPak companion (MCP server, lifecycle hooks, GEMINI.md, skills, and Gemini proxy routing) active.",
+      "related": [
+        "claude",
+        "codex",
+        "integrate",
         "start",
         "status"
       ]

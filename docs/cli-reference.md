@@ -464,6 +464,33 @@ Examples:
 - `--run-id` — Stable run identifier to include in the accounting receipt
 - `ARGS` — Arguments forwarded verbatim to codex (or `doctor` / `uninstall`)
 
+### `tokenpak gemini`
+
+Launch Google Antigravity CLI (`agy`) or Google Gemini CLI (`gemini`)
+with the TokenPak companion active.
+
+Auto-detects installed clients (preferring Antigravity `agy` over
+Gemini CLI `gemini` when both are installed), registers the companion
+MCP server, installs lifecycle hooks, updates GEMINI.md, installs
+companion skills, routes Gemini CLI traffic through the local proxy
+when healthy, and forwards all other arguments verbatim.
+
+Examples:
+  tokenpak gemini                              # auto-detect (agy -> gemini)
+  tokenpak gemini --client antigravity         # launch Antigravity CLI
+  tokenpak gemini --client gemini              # launch Gemini CLI
+  tokenpak gemini --install-only               # provision without launching
+  tokenpak gemini doctor                       # verify installation
+  tokenpak gemini uninstall                    # remove TokenPak config
+  tokenpak gemini --budget 5.00 -p "Review PR"
+
+**Flags:**
+
+- `--client` — Target client: auto (default: antigravity then gemini), antigravity|agy, gemini|gemini-cli, or all (for --install-only/doctor/uninstall)
+- `--budget` — Daily spend cap in USD; sets TOKENPAK_COMPANION_BUDGET env var
+- `--install-only` — Provision MCP, hooks, GEMINI.md, and skills without launching a client
+- `ARGS` — Arguments forwarded verbatim to `agy` or `gemini` (or `doctor` / `uninstall`)
+
 ---
 
 ## Group: Advanced
@@ -629,7 +656,7 @@ Examples:
 
 **Flags:**
 
-- `CLIENT` — Client key: claude-code | cursor | cline | continue | aider | codex | openai-sdk | anthropic-sdk | litellm
+- `CLIENT` — Client key: claude-code | cursor | cline | continue | aider | codex | antigravity | gemini | openai-sdk | anthropic-sdk | litellm
 - `--all` — Show instructions for every supported client
 - `--proxy-url` — Override the printed proxy URL (default: $TOKENPAK_PROXY_URL or http://localhost:8766)
 - `--apply` — Auto-write config files for the given client (headless / scripted path)

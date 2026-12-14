@@ -98,6 +98,30 @@ def _detect_aider() -> Optional[str]:
     return _detect_binary("aider")
 
 
+def _detect_antigravity_cli() -> Optional[str]:
+    loc = _detect_binary("agy")
+    if loc:
+        return loc
+    exe_names = ("agy.exe", "agy") if os.name == "nt" else ("agy",)
+    for exe_name in exe_names:
+        candidate = Path.home() / ".gemini" / "bin" / exe_name
+        if candidate.is_file():
+            return str(candidate)
+    agy_cfg = Path.home() / ".gemini" / "config"
+    if agy_cfg.is_dir():
+        return str(agy_cfg)
+    return None
+
+
+def _detect_gemini_cli() -> Optional[str]:
+    loc = _detect_binary("gemini")
+    if loc:
+        return loc
+    if (Path.home() / ".gemini" / "settings.json").is_file():
+        return str(Path.home() / ".gemini" / "settings.json")
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Integration record
 # ---------------------------------------------------------------------------
@@ -233,6 +257,30 @@ def _instr_codex(proxy_url: str) -> str:
         f"    {_env('OPENAI_BASE_URL', proxy_url + '/v1')}\n"
         f'    codex exec "your prompt"\n\n'
         f"TokenPak does not edit your Codex config or print credentials for this target."
+    )
+
+
+def _instr_antigravity(proxy_url: str) -> str:
+    return (
+        f"Launch Antigravity CLI (`agy`) with the TokenPak companion:\n\n"
+        f"    tokenpak gemini --client antigravity\n\n"
+        f"Or provision MCP, lifecycle hooks, GEMINI.md, and skills for Antigravity\n"
+        f"(CLI, Desktop, and IDE) without launching:\n\n"
+        f"    tokenpak gemini --client antigravity --install-only\n"
+        f"    tokenpak gemini doctor --client antigravity\n\n"
+        f"Companion MCP tools connect to the local TokenPak proxy at {proxy_url}."
+    )
+
+
+def _instr_gemini_cli(proxy_url: str) -> str:
+    return (
+        f"Launch Gemini CLI (`gemini`) with TokenPak companion + proxy routing:\n\n"
+        f"    tokenpak gemini --client gemini\n\n"
+        f"Or point Gemini CLI directly at the TokenPak proxy with:\n\n"
+        f"    {_env('GOOGLE_GEMINI_BASE_URL', proxy_url)}\n"
+        f'    gemini -p "your prompt"\n\n'
+        f"Provision MCP, lifecycle hooks, GEMINI.md, and skills without launching:\n"
+        f"    tokenpak gemini --client gemini --install-only"
     )
 
 
@@ -908,7 +956,7 @@ def _revert_integration(integration: Integration) -> ApplyResult:
 
 # Keys whose applier is None or whose config is not directly writable.
 _PRINT_ONLY_KEYS: frozenset[str] = frozenset(
-    {"cline", "codex", "openai-sdk", "anthropic-sdk", "litellm"}
+    {"cline", "codex", "antigravity", "gemini", "openai-sdk", "anthropic-sdk", "litellm"}
 )
 
 
@@ -1199,6 +1247,20 @@ INTEGRATIONS: list[Integration] = [
         kind="client",
         detector=_detect_codex_cli,
         instructions=_instr_codex,
+    ),
+    Integration(
+        key="antigravity",
+        label="Antigravity (agy / Desktop / IDE)",
+        kind="client",
+        detector=_detect_antigravity_cli,
+        instructions=_instr_antigravity,
+    ),
+    Integration(
+        key="gemini",
+        label="Gemini CLI",
+        kind="client",
+        detector=_detect_gemini_cli,
+        instructions=_instr_gemini_cli,
     ),
     Integration(
         key="openai-sdk",
