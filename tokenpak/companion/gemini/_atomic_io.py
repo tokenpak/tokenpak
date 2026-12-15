@@ -227,7 +227,11 @@ class OwnershipRecord:
             parsed = json.loads(raw)
         except (OSError, ValueError, RecursionError):
             return
-        if not isinstance(parsed, dict) or parsed.get("version") != _RECORD_VERSION:
+        if not isinstance(parsed, dict):
+            return
+        version = parsed.get("version")
+        # Only the integer 1: ``true`` and ``1.0`` compare equal to it in Python.
+        if type(version) is not int or version != _RECORD_VERSION:
             return
         owned = parsed.get("owned")
         if isinstance(owned, dict):
