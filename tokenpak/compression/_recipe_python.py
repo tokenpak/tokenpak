@@ -8,7 +8,7 @@ import io
 import re
 import sys
 import tokenize
-from typing import Any
+from typing import Any, cast
 
 _Op = dict[str, Any]
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
@@ -148,7 +148,7 @@ def _structure(text: str, tree: ast.Module, op: _Op) -> str:
             ):
                 items = node.value.elts
                 if all(isinstance(v, ast.Constant) and isinstance(v.value, str) for v in items):
-                    unique = list(dict.fromkeys(v.value for v in items))
+                    unique = list(dict.fromkeys(cast(ast.Constant, v).value for v in items))
                     if len(unique) < len(items):
                         edit(
                             node.value,
@@ -163,10 +163,9 @@ def _structure(text: str, tree: ast.Module, op: _Op) -> str:
                 and fields[0].conversion == -1
                 and fields[0].format_spec is None
             ):
-                raw = src[
-                    offsets[node.lineno - 1] + node.col_offset : offsets[node.end_lineno - 1]
-                    + node.end_col_offset
-                ].decode()
+                lo = offsets[node.lineno - 1] + node.col_offset
+                hi = offsets[cast(int, node.end_lineno) - 1] + cast(int, node.end_col_offset)
+                raw = src[lo:hi].decode()
                 if re.fullmatch(
                     r"""[fF](?:"[^"{}]*\{\w+\}[^"{}]*"|'[^'{}]*\{\w+\}[^'{}]*')""", raw
                 ):
@@ -178,7 +177,7 @@ def _structure(text: str, tree: ast.Module, op: _Op) -> str:
     visit(tree)
     if not edits:
         return text
-    parts = []
+    parts: list[bytes] = []
     previous = 0
     for start, end, value in sorted(edits):
         if start < previous:

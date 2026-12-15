@@ -26,7 +26,7 @@ import re
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
@@ -687,7 +687,7 @@ def _load_recipe(source: Any) -> tuple[Any, list[str]]:
         warnings.append(f"Unknown category '{recipe.category}'. Check discoverability.")
     if not recipe.description:
         warnings.append("Add a description to make the recipe easier to discover.")
-    operations = recipe.action.get("operations", [])
+    operations = cast(list[dict[str, Any]], recipe.action.get("operations", []))
     if not operations:
         warnings.append("action.operations is empty. The recipe has no effect.")
     for i, op in enumerate(operations):

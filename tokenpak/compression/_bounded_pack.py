@@ -10,7 +10,7 @@ total budget, and raises ``ValueError`` when the critical blocks cannot fit.
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from tokenpak.core._limits import check_count, check_fraction, check_text
 from tokenpak.core.tokens import tokenizer_name
@@ -29,7 +29,7 @@ def _rank(priority: object) -> int:
         return rank
     check_text(priority, "priority")  # type: ignore[arg-type]
     try:
-        return _RANK[priority.lower()]  # type: ignore[union-attr]
+        return _RANK[cast(str, priority).lower()]
     except KeyError:
         raise ValueError("priority must be critical, high, medium or low.") from None
 

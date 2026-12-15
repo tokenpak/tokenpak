@@ -116,7 +116,7 @@ def _csv(text: str, op: _Op) -> str:
             end = stream.tell()
     if count <= stop:
         return text
-    marker = op.get("ellipsis_row", "").replace("{total}", str(count - header))
+    marker: str = op.get("ellipsis_row", "").replace("{total}", str(count - header))
     return text[:end] + marker
 
 
@@ -144,13 +144,14 @@ def _yaml(text: str, op: _Op) -> str:
                     pending.append(value)
             elif isinstance(node, yaml.SequenceNode):
                 pending.extend(node.value)
-    return yaml.serialize_all(
+    out: str = yaml.serialize_all(
         roots,
         Dumper=yaml.SafeDumper,
         allow_unicode=True,
         width=1_000_000,
         indent=op.get("indent", 2),
     )
+    return out
 
 
 def _env(text: str, op: _Op) -> str:
