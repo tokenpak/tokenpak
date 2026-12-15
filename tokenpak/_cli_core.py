@@ -26,6 +26,7 @@ from typing import (
     Callable,
     Literal,
     Mapping,
+    NoReturn,
     Optional,
     Sequence,
     Tuple,
@@ -3234,28 +3235,48 @@ def _claude_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
     )
 
 
-def _wrapper_after_global_flags(argv: list[str]) -> tuple[str, int, str] | None:
-    """``(command, index, db)`` when only ``--db`` options precede a wrapper.
+class _NotGlobalOptions(Exception):
+    """Raised by :class:`_GlobalOptionsParser` instead of printing an error."""
 
-    Covers ``tokenpak --db X claude ...`` and ``tokenpak --db=X gemini ...``
-    (``--db`` is the only global option that takes a value). Anything else,
-    such as an abbreviated option, returns ``None`` and goes to argparse.
+
+class _GlobalOptionsParser(argparse.ArgumentParser):
+    """The top-level options alone, read exactly as ``build_parser`` reads them.
+
+    It raises instead of exiting, so a caller can ask whether some words are
+    nothing but global options without printing anything.
     """
-    db: str | None = None
-    idx = 1
-    while idx < len(argv):
-        token = argv[idx]
-        if token == "--db" and idx + 1 < len(argv) and not argv[idx + 1].startswith("-"):
-            db = argv[idx + 1]
-            idx += 2
+
+    def error(self, message: str) -> NoReturn:  # type: ignore[override]
+        raise _NotGlobalOptions(message)
+
+
+def _wrapper_after_global_flags(argv: list[str]) -> tuple[str, int, str | None, bool] | None:
+    """``(command, index, db, help)`` when only global options precede a wrapper.
+
+    Covers ``tokenpak --db X claude ...``, ``tokenpak --db=X gemini ...`` and a
+    help request such as ``tokenpak -h codex``. The words before the command
+    are read with the same options and the same rules as ``build_parser``
+    (including a ``--db`` value such as ``-1`` or ``-``), except that an
+    abbreviated option is not accepted here and goes to argparse. ``None``
+    when anything else comes first.
+    """
+    reader = _GlobalOptionsParser(prog="tokenpak", add_help=False, allow_abbrev=False)
+    reader.add_argument("--help", "-h", action="store_true", default=False)
+    reader.add_argument("--db", default=None)
+    for idx in range(2, len(argv)):
+        if argv[idx] not in ("claude", "gemini", "codex"):
             continue
-        if token.startswith("--db="):
-            db = token.split("=", 1)[1]
-            idx += 1
+        prefix = argv[1:idx]
+        if "--" in prefix:
+            return None
+        try:
+            options = reader.parse_args(prefix)
+        except _NotGlobalOptions:
+            # The word may be the value of ``--db``; a later one may be the command.
             continue
-        break
-    if db is not None and idx < len(argv) and argv[idx] in ("claude", "gemini"):
-        return argv[idx], idx, db
+        if options.help or (options.db is not None and argv[idx] != "codex"):
+            return argv[idx], idx, options.db, bool(options.help)
+        return None
     return None
 
 
@@ -3474,6 +3495,25 @@ def cmd_gemini(args: CommandArgs) -> None:
         before, native = list(rest.args), list(rest.native_args)
     else:
         before, native = list(args.args), list(native_args)
+    if before and before[0] in ("doctor", "uninstall"):
+        # These verbs launch nothing, so a launch flag given with them is a
+        # mistake to report, not a setting to drop or to leave in the
+        # environment.
+        given = [
+            flag
+            for flag, value in (
+                ("--budget", budget),
+                ("--install-only", getattr(args, "install_only", False)),
+            )
+            if value not in (None, False)
+        ]
+        if given:
+            print(
+                f"tokenpak gemini {before[0]}: {' and '.join(given)} only applies "
+                "when launching a client",
+                file=sys.stderr,
+            )
+            sys.exit(2)
     if budget is not None:
         os.environ["TOKENPAK_COMPANION_BUDGET"] = str(budget)
 
@@ -7566,12 +7606,14 @@ def main() -> None:
             sys.exit(0)
         args = _gemini_namespace_from_tail(gemini_tail)
     elif (_routed := _wrapper_after_global_flags(sys.argv)) is not None:
-        # Only global ``--db`` options come before ``claude`` or ``gemini``:
-        # read the rest exactly as the direct route does, so argparse never
-        # abbreviates TokenPak flags or refuses the client's own flags.
-        _wrapper, _wrapper_idx, _db = _routed
+        # Only global options come before ``claude``, ``gemini`` or ``codex``.
+        # A help request among them asks about the wrapper and launches
+        # nothing. Otherwise read the rest exactly as the direct route does,
+        # so argparse never abbreviates TokenPak flags or refuses the
+        # client's own flags.
+        _wrapper, _wrapper_idx, _db, _help_first = _routed
         _wrapper_tail = sys.argv[_wrapper_idx + 1 :]
-        if _wants_wrapper_help(_wrapper_tail):
+        if _help_first or _wants_wrapper_help(_wrapper_tail):
             _print_companion_wrapper_help(_wrapper)
             sys.exit(0)
         if _wrapper == "claude":
@@ -7581,6 +7623,18 @@ def main() -> None:
         args.db = _db
     else:
         args = parser.parse_args()
+        if getattr(args, "help", False):
+            # ``-h``/``--help`` before a command asks about that command; it
+            # never runs it.
+            if args.command in _COMPANION_CLIENTS:
+                _print_companion_wrapper_help(args.command)
+            elif args.command:
+                cmd_help(
+                    argparse.Namespace(more=False, all=False, minimal=False, cmd_name=args.command)
+                )
+            else:
+                _print_quick_help()
+            sys.exit(0)
 
     # No subcommand given → show smart default (savings summary)
     if not args.command:
