@@ -801,7 +801,7 @@ class TestConfigFileInputs:
         target = _mcp_target("gemini", tmp_path)
         _write_json(target, {"theme": "dark"})
         before = target.read_bytes()
-        with pytest.raises(ValueError, match="TOKENPAK_PROXY_URL"):
+        with pytest.raises(ValueError, match=r"MCP env 'TOKENPAK_PROXY_URL' cannot be encoded"):
             mcp_config.register_mcp(
                 "gemini",
                 env_vars={"TOKENPAK_PROXY_URL": "http://\ud800.example.test"},
