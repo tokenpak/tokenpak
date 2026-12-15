@@ -44,6 +44,8 @@ _PRIORITY_RANK: dict[str, int] = {
 
 
 def _priority_rank(p: str) -> int:
+    if type(p) is str and (rank := _PRIORITY_RANK.get(p)) is not None:
+        return rank
     check_text(p, "priority")
     try:
         return _PRIORITY_RANK[p.lower()]
@@ -274,7 +276,11 @@ class ContextPack:
         """Select whole blocks first, with a partial last high or critical block."""
         # Measure the protected prefix as delivered. Tokens can merge at
         # boundaries, so adding standalone counts can reject a valid prompt.
-        required = [i for i in order if self._blocks[i].priority.lower() == "critical"]
+        required: list[int] = []
+        for i in order:  # sorted by priority
+            if self._blocks[i].priority.lower() != "critical":
+                break
+            required.append(i)
         prefix = self.separator.join(parts[i] for i in required)
         used = count_tokens(prefix)
         if used > self.budget:
@@ -359,7 +365,8 @@ class ContextPack:
         decisions: list[Decision] = []
         parts: list[str] = []
         tiers: list[list[int]] = [[], [], [], []]
-        cuts: dict[tuple[str, int], tuple[str, int]] = {}
+        cuts: dict[tuple[str, int], tuple[str, int, str]] = {}
+        by_chars = tokenizer_name() is None
         modified = False
         for index, block in enumerate(self._blocks):
             check_text(block.id, "id")
@@ -373,9 +380,14 @@ class ContextPack:
                 check_fraction(block.quality, "quality")
 
             text = block.content
-            before = after = count_tokens(text)
+            # The character estimator needs only the length. Avoid taking
+            # a shared cache lock and retaining short excerpts in this path.
+            if by_chars:
+                before = (len(text) // 4 or 1) if text else 0
+            else:
+                before = count_tokens(text)
+            after = before
             action = Action.KEPT
-            reason = f"{block.priority} priority"
             if rank >= 2 and block.quality is not None and block.quality < self.quality_threshold:
                 text, after = "", 0
                 action = Action.REMOVED
@@ -387,37 +399,39 @@ class ContextPack:
                 # source IDs. Reuse the cut while keeping distinct receipts.
                 key = (text, block.max_tokens)
                 if key not in cuts:
-                    cuts[key] = truncate_to_tokens(text, block.max_tokens)
-                text, after = cuts[key]
+                    excerpt, used = truncate_to_tokens(text, block.max_tokens)
+                    cuts[key] = (excerpt, used, f"exceeded block budget (max {block.max_tokens:,})")
+                text, after, reason = cuts[key]
                 action = Action.COMPACTED if text else Action.REMOVED
-                reason = f"exceeded block budget (max {block.max_tokens:,})"
             elif not text:
                 action = Action.REMOVED
                 reason = "empty content"
+            else:
+                reason = f"{block.priority} priority"
 
             modified = modified or text is not block.content
             parts.append(text)
             decisions.append(
                 Decision(
-                    block_id=block.id,
-                    block_type=block.type,
-                    priority=block.priority,
-                    action=action,
-                    reason=reason,
-                    tokens_before=before,
-                    tokens_after=after,
+                    block.id,
+                    block.type,
+                    action,
+                    reason,
+                    block.priority,
+                    before,
+                    after,
                     quality=block.quality,
                     method="extractive_truncation" if action == Action.COMPACTED else None,
                 )
             )
 
-        ordered = [i for tier in tiers for i in tier]
+        ordered = tiers[0] + tiers[1] + tiers[2] + tiers[3]
         survivors = [i for i in ordered if parts[i]]
         output = None
-        if tokenizer_name() is None:
+        if by_chars:
             # Count characters across block boundaries before rendering.
             # This avoids temporarily assembling every dropped file twice.
-            total_chars = sum(len(parts[i]) for i in survivors)
+            total_chars = sum(map(len, parts))
             total_chars += max(0, len(survivors) - 1) * len(self.separator)
             output_tokens = max(1, total_chars // 4) if survivors else 0
             input_tokens = output_tokens
@@ -438,10 +452,10 @@ class ContextPack:
 
         if output_tokens > self.budget:
             survivors = self._fit(survivors, parts, decisions, strict)
-            output = None
-        if output is None:
             output = self.separator.join(parts[i] for i in survivors)
             output_tokens = count_tokens(output)
+        elif output is None:
+            output = self.separator.join(parts[i] for i in survivors)
 
         report = CompileReport(
             input_blocks=len(self._blocks),
