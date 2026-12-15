@@ -6,8 +6,12 @@ This module ships with the core package. Install it with `python -m pip install 
 from tokenpak.sdk.llamaindex import TokenPakSynthesizer
 
 nodes = [
-    {"id": "test", "text": "assert cart([]) == 0", "score": 0.97,
-     "metadata": {"file_name": "test_cart.py"}},
+    {
+        "id": "test",
+        "text": "assert cart([]) == 0",
+        "score": 0.97,
+        "metadata": {"file_name": "test_cart.py"},
+    },
     {"id": "log", "text": "building " * 200, "score": 0.2},
 ]
 synth = TokenPakSynthesizer(budget=96, system_prompt_reserve=16)
