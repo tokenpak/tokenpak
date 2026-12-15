@@ -741,17 +741,23 @@ def _check_record_text(record: dict[str, Any]) -> None:
 def _builtin_recipe(name: str) -> tuple[Any, tuple[str, ...]]:
     """Cache validated packaged records. Never hand out the cached warning list."""
     import errno
+    import stat
 
     from .recipes import _OSS_RECIPES_DIR
 
     path = Path(_OSS_RECIPES_DIR) / f"{name}.yaml"
+    # Path.is_file() also returns False for errors such as a symlink loop,
+    # so read the status directly and name only a missing file unknown. The
+    # name is [a-z0-9_-] only, so an invalid-name error (Windows 123 or 206)
+    # can only mean a name too long for the file system.
     try:
-        found = path.is_file()
+        found = stat.S_ISREG(path.stat().st_mode)
     except OSError as exc:
-        if exc.errno != errno.ENAMETOOLONG:
+        missing = exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG)
+        if not missing and getattr(exc, "winerror", None) not in (123, 206):
             # The lookup could not run, so do not call a packaged name unknown.
             raise RecipeValidationError(f"Cannot read built-in recipe {name!r}: {exc}") from exc
-        found = False  # No packaged recipe has a name the file system refuses.
+        found = False
     if not found:
         raise RecipeValidationError(f"Unknown built-in recipe {name!r}.")
     item, warnings = _load_recipe(path)
