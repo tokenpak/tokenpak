@@ -245,7 +245,28 @@ def test_corrections_name_exactly_the_shipped_operations():
         assert corrected != shipped
 
 
-def test_shipped_yaml_engine_and_legacy_test_keep_their_behavior():
+@pytest.mark.parametrize(
+    ("name", "text", "legacy"),
+    [
+        ("cp-base64-truncation", '"' + "A" * 80 + '"', '"' + "A" * 80 + '[:64]..."'),
+        (
+            "py-fstring-simplification",
+            'print(f"total {amount}", file=out)\n',
+            'print("total {amount}" # f-str, file=out)\n',
+        ),
+    ],
+)
+def test_catalog_engine_and_legacy_test_keep_the_shipped_operations(name, text, legacy):
+    # Behavior that this change keeps: it also holds on the base commit.
+    for path in (ROOT / f"{name}.yaml", *([MIRROR / f"{name}.yaml"] if MIRROR.is_dir() else [])):
+        report = RecipeSDK().test(path, input_text=text, filename_hint="app.py")
+        assert report["output_preview"] == legacy
+        assert report["ops_applied"] == ["regex_replace"]
+    record = recipes.get_oss_engine().get_recipe(name)
+    assert record.action == _shipped(name)["action"]
+
+
+def test_apply_leaves_the_caller_record_and_the_table_unchanged():
     from tokenpak.compression import _recipe_packaged
 
     table = copy.deepcopy(_recipe_packaged.CORRECTIONS)
@@ -257,8 +278,6 @@ def test_shipped_yaml_engine_and_legacy_test_keep_their_behavior():
     assert RecipeSDK().apply_builtin(name, input_text=text)["output"] == '"' + "A" * 64 + '..."'
     assert record.action == before == _shipped(name)["action"]
     assert recipes.get_oss_engine().get_recipe(name).action == before
-    legacy = RecipeSDK().test(ROOT / f"{name}.yaml", input_text=text)
-    assert legacy["output_preview"] == '"' + "A" * 80 + '[:64]..."'
     assert _recipe_packaged.CORRECTIONS == table
 
 
