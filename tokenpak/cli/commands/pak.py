@@ -399,13 +399,17 @@ def _export_file_pak(path: str, out_dir: Path) -> int:
         print("✗ tokenpak pak export — checksum mismatch", file=sys.stderr)
         return 1
     anchors = payload.get("anchors") or []
-    # Keep the user's original pak.json and our manifest as distinct files.
-    reserved = {Path(a["path"]) for a in anchors if a.get("path")}
-    manifest = Path("pak.json")
+    # Reserve top-level files and directories even on case-insensitive
+    # filesystems. The manifest should never occupy an anchor's path.
+    roots = (Path(a["path"]).parts for a in anchors if a.get("path"))
+    reserved = {parts[0].casefold() for parts in roots if parts}
+    manifest = "pak.json"
     if manifest in reserved:
-        manifest = Path(".tokenpak-pak.json")
+        manifest = "pak.manifest.json"
+        suffix = 2
         while manifest in reserved:
-            manifest = Path("." + manifest.name)
+            manifest = f"pak.manifest.{suffix}.json"
+            suffix += 1
     pak_json = out_dir / manifest
     try:
         pak_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
