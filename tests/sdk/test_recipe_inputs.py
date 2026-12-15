@@ -96,6 +96,8 @@ BAD_OPERATIONS = [
     ({"type": "python_import_sort", "order": "stdlib"}, "order"),
     ({"type": "python_import_sort", "order": ["stdlib", "stdlib", "local"]}, "order"),
     ({"type": "python_import_sort", "order": ["stdlib", "third_party"]}, "order"),
+    ({"type": "python_import_sort", "order": ("local", "stdlib", "third_party")}, "order"),
+    ({"type": "python_import_sort", "order": {"local": 1, "stdlib": 2, "third_party": 3}}, "order"),
     # The operation itself.
     ({"type": 5}, "operation type"),
     ({"type": ""}, "operation type"),
@@ -121,6 +123,10 @@ def test_malformed_operations_are_refused_by_name(operation, message):
         ({"type": "git_diff_compress", "keep_headers": False}, "plain\n", None),
         ({"type": "regex_replace", "pattern": "A", "flags": "IGNORECASE"}, "a\n", "\n"),
         ({"type": "regex_replace", "pattern": "A", "flags": ["i"]}, "a\n", "\n"),
+        # Each fixed set belongs to its own operation; other operations ignore the key.
+        ({"type": "truncate_lines", "condition": "other"}, "abc\n", "abc\n"),
+        ({"type": "truncate_lines", "keep": "middle"}, "abc\n", "abc\n"),
+        ({"type": "truncate_lines", "mode": "shorten"}, "abc\n", "abc\n"),
     ],
 )
 def test_accepted_values_run(operation, text, expected):
@@ -145,6 +151,8 @@ def test_custom_operations_keep_their_own_parameters():
         ({"match": "extension", "extensions": []}, "pattern.extensions"),
         ({"match": "extension"}, "pattern.extensions"),
         ({"match": "bogus"}, "pattern.match"),
+        ({"match": ["extension"]}, "pattern.match"),
+        ({"match": {"extension": 1}}, "pattern.match"),
         ({"match": 5}, "pattern.match"),
         ({}, "pattern.match"),
     ],
