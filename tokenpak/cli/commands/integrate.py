@@ -104,8 +104,14 @@ def _detect_aider() -> Optional[str]:
 # with the same inputs in
 # ``tests/companion/test_gemini_companion_ownership.py::TestIntegrateFindsWhatTheCompanionFinds``.
 
-#: What TokenPak's own setup leaves in a client config folder after uninstall.
-_TOKENPAK_LEFTOVERS = frozenset({".tpk-companion", ".skills.tokenpak-install.lock"})
+#: What TokenPak's own setup leaves in a client config folder after uninstall:
+#: the companion's state folder and the skills installer's lock, named
+#: ``.skills`` + ``codex.skills_installer._LOCK_SUFFIX``. The lock name is put
+#: together here because this module may not import the installer;
+#: ``test_leftover_names_match_what_tokenpak_writes`` pins it to the
+#: installer's own value.
+_SKILLS_INSTALL_LOCK = ".skills." + "tokenpak-install.lock"
+_TOKENPAK_LEFTOVERS = frozenset({".tpk-companion", _SKILLS_INSTALL_LOCK})
 
 
 def _client_home() -> Path:

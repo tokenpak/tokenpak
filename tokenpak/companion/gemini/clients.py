@@ -15,6 +15,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..codex.skills_installer import _LOCK_SUFFIX as _SKILLS_LOCK_SUFFIX
+from ._atomic_io import STATE_DIR_NAME
+
 __all__ = [
     "AUTO_PRIORITY",
     "CLIENT_ALL",
@@ -196,9 +199,9 @@ def find_antigravity_binary(environ: Mapping[str, str] | None = None) -> str | N
 
 
 #: What TokenPak's own setup leaves in a client config folder after uninstall:
-#: the state folder that holds its locks (``_atomic_io.STATE_DIR_NAME``) and
-#: the skills installer's lock (``.skills`` + ``skills_installer._LOCK_SUFFIX``).
-_TOKENPAK_LEFTOVERS = frozenset({".tpk-companion", ".skills.tokenpak-install.lock"})
+#: the state folder that holds its locks and the skills installer's lock,
+#: which it names ``.<skills folder name><suffix>``.
+_TOKENPAK_LEFTOVERS = frozenset({STATE_DIR_NAME, f".skills{_SKILLS_LOCK_SUFFIX}"})
 
 
 def config_dir_in_use(directory: Path) -> bool:
