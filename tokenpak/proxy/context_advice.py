@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import statistics
 from datetime import datetime, timezone
 from typing import Any
 
@@ -64,11 +65,37 @@ def compare_paths(
     # interval, not a confidence level. Keep the same later hit fraction.
     floor = cost(warm, 1) - cold - preparation + (turns - 1) * step
     ceiling = warm - cost(cold, 1) - preparation + (turns - 1) * step
+    # Also stress the common later hit fraction. The more expensive
+    # prefix benefits more from caching, so the lower endpoint can flip.
+    gap = warm - cold
+    # At read weight 1 the difference is just the prefix size difference
+    # over the horizon minus preparation. Vary only the price of reads.
+    read_gap = warm * resume_hit - cold * seed_hit + (turns - 1) * gap * later_hit
+    crossover = 1 - (turns * gap - preparation) / read_gap if read_gap else None
+    if crossover is not None and 0 <= crossover <= 1:
+        read_condition = "above" if read_gap > 0 else "below"
+    else:
+        crossover = None
+        read_condition = "always" if delta > 0 else "never"
+    worst = cost(warm, 1) - cold - preparation + (turns - 1) * min(gap, gap * weight)
+    best = warm - cost(cold, 1) - preparation + (turns - 1) * max(gap, gap * weight)
+    if not verified:
+        reason = "unverified_evidence"
+    elif worst > 0:
+        reason = "favorable_across_cache_range"
+    elif best <= 0:
+        reason = "no_projected_benefit"
+    else:
+        reason = "cache_sensitive"
     breakeven = next((k for k in range(1, turns + 1) if start + (k - 1) * step > 0), None)
     return {
         "mode": "advise",
         "unit": "fresh_input_equivalent",
-        "recommendation": "consider_handoff" if verified and floor > 0 else "continue",
+        "recommendation": "consider_handoff" if verified and worst > 0 else "continue",
+        "reason": reason,
+        "cache_range": [round(worst, 4), round(best, 4)],
+        "break_even_read_weight": crossover,
+        "projected_benefit_at_weight": read_condition,
         "first_hit_sensitive": floor <= 0 < ceiling,
         "first_hit_range": [round(floor, 4), round(ceiling, 4)],
         "verified": verified,
@@ -111,6 +138,7 @@ def forecast(current: dict[str, Any], history: list[dict[str, Any]]) -> dict[str
     spent = sum(calls)
     recent = sum(calls[-3:])
     matches = []
+    remaining_history = []
     seen = set()
     cohort = []
     for row in history:
@@ -142,6 +170,7 @@ def forecast(current: dict[str, Any], history: list[dict[str, Any]]) -> dict[str
             + 0.8 * (row["role"] != current["role"])
         )
         remaining = sum(prior[k:])
+        remaining_history.append(remaining)
         scale = spent / used
         pace = recent / sum(prior[max(0, k - 3) : k])
         matches.append(
@@ -160,6 +189,10 @@ def forecast(current: dict[str, Any], history: list[dict[str, Any]]) -> dict[str
         return {**result, "status": "outside_replay_window"}
     if len(sample) < 12 or len(seen) < 20:
         return {**result, "status": "insufficient_history"}
+    # A baseline for judging the scale-adjusted estimates. Keep the
+    # remainder visible so a large amount already spent cannot mask error.
+    typical = math.ceil(statistics.median(remaining_history))
+    result["historical_median"] = {"remaining": typical, "total": spent + typical}
     for name, index in (("prefix", 1), ("recent_pace", 2)):
         totals = sorted(item[index] for item in sample)
         result[name] = {
@@ -175,4 +208,5 @@ def forecast(current: dict[str, Any], history: list[dict[str, Any]]) -> dict[str
         standard = math.ceil(spent * math.exp(band.hi_y))
         result["engine_p90"] = standard
         result["reserve"] = max(standard, result["recent_pace"]["p90"])
+        result["reserve_to_median"] = round(result["reserve"] / (typical + spent), 3)
     return {**result, "status": "experimental"}

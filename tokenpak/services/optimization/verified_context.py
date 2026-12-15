@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import math
+import re
 from collections.abc import Callable
 from itertools import groupby
 from typing import Any
@@ -45,38 +46,56 @@ def recover(source: str, sha256: str) -> str:
 
 
 def _json_candidates(source: str) -> list[tuple[str, str | None]]:
-    if not source.startswith(("[\n ", "{\n ")):
+    if not source.startswith(("[\n ", "{\n ", "[{")):
         return []
-    indent = 4 if source[2:6] == "    " else 2
+    indent = None if source.startswith("[{") else (4 if source[2:6] == "    " else 2)
     try:
         rows = parse_json(source)
         # Use ASCII escapes for exact re-expansion, including JSON escapes
         # that would be invalid standalone UTF-8.
         compact = json.dumps(rows, separators=(",", ":"))
-        if json.dumps(parse_json(compact), indent=indent) != source:
+        if indent is None:
+            if compact != source:
+                return []
+        elif json.dumps(parse_json(compact), indent=indent) != source:
             return []
-        choices: list[tuple[str, str | None]] = [(f"json_indent_{indent}", compact)]
-        if indent == 2 and isinstance(rows, list) and len(source) >= 512:
-            choices.append(("indexed_table", _table(source, rows)))
+        choices: list[tuple[str, str | None]] = []
+        if indent is not None:
+            choices.append((f"json_indent_{indent}", compact))
+        if isinstance(rows, list) and len(source) >= 512:
+            method = {None: "indexed_compact", 2: "indexed_table", 4: "indexed_indent_4"}[indent]
+
+            def render(records: list[dict[str, Any]]) -> str:
+                if indent is None:
+                    return json.dumps(records, separators=(",", ":"))
+                return json.dumps(records, indent=indent)
+
+            choices.append((method, _table(source, rows, render)))
         return choices
     except (ValueError, RecursionError):
         return []
 
 
-def _table(source: str, rows: list[Any]) -> str | None:
+def _table(
+    source: str, rows: list[Any], render: Callable[[list[dict[str, Any]]], str]
+) -> str | None:
     if not isinstance(rows, list) or not 3 <= len(rows) <= 20000 or not isinstance(rows[0], dict):
         return None
     keys = list(rows[0])
     if not 1 <= len(keys) <= 64 or not all(
-        isinstance(row, dict)
-        and list(row) == keys
-        and all(type(x) in (str, int) for x in row.values())
-        for row in rows
+        isinstance(row, dict) and list(row) == keys for row in rows
     ):
         return None
     # Only encode a layout we can reproduce byte for byte. Keep each
     # varying identifier alongside its values, without inferred sequences.
-    constants = {k: rows[0][k] for k in keys if all(row[k] == rows[0][k] for row in rows)}
+    # In Python True == 1, even inside lists. Keep nested and float
+    # values in their original rows, including differently signed zeros.
+    constants = {
+        k: rows[0][k]
+        for k in keys
+        if type(rows[0][k]) in (str, int, bool, type(None))
+        and all(type(row[k]) is type(rows[0][k]) and row[k] == rows[0][k] for row in rows)
+    }
     fields = [key for key in keys if key not in constants]
     wire = _wire(
         dict(
@@ -92,7 +111,95 @@ def _table(source: str, rows: list[Any]) -> str | None:
     for record in data["records"]:
         values = {**data["constant"], **dict(zip(data["fields"], record, strict=True))}
         rebuilt.append({k: values[k] for k in data["keys"]})
-    return wire if json.dumps(rebuilt, indent=2) == source else None
+    return wire if render(rebuilt) == source else None
+
+
+def _delimited(source: str) -> str | None:
+    head = source.partition("\n")[0].removesuffix("\r")
+    if not re.fullmatch(r"[A-Za-z_]\w*(?:,[A-Za-z_]\w*){1,63}", head):
+        return None
+    header = head.split(",")
+    if len(set(header)) != len(header):
+        return None
+    reader = csv.reader(io.StringIO(source, newline=""), strict=True)
+    rows = []
+    try:
+        next(reader)
+        for row in reader:
+            if len(row) != len(header) or len(rows) >= 20000:
+                return None
+            rows.append(dict(zip(header, row, strict=True)))
+    except csv.Error:
+        return None
+
+    def render(records: list[dict[str, Any]]) -> str:
+        buf = io.StringIO(newline="")
+        newline = "\r\n" if "\r\n" in source else "\n"
+        writer = csv.DictWriter(buf, fieldnames=list(records[0]), lineterminator=newline)
+        writer.writeheader()
+        writer.writerows(records)
+        data = buf.getvalue()
+        return data if source.endswith(newline) else data.removesuffix(newline)
+
+    return _table(source, rows, render)
+
+
+def _search(source: str, lines: list[str]) -> str | None:
+    """Group only contiguous file hits. Preserve order and exact line endings."""
+    if not lines or not 3 <= len(lines) <= 20000:
+        return None
+    prev = ""
+    parts = []
+    for line in lines:
+        hit = re.fullmatch(r"((?:[A-Za-z]:)?[^:\r\n]+):([0-9]+:[^\r\n]*(?:\r?\n)?)", line)
+        if not hit or not any(c in hit[1] for c in (".", "/", "\\")):
+            return None
+        if hit[1] != prev:
+            prev = hit[1]
+            parts.append("file: " + prev + "\n")
+        parts.append(hit[2])
+    wire = "".join(parts)
+    path = ""
+    rebuilt = []
+    for item in wire.splitlines(keepends=True):
+        if item.startswith("file: "):
+            path = item[6:-1]
+        else:
+            rebuilt.append(path + ":" + item)
+    return wire if "".join(rebuilt) == source else None
+
+
+def _events(source: str, lines: list[str]) -> str | None:
+    """Only single-line ISO timestamped, space-separated key=value events."""
+    if not 3 <= len(lines) <= 20000 or not re.match(r"\d{4}-\d\d-\d\dT", source):
+        return None
+    rows = []
+    for line in lines:
+        fields = line.removesuffix("\n").removesuffix("\r").split(" ")
+        if (
+            len(fields) < 3
+            or not re.fullmatch(r"\d{4}-\d\d-\d\dT[0-9:.+Z-]+", fields[0])
+            or not re.fullmatch(r"[A-Z]+", fields[1])
+        ):
+            return None
+        row = {"timestamp": fields[0], "level": fields[1]}
+        for pair in fields[2:]:
+            key, sep, val = pair.partition("=")
+            if not sep or not re.fullmatch(r"[A-Za-z_][\w.-]*", key) or key in row:
+                return None
+            row[key] = val
+        rows.append(row)
+
+    def render(records: list[dict[str, Any]]) -> str:
+        newline = "\r\n" if "\r\n" in source else "\n"
+        return newline.join(
+            " ".join(
+                [row["timestamp"], row["level"], *(k + "=" + v for k, v in list(row.items())[2:])]
+            )
+            for row in records
+        ) + (newline if source.endswith("\n") else "")
+
+    return _table(source, rows, render)
 
 
 def _runs(lines: list[str]) -> str | None:
@@ -197,9 +304,13 @@ def view(
         method = "original"
         body = source
         best = initial
+        lines = source.splitlines(keepends=True)
         for kind, candidate in (
             *_json_candidates(source),
-            ("runs", _runs(source.splitlines(keepends=True))),
+            ("runs", _runs(lines)),
+            ("search_hits", _search(source, lines)),
+            ("csv_table", _delimited(source)),
+            ("log_table", _events(source, lines)),
         ):
             if candidate is not None and (size := measure(candidate)) < best:
                 method, body, best = kind, candidate, size

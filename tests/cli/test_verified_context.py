@@ -82,6 +82,79 @@ def test_select_order_and_types():
 
 
 @pytest.mark.parametrize(
+    "indent,method", [(None, "indexed_compact"), (2, "indexed_table"), (4, "indexed_indent_4")]
+)
+def test_table_variants_preserve_scalar_types(indent, method):
+    rows = [
+        {"row": j, "common": "repeating long label", "flag": True if j % 2 else 1, "unused": None}
+        for j in range(50)
+    ]
+    text = json.dumps(rows, indent=indent, separators=(",", ":") if indent is None else None)
+    result = view(text)
+    assert result["method"] == method
+    data = parse_json(result["body"])
+    assert data["constant"] == {"common": "repeating long label", "unused": None}
+    assert data["fields"] == ["row", "flag"]
+    assert type(data["records"][0][1]) is int
+    assert data["records"][1][1] is True
+
+
+@pytest.mark.parametrize("end", ["\n", "\r\n", ""])
+def test_search_hits_keep_source_order(end):
+    path = "C:\\repo\\src\\under_test.py"
+    lines = [f"{path}:{i}:left: right" for i in range(20)]
+    lines += ["src/test.ts:2:ok", lines[2]]
+    text = (end or "\n").join(lines) + end
+    result = view(text)
+    assert result["method"] == "search_hits"
+    assert result["body"].count("file: " + path + "\n") == 2
+    assert result["body"].endswith("2:left: right" + end)
+    assert view(text + "\nunrecognised")["body"] == text + "\nunrecognised"
+
+
+def test_exact_nested_rows():
+    rows = [
+        {"seq": i, "rate": -0.0 if i % 2 else 0.0, "nested": {"label": [True if i % 2 else 1]}}
+        for i in range(50)
+    ]
+    result = view(json.dumps(rows, separators=(",", ":")))
+    assert result["method"] == "indexed_compact"
+    records = parse_json(result["body"])["records"]
+    assert type(records[0][2]["label"][0]) is int
+    assert records[1][2]["label"][0] is True
+    assert str(records[1][1]) == "-0.0"
+
+
+def test_csv_and_key_value_round_trips():
+    text = "item,region,description\r\n" + "".join(
+        f'{n},constant-region-name,"a,b"\r\n' for n in range(50)
+    )
+    for src in (text, text[:-2]):
+        result = view(src)
+        assert result["method"] == "csv_table"
+        data = parse_json(result["body"])
+        assert data["constant"]["description"] == "a,b"
+        assert data["records"][12] == ["12"]
+    for src in (
+        text + "bad",
+        text.replace("region", "item", 1),
+        text.replace('"a,b"', '"unfinished', 1),
+    ):
+        assert view(src)["body"] == src
+    logs = "\n".join(
+        f"2026-01-01T01:02:{i:02}Z INFO source=worker-east-1 retry=no tag={i}" for i in range(50)
+    )
+    result = view(logs)
+    assert result["method"] == "log_table"
+    assert parse_json(result["body"])["records"][0][1] == "0"
+    for bad in (
+        logs.replace("tag=", "source=", 1),
+        logs.replace("retry=no", "retry=no reason=other", 1),
+    ):
+        assert view(bad)["body"] == bad
+
+
+@pytest.mark.parametrize(
     "text",
     [
         '[{"k":1,"v":false,"v":true}]',
@@ -226,6 +299,19 @@ def test_scope_time_conflicts_and_digest():
         verify_handoff(changed, dict(m, sha256=digest(changed)), **SCOPE)
 
 
+def test_request_cannot_establish_a_fact():
+    wire, m = fixture("missing")
+    pak = json.loads(wire)
+    pak["summary"] += "\nRecent established state:\n- " + FACT
+    pak["source"]["source_hash"] = digest(pak["summary"])
+    changed = json.dumps(pak)
+    trusted = dict(m, sha256=digest(changed))
+    with pytest.raises(ValueError):
+        verify_handoff(changed, trusted, **SCOPE)
+    records = dict(**SCOPE, facts={"REV-1": FACT})
+    assert verify_handoff(changed, trusted, **SCOPE, records=records)["recovered"] == ["REV-1"]
+
+
 ASSUMPTIONS = dict(
     system=1000,
     history=9000,
@@ -242,9 +328,23 @@ ASSUMPTIONS = dict(
 
 def test_cache_break_even():
     result = compare_paths(**ASSUMPTIONS)
+    assert result["break_even_read_weight"] == pytest.approx(2100 / 34000)
+    assert result["projected_benefit_at_weight"] == "above"
+    fixed = compare_paths(**dict(ASSUMPTIONS, resume_hit=0, seed_hit=0, later_hit=0))
+    assert (
+        fixed["break_even_read_weight"] is None and fixed["projected_benefit_at_weight"] == "always"
+    )
+    inverse = compare_paths(**dict(ASSUMPTIONS, history=500, turns=1, resume_hit=0, seed_hit=1))
+    assert inverse["break_even_read_weight"] == pytest.approx(0.7)
+    assert inverse["projected_benefit_at_weight"] == "below"
     assert result["resume"] == 4000 and result["handoff"] == 2700
     assert result["first_favorable_turn"] == 3 and result["projected_savings"] == 1300
     assert result["recommendation"] == "continue"
+    assert result["reason"] == "unverified_evidence"
+    sensitive = compare_paths(**dict(ASSUMPTIONS, turns=2, later_hit=0), verified=True)
+    assert sensitive["first_hit_range"][0] > 0
+    assert sensitive["cache_range"][0] < 0
+    assert sensitive["reason"] == "cache_sensitive" and sensitive["recommendation"] == "continue"
     assert compare_paths(**ASSUMPTIONS, verified=True)["recommendation"] == "consider_handoff"
     for changes in (dict(recovery=5000), dict(read_weight=0), dict(turns=1, seed_hit=1)):
         assert (
@@ -299,6 +399,8 @@ def test_forecast_history_is_point_in_time():
     assert res["neighbors"] == 25 and res["prefix"]["p90"] == 86
     assert res["recent_pace"] == res["prefix"]
     assert res["reserve"] == max(res["engine_p90"], 86)
+    assert res["historical_median"] == {"remaining": 23, "total": 43}
+    assert res["reserve_to_median"] == round(res["reserve"] / 43, 3)
     assert forecast(current, prior[:19])["status"] == "insufficient_history"
     assert (
         forecast(

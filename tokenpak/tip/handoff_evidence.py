@@ -76,11 +76,24 @@ def verify_handoff(
     # Only complete, standalone labelled lines are evidence. Scan the
     # entire summary for competing claims, including the next request.
     hits: dict[str, list[str]] = {}
+    # A request can quote a decision. It cannot establish that decision.
+    # Continue scanning requests for contradictions, including after the
+    # request boundary. A topic pivot has no established-state section.
+    in_state = False
+    ended = False
+    established = set()
     for line in pak.summary.splitlines():
+        if line in ("Next request:", "Task:"):
+            ended = True
+            in_state = False
+        if line == "Recent established state:" and not ended and pak.scope.topic != "topic_pivot":
+            in_state = True
         line = line.strip().removeprefix("- ").strip()
         label = re.match(r"[A-Za-z0-9_-]+", line)
         if label and label[0] in required:
             hits.setdefault(label[0], []).append(line)
+            if in_state:
+                established.add(label[0])
     facts = {}
     recovered = []
     for key, expected in required.items():
@@ -95,7 +108,9 @@ def verify_handoff(
             and candidates[0] != extra
         ):
             raise ValueError("conflicting evidence")
-        fact = candidates[0] if candidates else extra
+        if candidates and digest(candidates[0]) != expected:
+            raise ValueError("conflicting evidence")
+        fact = candidates[0] if key in established else extra
         if (
             not isinstance(fact, str)
             or not fact.startswith(key + " ")
@@ -105,7 +120,7 @@ def verify_handoff(
             or digest(fact) != expected
         ):
             raise ValueError("missing or invalid evidence")
-        if not candidates:
+        if key not in established:
             recovered.append(key)
         facts[key] = fact
     return {"status": "verified", "facts": facts, "recovered": recovered}
