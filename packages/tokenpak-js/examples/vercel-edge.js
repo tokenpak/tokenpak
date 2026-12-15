@@ -1,87 +1,53 @@
 /**
- * vercel-edge.js — TokenPak on Vercel Edge Functions
- *
- * Deploy as: /api/chat.js in a Next.js app
- *
- * This pattern works with Cloudflare Workers too.
+ * Fetch-compatible context preview. Bundle this file with the built SDK.
+ * The endpoint returns the exact user message to pass to a model.
+ * It never forwards the submitted context to another service.
  */
-
-// import { TokenPak, Block } from 'tokenpak';
+import { TokenPak } from '../dist/browser.mjs';
 
 export const config = { runtime: 'edge' };
 
-export default async function handler(req) {
-  const { messages, userQuestion } = await req.json();
-
-  // Build a TokenPak from the conversation
-  const pack = new TokenPak({
-    budget: 4000,  // Leave room for model response
-    metadata: {
-      task: 'chat_response',
-      source: 'service:edge_chat',
-    },
+function json(status, value) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
   });
+}
 
-  // System instructions (always kept — critical)
-  pack.add(new Block({
-    type: 'instructions',
-    id: 'system',
-    content: 'You are a helpful assistant. Be concise.',
-    priority: 'critical',
-  }));
-
-  // Recent conversation history (medium priority — may be dropped if over budget)
-  if (messages?.length > 0) {
-    const history = messages
-      .slice(-10)  // Last 10 messages max
-      .map(m => `${m.role}: ${m.content}`)
-      .join('\n');
-
-    pack.add(new Block({
-      type: 'conversation',
-      id: 'history',
-      content: history,
-      priority: 'medium',
-    }));
+export default async function handler(request) {
+  if (request.method !== 'POST') return json(405, { error: 'Use POST' });
+  let data;
+  try {
+    data = await request.json();
+  } catch {
+    return json(400, { error: 'Expected JSON' });
+  }
+  const { messages = [], userQuestion } = data ?? {};
+  if (typeof userQuestion !== 'string' || !userQuestion.trim() ||
+      !Array.isArray(messages) || messages.some(m =>
+        !['user', 'assistant'].includes(m?.role) || typeof m.content !== 'string')) {
+    return json(400, { error: 'Supply userQuestion and optional text messages' });
   }
 
-  // Current question (high priority — keep unless truly out of space)
-  pack.add(new Block({
-    type: 'evidence',
-    id: 'current_question',
-    content: userQuestion,
-    priority: 'high',
-  }));
-
-  // Compile with budget enforcement
-  const compiled = pack.compile();
-  const systemPrompt = compiled.toPrompt({ includeMetadata: false });
-
-  // Forward to your LLM API
-  const response = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${process.env.OPENAI_API_KEY}`,
-    },
-    body: JSON.stringify({
-      model: 'gpt-4o',
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userQuestion },
-      ],
-      max_tokens: 1000,
-    }),
+  const pack = new TokenPak({ metadata: { task: 'Review the latest question', source: 'edge' } });
+  pack.add({ type: 'instructions', id: 'question', priority: 'critical', content: userQuestion });
+  messages.slice(-10).forEach((message, index) => {
+    pack.add({
+      type: 'conversation', id: 'turn_' + index, priority: 'low',
+      content: message.role + ': ' + message.content,
+    });
   });
 
-  const result = await response.json();
-
-  return new Response(
-    JSON.stringify({
-      reply: result.choices[0].message.content,
-      tokenpak_id: compiled.id,
-      tokens_used: compiled.totalTokens,
-    }),
-    { headers: { 'Content-Type': 'application/json' } }
-  );
+  try {
+    const result = pack.compile({ strict: true, maxPromptTokens: 4000 });
+    return json(200, {
+      messages: [{ role: 'user', content: result.toPrompt() }],
+      estimatedPromptTokens: result.promptTokens,
+      dropped: result.report.blocksDropped,
+    });
+  } catch (error) {
+    if (error instanceof RangeError) return json(422, { error: 'The question exceeds the prompt budget' });
+    if (error instanceof TypeError) return json(400, { error: 'Invalid text input' });
+    throw error;
+  }
 }

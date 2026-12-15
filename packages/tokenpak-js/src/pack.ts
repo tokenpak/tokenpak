@@ -6,9 +6,11 @@
  */
 
 import { Block, BlockOptions, BlockType, RawBlock } from './block';
-import { CompiledPack, WireObject } from './compiled';
+import { CompiledPack, WireObject, promptHeader } from './compiled';
+import { applyBudget } from './compactor';
+import { assertWire } from './schema';
 import { Policy, PolicyOptions } from './policy';
-import { generateId, nowISO } from './utils';
+import { generateId, nowISO, requireCount } from './utils';
 
 /** TokenPak metadata */
 export interface PackMetadata {
@@ -58,11 +60,15 @@ export class TokenPak {
   policy?: Policy;
   metadata: Partial<PackMetadata>;
   private readonly _budget?: number;
+  private _version = '1.0';
+  private _created = nowISO();
+  private _schema = 'https://tokenpak.dev/schema/v1.0.json';
+  private _sections: Record<string, unknown> = {};
 
   constructor(options: TokenPakOptions = {}) {
     this.id = options.id ?? generateId('pak');
     this._budget = options.budget;
-    this.metadata = options.metadata ?? {};
+    this.metadata = options.metadata ? structuredClone(options.metadata) : {};
 
     if (options.policy) {
       if (options.policy instanceof Policy) {
@@ -127,7 +133,7 @@ export class TokenPak {
 
   /** Budget from policy or constructor option */
   get budget(): number | undefined {
-    return this.policy?.maxTokens ?? this._budget;
+    return this.policy?.inputLimit(this._budget) ?? this._budget;
   }
 
   /** Remaining token budget */
@@ -142,66 +148,54 @@ export class TokenPak {
    * Compile this pack to a serializable CompiledPack.
    * Applies simple budget enforcement if a budget is set.
    */
-  compile(): CompiledPack {
-    let blocks = [...this._blocks];
-
-    // Apply budget: drop lowest priority blocks if over budget
-    const maxTokens = this.budget;
-    if (maxTokens !== undefined) {
-      blocks = this._applyBudget(blocks, maxTokens);
+  compile(options: {strict?: boolean; maxPromptTokens?: number} = {}): CompiledPack {
+    const metadata = {
+      ...this.metadata,
+      task: this.metadata.task ?? 'tokenpak-js',
+      source: this.metadata.source ?? 'sdk:tokenpak-js',
+    };
+    const limit = options.maxPromptTokens;
+    if (limit !== undefined) requireCount(limit, 'maxPromptTokens', 1);
+    const prompt = limit === undefined ? undefined : {limit, header: promptHeader(metadata)};
+    const inputLimit = this.budget;
+    const {blocks, tokensRemoved, blocksDropped, violations} = applyBudget(
+      this._blocks, inputLimit ?? Number.MAX_SAFE_INTEGER, this.policy?.mode, this.policy, prompt,
+    );
+    const originalTokens = this.totalTokens;
+    const retainedTokens = originalTokens - tokensRemoved;
+    if (options.strict && violations.length) {
+      throw new RangeError('Protected blocks exceed the budget: ' + violations.join(', '));
     }
 
     const wire: WireObject = {
+      ...this._sections,
       header: {
-        version: '1.0',
+        version: this._version,
         id: this.id,
-        created: nowISO(),
-        schema: 'https://tokenpak.dev/schema/v1.0.json',
+        created: this._created,
+        schema: this._schema,
       },
-      metadata: {
-        task: this.metadata.task ?? 'tokenpak-js',
-        source: this.metadata.source ?? 'sdk:tokenpak-js',
-        ...(this.metadata.target && { target: this.metadata.target }),
-        ...(this.metadata.tags?.length && { tags: this.metadata.tags }),
-        ...(this.metadata.expires && { expires: this.metadata.expires }),
-      },
+      metadata,
       blocks: blocks.map(b => b.toJSON()),
     };
 
     if (this.policy) {
       wire.policies = this.policy.toJSON();
-    }
-
-    return new CompiledPack(wire);
-  }
-
-  /**
-   * Drop blocks by ascending priority until under budget.
-   * Never drops 'critical' blocks.
-   */
-  private _applyBudget(blocks: Block[], maxTokens: number): Block[] {
-    const total = blocks.reduce((s, b) => s + b.tokens, 0);
-    if (total <= maxTokens) return blocks;
-
-    const rankOrder = ['internal', 'low', 'medium', 'high', 'critical'];
-    const result = [...blocks];
-
-    for (const priority of rankOrder) {
-      if (priority === 'critical') break; // never drop critical
-
-      let current = result.reduce((s, b) => s + b.tokens, 0);
-      if (current <= maxTokens) break;
-
-      // Find removable blocks of this priority (last to first)
-      for (let i = result.length - 1; i >= 0 && current > maxTokens; i--) {
-        if (result[i].priority === priority) {
-          current -= result[i].tokens;
-          result.splice(i, 1);
+      // Keep a constructor fallback through serialization, even when the
+      // caller supplied a separate policy containing only a mode or limits.
+      if (this._budget !== undefined && this.policy.maxTokens === undefined) {
+        const compaction = wire.policies.compaction as Record<string, unknown>;
+        compaction.max_tokens = this._budget;
+        if (this.policy.budget?.total === undefined) {
+          wire.policies.budget = {...this.policy.budget, total: this._budget};
         }
       }
     }
-
-    return result;
+    if (options.strict) assertWire(wire);
+    return new CompiledPack(wire, {
+      inputLimit, originalTokens, retainedTokens, tokensRemoved, blocksDropped, violations,
+      overBudgetBy: Math.max(0, retainedTokens - (inputLimit ?? retainedTokens)),
+    });
   }
 
   // ── Serialization ────────────────────────────────────────────────────────
@@ -224,22 +218,22 @@ export class TokenPak {
   // ── Deserialization ───────────────────────────────────────────────────────
 
   /** Create a TokenPak from a JSON wire object */
-  static fromJSON(raw: WireObject): TokenPak {
+  static fromJSON(raw: unknown): TokenPak {
+    assertWire(raw);
+    const {header, metadata, blocks, policies, ...sections} = raw;
     const pack = new TokenPak({
-      id: raw.header?.id,
-      metadata: {
-        task: raw.metadata?.task,
-        source: raw.metadata?.source,
-        target: raw.metadata?.target,
-        tags: raw.metadata?.tags,
-        expires: raw.metadata?.expires,
-      },
-      policy: raw.policies
-        ? Policy.fromJSON(raw.policies as Record<string, unknown>)
+      id: header.id,
+      metadata,
+      policy: policies
+        ? Policy.fromJSON(policies)
         : undefined,
     });
 
-    for (const rawBlock of raw.blocks ?? []) {
+    pack._version = header.version;
+    pack._created = header.created;
+    pack._schema = header.schema ?? pack._schema;
+    pack._sections = structuredClone(sections);
+    for (const rawBlock of blocks) {
       pack.add(Block.fromJSON(rawBlock as RawBlock));
     }
 
@@ -248,7 +242,7 @@ export class TokenPak {
 
   /** Create a TokenPak from a JSON wire string */
   static fromWire(wireStr: string): TokenPak {
-    return TokenPak.fromJSON(JSON.parse(wireStr) as WireObject);
+    return TokenPak.fromJSON(JSON.parse(wireStr));
   }
 
   /** Merge multiple packs into one */
@@ -256,7 +250,7 @@ export class TokenPak {
     const merged = new TokenPak(opts);
     for (const pack of packs) {
       for (const block of pack.getBlocks()) {
-        merged.add(block);
+        merged.add(Block.fromJSON(block.toJSON()));
       }
     }
     return merged;

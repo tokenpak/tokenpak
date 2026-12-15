@@ -5,7 +5,7 @@
  */
 
 import { TokenPakHttpClient } from './client';
-import { Block, BlockRegistryStats, TokenPakConfig } from './types';
+import { Block, BlockRegistryStats, TokenPakConfig, TokenPakError } from './types';
 
 interface RawBlock {
   id: string;
@@ -60,8 +60,9 @@ export class BlockRegistry {
     try {
       const raw = await this.client.get<RawBlock>(`/blocks/${encodeURIComponent(id)}`);
       return toBlock(raw);
-    } catch {
-      return null;
+    } catch (err) {
+      if (err instanceof TokenPakError && err.statusCode === 404) return null;
+      throw err;
     }
   }
 
@@ -81,8 +82,9 @@ export class BlockRegistry {
     try {
       await this.client.post(`/blocks/${encodeURIComponent(id)}/delete`, {});
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if (err instanceof TokenPakError && err.statusCode === 404) return false;
+      throw err;
     }
   }
 

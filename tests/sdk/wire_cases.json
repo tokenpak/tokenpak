@@ -1,0 +1,184 @@
+{
+  "valid": {
+    "header": {
+      "version": "1.0",
+      "id": "pak_audit",
+      "created": "2024-02-29T00:01:00+01:30",
+      "schema": "https://example.org/pack.json"
+    },
+    "metadata": {
+      "task": "Fix queue order",
+      "source": "agent:test",
+      "tags": [
+        "review",
+        "🐍"
+      ]
+    },
+    "blocks": [
+      {
+        "type": "code",
+        "id": "queue.py",
+        "content": "def peek(q):\n    return q[0]",
+        "quality": 0.75,
+        "tokens": 12,
+        "priority": "high",
+        "provenance": {
+          "url": "file:///queue.py",
+          "score": 0.84
+        }
+      }
+    ],
+    "capabilities": {
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read local text",
+          "parameters": {
+            "type": "object"
+          }
+        }
+      ],
+      "skills": [
+        {
+          "id": "run",
+          "name": "test",
+          "description": "Test"
+        }
+      ],
+      "mcp_servers": [
+        {
+          "name": "local",
+          "uri": "mcp://local"
+        }
+      ],
+      "resources": [
+        {
+          "name": "readme",
+          "uri": "file:///README"
+        }
+      ]
+    },
+    "constraints": {
+      "guardrails": {
+        "max_cost_usd": 0.0015,
+        "max_tokens_output": 240,
+        "timeout_seconds": 5
+      },
+      "permissions": {
+        "can_modify_files": false
+      }
+    },
+    "state": {
+      "status": "in_progress",
+      "step_index": 0,
+      "total_steps": 2,
+      "checkpoints": [
+        {
+          "step": 0,
+          "pack_id": "q1"
+        }
+      ]
+    },
+    "policies": {
+      "budget": {
+        "total": 1000,
+        "per_block_max": 200,
+        "reserve_for_output": 200
+      },
+      "compaction": {
+        "mode": "balanced"
+      }
+    },
+    "provenance": {
+      "trust_level": "generated",
+      "transforms": [
+        {
+          "type": "compact"
+        }
+      ]
+    },
+    "embeddings": {
+      "model": "test",
+      "dimensions": 2,
+      "block_vectors": {
+        "queue.py": [
+          0.5,
+          -0.1
+        ]
+      }
+    }
+  },
+  "invalid": [
+    ["header.version", "1.0\n"],
+    ["header.id", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],
+    ["header.created", "2026-02-29T12:00:00Z"],
+    ["header.created", "2025-01-01"],
+    ["header.schema", "no scheme"],
+    ["metadata.expires", "2020-01-01T00:00:00"],
+    [
+      "metadata.tags",
+      [
+        {}
+      ]
+    ],
+    [
+      "metadata.tags",
+      [
+        "x",
+        "x"
+      ]
+    ],
+    [
+      "metadata.tags",
+      [
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      ]
+    ],
+    ["metadata.source", "  "],
+    [
+      "blocks",
+      [
+        null
+      ]
+    ],
+    [
+      "blocks.0.id",
+      [
+        "no"
+      ]
+    ],
+    ["blocks.0.type", {}],
+    ["blocks.0.priority", []],
+    ["blocks.0.quality", true],
+    ["blocks.0.tokens", true],
+    ["blocks.0.tokens", 9007199254740992],
+    ["blocks.0.compacted", "false"],
+    ["blocks.0.provenance.score", 2],
+    ["capabilities.tools", {}],
+    ["capabilities.tools.0.name", "bad-name"],
+    ["capabilities.skills.0", {}],
+    ["capabilities.resources.0.readable", 7],
+    ["constraints.guardrails.max_cost_usd", -1],
+    ["constraints.guardrails.max_tokens_output", 0],
+    ["constraints.guardrails.timeout_seconds", true],
+    ["constraints.permissions.can_modify_files", "yes"],
+    ["state.status", {}],
+    ["state.checkpoints.0", {}],
+    ["state.step_index", false],
+    ["policies.budget.total", -1],
+    ["policies.budget.reserve_for_output", -0.5],
+    ["policies.compaction.mode", []],
+    ["provenance.transforms.0.type", "none"],
+    ["provenance.trust_level", {}],
+    ["embeddings.dimensions", 0],
+    [
+      "embeddings.block_vectors",
+      {
+        "queue.py": [
+          "?"
+        ]
+      }
+    ],
+    ["unknown", 1]
+  ]
+}

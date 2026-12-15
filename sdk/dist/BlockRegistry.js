@@ -7,6 +7,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.BlockRegistry = void 0;
 const client_1 = require("./client");
+const types_1 = require("./types");
 function toBlock(raw) {
     return {
         id: raw.id,
@@ -42,8 +43,10 @@ class BlockRegistry {
             const raw = await this.client.get(`/blocks/${encodeURIComponent(id)}`);
             return toBlock(raw);
         }
-        catch {
-            return null;
+        catch (err) {
+            if (err instanceof types_1.TokenPakError && err.statusCode === 404)
+                return null;
+            throw err;
         }
     }
     /**
@@ -62,8 +65,10 @@ class BlockRegistry {
             await this.client.post(`/blocks/${encodeURIComponent(id)}/delete`, {});
             return true;
         }
-        catch {
-            return false;
+        catch (err) {
+            if (err instanceof types_1.TokenPakError && err.statusCode === 404)
+                return false;
+            throw err;
         }
     }
     /**

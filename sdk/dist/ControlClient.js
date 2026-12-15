@@ -24,6 +24,7 @@ exports.parseControlPlaneError = parseControlPlaneError;
 exports.parseRerouteHeaders = parseRerouteHeaders;
 exports.tipDirective = tipDirective;
 exports.prependTipDirective = prependTipDirective;
+const client_1 = require("./client");
 const axios_1 = __importDefault(require("axios"));
 const types_1 = require("./types");
 exports.DEFAULT_PROXY_URL = 'http://127.0.0.1:8766';
@@ -69,6 +70,24 @@ class SessionRerouteError extends types_1.TokenPakError {
     }
 }
 exports.SessionRerouteError = SessionRerouteError;
+const guardErrors = new Set([
+    'tokenpak_spend_guard_blocked',
+    'tokenpak_spend_guard_hard_blocked',
+    'tokenpak_spend_guard_unavailable',
+    'tokenpak_spend_guard_reservation_blocked',
+    'tokenpak_spend_guard_rolling_cap_blocked',
+    'tokenpak_spend_guard_pending',
+    'tokenpak_spend_guard_reprompt',
+]);
+function finiteAmount(value) {
+    if (typeof value === 'string' && value.trim() !== '')
+        value = Number(value);
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+function tokenCount(value) {
+    const n = finiteAmount(value);
+    return n !== null && Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
 /**
  * Translate a TokenPak HTTP 402 JSON body into a typed SpendGuardBlockedError
  * or SessionRerouteError, or return null if the payload is not a TIP 402 error.
@@ -84,19 +103,21 @@ function parseControlPlaneError(statusCode, body) {
     const errType = String(err.type ?? '');
     const message = String(err.message ?? 'TokenPak control-plane intervention (HTTP 402)');
     if (errType === 'tokenpak_reroute_recommended') {
-        const reasons = Array.isArray(err.reasons) ? err.reasons.map(String) : [];
-        const topicDrift = err.topic_drift && typeof err.topic_drift === 'object'
+        const reasons = Array.isArray(err.reasons)
+            ? err.reasons.filter((reason) => typeof reason === 'string')
+            : [];
+        const topicDrift = err.topic_drift && typeof err.topic_drift === 'object' && !Array.isArray(err.topic_drift)
             ? err.topic_drift
             : {};
         return new SessionRerouteError(message, {
             action: String(err.action ?? 'reroute'),
             cacheState: String(err.cache_state ?? 'unknown'),
-            continueHorizonUsd: Number(err.continue_horizon_usd ?? 0),
-            coldStartHorizonUsd: Number(err.cold_start_horizon_usd ?? 0),
-            savingsUsd: Number(err.savings_usd ?? 0),
-            savingsPct: Number(err.savings_pct ?? 0),
-            breakEvenTurns: typeof err.break_even_turns === 'number' ? err.break_even_turns : null,
-            tokensShed: Number(err.tokens_shed ?? 0),
+            continueHorizonUsd: finiteAmount(err.continue_horizon_usd) ?? 0,
+            coldStartHorizonUsd: finiteAmount(err.cold_start_horizon_usd) ?? 0,
+            savingsUsd: finiteAmount(err.savings_usd) ?? 0,
+            savingsPct: finiteAmount(err.savings_pct) ?? 0,
+            breakEvenTurns: tokenCount(err.break_even_turns),
+            tokensShed: tokenCount(err.tokens_shed) ?? 0,
             topicDrift,
             reasons,
             handoffPakPath: typeof err.handoff_pak_path === 'string' ? err.handoff_pak_path : null,
@@ -105,22 +126,19 @@ function parseControlPlaneError(statusCode, body) {
             raw: body,
         });
     }
-    if (errType === 'tokenpak_spend_guard_blocked' ||
-        errType === 'tokenpak_spend_guard_hard_blocked') {
+    if (guardErrors.has(errType)) {
+        const hard = errType === 'tokenpak_spend_guard_hard_blocked' ||
+            errType === 'tokenpak_spend_guard_rolling_cap_blocked';
         return new SpendGuardBlockedError(message, {
             errorType: errType,
             reason: String(err.reason ?? ''),
             thresholdHit: typeof err.threshold_hit === 'string' ? err.threshold_hit : null,
-            projectedInputTokens: typeof err.projected_input_tokens === 'number'
-                ? err.projected_input_tokens
-                : null,
-            projectedOutputTokens: typeof err.projected_output_tokens === 'number'
-                ? err.projected_output_tokens
-                : null,
-            projectedCostUsd: typeof err.projected_cost_usd === 'number' ? err.projected_cost_usd : null,
+            projectedInputTokens: tokenCount(err.projected_input_tokens),
+            projectedOutputTokens: tokenCount(err.projected_output_tokens),
+            projectedCostUsd: finiteAmount(err.projected_cost_usd),
             pendingId: typeof err.pending_id === 'string' ? err.pending_id : null,
             approvalPrompt: typeof err.approval_prompt === 'string' ? err.approval_prompt : null,
-            retryable: Boolean(err.retryable ?? errType !== 'tokenpak_spend_guard_hard_blocked'),
+            retryable: !hard && (err.retryable === undefined || err.retryable === true),
             raw: body,
         });
     }
@@ -136,20 +154,22 @@ function parseRerouteHeaders(headers) {
             continue;
         lowered[k.toLowerCase()] = Array.isArray(v) ? v[0] ?? '' : String(v);
     }
-    const action = lowered['x-tokenpak-reroute'];
+    const action = lowered['x-tokenpak-reroute']?.trim();
     if (!action) {
         return null;
     }
-    const parseNum = (raw) => {
-        if (raw === undefined || raw === '')
-            return null;
-        const n = Number(raw);
-        return Number.isFinite(n) ? n : null;
-    };
+    const mode = lowered['x-tokenpak-reroute-mode'];
+    const turns = tokenCount(lowered['x-tokenpak-reroute-break-even-turns']);
+    const bypassed = lowered['x-tokenpak-reroute-bypassed'];
+    const requestId = lowered['x-tokenpak-request-id'] || lowered['x-request-id'];
     return {
         action,
-        savingsUsd: parseNum(lowered['x-tokenpak-reroute-savings-usd']),
-        savingsPct: parseNum(lowered['x-tokenpak-reroute-savings-pct']),
+        ...(mode ? { mode } : {}),
+        ...(turns !== null ? { breakEvenTurns: turns } : {}),
+        ...(bypassed ? { bypassed: /^(true|yes|1)$/i.test(bypassed.trim()) } : {}),
+        ...(requestId ? { requestId } : {}),
+        savingsUsd: finiteAmount(lowered['x-tokenpak-reroute-savings-usd']),
+        savingsPct: finiteAmount(lowered['x-tokenpak-reroute-savings-pct']),
         cacheState: lowered['x-tokenpak-reroute-cache-state'] ??
             lowered['x-tokenpak-reroute-cache'] ??
             null,
@@ -165,18 +185,39 @@ function parseRerouteHeaders(headers) {
  * Format a canonical ``[TIP: ...]`` inline directive prefix.
  */
 function tipDirective(options) {
+    if (options.allow !== undefined && !['once', '15m', 'session'].includes(options.allow)) {
+        throw new RangeError('allow must be once, 15m or session.');
+    }
+    if (options.reroute !== undefined && !['skip', 'on'].includes(options.reroute)) {
+        throw new RangeError('reroute must be skip or on.');
+    }
+    for (const name of ['bypass', 'estimate', 'cancel']) {
+        if (options[name] !== undefined && typeof options[name] !== 'boolean') {
+            throw new TypeError(name + ' must be a boolean.');
+        }
+    }
+    if (options.reason !== undefined &&
+        (typeof options.reason !== 'string' || /[\ud800-\udfff]/u.test(options.reason))) {
+        throw new TypeError('reason must be valid Unicode text.');
+    }
     const parts = [];
     if (options.allow) {
         parts.push(`allow=${options.allow}`);
     }
-    if (options.bypass) {
-        parts.push('bypass=on');
+    if (options.bypass !== undefined) {
+        parts.push(options.bypass ? 'bypass=on' : 'bypass=off');
     }
     if (options.maxCostUsd !== undefined) {
-        parts.push(`max=$${options.maxCostUsd.toFixed(2).replace(/\.?0+$/, '')}`);
+        if (!Number.isFinite(options.maxCostUsd) || options.maxCostUsd < 0) {
+            throw new RangeError('maxCostUsd must be a finite, non-negative number.');
+        }
+        parts.push(`max=$${options.maxCostUsd}`);
     }
     if (options.maxTokens !== undefined) {
-        parts.push(`max=${Math.trunc(options.maxTokens)}_tokens`);
+        if (!Number.isSafeInteger(options.maxTokens) || options.maxTokens < 0) {
+            throw new RangeError('maxTokens must be a non-negative safe integer.');
+        }
+        parts.push(`max=${options.maxTokens}_tokens`);
     }
     if (options.estimate) {
         parts.push('estimate=on');
@@ -188,7 +229,7 @@ function tipDirective(options) {
         parts.push(`reroute=${options.reroute}`);
     }
     if (options.reason) {
-        const safe = options.reason.replace(/"/g, "'");
+        const safe = options.reason.replace(/"/g, "'").replace(/\]/g, '').trim();
         parts.push(`reason="${safe}"`);
     }
     if (parts.length === 0) {
@@ -215,6 +256,7 @@ class TokenPakControlClient {
     constructor(config = {}) {
         this.baseUrl = (config.baseUrl ?? exports.DEFAULT_PROXY_URL).replace(/\/+$/, '');
         this.timeoutMs = config.timeout ?? DEFAULT_CONTROL_TIMEOUT_MS;
+        (0, client_1.requireCount)(this.timeoutMs, 'timeout', 1);
         this.sessionId = config.sessionId;
         this.agentId = config.agentId;
         const headers = {
@@ -246,21 +288,12 @@ class TokenPakControlClient {
         });
     }
     wrapError(err) {
-        if (axios_1.default.isAxiosError(err)) {
-            const axiosErr = err;
-            if (axiosErr.code === 'ECONNREFUSED' || axiosErr.code === 'ENOTFOUND') {
-                return new types_1.TokenPakConnectionError(this.baseUrl, err);
-            }
-            if (axiosErr.code === 'ECONNABORTED' || axiosErr.message?.includes('timeout')) {
-                return new types_1.TokenPakTimeoutError(this.timeoutMs);
-            }
-            const typed402 = parseControlPlaneError(axiosErr.response?.status, axiosErr.response?.data);
-            if (typed402) {
-                return typed402;
-            }
-            return new types_1.TokenPakError(axiosErr.message, axiosErr.response?.status, err);
+        if (axios_1.default.isAxiosError(err) && err.response) {
+            const pause = parseControlPlaneError(err.response.status, err.response.data);
+            if (pause)
+                return pause;
         }
-        return new types_1.TokenPakError(String(err), undefined, err);
+        return (0, client_1.transportError)(err, this.baseUrl, this.timeoutMs);
     }
     async get(path, params) {
         try {
@@ -281,10 +314,14 @@ class TokenPakControlClient {
             throw this.wrapError(err);
         }
     }
-    async post(path, body, extraHeaders) {
+    async post(path, body, sessionId) {
         try {
             const resp = await this.http.post(path, body, {
-                headers: extraHeaders,
+                // null deliberately removes a default Axios session header for an
+                // explicit empty override. Undefined keeps the client's defaults.
+                headers: sessionId === undefined
+                    ? undefined
+                    : { 'X-TokenPak-Session': sessionId || null },
             });
             return resp.data;
         }
@@ -301,44 +338,74 @@ class TokenPakControlClient {
     async stats() {
         return this.get('/stats');
     }
-    async savings() {
-        return this.get('/savings');
+    async savings(since) {
+        return this.get('/savings', { since });
     }
     async forecast(req) {
+        if (req.maxTokens !== undefined)
+            (0, client_1.requireCount)(req.maxTokens, 'maxTokens');
         const payload = {
+            ...(req.extra ?? {}),
             model: req.model,
             messages: req.messages,
             ...(req.system !== undefined ? { system: req.system } : {}),
             ...(req.tools !== undefined ? { tools: req.tools } : {}),
             ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
-            ...(req.extra ?? {}),
         };
-        const sid = req.sessionId ?? this.sessionId;
-        return this.post('/v1/messages/forecast', payload, sid ? { 'X-TokenPak-Session': sid } : undefined);
+        if (req.sessionId !== undefined || this.sessionId !== undefined)
+            delete payload.session_id;
+        return this.post('/v1/messages/forecast', payload, req.sessionId);
     }
     async reroute(req) {
+        if (req.horizonTurns !== undefined) {
+            (0, client_1.requireCount)(req.horizonTurns, 'horizonTurns', 1);
+            if (req.horizonTurns > 1000)
+                throw new RangeError('horizonTurns must be <= 1000.');
+        }
+        if (req.maxTokens !== undefined)
+            (0, client_1.requireCount)(req.maxTokens, 'maxTokens');
+        if (req.historyTokens !== undefined)
+            (0, client_1.requireCount)(req.historyTokens, 'historyTokens');
+        if (req.systemTokens !== undefined)
+            (0, client_1.requireCount)(req.systemTokens, 'systemTokens');
+        if (req.drift !== undefined && (!Number.isFinite(req.drift) || req.drift < 0 || req.drift > 1)) {
+            throw new RangeError('drift must be a number between 0 and 1.');
+        }
+        if (req.emitHandoffPak !== undefined && typeof req.emitHandoffPak !== 'boolean') {
+            throw new TypeError('emitHandoffPak must be a boolean.');
+        }
+        if (req.cacheWarmth !== undefined && !['warm', 'expired', 'cold'].includes(req.cacheWarmth)) {
+            throw new RangeError('cacheWarmth must be warm, expired or cold.');
+        }
         const payload = {
+            ...(req.extra ?? {}),
             model: req.model,
             messages: req.messages,
             ...(req.system !== undefined ? { system: req.system } : {}),
             ...(req.tools !== undefined ? { tools: req.tools } : {}),
+            ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
             ...(req.horizonTurns !== undefined ? { horizon_turns: req.horizonTurns } : {}),
+            ...(req.historyTokens !== undefined ? { history_tokens: req.historyTokens } : {}),
+            ...(req.systemTokens !== undefined ? { system_tokens: req.systemTokens } : {}),
+            ...(req.drift !== undefined ? { drift: req.drift } : {}),
             ...(req.emitHandoffPak !== undefined
-                ? { emit_handoff_pak: req.emitHandoffPak }
+                ? { include_handoff: req.emitHandoffPak }
                 : {}),
-            ...(req.cacheWarmth !== undefined ? { cache_warmth: req.cacheWarmth } : {}),
-            ...(req.extra ?? {}),
+            ...(req.cacheWarmth !== undefined ? { cache_state: req.cacheWarmth } : {}),
         };
         const sid = req.sessionId ?? this.sessionId;
         if (sid) {
             payload.session_id = sid;
         }
-        return this.post('/v1/messages/reroute', payload, sid ? { 'X-TokenPak-Session': sid } : undefined);
+        else if (sid === '') {
+            delete payload.session_id;
+        }
+        return this.post('/v1/messages/reroute', payload, sid);
     }
     async sessionEconomics(req = {}) {
         const sid = req.sessionId ?? this.sessionId;
         const payload = sid ? { session_id: sid } : {};
-        return this.post('/v1/messages/session-economics', payload);
+        return this.post('/v1/messages/session-economics', payload, sid);
     }
     async countTokens(req) {
         const payload = {
@@ -347,9 +414,11 @@ class TokenPakControlClient {
             ...(req.system !== undefined ? { system: req.system } : {}),
             ...(req.tools !== undefined ? { tools: req.tools } : {}),
         };
-        return this.post('/v1/messages/count_tokens', payload);
+        return this.post('/v1/messages/count_tokens', payload, req.sessionId);
     }
     async cacheAudit(options = {}) {
+        if (options.hours != null)
+            (0, client_1.requireCount)(options.hours, 'hours', 1);
         const params = {
             hours: options.hours === null ? 'all' : options.hours ?? 24,
             model: options.model,
@@ -358,6 +427,8 @@ class TokenPakControlClient {
         return this.get('/v1/cache-audit', params);
     }
     async handoffs(options = {}) {
+        if (options.limit !== undefined)
+            (0, client_1.requireCount)(options.limit, 'limit', 1);
         return this.get('/v1/paks/handoffs', {
             limit: options.limit ?? 20,
             session_id: options.sessionId,

@@ -47,6 +47,7 @@ class TelemetryCollector {
      * @param model  Filter to a specific model
      */
     async list(limit = 100, model) {
+        (0, client_1.requireCount)(limit, 'limit');
         const params = new URLSearchParams({ limit: String(limit) });
         if (model)
             params.set('model', model);

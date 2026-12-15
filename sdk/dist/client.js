@@ -8,11 +8,34 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.TokenPakHttpClient = void 0;
+exports.requireCount = requireCount;
+exports.transportError = transportError;
 const axios_1 = __importDefault(require("axios"));
 const types_1 = require("./types");
 const DEFAULT_BASE_URL = 'http://localhost:8000';
 const DEFAULT_TIMEOUT_MS = 30000;
 const API_KEY_HEADER = 'X-API-Key';
+/** Keep invalid counts out of JSON, where Infinity and NaN would silently become null. */
+function requireCount(value, name, minimum = 0) {
+    if (!Number.isSafeInteger(value) || value < minimum) {
+        throw new RangeError(name + ' must be a safe integer >= ' + minimum);
+    }
+}
+/** Map provider-independent failures consistently in the service and control clients. */
+function transportError(err, baseUrl, timeoutMs) {
+    if (!axios_1.default.isAxiosError(err))
+        return new types_1.TokenPakError(String(err), undefined, err);
+    if (!err.response) {
+        if (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT' ||
+            /\b(?:timeout|timed out)\b/i.test(err.message)) {
+            return new types_1.TokenPakTimeoutError(timeoutMs);
+        }
+        if (['ECONNREFUSED', 'ENOTFOUND', 'ECONNRESET', 'EAI_AGAIN'].includes(err.code ?? '')) {
+            return new types_1.TokenPakConnectionError(baseUrl, err);
+        }
+    }
+    return new types_1.TokenPakError(err.message, err.response?.status, err);
+}
 function isSameOrigin(requestUrl, redirectUrl) {
     try {
         return new URL(requestUrl).origin === new URL(redirectUrl).origin;
@@ -25,6 +48,7 @@ class TokenPakHttpClient {
     constructor(config = {}) {
         this.baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
         this.timeoutMs = config.timeout ?? DEFAULT_TIMEOUT_MS;
+        requireCount(this.timeoutMs, 'timeout');
         this.http = axios_1.default.create({
             // Axios runs beforeRedirect on its Node HTTP adapter.
             adapter: 'http',
@@ -57,7 +81,7 @@ class TokenPakHttpClient {
             return resp.data;
         }
         catch (err) {
-            throw this.wrapError(err);
+            throw transportError(err, this.baseUrl, this.timeoutMs);
         }
     }
     async post(path, body) {
@@ -66,24 +90,11 @@ class TokenPakHttpClient {
             return resp.data;
         }
         catch (err) {
-            throw this.wrapError(err);
+            throw transportError(err, this.baseUrl, this.timeoutMs);
         }
     }
     async health() {
         return this.get('/health');
-    }
-    wrapError(err) {
-        if (axios_1.default.isAxiosError(err)) {
-            const axiosErr = err;
-            if (axiosErr.code === 'ECONNREFUSED' || axiosErr.code === 'ENOTFOUND') {
-                return new types_1.TokenPakConnectionError(this.baseUrl, err);
-            }
-            if (axiosErr.code === 'ECONNABORTED' || axiosErr.message?.includes('timeout')) {
-                return new types_1.TokenPakTimeoutError(this.timeoutMs);
-            }
-            return new types_1.TokenPakError(axiosErr.message, axiosErr.response?.status, err);
-        }
-        return new types_1.TokenPakError(String(err), undefined, err);
     }
 }
 exports.TokenPakHttpClient = TokenPakHttpClient;

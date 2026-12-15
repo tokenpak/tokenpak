@@ -1,93 +1,80 @@
-# TokenPak — TypeScript SDK (source only)
+# TokenPak TypeScript proxy client
 
-> TypeScript client for the local **TokenPak TIP Control Plane** (`http://127.0.0.1:8766`) — pre-send spend forecasting, automatic Session Reroute, prompt-cache forensics, saved TIP Handoff Paks, typed HTTP 402 errors, and `[TIP: ...]` directive helpers — plus legacy standalone HTTP compression/cache/block clients. Not published to npm.
+Preview a coding request against the local TIP control plane. Check cost and session estimates, inspect prompt-cache reuse and handle HTTP 402 pauses in application code. This SDK is source-only and is not published to npm.
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+For offline prompt compilation, the editable browser lab and JSON packs, see the [JavaScript pack library](../packages/tokenpak-js/README.md). Both private packages use the local name `tokenpak`. Use separate built paths to import both.
 
-## Installation
+## Development setup
 
-This package is source-only (not published to npm). Build it from this repository (see [Development Setup](#development-setup)) and import from `dist/`.
-
-## Requirements
-
-- Node.js ≥ 18
-- A running local TokenPak proxy (`tokenpak serve`, default `http://127.0.0.1:8766`) for `TokenPakControlClient`.
-- Legacy clients (`CompressionEngine`, `CacheManager`, `BlockRegistry`, `TelemetryCollector`) target a standalone HTTP service on `http://localhost:8000` (e.g., [`examples/api_server`](../examples/api_server)).
-
----
-
-## Development Setup
+Start at the repository root. The clean builds and tests used Windows 11
+Home build 26300 with Node.js 18.20.8 / npm 9.9.4, Node.js 20.18.0 / npm
+10.9.0, Node.js 22.18.0 / npm 10.9.3 and Node.js 24.18.0 / npm 11.16.0.
 
 ```bash
-cd sdk/
+cd sdk
 npm ci
 npm run build
-npm test
+npm test -- --runInBand
 ```
 
----
+## Try it without a server
 
-## Quick Start — TIP Control Plane (`http://127.0.0.1:8766`)
+From `sdk`, use CommonJS as shown or import the named exports from `./dist/index.js` in TypeScript.
 
-```typescript
-import {
-  TokenPakControlClient,
-  SpendGuardBlockedError,
-  SessionRerouteError,
-  parseRerouteHeaders,
-  prependTipDirective,
-} from './dist';
+```js
+const { prependTipDirective, parseControlPlaneError, SpendGuardBlockedError } =
+  require('./dist/index.js');
 
-const tp = new TokenPakControlClient({
-  baseUrl: 'http://127.0.0.1:8766',
-  sessionId: 'auth-refactor',
+const text = prependTipDirective('Review cart.py', { estimate: true, maxTokens: 600 });
+console.log(text);
+
+const pause = parseControlPlaneError(402, {
+  error: { type: 'tokenpak_spend_guard_blocked', reason: 'request limit' },
 });
-
-// 1. Pre-send calibrated spend & latency forecast
-const forecast = await tp.forecast({
-  model: 'claude-sonnet-4-6',
-  messages: [{ role: 'user', content: 'Refactor token refresh middleware' }],
-});
-
-// 2. Continue-vs-cold-start Session Reroute evaluation
-const decision = await tp.reroute({
-  model: 'claude-sonnet-4-6',
-  messages: [{ role: 'user', content: 'Switch to Kubernetes ingress rules' }],
-});
-
-// 3. Prompt-cache forensics & saved TIP-1.x Handoff Paks
-const audit = await tp.cacheAudit({ hours: 24 });
-const handoffs = await tp.handoffs({ limit: 10 });
-
-// 4. Canonical [TIP: ...] inline directives
-const prompt = prependTipDirective('Continue anyway', {
-  reroute: 'skip',
-  maxCostUsd: 2.5,
-});
-```
-
-### Handling HTTP 402 Interventions
-
-```typescript
-import {
-  parseControlPlaneError,
-  SpendGuardBlockedError,
-  SessionRerouteError,
-} from './dist';
-
-const err = parseControlPlaneError(response.status, responseBody);
-if (err instanceof SpendGuardBlockedError) {
-  console.log(err.reason, err.projectedCostUsd, err.isHardStop);
-} else if (err instanceof SessionRerouteError) {
-  console.log(err.savingsUsd, err.handoffPakPath, err.seedPrompt);
+if (pause instanceof SpendGuardBlockedError) {
+  console.log(pause.reason, pause.isHardStop);
 }
 ```
 
----
+`tipDirective` builds a leading TIP directive. `prependTipDirective` adds it to user text. Formatting a directive does not contact the proxy.
 
-## API Reference
+## Preview a real request
 
-### `TokenPakControlClient`
+Start the matching local TokenPak proxy with `tokenpak serve`. The function below contacts that proxy only when called. Pass the model, system, tools and messages intended for the next request.
+
+```typescript
+import {
+  TokenPakControlClient, SessionRerouteError, SpendGuardBlockedError,
+  type ForecastRequest,
+} from './dist/index.js';
+
+export async function preview(request: ForecastRequest) {
+  const client = new TokenPakControlClient({
+    baseUrl: 'http://127.0.0.1:8766',
+    sessionId: 'cart-fix',
+  });
+  try {
+    const forecast = await client.forecast(request);
+    const route = await client.reroute({
+      ...request, horizonTurns: 6, emitHandoffPak: false,
+    });
+    return { forecast, route };
+  } catch (error) {
+    if (error instanceof SpendGuardBlockedError) {
+      console.log(error.reason, error.projectedCostUsd, error.isHardStop);
+    } else if (error instanceof SessionRerouteError) {
+      console.log(error.savingsUsd, error.breakEvenTurns, error.handoffPakPath);
+    }
+    throw error;
+  }
+}
+```
+
+- `emitHandoffPak: false` previews without saving a handoff file. `horizonTurns` accepts 1 through 1,000. `cacheWarmth` accepts `warm`, `expired` or `cold`. Use explicit `historyTokens`, `systemTokens` or `drift` only when you have a measured or simulated value.
+- Let the caller review an intervention before retrying. `parseControlPlaneError(status, body)` also accepts parsed responses from other clients. `parseRerouteHeaders` extracts recommendations from response headers.
+- Estimates depend on pricing assumptions, cache reuse and local history. A new session can cost more if the previous prefix is still cached.
+
+## Proxy endpoints
 
 | Method | Proxy Endpoint | Purpose |
 |---|---|---|
@@ -102,10 +89,8 @@ if (err instanceof SpendGuardBlockedError) {
 | `cacheAudit(opts?)` | `GET /v1/cache-audit` | Prompt-cache hit rate & invalidation causes |
 | `handoffs(opts?)` | `GET /v1/paks/handoffs` | Saved TIP-1.x reroute Handoff Paks |
 
-### Legacy Standalone Clients (`http://localhost:8000`)
+## Standalone HTTP examples
 
-`CompressionEngine`, `CacheManager`, `BlockRegistry`, `TelemetryCollector`, and `TokenPakHttpClient` remain exported for backwards compatibility with standalone HTTP services implementing `/compress`, `/cache`, `/blocks`, and `/telemetry`.
+The older `CompressionEngine`, `CacheManager`, `BlockRegistry`, `TelemetryCollector` and `TokenPakHttpClient` target a separate service at `http://localhost:8000` by default. See [the example server](../examples/api_server/README.md) for the routes it implements. Point these clients at a service implementing the corresponding APIs.
 
-## License
-
-Apache-2.0 — see [LICENSE](../LICENSE)
+Licensed under [Apache-2.0](../LICENSE).

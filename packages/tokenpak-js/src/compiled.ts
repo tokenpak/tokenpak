@@ -6,6 +6,19 @@
  */
 
 import { Block } from './block';
+import { assertWire } from './schema';
+import { estimateTokens } from './utils';
+
+/** Local compilation facts. Wire payloads omit this report. */
+export interface BudgetReport {
+  inputLimit?: number;
+  originalTokens: number;
+  retainedTokens: number;
+  tokensRemoved: number;
+  blocksDropped: number;
+  overBudgetBy: number;
+  violations: string[];
+}
 
 /** Raw wire format object */
 export interface WireObject {
@@ -27,6 +40,53 @@ export interface WireObject {
   [key: string]: unknown;
 }
 
+/** The renderer and budget meter use the same literal headers. */
+export function promptHeader(meta: WireObject['metadata']): string {
+  return `[TokenPak: ${meta.task}]` + (meta.source ? `\nSource: ${meta.source}` : '');
+}
+
+export function blockHeader(block: WireObject['blocks'][number]): string {
+  return `## [${block.type.toUpperCase()}] ${block.id}\n`;
+}
+
+/** Render exactly the text used for estimating a full prompt. */
+export function renderPrompt(
+  meta: WireObject['metadata'],
+  blocks: WireObject['blocks'],
+  includeMetadata = true,
+): string {
+  const parts = includeMetadata ? [promptHeader(meta)] : [];
+
+  // Sort blocks by priority for prompt ordering
+  const priorityRank: Record<string, number> = {
+    critical: 0,
+    high: 1,
+    medium: 2,
+    low: 3,
+    internal: 4,
+  };
+
+  const sorted = [...blocks].sort((a, b) => {
+    const ra = priorityRank[a.priority ?? 'medium'] ?? 2;
+    const rb = priorityRank[b.priority ?? 'medium'] ?? 2;
+    return ra - rb;
+  });
+
+  // Keep indentation and trailing whitespace in the last source block.
+  for (const block of sorted) parts.push(blockHeader(block) + block.content);
+  return parts.join('\n\n');
+}
+
+/** Copy mutable JSON sections without serializing the source text again. */
+function copyWire(wire: WireObject): WireObject {
+  return {
+    ...structuredClone({...wire, blocks: []}),
+    blocks: wire.blocks.map(block => block.provenance
+      ? {...block, provenance: {...block.provenance}}
+      : {...block}),
+  };
+}
+
 /**
  * A compiled, ready-to-transmit TokenPak.
  *
@@ -35,15 +95,15 @@ export interface WireObject {
 export class CompiledPack {
   private readonly _wire: WireObject;
 
-  constructor(wire: WireObject) {
-    this._wire = wire;
+  constructor(wire: WireObject, readonly report?: BudgetReport) {
+    this._wire = copyWire(wire);
   }
 
   /**
-   * Return the raw wire object (plain JSON-serializable).
+   * Return a detached object that the caller can edit without changing this result.
    */
   toJSON(): WireObject {
-    return this._wire;
+    return copyWire(this._wire);
   }
 
   /**
@@ -63,50 +123,24 @@ export class CompiledPack {
   /**
    * Convert to a plain-text prompt string.
    *
-   * Renders blocks in priority order, tagged by type. Suitable for
-   * injecting directly into an LLM system prompt.
+   * Render blocks in priority order, tagged by type. Use a user message
+   * for context containing user input or external sources.
    *
    * @param opts.includeMetadata - Include task/source header (default: true)
    */
   toPrompt(opts: { includeMetadata?: boolean } = {}): string {
     const includeMetadata = opts.includeMetadata ?? true;
-    const parts: string[] = [];
+    return renderPrompt(this._wire.metadata, this._wire.blocks, includeMetadata);
+  }
 
-    if (includeMetadata) {
-      const meta = this._wire.metadata;
-      parts.push(`[TokenPak: ${meta.task}]`);
-      if (meta.source) parts.push(`Source: ${meta.source}`);
-      parts.push('');
-    }
-
-    // Sort blocks by priority for prompt ordering
-    const priorityRank: Record<string, number> = {
-      critical: 0,
-      high: 1,
-      medium: 2,
-      low: 3,
-      internal: 4,
-    };
-
-    const sorted = [...this._wire.blocks].sort((a, b) => {
-      const ra = priorityRank[a.priority ?? 'medium'] ?? 2;
-      const rb = priorityRank[b.priority ?? 'medium'] ?? 2;
-      return ra - rb;
-    });
-
-    for (const block of sorted) {
-      const header = `## [${block.type.toUpperCase()}] ${block.id}`;
-      parts.push(header);
-      parts.push(block.content);
-      parts.push('');
-    }
-
-    return parts.join('\n').trimEnd();
+  /** Estimate including task, source, headings and block separators. */
+  get promptTokens(): number {
+    return estimateTokens(this.toPrompt());
   }
 
   /** Total token count across all blocks */
   get totalTokens(): number {
-    return this._wire.blocks.reduce((sum, b) => sum + (b.tokens ?? 0), 0);
+    return this._wire.blocks.reduce((sum, b) => sum + (b.tokens ?? estimateTokens(b.content)), 0);
   }
 
   /** Pack ID */
@@ -123,14 +157,14 @@ export class CompiledPack {
    * Deserialize from a wire format JSON string.
    */
   static fromWire(wireStr: string): CompiledPack {
-    const obj = JSON.parse(wireStr) as WireObject;
-    return new CompiledPack(obj);
+    return CompiledPack.fromObject(JSON.parse(wireStr));
   }
 
   /**
    * Deserialize from a wire format object.
    */
-  static fromObject(obj: WireObject): CompiledPack {
+  static fromObject(obj: unknown): CompiledPack {
+    assertWire(obj);
     return new CompiledPack(obj);
   }
 }

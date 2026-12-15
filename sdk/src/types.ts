@@ -50,7 +50,7 @@ export interface CompressResult {
   savingsPct: number;
   /** Whether this result was served from cache */
   cacheHit: boolean;
-  /** Round-trip time in milliseconds */
+  /** Server processing time in milliseconds */
   elapsedMs: number;
 }
 
@@ -60,7 +60,7 @@ export interface ConversationMessage {
 }
 
 export interface ConversationCompressOptions {
-  /** Number of recent messages to keep uncompressed (default: 3) */
+  /** Number of recent user/assistant pairs to keep uncompressed (default: 3) */
   keepRecent?: number;
   /** Target total token budget (default: 4000) */
   targetTokens?: number;
