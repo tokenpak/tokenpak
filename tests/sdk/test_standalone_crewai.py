@@ -381,3 +381,128 @@ def test_tracking_failure_warning_does_not_hide_value_errors(tmp_path):
     assert any("tracking failed" in str(w.message) for w in seen)
     assert h.receive_handoff_wire(wire)["to_agent"] == "stranger"
     assert mgr.list_handoffs() == []
+
+
+def _cycle():
+    items = []
+    items.append(items)
+    return items
+
+
+def _deep(depth):
+    value = "leaf"
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    ("values", "match"),
+    [
+        ({1: "x"}, "names must be text"),
+        ({"\ud800": "x"}, "variable name"),
+        ({"t": "\ud800"}, "'t'"),
+        ({"t": math.nan}, "finite"),
+        ({"t": -math.inf}, "finite"),
+        ({"t": object()}, "'t' must be null"),
+        ({"t": ("a",)}, "'t' must be null"),
+        ({"t": b"x"}, "'t' must be null"),
+        ({"t": {1, 2}}, "'t' must be null"),
+        ({"t": [1, [b"x"]]}, "'t' must be null"),
+        ({"t": {1: "x"}}, "keys must be text"),
+        ({"t": {"\ud800": 1}}, "'t' key"),
+        ({"t": {"k": ["\ud800"]}}, "'t'"),
+        ({"t": _cycle()}, "contain itself"),
+        ({"inputs": [1]}, "inputs must be an object"),
+        ({"inputs": "topic"}, "inputs must be an object"),
+        ({"inputs": 5}, "inputs must be an object"),
+        ({"inputs": {"a": object()}}, "'inputs' must be null"),
+        ({"inputs": {"a": 1}, "topic": "x"}, "not both: 'topic'"),
+    ],
+)
+def test_kickoff_args_refuses_values_crewai_cannot_carry(values, match):
+    with pytest.raises(ValueError, match=match):
+        _kickoff_args(NativeCrew().kickoff, values)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, True, 0, -1, 1.5, 10**400, "", "text", [], {}, {"a": [1, {"b": None}]}, _deep(100000)],
+)
+def test_kickoff_args_accepts_what_crewai_interpolates(value):
+    assert _kickoff_args(NativeCrew().kickoff, {"t": value}) == {"inputs": {"t": value}}
+    shared = [1, 2]
+    assert (
+        _kickoff_args(KeywordCrew().kickoff, {"a": shared, "b": shared, "c": value})["b"] is shared
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "values"),
+    [
+        (NativeCrew().kickoff, {"inputs": None}),
+        (NativeCrew().kickoff, {"inputs": {}}),
+        (ControlledCrew().kickoff, {"inputs": {"a": 1}, "verbose": True}),
+        (KeywordCrew().kickoff, {"inputs": {"a": 1}, "topic": "x"}),
+        (NoInputs().kickoff, {"inputs": {"a": 1}, "topic": "x"}),
+    ],
+)
+def test_kickoff_args_keeps_explicit_inputs_the_method_can_take(method, values):
+    assert _kickoff_args(method, values) == values
+
+
+@pytest.mark.parametrize("error", [TypeError, ValueError])
+def test_kickoff_args_passes_values_through_when_no_signature_is_known(monkeypatch, error):
+    def no_signature(method):
+        raise error("no signature")
+
+    monkeypatch.setattr(crew_module._inspect, "signature", no_signature)
+    assert _kickoff_args(NativeCrew().kickoff, {"topic": "x"}) == {"topic": "x"}
+
+
+def test_kickoff_args_returns_a_new_mapping():
+    for values in ({"inputs": {"a": 1}}, {"topic": "x"}):
+        result = _kickoff_args(KeywordCrew().kickoff, values)
+        assert result == values and result is not values
+        result["extra"] = 1
+        assert "extra" not in values
+
+
+@pytest.mark.parametrize(("budget", "rate"), [(27, 9 / 997), (54, 9 / 997), (63, 21 / 997)])
+def test_fitted_state_stays_within_the_budget_after_rounding(budget, rate):
+    h = TokenPakHandoff(budget=budget, avg_tokens_per_char=rate, manager=Mock())
+    text = h._compress_state({"k": "x" * 100000})
+    assert text.startswith("k: x") and text.endswith("...")
+    assert math.ceil(len(text) * rate) <= budget
+    assert math.ceil((len(text) + 1) * rate) > budget
+
+
+def test_deeply_nested_state_values_are_refused_by_name():
+    manager = Mock()
+    with pytest.raises(ValueError, match="state value"):
+        TokenPakHandoff(manager=manager).prepare_handoff({"k": _deep(100000)}, "a", "b")
+    with pytest.raises(ValueError, match=r"extra_blocks\[0\]\.metadata"):
+        TokenPakHandoff(manager=manager).prepare_handoff(
+            {},
+            "a",
+            "b",
+            extra_blocks=[HandoffBlock("note", "n", "x", metadata={"d": _deep(100000)})],
+        )
+    manager.create_handoff.assert_not_called()
+
+
+@pytest.mark.parametrize("blocks", [{}, [5], [None], ["block"], [[]]])
+def test_wire_blocks_must_be_objects(blocks):
+    with pytest.raises(ValueError, match=r"pack\.blocks must be a list of objects"):
+        TokenPakHandoff().receive_handoff_wire(_wire(pack={"blocks": blocks}))
+
+
+def test_rendered_wire_is_checked_even_when_a_subclass_fits_the_state():
+    class Loose(TokenPakHandoff):
+        def _compress_state(self, state, *, reserved=0):
+            return "x" * 400
+
+    manager = Mock()
+    with pytest.raises(ValueError, match="Rendered handoff exceeds budget"):
+        Loose(budget=50, manager=manager).prepare_handoff({"k": "v"}, "a", "b")
+    manager.create_handoff.assert_not_called()
