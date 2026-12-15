@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -36,10 +37,13 @@ import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from heapq import nlargest
 from pathlib import Path
 from typing import Any, Literal, Mapping, Optional, Union
 
 from tokenpak import _json_output, _paths
+from tokenpak.core._limits import check_count, check_fraction
+from tokenpak.tip.control_plane_contract import MAX_REROUTE_TURNS
 
 RerouteMode = Literal["off", "advise", "enforce"]
 RerouteAction = Literal["continue", "warn_reroute", "reroute"]
@@ -144,10 +148,6 @@ _FILE_PATH_RE = re.compile(
 
 _IDENT_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b")
 _WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{2,}")
-_REROUTE_SKIP_RE = re.compile(
-    r"^\s*\[TIP:[^\]]*\b(?:reroute\s*=\s*(?:skip|off|no)|allow\s*=\s*(?:once|15m|session|on|true|1)|bypass(?:\s*=\s*(?:on|true|1|yes))?)\b[^\]]*\]",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True)
@@ -231,22 +231,28 @@ def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> Rerou
 
     def _int(env_k: str, key: str, default: int, lo: int = 0) -> int:
         v = os.environ.get(env_k, raw.get(key, default))
+        if isinstance(v, bool) or isinstance(v, float) and not v.is_integer():
+            return default
         try:
-            return max(lo, int(v))
-        except (TypeError, ValueError):
+            n = int(v)
+            return max(lo, n) if n < 2**53 else default
+        except (TypeError, ValueError, OverflowError):
             return default
 
     def _float(env_k: str, key: str, default: float, lo: float = 0.0) -> float:
         v = os.environ.get(env_k, raw.get(key, default))
         try:
-            return max(lo, float(v))
-        except (TypeError, ValueError):
+            n = float(v)
+            return max(lo, n) if math.isfinite(n) and not isinstance(v, bool) else default
+        except (TypeError, ValueError, OverflowError):
             return default
 
     return RerouteConfig(
         enabled=enabled and mode != "off",
         mode=mode,
-        horizon_turns=_int("TOKENPAK_REROUTE_HORIZON_TURNS", "horizon_turns", 6, lo=1),
+        horizon_turns=min(
+            MAX_REROUTE_TURNS, _int("TOKENPAK_REROUTE_HORIZON_TURNS", "horizon_turns", 6, lo=1)
+        ),
         min_history_tokens=_int(
             "TOKENPAK_REROUTE_MIN_HISTORY_TOKENS", "min_history_tokens", 12_000, lo=0
         ),
@@ -351,6 +357,9 @@ class RerouteDecision:
     seed_prompt: Optional[str] = None
     tip_handoff_pak: Optional[dict[str, Any]] = None
     bypassed: bool = False
+    pricing_source: str = "fallback"
+    rate_bands: tuple[str, ...] = ()
+    assumed_cache_rates: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -378,6 +387,9 @@ class RerouteDecision:
             "savings_usd": round(self.savings_usd, 6),
             "savings_pct": round(self.savings_pct, 2),
             "economics": {
+                "pricing_source": self.pricing_source,
+                "rate_bands": list(self.rate_bands),
+                "assumed_cache_rates": self.assumed_cache_rates,
                 "continue_horizon_usd": round(self.continue_cost_usd, 6),
                 "cold_start_horizon_usd": round(self.cold_start_cost_usd, 6),
                 "turn1_continue_usd": round(self.turn1_continue_usd, 6),
@@ -403,23 +415,45 @@ class RerouteDecision:
 
     def response_headers(self) -> dict[str, str]:
         """Compact advisory HTTP headers safe for every proxy response."""
-        hdrs = {
-            "X-TokenPak-Reroute": self.action,
-            "X-TokenPak-Reroute-Cache-State": self.cache_state,
-            "X-TokenPak-Reroute-Savings-Usd": f"{self.savings_usd:.4f}",
-            "X-TokenPak-Reroute-Savings-Pct": f"{self.savings_pct:.1f}",
-            "X-TokenPak-Reroute-Drift": f"{self.topic_drift.score:.2f}:{self.topic_drift.label}",
-        }
-        if self.break_even_turns is not None:
-            hdrs["X-TokenPak-Reroute-Break-Even-Turns"] = str(self.break_even_turns)
-        if self.handoff_pak_path:
-            hdrs["X-TokenPak-Reroute-Handoff-Path"] = self.handoff_pak_path
-        return hdrs
+        from tokenpak.tip.control_plane_contract import RerouteHeaderContract
+
+        return RerouteHeaderContract(
+            action=self.action,
+            cache_state=self.cache_state,
+            savings_usd=self.savings_usd,
+            savings_pct=self.savings_pct,
+            drift=f"{self.topic_drift.score:.2f}:{self.topic_drift.label}",
+            break_even_turns=self.break_even_turns,
+            handoff_pak_path=self.handoff_pak_path,
+            bypassed=self.bypassed,
+        ).to_headers()
 
 
 # ---------------------------------------------------------------------------
 # Helpers: message text extraction, token breakdown, topic drift, history lookup
 # ---------------------------------------------------------------------------
+
+
+def _session_messages(body: Mapping[str, Any]) -> list[Any]:
+    """Normalize chat and Responses input without touching provider-owned items."""
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        return messages
+    items = body.get("input")
+    if isinstance(items, str):
+        return [{"role": "user", "content": items}]
+    history: list[Any] = []
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("role"):
+                history.append(item)
+            elif item.get("type") == "function_call":
+                history.append({"role": "assistant", "function_call": item})
+            elif item.get("type") == "function_call_output":
+                history.append({"role": "tool", "content": item.get("output", "")})
+    return history
 
 
 def _message_text(msg: Any) -> str:
@@ -443,18 +477,36 @@ def _message_text(msg: Any) -> str:
 
 def has_reroute_skip_directive(body: Mapping[str, Any]) -> bool:
     """Return True if the latest user message starts with ``[TIP: reroute=skip]`` / ``allow=once``."""
-    msgs = body.get("messages")
-    if not isinstance(msgs, list) or not msgs:
+    msgs = _session_messages(body)
+    if not msgs:
         return False
     for msg in reversed(msgs):
         if isinstance(msg, Mapping) and msg.get("role") == "user":
-            txt = _message_text(msg)
-            return bool(_REROUTE_SKIP_RE.match(txt))
+            from tokenpak.proxy.spend_guard.tip_header import parse_tip_header
+
+            # As with stripping, inspect only the first text segment. A quoted
+            # reason or a later content block must never act as a directive.
+            content = msg.get("content")
+            if isinstance(content, list):
+                content = next(
+                    (
+                        part.get("text")
+                        for part in content
+                        if isinstance(part, Mapping) and part.get("type") in ("text", "input_text")
+                    ),
+                    None,
+                )
+            if not isinstance(content, str):
+                return False
+            directive, _ = parse_tip_header(content)
+            return bool(
+                directive and (directive.allow_scope or directive.bypass or directive.reroute_skip)
+            )
     return False
 
 
 def _extract_terms_and_files(text: str) -> tuple[set[str], set[str], set[str]]:
-    files = {m.group(0).lower() for m in _FILE_PATH_RE.finditer(text)}
+    files = {m.group(0).lower() for m in _FILE_PATH_RE.finditer(text.replace("\\", "/"))}
     idents = {m.group(0).lower() for m in _IDENT_RE.finditer(text)}
     words = {
         m.group(0).lower() for m in _WORD_RE.finditer(text) if m.group(0).lower() not in _STOPWORDS
@@ -566,59 +618,60 @@ def compute_topic_drift(
 
 def decompose_request_tokens(body: Mapping[str, Any]) -> tuple[int, int, int, bool]:
     """Return ``(system_and_tools_tokens, history_tokens, current_turn_tokens, has_cache_markers)``."""
-    from tokenpak.proxy.token_cache import count_tokens
+    from tokenpak.core.tokens import count_tokens
 
     has_cache_markers = False
-    sys_tokens = 0
-    system = body.get("system", "")
-    if isinstance(system, str):
-        sys_tokens += count_tokens(system)
-    elif isinstance(system, list):
-        for block in system:
-            if isinstance(block, Mapping):
-                if block.get("cache_control"):
-                    has_cache_markers = True
-                txt = block.get("text", "")
-                if isinstance(txt, str):
-                    sys_tokens += count_tokens(txt)
-            elif isinstance(block, str):
-                sys_tokens += count_tokens(block)
 
+    def count_value(value: Any) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, str):
+            return count_tokens(value)
+        return count_tokens(json.dumps(value, separators=(",", ":"), ensure_ascii=False))
+
+    def content_tokens(content: Any) -> int:
+        nonlocal has_cache_markers
+        if not isinstance(content, list):
+            return count_value(content)
+        total = 0
+        for block in content:
+            if not isinstance(block, Mapping):
+                total += count_value(block)
+                continue
+            if block.get("cache_control"):
+                has_cache_markers = True
+            if block.get("type") == "tool_use":
+                total += count_value(block.get("name")) + count_value(block.get("input"))
+            else:
+                total += count_value(block.get("text") or block.get("content"))
+        return total
+
+    sys_tokens = content_tokens(body.get("system", body.get("instructions")))
     for tool in body.get("tools") or []:
         if not isinstance(tool, Mapping):
             continue
         if tool.get("cache_control"):
             has_cache_markers = True
-        sys_tokens += count_tokens(str(tool.get("name", "")))
-        sys_tokens += count_tokens(str(tool.get("description", "")))
-        schema = tool.get("input_schema") or tool.get("parameters")
+        function = tool.get("function")
+        spec = function if isinstance(function, Mapping) else tool
+        sys_tokens += count_value(spec.get("name")) + count_value(spec.get("description"))
+        schema = spec.get("input_schema", spec.get("parameters"))
         if isinstance(schema, Mapping):
-            sys_tokens += count_tokens(json.dumps(schema, separators=(",", ":")))
+            sys_tokens += count_value(schema)
 
-    msgs = body.get("messages") or []
-    hist_tokens = 0
-    cur_tokens = 0
-    if isinstance(msgs, list) and msgs:
-        for i, msg in enumerate(msgs):
+    msgs = _session_messages(body)
+    hist_tokens = cur_tokens = 0
+    if isinstance(msgs, list):
+        for msg in msgs:
             if not isinstance(msg, Mapping):
                 continue
-            content = msg.get("content", "")
-            toks = 0
-            if isinstance(content, str):
-                toks = count_tokens(content)
-            elif isinstance(content, list):
-                for block in content:
-                    if isinstance(block, Mapping):
-                        if block.get("cache_control"):
-                            has_cache_markers = True
-                        txt = block.get("text") or block.get("content") or ""
-                        toks += count_tokens(str(txt))
-                    elif isinstance(block, str):
-                        toks += count_tokens(block)
-            if i < len(msgs) - 1:
-                hist_tokens += toks
+            tokens = content_tokens(msg.get("content"))
+            tokens += count_value(msg.get("tool_calls") or msg.get("function_call"))
+            if msg.get("role") in ("system", "developer"):
+                sys_tokens += tokens
             else:
-                cur_tokens += toks
+                hist_tokens += cur_tokens
+                cur_tokens = tokens
 
     return sys_tokens, hist_tokens, cur_tokens, has_cache_markers
 
@@ -629,11 +682,49 @@ def _parse_iso_epoch(ts: str) -> Optional[float]:
     try:
         cleaned = ts.strip().replace("Z", "+00:00")
         dt = datetime.fromisoformat(cleaned)
-        if dt.tzinfo is None:
+        # SQLite datetime('now') is UTC. The monitor's offset-free T
+        # timestamps are local. Explicit ISO offsets always take precedence.
+        if dt.tzinfo is None and "T" not in cleaned:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
     except Exception:
         return None
+
+
+def _session_rows(
+    conn: sqlite3.Connection,
+    columns: set[str],
+    *,
+    session_id: str | None = None,
+    cutoff: float | None = None,
+) -> sqlite3.Cursor:
+    """Project only the measurements used here and ignore unsuccessful calls."""
+    names = (
+        "session_id",
+        "model",
+        "timestamp",
+        "input_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+    )
+    selected = ", ".join(name for name in names if name in columns)
+    order = "id" if "id" in columns else "rowid"
+    filters = ["status_code BETWEEN 200 AND 299"] if "status_code" in columns else []
+    params: list[Any] = []
+    if session_id is not None:
+        filters.append("session_id = ?")
+        params.append(session_id)
+        ordering = f"ORDER BY {order} DESC LIMIT 1"
+    else:
+        filters.append("session_id IS NOT NULL AND TRIM(session_id) != ''")
+        if cutoff is not None and "timestamp" in columns:
+            # Cheap date prefilter. The exact pass below respects offsets.
+            filters.append("timestamp >= ?")
+            params.append(datetime.fromtimestamp(cutoff - 86400, timezone.utc).date().isoformat())
+        ordering = f"ORDER BY {order} ASC"
+    return conn.execute(
+        f"SELECT {selected} FROM requests WHERE {' AND '.join(filters)} {ordering}", params
+    )
 
 
 def _read_session_cache_context(
@@ -654,7 +745,7 @@ def _read_session_cache_context(
         return None, None, None, None
 
     try:
-        conn = sqlite3.connect(str(path), timeout=2.0)
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
     except Exception:
         return None, None, None, None
 
@@ -664,10 +755,7 @@ def _read_session_cache_context(
         if not cols or "session_id" not in cols:
             return None, None, None, None
         conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM requests WHERE session_id = ? ORDER BY id DESC LIMIT 1",
-            (session_id,),
-        ).fetchone()
+        row = _session_rows(conn, cols, session_id=session_id).fetchone()
         if row is None:
             return None, None, None, None
 
@@ -695,33 +783,18 @@ def _read_session_cache_context(
         conn.close()
 
 
-def _model_rates(model: str) -> tuple[float, float, float, float, Optional[int]]:
-    """Return ``(input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, context_window)``."""
-    from tokenpak.models import get_pricing
-
-    pricing = get_pricing(model) if model else None
+def _model_rates(pricing: Any) -> tuple[float, float, float, float]:
+    """Normalize the selected catalog row or rate band for one path."""
     inp = float(pricing.input_per_mtok) if pricing is not None else 3.0
     out = float(pricing.output_per_mtok) if pricing is not None else 15.0
-    cr = (
-        float(pricing.cache_read_per_mtok)
-        if pricing is not None and pricing.cache_read_per_mtok is not None
-        else inp * 0.10
+    cr = getattr(pricing, "cache_read_per_mtok", None)
+    cw = getattr(pricing, "cache_write_per_mtok", None)
+    return (
+        inp,
+        out,
+        float(cr) if cr is not None else inp * 0.10,
+        float(cw) if cw is not None else inp * 1.25,
     )
-    cw = (
-        float(pricing.cache_write_per_mtok)
-        if pricing is not None and pricing.cache_write_per_mtok is not None
-        else inp * 1.25
-    )
-
-    ctx_win: Optional[int] = None
-    try:
-        from tokenpak.proxy.spend_guard._context_window import get_context_window
-
-        ctx_win = get_context_window(model)
-    except Exception:
-        ctx_win = None
-
-    return inp, out, cr, cw, ctx_win
 
 
 def _usd(tokens: float, rate_per_mtok: float) -> float:
@@ -759,7 +832,7 @@ def build_reroute_handoff_pak(
         PakSubtype,
     )
 
-    msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
+    msgs = _session_messages(body)
     last_user = ""
     recent_assistant: list[str] = []
     files_seen: set[str] = set()
@@ -768,13 +841,13 @@ def build_reroute_handoff_pak(
         txt = _message_text(msg).strip()
         if not txt:
             continue
-        for m in _FILE_PATH_RE.finditer(txt):
+        for m in _FILE_PATH_RE.finditer(txt.replace("\\", "/")):
             files_seen.add(m.group(0))
         role = msg.get("role") if isinstance(msg, Mapping) else ""
         if role == "user":
             last_user = txt
         elif role == "assistant" and idx >= max(0, len(msgs) - 6):
-            first_lines = [ln.strip() for ln in txt.splitlines() if ln.strip()][:3]
+            first_lines = [ln.strip() for ln in txt[:1024].splitlines() if ln.strip()][:3]
             if first_lines:
                 recent_assistant.append(" ".join(first_lines)[:320])
 
@@ -789,8 +862,7 @@ def build_reroute_handoff_pak(
         )
         if topic_drift.new_files:
             seed_lines.append("Active files: " + ", ".join(topic_drift.new_files[:8]))
-        if clean_task:
-            seed_lines.append(f"\nTask:\n{clean_task[:1200]}")
+        task_label = "Task"
     else:
         seed_lines.append("# TIP Session Handoff Pak")
         seed_lines.append(
@@ -802,10 +874,34 @@ def build_reroute_handoff_pak(
             seed_lines.append("\nRecent established state:")
             for snip in recent_assistant[-3:]:
                 seed_lines.append(f"- {snip}")
-        if clean_task:
-            seed_lines.append(f"\nNext request:\n{clean_task[:1000]}")
+        task_label = "Next request"
 
-    seed_prompt = "\n".join(seed_lines)[:max_summary_chars]
+    # Reserve the actual task before file lists or assistant excerpts. Keep
+    # the closing constraints visible when the request itself is too long.
+    check_count(max_summary_chars, "max_summary_chars")
+    task = clean_task
+    if task:
+        prefix = seed_lines[0] + "\n\n" + task_label + ":\n"
+        available = max_summary_chars - len(prefix)
+        if available < 24:
+            prefix = ""
+            available = max_summary_chars
+        if len(task) > available:
+            marker = "\n…[shortened]…\n" if available >= 32 else "…" if available else ""
+            side = (available - len(marker)) // 2
+            tail = available - len(marker) - side
+            task = task[:side] + marker + (task[-tail:] if tail else "")
+        if prefix:
+            prefix = seed_lines[0]
+            suffix = "\n\n" + task_label + ":\n" + task
+            for section in seed_lines[1:]:
+                if len(prefix) + len(suffix) + len(section) + 1 <= max_summary_chars:
+                    prefix += "\n" + section
+            seed_prompt = prefix + suffix
+        else:
+            seed_prompt = task
+    else:
+        seed_prompt = "\n".join(seed_lines)[:max_summary_chars]
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     source_hash = hashlib.sha256(seed_prompt.encode("utf-8")).hexdigest()
 
@@ -838,7 +934,8 @@ def build_reroute_handoff_pak(
         "model": model,
         "topic_drift": topic_drift.to_dict(),
         "referenced_files": sorted(files_seen)[:20],
-        "next_task": clean_task[:1200],
+        "next_task": task,
+        "next_task_truncated": task != clean_task,
         "tokens_shed": tokens_shed,
         "estimated_savings_usd": round(savings_usd, 6),
     }
@@ -855,9 +952,15 @@ def persist_handoff_pak(
         out_dir = cfg.resolved_handoff_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         safe_sid = re.sub(r"[^a-zA-Z0-9_.-]+", "_", session_id or "default")[:48]
+        if session_id and (
+            safe_sid != session_id or safe_sid != safe_sid.lower() or safe_sid == "default"
+        ):
+            safe_sid += "_" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12]
         out_path = out_dir / f"reroute_{safe_sid}.pak.json"
         payload = {"pak": pak_dict, "seed_prompt": seed_prompt}
-        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        from tokenpak.vault._atomic import _atomic_write
+
+        _atomic_write(out_path, json.dumps(payload, allow_nan=False, indent=2))
         return str(out_path)
     except Exception:
         return None
@@ -890,9 +993,25 @@ def evaluate_reroute(
     """
     cfg = config or load_reroute_config()
     model = str(body.get("model") or "")
-    horizon = max(
-        1, horizon_turns_override if horizon_turns_override is not None else cfg.horizon_turns
-    )
+    horizon = horizon_turns_override if horizon_turns_override is not None else cfg.horizon_turns
+    check_count(horizon, "horizon_turns")
+    if not 1 <= horizon <= MAX_REROUTE_TURNS:
+        raise ValueError(f"horizon_turns must be between 1 and {MAX_REROUTE_TURNS}")
+    if "input" in body and not isinstance(body.get("messages"), list):
+        body = {**body, "messages": _session_messages(body)}
+    if not isinstance(include_handoff, bool):
+        raise ValueError("include_handoff must be a boolean")
+    if cache_state_override not in (None, "cold", "expired", "warm"):
+        raise ValueError("cache_state must be cold, expired or warm")
+    for name, override in (
+        ("system_tokens", system_tokens_override),
+        ("history_tokens", history_tokens_override),
+        ("current_turn_tokens", current_turn_tokens_override),
+    ):
+        if override is not None:
+            check_count(override, name)
+    if drift_override is not None:
+        check_fraction(drift_override, "drift")
 
     sys_tok, hist_tok, cur_tok, has_cache_markers = decompose_request_tokens(body)
     if system_tokens_override is not None:
@@ -900,7 +1019,7 @@ def evaluate_reroute(
     if history_tokens_override is not None:
         hist_tok = max(0, int(history_tokens_override))
     if current_turn_tokens_override is not None:
-        cur_tok = max(1, int(current_turn_tokens_override))
+        cur_tok = current_turn_tokens_override
     total_in = sys_tok + hist_tok + cur_tok
 
     # Check bypass directive ([TIP: reroute=skip] / [TIP: allow=once] / [TIP: bypass=on])
@@ -933,18 +1052,22 @@ def evaluate_reroute(
     caching_active = has_cache_markers or cache_state in ("warm", "expired")
 
     # Calibrated per-turn output estimate (reuses PR #719 empirical-Bayes estimator)
+    cap = (
+        body.get("max_tokens") or body.get("max_output_tokens") or body.get("max_completion_tokens")
+    )
     output_p50 = 600
     if db_path:
         try:
             from tokenpak.proxy.forecast_endpoint import estimate_output_tokens
 
-            out_50, _, _, _ = estimate_output_tokens(
-                model, body.get("max_tokens"), db_path, session_id=session_id
-            )
+            out_50, _, _, _ = estimate_output_tokens(model, cap, db_path, session_id=session_id)
             if out_50 > 0:
                 output_p50 = int(out_50)
         except Exception:
             output_p50 = 600
+
+    if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+        output_p50 = min(output_p50, cap)
 
     # Topic drift
     if drift_override is not None:
@@ -958,7 +1081,7 @@ def evaluate_reroute(
             score=round(d_score, 4), label=d_label, reason="explicit_drift_override"
         )
     else:
-        msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
+        msgs = _session_messages(body)
         drift = compute_topic_drift(msgs, drift_threshold=cfg.drift_threshold)
 
     # Effective compact TIP Handoff Pak size
@@ -968,11 +1091,21 @@ def evaluate_reroute(
         handoff_tok = 0 if drift.score >= 0.85 else min(hist_tok, cfg.pivot_handoff_tokens)
     else:
         raw_h = int(round(hist_tok * cfg.handoff_compression_ratio))
-        handoff_tok = min(hist_tok, max(cfg.min_handoff_tokens, min(cfg.max_handoff_tokens, raw_h)))
+        handoff_tok = min(hist_tok, cfg.max_handoff_tokens, max(cfg.min_handoff_tokens, raw_h))
     tokens_shed = max(0, hist_tok - handoff_tok)
 
-    # Provider pricing & context window
-    inp_rate, out_rate, cr_rate, cw_rate, ctx_win = _model_rates(model)
+    # Look up a model once. A long continuing session and a short handoff
+    # can occupy different price bands, including on later simulated turns.
+    from tokenpak.models import PricingContext, get_pricing
+
+    pricing = get_pricing(model) if model else None
+    pricing_source = pricing.source if pricing is not None else "fallback"
+    try:
+        from tokenpak.proxy.spend_guard._context_window import get_context_window
+
+        ctx_win = get_context_window(model)
+    except Exception:
+        ctx_win = getattr(pricing, "max_input_tokens", None)
     ctx_util_pct = (total_in * 100.0 / ctx_win) if (ctx_win and ctx_win > 0) else None
 
     # Turn-by-turn cumulative cost simulation over horizon H
@@ -987,45 +1120,51 @@ def evaluate_reroute(
     break_even: Optional[int] = None
     curve: list[TurnCostPoint] = []
 
+    bands_used: set[str] = set()
+    assumed_cache_rates = False
+    base_rates = _model_rates(pricing)
+
+    def turn_cost(tokens: int, read_tokens: int = 0) -> float:
+        nonlocal assumed_cache_rates
+        band = None
+        if pricing is not None and pricing.rate_bands:
+            band = pricing.rate_band_for(
+                PricingContext(
+                    input_tokens=tokens,
+                    cache_ttl_seconds=int(cfg.cache_ttl_seconds)
+                    if caching_active and cfg.cache_ttl_seconds >= 1
+                    else None,
+                )
+            )
+        if band is not None:
+            bands_used.add(band.band_id)
+        source = band or pricing
+        inp_rate, out_rate, read_rate, write_rate = (
+            _model_rates(band) if band is not None else base_rates
+        )
+        if caching_active:
+            if (
+                source is None
+                or source.cache_write_per_mtok is None
+                or (read_tokens and source.cache_read_per_mtok is None)
+            ):
+                assumed_cache_rates = True
+            input_cost = _usd(read_tokens, read_rate) + _usd(tokens - read_tokens, write_rate)
+        else:
+            input_cost = _usd(tokens, inp_rate)
+        return input_cost + _usd(output_p50, out_rate)
+
     for t in range(1, horizon + 1):
         added = (t - 1) * growth_per_turn
-
-        # --- Path A: Continue existing session ---
+        continuing = total_in + added
+        restarting = sys_tok + handoff_tok + cur_tok + added
         if t == 1:
-            if cache_state == "warm":
-                # Warm cache: read existing (system + history), write/pay new current turn
-                c_in = _usd(sys_tok + hist_tok, cr_rate) + _usd(
-                    cur_tok, cw_rate if caching_active else inp_rate
-                )
-            elif cache_state == "expired":
-                # Expired cache TTL bomb: entire (system + history + current_turn) rewritten at 1.25x!
-                c_in = _usd(sys_tok + hist_tok + cur_tok, cw_rate)
-            else:
-                # Cold / uncached provider: full regular input rate on entire prompt
-                c_in = _usd(sys_tok + hist_tok + cur_tok, inp_rate)
-            c_turn = c_in + _usd(output_p50, out_rate)
-            turn1_cont = c_turn
+            warm_read = sys_tok + hist_tok if cache_state == "warm" else 0
+            c_turn = turn1_cont = turn_cost(continuing, warm_read)
+            cold_turn = turn1_cold = turn_cost(restarting)
         else:
-            prev_prefix = sys_tok + hist_tok + cur_tok + (t - 2) * growth_per_turn + output_p50
-            if caching_active:
-                c_in = _usd(prev_prefix, cr_rate) + _usd(followup_user_tok, cw_rate)
-            else:
-                c_in = _usd(prev_prefix + followup_user_tok, inp_rate)
-            c_turn = c_in + _usd(output_p50, out_rate)
-
-        # --- Path B: Cold-start fresh session with compact TIP Handoff Pak ---
-        if t == 1:
-            cold_prefix = sys_tok + handoff_tok + cur_tok
-            c_cold_in = _usd(cold_prefix, cw_rate if caching_active else inp_rate)
-            cold_turn = c_cold_in + _usd(output_p50, out_rate)
-            turn1_cold = cold_turn
-        else:
-            cold_prev = sys_tok + handoff_tok + cur_tok + (t - 2) * growth_per_turn + output_p50
-            if caching_active:
-                c_cold_in = _usd(cold_prev, cr_rate) + _usd(followup_user_tok, cw_rate)
-            else:
-                c_cold_in = _usd(cold_prev + followup_user_tok, inp_rate)
-            cold_turn = c_cold_in + _usd(output_p50, out_rate)
+            c_turn = turn_cost(continuing, continuing - followup_user_tok)
+            cold_turn = turn_cost(restarting, restarting - followup_user_tok)
 
         cont_cum += c_turn
         cold_cum += cold_turn
@@ -1049,7 +1188,11 @@ def evaluate_reroute(
     reasons: list[str] = []
     action: RerouteAction = "continue"
 
-    if hist_tok < cfg.min_history_tokens:
+    if bypassed:
+        reasons.append("reroute_bypassed")
+    elif not cfg.enabled or cfg.mode == "off":
+        reasons.append("reroute_disabled")
+    elif hist_tok < cfg.min_history_tokens:
         reasons.append(
             f"history_below_threshold ({hist_tok:,} < {cfg.min_history_tokens:,} tokens)"
         )
@@ -1089,8 +1232,10 @@ def evaluate_reroute(
         ):
             reasons.append("topic_pivot_on_large_session_sheds_stale_context")
             action = "warn_reroute"
+        elif savings_usd > 0:
+            reasons.append("savings_below_threshold")
         else:
-            reasons.append("continuing_warm_cache_remains_cheaper")
+            reasons.append("continuing_session_remains_cheaper")
 
     # Build TIP Handoff Pak when recommending reroute (or when explicitly requested via include_handoff)
     pak_dict: Optional[dict[str, Any]] = None
@@ -1139,6 +1284,9 @@ def evaluate_reroute(
         seed_prompt=seed_prompt,
         tip_handoff_pak=pak_dict,
         bypassed=bypassed,
+        pricing_source=pricing_source,
+        rate_bands=tuple(sorted(bands_used)),
+        assumed_cache_rates=assumed_cache_rates,
     )
 
 
@@ -1196,7 +1344,7 @@ def scan_recent_reroute_opportunities(
         return empty
 
     try:
-        conn = sqlite3.connect(str(path), timeout=3.0)
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3.0)
     except Exception:
         return empty
 
@@ -1207,58 +1355,37 @@ def scan_recent_reroute_opportunities(
             return empty
         conn.row_factory = sqlite3.Row
         has_ts = "timestamp" in cols
-        if has_ts and hours > 0:
-            from datetime import datetime as _dt_rr
-            from datetime import timedelta as _td_rr
-            from datetime import timezone as _tz_rr
-
-            delta_rr = _td_rr(hours=int(hours))
-            cutoff_local = (_dt_rr.now() - delta_rr).strftime("%Y-%m-%d %H:%M:%S")
-            cutoff_utc = (_dt_rr.now(_tz_rr.utc) - delta_rr).strftime("%Y-%m-%d %H:%M:%S")
-            cutoff_sql = min(cutoff_local, cutoff_utc)
-            raw_rows = conn.execute(
-                "SELECT * FROM requests "
-                "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
-                "AND REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= ? "
-                "ORDER BY id ASC",
-                (cutoff_sql,),
-            ).fetchall()
-            rows = []
-            for r in raw_rows:
-                raw_ts = str(r["timestamp"] or "").strip()
-                if not raw_ts:
-                    rows.append(r)
+        now_ep = time.time()
+        cutoff = now_ep - hours * 3600 if has_ts and hours > 0 else None
+        # Only the initial size, latest row and turn count affect the forecast.
+        # The monitor can contain very large request/response payloads.
+        by_sess: dict[str, tuple[int, sqlite3.Row, int]] = {}
+        for row in _session_rows(conn, cols, cutoff=cutoff):
+            if cutoff is not None:
+                stamp = _parse_iso_epoch(str(row["timestamp"] or ""))
+                if stamp is None or stamp < cutoff:
                     continue
-                norm = raw_ts.replace("T", " ")[:19]
-                is_local_iso = "T" in raw_ts and not (raw_ts.endswith("Z") or "+" in raw_ts[10:])
-                if norm >= (cutoff_local if is_local_iso else cutoff_utc):
-                    rows.append(r)
-        else:
-            rows = conn.execute(
-                "SELECT * FROM requests "
-                "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
-                "ORDER BY id ASC LIMIT 2000"
-            ).fetchall()
-
-        by_sess: dict[str, list[sqlite3.Row]] = {}
-        for r in rows:
-            sid = str(r["session_id"]).strip()
-            by_sess.setdefault(sid, []).append(r)
+            sid = str(row["session_id"]).strip()
+            try:
+                size = int(row["input_tokens"] or 0)
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if size < 0:
+                continue
+            first, _, turns = by_sess.get(sid, (size, row, 0))
+            by_sess[sid] = (first, row, turns + 1)
 
         sess_rows: list[dict[str, Any]] = []
         total_saveable = 0.0
         n_cand = 0
-        now_ep = time.time()
-        for sid, srows in by_sess.items():
-            last = srows[-1]
+        for sid, (first_in, last, turns) in by_sess.items():
             model = str(last["model"] or "") if "model" in cols else ""
             in_tok = int(last["input_tokens"] or 0)
             cr_tok = int(last["cache_read_tokens"] or 0) if "cache_read_tokens" in cols else 0
             cc_tok = (
                 int(last["cache_creation_tokens"] or 0) if "cache_creation_tokens" in cols else 0
             )
-            first_in = int(srows[0]["input_tokens"] or 0)
-            if len(srows) == 1:
+            if turns == 1:
                 est_sys = min(12_000, max(2_000, int(first_in * 0.25)))
             else:
                 est_sys = min(16_000, max(2_000, int(first_in * 0.7)))
@@ -1270,12 +1397,9 @@ def scan_recent_reroute_opportunities(
                 if ep is not None:
                     age_s = max(0.0, now_ep - ep)
             if cr_tok > 0 or cc_tok > 0:
-                if age_s is not None and age_s > cfg.cache_ttl_seconds:
-                    c_state: CacheWarmth = "expired"
-                elif cr_tok > 0:
-                    c_state = "warm"
-                else:
-                    c_state = "expired" if len(srows) > 1 else "warm"
+                c_state: CacheWarmth = (
+                    "expired" if age_s is not None and age_s >= cfg.cache_ttl_seconds else "warm"
+                )
             else:
                 c_state = "cold"
             dec = evaluate_reroute(
@@ -1296,7 +1420,7 @@ def scan_recent_reroute_opportunities(
                 {
                     "session_id": sid,
                     "model": model,
-                    "turns": len(srows),
+                    "turns": turns,
                     "latest_input_tokens": in_tok,
                     "cache_state": c_state,
                     "action": dec.action,
@@ -1305,14 +1429,13 @@ def scan_recent_reroute_opportunities(
                     "break_even_turns": dec.break_even_turns,
                 }
             )
-        sess_rows.sort(key=lambda x: -float(x["savings_usd"]))
         return {
             "db_path": str(path),
             "window_hours": hours,
             "sessions_scanned": len(by_sess),
             "reroute_candidates": n_cand,
             "estimated_saveable_usd": round(total_saveable, 4),
-            "sessions": sess_rows[:20],
+            "sessions": nlargest(20, sess_rows, key=lambda x: float(x["savings_usd"])),
         }
     except Exception:
         return empty

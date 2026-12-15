@@ -6,27 +6,15 @@ Works with any server that speaks the OpenAI chat completions API, including:
   - Ollama OpenAI endpoint (http://localhost:11434/v1)
   - LocalAI, llama.cpp server, vLLM, TabbyAPI, etc.
 
-Requires: pip install tokenpak-local[openai]
+Install the optional client with pip install openai.
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from .auto_budget import auto_budget, get_context_length
-from .utils import TokenPak
-
-# ---------------------------------------------------------------------------
-# Optional import — openai SDK
-# ---------------------------------------------------------------------------
-
-try:
-    from openai import OpenAI
-
-    _OPENAI_AVAILABLE = True
-except ImportError:
-    _OPENAI_AVAILABLE = False
-    OpenAI = None
+from .auto_budget import _request_budget, auto_budget, get_context_length
+from .utils import TokenPak, _model_messages
 
 
 class TokenPakOpenAICompat:
@@ -37,7 +25,7 @@ class TokenPakOpenAICompat:
     budget before sending to the local endpoint.
 
     Usage (LM Studio):
-        from tokenpak_local import TokenPakOpenAICompat, TokenPak, Block
+        from tokenpak.sdk.local import TokenPakOpenAICompat, TokenPak, Block
 
         client = TokenPakOpenAICompat(base_url="http://localhost:1234/v1")
 
@@ -77,8 +65,10 @@ class TokenPakOpenAICompat:
             context_length:  Fixed context length override. If None, uses model registry.
             **client_kwargs: Extra kwargs for openai.OpenAI().
         """
-        if not _OPENAI_AVAILABLE:
-            raise ImportError("openai package is required: pip install tokenpak-local[openai]")
+        try:
+            from openai import OpenAI
+        except ImportError as exc:
+            raise ImportError("openai package is required. Run pip install openai.") from exc
         self._base_url = base_url
         self._output_fraction = output_fraction
         self._context_length_override = context_length
@@ -115,7 +105,7 @@ class TokenPakOpenAICompat:
         Returns:
             ChatCompletion object (or iterator if stream=True).
         """
-        all_messages = self._build_messages(model, tokenpak, messages, user_message)
+        all_messages = self._build_messages(model, tokenpak, messages, user_message, kwargs)
         return self._client.chat.completions.create(
             model=model,
             messages=all_messages,
@@ -125,12 +115,18 @@ class TokenPakOpenAICompat:
 
     def budget_for(self, model: str) -> int:
         """Return the computed input budget for a model."""
-        ctx = (
-            self._context_length_override
-            if self._context_length_override
-            else get_context_length(model)
+        return self._input_budget(model, {})
+
+    def _input_budget(self, model: str, request: Dict[str, Any]) -> int:
+        ctx = self._context_length_override
+        if ctx is None:
+            ctx = get_context_length(model)
+        field = (
+            "max_completion_tokens"
+            if request.get("max_completion_tokens") is not None
+            else "max_tokens"
         )
-        return auto_budget(model, output_fraction=self._output_fraction, context_length=ctx)
+        return _request_budget(model, self._output_fraction, ctx, request.get(field), field)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -142,19 +138,10 @@ class TokenPakOpenAICompat:
         tokenpak: Optional[TokenPak],
         extra_messages: Optional[List[Dict[str, Any]]],
         user_message: Optional[str],
+        request: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Compile all message sources into a flat list."""
         messages: List[Dict[str, Any]] = []
-
-        if tokenpak is not None:
-            # Auto-set budget if not already set
-            if not getattr(tokenpak, "budget", None):
-                tokenpak.telemetry.budget = self.budget_for(model)
-            try:
-                compiled = tokenpak.compile()
-                messages.extend(compiled.to_messages())
-            except AttributeError:
-                messages.extend(tokenpak.to_messages())
 
         if extra_messages:
             messages.extend(extra_messages)
@@ -162,7 +149,14 @@ class TokenPakOpenAICompat:
         if user_message:
             messages.append({"role": "user", "content": user_message})
 
+        if tokenpak is not None:
+            budget = self._input_budget(model, request or {})
+            messages = _model_messages(tokenpak, budget, messages, request=request) + messages
+
         if not messages:
             messages = [{"role": "user", "content": ""}]
 
         return messages
+
+
+__all__ = ["TokenPak", "TokenPakOpenAICompat", "auto_budget", "get_context_length"]

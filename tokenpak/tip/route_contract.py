@@ -69,24 +69,27 @@ class OptimizationRouteClass(str, Enum):
     @property
     def is_code_task(self) -> bool:
         """True for classes where code integrity is paramount."""
-        return self in {
-            OptimizationRouteClass.CODE_GENERATION,
-            OptimizationRouteClass.CODE_EDIT,
-            OptimizationRouteClass.CODE_REVIEW,
-            OptimizationRouteClass.DEBUGGING,
-            OptimizationRouteClass.TEST_FAILURE,
-            OptimizationRouteClass.GIT_DIFF_REVIEW,
-            OptimizationRouteClass.SHELL_COMMAND_ANALYSIS,
-        }
+        return self in _CODE_TASKS
 
     @property
     def allows_response_reuse_by_default(self) -> bool:
-        """True for classes where response reuse is safe with conservative thresholds."""
-        return self in {
-            OptimizationRouteClass.STATUS_CHECK,
-            OptimizationRouteClass.CONFIGURATION_INSPECTION,
-            OptimizationRouteClass.SUMMARIZATION,
-        }
+        """Use the route's fidelity default before considering any cache override."""
+        from .fidelity_contract import default_policy_for_route
+
+        return default_policy_for_route(self).allows_response_reuse
+
+
+_CODE_TASKS = frozenset(
+    {
+        OptimizationRouteClass.CODE_GENERATION,
+        OptimizationRouteClass.CODE_EDIT,
+        OptimizationRouteClass.CODE_REVIEW,
+        OptimizationRouteClass.DEBUGGING,
+        OptimizationRouteClass.TEST_FAILURE,
+        OptimizationRouteClass.GIT_DIFF_REVIEW,
+        OptimizationRouteClass.SHELL_COMMAND_ANALYSIS,
+    }
+)
 
 
 __all__ = ["OptimizationRouteClass"]

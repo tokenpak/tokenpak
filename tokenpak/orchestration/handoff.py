@@ -22,14 +22,18 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Iterable, List, Mapping, Optional, TypeAlias, Union, cast
 
 from tokenpak import _paths
+from tokenpak.core._limits import check_text
+from tokenpak.tip._fields import string_list
 
 DEFAULT_HANDOFF_DIR = _paths.write_home() / "handoffs"
 DEFAULT_TTL_HOURS = 24
@@ -50,6 +54,25 @@ JsonValue: TypeAlias = Union[
     dict[str, "JsonValue"],
 ]
 JsonObject: TypeAlias = dict[str, JsonValue]
+
+
+def _text(value: object, field: str, *, empty: bool = False) -> str:
+    if not isinstance(value, str) or (not empty and not value.strip()):
+        raise ValueError(f"{field} must be {'a string' if empty else 'a non-empty string'}")
+    check_text(value, field)
+    return value
+
+
+def _timestamp(value: object, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 2**53:
+        raise ValueError(f"{field} must be a finite, non-negative number below 2**53")
+    return float(value)
+
+
+def _metadata(value: object) -> JsonObject:
+    if not isinstance(value, Mapping):
+        raise ValueError("metadata must be an object")
+    return deepcopy(dict(value))
 
 
 class HandoffStatus(str, Enum):
@@ -79,11 +102,16 @@ class ContextRef:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, JsonValue]) -> "ContextRef":
+        if not isinstance(d, Mapping):
+            raise ValueError("context_refs must contain objects")
+        valid = d.get("valid")
+        if valid is not None and not isinstance(valid, bool):
+            raise ValueError("context_refs.valid must be a boolean or null")
         return cls(
-            type=cast(str, d["type"]),
-            path=cast(str, d["path"]),
-            description=cast(str, d.get("description", "")),
-            valid=cast(Optional[bool], d.get("valid")),
+            type=_text(d.get("type"), "context_refs.type"),
+            path=_text(d.get("path"), "context_refs.path"),
+            description=_text(d.get("description", ""), "description", empty=True),
+            valid=valid,
         )
 
 
@@ -125,34 +153,42 @@ class Handoff:
             "what_was_done": self.what_was_done,
             "whats_next": self.whats_next,
             "relevant_files": list(self.relevant_files),
-            "metadata": self.metadata,
+            "metadata": deepcopy(self.metadata),
         }
 
     @classmethod
     def from_dict(cls, d: Mapping[str, JsonValue]) -> "Handoff":
-        refs_raw = cast(list[JsonValue], d.get("context_refs", []))
+        if not isinstance(d, Mapping):
+            raise ValueError("Handoff must be an object")
+        refs_raw = d.get("context_refs", [])
+        if not isinstance(refs_raw, list):
+            raise ValueError("context_refs must be a list")
+        created = _timestamp(d.get("created_at", time.time()), "created_at")
         return cls(
-            id=cast(str, d["id"]),
-            from_agent=cast(str, d["from_agent"]),
-            to_agent=cast(str, d["to_agent"]),
+            id=_text(d.get("id"), "id"),
+            from_agent=_text(d.get("from_agent"), "from_agent"),
+            to_agent=_text(d.get("to_agent"), "to_agent"),
             context_refs=[ContextRef.from_dict(cast(JsonObject, ref)) for ref in refs_raw],
             status=HandoffStatus(cast(str, d.get("status", "pending"))),
-            created_at=cast(float, d.get("created_at", time.time())),
-            expires_at=cast(
-                float,
-                d.get("expires_at", time.time() + DEFAULT_TTL_HOURS * 3600),
+            created_at=created,
+            expires_at=_timestamp(
+                d.get("expires_at", created + DEFAULT_TTL_HOURS * 3600), "expires_at"
             ),
-            received_at=cast(Optional[float], d.get("received_at")),
-            applied_at=cast(Optional[float], d.get("applied_at")),
-            summary=cast(str, d.get("summary", "")),
-            what_was_done=cast(str, d.get("what_was_done", "")),
-            whats_next=cast(str, d.get("whats_next", "")),
-            relevant_files=cast(List[str], d.get("relevant_files", [])),
-            metadata=cast(JsonObject, d.get("metadata", {})),
+            received_at=_timestamp(d["received_at"], "received_at")
+            if d.get("received_at") is not None
+            else None,
+            applied_at=_timestamp(d["applied_at"], "applied_at")
+            if d.get("applied_at") is not None
+            else None,
+            summary=_text(d.get("summary", ""), "summary", empty=True),
+            what_was_done=_text(d.get("what_was_done", ""), "what_was_done", empty=True),
+            whats_next=_text(d.get("whats_next", ""), "whats_next", empty=True),
+            relevant_files=list(string_list(d, "relevant_files")),
+            metadata=_metadata(d.get("metadata", {})),
         )
 
     def is_expired(self) -> bool:
-        return time.time() > self.expires_at
+        return time.time() >= self.expires_at
 
     def ttl_remaining_s(self) -> float:
         return max(0.0, self.expires_at - time.time())
@@ -183,6 +219,7 @@ class HandoffManager:
     ):
         self.handoff_dir = Path(handoff_dir) if handoff_dir else DEFAULT_HANDOFF_DIR
         self.handoff_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self.allowed_agents: Optional[set[str]] = (
             {str(a).strip() for a in allowed_agents if str(a).strip()}
             if allowed_agents is not None
@@ -190,18 +227,24 @@ class HandoffManager:
         )
 
     def _path_for(self, handoff_id: str) -> Path:
+        if not handoff_id or Path(handoff_id).name != handoff_id:
+            raise ValueError("handoff_id must be a single record name")
         return self.handoff_dir / f"{handoff_id}.json"
 
     def _save(self, handoff: Handoff) -> None:
-        self._path_for(handoff.id).write_text(json.dumps(handoff.to_dict(), indent=2))
+        from tokenpak.vault._atomic import _atomic_write
+
+        payload = json.dumps(
+            handoff.to_dict(), ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
+        _atomic_write(self._path_for(handoff.id), payload.encode("utf-8"))
 
     def _load(self, handoff_id: str) -> Optional[Handoff]:
-        p = self._path_for(handoff_id)
-        if not p.exists():
-            return None
         try:
-            return Handoff.from_dict(json.loads(p.read_text()))
-        except (json.JSONDecodeError, KeyError, TypeError):
+            raw = self._path_for(handoff_id).read_text(encoding="utf-8")
+            handoff = Handoff.from_dict(json.loads(raw))
+            return handoff if handoff.id == handoff_id else None
+        except (FileNotFoundError, ValueError, KeyError, TypeError, RecursionError):
             return None
 
     # ------------------------------------------------------------------
@@ -239,9 +282,18 @@ class HandoffManager:
             if to_agent not in allowlist:
                 raise ValueError(f"Unknown to_agent '{to_agent}'. Registered: {sorted(allowlist)}")
 
-        refs = context_refs or []
-        files = relevant_files or []
+        refs = deepcopy(context_refs or [])
+        if not isinstance(refs, list) or not all(isinstance(ref, ContextRef) for ref in refs):
+            raise ValueError("context_refs must be a list of ContextRef objects")
+        files = list(
+            string_list(
+                {"relevant_files": [] if relevant_files is None else relevant_files},
+                "relevant_files",
+            )
+        )
         now = time.time()
+        ttl = _timestamp(ttl_hours, "ttl_hours")
+        expires = _timestamp(now + ttl * 3600, "ttl_hours")
         handoff = Handoff(
             id=str(uuid.uuid4()),
             from_agent=from_agent,
@@ -249,102 +301,75 @@ class HandoffManager:
             context_refs=refs,
             status=HandoffStatus.PENDING,
             created_at=now,
-            expires_at=now + ttl_hours * 3600,
+            expires_at=expires,
             what_was_done=what_was_done,
             whats_next=whats_next,
             relevant_files=files,
             summary=_generate_summary(what_was_done, whats_next, files),
-            metadata=dict(metadata or {}),
+            metadata=_metadata({} if metadata is None else metadata),
         )
         self._save(handoff)
         return handoff
 
     def receive_handoff(self, handoff_id: str) -> Handoff:
-        """Validate context refs and mark handoff as received.
-
-        Raises:
-            FileNotFoundError: if handoff_id doesn't exist.
-            ValueError: if handoff is expired or already applied.
-        """
-        handoff = self._load(handoff_id)
-        if handoff is None:
-            raise FileNotFoundError(f"Handoff '{handoff_id}' not found")
-
-        if handoff.status == HandoffStatus.APPLIED:
-            return handoff  # idempotent
-
-        if handoff.is_expired() or handoff.status == HandoffStatus.EXPIRED:
-            handoff.status = HandoffStatus.EXPIRED
-            self._save(handoff)
-            raise ValueError(f"Handoff '{handoff_id}' has expired")
-
-        # Validate file-type refs
-        all_valid = True
-        for ref in handoff.context_refs:
-            if ref.type == "file":
-                ref.valid = Path(ref.path).exists()
-                if not ref.valid:
-                    all_valid = False
-            else:
-                ref.valid = True  # non-file refs are always valid
-
-        handoff.status = HandoffStatus.RECEIVED if all_valid else HandoffStatus.INVALID
-        handoff.received_at = time.time()
-        self._save(handoff)
-        return handoff
+        """Check file references without changing an existing receipt's timestamp."""
+        with self._lock:
+            return self._transition(handoff_id, apply=False)
 
     def apply_handoff(self, handoff_id: str) -> Handoff:
-        """Mark handoff as applied and return loaded context.
+        """Recheck references and record application in a single write.
 
-        The 'applied' status means the receiving agent has loaded the
-        context into its working set. This is a logical marker — actual
-        context loading is the caller's responsibility.
-
-        Raises:
-            FileNotFoundError: if handoff_id doesn't exist.
-            ValueError: if handoff is expired or in an invalid state.
+        The caller loads the files. The manager records the decision only.
+        A record previously marked invalid must be received again after repair.
         """
+        with self._lock:
+            return self._transition(handoff_id, apply=True)
+
+    def _transition(self, handoff_id: str, *, apply: bool) -> Handoff:
         handoff = self._load(handoff_id)
         if handoff is None:
             raise FileNotFoundError(f"Handoff '{handoff_id}' not found")
-
         if handoff.status == HandoffStatus.APPLIED:
-            return handoff  # idempotent
-
+            return handoff
         if handoff.is_expired() or handoff.status == HandoffStatus.EXPIRED:
-            handoff.status = HandoffStatus.EXPIRED
-            self._save(handoff)
+            if handoff.status != HandoffStatus.EXPIRED:
+                handoff.status = HandoffStatus.EXPIRED
+                self._save(handoff)
             raise ValueError(f"Handoff '{handoff_id}' has expired")
-
-        if handoff.status == HandoffStatus.INVALID:
+        if apply and handoff.status == HandoffStatus.INVALID:
             raise ValueError(f"Handoff '{handoff_id}' has invalid refs — cannot apply")
 
-        # Receive first if still pending
-        if handoff.status == HandoffStatus.PENDING:
-            handoff = self.receive_handoff(handoff_id)
-            if handoff.status == HandoffStatus.INVALID:
-                raise ValueError(f"Handoff '{handoff_id}' has invalid refs — cannot apply")
-
-        handoff.status = HandoffStatus.APPLIED
-        handoff.applied_at = time.time()
+        previous = handoff.status
+        for ref in handoff.context_refs:
+            ref.valid = ref.type != "file" or Path(ref.path).is_file()
+        valid = all(ref.valid for ref in handoff.context_refs)
+        handoff.status = HandoffStatus.RECEIVED if valid else HandoffStatus.INVALID
+        if previous != handoff.status or handoff.received_at is None:
+            handoff.received_at = time.time()
+        elif not apply and valid:
+            return handoff
+        if apply and valid:
+            handoff.status = HandoffStatus.APPLIED
+            handoff.applied_at = time.time()
         self._save(handoff)
+        if apply and not valid:
+            raise ValueError(f"Handoff '{handoff_id}' has invalid refs — cannot apply")
         return handoff
 
     def expire_stale(self) -> int:
         """Expire all handoffs that have passed their TTL. Returns count expired."""
         expired = 0
         for p in self.handoff_dir.glob("*.json"):
-            try:
-                h = Handoff.from_dict(json.loads(p.read_text()))
+            with self._lock:
+                h = self._load(p.stem)
                 if (
-                    h.status not in (HandoffStatus.APPLIED, HandoffStatus.EXPIRED)
+                    h is not None
+                    and h.status not in (HandoffStatus.APPLIED, HandoffStatus.EXPIRED)
                     and h.is_expired()
                 ):
                     h.status = HandoffStatus.EXPIRED
-                    p.write_text(json.dumps(h.to_dict(), indent=2))
+                    self._save(h)
                     expired += 1
-            except Exception:
-                pass
         return expired
 
     def list_handoffs(
@@ -355,12 +380,9 @@ class HandoffManager:
     ) -> List[Handoff]:
         """List handoffs, optionally filtered by agent or status."""
         results = []
-        for p in sorted(
-            self.handoff_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True
-        ):
-            try:
-                h = Handoff.from_dict(json.loads(p.read_text()))
-            except Exception:
+        for p in self.handoff_dir.glob("*.json"):
+            h = self._load(p.stem)
+            if h is None:
                 continue
             if to_agent and h.to_agent != to_agent:
                 continue
@@ -369,6 +391,9 @@ class HandoffManager:
             if status and h.status != status:
                 continue
             results.append(h)
+        results.sort(
+            key=lambda h: (h.applied_at or h.received_at or h.created_at, h.id), reverse=True
+        )
         return results
 
     def get_handoff(self, handoff_id: str) -> Optional[Handoff]:
@@ -397,20 +422,31 @@ class HandoffBlock:
     content: str
     metadata: JsonObject = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        _text(self.type, "type")
+        _text(self.id, "id")
+        _text(self.content, "content", empty=True)
+        self.metadata = _metadata(self.metadata)
+
     def to_dict(self) -> JsonObject:
+        return self._fields(detach=True)
+
+    def _fields(self, *, detach: bool) -> JsonObject:
         return {
             "type": self.type,
             "id": self.id,
             "content": self.content,
-            "metadata": self.metadata,
+            "metadata": deepcopy(self.metadata) if detach else self.metadata,
         }
 
     @classmethod
     def from_dict(cls, d: Mapping[str, JsonValue]) -> "HandoffBlock":
+        if not isinstance(d, Mapping):
+            raise ValueError("block must be an object")
         return cls(
-            type=cast(str, d["type"]),
-            id=cast(str, d["id"]),
-            content=cast(str, d["content"]),
+            type=cast(str, d.get("type")),
+            id=cast(str, d.get("id")),
+            content=cast(str, d.get("content")),
             metadata=cast(JsonObject, d.get("metadata", {})),
         )
 
@@ -478,8 +514,14 @@ class TokenPak:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, JsonValue]) -> "TokenPak":
-        blocks_raw = cast(list[JsonValue], d.get("blocks", []))
-        blocks = [HandoffBlock.from_dict(cast(JsonObject, block)) for block in blocks_raw]
+        if not isinstance(d, Mapping) or not isinstance(d.get("blocks"), list):
+            raise ValueError("pack.blocks must be a list")
+        blocks = []
+        for index, block in enumerate(cast(list[JsonValue], d["blocks"])):
+            try:
+                blocks.append(HandoffBlock.from_dict(cast(JsonObject, block)))
+            except ValueError as exc:
+                raise ValueError(f"pack.blocks[{index}].{exc}") from exc
         return cls(blocks=blocks)
 
     # ------------------------------------------------------------------
@@ -535,27 +577,22 @@ class HandoffWire:
         metadata: Optional[Mapping[str, JsonValue]] = None,
         handoff_id: Optional[str] = None,
     ):
+        if not isinstance(pack, TokenPak):
+            raise ValueError("pack must be a handoff TokenPak")
         self.pack = pack
-        self.from_agent = from_agent
-        self.to_agent = to_agent
-        self.summary = summary
-        self.metadata = dict(metadata or {})
-        self.id = handoff_id or str(uuid.uuid4())
+        self.from_agent = _text(from_agent, "from_agent")
+        self.to_agent = _text(to_agent, "to_agent")
+        self.summary = _text(summary, "summary", empty=True)
+        self.metadata = _metadata({} if metadata is None else metadata)
+        self.id = _text(handoff_id, "id") if handoff_id is not None else str(uuid.uuid4())
         self.created_at = time.time()
 
     def to_wire(self) -> str:
         """Serialise to a JSON string (the "wire" format)."""
-        payload = {
-            "version": self.VERSION,
-            "id": self.id,
-            "from_agent": self.from_agent,
-            "to_agent": self.to_agent,
-            "summary": self.summary,
-            "metadata": self.metadata,
-            "created_at": self.created_at,
-            "pack": self.pack.to_dict(),
-        }
-        return json.dumps(payload)
+        try:
+            return json.dumps(self._payload(detach=False), allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError("Invalid wire format: expected portable JSON data") from exc
 
     @classmethod
     def from_wire(cls, wire: str) -> "HandoffWire":
@@ -566,25 +603,52 @@ class HandoffWire:
         """
         try:
             payload = cast(JsonObject, json.loads(wire))
-        except json.JSONDecodeError as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise ValueError(f"Invalid wire format: {exc}") from exc
 
-        version = cast(str, payload.get("version", ""))
-        if not version.startswith("tokpak-handoff:"):
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid wire format: expected an object")
+        version = payload.get("version")
+        if version != cls.VERSION:
             raise ValueError(f"Unrecognised wire version: {version!r}")
-
-        pack = TokenPak.from_dict(cast(JsonObject, payload.get("pack", {})))
         obj = cls(
-            pack=pack,
-            from_agent=cast(str, payload["from_agent"]),
-            to_agent=cast(str, payload["to_agent"]),
-            summary=cast(str, payload.get("summary", "")),
+            pack=TokenPak.from_dict(cast(JsonObject, payload.get("pack"))),
+            from_agent=_text(payload.get("from_agent"), "from_agent"),
+            to_agent=_text(payload.get("to_agent"), "to_agent"),
+            summary=_text(payload.get("summary", ""), "summary", empty=True),
             metadata=cast(JsonObject, payload.get("metadata", {})),
             handoff_id=cast(Optional[str], payload.get("id")),
         )
-        obj.created_at = cast(float, payload.get("created_at", time.time()))
+        if "created_at" in payload:
+            obj.created_at = _timestamp(payload["created_at"], "created_at")
         return obj
 
     def to_dict(self) -> JsonObject:
-        """Return the wire payload as a JSON-compatible mapping."""
-        return cast(JsonObject, json.loads(self.to_wire()))
+        """Return a detached mapping without encoding and decoding the whole pack."""
+        return self._payload(detach=True)
+
+    def _payload(self, *, detach: bool) -> JsonObject:
+        """Only an escaping mapping needs an independent copy of nested metadata."""
+        return {
+            "version": self.VERSION,
+            "id": self.id,
+            "from_agent": self.from_agent,
+            "to_agent": self.to_agent,
+            "summary": self.summary,
+            "metadata": deepcopy(self.metadata) if detach else self.metadata,
+            "created_at": self.created_at,
+            "pack": {"blocks": [block._fields(detach=detach) for block in self.pack.blocks]},
+        }
+
+
+__all__ = [
+    "ContextRef",
+    "DEFAULT_TTL_HOURS",
+    "Handoff",
+    "HandoffBlock",
+    "HandoffManager",
+    "HandoffStatus",
+    "HandoffWire",
+    "REGISTERED_AGENTS",
+    "TokenPak",
+]

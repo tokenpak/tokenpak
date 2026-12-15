@@ -209,6 +209,7 @@ def _read_object_blocks(blocks: List[Any], *, raw_pack: bool = False) -> List[Di
                 "tokens": tokens,
                 "content": raw,
                 "slice_id": slice_id,
+                "priority": getattr(block, "priority", "medium"),
             }
         )
     return result
@@ -219,21 +220,89 @@ def blocks_to_messages(
     budget: int = 8000,
     compaction: str = "balanced",
     existing_messages: Optional[List[Dict]] = None,
+    *,
+    strict: bool = False,
 ) -> List[Dict[str, str]]:
     """Convert a list of ``Block`` objects into LiteLLM ``messages``.
 
     Args:
-        blocks: List of ``tokenpak.registry.Block`` objects.
+        blocks: List of ``tokenpak.core.registry.Block`` objects.
         budget: Maximum token budget for the compiled pack.
         compaction: Compaction strategy — ``"none"``, ``"balanced"``, or
             ``"aggressive"``.
-        existing_messages: Existing messages list to prepend system block to.
+        existing_messages: Existing turns. Legacy mode replaces system messages.
+        strict: Preserve system instructions and fit whole blocks to the rendered
+            message text limit. Provider framing and tool schemas are separate.
 
     Returns:
         A ``messages`` list with the compiled TokenPak as the first
         ``system`` message, followed by ``existing_messages``.
     """
-    return _wire_to_messages(_read_object_blocks(blocks), budget, compaction, existing_messages)
+    return _wire_to_messages(
+        _read_object_blocks(blocks), budget, compaction, existing_messages, strict=strict
+    )
+
+
+def _strict_messages(
+    blocks: List[Dict[str, Any]],
+    budget: int,
+    compaction: str,
+    existing: Optional[List[Dict]],
+) -> List[Dict[str, str]]:
+    """Fit complete source files without cutting code or dropping the current turn."""
+    from tokenpak.compression.wire import pack as wire_pack
+    from tokenpak.core.tokens import count_tokens
+
+    from .parser import _exact_budget
+
+    limit = _exact_budget(budget, "budget")
+    if compaction not in _COMPACTION_STRATEGIES:
+        raise _InvalidField("compaction", "none, balanced or aggressive")
+    instructions: list[str] = []
+    turns: List[Dict[str, str]] = []
+    for i, msg in enumerate(existing or []):
+        if not isinstance(msg, dict):
+            raise _InvalidField(f"messages[{i}]", "a message object")
+        _validate_text(f"messages[{i}].role", msg.get("role"))
+        _validate_text(f"messages[{i}].content", msg.get("content"))
+        if msg["role"] == "system":
+            instructions.append(msg["content"])
+        else:
+            turns.append(msg)
+    limit -= sum(count_tokens(m["content"]) for m in turns)
+
+    # Keep instructions first, followed by the declared priority tiers.
+    tiers: dict[str, list[dict[str, Any]]] = {
+        name: [] for name in ("critical", "high", "medium", "low", "internal")
+    }
+    for i, block in enumerate(blocks):
+        tier = block["priority"]
+        if not isinstance(tier, str) or tier not in tiers:
+            raise _InvalidField(f"blocks[{i}].priority", "a supported priority")
+        if block["type"].lower() in ("instructions", "system"):
+            tier = "critical"
+        tiers[tier].append({**block, "tokens": count_tokens(block["content"])})
+    ordered = [block for group in tiers.values() for block in group]
+    required = len(ordered) if compaction == "none" else len(tiers["critical"])
+
+    def render(n: int) -> str:
+        wire = wire_pack(ordered[:n], budget, preserve_whitespace=True)
+        return "\n\n".join([*instructions, wire])
+
+    # Verify the protected prefix, then search complete block boundaries.
+    # The size of the actual rendered header changes with the selected count.
+    system = render(required)
+    if count_tokens(system) > limit:
+        raise _InvalidField("budget", "enough space for required text, turns and wire headers")
+    lo, hi = required, len(ordered)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        candidate = render(mid)
+        if count_tokens(candidate) <= limit:
+            lo, system = mid, candidate
+        else:
+            hi = mid - 1
+    return [{"role": "system", "content": system}, *turns]
 
 
 def _wire_to_messages(
@@ -241,7 +310,14 @@ def _wire_to_messages(
     budget: int,
     compaction: str,
     existing_messages: Optional[List[Dict]],
+    *,
+    strict: bool = False,
 ) -> List[Dict[str, str]]:
+    if not isinstance(strict, bool):
+        raise _InvalidField("strict", "a boolean")
+    if strict:
+        return _strict_messages(blocks, budget, compaction, existing_messages)
+
     from tokenpak.compression.wire import pack as wire_pack
 
     # Apply compaction if requested and content exceeds budget
@@ -249,6 +325,8 @@ def _wire_to_messages(
     total_tokens = 0
 
     for block in blocks:
+        if compaction != "none" and total_tokens >= budget:
+            break
         raw = block["content"]
         tokens = block["tokens"]
 
@@ -302,6 +380,8 @@ def compile_pack(
     budget: int = 8000,
     compaction: str = "balanced",
     existing_messages: Optional[List[Dict]] = None,
+    *,
+    strict: bool = False,
 ) -> List[Dict[str, str]]:
     """Compile a TokenPak (BlockRegistry, list of Blocks, or dict) → messages.
 
@@ -311,39 +391,41 @@ def compile_pack(
       is read when it is callable, otherwise ``list_blocks()``. The reader
       returns an iterable of block objects, which may be empty. An object
       with neither method compiles as an empty pack.
-    - ``list`` of ``tokenpak.registry.Block`` objects
+    - ``list`` of ``tokenpak.core.registry.Block`` objects
     - Raw ``dict`` in the form ``{"version": "1.0", "blocks": [...]}``
 
-    Returns:
-        Standard LiteLLM ``messages`` list.
+    With strict=True the cap applies to rendered text, including the wire
+    envelope and existing text turns. Keep instructions and critical blocks
+    intact, or fail before sending. Both reduction modes retain whole blocks
+    by priority. With compaction="none", all blocks must fit.
     """
-    if isinstance(pack, list):
-        blocks = pack
-    elif isinstance(pack, dict):
-        _validate_pack_blocks(pack)
-        blocks = _read_object_blocks(_dict_to_blocks(pack), raw_pack=True)
-        return _wire_to_messages(blocks, budget, compaction, existing_messages)
-    else:
-        # Assume BlockRegistry — iterate its blocks
-        try:
-            read_blocks = _registry_reader(pack)
-            entries = read_blocks() if read_blocks is not None else []
-            if isinstance(entries, (str, bytes, bytearray, Mapping)):
-                raise TypeError("Expected a collection of block objects")
-            blocks = list(entries)
-        except Exception as exc:
-            raise _InvalidRegistry(
-                "tokenpak",
-                "a registry whose all_blocks() or list_blocks() returns iterable blocks "
-                "(Cannot compile TokenPak from this registry)",
-            ) from exc
+    return _wire_to_messages(_read_pack(pack), budget, compaction, existing_messages, strict=strict)
 
-    return blocks_to_messages(
-        blocks,
-        budget=budget,
-        compaction=compaction,
-        existing_messages=existing_messages,
-    )
+
+def _read_pack(pack: Any) -> List[Dict[str, Any]]:
+    """Normalize an in-memory or registry pack exactly once per call."""
+    if isinstance(pack, dict):
+        _validate_pack_blocks(pack)
+        return _read_object_blocks(_dict_to_blocks(pack), raw_pack=True)
+    return _read_object_blocks(_snapshot_blocks(pack))
+
+
+def _snapshot_blocks(pack: Any) -> List[Any]:
+    """Read each registry once even when both compilation and reporting need it."""
+    if isinstance(pack, list):
+        return pack
+    try:
+        reader = _registry_reader(pack)
+        entries = reader() if reader is not None else []
+        if isinstance(entries, (str, bytes, bytearray, Mapping)):
+            raise TypeError("Expected a collection of block objects")
+        return list(entries)
+    except Exception as exc:
+        raise _InvalidRegistry(
+            "tokenpak",
+            "a registry whose all_blocks() or list_blocks() returns iterable blocks "
+            "(Cannot compile TokenPak from this registry)",
+        ) from exc
 
 
 def _registry_reader(pack: Any) -> Any:
@@ -379,6 +461,7 @@ def _dict_to_blocks(pack_dict: Dict) -> List[Any]:
             quality_score=float(b.get("quality", 1.0)),
             compressed_tokens=b.get("tokens") or _estimate_tokens(content),
             slice_id=b.get("slice_id", ""),
+            priority=b.get("priority", "medium"),
         )
         result.append(ns)
     return result

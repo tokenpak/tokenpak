@@ -1,4 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
 from typing import Any, Dict, List, Optional
+
+from tokenpak.core._limits import check_count, check_text
+from tokenpak.sdk._context import check_rate, clip, estimate, select_history
 
 
 class TokenPakMessage:
@@ -9,6 +13,10 @@ class TokenPakMessage:
         budget: Optional[int] = None,
         avg_tokens_per_char: float = 0.25,
     ) -> None:
+        check_text(content, "content")
+        check_rate(avg_tokens_per_char)
+        if budget is not None:
+            check_count(budget, "budget")
         self.role = role
         self._content = content
         self.budget = budget
@@ -17,13 +25,12 @@ class TokenPakMessage:
     @property
     def content(self) -> str:
         if self.budget is not None:
-            max_chars = int(self.budget / self.avg_tokens_per_char)
-            return self._content[:max_chars]
+            return clip(self._content, self.budget, self.avg_tokens_per_char, marker="")
         return self._content
 
     @property
     def token_count(self) -> int:
-        return max(1, int(len(self.content) * self.avg_tokens_per_char))
+        return estimate(self.content, self.avg_tokens_per_char)
 
     def to_dict(self) -> Dict[str, str]:
         return {"role": self.role, "content": self.content}
@@ -34,22 +41,16 @@ def compress_messages(
     budget: int = 4000,
     avg_tokens_per_char: float = 0.25,
 ) -> List[Dict[str, Any]]:
-    def estimate(text: str) -> int:
-        return max(1, int(len(text) * avg_tokens_per_char))
+    """Keep system policy, the latest turn and complete tool exchanges."""
+    check_count(budget, "budget")
+    check_rate(avg_tokens_per_char)
 
-    selected: List[Dict[str, Any]] = []
-    used = 0
-    for msg in reversed(messages):
-        tokens = estimate(msg.get("content", ""))
-        if used + tokens <= budget:
-            selected.insert(0, msg)
-            used += tokens
-        else:
-            if msg.get("role") == "system":
-                remaining_chars = int((budget - used) / avg_tokens_per_char)
-                if remaining_chars > 50:
-                    truncated = dict(msg)
-                    truncated["content"] = msg["content"][:remaining_chars] + "..."
-                    selected.insert(0, truncated)
-            break
-    return selected
+    def cost(message: Dict[str, Any]) -> int:
+        if message.get("tool_calls") or message.get("function_call"):
+            return estimate(message, avg_tokens_per_char)
+        return estimate(message.get("content", ""), avg_tokens_per_char)
+
+    return select_history(messages, budget, cost)
+
+
+__all__ = ["TokenPakMessage", "compress_messages"]

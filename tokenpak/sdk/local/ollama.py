@@ -5,32 +5,15 @@ Provides TokenPakOllama: a thin wrapper around ollama.Client that accepts
 a TokenPak pack, auto-sizes the budget to the model's context window, and
 compiles the pack before calling Ollama.
 
-Requires: pip install tokenpak-local[ollama]
+Install the optional client with pip install ollama.
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, Iterator, List, Optional, Union
 
-from .auto_budget import auto_budget, get_context_length
-from .utils import TokenPak
-
-# ---------------------------------------------------------------------------
-# Optional import — ollama SDK
-# ---------------------------------------------------------------------------
-
-try:
-    import ollama as _ollama_sdk
-
-    _OLLAMA_AVAILABLE = True
-except ImportError:
-    _OLLAMA_AVAILABLE = False
-    _ollama_sdk = None
-
-
-# ---------------------------------------------------------------------------
-# TokenPakOllama
-# ---------------------------------------------------------------------------
+from .auto_budget import _request_budget, auto_budget, get_context_length
+from .utils import TokenPak, _model_messages
 
 
 class TokenPakOllama:
@@ -42,7 +25,7 @@ class TokenPakOllama:
     set based on the model's known context window before compilation.
 
     Usage:
-        from tokenpak_local import TokenPakOllama, TokenPak, Block
+        from tokenpak.sdk.local import TokenPakOllama, TokenPak, Block
 
         client = TokenPakOllama()  # connects to http://localhost:11434
 
@@ -80,13 +63,16 @@ class TokenPakOllama:
                                   Falls back to registry if query fails.
             **client_kwargs:      Extra kwargs forwarded to ollama.Client().
         """
-        if not _OLLAMA_AVAILABLE:
-            raise ImportError("ollama package is required: pip install tokenpak-local[ollama]")
+        try:
+            import ollama as _ollama_sdk
+        except ImportError as exc:
+            raise ImportError("ollama package is required. Run pip install ollama.") from exc
         self._host = host
         self._output_fraction = output_fraction
         self._auto_detect = auto_detect_context
         self._client = _ollama_sdk.Client(host=host, **client_kwargs)
         self._context_cache: Dict[str, int] = {}
+        self._detected: set[str] = set()
 
     # ------------------------------------------------------------------
     # Public API
@@ -114,7 +100,7 @@ class TokenPakOllama:
         Returns:
             Chat response dict (or iterator if stream=True).
         """
-        compiled_messages = self._compile_messages(model, tokenpak, messages)
+        compiled_messages = self._compile_messages(model, tokenpak, messages, kwargs)
         return self._client.chat(
             model=model,
             messages=compiled_messages,
@@ -142,7 +128,7 @@ class TokenPakOllama:
             stream:    If True, returns an iterator of response chunks.
             **kwargs:  Forwarded to ollama.Client.generate().
         """
-        full_prompt = self._compile_prompt(model, tokenpak, prompt)
+        full_prompt = self._compile_prompt(model, tokenpak, prompt, kwargs)
         return self._client.generate(
             model=model,
             prompt=full_prompt,
@@ -153,18 +139,19 @@ class TokenPakOllama:
     def budget_for(self, model: str) -> int:
         """Return the computed input budget for a model."""
         ctx = self._get_context_length(model)
-        return auto_budget(model, output_fraction=self._output_fraction, context_length=ctx)
+        return _request_budget(model, self._output_fraction, ctx)
 
     def budget_info(self, model: str) -> Dict[str, Any]:
         """Return full budget breakdown for a model (useful for debugging)."""
         ctx = self._get_context_length(model)
+        budget = _request_budget(model, self._output_fraction, ctx)
         return {
             "model": model,
             "context_length": ctx,
             "output_fraction": self._output_fraction,
-            "input_budget": self.budget_for(model),
-            "output_reserved": ctx - self.budget_for(model),
-            "source": "ollama" if self._auto_detect else "registry",
+            "input_budget": budget,
+            "output_reserved": ctx - budget,
+            "source": "ollama" if model in self._detected else "registry",
         }
 
     # ------------------------------------------------------------------
@@ -181,59 +168,59 @@ class TokenPakOllama:
         if self._auto_detect:
             try:
                 info = self._client.show(model)
-                # Ollama returns model info in different shapes depending on version
+                # Older clients return dictionaries, newer clients return objects.
                 if isinstance(info, dict):
-                    ctx = info.get("context_length") or info.get("parameters", {}).get("num_ctx")
+                    ctx = info.get("context_length")
+                    params = info.get("parameters")
                 else:
-                    # Object-style response (newer ollama SDK)
                     ctx = getattr(info, "context_length", None)
-                    if ctx is None:
-                        params = getattr(info, "parameters", None) or {}
-                        if isinstance(params, dict):
-                            ctx = params.get("num_ctx")
-                        elif isinstance(params, str):
-                            # Parse "num_ctx 4096" style strings
-                            for line in params.splitlines():
-                                if line.strip().startswith("num_ctx"):
-                                    try:
-                                        ctx = int(line.split()[-1])
-                                    except (ValueError, IndexError):
-                                        pass
+                    params = getattr(info, "parameters", None)
+                if ctx is None and isinstance(params, dict):
+                    ctx = params.get("num_ctx")
+                elif ctx is None and isinstance(params, str):
+                    for line in params.splitlines():
+                        fields = line.split()
+                        if len(fields) == 2 and fields[0] == "num_ctx":
+                            ctx = int(fields[1])
+                            break
             except Exception:
-                pass  # Fall through to registry
+                ctx = None
 
-        if ctx is None:
+        if not isinstance(ctx, int) or isinstance(ctx, bool) or not 0 < ctx < 2**53:
             ctx = get_context_length(model)
+        else:
+            self._detected.add(model)
 
         self._context_cache[model] = ctx
         return ctx
 
-    def _set_budget(self, model: str, pack: TokenPak) -> None:
-        """Set pack budget from model context (if not already set)."""
-        # Only override if budget is None or 0
-        existing = getattr(pack, "budget", None)
-        if not existing:
-            budget = self.budget_for(model)
-            pack.budget = budget
+    def _input_budget(self, model: str, request: Optional[Dict[str, Any]]) -> int:
+        """Honor a per-call Ollama window without changing cached model defaults."""
+        options = (request or {}).get("options")
+        if isinstance(options, dict):
+            ctx, reply = options.get("num_ctx"), options.get("num_predict")
+        else:
+            ctx = getattr(options, "num_ctx", None)
+            reply = getattr(options, "num_predict", None)
+        if ctx is None:
+            ctx = self._get_context_length(model)
+        if reply in (-1, -2):
+            reply = None  # Ollama's open-ended generation modes
+        return _request_budget(model, self._output_fraction, ctx, reply, "num_predict")
 
     def _compile_messages(
         self,
         model: str,
         tokenpak: Optional[TokenPak],
         extra_messages: Optional[List[Dict[str, Any]]],
+        request: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Build the final messages list from TokenPak + extra messages."""
         messages: List[Dict[str, Any]] = []
 
         if tokenpak is not None:
-            self._set_budget(model, tokenpak)
-            try:
-                compiled = tokenpak.compile()
-                tp_messages = compiled.to_messages()
-            except AttributeError:
-                # Shim TokenPak (no compile())
-                tp_messages = tokenpak.to_messages()
-            messages.extend(tp_messages)
+            budget = self._input_budget(model, request)
+            messages.extend(_model_messages(tokenpak, budget, extra_messages, request=request))
 
         if extra_messages:
             messages.extend(extra_messages)
@@ -248,17 +235,14 @@ class TokenPakOllama:
         model: str,
         tokenpak: Optional[TokenPak],
         user_prompt: str,
+        request: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Build prompt string from TokenPak system message + user prompt."""
         parts: List[str] = []
 
         if tokenpak is not None:
-            self._set_budget(model, tokenpak)
-            try:
-                compiled = tokenpak.compile()
-                tp_messages = compiled.to_messages()
-            except AttributeError:
-                tp_messages = tokenpak.to_messages()
+            budget = self._input_budget(model, request)
+            tp_messages = _model_messages(tokenpak, budget, prompt=user_prompt, request=request)
             # Extract system content
             for msg in tp_messages:
                 if msg.get("role") == "system":
@@ -268,3 +252,6 @@ class TokenPakOllama:
             parts.append(user_prompt)
 
         return "\n\n".join(parts)
+
+
+__all__ = ["TokenPak", "TokenPakOllama", "auto_budget", "get_context_length"]

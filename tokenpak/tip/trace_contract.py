@@ -18,6 +18,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
+from ._fields import count
+
 
 @dataclass
 class StageTrace:
@@ -43,7 +45,7 @@ class StageTrace:
 
     def tokens_saved(self) -> Optional[int]:
         if self.tokens_before is not None and self.tokens_after is not None:
-            return max(0, self.tokens_before - self.tokens_after)
+            return max(0, self.tokens_before - self.tokens_after) if self.applied else 0
         return None
 
 
@@ -71,6 +73,9 @@ class SavingsAttribution:
             raise ValueError(
                 f"Unknown savings source {self.source!r}. Use a SavingsSource constant."
             )
+        count(self.raw_tokens, "raw_tokens")
+        count(self.sent_tokens, "sent_tokens")
+        count(self.saved_tokens, "saved_tokens")
         self.credited_to_tokenpak = self.source in SavingsSource.TOKENPAK_MANAGED
 
 
@@ -101,7 +106,11 @@ class CompressionTrace:
     protected_spans_detected: int = 0
 
     def compression_ratio(self) -> Optional[float]:
-        if self.tokens_before and self.tokens_after and self.tokens_before > 0:
+        if (
+            self.tokens_before is not None
+            and self.tokens_before > 0
+            and self.tokens_after is not None
+        ):
             return self.tokens_after / self.tokens_before
         return None
 
@@ -147,6 +156,11 @@ class OptimizationTrace:
     total_saved_tokens: int = 0
     status: str = "ok"
 
+    def __post_init__(self) -> None:
+        # Deserializing an existing list must match adding its entries one by one.
+        if self.savings:
+            self.total_saved_tokens = self.tokenpak_saved_tokens()
+
     def tokenpak_saved_tokens(self) -> int:
         """Total tokens saved by TokenPak-managed stages only."""
         from tokenpak.tip.telemetry_contract import SavingsSource
@@ -159,8 +173,10 @@ class OptimizationTrace:
         self.stages.append(stage)
 
     def add_savings(self, attribution: SavingsAttribution) -> None:
+        from tokenpak.tip.telemetry_contract import SavingsSource
+
         self.savings.append(attribution)
-        if attribution.credited_to_tokenpak:
+        if attribution.source in SavingsSource.TOKENPAK_MANAGED:
             self.total_saved_tokens += attribution.saved_tokens
 
 

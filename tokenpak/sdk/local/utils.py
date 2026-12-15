@@ -8,11 +8,16 @@ interface (file storage), so we always use these chat-focused shims.
 
 from __future__ import annotations
 
+import json
+import math
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
-_SDK_AVAILABLE = False
+from tokenpak.core._limits import check_count as _check_count
+from tokenpak.core._limits import check_fraction
+from tokenpak.core._limits import check_text as _check_text
 
 
 @dataclass
@@ -28,8 +33,14 @@ class Block:
     tokens: int = 0
 
     def __post_init__(self):
-        if not self.tokens:
-            self.tokens = max(1, len(self.content) // 4)
+        _check_text(self.content, "content")
+        _check_text(self.type, "type")
+        _check_count(self.tokens, "tokens")
+        if self.tokens == 0:
+            self.tokens = max(1, (len(self.content) + 3) // 4)
+        check_fraction(self.quality, "quality")
+        if self.id is not None:
+            _check_text(self.id, "id")
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -37,8 +48,8 @@ class Block:
             "content": self.content,
             "quality": self.quality,
             "id": self.id,
-            "metadata": self.metadata,
-            "provenance": self.provenance,
+            "metadata": deepcopy(self.metadata),
+            "provenance": deepcopy(self.provenance),
             "tokens": self.tokens,
         }
 
@@ -51,30 +62,116 @@ class TokenPak:
         budget: Optional[int] = None,
         instructions: str = "",
     ):
+        _check_text(instructions, "instructions")
+        self._model_budget: Optional[int] = None
         self.budget = budget
         self.instructions = instructions
         self._blocks: List[Block] = []
+
+    @property
+    def budget(self) -> Optional[int]:
+        """User limit, or the most recent model's automatic input allowance."""
+        return self._budget if self._budget is not None else self._model_budget
+
+    @budget.setter
+    def budget(self, value: Optional[int]) -> None:
+        if value is not None:
+            _check_count(value, "budget")
+        self._budget = value
 
     def add(self, block: Block) -> "TokenPak":
         self._blocks.append(block)
         return self
 
+    def _select(self, limit: Optional[int]) -> List[Block]:
+        """Fit whole blocks by quality and render survivors in their original order."""
+        if limit is None:
+            return self._blocks
+        # Measure in character units so separators and block headings count too.
+        # A caller-supplied higher token estimate wins over the local heuristic.
+        remaining = 4 * limit - len(self.instructions)
+        if not self.instructions:
+            remaining += 2  # no leading separator before the first block
+        costs = [len(b.type.upper()) + 5 + max(len(b.content), b.tokens * 4) for b in self._blocks]
+        if sum(costs) <= remaining:
+            return self._blocks
+        keep = set()
+        optional = []
+        for i, block in enumerate(self._blocks):
+            if block.type.lower() in ("instructions", "system"):
+                remaining -= costs[i]
+                keep.add(i)
+            else:
+                optional.append(i)
+        if remaining < 0:
+            raise ValueError("Required instructions exceed the available token budget.")
+        for i in sorted(optional, key=lambda i: self._blocks[i].quality, reverse=True):
+            if costs[i] <= remaining:
+                keep.add(i)
+                remaining -= costs[i]
+        return [b for i, b in enumerate(self._blocks) if i in keep]
+
+    def _render(self, limit: Optional[int]) -> List[Dict[str, str]]:
+        parts = [self.instructions] if self.instructions else []
+        parts.extend(f"[{b.type.upper()}]\n{b.content}" for b in self._select(limit))
+        return [{"role": "system", "content": "\n\n".join(parts)}]
+
     def to_messages(self) -> List[Dict[str, str]]:
-        """Compile blocks to OpenAI chat messages list."""
-        parts: List[str] = []
-        if self.instructions:
-            parts.append(self.instructions)
-        for b in self._blocks:
-            parts.append(f"[{b.type.upper()}]\n{b.content}")
-        system_content = "\n\n".join(parts)
-        return [{"role": "system", "content": system_content}]
+        """Render instructions and selected evidence as an OpenAI-style system message."""
+        return self._render(self.budget)
 
     def compile(self) -> "TokenPak":
-        return self
+        """Return a budgeted view without dropping blocks from the source pack."""
+        selected = self._select(self.budget)
+        if selected is self._blocks:
+            return self
+        result = TokenPak(budget=self.budget, instructions=self.instructions)
+        result._blocks = selected
+        return result
 
     @property
     def total_tokens(self) -> int:
         return sum(b.tokens for b in self._blocks)
+
+
+def _model_messages(
+    pack: TokenPak,
+    model_budget: int,
+    messages: Optional[List[Dict[str, Any]]] = None,
+    prompt: str = "",
+    request: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Reserve space for the current turn before selecting optional evidence."""
+    if not isinstance(pack, TokenPak):
+        # Preserve the existing duck-typed adapter for custom pack objects.
+        if getattr(pack, "budget", None) is None:
+            pack.budget = model_budget
+        compiled = pack.compile() if hasattr(pack, "compile") else pack
+        return compiled.to_messages()
+
+    size = len(prompt) + 2 if prompt else 0
+    fields = {
+        name: value
+        for name, value in (request or {}).items()
+        if name in ("tools", "functions", "response_format", "format", "system")
+        and value is not None
+    }
+    for name, payload in (("messages", messages), ("prompt options", fields)):
+        if payload:
+            try:
+                size += len(
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                )
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise ValueError(f"{name} must be JSON serializable for local budgeting.") from exc
+    available = model_budget - math.ceil(size / 4)
+    if available < 0:
+        raise ValueError("Additional messages exceed the model input budget.")
+    if pack._budget is not None:
+        available = min(pack._budget, available)
+    result = pack._render(available)
+    pack._model_budget = model_budget
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -135,8 +232,7 @@ def pack_from_blocks(
     Args:
         blocks:       Blocks to include.
         instructions: System instructions / task description.
-        budget:       Optional token budget. If provided and SDK is available,
-                      will be set on the pack's policy.
+        budget:       Optional estimated token limit for instructions and evidence.
 
     Returns:
         A TokenPak instance ready for .to_messages() or .compile().
@@ -145,3 +241,6 @@ def pack_from_blocks(
     for block in blocks:
         pack.add(block)
     return pack
+
+
+__all__ = ["Block", "TokenPak", "blocks_from_texts", "pack_from_blocks"]

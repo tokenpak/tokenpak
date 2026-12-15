@@ -38,6 +38,8 @@ from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from typing import Any, Iterable, Mapping, Optional
 
+from ._fields import string_list
+
 # ---------------------------------------------------------------------------
 # Subtype, authority, status, confidence, retention enums
 # ---------------------------------------------------------------------------
@@ -81,6 +83,8 @@ class PakSubtype(str, Enum):
         (no hardcoded enumeration in consumer code paths; discovery stays
         dynamic via the registry catalog).
         """
+        if not isinstance(value, str):
+            raise ValueError("pak_type must be a string")
         normalized = value.strip().lower()
         if normalized in _LEGACY_SUBTYPE_ALIASES:
             canonical = _LEGACY_SUBTYPE_ALIASES[normalized]
@@ -329,10 +333,10 @@ class Pak:
             privacy=PakPrivacy(class_=PakPrivacyClass(privacy_d.get("class", "local_only"))),
             anchors=anchors,
             relationships=PakRelationships(
-                depends_on=tuple(relationships_d.get("depends_on", ())),
-                supersedes=tuple(relationships_d.get("supersedes", ())),
-                related=tuple(relationships_d.get("related", ())),
-                conflicts_with=tuple(relationships_d.get("conflicts_with", ())),
+                depends_on=string_list(relationships_d, "depends_on"),
+                supersedes=string_list(relationships_d, "supersedes"),
+                related=string_list(relationships_d, "related"),
+                conflicts_with=string_list(relationships_d, "conflicts_with"),
             ),
         )
 

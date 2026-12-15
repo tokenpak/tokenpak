@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from typing import Dict, Optional
 
+from tokenpak.core._limits import check_count as _check_count
+from tokenpak.core._limits import check_fraction, check_text
+
 # ---------------------------------------------------------------------------
 # Model context window registry
 # ---------------------------------------------------------------------------
@@ -81,7 +84,7 @@ MODEL_CONTEXT_LENGTHS: Dict[str, int] = {
     "default": 4096,
 }
 
-# Fraction of context reserved for INPUT (rest goes to model output)
+# Fraction of context reserved for output by default.
 DEFAULT_OUTPUT_FRACTION: float = 0.25  # reserve 25% for output
 
 
@@ -99,6 +102,8 @@ def get_context_length(model: str, fallback: int = 4096) -> int:
         get_context_length("llama3")        → 8192
         get_context_length("unknown-model") → 4096
     """
+    check_text(model, "model")
+    _check_count(fallback, "fallback")
     model_lower = model.lower().strip()
 
     # Exact match
@@ -133,7 +138,8 @@ def auto_budget(
         output_fraction: Fraction of context to reserve for output tokens.
                          Default 0.25 (25% output, 75% input).
         context_length:  Override auto-detected context length.
-        minimum:         Minimum budget (prevents absurdly small values).
+        minimum:         Input floor for normal windows. Set to zero when
+                         the requested output fraction must take priority.
 
     Returns:
         Integer token budget for TokenPak input.
@@ -143,12 +149,36 @@ def auto_budget(
         auto_budget("phi3")         → 3072  (75% of 4096)
         auto_budget("llama3.1:8b") → 98304 (75% of 131072)
     """
-    if output_fraction < 0.0 or output_fraction > 1.0:
-        raise ValueError(f"output_fraction must be between 0 and 1, got {output_fraction}")
+    check_fraction(output_fraction, "output_fraction")
+    check_text(model, "model")
 
     ctx = context_length if context_length is not None else get_context_length(model)
+    _check_count(ctx, "context_length")
+    _check_count(minimum, "minimum")
+    if ctx == 0:
+        raise ValueError("context_length must be positive.")
     budget = int(ctx * (1.0 - output_fraction))
+    # Honor the requested output reserve when the minimum itself cannot fit.
+    if ctx <= minimum or output_fraction == 1:
+        return budget
     return max(budget, minimum)
+
+
+def _request_budget(
+    model: str,
+    output_fraction: float,
+    context_length: int,
+    output_tokens: Optional[int] = None,
+    field: str = "max_tokens",
+) -> int:
+    """Keep both the configured reply reserve and any larger per-call limit."""
+    allowed = auto_budget(model, output_fraction, context_length, minimum=0)
+    if output_tokens is None:
+        return allowed
+    _check_count(output_tokens, field)
+    if output_tokens > context_length:
+        raise ValueError(f"{field} exceeds the model context length.")
+    return min(allowed, context_length - output_tokens)
 
 
 def budget_info(model: str, output_fraction: float = DEFAULT_OUTPUT_FRACTION) -> dict:
@@ -166,3 +196,12 @@ def budget_info(model: str, output_fraction: float = DEFAULT_OUTPUT_FRACTION) ->
         "input_budget": budget,
         "output_reserved": ctx - budget,
     }
+
+
+__all__ = [
+    "DEFAULT_OUTPUT_FRACTION",
+    "MODEL_CONTEXT_LENGTHS",
+    "auto_budget",
+    "budget_info",
+    "get_context_length",
+]

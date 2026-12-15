@@ -17,7 +17,9 @@ nowhere else (per ``feedback_always_dynamic``).
 from __future__ import annotations
 
 import json
+import math
 import re
+from decimal import Decimal
 from typing import Callable, Optional
 
 from .contracts import TIPDirective
@@ -48,28 +50,28 @@ def _set_bypass(d: TIPDirective, v: Optional[str]) -> None:
 
 def _set_max(d: TIPDirective, v: Optional[str]) -> None:
     if not v:
-        return
+        raise ValueError("Missing ceiling")
     v = v.strip()
-    # $X.YY → max_cost_usd
     if v.startswith("$"):
-        try:
-            d.max_cost_usd = float(v[1:])
-        except ValueError:
-            pass
+        amount = Decimal(v[1:])
+        if not amount.is_finite() or amount < 0:
+            raise ValueError("Invalid cost ceiling")
+        cost = float(amount)
+        if not math.isfinite(cost) or (amount and not cost):
+            raise ValueError("Cost ceiling is out of range")
+        d.max_cost_usd = cost
         return
-    # Nk_tokens / Nm_tokens / N_tokens
-    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)([km])?_?tokens?$", v.lower())
+
+    # Scale the decimal digits exactly. For example 1.001k means 1001,
+    # even on platforms where int(1.001 * 1000) would return 1000.
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([km])?_?tokens?", v.lower())
     if m:
-        n = float(m.group(1))
-        suf = m.group(2)
-        mult = {"k": 1_000, "m": 1_000_000}.get(suf or "", 1)
-        d.max_tokens = int(n * mult)
-        return
-    # Bare number → tokens
-    try:
-        d.max_tokens = int(float(v))
-    except ValueError:
-        pass
+        places = {"k": 3, "m": 6}.get(m.group(2) or "", 0)
+        v = f"{m.group(1)}e{places}"
+    count = Decimal(v)
+    if not count.is_finite() or not 0 <= count < 2**53 or count != count.to_integral_value():
+        raise ValueError("Invalid token ceiling")
+    d.max_tokens = int(count)
 
 
 def _set_estimate(d: TIPDirective, v: Optional[str]) -> None:
@@ -115,7 +117,10 @@ DIRECTIVE_REGISTRY: dict[str, tuple[Callable[[TIPDirective, Optional[str]], None
 
 # Match `[TIP: ...]` at the very beginning of a user-text segment, allowing
 # only leading whitespace before the bracket. Capture the inside.
-_TIP_RE = re.compile(r"^\s*\[TIP:\s*([^\]]*)\]\s*", re.IGNORECASE)
+_TIP_RE = re.compile(r"^\s*\[TIP:\s*([^\]]*)\] ?", re.IGNORECASE)
+# Most coding histories carry no directive. Decode only plausible matches,
+# including the dotted/dotless I spellings recognized by Unicode IGNORECASE.
+_RAW_TIP = re.compile(rb"\[t(?:i|\xc4[\xb0\xb1])p:", re.IGNORECASE)
 
 # Tokenize key=value pairs inside the TIP body. Values can be:
 # - bare alphanumerics ("once", "on", "1m_tokens")
@@ -124,7 +129,7 @@ _TIP_RE = re.compile(r"^\s*\[TIP:\s*([^\]]*)\]\s*", re.IGNORECASE)
 _KV_RE = re.compile(
     r"""
     (?P<key>[a-zA-Z_]+)
-    (?:=(?:
+    (?:\s*=\s*(?:
         "(?P<qval>[^"]*)" |
         '(?P<sval>[^']*)' |
         (?P<bval>[^\s\]]+)
@@ -151,7 +156,9 @@ def parse_tip_header(text: str) -> tuple[Optional[TIPDirective], str]:
 
     for kv in _KV_RE.finditer(inside):
         key = kv.group("key").lower()
-        val = kv.group("qval") or kv.group("sval") or kv.group("bval")
+        val = next((kv.group(i) for i in ("qval", "sval", "bval") if kv.group(i) is not None), None)
+        if val is not None and key != "reason":
+            val = val.lower()
         handler = DIRECTIVE_REGISTRY.get(key)
         if handler is None:
             directive.unknown_keys.append(key)
@@ -161,6 +168,7 @@ def parse_tip_header(text: str) -> tuple[Optional[TIPDirective], str]:
         except Exception:
             directive.unknown_keys.append(f"{key}=parse_error")
 
+    # A single separator belongs to the header. Keep newlines and code indentation.
     remainder = text[m.end() :]
     return directive, remainder
 
@@ -173,17 +181,20 @@ def parse_and_strip_tip_header(body: bytes) -> tuple[Optional[TIPDirective], byt
     leading-prefix strip on the decoded body and re-encodes.
 
     Returns ``(directive, modified_body)``. ``modified_body is body``
-    when no directive is present (zero-cost path).
+    when no directive is present. Escaped JSON still takes the full parser path.
     """
-    if not body:
+    # Check the newest turn first on long histories. Any Unicode escape
+    # could be part of a directive, so fall back to JSON for those requests.
+    recent = len(body) > 4096 and _RAW_TIP.search(body, len(body) - 4096)
+    if not recent and b"\\u" not in body and not _RAW_TIP.search(body):
         return None, body
 
+    body_text = body.decode("utf-8", errors="replace")
     try:
-        body_text = body.decode("utf-8", errors="replace")
         body_json = json.loads(body_text)
-    except Exception:
+    except (ValueError, RecursionError):
         # Non-JSON body — try a raw-prefix strip.
-        d, rem = parse_tip_header(body.decode("utf-8", errors="replace"))
+        d, rem = parse_tip_header(body_text)
         return d, rem.encode("utf-8") if d else body
 
     if not isinstance(body_json, dict):
@@ -207,7 +218,7 @@ def parse_and_strip_tip_header(body: bytes) -> tuple[Optional[TIPDirective], byt
             return d, json.dumps(body_json).encode("utf-8")
         if isinstance(content, list):
             for blk in content:
-                if isinstance(blk, dict) and blk.get("type") == "text":
+                if isinstance(blk, dict) and blk.get("type") in ("text", "input_text"):
                     d, rem = parse_tip_header(str(blk.get("text") or ""))
                     if d is None:
                         return None, body

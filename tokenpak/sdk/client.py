@@ -29,7 +29,20 @@ import httpx
 from tokenpak.sdk.base import (
     TokenPakAdapterError,
     TokenPakAuthError,
+    TokenPakConfigError,
     TokenPakTimeoutError,
+    _check_timeout,
+    _invalid_json_path,
+)
+from tokenpak.tip.control_plane_contract import (
+    _GUARD_ERRORS,
+    _GUARD_STOPS,
+    ERR_SESSION_REROUTE_RECOMMENDED,
+    MAX_REROUTE_TURNS,
+    SessionReroutePayload,
+    SpendGuardBlockPayload,
+    _count,
+    _finite_amount,
 )
 
 DEFAULT_PROXY_URL = "http://127.0.0.1:8766"
@@ -67,11 +80,11 @@ class SpendGuardBlockedError(TokenPakAdapterError):
         self.projected_cost_usd = projected_cost_usd
         self.pending_id = pending_id
         self.approval_prompt = approval_prompt
-        self.retryable = retryable
+        self.retryable = error_type not in _GUARD_STOPS and retryable is True
 
     @property
     def is_hard_stop(self) -> bool:
-        return self.error_type == "tokenpak_spend_guard_hard_blocked" or not self.retryable
+        return self.error_type in _GUARD_STOPS or not self.retryable
 
 
 class SessionRerouteError(TokenPakAdapterError):
@@ -118,49 +131,19 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
     """Translate a TokenPak HTTP 402 JSON error payload into a typed exception."""
     if status_code != 402 or not isinstance(body, Mapping):
         return None
-    err = body.get("error")
+    # Provider SDKs can unwrap the proxy envelope before raising.
+    err = body.get("error", body)
     if not isinstance(err, Mapping):
         return None
     err_type = str(err.get("type") or "")
     msg = str(err.get("message") or f"TokenPak control plane returned HTTP 402 ({err_type})")
 
-    if err_type == "tokenpak_reroute_recommended":
-        return SessionRerouteError(
-            msg,
-            action=str(err.get("action") or "reroute"),
-            cache_state=str(err.get("cache_state") or "unknown"),
-            continue_horizon_usd=float(err.get("continue_horizon_usd") or 0.0),
-            cold_start_horizon_usd=float(err.get("cold_start_horizon_usd") or 0.0),
-            savings_usd=float(err.get("savings_usd") or 0.0),
-            savings_pct=float(err.get("savings_pct") or 0.0),
-            break_even_turns=err.get("break_even_turns"),
-            tokens_shed=int(err.get("tokens_shed") or 0),
-            topic_drift=dict(err.get("topic_drift") or {}),
-            reasons=tuple(err.get("reasons") or ()),
-            handoff_pak_path=err.get("handoff_pak_path"),
-            seed_prompt=err.get("seed_prompt"),
-            bypass_directive=str(err.get("bypass_directive") or "[TIP: reroute=skip]"),
-            raw=body,
-        )
-
-    if err_type in (
-        "tokenpak_spend_guard_blocked",
-        "tokenpak_spend_guard_hard_blocked",
-        "tokenpak_spend_guard_unavailable",
-    ):
-        return SpendGuardBlockedError(
-            msg,
-            error_type=err_type,
-            reason=str(err.get("reason") or ""),
-            threshold_hit=err.get("threshold_hit"),
-            projected_input_tokens=err.get("projected_input_tokens"),
-            projected_output_tokens=err.get("projected_output_tokens"),
-            projected_cost_usd=err.get("projected_cost_usd"),
-            pending_id=err.get("pending_id"),
-            approval_prompt=err.get("approval_prompt"),
-            retryable=bool(err.get("retryable", err_type != "tokenpak_spend_guard_hard_blocked")),
-            raw=body,
-        )
+    if err_type == ERR_SESSION_REROUTE_RECOMMENDED:
+        reroute = SessionReroutePayload.from_dict(err)
+        return SessionRerouteError(**{**vars(reroute), "message": msg}, raw=body)
+    if err_type in _GUARD_ERRORS:
+        guard = SpendGuardBlockPayload.from_dict(err)
+        return SpendGuardBlockedError(**{**vars(guard), "message": msg}, raw=body)
 
     return None
 
@@ -196,24 +179,9 @@ def parse_reroute_headers(headers: Mapping[str, Any]) -> Optional[RerouteHeaderS
     action = low.get("x-tokenpak-reroute", "").strip()
     if not action:
         return None
-    savings_usd: Optional[float] = None
-    if "x-tokenpak-reroute-savings-usd" in low:
-        try:
-            savings_usd = float(low["x-tokenpak-reroute-savings-usd"])
-        except ValueError:
-            pass
-    savings_pct: Optional[float] = None
-    if "x-tokenpak-reroute-savings-pct" in low:
-        try:
-            savings_pct = float(low["x-tokenpak-reroute-savings-pct"])
-        except ValueError:
-            pass
-    break_even: Optional[int] = None
-    if "x-tokenpak-reroute-break-even-turns" in low:
-        try:
-            break_even = int(low["x-tokenpak-reroute-break-even-turns"])
-        except ValueError:
-            pass
+    savings_usd = _finite_amount(low.get("x-tokenpak-reroute-savings-usd"))
+    savings_pct = _finite_amount(low.get("x-tokenpak-reroute-savings-pct"))
+    break_even = _count(low.get("x-tokenpak-reroute-break-even-turns"))
     return RerouteHeaderSummary(
         action=action,
         mode=low.get("x-tokenpak-reroute-mode", "").strip(),
@@ -254,6 +222,20 @@ def tip_directive(
         >>> tip_directive(allow="once", max_cost=5.0, reroute="skip")
         '[TIP: allow=once max=$5.00 reroute=skip]'
     """
+    if allow is not None and allow not in ("once", "15m", "session"):
+        raise TokenPakConfigError("allow must be once, 15m or session.")
+    if reroute is not None and reroute not in ("skip", "on"):
+        raise TokenPakConfigError("reroute must be skip or on.")
+    for name, value in (("estimate", estimate), ("cancel", cancel), ("bypass", bypass)):
+        if not isinstance(value, bool) and not (name == "bypass" and value is None):
+            raise TokenPakConfigError(f"{name} must be a boolean.")
+    if reason is not None:
+        if not isinstance(reason, str):
+            raise TokenPakConfigError("reason must be a string.")
+        try:
+            reason.encode("utf-8")
+        except UnicodeError as exc:
+            raise TokenPakConfigError("reason must be valid UTF-8 text.") from exc
     parts: list[str] = []
     if allow:
         parts.append(f"allow={allow}")
@@ -261,9 +243,19 @@ def tip_directive(
         parts.append(f"bypass={'on' if bypass else 'off'}")
     cost_cap = max_cost if max_cost is not None else max_cost_usd
     if cost_cap is not None:
-        parts.append(f"max=${float(cost_cap):.2f}")
-    elif max_tokens is not None:
-        parts.append(f"max={int(max_tokens)}")
+        amount = _finite_amount(cost_cap)
+        if not isinstance(cost_cap, (int, float)) or amount is None or amount < 0:
+            field = "max_cost" if max_cost is not None else "max_cost_usd"
+            raise TokenPakConfigError(f"{field} must be a finite, non-negative number.")
+        # Keep the established cents format when it round-trips. Small budgets
+        # must never silently become zero or round up to a larger allowance.
+        formatted = f"{amount:.2f}"
+        if float(formatted) != amount:
+            formatted = repr(amount)
+        parts.append(f"max=${formatted}")
+    if max_tokens is not None:
+        _require_count(max_tokens, "max_tokens")
+        parts.append(f"max={max_tokens}")
     if reroute:
         parts.append(f"reroute={reroute}")
     if estimate:
@@ -366,6 +358,43 @@ def _handle_http_response(resp: httpx.Response) -> dict[str, Any]:
     return payload
 
 
+def _require_count(value: int, field: str, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value < 2**53:
+        raise TokenPakConfigError(f"{field} must be a safe integer >= {minimum}.")
+    return value
+
+
+def _message_body(
+    model: str,
+    messages: Sequence[Mapping[str, Any]],
+    system: Any,
+    tools: Sequence[Mapping[str, Any]] | None,
+    **options: Any,
+) -> dict[str, Any]:
+    """Keep the count, forecast and reroute inputs identical across transports."""
+    for field in ("max_tokens", "history_tokens", "system_tokens", "horizon_turns"):
+        if options.get(field) is not None:
+            _require_count(options[field], field, minimum=1 if field == "horizon_turns" else 0)
+    if options.get("horizon_turns") is not None and options["horizon_turns"] > MAX_REROUTE_TURNS:
+        raise TokenPakConfigError(f"horizon_turns must be <= {MAX_REROUTE_TURNS}.")
+    if "include_handoff" in options and not isinstance(options["include_handoff"], bool):
+        raise TokenPakConfigError("include_handoff must be a boolean.")
+    if options.get("cache_state") not in (None, "warm", "expired", "cold"):
+        raise TokenPakConfigError("cache_state must be warm, expired or cold.")
+    drift = options.get("drift")
+    if drift is not None and (
+        isinstance(drift, bool) or not isinstance(drift, (int, float)) or not 0 <= drift <= 1
+    ):
+        raise TokenPakConfigError("drift must be a number between 0 and 1.")
+    body: dict[str, Any] = {"model": model, "messages": list(messages)}
+    if system is not None:
+        body["system"] = system
+    if tools is not None:
+        body["tools"] = list(tools)
+    body.update((key, value) for key, value in options.items() if value is not None)
+    return body
+
+
 class TokenPakClient:
     """Synchronous client for TokenPak's local TIP control plane (``127.0.0.1:8766``)."""
 
@@ -379,7 +408,9 @@ class TokenPakClient:
         timeout_s: float = 30.0,
         http_client: Optional[httpx.Client] = None,
     ) -> None:
-        self.base_url = _resolve_proxy_url(base_url)
+        _check_timeout(timeout_s)
+        injected_url = str(http_client.base_url) if http_client is not None else ""
+        self.base_url = _resolve_proxy_url(base_url or injected_url)
         self.auth_token = auth_token
         self.session_id = session_id
         self.agent_id = agent_id
@@ -405,13 +436,14 @@ class TokenPakClient:
         params: Optional[Mapping[str, Any]] = None,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = self._client.get(path, params=params, headers=hdrs)
+            resp = self._client.get(self.base_url + path, params=params, headers=hdrs)
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"GET {path} timed out after {self.timeout_s}s.") from exc
         except httpx.HTTPError as exc:
@@ -426,13 +458,17 @@ class TokenPakClient:
         *,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = self._client.post(path, json=dict(body), headers=hdrs)
+            resp = self._client.post(self.base_url + path, json=dict(body), headers=hdrs)
+        except (TypeError, ValueError, RecursionError) as exc:
+            field = _invalid_json_path(body)
+            raise TokenPakConfigError(f"{field} must be JSON serializable UTF-8 data.") from exc
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"POST {path} timed out after {self.timeout_s}s.") from exc
         except httpx.HTTPError as exc:
@@ -442,8 +478,8 @@ class TokenPakClient:
 
     # ── Health & telemetry ───────────────────────────────────────────────
 
-    def health(self) -> dict[str, Any]:
-        return self._get("/health")
+    def health(self, *, deep: bool = False) -> dict[str, Any]:
+        return self._get("/health", params={"deep": "true"} if deep else None)
 
     def status(self) -> dict[str, Any]:
         return self._get("/status")
@@ -463,11 +499,12 @@ class TokenPakClient:
         messages: Sequence[Mapping[str, Any]],
         *,
         system: Any = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        session_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {"model": model, "messages": list(messages)}
-        if system is not None:
-            body["system"] = system
-        return self._post("/v1/messages/count_tokens", body)
+        """Count messages, system text and tool schemas locally before sending."""
+        body = _message_body(model, messages, system, tools)
+        return self._post("/v1/messages/count_tokens", body, session_id=session_id)
 
     def forecast(
         self,
@@ -475,15 +512,12 @@ class TokenPakClient:
         messages: Sequence[Mapping[str, Any]],
         *,
         system: Any = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
         max_tokens: Optional[int] = None,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Calibrated per-request cost, output token, TTFB, and duration forecast."""
-        body: dict[str, Any] = {"model": model, "messages": list(messages)}
-        if system is not None:
-            body["system"] = system
-        if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+        body = _message_body(model, messages, system, tools, max_tokens=max_tokens)
         return self._post("/v1/messages/forecast", body, session_id=session_id)
 
     def reroute(
@@ -492,32 +526,30 @@ class TokenPakClient:
         messages: Sequence[Mapping[str, Any]] = (),
         *,
         system: Any = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
         session_id: Optional[str] = None,
         cache_state: Optional[str] = None,
         drift: Optional[float] = None,
         horizon_turns: Optional[int] = None,
         history_tokens: Optional[int] = None,
         system_tokens: Optional[int] = None,
+        max_tokens: Optional[int] = None,
         include_handoff: bool = True,
     ) -> dict[str, Any]:
         """Evaluate continue-vs-cold-start economics and generate a TIP-1.x Handoff Pak."""
-        body: dict[str, Any] = {
-            "model": model,
-            "messages": list(messages),
-            "include_handoff": include_handoff,
-        }
-        if system is not None:
-            body["system"] = system
-        if cache_state is not None:
-            body["cache_state"] = cache_state
-        if drift is not None:
-            body["drift"] = drift
-        if horizon_turns is not None:
-            body["horizon_turns"] = horizon_turns
-        if history_tokens is not None:
-            body["history_tokens"] = history_tokens
-        if system_tokens is not None:
-            body["system_tokens"] = system_tokens
+        body = _message_body(
+            model,
+            messages,
+            system,
+            tools,
+            max_tokens=max_tokens,
+            include_handoff=include_handoff,
+            cache_state=cache_state,
+            drift=drift,
+            horizon_turns=horizon_turns,
+            history_tokens=history_tokens,
+            system_tokens=system_tokens,
+        )
         return self._post("/v1/messages/reroute", body, session_id=session_id)
 
     def session_economics(self, *, session_id: Optional[str] = None) -> dict[str, Any]:
@@ -534,7 +566,9 @@ class TokenPakClient:
         session_id: str = "",
     ) -> dict[str, Any]:
         """Read-only prompt-cache forensics: hit rates, net savings, and invalidation causes."""
-        params: dict[str, Any] = {"hours": "all" if hours is None else int(hours)}
+        params: dict[str, Any] = {
+            "hours": "all" if hours is None else _require_count(hours, "hours", 1)
+        }
         if model:
             params["model"] = model
         if session_id:
@@ -548,7 +582,7 @@ class TokenPakClient:
         session_id: str = "",
     ) -> dict[str, Any]:
         """List saved local TIP-1.x Session Reroute Handoff Paks."""
-        params: dict[str, Any] = {"limit": int(limit)}
+        params: dict[str, Any] = {"limit": _require_count(limit, "limit", 1)}
         if session_id:
             params["session_id"] = session_id
         return self._get("/v1/paks/handoffs", params=params)
@@ -569,7 +603,9 @@ class AsyncTokenPakClient:
         timeout_s: float = 30.0,
         http_client: Optional[httpx.AsyncClient] = None,
     ) -> None:
-        self.base_url = _resolve_proxy_url(base_url)
+        _check_timeout(timeout_s)
+        injected_url = str(http_client.base_url) if http_client is not None else ""
+        self.base_url = _resolve_proxy_url(base_url or injected_url)
         self.auth_token = auth_token
         self.session_id = session_id
         self.agent_id = agent_id
@@ -595,13 +631,14 @@ class AsyncTokenPakClient:
         params: Optional[Mapping[str, Any]] = None,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = await self._client.get(path, params=params, headers=hdrs)
+            resp = await self._client.get(self.base_url + path, params=params, headers=hdrs)
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"GET {path} timed out after {self.timeout_s}s.") from exc
         except httpx.HTTPError as exc:
@@ -616,13 +653,17 @@ class AsyncTokenPakClient:
         *,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = await self._client.post(path, json=dict(body), headers=hdrs)
+            resp = await self._client.post(self.base_url + path, json=dict(body), headers=hdrs)
+        except (TypeError, ValueError, RecursionError) as exc:
+            field = _invalid_json_path(body)
+            raise TokenPakConfigError(f"{field} must be JSON serializable UTF-8 data.") from exc
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"POST {path} timed out after {self.timeout_s}s.") from exc
         except httpx.HTTPError as exc:
@@ -630,8 +671,8 @@ class AsyncTokenPakClient:
         self.last_reroute = parse_reroute_headers(resp.headers)
         return _handle_http_response(resp)
 
-    async def health(self) -> dict[str, Any]:
-        return await self._get("/health")
+    async def health(self, *, deep: bool = False) -> dict[str, Any]:
+        return await self._get("/health", params={"deep": "true"} if deep else None)
 
     async def status(self) -> dict[str, Any]:
         return await self._get("/status")
@@ -643,20 +684,30 @@ class AsyncTokenPakClient:
         params = {"since": since} if since else None
         return await self._get("/savings", params=params)
 
+    async def count_tokens(
+        self,
+        model: str,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        system: Any = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        session_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Count messages, system text and tool schemas locally before sending."""
+        body = _message_body(model, messages, system, tools)
+        return await self._post("/v1/messages/count_tokens", body, session_id=session_id)
+
     async def forecast(
         self,
         model: str,
         messages: Sequence[Mapping[str, Any]],
         *,
         system: Any = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
         max_tokens: Optional[int] = None,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {"model": model, "messages": list(messages)}
-        if system is not None:
-            body["system"] = system
-        if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+        body = _message_body(model, messages, system, tools, max_tokens=max_tokens)
         return await self._post("/v1/messages/forecast", body, session_id=session_id)
 
     async def reroute(
@@ -665,31 +716,29 @@ class AsyncTokenPakClient:
         messages: Sequence[Mapping[str, Any]] = (),
         *,
         system: Any = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
         session_id: Optional[str] = None,
         cache_state: Optional[str] = None,
         drift: Optional[float] = None,
         horizon_turns: Optional[int] = None,
         history_tokens: Optional[int] = None,
         system_tokens: Optional[int] = None,
+        max_tokens: Optional[int] = None,
         include_handoff: bool = True,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "model": model,
-            "messages": list(messages),
-            "include_handoff": include_handoff,
-        }
-        if system is not None:
-            body["system"] = system
-        if cache_state is not None:
-            body["cache_state"] = cache_state
-        if drift is not None:
-            body["drift"] = drift
-        if horizon_turns is not None:
-            body["horizon_turns"] = horizon_turns
-        if history_tokens is not None:
-            body["history_tokens"] = history_tokens
-        if system_tokens is not None:
-            body["system_tokens"] = system_tokens
+        body = _message_body(
+            model,
+            messages,
+            system,
+            tools,
+            max_tokens=max_tokens,
+            include_handoff=include_handoff,
+            cache_state=cache_state,
+            drift=drift,
+            horizon_turns=horizon_turns,
+            history_tokens=history_tokens,
+            system_tokens=system_tokens,
+        )
         return await self._post("/v1/messages/reroute", body, session_id=session_id)
 
     async def session_economics(self, *, session_id: Optional[str] = None) -> dict[str, Any]:
@@ -704,7 +753,9 @@ class AsyncTokenPakClient:
         model: str = "",
         session_id: str = "",
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"hours": "all" if hours is None else int(hours)}
+        params: dict[str, Any] = {
+            "hours": "all" if hours is None else _require_count(hours, "hours", 1)
+        }
         if model:
             params["model"] = model
         if session_id:
@@ -717,7 +768,7 @@ class AsyncTokenPakClient:
         limit: int = 20,
         session_id: str = "",
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"limit": int(limit)}
+        params: dict[str, Any] = {"limit": _require_count(limit, "limit", 1)}
         if session_id:
             params["session_id"] = session_id
         return await self._get("/v1/paks/handoffs", params=params)

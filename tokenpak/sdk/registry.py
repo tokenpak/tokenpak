@@ -21,7 +21,7 @@ def detect_platform() -> str:
         return "claude_cli"
     if os.environ.get("TERM_PROGRAM") in ("vscode", "cursor", "windsurf"):
         return "ide"
-    if not sys.stdin.isatty():
+    if sys.stdin is None or not sys.stdin.isatty():
         return "cron"
     return "generic"
 
@@ -75,7 +75,13 @@ def setup_platform(platform: Optional[str] = None, **kwargs: Any) -> dict[str, A
             proxy_url = kwargs.get("proxy_url")
             systemd = kwargs.get("systemd", False)
 
-        run_install_cmd(_Args())
+        try:
+            run_install_cmd(_Args())
+        except SystemExit as exc:
+            # The CLI exits on a missing installation. Embedding an SDK
+            # should never terminate the caller's editor or worker process.
+            if exc.code not in (None, 0):
+                return {"platform": "claude_cli", "error": "Claude Code setup did not complete."}
         return {"platform": "claude_cli", "status": "configured"}
 
     return {"error": f"No setup available for platform: {p}"}

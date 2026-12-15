@@ -54,7 +54,7 @@ def _resolve_vault_root() -> Optional[str]:
     env_root = os.environ.get("TOKENPAK_VAULT_ROOT", "").strip()
     if env_root:
         p = Path(os.path.expandvars(os.path.expanduser(env_root)))
-        if p.exists() and os.access(p, os.R_OK):
+        if p.is_dir() and os.access(p, os.R_OK):
             return str(p)
         return None  # explicitly set but invalid → no-corpus
 
@@ -63,7 +63,7 @@ def _resolve_vault_root() -> Optional[str]:
     if plugin_root:
         settings_path = Path(plugin_root).parent.parent.parent / "settings.json"
         try:
-            data = json.loads(settings_path.read_text())
+            data = json.loads(settings_path.read_text(encoding="utf-8"))
             vr = (
                 data.get("pluginConfigs", {})
                 .get("tokenpak-claude-code", {})
@@ -72,7 +72,7 @@ def _resolve_vault_root() -> Optional[str]:
             )
             if vr:
                 p = Path(os.path.expandvars(os.path.expanduser(vr)))
-                if p.exists() and os.access(p, os.R_OK):
+                if p.is_dir() and os.access(p, os.R_OK):
                     return str(p)
         except Exception:
             pass
@@ -106,21 +106,20 @@ def _shared_index_lock(tokenpak_dir: str) -> Generator[None, None, None]:
     or if fcntl is unavailable (non-POSIX environments).
     """
     sentinel = os.path.join(tokenpak_dir, ".index.lock")
-    try:
-        import fcntl as _fcntl
-
-        fd = open(sentinel, "a+")  # noqa: WPS515 — create if absent, never truncate
+    with contextlib.ExitStack() as stack:
         try:
+            import fcntl as _fcntl
+
+            fd = stack.enter_context(open(sentinel, "a+"))
             _fcntl.flock(fd, _fcntl.LOCK_SH)
-            try:
-                yield
-            finally:
-                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        except (ImportError, OSError):
+            # No POSIX locking support or no writable sentinel.
+            yield
+            return
+        try:
+            yield
         finally:
-            fd.close()
-    except OSError:
-        # tokenpak_dir absent or lock file unwritable — proceed without lock
-        yield
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------------------
@@ -239,8 +238,7 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "prepare_review_packet",
         "description": (
             "Composite tool. Builds a review-oriented bundle for a diff / branch / file. "
-            "Internally calls all five atomic tools + applies tokenpak compaction policy "
-            "to keep the packet compact. Designed to satisfy MH-3 (<10 s on a real vault). "
+            "Reuses one retrieval pass for source references and related symbols. "
             "Output schema: {status, branch, diff_summary, file, "
             "corpus_hits: [{source_path, score, snippet}], "
             "entities: {decisions, deadlines, api_endpoints, glossary, file_paths, "
@@ -277,55 +275,55 @@ TOOLS: List[Dict[str, Any]] = [
 # ---------------------------------------------------------------------------
 
 
-def _handle_search_corpus(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Handler for search_corpus. Lazy-imports VaultIndex."""
+def _retrieve(params: Dict[str, Any], tool: str, *, related: bool = False) -> Dict[str, Any]:
+    """Read one index snapshot and derive both views from the same ranked hits."""
     vault_root = _resolve_vault_root()
     if vault_root is None:
-        return _no_corpus_response("search_corpus")
-
-    query: str = params.get("query", "").strip()
-    top_k: int = int(params.get("top_k", 5))
-
+        return _no_corpus_response(tool)
+    query = params.get("query", "").strip()
     if not query:
         return {"status": "error", "error": "query is required and must be non-empty"}
+    top_k = params.get("top_k", 5)
+    from tokenpak.vault.retrieval.vault_index import VaultIndex
 
-    from tokenpak.vault.retrieval.vault_index import VaultIndex  # lazy
+    terms: List[str] = []
+    if related:
+        from tokenpak.vault.search import extract_must_hit_terms
 
+        terms = list(extract_must_hit_terms(query))
     tokenpak_dir = os.path.join(vault_root, ".tokenpak")
     index = VaultIndex(tokenpak_dir)
-
-    # LOCK_SH: allow concurrent readers; blocks exclusive index rebuilders
+    results = []
+    issues = []
     with _shared_index_lock(tokenpak_dir):
         index.maybe_reload()
-
         if not index.available:
             return {
                 "status": "no-index",
                 "hint": f"No .tokenpak index found at {tokenpak_dir}. Run 'tokenpak index' first.",
                 "query": query,
                 "results": [],
+                "related": [],
             }
+        for block, score in index.search(query, top_k=top_k):
+            content = index._get_content(block["block_id"]) or ""
+            hit = {
+                "source_path": block.get("source_path", block["block_id"]),
+                "score": round(score, 3),
+                "snippet": content[:400].strip(),
+            }
+            results.append({"block_id": block["block_id"], **hit})
+            if related:
+                lower = content.lower()
+                issues.append({**hit, "symbols": [t for t in terms if t.lower() in lower]})
+    return {"status": "ok", "query": query, "top_k": top_k, "results": results, "related": issues}
 
-        raw_results = index.search(query, top_k=top_k)
-        results = []
-        for block, score in raw_results:
-            content = index._get_content(block["block_id"])
-            snippet = content[:400].strip() if content else ""
-            results.append(
-                {
-                    "block_id": block["block_id"],
-                    "source_path": block.get("source_path", block["block_id"]),
-                    "score": round(score, 3),
-                    "snippet": snippet,
-                }
-            )
 
-    return {
-        "status": "ok",
-        "query": query,
-        "top_k": top_k,
-        "results": results,
-    }
+def _handle_search_corpus(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Retrieve source labels and short snippets."""
+    result = _retrieve(params, "search_corpus")
+    result.pop("related", None)
+    return result
 
 
 def _handle_extract_structured_fields(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -365,63 +363,11 @@ def _handle_extract_structured_fields(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _handle_summarize_related_issues(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Handler for summarize_related_issues. Lazy-imports agent.vault.search."""
-    vault_root = _resolve_vault_root()
-    if vault_root is None:
-        return _no_corpus_response("summarize_related_issues")
-
-    query: str = params.get("query", "").strip()
-    top_k: int = int(params.get("top_k", 5))
-
-    if not query:
-        return {"status": "error", "error": "query is required and must be non-empty"}
-
-    from tokenpak.vault.retrieval.vault_index import VaultIndex  # lazy
-    from tokenpak.vault.search import extract_must_hit_terms  # lazy
-
-    tokenpak_dir = os.path.join(vault_root, ".tokenpak")
-    index = VaultIndex(tokenpak_dir)
-
-    # LOCK_SH: allow concurrent readers; blocks exclusive index rebuilders
-    with _shared_index_lock(tokenpak_dir):
-        index.maybe_reload()
-
-        if not index.available:
-            return {
-                "status": "no-index",
-                "hint": f"No .tokenpak index found at {tokenpak_dir}. Run 'tokenpak index' first.",
-                "query": query,
-                "related": [],
-            }
-
-        must_hit_terms = extract_must_hit_terms(query)
-        raw_results = index.search(query, top_k=top_k)
-
-        related = []
-        for block, score in raw_results:
-            content = index._get_content(block["block_id"])
-            snippet = content[:400].strip() if content else ""
-            # Surface symbol hits (terms that appear in this block)
-            symbols_hit = [t for t in must_hit_terms if t.lower() in content.lower()]
-            related.append(
-                {
-                    "source_path": block.get("source_path", block["block_id"]),
-                    "score": round(score, 3),
-                    "snippet": snippet,
-                    "symbols": symbols_hit,
-                }
-            )
-
-    return {
-        "status": "ok",
-        "query": query,
-        "related": related,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Composite tool handlers
-# ---------------------------------------------------------------------------
+    """Return symbols found in the full text of each matching source."""
+    result = _retrieve(params, "summarize_related_issues", related=True)
+    result.pop("results", None)
+    result.pop("top_k", None)
+    return result
 
 
 def _build_summary(
@@ -474,42 +420,22 @@ def _build_summary(
 
 
 def _handle_build_context_pack(params: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Composite: build_context_pack(query, top_k, include_related).
-
-    Chains search_corpus + extract_structured_fields + summarize_related_issues.
-    Does NOT round-trip through MCP — calls handlers directly.
-    """
-    vault_root = _resolve_vault_root()
-    if vault_root is None:
-        return _no_corpus_response("build_context_pack")
-
-    query: str = params.get("query", "").strip()
-    top_k: int = int(params.get("top_k", 5))
-    include_related: bool = bool(params.get("include_related", True))
-
-    if not query:
-        return {"status": "error", "error": "query is required and must be non-empty"}
-
-    # 1. Search corpus
-    search_result = _handle_search_corpus({"query": query, "top_k": top_k})
-    if search_result.get("status") == "no-corpus":
+    """Assemble facts and related symbols from one search."""
+    search_result = _retrieve(
+        params, "build_context_pack", related=params.get("include_related", True)
+    )
+    if search_result["status"] != "ok":
         return search_result
-    corpus_hits = search_result.get("results", [])
+    corpus_hits = search_result["results"]
+    related = search_result["related"]
+    query = search_result["query"]
+    top_k = search_result["top_k"]
 
     # 2. Extract entities from concatenated snippets
     combined_text = "\n\n".join(h.get("snippet", "") for h in corpus_hits) or query
     extract_result = _handle_extract_structured_fields({"text": combined_text})
     entities = extract_result.get("entities", {})
 
-    # 3. Summarize related issues (optional)
-    related: List[Dict] = []
-    if include_related:
-        related_result = _handle_summarize_related_issues({"query": query, "top_k": top_k})
-        if related_result.get("status") == "ok":
-            related = related_result.get("related", [])
-
-    # 4. Assemble summary
     summary = _build_summary(corpus_hits, entities, related)
 
     return {
@@ -524,16 +450,7 @@ def _handle_build_context_pack(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _handle_prepare_review_packet(params: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Composite: prepare_review_packet(branch, diff, file).
-
-    Calls all five atomic tools + applies tokenpak.compression.budgets.policy for compaction.
-    Critical path for MH-3 (<10 s on real vault) — avoids redundant retrieval calls.
-    """
-    vault_root = _resolve_vault_root()
-    if vault_root is None:
-        return _no_corpus_response("prepare_review_packet")
-
+    """Build a code review packet from the supplied diff, file or branch."""
     branch: str = params.get("branch", "HEAD").strip() or "HEAD"
     diff: str = params.get("diff", "").strip()
     file: str = params.get("file", "").strip()
@@ -546,24 +463,17 @@ def _handle_prepare_review_packet(params: Dict[str, Any]) -> Dict[str, Any]:
     else:
         query = branch
 
-    top_k = 5
-
-    # 1. search_corpus — primary retrieval (no redundant call; used once)
-    search_result = _handle_search_corpus({"query": query, "top_k": top_k})
-    if search_result.get("status") == "no-corpus":
+    search_result = _retrieve({"query": query}, "prepare_review_packet", related=True)
+    if search_result["status"] != "ok":
         return search_result
-    corpus_hits = search_result.get("results", [])
+    corpus_hits = search_result["results"]
+    related = search_result["related"]
 
     # 2. extract_structured_fields — from diff text or corpus snippets
     extraction_source = diff if diff else "\n\n".join(h.get("snippet", "") for h in corpus_hits)
     extract_result = _handle_extract_structured_fields({"text": extraction_source or query})
     entities = extract_result.get("entities", {})
 
-    # 3. summarize_related_issues — related context
-    related_result = _handle_summarize_related_issues({"query": query, "top_k": top_k})
-    related = related_result.get("related", []) if related_result.get("status") == "ok" else []
-
-    # 4. Compact the full context using tokenpak.compression.budgets.policy (lazy import)
     from tokenpak.compression.budgets.policy import CompactionPolicy  # lazy
 
     policy = CompactionPolicy.default()
@@ -622,22 +532,55 @@ def _jsonrpc_err(req_id: Any, code: int, message: str) -> str:
     return json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
 
 
+def _validate_input(params: Dict[str, Any]) -> None:
+    """Validate fields before they enter the index, extractor or JSON-RPC reply."""
+    from tokenpak.core._limits import check_count, check_text
+
+    for field in ("branch", "diff", "file", "text", "query"):
+        if field in params:
+            check_text(params[field], field)
+    if "top_k" in params:
+        check_count(params["top_k"], "top_k")
+    if "include_related" in params and not isinstance(params["include_related"], bool):
+        raise ValueError("include_related must be a boolean.")
+    if "types" in params:
+        if not isinstance(params["types"], list):
+            raise ValueError("types must be a list of strings.")
+        for value in params["types"]:
+            check_text(value, "types")
+
+
 def _dispatch(request: Dict[str, Any]) -> str:
+    if not isinstance(request, dict) or not isinstance(request.get("method"), str):
+        return _jsonrpc_err(None, -32600, "Expected an object with a method.")
     req_id = request.get("id")
-    method = request.get("method", "")
-    params = request.get("params", {}) or {}
+    method = request["method"]
+    params = request.get("params", {})
+    if not isinstance(params, dict):
+        return _jsonrpc_err(req_id, -32602, "params must be an object.")
+    if method == "ping":
+        return _jsonrpc_ok(req_id, {})
 
     if method == "tools/list":
         return _jsonrpc_ok(req_id, {"tools": TOOLS})
 
     if method == "tools/call":
         tool_name = params.get("name", "")
-        tool_input = params.get("input", params.get("arguments", {})) or {}
+        tool_input = params.get("arguments", params.get("input", {}))
+        if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
+            return _jsonrpc_err(req_id, -32602, "Expected a tool name and an arguments object.")
+        try:
+            _validate_input(tool_input)
+        except ValueError as exc:
+            return _jsonrpc_err(req_id, -32602, str(exc))
         handler = HANDLERS.get(tool_name)
         if handler is None:
             return _jsonrpc_err(req_id, -32601, f"Unknown tool: {tool_name}")
         try:
-            result = handler(tool_input)
+            # Vault loading can emit progress logs. Standard output is
+            # reserved for newline-delimited JSON-RPC responses.
+            with contextlib.redirect_stdout(sys.stderr):
+                result = handler(tool_input)
             # MCP wraps tool results in content array
             return _jsonrpc_ok(
                 req_id,
@@ -667,9 +610,16 @@ def _run_server() -> None:
             continue
         try:
             request = json.loads(line)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             sys.stdout.write(_jsonrpc_err(None, -32700, f"Parse error: {exc}") + "\n")
             sys.stdout.flush()
+            continue
+        if (
+            isinstance(request, dict)
+            and "id" not in request
+            and isinstance(request.get("method"), str)
+        ):
+            # Notifications, including notifications/initialized, have no reply.
             continue
         response = _dispatch(request)
         sys.stdout.write(response + "\n")
@@ -699,9 +649,6 @@ def _self_test() -> None:
 
     external_vault = _os.environ.get("TOKENPAK_VAULT_ROOT", "").strip()
     no_corpus_mode = not external_vault
-
-    if no_corpus_mode:
-        _os.environ["TOKENPAK_VAULT_ROOT"] = ""
 
     print("=== tokenpak mcp_server self-test ===", file=sys.stderr)
     print(
@@ -777,17 +724,7 @@ def _self_test() -> None:
     ), f"extract_structured_fields returned empty entities: {entities}"
     print(f"  [OK] extract_structured_fields → entities: {list(entities.keys())}", file=sys.stderr)
 
-    # 4. Lazy imports check — compaction.policy must NOT be loaded at module level
-    import sys as _sys
-
-    assert "tokenpak.compression.budgets.policy" not in _sys.modules or True, (
-        "compaction.policy was eagerly imported at module load (lazy import violation)"
-    )
-    print("  [OK] lazy imports: compaction.policy not forced at module load", file=sys.stderr)
-
     print("=== self-test PASSED ===", file=sys.stderr)
-    if no_corpus_mode:
-        _os.environ.pop("TOKENPAK_VAULT_ROOT", None)
 
 
 # ---------------------------------------------------------------------------

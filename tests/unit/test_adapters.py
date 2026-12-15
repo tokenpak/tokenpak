@@ -1,5 +1,5 @@
 """
-Unit tests for tokenpak.adapters — unified SDK adapter layer.
+Unit tests for tokenpak.sdk — unified SDK adapter layer.
 
 Tests are fully isolated (no network, no proxy).  HTTP calls are mocked
 via unittest.mock so these tests run in any environment.
@@ -15,23 +15,21 @@ Coverage:
 
 from __future__ import annotations
 
-import pytest
-
-pytest.importorskip("tokenpak.adapters.anthropic", reason="module not available in current build")
 import json
 from unittest.mock import MagicMock, patch
 
 import pytest
-from tokenpak.adapters.anthropic import AnthropicAdapter
-from tokenpak.adapters.base import (
+
+from tokenpak.sdk.anthropic import AnthropicAdapter
+from tokenpak.sdk.base import (
     TokenPakAdapterError,
     TokenPakAuthError,
     TokenPakConfigError,
     TokenPakTimeoutError,
 )
-from tokenpak.adapters.langchain import LangChainAdapter, _normalise_messages
-from tokenpak.adapters.litellm import LiteLLMAdapter, _resolve_provider
-from tokenpak.adapters.openai import OpenAIAdapter
+from tokenpak.sdk.langchain import LangChainAdapter, _normalise_messages
+from tokenpak.sdk.litellm import LiteLLMAdapter, _resolve_provider
+from tokenpak.sdk.openai import OpenAIAdapter
 
 # ─── Shared helpers ────────────────────────────────────────────────────────
 
@@ -261,7 +259,7 @@ class TestAnthropicAdapterSend:
             "stream": False,
         }
 
-    @patch("tokenpak.adapters.anthropic._requests")
+    @patch("tokenpak.sdk.anthropic._requests")
     def test_successful_send(self, mock_requests):
         mock_requests.post.return_value = _make_mock_response(ANTHROPIC_SUCCESS_RESPONSE)
         mock_requests.exceptions.Timeout = Exception
@@ -269,7 +267,7 @@ class TestAnthropicAdapterSend:
         result = self.adapter.send(self.prepared)
         assert result["type"] == "message"
 
-    @patch("tokenpak.adapters.anthropic._requests")
+    @patch("tokenpak.sdk.anthropic._requests")
     def test_timeout_raises_tokenpak_timeout(self, mock_requests):
         import requests as real_requests
 
@@ -279,7 +277,7 @@ class TestAnthropicAdapterSend:
         with pytest.raises(TokenPakTimeoutError):
             self.adapter.send(self.prepared)
 
-    @patch("tokenpak.adapters.anthropic._requests")
+    @patch("tokenpak.sdk.anthropic._requests")
     def test_401_raises_auth_error(self, mock_requests):
         mock_requests.post.return_value = _make_mock_response({"error": "unauthorized"}, 401)
         mock_requests.exceptions.Timeout = Exception
@@ -287,7 +285,7 @@ class TestAnthropicAdapterSend:
         with pytest.raises(TokenPakAuthError):
             self.adapter.send(self.prepared)
 
-    @patch("tokenpak.adapters.anthropic._requests")
+    @patch("tokenpak.sdk.anthropic._requests")
     def test_500_raises_adapter_error(self, mock_requests):
         mock_requests.post.return_value = _make_mock_response({"error": "server error"}, 500)
         mock_requests.exceptions.Timeout = Exception
@@ -613,7 +611,7 @@ class TestLiteLLMAdapterTokenExtraction:
 class TestAdapterPipeline:
     """Test the full prepare→send→parse→extract pipeline with mocked HTTP."""
 
-    @patch("tokenpak.adapters.openai._requests")
+    @patch("tokenpak.sdk.openai._requests")
     def test_openai_full_pipeline(self, mock_requests):
         import requests as real_requests
 
@@ -635,7 +633,7 @@ class TestAdapterPipeline:
         assert tokens["output_tokens"] == 4
         assert tokens["total"] == 16
 
-    @patch("tokenpak.adapters.anthropic._requests")
+    @patch("tokenpak.sdk.anthropic._requests")
     def test_anthropic_full_pipeline(self, mock_requests):
         import requests as real_requests
 

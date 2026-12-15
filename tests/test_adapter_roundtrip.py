@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import pytest
-
-pytest.importorskip("tokenpak.adapters.anthropic", reason="module not available in current build")
 import json
 from pathlib import Path
 
-from tokenpak.adapters.anthropic import AnthropicAdapter
-from tokenpak.adapters.openai import OpenAIAdapter
+from tokenpak.sdk.anthropic import AnthropicAdapter
+from tokenpak.sdk.openai import OpenAIAdapter
 
 FIXTURES = Path(__file__).parent / "fixtures"
 

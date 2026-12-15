@@ -212,7 +212,7 @@ def test_crewai_prepare_receive_wire(tmp_path):
         reason="crewai_tokenpak optional companion — install separately to exercise",
     )
     TokenPakHandoff = crewai_tokenpak.TokenPakHandoff
-    from tokenpak.agentic.handoff import HandoffManager
+    from tokenpak.orchestration.handoff import HandoffManager
 
     mgr = HandoffManager(handoff_dir=tmp_path / "hf")
     h = TokenPakHandoff(budget=1000, manager=mgr)
@@ -249,7 +249,7 @@ def test_crewai_unknown_agents_no_crash(tmp_path):
         reason="crewai_tokenpak optional companion — install separately to exercise",
     )
     TokenPakHandoff = crewai_tokenpak.TokenPakHandoff
-    from tokenpak.agentic.handoff import HandoffManager
+    from tokenpak.orchestration.handoff import HandoffManager
 
     mgr = HandoffManager(handoff_dir=tmp_path / "hf2")
     h = TokenPakHandoff(budget=1000, manager=mgr)
@@ -272,13 +272,7 @@ def _autogen_assistant_unavailable() -> bool:
     Guard refinement — the previous `@skipif` checked only
     that the `autogen_tokenpak` package was installed; it didn't catch
     the case where the package is installed but the `TokenPakAssistant`
-    symbol is not re-exported (because the optional `tokenpak_agents`
-    dep is absent — see autogen_tokenpak/__init__.py's try/except
-    re-export). Result: tests fail at the per-test `from
-    autogen_tokenpak import TokenPakAssistant` instead of skipping.
-
-    Probe the actual import path so the skip predicate matches the
-    symbol the tests need.
+    symbol is unavailable in the current environment.
     """
     try:
         from autogen_tokenpak import TokenPakAssistant  # noqa: F401
@@ -290,7 +284,7 @@ def _autogen_assistant_unavailable() -> bool:
 
 _AUTOGEN_SKIP = pytest.mark.skipif(
     _autogen_assistant_unavailable(),
-    reason="autogen_tokenpak.TokenPakAssistant not exposed (needs tokenpak_agents installed)",
+    reason="autogen_tokenpak.TokenPakAssistant requires the optional AutoGen adapter",
 )
 
 
@@ -317,7 +311,8 @@ def test_autogen_receive_and_compress():
 @_AUTOGEN_SKIP
 def test_autogen_prepare_apply_handoff(tmp_path):
     from autogen_tokenpak import TokenPakAssistant
-    from tokenpak.agentic.handoff import HandoffManager
+
+    from tokenpak.orchestration.handoff import HandoffManager
 
     mgr = HandoffManager(handoff_dir=tmp_path / "hf3")
     alice = TokenPakAssistant(name="gamma", budget=2000, manager=mgr)
@@ -341,9 +336,9 @@ def test_autogen_prepare_apply_handoff(tmp_path):
 @_AUTOGEN_SKIP
 def test_autogen_handoff_wire_round_trip(tmp_path):
     from autogen_tokenpak import TokenPakAssistant
-    from tokenpak.agentic.handoff import HandoffManager
 
     from tokenpak import Handoff, HandoffBlock
+    from tokenpak.orchestration.handoff import HandoffManager
 
     mgr = HandoffManager(handoff_dir=tmp_path / "hf4")
     a = TokenPakAssistant(name="gamma", budget=2000, manager=mgr)

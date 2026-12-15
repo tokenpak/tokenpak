@@ -9,15 +9,12 @@ Covers:
 
 from __future__ import annotations
 
-import pytest
-
-pytest.importorskip("tokenpak.pack", reason="module not available in current build")
 import json
 from pathlib import Path
 
 import pytest
-from tokenpak.pack import ContextPack, PackBlock
 
+from tokenpak.compression.pack import ContextPack, PackBlock
 from tokenpak.proxy.adapters import (
     AnthropicAdapter,
     GoogleGenerativeAIAdapter,

@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-11T15:11:48Z",
+  "generated_at": "2026-12-14T23:24:37Z",
   "package_version": "1.34.0",
   "symbols": [
     {
@@ -94,6 +94,14 @@
     {
       "module": "tokenpak",
       "name": "PakSubtype"
+    },
+    {
+      "module": "tokenpak",
+      "name": "RecipeSDK"
+    },
+    {
+      "module": "tokenpak",
+      "name": "RecipeValidationError"
     },
     {
       "module": "tokenpak",
@@ -13384,10 +13392,6 @@
       "name": "message"
     },
     {
-      "module": "tokenpak.sdk.autogen",
-      "name": "tests"
-    },
-    {
       "module": "tokenpak.sdk.autogen.assistant",
       "name": "TokenPakAssistant"
     },
@@ -13417,7 +13421,7 @@
     },
     {
       "module": "tokenpak.sdk.autogen.examples.basic_usage",
-      "name": "<IMPORT_ERROR: ModuleNotFoundError: No module named 'autogen_tokenpak'>"
+      "name": "example"
     },
     {
       "module": "tokenpak.sdk.autogen.groupchat",
@@ -13532,10 +13536,6 @@
       "name": "handoff"
     },
     {
-      "module": "tokenpak.sdk.crewai",
-      "name": "tests"
-    },
-    {
       "module": "tokenpak.sdk.crewai.context",
       "name": "TokenPakContext"
     },
@@ -13557,7 +13557,7 @@
     },
     {
       "module": "tokenpak.sdk.crewai.examples.basic_usage",
-      "name": "<IMPORT_ERROR: ModuleNotFoundError: No module named 'crewai_tokenpak'>"
+      "name": "example"
     },
     {
       "module": "tokenpak.sdk.crewai.handoff",
@@ -13732,10 +13732,6 @@
       "name": "retrievers"
     },
     {
-      "module": "tokenpak.sdk.langchain",
-      "name": "tests"
-    },
-    {
       "module": "tokenpak.sdk.langchain.adapter",
       "name": "AnthropicAdapter"
     },
@@ -13785,7 +13781,7 @@
     },
     {
       "module": "tokenpak.sdk.langchain.examples.basic_rag",
-      "name": "<IMPORT_ERROR: ModuleNotFoundError: No module named 'langchain_tokenpak'>"
+      "name": "example"
     },
     {
       "module": "tokenpak.sdk.langchain.langgraph",
@@ -13920,10 +13916,6 @@
       "name": "synthesizer"
     },
     {
-      "module": "tokenpak.sdk.llamaindex",
-      "name": "tests"
-    },
-    {
       "module": "tokenpak.sdk.llamaindex.converters",
       "name": "LlamaBlock"
     },
@@ -13953,7 +13945,7 @@
     },
     {
       "module": "tokenpak.sdk.llamaindex.examples.basic_usage",
-      "name": "<IMPORT_ERROR: ModuleNotFoundError: No module named 'llamaindex_tokenpak'>"
+      "name": "main"
     },
     {
       "module": "tokenpak.sdk.llamaindex.fusion",
@@ -14078,10 +14070,6 @@
     {
       "module": "tokenpak.sdk.local",
       "name": "pack_from_blocks"
-    },
-    {
-      "module": "tokenpak.sdk.local",
-      "name": "tests"
     },
     {
       "module": "tokenpak.sdk.local",
@@ -18830,6 +18818,10 @@
     {
       "module": "tokenpak.tip.control_plane_contract",
       "name": "ERR_SPEND_GUARD_HARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "MAX_REROUTE_TURNS"
     },
     {
       "module": "tokenpak.tip.control_plane_contract",

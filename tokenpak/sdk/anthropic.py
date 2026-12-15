@@ -30,10 +30,7 @@ Error handling
 
 from __future__ import annotations
 
-import json
-import logging
-import time
-from typing import Any, cast
+from typing import Any
 
 try:
     import requests as _requests
@@ -42,6 +39,7 @@ try:
 except ImportError:
     _REQUESTS_AVAILABLE = False
 
+from tokenpak.sdk._provider import post_json, usage_counts, validate_options
 from tokenpak.sdk.base import (
     TokenPakAdapter,
     TokenPakAdapterError,
@@ -49,25 +47,8 @@ from tokenpak.sdk.base import (
     TokenPakConfigError,
     TokenPakTimeoutError,
 )
-from tokenpak.sdk.client import (
-    parse_control_plane_error as _parse_control_plane_error,
-)
-from tokenpak.sdk.client import (
-    parse_reroute_headers as _parse_reroute_headers,
-)
 
-_log = logging.getLogger("tokenpak.sdk.anthropic")
-
-# Required fields in every request
 _REQUIRED_FIELDS = frozenset({"model", "messages", "max_tokens"})
-
-# Anthropic stop_reason → canonical finish_reason
-_STOP_REASON_MAP: dict[str, str] = {
-    "end_turn": "stop",
-    "max_tokens": "max_tokens",
-    "stop_sequence": "stop_sequence",
-    "tool_use": "tool_use",
-}
 
 
 class AnthropicAdapter(TokenPakAdapter):
@@ -113,6 +94,7 @@ class AnthropicAdapter(TokenPakAdapter):
                 f"AnthropicAdapter.prepare_request: missing required fields: {sorted(missing)}"
             )
 
+        validate_options(request)
         messages = request.get("messages")
         if not isinstance(messages, list) or not messages:
             raise TokenPakConfigError(
@@ -142,81 +124,15 @@ class AnthropicAdapter(TokenPakAdapter):
     # ── send ──────────────────────────────────────────────────────────────
 
     def send(self, prepared_request: dict[str, Any]) -> dict[str, Any]:
-        """POST to ``{base_url}/v1/messages`` through the proxy."""
-        if not _REQUESTS_AVAILABLE:
-            raise TokenPakAdapterError(
-                "AnthropicAdapter.send: 'requests' package is required. "
-                "Install with: pip install requests"
-            )
-
-        url = f"{self.base_url}{self.PROXY_PATH}"
-        headers = {
-            "Content-Type": "application/json",
-            "x-api-key": self.api_key,
-            "anthropic-version": self.ANTHROPIC_VERSION,
-            **self._tip_request_headers(),
-        }
-
-        self.logger.debug("send POST %s model=%s", url, prepared_request.get("model"))
-        t0 = time.monotonic()
-
-        try:
-            resp = _requests.post(
-                url,
-                headers=headers,
-                data=json.dumps(prepared_request, ensure_ascii=False).encode("utf-8"),
-                timeout=self.timeout_s,
-            )
-        except _requests.exceptions.Timeout as exc:
-            raise TokenPakTimeoutError(
-                f"AnthropicAdapter.send: request timed out after {self.timeout_s}s."
-            ) from exc
-        except _requests.exceptions.RequestException as exc:
-            raise TokenPakAdapterError(
-                f"AnthropicAdapter.send: HTTP transport error: {exc}"
-            ) from exc
-
-        elapsed_ms = (time.monotonic() - t0) * 1000
-        self.logger.info("send complete status=%d elapsed_ms=%.1f", resp.status_code, elapsed_ms)
-
-        resp_headers = getattr(resp, "headers", None) or {}
-        if hasattr(resp_headers, "items"):
-            self.last_reroute = _parse_reroute_headers(resp_headers)
-            req_id = resp_headers.get("X-TokenPak-Request-ID") or resp_headers.get(
-                "x-tokenpak-request-id"
-            )
-            if req_id:
-                self.last_request_id = str(req_id)
-
-        if resp.status_code in (401, 403):
-            raise TokenPakAuthError(
-                f"AnthropicAdapter.send: authentication failed (HTTP {resp.status_code}).",
-                status_code=resp.status_code,
-            )
-
-        if not resp.ok:
-            try:
-                err_body = resp.json()
-            except Exception:
-                err_body = resp.text
-            if resp.status_code == 402:
-                typed = _parse_control_plane_error(402, err_body)
-                if typed is not None:
-                    raise typed
-            raise TokenPakAdapterError(
-                f"AnthropicAdapter.send: proxy returned HTTP {resp.status_code}.",
-                status_code=resp.status_code,
-                raw=err_body,
-            )
-
-        try:
-            return cast(dict[str, Any], resp.json())
-        except Exception as exc:
-            raise TokenPakAdapterError(
-                "AnthropicAdapter.send: response body is not valid JSON."
-            ) from exc
-
-    # ── parse_response ────────────────────────────────────────────────────
+        """Send one JSON request and capture its TIP headers."""
+        headers = {"x-api-key": self.api_key, "anthropic-version": self.ANTHROPIC_VERSION}
+        return post_json(
+            self,
+            _requests if _REQUESTS_AVAILABLE else None,
+            self.PROXY_PATH,
+            prepared_request,
+            headers,
+        )
 
     def parse_response(self, response: dict[str, Any]) -> dict[str, Any]:
         """Validate proxy response and surface provider errors.
@@ -247,31 +163,15 @@ class AnthropicAdapter(TokenPakAdapter):
     # ── extract_tokens ────────────────────────────────────────────────────
 
     def extract_tokens(self, response: dict[str, Any]) -> dict[str, Any]:
-        """Extract Anthropic usage block.
+        """Count input and output separately from cached or newly written context."""
+        return usage_counts(response)
 
-        Returns zeros with a warning if ``usage`` is absent (e.g. streaming
-        partial chunks where billing data hasn't arrived yet).
-        """
-        usage = response.get("usage", {})
-        if not usage:
-            self.logger.warning("extract_tokens: no 'usage' block in response — returning zeros.")
-            return {
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cache_read": 0,
-                "cache_write": 0,
-                "total": 0,
-            }
 
-        input_tokens = int(usage.get("input_tokens", 0))
-        output_tokens = int(usage.get("output_tokens", 0))
-        cache_read = int(usage.get("cache_read_input_tokens", 0))
-        cache_write = int(usage.get("cache_creation_input_tokens", 0))
-
-        return {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "cache_read": cache_read,
-            "cache_write": cache_write,
-            "total": input_tokens + output_tokens,
-        }
+__all__ = [
+    "AnthropicAdapter",
+    "TokenPakAdapter",
+    "TokenPakAdapterError",
+    "TokenPakAuthError",
+    "TokenPakConfigError",
+    "TokenPakTimeoutError",
+]
