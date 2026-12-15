@@ -25,11 +25,32 @@ function rewriteRelativeSpecifiers(source) {
   );
 }
 
-function emitMjsTree(directory) {
+// Package the exact JS emitted by this build for a double-clickable offline
+// example. Module specifiers in a data URL need an explicit import map.
+function emitPlayground(files) {
+  const imports = {};
+  for (const file of files) {
+    const text = fs.readFileSync(file, 'utf8').replace(
+      /(\bfrom\s+['"]|\bimport\s*\(\s*['"])(\.{1,2}\/[^'"]+)(['"])/g,
+      (_, start, source, end) => start + moduleName(path.resolve(path.dirname(file), source)) + end,
+    );
+    imports[moduleName(file)] = 'data:text/javascript;base64,' + Buffer.from(text).toString('base64');
+  }
+  const template = fs.readFileSync(path.join(packageRoot, 'examples', 'browser-demo.html'), 'utf8');
+  fs.writeFileSync(path.join(distDir, 'playground.html'), template
+    .replace('<!-- local-sdk -->', '<script type="importmap">' + JSON.stringify({imports}) + '</script>')
+    .replace('../dist/browser.mjs', 'tokenpak/index.mjs'));
+}
+
+function moduleName(file) {
+  return 'tokenpak/' + path.relative(distDir, file).split(path.sep).join('/');
+}
+
+function emitMjsTree(directory, files) {
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
     const sourcePath = path.join(directory, entry.name);
     if (entry.isDirectory()) {
-      emitMjsTree(sourcePath);
+      emitMjsTree(sourcePath, files);
       continue;
     }
     if (!entry.name.endsWith('.js')) continue;
@@ -39,6 +60,7 @@ function emitMjsTree(directory) {
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     const source = fs.readFileSync(sourcePath, 'utf8');
     fs.writeFileSync(targetPath, rewriteRelativeSpecifiers(source));
+    files.push(targetPath);
   }
 }
 
@@ -69,9 +91,17 @@ async function main() {
     if (result.error) throw result.error;
     if (result.status !== 0) process.exit(result.status ?? 1);
 
-    emitMjsTree(esmTempDir);
+    const files = [];
+    emitMjsTree(esmTempDir, files);
+    emitPlayground(files);
     fs.copyFileSync(path.join(distDir, 'index.js'), path.join(distDir, 'browser.js'));
     fs.copyFileSync(path.join(distDir, 'index.mjs'), path.join(distDir, 'browser.mjs'));
+
+    // TypeScript looks for .d.mts beside a direct .mjs import. Point both
+    // entry points at the original declarations to preserve class identity.
+    for (const name of ['index.d.mts', 'browser.d.mts', 'browser.d.ts']) {
+      fs.writeFileSync(path.join(distDir, name), "export * from './index.js';\n");
+    }
 
     const commonJs = require(path.join(distDir, 'index.js'));
     const browserCommonJs = require(path.join(distDir, 'browser.js'));

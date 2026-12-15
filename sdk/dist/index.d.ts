@@ -6,14 +6,15 @@
  *
  * @example
  * ```typescript
- * import { TokenPakControlClient, tipDirective } from 'tokenpak';
+ * import { TokenPakControlClient } from './dist/index.js';
  *
  * const tp = new TokenPakControlClient({ sessionId: 'auth-refactor' });
  * const decision = await tp.reroute({
  *   model: 'claude-sonnet-4-6',
- *   messages: [{ role: 'user', content: 'Switch to Kubernetes ingress debugging' }],
+ *   messages: [{ role: 'user', content: 'Review the cart test' }],
+ *   emitHandoffPak: false,
  * });
- * console.log(decision.action, decision.savings_usd);
+ * console.log(decision.action, decision.economics);
  * ```
  */
 export { DEFAULT_PROXY_URL, TokenPakControlClient, SpendGuardBlockedError, SessionRerouteError, parseControlPlaneError, parseRerouteHeaders, tipDirective, prependTipDirective, } from './ControlClient';

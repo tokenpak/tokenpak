@@ -42,7 +42,7 @@ export { TokenPak } from './pack';
 export type { PackMetadata, TokenPakOptions } from './pack';
 
 export { CompiledPack } from './compiled';
-export type { WireObject } from './compiled';
+export type { BudgetReport, WireObject } from './compiled';
 
 // Validation
 export { validate } from './schema';

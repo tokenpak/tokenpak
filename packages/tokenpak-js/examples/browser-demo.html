@@ -1,109 +1,351 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <title>TokenPak Browser Demo</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Prompt lab · TokenPak</title>
   <style>
-    body { font-family: monospace; padding: 20px; background: #1a1a1a; color: #e0e0e0; }
-    pre { background: #2a2a2a; padding: 12px; border-radius: 6px; overflow-x: auto; }
-    h2 { color: #4fc3f7; }
-    .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.9em; }
-    .valid { background: #1b5e20; color: #a5d6a7; }
-    .invalid { background: #b71c1c; color: #ffcdd2; }
+    :root {
+      --paper:#f6f5f0; --ink:#1b2928; --sub:#56625e; --line:#d4d9d1;
+      --accent:#006855; --mint:#d7f1e6; --coral:#c7492d; --night:#162423;
+      --mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+      color-scheme:light;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.52 "Segoe UI",system-ui,sans-serif}
+    button,input,select,textarea{font:inherit;color:inherit}
+    button,select,summary,input[type=range]{cursor:pointer}
+    button,select{border:1px solid #c2ccc4;border-radius:7px;padding:8px 12px;background:#fff;font-weight:600;font-size:14px}
+    button:hover:not(:disabled),select:hover{border-color:var(--accent)}
+    button:disabled{opacity:.45;cursor:default}
+    button:focus-visible,input:focus-visible,summary:focus-visible,select:focus-visible,textarea:focus-visible{
+      outline:3px solid #e58c34;outline-offset:3px
+    }
+    [hidden]{display:none!important}
+    .bar,.hero,.row,.actions,.tags{display:flex;align-items:center;justify-content:space-between;gap:12px}
+    header{border-bottom:1px solid var(--line);background:#fbfaf7}
+    .bar,main{width:min(1210px,92vw);margin:auto}
+    .bar{height:68px}
+    .brand{display:flex;align-items:center;gap:10px;font-size:21px;font-weight:750;letter-spacing:-.7px}
+    .brand small{border-left:1px solid var(--line);padding-left:14px;margin-left:4px;color:var(--sub);font-size:15px;letter-spacing:0;font-weight:500}
+    .local{display:flex;align-items:center;gap:8px;color:var(--accent);font-size:13px;font-weight:600}
+    .local::before{content:"";width:8px;height:8px;border-radius:50%;background:#009975}
+    .hero{margin:34px 0 24px;align-items:end;flex-wrap:wrap}
+    h1,h2,h3,p{margin:0}
+    h1{font-size:clamp(29px,3vw,42px);line-height:1.14;letter-spacing:-1.45px;margin-bottom:10px;font-weight:680}
+    h2{font-size:19px;font-weight:660;letter-spacing:-.35px}
+    .hero p,footer,.muted{color:var(--sub)}
+    .hero p{font-size:16px}
+    .actions{flex-wrap:wrap;justify-content:flex-start;gap:8px}
+    .dial{display:grid;grid-template-columns:1.25fr 1fr;gap:34px;align-items:center;background:white;border:1px solid var(--line);border-radius:12px;padding:19px 24px;margin-bottom:18px}
+    .dial label{font-weight:650;font-size:16px}
+    .digits{font:600 17px var(--mono);font-variant-numeric:tabular-nums}
+    #number{width:86px;background:var(--paper);padding:7px 8px 7px 6px;border:1px solid #abb9ae;border-radius:6px;text-align:right}
+    #limit{width:100%;accent-color:var(--accent);display:block;margin:12px 0 0}
+    .stats{display:flex;justify-content:space-around;gap:14px;border-left:1px solid var(--line);padding-left:22px}
+    .stats div{display:grid;gap:3px}
+    .stats small{color:var(--sub);font-weight:550;font-size:13px}
+    .stats strong{font:600 26px var(--mono);letter-spacing:-1.1px}
+    #after{color:var(--accent)}
+    .workspace{display:grid;grid-template-columns:minmax(0, .93fr) minmax(0,1.07fr);gap:18px;align-items:start}
+    .panel,.viewer{border-radius:12px;min-width:0}
+    .panel{background:white;border:1px solid var(--line);overflow:hidden}
+    .panel>div:first-child{padding:17px 20px 0}
+    .panel>p{font-size:13px;padding:3px 20px 14px}
+    .block{border-top:1px solid #e3e7e0;position:relative}
+    .block .identity{flex:1;min-width:0}
+    .block summary.row{padding-right:120px;flex-wrap:nowrap}
+    .block select{position:absolute;top:19px;right:14px}
+    .block .row{padding:14px 18px;gap:8px}
+    details[open]{background:#f8faf8}
+    summary{list-style:none;display:flex;min-width:0;flex:1;align-items:center;gap:10px}
+    summary::-webkit-details-marker{display:none}
+    summary:before{content:"";display:block;transform:rotate(-45deg);width:6px;height:6px;border:solid #75827a;border-width:0 2px 2px 0;flex-shrink:0}
+    details[open] summary:before{transform:rotate(45deg)}
+    .file{display:block;font:600 14px/1.45 var(--mono);overflow-wrap:anywhere}
+    .fileinfo{display:block;color:var(--sub);font-size:12px}
+    .flag{font-size:12px;border-radius:5px;padding:3px 7px;white-space:nowrap;background:#edf0ed;color:#495750;font-weight:600}
+    .flag.keep{color:#00634f;background:var(--mint)}
+    .flag.skip{background:#f2efe8;color:#76634a}
+    .block select{font-size:12px;padding:5px 4px}
+    textarea{resize:vertical;width:100%;min-height:84px;max-height:400px;border:1px solid #bdcbc2;background:white;border-radius:7px;font:14px/1.5 var(--mono);padding:12px}
+    .edit{padding:0 18px 14px 32px}
+
+    .viewer{color:#f8faf7;background:var(--night);border:1px solid var(--night);overflow:hidden}
+    .viewer .row{padding:12px 18px;border-bottom:1px solid #39504a;flex-wrap:wrap}
+    .viewer button{color:#d9e5e0;background:transparent;border-color:#50655e}
+    .viewer button:hover:not(:disabled){border-color:#97dacc}
+    #modes button{border:0;background:transparent;color:#bccac6;padding:7px 10px}
+    #modes button[aria-pressed=true]{background:#354a45;color:white}
+    .viewer .actions{gap:6px}
+    .viewer #copy{background:#acead7;color:#0d342b;border-color:#acead7}
+    #preview{padding:17px 22px;min-height:372px;height:452px;max-height:64vh;overflow:auto;margin:0;font:14px/1.46 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;color:#e8f1ec;tab-size:4}
+    .heading{color:#91e7cd}
+    .viewer .receipt{font-size:13px;color:#cadece;border:0;border-top:1px solid #39504a}
+    .receipt strong{color:#98ecce}
+    .viewer.error #preview,.viewer.error .receipt strong{color:#ffb698}
+    #adjust{color:#ffd0b6;border-color:#90594d;font-size:13px}
+    #message{font-size:13px;margin-top:6px;text-align:right;color:var(--accent)}
+    footer{padding:22px 0 36px;font-size:13px}
+    @media(max-width:880px){
+      .workspace,.dial{grid-template-columns:minmax(0,1fr)}
+      .dial{gap:18px}
+      .stats{border-left:none;border-top:1px solid var(--line);padding:14px 0 0;justify-content:space-between}
+      .hero{margin:25px 0 16px}
+      #preview{min-height:235px;height:395px}
+    }
+    @media(max-width:520px){
+      .bar{height:58px}.brand{font-size:19px;gap:7px}.brand small{font-size:13px;padding-left:9px}
+      .local{font-size:12px}.hero p{font-size:14px}
+      .dial,.viewer .row{padding:14px}
+      #preview{padding:14px;font-size:13px;line-height:1.58}
+      .block .row{padding:12px;flex-wrap:wrap}
+      .block summary.row{padding-right:100px}
+      .block select{right:7px;top:15px;padding:5px 1px;font-size:11px}
+      .block .flag{font-size:11px;padding:3px 5px}
+      .block .row{gap:6px}
+      .stats strong{font-size:21px}
+      .file{font-size:13px}.fileinfo{font-size:11px}
+      .viewer button{font-size:13px;padding:7px 9px}
+      .edit{padding:0 12px 12px}
+      .panel>div:first-child,.panel>p{padding-left:14px;padding-right:14px}
+    }
   </style>
 </head>
 <body>
-  <h1>🗂️ TokenPak Browser Demo</h1>
-  <h2>Pack Info</h2>
-  <pre id="info">Loading...</pre>
-  <h2>Prompt Output</h2>
-  <pre id="prompt">Loading...</pre>
-  <h2>Validation</h2>
-  <pre id="validation">Loading...</pre>
-
-  <!-- When published to npm/CDN: -->
-  <!-- <script src="https://unpkg.com/tokenpak/dist/bundle.min.js"></script> -->
-  <!-- For demo: load from dist -->
+  <header>
+    <div class="bar">
+      <div class="brand">
+        <svg viewBox="0 0 34 34" width="32" height="32" aria-hidden="true">
+          <path fill="#173834" d="m2 21 15-7 15 7v5l-15 7-15-7z"/>
+          <path fill="#fff" d="m2 19 15-7 15 7v4l-15 7-15-7z"/>
+          <path fill="#00836a" d="m2 13 15-7 15 7v5l-15 7-15-7z"/>
+          <path fill="#fff" d="m2 11 15-7 15 7v4l-15 7-15-7z"/>
+          <path fill="#173834" d="m2 7 15-7 15 7v5l-15 7-15-7z"/>
+          <path fill="#88e4c1" d="m11 7 6-3 6 3-6 3z"/>
+        </svg>
+        TokenPak <small>Prompt lab</small>
+      </div>
+      <span class="local">Local only</span>
+    </div>
+  </header>
+  <main>
+    <section class="hero">
+      <div>
+        <h1>Build a debugging prompt</h1>
+        <p>Keep the failing test. See how much room is left for the rest of the project.</p>
+      </div>
+      <div class="actions">
+        <select id="sample" aria-label="Coding example">
+          <option value="cart">Empty cart</option>
+          <option value="retry">Retry loop</option>
+        </select>
+        <button id="reset" type="button">Reset example</button>
+      </div>
+    </section>
+    <section class="dial" aria-label="Budget and estimates">
+      <div>
+        <div class="row">
+          <label for="limit">Prompt budget</label>
+          <div><input id="number" aria-label="Exact prompt budget in tokens" type="number" min="1" max="1000000" step="1" value="176" class="digits"> tokens</div>
+        </div>
+        <input type="range" id="limit" min="1" max="800" value="176">
+      </div>
+      <div class="stats" aria-live="polite" aria-atomic="true">
+        <div><small>Original</small><strong id="before">…</strong></div>
+        <div><small>Compiled</small><strong id="after">…</strong></div>
+        <div><small>Removed</small><strong id="saved">…</strong></div>
+      </div>
+    </section>
+    <div class="workspace">
+      <section class="panel">
+        <div class="row"><h2>Context blocks</h2><span class="muted" id="kept"></span></div>
+        <p class="muted">Expand a block to edit it. Required blocks stay whole.</p>
+        <div id="blocks"></div>
+      </section>
+      <section aria-label="Compiled result">
+        <div class="viewer" id="viewer">
+          <div class="row">
+            <div class="actions" id="modes" role="group" aria-label="Output format">
+              <button id="prompt" type="button" aria-pressed="true">Prompt</button>
+              <button id="json" type="button" aria-pressed="false">JSON</button>
+            </div>
+            <div class="actions">
+              <button type="button" id="save" disabled>Save JSON</button>
+              <button type="button" id="copy" disabled>Copy</button>
+            </div>
+          </div>
+          <pre tabindex="0" id="preview" aria-label="Compiled content">Loading the local SDK…</pre>
+          <div class="row receipt">
+            <strong id="status" role="status">Starting</strong>
+            <span id="cost"></span>
+            <button type="button" id="adjust" hidden>Fit required blocks</button>
+          </div>
+        </div>
+        <div id="message" role="status"></div>
+      </section>
+    </div>
+    <footer>Estimates include the prompt header and file labels. A model’s tokenizer can count differently.
+      Leave separate room for tools and the answer. Resetting or switching examples discards your edits. Copy or save a result to keep it.</footer>
+  </main>
+  <template id="block">
+    <div class="block">
+      <details>
+        <summary class="row">
+          <span class="identity"><span class="file"></span><span class="fileinfo"></span></span>
+          <span class="flag"></span>
+        </summary>
+        <div class="edit"><textarea spellcheck="false" rows="5"></textarea></div>
+      </details>
+      <select>
+        <option value="critical">Required</option>
+        <option value="low">Optional</option>
+      </select>
+    </div>
+  </template>
+  <!-- local-sdk -->
   <script type="module">
-    // Simulate SDK (inline for demo)
-    // In production: import { TokenPak, Block, validate } from 'tokenpak';
+    import { TokenPak, estimateTokens, validate } from '../dist/browser.mjs';
 
-    function estimateTokens(text) {
-      if (!text) return 0;
-      const words = text.trim().split(/\s+/).filter(Boolean).length;
-      const chars = text.length;
-      return Math.max(Math.ceil(words * 1.3), Math.ceil(chars / 4));
-    }
-
-    function generateId(prefix = 'pak') {
-      const bytes = new Uint8Array(8);
-      crypto.getRandomValues(bytes);
-      return `${prefix}_${Array.from(bytes).map(b => b.toString(16).padStart(2,'0')).join('')}`;
-    }
-
-    class Block {
-      constructor(opts) {
-        this.type = opts.type;
-        this.id = opts.id ?? generateId(opts.type.slice(0,4));
-        this.content = opts.content;
-        this.priority = opts.priority ?? 'medium';
-        this.tokens = opts.tokens ?? estimateTokens(opts.content);
+    const samples = {
+      cart: [
+        ['instructions', 'task', 'Fix the empty cart total. Keep the refund behavior and the public API.'],
+        ['code', 'test_cart.py', 'def test_empty_cart():\n    assert subtotal([]) == 0\n\ndef test_refund():\n    assert subtotal([-5]) == -5'],
+        ['code', 'cart.py', 'def subtotal(items):\n    return sum(items) or None'],
+        ['evidence', 'failure.txt', 'FAILED test_cart.py::test_empty_cart\nAssertionError: None != 0'],
+        ['conversation', 'notes.md', 'Earlier discussion about navigation, colors and cart animations. '.repeat(5)],
+        ['evidence', 'build.log', 'info  waiting for test fixture\n'.repeat(65)],
+      ],
+      retry: [
+        ['instructions', 'task', 'Keep the original error. Only retry transient failures.'],
+        ['code', 'retry.test.ts', 'test("one attempt", async () => {\n  await expect(retry(fail, 1)).rejects.toThrow("timeout");\n});'],
+        ['code', 'retry.ts', 'async function retry(run, limit) {\n  for (let i = 1; i < limit; i++) {\n    try { return await run(); } catch (e) { continue; }\n  }\n}'],
+        ['evidence', 'failure.txt', 'Promise resolved with undefined. Expected rejection with "timeout".'],
+        ['conversation', 'notes.md', 'A previous session discussed chart colors. '.repeat(8)],
+        ['evidence', 'ci.log', 'build  refreshing worker\n'.repeat(54)],
+      ],
+    };
+    const get = id => document.getElementById(id);
+    const format = n => n.toLocaleString('en-US');
+    let items = [], result, minimum, asJSON = false;
+    function build(rows) {
+      const pack = new TokenPak({
+        id: 'debug_' + get('sample').value,
+        metadata: { task: 'Review failing test', source: 'editor' },
+      });
+      for (const row of rows) {
+        pack.add({type: row.type, id: row.id, content: row.text.value, priority: row.priority.value});
       }
+      return pack;
     }
-
-    class TokenPak {
-      constructor(opts = {}) {
-        this.id = opts.id ?? generateId('pak');
-        this._blocks = [];
-        this._budget = opts.budget;
-        this.metadata = opts.metadata ?? {};
-      }
-      add(b) { this._blocks.push(b instanceof Block ? b : new Block(b)); return this; }
-      get totalTokens() { return this._blocks.reduce((s,b) => s+b.tokens, 0); }
-      toPrompt() {
-        const parts = [`[TokenPak: ${this.metadata.task ?? 'demo'}]\n`];
-        for (const b of this._blocks) {
-          parts.push(`## [${b.type.toUpperCase()}] ${b.id}`);
-          parts.push(b.content);
-          parts.push('');
+    function show() {
+      get('prompt').setAttribute('aria-pressed', String(!asJSON));
+      get('json').setAttribute('aria-pressed', String(asJSON));
+      get('message').textContent = '';
+      if (!result) return;
+      const pre = get('preview');
+      pre.replaceChildren();
+      if (asJSON) {
+        pre.textContent = result.toWirePretty();
+      } else {
+        for (const line of result.toPrompt().split(/(?<=\n)/)) {
+          const span = document.createElement('span');
+          if (/^(## \[|\[TokenPak:|Source: )/.test(line)) span.className = 'heading';
+          span.textContent = line;
+          pre.append(span);
         }
-        return parts.join('\n');
-      }
-      toJSON() {
-        return {
-          header: { version:'1.0', id:this.id, created:new Date().toISOString() },
-          metadata: { task: this.metadata.task??'demo', source: this.metadata.source??'browser' },
-          blocks: this._blocks.map(b => ({type:b.type,id:b.id,content:b.content,tokens:b.tokens,priority:b.priority}))
-        };
       }
     }
-
-    // Build a pack
-    const pack = new TokenPak({
-      budget: 8000,
-      metadata: { task: 'browser_demo', source: 'user:browser' }
-    });
-
-    pack
-      .add(new Block({ type:'instructions', id:'sys', content:'You are a helpful assistant.', priority:'critical' }))
-      .add(new Block({ type:'knowledge', id:'faq', content:'TokenPak is the context standard for AI.', priority:'high' }))
-      .add(new Block({ type:'conversation', id:'chat', content:'User: What is TokenPak?', priority:'medium' }));
-
-    const json = pack.toJSON();
-
-    document.getElementById('info').textContent = JSON.stringify({
-      id: pack.id,
-      blocks: pack._blocks.length,
-      totalTokens: pack.totalTokens,
-      budget: pack._budget,
-    }, null, 2);
-
-    document.getElementById('prompt').textContent = pack.toPrompt();
-
-    // Simple validation
-    const valid = json.header && json.metadata && json.blocks?.length > 0;
-    const valEl = document.getElementById('validation');
-    valEl.innerHTML = `<span class="badge ${valid?'valid':'invalid'}">${valid ? '✅ valid' : '❌ invalid'}</span>\n` + JSON.stringify(json, null, 2).slice(0, 400) + '...';
+    function setBudget(value) {
+      const raw = build(items);
+      const before = estimateTokens(raw.toPrompt());
+      const cap = Math.max(1, Math.min(1000000, Math.round(value || 1)));
+      get('limit').max = Math.min(1000000, Math.max(200, cap, Math.ceil(before / 50) * 50));
+      get('number').value = get('limit').value = cap;
+      get('before').textContent = format(before);
+      const required = items.filter(row => row.priority.value === 'critical');
+      minimum = required.length ? estimateTokens(build(required).toPrompt()) :
+        estimateTokens(build([items.reduce((a, b) =>
+          estimateTokens(b.text.value) <= estimateTokens(a.text.value) ? b : a)]).toPrompt());
+      result = undefined;
+      try {
+        result = raw.compile({strict: true, maxPromptTokens: cap});
+      } catch (err) {
+        if (!(err instanceof RangeError)) throw err;
+      }
+      const kept = new Set(result ? result.toJSON().blocks.map(row => row.id) : []);
+      for (const row of items) {
+        const pin = row.priority.value === 'critical';
+        row.count.textContent = row.type + ' · ' + format(estimateTokens(row.text.value)) + ' tokens';
+        row.flag.textContent = result ? (kept.has(row.id) ? 'Kept' : 'Dropped') : (pin ? 'Required' : '—');
+        row.flag.className = 'flag ' + (result ? (kept.has(row.id) ? 'keep' : 'skip') : '');
+      }
+      get('kept').textContent = result ? kept.size + ' of ' + items.length + ' kept' : 'Paused';
+      get('viewer').classList.toggle('error', !result);
+      get('save').disabled = get('copy').disabled = !result;
+      get('adjust').hidden = Boolean(result) || minimum > 1000000;
+      if (result) {
+        const used = result.promptTokens;
+        get('after').textContent = format(used);
+        get('saved').textContent = Math.round((before - used) / before * 100) + '%';
+        get('status').textContent = validate(result.toJSON()).valid ? 'Valid TokenPak v1.0' : 'Invalid pack';
+        get('cost').textContent = format(used) + ' / ' + format(cap) + ' estimated tokens';
+      } else {
+        get('after').textContent = get('saved').textContent = '—';
+        get('preview').textContent = required.length
+          ? 'The required blocks need ' + format(minimum) + ' tokens including headings.\n\nRaise the budget, shorten a source or mark a block optional. The original files are unchanged.'
+          : 'This budget cannot fit even one whole block. Increase the limit or shorten a source.';
+        get('status').textContent = 'No prompt compiled';
+        get('cost').textContent = '';
+        get('adjust').textContent = 'Use ' + format(minimum) + ' tokens';
+      }
+      show();
+    }
+    function reset() {
+      get('blocks').replaceChildren();
+      items = samples[get('sample').value].map(([type, id, value], index) => {
+        const entry = get('block').content.firstElementChild.cloneNode(true);
+        const text = entry.querySelector('textarea');
+        const priority = entry.querySelector('select');
+        text.value = value;
+        text.setAttribute('aria-label', 'Contents of ' + id);
+        priority.value = index < 3 ? 'critical' : 'low';
+        priority.setAttribute('aria-label', 'Priority of ' + id);
+        entry.querySelector('.file').textContent = id;
+        get('blocks').append(entry);
+        text.oninput = priority.onchange = () => setBudget(+get('number').value);
+        return {type, id, text, priority, flag: entry.querySelector('.flag'), count: entry.querySelector('.fileinfo')};
+      });
+      setBudget(176);
+    }
+    get('sample').onchange = get('reset').onclick = reset;
+    get('adjust').onclick = () => setBudget(minimum);
+    get('limit').oninput = event => setBudget(+event.target.value);
+    get('number').onchange = event => setBudget(+event.target.value);
+    get('prompt').onclick = () => { asJSON = false; show(); };
+    get('json').onclick = () => { asJSON = true; show(); };
+    get('save').onclick = () => {
+      const blob = new Blob([result.toWirePretty()], {type:'application/json'});
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = result.id + '.tokenpak.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+    };
+    get('copy').onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(get('preview').textContent);
+        get('message').textContent = asJSON ? 'JSON copied' : 'Prompt copied';
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(get('preview'));
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        get('message').textContent = 'Text selected. Use your copy shortcut.';
+      }
+    };
+    reset();
   </script>
 </body>
 </html>

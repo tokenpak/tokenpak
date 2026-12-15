@@ -3,7 +3,7 @@
  * Low-level HTTP client for the TokenPak Python service.
  */
 
-import axios, { AxiosInstance, AxiosError } from 'axios';
+import axios, { AxiosInstance } from 'axios';
 import {
   TokenPakConfig,
   TokenPakError,
@@ -15,6 +15,28 @@ import {
 const DEFAULT_BASE_URL = 'http://localhost:8000';
 const DEFAULT_TIMEOUT_MS = 30_000;
 const API_KEY_HEADER = 'X-API-Key';
+
+/** Keep invalid counts out of JSON, where Infinity and NaN would silently become null. */
+export function requireCount(value: number, name: string, minimum = 0): void {
+  if (!Number.isSafeInteger(value) || value < minimum) {
+    throw new RangeError(name + ' must be a safe integer >= ' + minimum);
+  }
+}
+
+/** Map provider-independent failures consistently in the service and control clients. */
+export function transportError(err: unknown, baseUrl: string, timeoutMs: number): TokenPakError {
+  if (!axios.isAxiosError(err)) return new TokenPakError(String(err), undefined, err);
+  if (!err.response) {
+    if (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT' ||
+        /\b(?:timeout|timed out)\b/i.test(err.message)) {
+      return new TokenPakTimeoutError(timeoutMs);
+    }
+    if (['ECONNREFUSED', 'ENOTFOUND', 'ECONNRESET', 'EAI_AGAIN'].includes(err.code ?? '')) {
+      return new TokenPakConnectionError(baseUrl, err);
+    }
+  }
+  return new TokenPakError(err.message, err.response?.status, err);
+}
 
 function isSameOrigin(requestUrl: string, redirectUrl: string): boolean {
   try {
@@ -32,6 +54,7 @@ export class TokenPakHttpClient {
   constructor(config: TokenPakConfig = {}) {
     this.baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
     this.timeoutMs = config.timeout ?? DEFAULT_TIMEOUT_MS;
+    requireCount(this.timeoutMs, 'timeout');
 
     this.http = axios.create({
       // Axios runs beforeRedirect on its Node HTTP adapter.
@@ -66,7 +89,7 @@ export class TokenPakHttpClient {
       const resp = await this.http.get<T>(path);
       return resp.data;
     } catch (err) {
-      throw this.wrapError(err);
+      throw transportError(err, this.baseUrl, this.timeoutMs);
     }
   }
 
@@ -75,29 +98,11 @@ export class TokenPakHttpClient {
       const resp = await this.http.post<T>(path, body);
       return resp.data;
     } catch (err) {
-      throw this.wrapError(err);
+      throw transportError(err, this.baseUrl, this.timeoutMs);
     }
   }
 
   async health(): Promise<HealthStatus> {
     return this.get<HealthStatus>('/health');
-  }
-
-  private wrapError(err: unknown): TokenPakError {
-    if (axios.isAxiosError(err)) {
-      const axiosErr = err as AxiosError;
-      if (axiosErr.code === 'ECONNREFUSED' || axiosErr.code === 'ENOTFOUND') {
-        return new TokenPakConnectionError(this.baseUrl, err);
-      }
-      if (axiosErr.code === 'ECONNABORTED' || axiosErr.message?.includes('timeout')) {
-        return new TokenPakTimeoutError(this.timeoutMs);
-      }
-      return new TokenPakError(
-        axiosErr.message,
-        axiosErr.response?.status,
-        err
-      );
-    }
-    return new TokenPakError(String(err), undefined, err);
   }
 }

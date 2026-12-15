@@ -3,8 +3,8 @@
  * Wraps the /cache/* HTTP endpoints.
  */
 
-import { TokenPakHttpClient } from './client';
-import { CacheEntry, CacheStats, TokenPakConfig } from './types';
+import { TokenPakHttpClient, requireCount } from './client';
+import { CacheStats, TokenPakConfig, TokenPakError } from './types';
 
 interface RawCacheEntry {
   key: string;
@@ -36,9 +36,11 @@ export class CacheManager {
   async get(key: string): Promise<string | null> {
     try {
       const raw = await this.client.get<RawCacheEntry>(`/cache/${encodeURIComponent(key)}`);
+      if (typeof raw?.value !== 'string') throw new TokenPakError('Invalid cache entry');
       return raw.value;
-    } catch {
-      return null;
+    } catch (err) {
+      if (err instanceof TokenPakError && err.statusCode === 404) return null;
+      throw err;
     }
   }
 
@@ -50,6 +52,7 @@ export class CacheManager {
    * @param ttl   Time-to-live in seconds (0 = no expiry)
    */
   async set(key: string, value: string, ttl = 0): Promise<void> {
+    requireCount(ttl, 'ttl');
     await this.client.post('/cache', { key, value, ttl });
   }
 
@@ -60,8 +63,9 @@ export class CacheManager {
     try {
       await this.client.post(`/cache/${encodeURIComponent(key)}/delete`, {});
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if (err instanceof TokenPakError && err.statusCode === 404) return false;
+      throw err;
     }
   }
 

@@ -1,66 +1,19 @@
-/**
- * node-basic.js — Basic TokenPak usage in Node.js
- *
- * Run: node node-basic.js
- */
+/** From packages/tokenpak-js run npm run build and then node examples/node-basic.js. */
+import assert from 'node:assert/strict';
+import { CompiledPack, TokenPak, validate } from '../dist/index.mjs';
 
-// When published: const { TokenPak, Block, Policy, validate } = require('tokenpak');
-const path = require('path');
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const { TokenPak, Block, Policy, validate } = require('../dist/index.js');
+const pack = new TokenPak({ metadata: { task: 'Fix empty carts', source: 'editor' } });
+pack.add({ type: 'instructions', id: 'task', priority: 'critical', content: 'Keep refunds working.' });
+pack.add({ type: 'code', id: 'test_cart.py', priority: 'critical', content: 'assert subtotal([]) == 0' });
+pack.add({ type: 'evidence', id: 'build.log', priority: 'low', content: 'waiting for fixture\n'.repeat(80) });
 
-// 1. Create a pack with a budget
-const pack = new TokenPak({
-  budget: 8000,
-  metadata: {
-    task: 'customer_support',
-    source: 'agent:support_bot',
-  },
-});
+const result = pack.compile({ strict: true, maxPromptTokens: 96 });
+assert.ok(result.promptTokens <= 96);
+assert.equal(result.report.blocksDropped, 1);
+assert.ok(validate(result.toJSON()).valid);
 
-// 2. Add blocks
-pack.add(new Block({
-  type: 'instructions',
-  id: 'system_prompt',
-  content: 'You are a helpful customer support assistant. Be concise and friendly.',
-  priority: 'critical',
-}));
-
-pack.add(new Block({
-  type: 'knowledge',
-  id: 'product_docs',
-  content: 'TokenPak is the context standard for AI systems. It helps manage token budgets efficiently.',
-  priority: 'high',
-}));
-
-pack.add(new Block({
-  type: 'conversation',
-  id: 'recent_chat',
-  content: 'User: How do I install TokenPak?\nAssistant: Run `npm install tokenpak`.',
-  priority: 'medium',
-}));
-
-// 3. Compile
-const compiled = pack.compile();
-
-console.log('Pack ID:', compiled.id);
-console.log('Blocks:', compiled.blockCount);
-console.log('Total tokens:', compiled.totalTokens);
-
-// 4. Get prompt for LLM
-const prompt = compiled.toPrompt();
-console.log('\n=== Prompt ===');
-console.log(prompt);
-
-// 5. Wire format for transport
-const wire = compiled.toWire();
-console.log('\n=== Wire format (truncated) ===');
-console.log(wire.slice(0, 200) + '...');
-
-// 6. Validate
-const result = validate(compiled.toJSON());
-console.log('\nValidation:', result.valid ? '✅ valid' : '❌ invalid', result.errors);
-
-// 7. Round-trip
-const pack2 = TokenPak.fromWire(wire);
-console.log('\nRound-trip blocks:', pack2.blockCount);
+const restored = CompiledPack.fromWire(result.toWire());
+assert.equal(restored.toPrompt(), result.toPrompt());
+assert.match(restored.toPrompt(), /assert subtotal/);
+console.log(restored.toPrompt());
+console.log({ promptTokens: result.promptTokens, content: result.report });

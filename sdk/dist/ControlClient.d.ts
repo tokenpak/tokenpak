@@ -49,9 +49,15 @@ export interface RerouteRequest {
     system?: unknown;
     tools?: unknown[];
     sessionId?: string;
+    /** Simulate 1 to 1000 upcoming turns. */
     horizonTurns?: number;
+    maxTokens?: number;
+    /** False evaluates without creating a handoff file. */
     emitHandoffPak?: boolean;
     cacheWarmth?: 'warm' | 'expired' | 'cold';
+    historyTokens?: number;
+    systemTokens?: number;
+    drift?: number;
     extra?: Record<string, unknown>;
 }
 export interface SessionEconomicsRequest {
@@ -68,6 +74,10 @@ export interface HandoffListOptions {
 }
 export interface RerouteHeaderSummary {
     action: string;
+    mode?: string;
+    breakEvenTurns?: number;
+    bypassed?: boolean;
+    requestId?: string;
     savingsUsd: number | null;
     savingsPct: number | null;
     cacheState: string | null;
@@ -173,7 +183,7 @@ export declare class TokenPakControlClient {
     health(deep?: boolean): Promise<HealthStatus>;
     status(): Promise<Record<string, unknown>>;
     stats(): Promise<Record<string, unknown>>;
-    savings(): Promise<Record<string, unknown>>;
+    savings(since?: string): Promise<Record<string, unknown>>;
     forecast(req: ForecastRequest): Promise<Record<string, unknown>>;
     reroute(req: RerouteRequest): Promise<Record<string, unknown>>;
     sessionEconomics(req?: SessionEconomicsRequest): Promise<Record<string, unknown>>;
@@ -182,6 +192,7 @@ export declare class TokenPakControlClient {
         messages: ChatMessage[];
         system?: unknown;
         tools?: unknown[];
+        sessionId?: string;
     }): Promise<Record<string, unknown>>;
     cacheAudit(options?: CacheAuditOptions): Promise<Record<string, unknown>>;
     handoffs(options?: HandoffListOptions): Promise<Record<string, unknown>>;

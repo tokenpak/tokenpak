@@ -4,20 +4,29 @@
 
 const CHARS_PER_TOKEN = 4;
 
-/**
- * Estimate token count for a string.
- * Uses a simple character-based approximation (chars / 4).
- * For production use, consider integrating tiktoken.
- */
+/** Reject values that cannot be represented as an exact wire count. */
+export function requireCount(n: number, field: string, minimum = 0): void {
+  if (!Number.isSafeInteger(n) || n < minimum) {
+    throw new RangeError(`${field} must be a safe integer >= ${minimum}.`);
+  }
+}
+
+/** Count words without allocating an entry per word in long build logs. */
+export function wordCount(text: string): number {
+  let words = 0;
+  const starts = /\S+/g;
+  while (starts.test(text)) words++;
+  return words;
+}
+
+/** Round only after combining sections. */
+export function estimateSize(chars: number, words: number): number {
+  return Math.max(Math.ceil(words * 1.3), Math.ceil(chars / CHARS_PER_TOKEN));
+}
+
+/** A local estimate. Compare with provider usage for a specific model. */
 export function estimateTokens(text: string): number {
-  if (!text || text.length === 0) return 0;
-  // Better approximation: count words + overhead for whitespace/punctuation
-  const words = text.trim().split(/\s+/).filter(Boolean).length;
-  const chars = text.length;
-  // Blend word-based and char-based estimates
-  const wordBased = Math.ceil(words * 1.3);
-  const charBased = Math.ceil(chars / CHARS_PER_TOKEN);
-  return Math.max(wordBased, charBased);
+  return text ? estimateSize(text.length, wordCount(text)) : 0;
 }
 
 /**

@@ -4,6 +4,8 @@
  * Defines compaction and budget policies for a TokenPak.
  */
 
+import { requireCount } from './utils';
+
 /** Compaction modes per TokenPak schema */
 export type CompactionMode = 'lossless' | 'balanced' | 'aggressive' | 'semantic';
 
@@ -58,9 +60,21 @@ export class Policy {
   constructor(options: PolicyOptions = {}) {
     this.mode = options.mode ?? 'balanced';
     this.maxTokens = options.maxTokens;
-    this.priorityOrder = options.priorityOrder;
-    this.perTypeLimits = options.perTypeLimits;
-    this.budget = options.budget;
+    this.priorityOrder = options.priorityOrder?.slice();
+    this.perTypeLimits = options.perTypeLimits && structuredClone(options.perTypeLimits);
+    this.budget = options.budget && {...options.budget};
+  }
+
+  /** Input allowance after reserving output. An explicit compaction cap can only tighten it. */
+  inputLimit(fallback?: number): number | undefined {
+    const cap = this.maxTokens ?? fallback;
+    const total = this.budget?.total ?? cap;
+    const reserve = this.budget?.reserve_for_output ?? 0;
+    if (cap !== undefined) requireCount(cap, 'maxTokens', 1);
+    requireCount(reserve, 'reserve_for_output');
+    if (total === undefined) return cap;
+    requireCount(total, 'total', 1);
+    return Math.min(cap ?? total, Math.max(0, total - reserve));
   }
 
   /** Serialize to JSON wire format */
@@ -69,12 +83,12 @@ export class Policy {
 
     const compaction: Record<string, unknown> = { mode: this.mode };
     if (this.maxTokens !== undefined) compaction.max_tokens = this.maxTokens;
-    if (this.priorityOrder) compaction.priority_order = this.priorityOrder;
-    if (this.perTypeLimits) compaction.per_type_limits = this.perTypeLimits;
+    if (this.priorityOrder) compaction.priority_order = [...this.priorityOrder];
+    if (this.perTypeLimits) compaction.per_type_limits = structuredClone(this.perTypeLimits);
     out.compaction = compaction;
 
     if (this.budget) {
-      out.budget = this.budget;
+      out.budget = {...this.budget};
     } else if (this.maxTokens !== undefined) {
       out.budget = { total: this.maxTokens };
     }

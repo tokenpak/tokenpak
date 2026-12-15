@@ -6,6 +6,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.CompressionEngine = void 0;
 const client_1 = require("./client");
+const types_1 = require("./types");
 class CompressionEngine {
     constructor(config) {
         this.client = new client_1.TokenPakHttpClient(config);
@@ -20,6 +21,8 @@ class CompressionEngine {
      * console.log(`Saved ${result.savingsPct.toFixed(1)}% tokens`);
      */
     async compress(text, options = {}) {
+        if (options.targetTokens !== undefined)
+            (0, client_1.requireCount)(options.targetTokens, 'targetTokens', 1);
         const body = {
             text,
             target_tokens: options.targetTokens,
@@ -55,16 +58,28 @@ class CompressionEngine {
      * });
      */
     async compressConversation(messages, options = {}) {
+        if (options.keepRecent !== undefined)
+            (0, client_1.requireCount)(options.keepRecent, 'keepRecent');
+        if (options.targetTokens !== undefined)
+            (0, client_1.requireCount)(options.targetTokens, 'targetTokens', 1);
         const body = {
             messages,
             keep_recent: options.keepRecent ?? 3,
             target_tokens: options.targetTokens ?? 4000,
         };
         const raw = await this.client.post('/compress/conversation', body);
-        return {
-            messages: raw.messages,
-            totalSavings: raw.total_savings,
-        };
+        // The example server returns token estimates. Older servers report a direct count.
+        let saved = raw?.total_savings;
+        if (saved === undefined && raw?.stats) {
+            const { original_tokens: before, compressed_tokens: after } = raw.stats;
+            if (Number.isSafeInteger(before) && before >= 0 && Number.isSafeInteger(after) && after >= 0) {
+                saved = Math.max(0, before - after);
+            }
+        }
+        if (!Array.isArray(raw?.messages) || saved === undefined || !Number.isSafeInteger(saved) || saved < 0) {
+            throw new types_1.TokenPakError('Invalid conversation compression response');
+        }
+        return { messages: raw.messages, totalSavings: saved };
     }
 }
 exports.CompressionEngine = CompressionEngine;

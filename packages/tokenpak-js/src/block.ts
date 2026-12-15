@@ -5,7 +5,7 @@
  * Each block has a type, unique ID, content, and optional metadata.
  */
 
-import { estimateTokens, generateId, nowISO } from './utils';
+import { estimateTokens, generateId } from './utils';
 
 /** Valid block types per TokenPak v1.0 schema */
 export type BlockType =
@@ -89,7 +89,7 @@ export class Block {
     this.quality = options.quality ?? 1.0;
     this.tokens = options.tokens ?? estimateTokens(options.content);
     this.compacted = options.compacted ?? false;
-    this.provenance = options.provenance;
+    this.provenance = options.provenance && {...options.provenance};
   }
 
   /** Re-estimate token count from current content */
@@ -108,7 +108,7 @@ export class Block {
     };
     if (this.quality !== 1.0) raw.quality = this.quality;
     if (this.compacted) raw.compacted = this.compacted;
-    if (this.provenance) raw.provenance = this.provenance;
+    if (this.provenance) raw.provenance = {...this.provenance};
     return raw;
   }
 

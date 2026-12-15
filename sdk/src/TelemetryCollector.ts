@@ -4,7 +4,7 @@
  * Tracks LLM usage, costs, and latency across your application.
  */
 
-import { TokenPakHttpClient } from './client';
+import { TokenPakHttpClient, requireCount } from './client';
 import { TelemetryEvent, TelemetryStats, TokenPakConfig } from './types';
 
 interface RawTelemetryEvent {
@@ -74,6 +74,7 @@ export class TelemetryCollector {
    * @param model  Filter to a specific model
    */
   async list(limit = 100, model?: string): Promise<TelemetryEvent[]> {
+    requireCount(limit, 'limit');
     const params = new URLSearchParams({ limit: String(limit) });
     if (model) params.set('model', model);
     const raws = await this.client.get<RawTelemetryEvent[]>(`/telemetry?${params}`);

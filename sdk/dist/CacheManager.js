@@ -6,6 +6,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.CacheManager = void 0;
 const client_1 = require("./client");
+const types_1 = require("./types");
 class CacheManager {
     constructor(config) {
         this.client = new client_1.TokenPakHttpClient(config);
@@ -17,10 +18,14 @@ class CacheManager {
     async get(key) {
         try {
             const raw = await this.client.get(`/cache/${encodeURIComponent(key)}`);
+            if (typeof raw?.value !== 'string')
+                throw new types_1.TokenPakError('Invalid cache entry');
             return raw.value;
         }
-        catch {
-            return null;
+        catch (err) {
+            if (err instanceof types_1.TokenPakError && err.statusCode === 404)
+                return null;
+            throw err;
         }
     }
     /**
@@ -31,6 +36,7 @@ class CacheManager {
      * @param ttl   Time-to-live in seconds (0 = no expiry)
      */
     async set(key, value, ttl = 0) {
+        (0, client_1.requireCount)(ttl, 'ttl');
         await this.client.post('/cache', { key, value, ttl });
     }
     /**
@@ -41,8 +47,10 @@ class CacheManager {
             await this.client.post(`/cache/${encodeURIComponent(key)}/delete`, {});
             return true;
         }
-        catch {
-            return false;
+        catch (err) {
+            if (err instanceof types_1.TokenPakError && err.statusCode === 404)
+                return false;
+            throw err;
         }
     }
     /**

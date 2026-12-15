@@ -3,7 +3,7 @@
  * Wraps the /compress and /compress/conversation HTTP endpoints.
  */
 
-import { TokenPakHttpClient } from './client';
+import { TokenPakHttpClient, requireCount } from './client';
 import {
   CompressOptions,
   CompressResult,
@@ -11,6 +11,7 @@ import {
   ConversationCompressOptions,
   ConversationCompressResult,
   TokenPakConfig,
+  TokenPakError,
 } from './types';
 
 interface CompressRequestBody {
@@ -40,7 +41,8 @@ interface ConversationRequestBody {
 
 interface ConversationResponseBody {
   messages: ConversationMessage[];
-  total_savings: number;
+  total_savings?: number;
+  stats?: { original_tokens: number; compressed_tokens: number };
 }
 
 export class CompressionEngine {
@@ -60,6 +62,7 @@ export class CompressionEngine {
    * console.log(`Saved ${result.savingsPct.toFixed(1)}% tokens`);
    */
   async compress(text: string, options: CompressOptions = {}): Promise<CompressResult> {
+    if (options.targetTokens !== undefined) requireCount(options.targetTokens, 'targetTokens', 1);
     const body: CompressRequestBody = {
       text,
       target_tokens: options.targetTokens,
@@ -101,6 +104,8 @@ export class CompressionEngine {
     messages: ConversationMessage[],
     options: ConversationCompressOptions = {}
   ): Promise<ConversationCompressResult> {
+    if (options.keepRecent !== undefined) requireCount(options.keepRecent, 'keepRecent');
+    if (options.targetTokens !== undefined) requireCount(options.targetTokens, 'targetTokens', 1);
     const body: ConversationRequestBody = {
       messages,
       keep_recent: options.keepRecent ?? 3,
@@ -112,9 +117,17 @@ export class CompressionEngine {
       body
     );
 
-    return {
-      messages: raw.messages,
-      totalSavings: raw.total_savings,
-    };
+    // The example server returns token estimates. Older servers report a direct count.
+    let saved = raw?.total_savings;
+    if (saved === undefined && raw?.stats) {
+      const { original_tokens: before, compressed_tokens: after } = raw.stats;
+      if (Number.isSafeInteger(before) && before >= 0 && Number.isSafeInteger(after) && after >= 0) {
+        saved = Math.max(0, before - after);
+      }
+    }
+    if (!Array.isArray(raw?.messages) || saved === undefined || !Number.isSafeInteger(saved) || saved < 0) {
+      throw new TokenPakError('Invalid conversation compression response');
+    }
+    return { messages: raw.messages, totalSavings: saved };
   }
 }

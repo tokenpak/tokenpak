@@ -1,276 +1,115 @@
-# tokenpak
+# Build a prompt in JavaScript
 
-**The Context Standard for AI — JavaScript/TypeScript SDK**
+Use this library to decide which files, tests and logs fit before calling a model. It runs locally in Node.js or a modern browser and has no runtime dependencies.
 
-> A source-only TypeScript library for building, validating and serializing TokenPak context packs; it is not published to npm.
+## Try the prompt lab
 
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue)](https://www.typescriptlang.org/)
-[![Zero dependencies](https://img.shields.io/badge/dependencies-zero-green)](package.json)
+This package is source-only and is not published to npm. Run these commands from the repository root.
 
-Build, bundle, validate, and transmit structured AI context as [TokenPak](https://tokenpak.dev) — the open protocol for context handoffs between AI systems.
-
-## Features
-
-- ✅ **Full TypeScript** — complete type definitions, zero-runtime overhead
-- ✅ **Zero dependencies** — no external packages required at runtime
-- ✅ **Browser + Node.js** — works in Cloudflare Workers, Vercel Edge, Electron, React
-- ✅ **Protocol-compliant** — implements [TokenPak v1.0 schema](https://tokenpak.dev/schema/v1.0.json)
-- ✅ **Budget enforcement** — automatic block dropping by priority when over budget
-- ✅ **Round-trip safe** — serialize/deserialize without data loss
-
-## Install
-
-This package is not published to npm, so `npm install tokenpak` does not install it. Build it from this repository and import it from the built `dist/` directory:
+Clean builds and tests used Windows 11 Home build 26300 with Node.js 18.20.8 / npm 9.9.4, Node.js 20.18.0 / npm 10.9.0, Node.js 22.18.0 / npm 10.9.3 and Node.js 24.18.0 / npm 11.16.0. The offline browser checks used Chromium 145, Firefox 146 and WebKit 26.
 
 ```bash
 cd packages/tokenpak-js
 npm ci
 npm run build
+node examples/node-basic.js
+node examples/check-edge.js
+npm test -- --runInBand
 ```
 
-## Quick Start
+Open **`dist/playground.html`** directly in a browser. Select the empty cart or retry-loop example, edit a block and lower the budget. Mark the test as required. When the required blocks no longer fit, the lab shows the estimated minimum. Copy the prompt or save a validated JSON pack. The page embeds the same compiled SDK and uses no service.
 
-The examples import from `'tokenpak'`. With a local build, import from the built `dist/` directory instead.
+## Keep the failing test
 
-```typescript
-import { TokenPak, Block, Policy, validate } from 'tokenpak';
+Run this as a module in `packages/tokenpak-js`. The result contains the test and instruction. The log is too large for the allowance.
 
-// 1. Create a pack with a token budget
-const pack = new TokenPak({ budget: 8000 });
+```js
+import { TokenPak, CompiledPack, validate } from './dist/index.mjs';
 
-// 2. Add blocks
-pack.add(new Block({
-  type: 'instructions',
-  id: 'system_prompt',
-  content: 'You are a helpful assistant.',
-  priority: 'critical',   // Never dropped, even over budget
-}));
-
-pack.add(new Block({
-  type: 'knowledge',
-  id: 'api_docs',
-  content: apiDocs,
-  priority: 'high',
-}));
-
-pack.add(new Block({
-  type: 'conversation',
-  id: 'recent_history',
-  content: conversationHistory,
-  priority: 'medium',     // Dropped first if over budget
-}));
-
-// 3. Compile (applies budget enforcement)
-const compiled = pack.compile();
-
-// 4. Use it
-const prompt  = compiled.toPrompt();   // Plain text for LLM injection
-const wire    = compiled.toWire();     // JSON string for transport/storage
-const json    = compiled.toJSON();     // Raw object
-
-// 5. Validate
-const { valid, errors } = validate(json);
-
-// 6. Round-trip
-const pack2 = TokenPak.fromWire(wire);
-```
-
-## API Reference
-
-### `Block`
-
-The fundamental content unit.
-
-```typescript
-const block = new Block({
-  type: 'instructions' | 'code' | 'knowledge' | 'memory' |
-        'conversation' | 'evidence' | 'system',
-  id?: string,          // Auto-generated if omitted
-  content: string,
-  priority?: 'critical' | 'high' | 'medium' | 'low' | 'internal',
-  quality?: number,     // 0.0–1.0 relevance score
-  tokens?: number,      // Estimated if omitted
-  compacted?: boolean,
-  provenance?: {        // For evidence blocks
-    source_type?: string,
-    url?: string,
-    score?: number,
-  },
+const pack = new TokenPak({ metadata: { task: 'Fix empty carts', source: 'editor' } });
+pack.add({
+  id: 'task', type: 'instructions', priority: 'critical',
+  content: 'Keep refunds working.',
 });
-```
-
-### `TokenPak`
-
-The main context container.
-
-```typescript
-const pack = new TokenPak({
-  budget?: number,                // Token budget
-  metadata?: { task, source, target?, tags?, expires? },
-  policy?: Policy | PolicyOptions,
-  id?: string,
+pack.add({
+  id: 'test_cart.py', type: 'code', priority: 'critical',
+  content: 'assert subtotal([]) == 0',
+});
+pack.add({
+  id: 'build.log', type: 'evidence', priority: 'low',
+  content: 'waiting for fixture\n'.repeat(80),
 });
 
-pack.add(block)                   // Add block (chainable)
-pack.remove(id)                   // Remove block by id
-pack.get(id)                      // Get block by id
-pack.getBlocks(type?)             // Get all/filtered blocks
-pack.compile()                    // → CompiledPack
-pack.toPrompt()                   // Shortcut: compile().toPrompt()
-pack.toWire()                     // Shortcut: compile().toWire()
-pack.toJSON()                     // Shortcut: compile().toJSON()
-pack.blockCount                   // Number of blocks
-pack.totalTokens                  // Sum of all block tokens
-pack.remainingBudget              // budget - totalTokens
-
-TokenPak.fromJSON(obj)            // Deserialize from object
-TokenPak.fromWire(str)            // Deserialize from JSON string
-TokenPak.merge([p1, p2], opts?)   // Merge multiple packs
+const result = pack.compile({ strict: true, maxPromptTokens: 96 });
+const wire = result.toWire();
+const restored = CompiledPack.fromWire(wire);
+if (!validate(restored.toJSON()).valid || !restored.toPrompt().includes('subtotal')) {
+  throw new Error('Missing the reproduction');
+}
+console.log(restored.toPrompt(), result.promptTokens, result.report);
 ```
 
-### `CompiledPack`
+Use `require('./dist/index.js')` for CommonJS and `./dist/browser.mjs` for browser modules. The build includes TypeScript declarations. For cost forecasts, reroute decisions and HTTP 402 errors see the [TypeScript proxy client](../../sdk/README.md). Both private package manifests use the name `tokenpak`. Import their built paths separately when using both in one project.
 
-Output of `pack.compile()`.
+## Choose an allowance
 
-```typescript
-compiled.toPrompt(opts?)           // Plain text for LLM
-compiled.toWire()                  // Compact JSON string
-compiled.toWirePretty()            // Pretty-printed JSON string
-compiled.toJSON()                  // Raw wire object
-compiled.id                        // Pack ID
-compiled.blockCount                // Number of blocks
-compiled.totalTokens               // Total tokens
+| Setting | What it covers |
+| --- | --- |
+| `new TokenPak({ budget: 500 })` | Sum of content token counts, using a policy’s explicit cap when supplied |
+| `policy.budget.total` and `reserve_for_output` | Context window less the reserved answer. `policy.maxTokens` can tighten this limit |
+| `compile({ maxPromptTokens: 500 })` | Complete default prompt including task, source, headings and separators |
+| `compile({ strict: true })` | Validate the result and fail when protected blocks violate a content or policy limit |
 
-CompiledPack.fromWire(str)         // Deserialize
-CompiledPack.fromObject(obj)       // Deserialize from object
-```
+`maxPromptTokens` refuses a prompt that cannot fit even when strict mode is off. Without strict mode, a content-only limit can be exceeded by protected blocks. Check `report.overBudgetBy` and `report.violations`. Provider wrappers, tools, extra messages and the answer require their own space.
 
-### `Policy`
+The estimator takes the greater of two rounded-up values, UTF-16 code units divided by four and words multiplied by 1.3. Explicit block counts determine content budgets. After editing `block.content`, call `block.recount()` or set `block.tokens` from your tokenizer. The full prompt check always measures the rendered text. Verify actual usage with your provider.
 
-Compaction and budget policy.
+## Decide what can be dropped
 
-```typescript
+| Mode | Eligible priorities in removal order |
+| --- | --- |
+| `lossless` | `internal` |
+| `balanced` (default) | `internal`, `low` |
+| `aggressive` | `internal`, `low`, `medium` |
+| `semantic` | `internal`, `low`, `medium`, using the supplied `quality` to break ties within a tier |
+
+`high` and `critical` stay protected. Within one priority, `priorityOrder` can favor specific block types. With `semantic`, set `quality` to a relevance score from 0 to 1 for every retrieved block. Lower scores go first after type preferences. The default score is 1. The SDK makes no embedding or model call. Longer blocks go first when scores tie or scoring is off, then earlier input positions. Selection retains source order. The prompt groups blocks by priority.
+
+```js
+import { TokenPak, Policy } from './dist/index.mjs';
+
 const policy = new Policy({
-  mode?: 'lossless' | 'balanced' | 'aggressive' | 'semantic',
-  maxTokens?: number,
-  priorityOrder?: string[],
-  perTypeLimits?: Record<string, { max_tokens?, mode?, hot_window? }>,
-  budget?: { total?, per_block_max?, reserve_for_output? },
+  mode: 'aggressive',
+  maxTokens: 400,
+  budget: { total: 512, reserve_for_output: 160, per_block_max: 100 },
+  priorityOrder: ['code', 'evidence'],
+  perTypeLimits: { conversation: { max_tokens: 96, hot_window: 1 } },
 });
+const pack = new TokenPak({ policy });
+pack.add({ type: 'conversation', id: 'last', content: 'Keep refunds working.' });
+console.log(pack.budget, pack.compile({ strict: true }).report);
 ```
 
-### `validate(wire)`
+This leaves 352 content tokens. `hot_window` protects the newest blocks of a type. `per_block_max` can truncate eligible text within the count, including the omission marker. When the marker would take more than a quarter of the allowance, check the `compacted` flag instead. Excerpts that cannot retain a nonblank character are dropped. Keep exact code and tests protected.
 
-Validate against the TokenPak v1.0 schema.
+For example, the larger code example below stays because the retriever scored it higher.
 
-```typescript
-const { valid, errors } = validate(compiled.toJSON());
-// errors: [{ path: string, message: string }]
+```js
+import { TokenPak } from './dist/index.mjs';
+
+const hits = new TokenPak({ policy: { mode: 'semantic', maxTokens: 8 } });
+hits.add({ type: 'code', id: 'cart', content: 'assert subtotal([]) == 0', quality: 0.95 });
+hits.add({ type: 'code', id: 'other', content: 'unrelated note', quality: 0.1 });
+const selected = hits.compile({ strict: true }).toJSON().blocks;
+if (selected.length !== 1 || selected[0].id !== 'cart') throw new Error('Unexpected selection');
 ```
 
-### Compaction utilities
+## Hand off the result
 
-```typescript
-import { applyBudget, sortByPriority, truncateBlock } from 'tokenpak';
+- `toPrompt()` returns model input text. Use a user message for material supplied by users or external documents.
+- `toJSON()` returns a detached editable object. `toWire()` and `toWirePretty()` return compact or indented JSON. The local decision report stays outside the wire.
+- `CompiledPack.fromWire` validates the received snapshot. `TokenPak.fromWire` creates an editable pack that reapplies its policy on the next compilation. `TokenPak.merge` copies blocks into a new pack using the options you provide. Use unique block IDs.
+- `validate(value)` returns `valid` and field-level `errors` against the bundled [v1.0 schema](../../schemas/tokenpak-v1.0.json). To validate a JSON string, parse it first.
+- [The edge example](examples/vercel-edge.js) accepts a Fetch request and returns a prepared user message. It makes no model call. [The Node example](examples/node-basic.js) checks the round trip.
 
-const result = applyBudget(blocks, maxTokens, 'balanced');
-// → { blocks, tokensRemoved, blocksDropped, mode }
-
-const sorted = sortByPriority(blocks);   // critical first
-const trimmed = truncateBlock(block, 500); // truncate to ~500 tokens
-```
-
-## Budget Enforcement
-
-When a pack is compiled over budget, blocks are dropped by priority:
-
-| Priority   | Lossless | Balanced | Aggressive |
-|------------|----------|----------|------------|
-| `critical` | ✅ kept  | ✅ kept  | ✅ kept    |
-| `high`     | ✅ kept  | ✅ kept  | ✅ kept    |
-| `medium`   | ✅ kept  | ✅ kept  | ❌ dropped |
-| `low`      | ✅ kept  | ❌ dropped | ❌ dropped |
-| `internal` | ❌ dropped | ❌ dropped | ❌ dropped |
-
-Within a priority tier, **larger blocks are dropped first**.
-
-## Framework Integration
-
-### Vercel AI SDK
-
-```typescript
-import { TokenPak, Block } from 'tokenpak';
-import { generateText } from 'ai';
-import { openai } from '@ai-sdk/openai';
-
-const pack = new TokenPak({ budget: 4000 });
-pack.add(new Block({ type: 'instructions', content: systemPrompt, priority: 'critical' }));
-pack.add(new Block({ type: 'knowledge', content: retrievedDocs, priority: 'high' }));
-
-const { text } = await generateText({
-  model: openai('gpt-4o'),
-  system: pack.toPrompt({ includeMetadata: false }),
-  prompt: userMessage,
-});
-```
-
-### LangChain.js
-
-```typescript
-import { ChatOpenAI } from '@langchain/openai';
-import { TokenPak, Block } from 'tokenpak';
-
-const pack = new TokenPak({ budget: 4000 });
-pack.add(new Block({ type: 'instructions', content: systemPrompt }));
-
-const llm = new ChatOpenAI({ model: 'gpt-4o' });
-const response = await llm.invoke([
-  ['system', pack.toPrompt({ includeMetadata: false })],
-  ['user', question],
-]);
-```
-
-### Cloudflare Workers / Vercel Edge
-
-```typescript
-// Works with zero Node.js-specific APIs
-import { TokenPak, Block } from 'tokenpak';
-
-export default {
-  async fetch(request: Request): Promise<Response> {
-    const pack = new TokenPak({ budget: 3000 });
-    pack.add(new Block({ type: 'instructions', content: 'Be concise.', priority: 'critical' }));
-    // ...
-    return new Response(pack.toPrompt());
-  }
-};
-```
-
-## Token Counting
-
-The SDK uses a character-based approximation (`chars / 4`) for token counting.
-For production accuracy, integrate `tiktoken`:
-
-```typescript
-import { encoding_for_model } from 'tiktoken';
-import { Block } from 'tokenpak';
-
-const enc = encoding_for_model('gpt-4o');
-
-// Override token count with precise value
-const block = new Block({
-  type: 'knowledge',
-  content: myContent,
-  tokens: enc.encode(myContent).length,
-});
-```
-
-## Build Targets
-
-- **CommonJS**: `dist/index.js` — Node.js `require()`
-- **ESM**: `dist/index.mjs` — `import from`
-- **Types**: `dist/index.d.ts` — TypeScript
-
-## License
-
-Apache-2.0
+Licensed under [Apache-2.0](../../LICENSE).

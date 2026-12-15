@@ -1,10 +1,38 @@
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
-import { TokenPakConfig, TokenPakHttpClient, TokenPakTimeoutError } from '../src';
+import {
+  TokenPakConfig, TokenPakConnectionError, TokenPakControlClient, TokenPakError,
+  TokenPakHttpClient, TokenPakTimeoutError,
+} from '../src';
 
 describe('SDK request timeout errors', () => {
   const createAxios = axios.create;
 
   afterEach(() => jest.restoreAllMocks());
+
+  test.each([
+    ['ETIMEDOUT', TokenPakTimeoutError],
+    ['ECONNABORTED', TokenPakTimeoutError],
+    ['ECONNREFUSED', TokenPakConnectionError],
+    ['ECONNRESET', TokenPakConnectionError],
+    ['ENOTFOUND', TokenPakConnectionError],
+    ['EAI_AGAIN', TokenPakConnectionError],
+    ['ERR_OTHER', TokenPakError],
+  ] as const)('both clients classify %s without retrying', async (code, expected) => {
+    const adapter = jest.fn(async () => { throw new AxiosError('read ' + code, code); });
+    jest.spyOn(axios, 'create').mockImplementation(options => createAxios({...options, adapter}));
+    await expect(new TokenPakHttpClient().get('/status')).rejects.toBeInstanceOf(expected);
+    await expect(new TokenPakControlClient().status()).rejects.toBeInstanceOf(expected);
+    expect(adapter).toHaveBeenCalledTimes(2);
+  });
+
+  test('a non-HTTP adapter failure retains the original cause', async () => {
+    const failure = new Error('unexpected transport failure');
+    const adapter = jest.fn(async () => { throw failure; });
+    jest.spyOn(axios, 'create').mockImplementation(options => createAxios({...options, adapter}));
+    for (const client of [new TokenPakControlClient(), new TokenPakHttpClient()]) {
+      await expect(client.health()).rejects.toMatchObject({cause: failure});
+    }
+  });
 
   const requests = {
     GET: (client: TokenPakHttpClient) => client.get('/status'),
