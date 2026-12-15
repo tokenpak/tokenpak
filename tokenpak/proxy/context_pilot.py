@@ -1,0 +1,173 @@
+"""Paired pilot analyzer. Python 3.10+, standard library, no network.
+One CSV per comparison. No free text, names, paths, source or messages.
+"""
+
+from __future__ import annotations
+
+import collections
+import csv
+import io
+import math
+import random
+import re
+from typing import Any
+
+COLUMNS = "cohort,team,task,use_case,model,effort,client,cache,comparator,first,arm,consented,source_verified,accepted,first_pass,incident,input_inclusive,cached,output,retry_part_raw,setup_extra_raw,seconds".split(
+    ","
+)
+
+
+def assess_csv(text: str) -> dict[str, Any]:
+    reader = csv.DictReader(io.StringIO(text.removeprefix("\ufeff"), newline=""), strict=True)
+    if reader.fieldnames != COLUMNS:
+        raise ValueError("unexpected pilot columns")
+    return assess(reader)
+
+
+def parse(s: dict[str, str]) -> dict[str, Any]:
+    if set(s) != set(COLUMNS) or any(
+        not isinstance(v, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,72}", v) for v in s.values()
+    ):
+        raise ValueError("Malformed value or unexpected column")
+    if s["arm"] not in ("control", "candidate") or s["first"] not in (
+        "control",
+        "candidate",
+    ):
+        raise ValueError("invalid arm")
+    if s["cohort"] not in ("internal", "external", "fixture"):
+        raise ValueError("invalid cohort")
+    if s["cohort"] == "external" and s["consented"] != "1":
+        raise ValueError("external records require consent")
+    if any(s[k] not in ("0", "1") for k in COLUMNS[11:16]):
+        raise ValueError("binary fields require 0 or 1")
+    v: dict[str, Any] = dict(s)
+    for k in COLUMNS[11:21]:
+        if not s[k].isdigit():
+            raise ValueError("invalid count")
+        v[k] = int(s[k])
+    v["seconds"] = float(v["seconds"])
+    v["raw"] = v["input_inclusive"] + v["output"] + v["setup_extra_raw"]
+    v["fresh"] = v["input_inclusive"] - v["cached"]
+    if (
+        not math.isfinite(v["seconds"])
+        or v["seconds"] < 0
+        or v["fresh"] < 0
+        or v["raw"] <= 0
+        or v["retry_part_raw"] > v["raw"] - v["setup_extra_raw"]
+        or v["first_pass"] > v["accepted"]
+        or (v["first_pass"] and v["retry_part_raw"])
+    ):
+        raise ValueError("inconsistent counters")
+    return v
+
+
+def ratio(pairs):
+    raw = [sum(p[i]["raw"] for p in pairs) for i in (0, 1)]
+    ok = [sum(p[i]["accepted"] for p in pairs) for i in (0, 1)]
+    if not min(ok):
+        return None
+    return 100 * (1 - raw[1] * ok[0] / raw[0] / ok[1])
+
+
+def assess(records):
+    paired = collections.defaultdict(dict)
+    for raw in records:
+        row = parse(raw)
+        key = (row["team"], row["task"])
+        if row["arm"] in paired[key]:
+            raise ValueError("duplicate task arm")
+        paired[key][row["arm"]] = row
+    if not paired:
+        return {"status": "awaiting paired records", "pairs": 0, "validated": False}
+    pairs = []
+    groups = collections.defaultdict(list)
+    orders = collections.Counter()
+    for key, p in paired.items():
+        if set(p) != {"control", "candidate"}:
+            raise ValueError("incomplete task pair")
+        a, b = p["control"], p["candidate"]
+        if any(a[k] != b[k] for k in COLUMNS[:10]):
+            raise ValueError("conditions differ within pair")
+        pairs.append((a, b))
+        groups[a["team"]].append((a, b))
+        orders[a["first"]] += 1
+    for k in ["use_case", "cohort", "comparator", "model", "effort", "client"]:
+        if len({p[0][k] for p in pairs}) != 1:
+            raise ValueError("split separate comparisons into separate files")
+    delta = ratio(pairs)
+    why = []
+    lower = upper = None
+    if pairs[0][0]["cohort"] != "external":
+        why.append("no external cohort")
+    if len(groups) < 3:
+        why.append("fewer than three independent teams")
+    if len(pairs) < 30:
+        why.append("fewer than thirty paired tasks")
+    if min(orders["control"], orders["candidate"]) < len(pairs) * 0.35:
+        why.append("imbalanced run order")
+    if any(not x["source_verified"] for p in pairs for x in p):
+        why.append("unverified receipts")
+    if any(x["incident"] for p in pairs for x in p):
+        why.append("critical incident")
+    if any(b["accepted"] < a["accepted"] or b["first_pass"] < a["first_pass"] for a, b in pairs):
+        why.append("paired correctness regression")
+    if delta is None or delta < 10:
+        why.append("practical benefit below threshold or undefined")
+    if len(groups) >= 3 and len(pairs) >= 30:
+        rng = random.Random(12015)
+        teams = list(groups.values())
+        samples = []
+        for _ in range(3000):
+            resampled = [
+                pair for g in rng.choices(teams, k=len(teams)) for pair in rng.choices(g, k=len(g))
+            ]
+            v = ratio(resampled)
+            if v is None:
+                break
+            samples.append(v)
+        if len(samples) == 3000:
+            samples.sort()
+            lower = samples[74]
+            upper = samples[2925]
+    if lower is None or lower <= 0:
+        why.append("efficiency benefit uncertain")
+    # One-sided 95% exact bound on losing a control success, if no losses.
+    denom = sum(a["accepted"] for a, b in pairs)
+    lost = sum(a["accepted"] and not b["accepted"] for a, b in pairs)
+    risk = 1 - 0.05 ** (1 / denom) if denom and not lost else 1.0
+    if risk > 0.05:
+        why.append("cannot rule out a correctness loss over five percentage points")
+
+    def total(i):
+        t = {
+            k: sum(p[i][k] for p in pairs)
+            for k in (
+                "accepted",
+                "first_pass",
+                "incident",
+                "raw",
+                "fresh",
+                "cached",
+                "output",
+                "retry_part_raw",
+                "setup_extra_raw",
+                "seconds",
+            )
+        }
+        t["raw_per_accepted"] = t["raw"] / t["accepted"] if t["accepted"] else None
+        return t
+
+    return dict(
+        pairs=len(pairs),
+        teams=len(groups),
+        orders=dict(orders),
+        control=total(0),
+        candidate=total(1),
+        saving_per_accepted_pct=delta,
+        paired_cluster_interval_pct=[lower, upper],
+        loss_risk_upper_if_independent=risk,
+        screen_pass=not why,
+        holds=why,
+        validated=False,
+        status="independent review required" if not why else "held",
+    )

@@ -1,6 +1,39 @@
 # Verified context for local tasks
 
-Use `tokenpak context` when you have a source file and a specific question, or when you want to compare session plans before making a change. This experimental command is available by name through `tokenpak context --help` outside the default beta menu. It never switches sessions, forwards data to a provider, enables a recipe, or modifies the input files. It takes UTF-8 regular files up to 2,000,000 bytes each.
+Use `tokenpak context` when you have a source file and a specific question, or when you want to compare session plans before making a change. This experimental command is available by name through `tokenpak context --help` outside the default beta menu. It never switches sessions, sends prompts to a provider or enables a recipe. Inputs are UTF-8 regular files up to 2,000,000 bytes each, except explicitly supplied native logs, which are read by event. Local snapshot storage is opt-in.
+
+## Estimate work remaining from a session
+
+Supply local Codex JSONL logs explicitly. Keep generated files private. Run these commands from a shell that writes UTF-8 output.
+
+```sh
+tokenpak context history --role build --log earlier-a.jsonl earlier-b.jsonl > history.json
+tokenpak context progress --role build --log active.jsonl --history history.json
+tokenpak context progress --role build --log active.jsonl --history history.json --plan checks.json
+tokenpak context advise assumptions.json --role build --log active.jsonl --history history.json --plan checks.json
+```
+
+The first command accepts multiple logs for one role. It exports completed tasks with hashed session identifiers, timestamps, counters, request length and activity features. It excludes aborted tasks. It stores no prompt or output text. The reader expects one non-forked session per file, task boundaries, model and effort, an initial user message and monotone usage counters. It checks the latest active task only. A completed or aborted task has no active projection.
+
+Run `progress` once to read the local session ID, start in Unix milliseconds and request digest. Check these against the original work item. To track specific deliverables, save those three values in a local plan and define exact, distinct result lines from the acceptance tools. Example `checks.json` follows.
+
+```json
+{
+  "session":"s1","start":1767225600000,"request_sha256":"<digest from the applicable request>",
+  "milestones":[
+    {"id":"build","weight":3,"pass_line":"BUILD OK","reopen_line":"BUILD FAILED"},
+    {"id":"test","weight":1,"pass_line":"TESTS OK","reopen_line":"TESTS FAILED"}
+  ]
+}
+```
+
+Only output matched to a tool call in the current task can change milestone status. A later reopening line removes the earlier credit. Use distinctive results from controlled tools. An echoed string in arbitrary tool output can match, so this is an observation, never authorization or proof of acceptance. A changed request invalidates a pinned plan. Without markers the command makes no claim about percentage complete.
+
+Weights represent expected effort. At three of four points, the linear scenario projects one third of the tokens and calls already used as remaining. This assumption is separate from the historical forecast. A milestone can be much more expensive than planned.
+
+The history-based estimate requires 20 earlier completed tasks and at least 12 still active at this call number. It excludes the same session, other models and efforts, overlapping tasks and future results. It compares up to 15 similar tasks using the request size, tool activity, errors, usage, role and phase observed at that call. The percentiles are empirical scenarios. No estimate is issued on sparse history. Corrections reflected in the counters are included.
+
+For session advice, use the assumptions below **without** `turns`. Omitting `resume_hit` and `later_hit` uses the measured cache-read share as an initial scenario. The command checks short through long empirical horizons plus the plan scenario when available. It holds on pending tools, a repair signal, changed scope, satisfied checks, absent evidence or unfavorable scenarios. Pass the same evidence flags as in `verify` to evaluate an actual handoff. The trusted manifest must also pin the active task's `request_sha256` and `start`. No switch occurs.
 
 ## Select only what the task permits
 
@@ -59,6 +92,19 @@ tokenpak context recover builds.csv --sha256 "$EXPECTED_SHA256" --body-only
 
 On invalid input, a failed check, or an unsupported selection, the command exits 2 with a blocked result. With `--body-only`, failures write to stderr and stdout stays empty.
 
+### Keep cached input and recover selected values
+
+With `--cl100k`, pass `--cache cache.json` in auto mode. For example, use `{"cached_tokens":120,"read_weight":0.1,"overhead_tokens":40}` for a source with 120 existing cached tokens and 40 extra tokens of retrieval overhead. Use counts for this source only. If a cold rewrite plus overhead costs at least as much as retaining the prefix, the viewer keeps the original. This local calculation does not inspect provider cache state.
+
+Use a separate SQLite store in a private directory only when retaining the **entire original** is appropriate, including any fields omitted by a selector. A scope file contains `{"workspace":"repo","revision":"r42","session":"s1","recipient":"desk-b"}`.
+
+```sh
+tokenpak context view builds.csv --store local.sqlite --scope scope.json --ttl 3600
+tokenpak context recall --store local.sqlite --scope scope.json --ref "$REFERENCE" --contract query.json
+```
+
+Use the returned `ctx://` reference. Other selectors are `--lines 5:8`, `--match "literal"` and `--pointer /3/version` for nested JSON. Line matching returns complete matching lines. Use a pointer for a single large JSON line. Exactly one selector is required. Oversized results are rejected, with a default limit of 16,384 UTF-8 bytes and maximum of 65,536. The maximum lifetime is 24 hours. Expiry prevents resolution but does not erase data from disk. The local store is plaintext. Scope labels do not authenticate the operator. Protect the database and its sidecars with local file permissions. Never use an input file as the database.
+
 ## Verify a local TIP handoff
 
 Use the existing reroute handoff Pak and an independently trusted work-item manifest. The receiving application supplies the current workspace, revision and source session. A local record store must bind the approved work item to the exact Pak file bytes. Hashing an untrusted download yourself cannot establish its origin.
@@ -88,6 +134,18 @@ Optional recovery records are supplied separately.
 The local profile accepts proposed, local-only, session-lifetime reroute handoffs with matching source hash and source session. The builder uses the source session as `scope.project`. The trusted manifest provides the independent workspace and revision binding. No content paths are followed. Required facts are standalone labelled lines of at most 500 characters, optionally prefixed by a bullet. An ID uses 1–80 ASCII letters, digits, underscores or hyphens. Missing facts can be recovered only from matching records. Repeated or conflicting labelled facts block the handoff. Only checked facts are returned.
 
 Only the generated established-state section can supply a fact directly. Requests and topic pivots cannot establish decisions. Conflicting labelled facts in requests still block verification. Verification is limited to the manifest's required IDs. It cannot identify contradictions in arbitrary prose, authenticate an issuer, or detect an incomplete manifest. Scope must be established independently at the receiving workstation.
+
+### Verify the issuer and recover a missing fact
+
+The optional local profile `tokenpak.local.handoff.v1` adds `profile`, `issuer`, `recipient` and a timezone-aware `issued` timestamp to the trusted manifest. The issuer signs its exact UTF-8 bytes with Ed25519 and supplies a detached base64 signature. Keep signing keys outside TokenPak. On the receiver, provision a separate registry such as `{"issuers":{"builder":"<base64 raw public key>"},"revoked":[]}`. Remove a retired key from the registry or add a revoked Pak file digest to the list. Keep this policy independent of the received files.
+
+```sh
+tokenpak context verify --pak handoff.json --manifest trusted.json \
+  --workspace repo --revision r42 --session s1 --recipient desk-b \
+  --trust local-issuers.json --signature manifest.sig --fact-store local.sqlite
+```
+
+Always supply the trust, signature and recipient flags at a boundary requiring authentication. The unsigned mode assumes the operator independently pinned the manifest. To enable local recovery, the signed manifest may include `"references":{"DEC-5":"ctx://<digest>"}`. The receiver resolves just missing IDs from the explicitly named store, checks exact labels and compares each line with its independently declared digest. The store must already contain the snapshot with the same scope and recipient. This command does not transfer files or change the Pak's local-only privacy policy.
 
 ## Compare a warm resume with a handoff
 
@@ -127,3 +185,14 @@ The experiment requires at least 20 prior tasks and 12 continuing peers at the s
 Compare the point estimates with `historical_median`, which adds the median remaining tokens across all eligible continuing tasks to the current spend. The `reserve_to_median` ratio shows how much higher or lower the upper allowance is than that baseline. A large reserve can cover most outcomes even when point predictions are poor. Track the fraction within a tolerance such as 25% of actual usage, and measure errors on the remainder separately.
 
 For a rollout decision, compare paired, independently graded accepted tasks. Include corrections, failed attempts, recovery, cache behavior, latency and operator time. Evaluate on later dates and separate customers before relying on a savings estimate.
+
+## Screen a paired customer pilot
+
+```sh
+tokenpak context pilot --header > pairs.csv
+tokenpak context pilot --csv pairs.csv
+```
+
+Use a blank destination for the header. Record two rows per pseudonymous team and task. Match cohort (`fixture`, `internal` or `external`), use case, model, effort, client, cache condition, comparator and randomized first arm. The two arm values are `control` and `candidate`. Use 0 or 1 for consent, source verification, acceptance, first pass and incident. External rows require consent. Avoid customer names, paths and content.
+
+Count all input including reads, recovery and retries once in `input_inclusive`. Record the cached subset separately. Include all output. The retry field is a subset for diagnosis. Only setup tokens outside the receipts belong in `setup_extra_raw`. Charge failed tasks to the numerator and divide by accepted tasks. Use separate files for distinct comparisons. The exploratory screen checks paired correctness, order balance, at least three teams and 30 paired tasks, at least 10% raw savings and a positive lower resampling bound. With zero losses it takes at least 59 independent control successes to bound the loss risk below 5% at one-sided 95% confidence. Clustered tasks can require more. Even a passing screen requires independent review and cannot activate a route.
