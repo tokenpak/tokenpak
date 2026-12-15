@@ -1,64 +1,19 @@
-# Cache Management Example
+# Cache repeated compression work
 
-**Problem:** Compressing or processing the same content repeatedly wastes compute and time.
-
-**Solution:** TokenPak's `CacheManager` stores results with configurable TTLs. Repeated requests return instantly from cache.
-
-## What This Shows
-
-- Basic cache get/set/hit patterns
-- Content-addressed caching (hash-based keys for deduplication)
-- TTL expiry behavior
-
-## Expected Results
-
-| Scenario | Latency |
-|---|---|
-| First compression (cache miss) | 5–20ms |
-| Repeated compression (cache hit) | <0.1ms |
-
-## Setup
-
-```bash
-pip install tokenpak
-```
-
-## Run
-
-```bash
-python main.py
-```
-
-## Sample Output
-
-```
-=== Compression Cache Demo ===
-
-Doc 1: ❌ Cache MISS — compressed 900→350 chars in 8.3ms, cached for 5min
-Doc 2: ❌ Cache MISS — compressed 675→280 chars in 5.1ms, cached for 5min
-Doc 3: ✅ Cache HIT  — 350 chars (saved recompression!)
-
-Summary: 1 hits, 2 misses — 33% hit rate
-```
-
-## Key API
+Run `python examples/cache_management/main.py` with TokenPak installed.
+The third document repeats the first, so it reuses the local result.
 
 ```python
 from tokenpak import CacheManager
 
-cache = CacheManager(default_ttl=300)  # 5-min default TTL
-
-# Store a result
-cache.set("my_key", "result_value", ttl=60)
-
-# Retrieve (returns (hit: bool, value))
-hit, value = cache.get("my_key")
-if hit:
-    return value  # instant!
-else:
-    # compute and cache...
+cache = CacheManager()
+missing = object()
+cache.set("example", "already computed", ttl=60)
+value = cache.get("example", default=missing)
+if value is not missing:
+    print(value)
 ```
 
-## Time to Complete
-
-~5 minutes
+A sentinel distinguishes a miss from a cached empty string or `None`. Use
+the prompt content, budget, engine and other settings that affect the result
+to build the key. Each manager keeps its own in-process cache.

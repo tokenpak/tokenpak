@@ -1,60 +1,30 @@
-"""Cache usage example with hit/miss reporting.
+"""Reuse local compression work when both the text and budget match."""
 
-Run:
-    python examples/cache_usage.py
-"""
+from hashlib import sha256
 
-from __future__ import annotations
-
-from dataclasses import dataclass, field
-
-
-@dataclass
-class TokenPakClient:
-    cache: dict[str, str] = field(default_factory=dict)
-    hits: int = 0
-    misses: int = 0
-
-    def compress(self, prompt: str) -> str:
-        if prompt in self.cache:
-            self.hits += 1
-            return self.cache[prompt]
-
-        self.misses += 1
-        result = " ".join(prompt.split()[:20])
-        self.cache[prompt] = result
-        return result
-
-    def cache_stats(self) -> dict[str, float]:
-        total = self.hits + self.misses
-        hit_rate = (self.hits / total) * 100 if total else 0.0
-        return {
-            "hits": float(self.hits),
-            "misses": float(self.misses),
-            "hit_rate": hit_rate,
-        }
+from tokenpak import CacheManager, HeuristicEngine
+from tokenpak.compression.engines.base import CompactionHints
 
 
 def main() -> None:
-    client = TokenPakClient()
-
-    prompts = [
-        "summarize release notes for tokenpak",
-        "generate migration checklist for proxy v4",
-        "summarize release notes for tokenpak",
-        "summarize release notes for tokenpak",
-        "generate migration checklist for proxy v4",
-    ]
-
-    for i, prompt in enumerate(prompts, start=1):
-        output = client.compress(prompt)
-        print(f"{i:02d}. {prompt} -> {output}")
-
-    stats = client.cache_stats()
-    print("\nCache stats")
-    print(f"Hits: {int(stats['hits'])}")
-    print(f"Misses: {int(stats['misses'])}")
-    print(f"Hit rate: {stats['hit_rate']:.1f}%")
+    cache = CacheManager()
+    engine = HeuristicEngine()
+    text = "Keep the latest revision. Inspect the test log before editing. " * 20
+    budgets = [100, 100, 50, 100]
+    hits = 0
+    for budget in budgets:
+        key = f"heuristic:v1:{budget}:{sha256(text.encode()).hexdigest()}"
+        # None denotes a miss here. An empty compressed string is a valid hit.
+        result = cache.get(key)
+        if result is None:
+            status = "miss"
+            result = engine.compact(text, CompactionHints(target_tokens=budget))
+            cache.set(key, result, ttl=300)
+        else:
+            status = "hit"
+            hits += 1
+        print(f"{budget:3d} token target  {status:4}  {len(result)} output characters")
+    print(f"Hits {hits}  Misses {len(budgets) - hits}  Hit rate {hits / len(budgets):.0%}")
 
 
 if __name__ == "__main__":

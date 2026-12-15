@@ -159,17 +159,21 @@ See [CLI Reference](cli-reference.md) for complete documentation.
 ### Python SDK
 
 ```python
-from tokenpak import (
- TelemetryCollector, # Usage tracking
- CacheManager, # Token cache
- CompressionEngine, # Compression base class
- HeuristicEngine, # Rule-based compression
- Budgeter, # Token budget allocation
- BlockRegistry, # Content-addressed storage
+from tokenpak import pack_prompt
+
+prompt = pack_prompt(
+    system="Keep the existing public API.",
+    docs="Failing test: assert subtotal([]) == 0",
+    history="Older design notes. " * 80,
+    budget=128,
+    strict=True,
 )
+print(prompt)
 ```
 
-See [Python SDK Reference](API_REFERENCE.md) for full class documentation.
+The [SDK workflows](guides/sdk-workflows.md) show how to protect the failing
+test too, inspect the compiler's decisions and preview provider requests.
+See the [Python SDK reference](API_REFERENCE.md) for function signatures.
 
 ---
 
@@ -178,7 +182,7 @@ See [Python SDK Reference](API_REFERENCE.md) for full class documentation.
 | Document | What It Covers |
 |----------|----------------|
 | [CONTRIBUTING.md](https://github.com/tokenpak/tokenpak/blob/main/CONTRIBUTING.md) | Development setup, testing, PR process |
-| [Recipe SDK](guides/recipes.md) | Building custom compression recipes |
+| [Recipe SDK](guides/recipe-sdk.md) | Building custom compression recipes |
 
 Quick dev setup:
 

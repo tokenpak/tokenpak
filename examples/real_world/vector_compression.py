@@ -10,15 +10,7 @@ Expected savings: varies by input; measure in your own workflow.
 Setup: pip install tokenpak
 """
 
-import sys
-import os
-import time
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
-
 from tokenpak import HeuristicEngine
-from tokenpak.engines.base import CompactionHints
-
 
 engine = HeuristicEngine()
 
@@ -69,7 +61,7 @@ RETRIEVED_CHUNKS = [
 def compress_rag_context(chunks: list[dict], token_budget: int = 500) -> dict:
     """
     Compress retrieved chunks to fit within a token budget.
-    
+
     Strategy:
     1. Sort by relevance score (highest first)
     2. Compress each chunk
@@ -92,21 +84,29 @@ def compress_rag_context(chunks: list[dict], token_budget: int = 500) -> dict:
         total_compressed_tokens += compressed_tokens
 
         if tokens_used + compressed_tokens <= token_budget:
-            compressed_chunks.append({
-                "id": chunk["id"],
-                "score": chunk["score"],
-                "text": compressed_text,
-                "tokens": compressed_tokens,
-            })
+            compressed_chunks.append(
+                {
+                    "id": chunk["id"],
+                    "score": chunk["score"],
+                    "text": compressed_text,
+                    "tokens": compressed_tokens,
+                }
+            )
             tokens_used += compressed_tokens
             status = "✅ included"
         else:
             status = "⚠️  skipped (budget)"
 
-        print(f"  [{chunk['id']}] score={chunk['score']:.2f} | {original_tokens}→{compressed_tokens} tokens | {status}")
+        print(
+            f"  [{chunk['id']}] score={chunk['score']:.2f} | {original_tokens}→{compressed_tokens} tokens | {status}"
+        )
 
-    savings_pct = (1 - total_compressed_tokens / total_original_tokens) * 100
-    print(f"\n  Total: {total_original_tokens}→{total_compressed_tokens} tokens ({savings_pct:.0f}% saved)")
+    savings_pct = (
+        (1 - total_compressed_tokens / total_original_tokens) * 100 if total_original_tokens else 0
+    )
+    print(
+        f"\n  Total: {total_original_tokens}→{total_compressed_tokens} tokens ({savings_pct:.0f}% saved)"
+    )
     print(f"  Context used: {tokens_used}/{token_budget} tokens")
     print(f"  Chunks included: {len(compressed_chunks)}/{len(chunks)}\n")
 
@@ -129,7 +129,7 @@ def build_rag_prompt(query: str, context_result: dict) -> str:
 
     prompt = f"""Answer the following question using only the provided context.
 
-Context ({context_result['tokens_used']} tokens):
+Context ({context_result["tokens_used"]} tokens):
 {context_blocks}
 
 Question: {query}
@@ -151,8 +151,10 @@ def main():
     prompt_tokens = len(prompt) // 4
 
     print(f"  Final prompt: ~{prompt_tokens} tokens")
-    print(f"  Without compression would have been: ~{(result['original_tokens'] + len(query)//4 + 50)} tokens")
-    print(f"\n--- Prompt Preview (first 500 chars) ---")
+    print(
+        f"  Without compression would have been: ~{(result['original_tokens'] + len(query) // 4 + 50)} tokens"
+    )
+    print("\n--- Prompt Preview (first 500 chars) ---")
     print(prompt[:500] + "...")
 
 

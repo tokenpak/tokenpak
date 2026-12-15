@@ -10,15 +10,7 @@ Expected savings: varies by input; measure in your own workflow.
 Setup: pip install tokenpak
 """
 
-import sys
-import os
-import json
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
-
 from tokenpak import HeuristicEngine
-from tokenpak.engines.base import CompactionHints
-
 
 engine = HeuristicEngine()
 
@@ -73,11 +65,11 @@ DB_RESULTS = [
 def compress_db_results(results: list[dict], text_fields: list[str] = None) -> dict:
     """
     Compress text fields in database results for LLM analysis.
-    
+
     Args:
         results: List of row dicts from database query
         text_fields: Which fields to compress (auto-detects long strings if None)
-    
+
     Returns:
         Compressed results with savings statistics
     """
@@ -106,7 +98,9 @@ def compress_db_results(results: list[dict], text_fields: list[str] = None) -> d
 
     original_tokens = total_original_chars // 4
     compressed_tokens = total_compressed_chars // 4
-    savings_pct = (1 - total_compressed_chars / total_original_chars) * 100 if total_original_chars > 0 else 0
+    savings_pct = (
+        (1 - total_compressed_chars / total_original_chars) * 100 if total_original_chars > 0 else 0
+    )
 
     return {
         "rows": compressed_results,
@@ -136,7 +130,9 @@ def main():
     print("📥 Compressing query results (notes field)...")
     result = compress_db_results(DB_RESULTS, text_fields=["notes"])
 
-    print(f"  Original:   ~{result['original_tokens']} tokens ({sum(len(str(r)) for r in DB_RESULTS)} chars total)")
+    print(
+        f"  Original:   ~{result['original_tokens']} tokens ({sum(len(str(r)) for r in DB_RESULTS)} chars total)"
+    )
     print(f"  Compressed: ~{result['compressed_tokens']} tokens")
     print(f"  Savings:    {result['savings_pct']:.0f}%\n")
 
@@ -145,12 +141,14 @@ def main():
         orig_len = len(original["notes"].strip())
         comp_len = len(compressed["notes"])
         savings = (1 - comp_len / orig_len) * 100
-        print(f"  [{original['customer_name']}] notes: {orig_len}→{comp_len} chars ({savings:.0f}% saved)")
+        print(
+            f"  [{original['customer_name']}] notes: {orig_len}→{comp_len} chars ({savings:.0f}% saved)"
+        )
 
     print("\n📝 LLM-ready formatted output:\n")
     formatted = format_for_llm(
         result["rows"],
-        "SELECT id, customer_name, status, notes, revenue_usd FROM customers WHERE created_at > '2019-01-01'"
+        "SELECT id, customer_name, status, notes, revenue_usd FROM customers WHERE created_at > '2019-01-01'",
     )
     print(formatted[:600] + "...\n")
     print(f"  Total prompt snippet: ~{len(formatted) // 4} tokens")

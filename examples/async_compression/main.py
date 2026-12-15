@@ -12,15 +12,10 @@ Setup: pip install tokenpak
 
 import asyncio
 import time
-import sys
-import os
 from concurrent.futures import ThreadPoolExecutor
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
-
 from tokenpak import HeuristicEngine
-from tokenpak.engines.base import CompactionHints
-
+from tokenpak.compression.engines.base import CompactionHints
 
 # Global executor — reuse across requests for efficiency
 _executor = ThreadPoolExecutor(max_workers=4)
@@ -34,16 +29,14 @@ async def compress_async(text: str, hints: CompactionHints = None) -> str:
     """
     loop = asyncio.get_running_loop()
     if hints:
-        result = await loop.run_in_executor(
-            _executor, lambda: _engine.compact(text, hints=hints)
-        )
+        result = await loop.run_in_executor(_executor, lambda: _engine.compact(text, hints=hints))
     else:
         result = await loop.run_in_executor(_executor, lambda: _engine.compact(text))
     return result
 
 
 async def process_batch(texts: list[str]) -> list[dict]:
-    """Compress multiple texts concurrently — true parallelism."""
+    """Compress multiple texts concurrently on a thread pool."""
     print("=== Batch Async Compression ===\n")
 
     tasks = [compress_async(t) for t in texts]
@@ -98,7 +91,9 @@ async def pipeline_example():
     total_original = sum(r["original_tokens"] for r in results)
     total_compressed = sum(r["compressed_tokens"] for r in results)
     print(f"  Processed {len(results)} items concurrently")
-    print(f"  Total tokens: {total_original} → {total_compressed} ({1 - total_compressed/total_original:.0%} saved)\n")
+    print(
+        f"  Total tokens: {total_original} → {total_compressed} ({1 - total_compressed / total_original:.0%} saved)\n"
+    )
 
 
 async def streaming_async():
@@ -125,7 +120,9 @@ async def streaming_async():
     full_text = " ".join(buffer)
     compressed = await compress_async(full_text)
     print(f"  Streamed {len(buffer)} chunks → compressed as one document")
-    print(f"  {len(full_text) // 4} → {len(compressed) // 4} tokens ({1 - len(compressed)/len(full_text):.0%} saved)\n")
+    print(
+        f"  {len(full_text) // 4} → {len(compressed) // 4} tokens ({1 - len(compressed) / len(full_text):.0%} saved)\n"
+    )
 
 
 async def main():
@@ -134,12 +131,10 @@ async def main():
         operation that requires significant hardware resources. The process involves
         iteratively adjusting model parameters based on gradient descent optimization
         to minimize a loss function defined over the training dataset.""",
-
         """In conclusion, the aforementioned findings suggest that, in the overwhelming
         majority of cases studied, the implementation of the proposed solution leads to
         measurable improvements in system throughput, as evidenced by the benchmark results
         presented in the preceding sections of this comprehensive technical report.""",
-
         """Please note that it is very important to ensure that all configuration
         settings are properly set before running the application. Failure to do so
         may result in unexpected behavior. It is strongly recommended that users

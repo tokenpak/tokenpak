@@ -1,51 +1,14 @@
-# Flask Integration Example
+# Flask request compression
 
-**Problem:** Flask LLM apps send verbose prompts to expensive APIs.
+From this directory run `python -m pip install -r requirements.txt` and
+`python app.py`. The local server listens on port 5000.
 
-**Solution:** Two patterns: a per-route `@compress_input` decorator and a global `before_request` hook.
+| POST path | JSON field | Processing |
+| --- | --- | --- |
+| `/v1/complete` | `prompt` | A route decorator |
+| `/v1/chat` | `message` | A request hook for the chat route |
+| `/demo/compress` | `text` | A decorator with no minimum size |
 
-## What This Shows
-
-- `@compress_input(field="prompt")` decorator for targeted compression
-- `before_request` hook for app-wide automatic compression
-- `after_request` hook adding `X-TokenPak-*` headers
-- Zero changes to existing route logic
-
-## Setup
-
-```bash
-pip install -r requirements.txt
-python app.py
-```
-
-## Patterns
-
-### Option 1: Per-Route Decorator
-
-```python
-@app.route("/complete", methods=["POST"])
-@compress_input(field="prompt", min_tokens=30)
-def complete():
-    data = request.get_json()
-    # data["prompt"] is already compressed
-    savings = getattr(g, "tokenpak_savings_pct", 0)
-```
-
-### Option 2: Global Hook (zero decorator needed)
-
-```python
-@app.before_request
-def auto_compress():
-    data = request.get_json(silent=True)
-    for field in {"prompt", "content", "text"}:
-        if field in data:
-            data[field] = engine.compact(data[field])
-```
-
-## Test
-
-```bash
-curl -X POST http://localhost:5000/demo/compress \
-  -H "Content-Type: application/json" \
-  -d '{"text": "In conclusion, the aforementioned evidence suggests, in the overwhelming majority of studied cases, that the proposed solution leads to improvements..."}'
-```
+The route reads the excerpt from `flask.g.text`. The original JSON stays
+available. Use one hook per field to avoid applying compression twice.
+The `X-TokenPak-*` response headers contain four-character token estimates.

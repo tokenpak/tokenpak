@@ -14,20 +14,16 @@ Setup (FastAPI option verified with Python 3.11.14 on Windows 11 build 26300):
     python -m pip install tokenpak fastapi "opentelemetry-api<1.46"  # FastAPI option
 """
 
-import sys
-import os
 import hashlib
 from typing import Optional
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
-
-from tokenpak import HeuristicEngine, CacheManager
-from tokenpak.engines.base import CompactionHints
-
+from tokenpak import CacheManager, HeuristicEngine
+from tokenpak.compression.engines.base import CompactionHints
 
 # ---------------------------------------------------------------------------
 # Reusable Compression Service (works with any web framework)
 # ---------------------------------------------------------------------------
+
 
 class LLMCompressionService:
     """
@@ -35,7 +31,7 @@ class LLMCompressionService:
 
     Usage:
         service = LLMCompressionService(target_tokens=800)
-        prompt = service.prepare_prompt(user_input, system_context)
+        prompt = service.prepare_messages(messages, system_context)
         response = openai.chat.completions.create(messages=prompt)
     """
 
@@ -46,7 +42,8 @@ class LLMCompressionService:
         keep_recent_turns: int = 3,
     ):
         self.engine = HeuristicEngine()
-        self.cache = CacheManager(default_ttl=cache_ttl)
+        self.cache = CacheManager()
+        self.cache_ttl = cache_ttl
         self.target_tokens = target_tokens
         self.keep_recent_turns = keep_recent_turns
         self._total_saved = 0
@@ -58,11 +55,11 @@ class LLMCompressionService:
         Returns:
             (compressed_text, was_cache_hit)
         """
-        cache_key = hashlib.sha256(text.encode()).hexdigest()[:20]
+        cache_key = f"{self.target_tokens}:{hashlib.sha256(text.encode()).hexdigest()}"
 
         if cache:
-            hit, cached = self.cache.get(cache_key)
-            if hit:
+            cached = self.cache.get(cache_key)
+            if cached is not None:
                 return cached, True
 
         hints = CompactionHints(
@@ -76,7 +73,7 @@ class LLMCompressionService:
         self._total_saved += saved
 
         if cache:
-            self.cache.set(cache_key, compressed, ttl=300)
+            self.cache.set(cache_key, compressed, ttl=self.cache_ttl)
 
         return compressed, False
 
@@ -98,13 +95,15 @@ class LLMCompressionService:
             result.append({"role": "system", "content": system_prompt})
 
         # Split recent vs older messages
-        keep_count = self.keep_recent_turns * 2
-        recent = messages[-keep_count:] if len(messages) > keep_count else messages
-        older = messages[:-keep_count] if len(messages) > keep_count else []
+        split = max(0, len(messages) - 2 * self.keep_recent_turns)
+        older, recent = messages[:split], messages[split:]
 
         # Compress older messages
         for msg in older:
             content = msg.get("content", "")
+            if msg.get("role") not in ("user", "assistant") or not isinstance(content, str):
+                result.append(msg)
+                continue
             compressed, _ = self.compress(content)
             result.append({**msg, "content": compressed})
 
@@ -120,6 +119,7 @@ class LLMCompressionService:
 # ---------------------------------------------------------------------------
 # Django Middleware (pseudo-code — shows the integration pattern)
 # ---------------------------------------------------------------------------
+
 
 class TokenPakMiddleware:
     """
@@ -138,11 +138,9 @@ class TokenPakMiddleware:
 
     def __call__(self, request):
         # Compress any LLM-bound request body
-        if (
-            request.path.startswith("/api/chat")
-            and request.method == "POST"
-        ):
+        if request.path.startswith("/api/chat") and request.method == "POST":
             import json
+
             try:
                 body = json.loads(request.body)
                 if "messages" in body:
@@ -158,6 +156,7 @@ class TokenPakMiddleware:
 # ---------------------------------------------------------------------------
 # FastAPI Dependency (clean integration with FastAPI's dependency injection)
 # ---------------------------------------------------------------------------
+
 
 def get_compression_service() -> LLMCompressionService:
     """
@@ -175,6 +174,7 @@ def get_compression_service() -> LLMCompressionService:
 # ---------------------------------------------------------------------------
 # Demo
 # ---------------------------------------------------------------------------
+
 
 def run_demo():
     """Show the compression service in action."""

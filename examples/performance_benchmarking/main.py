@@ -9,16 +9,10 @@ Solution: Benchmark suite that measures speed, savings, and projected cost reduc
 Setup: pip install tokenpak
 """
 
-import sys
-import os
-import time
 import statistics
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
+import time
 
 from tokenpak import HeuristicEngine
-from tokenpak.engines.base import CompactionHints
-
 
 # ---------------------------------------------------------------------------
 # Sample datasets
@@ -34,7 +28,6 @@ SAMPLES = {
     that demands careful optimization. It is therefore essential that engineering
     teams develop robust strategies for managing token consumption efficiently.
     """,
-
     "technical_docs": """
     ## Configuration
 
@@ -49,7 +42,6 @@ SAMPLES = {
     configured before starting the application. Failure to configure properly
     may result in unexpected behavior or errors during runtime execution.
     """,
-
     "chat_history": """
     User: Hi, I was wondering if you could help me understand how to use the API?
     Assistant: Of course! I'd be happy to help you understand the API. What would you like to know?
@@ -60,7 +52,6 @@ SAMPLES = {
     User: That makes sense. One more thing — what's the best way to handle errors?
     Assistant: Use exponential backoff for 429 and 5xx errors. Wrap calls in try/except blocks.
     """,
-
     "code_comments": """
     def process_data(input_data, config=None):
         # This function is responsible for processing the input data
@@ -68,31 +59,31 @@ SAMPLES = {
         # applies various transformations to it based on the configuration
         # settings that are provided. If no configuration is provided,
         # it will use the default configuration settings.
-        
+
         # First, we need to validate the input data to make sure it
         # is in the correct format and meets all requirements
         if not input_data:
             # If the input data is empty or None, we should return None
             # because there is nothing to process
             return None
-        
+
         # Apply the main processing logic here
         result = transform(input_data)
         return result
     """,
 }
 
-# Cost per 1M tokens (approximate)
+# Hypothetical input prices to illustrate the calculation.
 MODEL_COSTS = {
-    "gpt-4o": {"input": 2.50, "output": 10.00},
-    "claude-sonnet-4-6": {"input": 3.00, "output": 15.00},
-    "gpt-4o-mini": {"input": 0.15, "output": 0.60},
+    "USD 1 per million": {"input": 1.0},
+    "USD 5 per million": {"input": 5.0},
 }
 
 
 # ---------------------------------------------------------------------------
 # Benchmarking functions
 # ---------------------------------------------------------------------------
+
 
 def benchmark_compression_speed(engine: HeuristicEngine, text: str, iterations: int = 100) -> dict:
     """Measure compression latency over many iterations."""
@@ -137,7 +128,7 @@ def measure_token_savings(engine: HeuristicEngine, text: str) -> dict:
 def project_cost_savings(savings_pct: float, monthly_tokens: int) -> dict:
     """
     Project monthly cost savings across models.
-    
+
     Args:
         savings_pct: Token reduction percentage (e.g., 45.0 for 45%)
         monthly_tokens: Current monthly input token volume
@@ -161,6 +152,7 @@ def project_cost_savings(savings_pct: float, monthly_tokens: int) -> dict:
 # Main benchmark suite
 # ---------------------------------------------------------------------------
 
+
 def run_benchmarks():
     engine = HeuristicEngine()
 
@@ -170,7 +162,9 @@ def run_benchmarks():
 
     # --- 1. Token savings by content type ---
     print("\n📊 Token Savings by Content Type\n")
-    print(f"{'Type':<20} {'Original':>10} {'Compressed':>12} {'Savings%':>10} {'Chars In':>10} {'Chars Out':>10}")
+    print(
+        f"{'Type':<20} {'Original':>10} {'Compressed':>12} {'Savings%':>10} {'Chars In':>10} {'Chars Out':>10}"
+    )
     print("-" * 75)
 
     all_savings = []
@@ -196,11 +190,13 @@ def run_benchmarks():
     print(f"  Throughput:     {speed['throughput_rps']:.0f} req/s")
 
     # --- 3. Cost projection ---
-    print("\n💰 Cost Projection (100M input tokens/month)\n")
+    print("\n💰 Illustrative input costs only (100M tokens per month, no cache)\n")
     monthly_tokens = 100_000_000
     projections = project_cost_savings(avg_savings, monthly_tokens)
 
-    print(f"  {'Model':<22} {'Current/mo':>12} {'After/mo':>10} {'Saves/mo':>10} {'Saves/yr':>10}")
+    print(
+        f"  {'Assumed input rate':<22} {'Current/mo':>12} {'After/mo':>10} {'Saves/mo':>10} {'Saves/yr':>10}"
+    )
     print("  " + "-" * 65)
     for model, p in projections.items():
         print(
@@ -211,7 +207,9 @@ def run_benchmarks():
     # --- 4. Scaling test ---
     print("\n📈 Scaling Test (increasing input size)\n")
     base_text = SAMPLES["prose"].strip()
-    print(f"  {'Multiplier':<12} {'Tokens In':>10} {'Tokens Out':>11} {'Savings%':>10} {'Time (ms)':>10}")
+    print(
+        f"  {'Multiplier':<12} {'Tokens In':>10} {'Tokens Out':>11} {'Savings%':>10} {'Time (ms)':>10}"
+    )
     print("  " + "-" * 57)
 
     for multiplier in [1, 2, 5, 10, 20]:
@@ -223,7 +221,9 @@ def run_benchmarks():
         orig_t = len(text) // 4
         comp_t = len(compressed) // 4
         pct = (1 - comp_t / orig_t) * 100 if orig_t > 0 else 0
-        print(f"  {multiplier:>3}x {len(text):>8} chars  {orig_t:>8} {comp_t:>10} {pct:>9.1f}% {elapsed:>10.1f}")
+        print(
+            f"  {multiplier:>3}x {len(text):>8} chars  {orig_t:>8} {comp_t:>10} {pct:>9.1f}% {elapsed:>10.1f}"
+        )
 
     print(f"\n✅ Benchmark complete — avg savings: {avg_savings:.1f}%")
 

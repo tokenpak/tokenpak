@@ -19,6 +19,7 @@ Welcome to the TokenPak docs. Start here, then dive into specifics.
 |-------|-------------|
 | [Getting Started](getting-started.md) | Install and run in 5 minutes |
 | [CLI Reference](cli-reference.md) | All commands and flags |
+| [SDK workflows](guides/sdk-workflows.md) | Build and verify a debugging prompt locally |
 | [API Reference](API_REFERENCE.md) | Python API for programmatic use |
 
 ## Operations

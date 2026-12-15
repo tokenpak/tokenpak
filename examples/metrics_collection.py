@@ -1,48 +1,25 @@
-"""Collect per-model compression metrics.
+"""Compare two input budgets against the same context using actual compile reports."""
 
-Run:
-    python examples/metrics_collection.py
-"""
-
-from __future__ import annotations
-
-from dataclasses import dataclass
-
-
-@dataclass
-class Sample:
-    model: str
-    original_tokens: int
-    compressed_tokens: int
-
-    @property
-    def savings_pct(self) -> float:
-        return (1 - self.compressed_tokens / max(1, self.original_tokens)) * 100
+from tokenpak import ContextPack, PackBlock
+from tokenpak.core.tokens import tokenizer_name
 
 
 def main() -> None:
-    samples = [
-        Sample("gpt-5.3-codex", 4200, 1550),
-        Sample("claude-opus-4-6", 3900, 1480),
-        Sample("gemini-3-pro", 3700, 1410),
-    ]
-
-    print("Model metrics")
-    print("-------------")
-
-    total_in = 0
-    total_out = 0
-    for row in samples:
-        total_in += row.original_tokens
-        total_out += row.compressed_tokens
-        print(
-            f"{row.model:<18} in={row.original_tokens:<5} out={row.compressed_tokens:<5} "
-            f"saved={row.savings_pct:>5.1f}%"
+    print(f"Prompt estimates using {tokenizer_name() or 'chars/4'}")
+    print("Budget  Input  Output  Saved  Included blocks")
+    for budget in (80, 240):
+        pack = ContextPack(budget=budget)
+        pack.add(
+            PackBlock("task", "instructions", "Explain the failing test.", priority="critical")
         )
-
-    overall = (1 - total_out / max(1, total_in)) * 100
-    print("-------------")
-    print(f"Overall savings: {overall:.1f}%")
+        pack.add(PackBlock("test", "code", "assert parse('') == []", priority="critical"))
+        pack.add(PackBlock("docs", "knowledge", "Blank fields must be skipped. " * 12))
+        pack.add(PackBlock("older", "conversation", "Earlier build notes. " * 30, priority="low"))
+        report = pack.compile(strict=True).report
+        print(
+            f"{budget:6}  {report.input_tokens:5}  {report.output_tokens:6}  "
+            f"{report.tokens_saved:5}  {', '.join(report.final_order)}"
+        )
 
 
 if __name__ == "__main__":

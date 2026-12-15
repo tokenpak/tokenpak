@@ -8,13 +8,13 @@
 
 TokenPak sits locally between Claude Code, Codex, or your LLM SDK and your upstream provider. Default passthrough preserves conversation turns byte-for-byte so provider prompt caches stay intact, while giving you real-time visibility and pre-send control over every request:
 
-- **Automatic Session Reroute (`tokenpak reroute`)** — calculates exact continue-vs-cold-start break-even economics across warm cache reads, expired-cache `1.25×` TTL rewrite penalties, and off-topic pivots. Even when your session cache is warm, switching subjects on a large thread can cost more than cold-starting cleanly; TokenPak runs the math automatically (`advise` headers or `enforce` HTTP 402 circuit breaker) and generates a compact **TIP Handoff Pak** (`[TIP: reroute=skip]` to continue anyway).
+- **Automatic Session Reroute (`tokenpak reroute`)** — estimates when a fresh session becomes cheaper using history size, pricing bands, cache state and topic changes. Even when your session cache is warm, switching subjects on a large thread can cost more than cold-starting cleanly; TokenPak runs the math automatically (`advise` headers or `enforce` HTTP 402 circuit breaker) and generates a compact **TIP Handoff Pak** (`[TIP: reroute=skip]` to continue anyway).
 - **Pre-Send Spend Guard** — stops runaway token spikes and rolling session drain *before* the upstream provider call with structured HTTP 402 responses and inline `[TIP: allow=once max=$X]` release, keeping your session alive without surprise bills.
 - **Prompt-Cache Forensics (`tokenpak cache-audit`)** — reads your local SQLite flight recorder (`monitor.db`) to show true prompt-cache hit rates, net provider cache savings vs. write overhead, median TTFB, and the exact event (`tools_changed`, `mcp_server_added`, `system_changed`, `cache_control_position_changed`) that busted your cached prefix.
 - **Calibrated Spend & Time Forecasting (`/v1/messages/forecast`)** — empirical-Bayes p50/p90 output token, USD cost, TTFB, and duration bands blended from your own session + model history, plus split-conformal session runway in the Claude Code footer, Codex pane, and `tokenpak status`.
 - **TIP Spine — Portable Knowledge Paks & Lazy `ctx://` Context** — structured, local-first TIP-1.x Paks (Handoff Paks, Vault Paks, and content-addressed `ctx://` chunks via `tokenpak pak` and `tokenpak ica`) plus optional cache-safe context tools when you explicitly opt in.
 
-**Know how far your agent can go — and exactly when to start fresh.** Forecasts are empirical ranges derived from your own local history, not guesses; models without enough history honestly report `learning`. Provider-bound requests travel directly to your configured provider with no TokenPak cloud relay.
+**Estimate how far your agent can go and when to start fresh.** Forecasts use ranges derived from local history. Models without enough history report `learning`. Provider-bound requests travel directly to your configured provider with no TokenPak cloud relay.
 
 ---
 
@@ -46,6 +46,35 @@ In the default passthrough setup, conversation turns stay byte-preserved (keepin
 
 ---
 
+## Try the Python SDK on a failing test
+
+Run this in a checkout with the matching SDK installed. No model account
+or running proxy is needed.
+
+```bash
+python -m pip install -e .
+python examples/coding_context.py --json
+```
+
+The example collapses repeated log lines, protects the code and test,
+and shows exactly which older notes were removed. With a budget too
+small for the required blocks, `compile(strict=True)` stops before a send.
+
+To try your own project, start with a local report. Change the task and
+file paths, then drop `--report-only` to print the selected prompt.
+
+```bash
+python -m tokenpak.sdk --task "Review the empty-cart test" --keep examples/coding_context.py --include README.md --budget 4096 --reserve 1024 --report-only
+```
+
+Use the [SDK workflows](docs/guides/sdk-workflows.md) to adapt the example
+and the [Python API reference](docs/API_REFERENCE.md) to look up signatures.
+
+For JavaScript, try the [interactive prompt lab](packages/tokenpak-js/README.md).
+Build it once and open `packages/tokenpak-js/dist/playground.html` locally.
+Edit the example, set a budget and inspect the prompt or save a JSON pack.
+The [TypeScript proxy client](sdk/README.md) covers forecasts and HTTP 402 pauses.
+
 ## Works with
 
 - **First-class integrations:** Claude Code and Codex.
@@ -72,7 +101,7 @@ Exposing the proxy beyond `127.0.0.1`? Set `TOKENPAK_PROXY_AUTH_TOKEN` to requir
 
 ## Core capabilities
 
-- **TIP Session Reroute (`tokenpak reroute`, `POST /v1/messages/reroute`)** — real-time continue-vs-cold-start cost curve modeling (warm cache reads, expired 5-min TTL `1.25×` rewrite penalties, cold rates, topic-pivot detection), automatic TIP-1.x Handoff Pak generation, `advise` headers, and opt-in `enforce` HTTP 402 circuit breaking. See [docs/reroute.md](docs/reroute.md).
+- **TIP Session Reroute (`tokenpak reroute`, `POST /v1/messages/reroute`)** — real-time continue-vs-cold-start cost curve modeling (warm cache reads, expired-cache rewrites, cold rates, topic-pivot detection), automatic TIP-1.x Handoff Pak generation, `advise` headers, and opt-in `enforce` HTTP 402 circuit breaking. See [docs/reroute.md](docs/reroute.md).
 - **TIP Spend Guard** — pre-send circuit breaker that stops runaway single requests and cumulative session drain before provider send, with interactive release or `[TIP: allow=once max=$X]` directives. See [docs/spend-guard.md](docs/spend-guard.md).
 - **Prompt-Cache Forensics (`tokenpak cache-audit`)** — read-only `monitor.db` audit of cache hit rates, net provider cache savings vs. write overhead, median TTFB, and exact cache-invalidation causes (`tools_changed`, `mcp_server_added`, `system_changed`, `cache_control_position_changed`).
 - **Session Trip Computer & Calibrated Forecasting (`POST /v1/messages/forecast`)** — empirical per-request output/cost/TTFB/duration bands and walk-forward split-conformal session burn and runway, visible in the Claude Code footer, Codex pane, and `tokenpak status`.

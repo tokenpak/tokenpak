@@ -74,8 +74,10 @@ nav:
   - Onboarding:
     - Day 1 → Day 30 Journey: onboarding.md
   - Guides:
+    - Python SDK Workflows: guides/sdk-workflows.md
     - Proxy Setup: guides/proxy-setup.md
     - Recipe Development: guides/recipes.md
+    - Recipe SDK: guides/recipe-sdk.md
     - Telemetry & Dashboard: guides/telemetry.md
     - Dashboard — Per-Mode Views: guides/dashboard-per-mode.md
     - Team Server: guides/team-server.md
