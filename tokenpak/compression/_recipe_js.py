@@ -95,7 +95,7 @@ def _test_function(node: Any, op: dict[str, Any]) -> bool:
     if args.type != "arguments" or args.parent.type != "call_expression":
         return False
     callee = args.parent.child_by_field_name("function")
-    names = (b"it", b"test", b"specify")
+    names: tuple[bytes, ...] = (b"it", b"test", b"specify")
     if not op.get("keep_describe_structure", True):
         names += (b"describe",)
     return bool(callee and callee.text.split(b".", 1)[0] in names)
@@ -105,7 +105,7 @@ def _rewrite(root: Any, op: dict[str, Any], src: bytes) -> bytes:
     """Select whole syntax nodes and splice non-overlapping byte ranges in source order."""
     kind = op["type"]
     stack = [root]
-    pieces = []
+    pieces: list[bytes] = []
     start = 0
     while stack:
         node = stack.pop()
