@@ -653,7 +653,7 @@ MALFORMED_DOCUMENTS = {
 
 
 def _record_file(config: Path) -> Path:
-    return config.parent / ".tokenpak-companion" / f"{config.name}.owned.json"
+    return config.parent / ".tpk-companion" / f"{config.name}.owned.json"
 
 
 RECORD_SHAPES = {
@@ -707,7 +707,7 @@ class TestOwnershipRecordInputs:
     def test_record_and_lock_live_beside_the_file(self, tmp_path):
         target = _mcp_target("gemini", tmp_path)
         mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target)
-        state = target.parent / ".tokenpak-companion"
+        state = target.parent / ".tpk-companion"
         assert (state / "settings.json.lock").exists()
         assert _record_file(target).exists()
         mcp_config.unregister_mcp("gemini", config_path=target)
@@ -1084,7 +1084,7 @@ class TestLockFailures:
     def test_state_folder_blocked_by_a_file(self, tmp_path):
         target = tmp_path / "settings.json"
         _write_json(target, {"theme": "dark"})
-        (tmp_path / ".tokenpak-companion").write_text("not a folder", encoding="utf-8")
+        (tmp_path / ".tpk-companion").write_text("not a folder", encoding="utf-8")
         before = target.read_bytes()
         with pytest.raises(OSError):
             mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target)
@@ -1105,7 +1105,7 @@ class TestLockFailures:
         mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=link)
         hooks.install_gemini_hooks(link)
         assert link.is_symlink()
-        assert (real.parent / ".tokenpak-companion" / "settings.json.lock").exists()
+        assert (real.parent / ".tpk-companion" / "settings.json.lock").exists()
         assert mcp_config.is_mcp_registered("gemini", config_path=link)
         mcp_config.unregister_mcp("gemini", config_path=link)
         hooks.clean_gemini_hooks(link)
