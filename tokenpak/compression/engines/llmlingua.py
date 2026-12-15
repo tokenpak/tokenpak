@@ -1,5 +1,6 @@
 """LLMLingua-based compaction engine (ML-powered, higher quality)."""
 
+import re
 from typing import Optional, cast
 
 from .base import CompactionEngine, CompactionHints
@@ -49,14 +50,15 @@ class LLMLinguaEngine(CompactionEngine):
 
         hints = hints or CompactionHints()
 
-        # Build force tokens list from preserve patterns
-        force_tokens = []
-        if hints.preserve_patterns:
-            import re
+        hints.validate()
 
-            for pattern in hints.preserve_patterns:
-                matches = re.findall(pattern, text)
-                force_tokens.extend(matches)
+        # Capturing groups in findall() can turn an identifier into a tuple.
+        force_tokens = [
+            match.group(0)
+            for pattern in hints.preserve_patterns or ()
+            for match in re.finditer(pattern, text)
+            if match.start() != match.end()
+        ]
 
         # Calculate target ratio from target_tokens
         current_tokens = self.estimate_tokens(text)

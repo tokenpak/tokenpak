@@ -5,12 +5,6 @@ pattern:
   match: any
 action:
   operations:
-  - type: regex_replace
-    pattern: \n(\s*\n){3,}
-    replacement: '
-
-
-      '
   - type: remove_lines
     condition: blank_only
   compression_hint: 0.08

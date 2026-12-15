@@ -1,18 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Budgeter — token allocation and trim policy.
 
-Enforces a hard token budget across context buckets:
-  STATE_JSON  8-15%   critical
-  RECENT      10-20%  high
-  EVIDENCE    50-70%  medium
-  TOOLS       0-25%   variable
+Enforces a total token budget while preserving state and the newest turn.
+The percentages in budget_config.yaml describe targets. Only the total cap
+and trim thresholds determine which text is removed.
 
 Trim order (lower priority trimmed first):
   1. older_history       — keep last N turns, drop earlier
   2. low_score_evidence  — drop bottom 20% by score
   3. verbose_evidence    — shorten spans to max_tokens
   4. nonessential_skills — replace tool schemas with refs
-  5. prose_background    — compress/summarize background
+  5. prose_background    — remove older turns before the current one
 
 Usage:
     budgeter = Budgeter()  # loads budget_config.yaml if available
@@ -29,34 +27,19 @@ Usage:
 import copy
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional
 
-try:
-    import tiktoken
+from tokenpak.core._limits import check_count, check_fraction, check_text
+from tokenpak.core.tokens import count_tokens as _count_tokens
+from tokenpak.core.tokens import truncate_to_tokens
 
-    _enc = tiktoken.encoding_for_model("gpt-4")
 
-    def _count_tokens(text: str) -> int:
-        return len(_enc.encode(text))
-
-    def _truncate_tokens(text: str, max_tokens: int) -> str:
-        tokens = _enc.encode(text)
-        if len(tokens) <= max_tokens:
-            return text
-        return cast(str, _enc.decode(tokens[:max_tokens])) + "..."
-
-except ImportError:
-
-    def _count_tokens(text: str) -> int:
-        return max(1, len(text) // 4)
-
-    def _truncate_tokens(text: str, max_tokens: int) -> str:
-        approx_chars = max_tokens * 4
-        return text[:approx_chars] + ("..." if len(text) > approx_chars else "")
+def _truncate_tokens(text: str, max_tokens: int) -> str:
+    return truncate_to_tokens(text, max_tokens)[0]
 
 
 # Default config (used when budget_config.yaml is unavailable)
-_DEFAULT_CONFIG = {
+_DEFAULT_CONFIG: Dict[str, Any] = {
     "total_tokens": 12000,
     "buckets": {
         "state": {"min_pct": 8, "max_pct": 15, "priority": "critical"},
@@ -202,6 +185,17 @@ def _cast(val: str) -> Any:
     return val
 
 
+def _score(item: Any) -> float:
+    value = item.score if hasattr(item, "score") else item.get("score", 0)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not -(2**53) < value < 2**53
+    ):
+        raise ValueError("items.score must be a finite number within the safe range.")
+    return float(value)
+
+
 class Budgeter:
     """
     Token budget allocator and trim controller.
@@ -212,28 +206,41 @@ class Budgeter:
 
     def __init__(self, config_path: Optional[str] = None) -> None:
         if config_path is None:
-            # Look for budget_config.yaml in same dir as this file
-            default = Path(__file__).parent / "budget_config.yaml"
+            default = Path(__file__).parent.parent / "budget_config.yaml"
             config_path = str(default)
 
-        self.config: Dict[str, Any] = _load_config(config_path)
-        self.total_tokens: int = int(self.config.get("total_tokens", 12000))
-        self.trim_order: List[str] = self.config.get("trim_order", _DEFAULT_CONFIG["trim_order"])
-        self.thresholds: Dict[str, Any] = self.config.get(
-            "thresholds", _DEFAULT_CONFIG["thresholds"]
-        )
+        config = _load_config(config_path)
+        if not isinstance(config, dict):
+            raise ValueError("budget config must be an object.")
+        self.config = copy.deepcopy(config)
+        self.total_tokens: int = self.config.get("total_tokens", 12000)
+        check_count(self.total_tokens, "total_tokens")
+        order = self.config.get("trim_order", _DEFAULT_CONFIG["trim_order"])
+        if not isinstance(order, list) or any(
+            k not in _DEFAULT_CONFIG["trim_order"] for k in order
+        ):
+            raise ValueError("trim_order must be a list of known trim actions.")
+        self.trim_order: List[str] = list(order)
+        thresholds = self.config.get("thresholds", {})
+        if not isinstance(thresholds, dict):
+            raise ValueError("thresholds must be an object.")
+        self.thresholds: Dict[str, Any] = {**_DEFAULT_CONFIG["thresholds"], **thresholds}
+        check_count(self.thresholds["recent_keep_turns"], "recent_keep_turns")
+        check_count(self.thresholds["evidence_max_span_tokens"], "evidence_max_span_tokens")
+        check_fraction(self.thresholds["evidence_keep_pct"], "evidence_keep_pct")
 
     # ── Token counting ───────────────────────────────────────────────────────
 
     def _component_tokens(self, comp: Dict[str, Any]) -> int:
         """Count tokens in a component dict."""
-        if "items" in comp:
-            # Evidence bucket: list of EvidenceItem-like objects
-            return sum(
-                _count_tokens(ev.text if hasattr(ev, "text") else ev.get("text", ""))
-                for ev in comp["items"]
-            )
-        return _count_tokens(comp.get("text", ""))
+        text = comp.get("text", "")
+        check_text(text, "text")
+        used = _count_tokens(text)
+        for item in comp.get("items", []):
+            span = item.text if hasattr(item, "text") else item.get("text", "")
+            check_text(span, "items.text")
+            used += _count_tokens(span)
+        return used
 
     def _total_used(self, components: Dict[str, Any]) -> int:
         return sum(self._component_tokens(c) for c in components.values())
@@ -242,7 +249,7 @@ class Budgeter:
 
     def _trim_history(self, components: Dict[str, Any]) -> Dict[str, Any]:
         """Keep last N recent turns, drop earlier."""
-        keep_turns = int(self.thresholds.get("recent_keep_turns", 5))
+        keep_turns = max(1, self.thresholds["recent_keep_turns"])
         recent_comp = components.get("recent")
         if not recent_comp:
             return components
@@ -263,10 +270,8 @@ class Budgeter:
 
         keep_pct = float(self.thresholds.get("evidence_keep_pct", 0.80))
         items = list(evidence["items"])
-        items.sort(
-            key=lambda x: x.score if hasattr(x, "score") else x.get("score", 0), reverse=True
-        )
-        keep_count = max(1, int(len(items) * keep_pct))
+        items.sort(key=_score, reverse=True)
+        keep_count = max(int(keep_pct > 0), int(len(items) * keep_pct))
         components["evidence"] = {**evidence, "items": items[:keep_count]}
         return components
 
@@ -277,30 +282,13 @@ class Budgeter:
             return components
 
         max_span = int(self.thresholds.get("evidence_max_span_tokens", 30))
-        new_items: List[Any] = []
-        for ev in evidence["items"]:
-            if hasattr(ev, "text"):
-                # EvidenceItem object — create a copy-like proxy
-                from tokenpak.compression.evidence_pack import EvidenceItem
-
-                new_ev = EvidenceItem(
-                    src=ev.src,
-                    ref=ev.ref,
-                    span=ev.span,
-                    score=ev.score,
-                    text=_truncate_tokens(ev.text, max_span),
-                )
+        # allocate() already deep-copied the items. Keep any framework
+        # metadata attached to an excerpt and its concrete type.
+        for item in evidence["items"]:
+            if hasattr(item, "text"):
+                item.text = _truncate_tokens(item.text, max_span)
             else:
-                # Plain dict
-                new_ev_dict: Dict[str, Any] = {
-                    **ev,
-                    "text": _truncate_tokens(ev.get("text", ""), max_span),
-                }
-                new_items.append(new_ev_dict)
-                continue
-            new_items.append(new_ev)
-
-        components["evidence"] = {**evidence, "items": new_items}
+                item["text"] = _truncate_tokens(item.get("text", ""), max_span)
         return components
 
     def _trim_skills(self, components: Dict[str, Any]) -> Dict[str, Any]:
@@ -323,17 +311,49 @@ class Budgeter:
         return components
 
     def _trim_prose_background(self, components: Dict[str, Any]) -> Dict[str, Any]:
-        """Truncate the recent/evidence sections further as a last resort."""
-        for key in ("recent", "evidence"):
-            comp = components.get(key)
-            if not comp:
-                continue
-            if key == "recent":
-                text = comp.get("text", "")
-                # Halve it
-                tokens = _count_tokens(text)
-                components[key] = {**comp, "text": _truncate_tokens(text, tokens // 2)}
+        """Keep the most recent non-empty turn intact."""
+        recent = components.get("recent")
+        if recent:
+            text = recent.get("text", "").rstrip()
+            recent["text"] = text.rsplit("\n\n", 1)[-1]
         return components
+
+    def _fit_remaining(self, editable: Dict[str, Any], available: int) -> None:
+        """Retain as many of the best evidence spans as the hard cap permits."""
+        self._trim_prose_background(editable)
+        remaining = available - self._component_tokens(editable.get("recent", {}))
+        if remaining < 0:
+            raise ValueError("The required state and current turn exceed total_tokens.")
+        tools = editable.get("tools")
+        if tools and self._component_tokens(tools) > remaining:
+            if "text" in tools:
+                tools["text"] = ""
+            if "items" in tools:
+                tools["items"] = []
+        if tools:
+            remaining -= self._component_tokens(tools)
+        evidence = editable.get("evidence")
+        if not evidence:
+            return
+        if "text" in evidence:
+            evidence["text"], used = truncate_to_tokens(evidence["text"], remaining)
+            remaining -= used
+        if "items" in evidence:
+            kept = []
+            for item in sorted(evidence["items"], key=_score, reverse=True):
+                if remaining <= 0:
+                    break
+                source = item.text if hasattr(item, "text") else item.get("text", "")
+                excerpt, used = truncate_to_tokens(source, remaining)
+                if not excerpt:
+                    continue
+                if hasattr(item, "text"):
+                    item.text = excerpt
+                else:
+                    item["text"] = excerpt
+                kept.append(item)
+                remaining -= used
+            evidence["items"] = kept
 
     # ── Main allocate API ────────────────────────────────────────────────────
 
@@ -352,12 +372,22 @@ class Budgeter:
         Returns:
             Trimmed components that fit within total_tokens budget.
         """
+        check_count(self.total_tokens, "total_tokens")
         # Deep copy to avoid mutating caller's data
         components = copy.deepcopy(components)
         total_used = self._total_used(components)
 
         if total_used <= self.total_tokens:
             return components  # Already within budget
+
+        editable = {
+            k: v
+            for k, v in components.items()
+            if k in ("recent", "tools", "evidence") and v.get("priority") != "critical"
+        }
+        required = total_used - self._total_used(editable)
+        if required > self.total_tokens:
+            raise ValueError("The required context exceeds total_tokens.")
 
         import logging as _logging
 
@@ -383,8 +413,8 @@ class Budgeter:
             action = trim_actions.get(action_name)
             if action:
                 before = total_used
-                components = action(components)
-                total_used = self._total_used(components)
+                action(editable)
+                total_used = required + self._total_used(editable)
                 saved = before - total_used
                 if saved > 0:
                     _log.info(
@@ -396,21 +426,8 @@ class Budgeter:
                     )
 
         if total_used > self.total_tokens:
-            _log.warning(
-                "Still over budget after all trim actions (%d/%d). Hard truncation on evidence.",
-                total_used,
-                self.total_tokens,
-            )
-            # Emergency: drop evidence entirely except top 1 item
-            evidence = components.get("evidence")
-            if evidence and evidence.get("items"):
-                items = evidence["items"]
-                items.sort(
-                    key=lambda x: x.score if hasattr(x, "score") else x.get("score", 0),
-                    reverse=True,
-                )
-                components["evidence"] = {**evidence, "items": items[:1]}
-
+            self._fit_remaining(editable, self.total_tokens - required)
+        components.update(editable)
         return components
 
     # ── Stats ────────────────────────────────────────────────────────────────
@@ -431,3 +448,6 @@ class Budgeter:
 
     def __repr__(self) -> str:
         return f"<Budgeter total_tokens={self.total_tokens}>"
+
+
+__all__ = ["Budgeter"]

@@ -6,6 +6,6 @@ pattern:
 action:
   operations:
   - type: regex_replace
-    pattern: https?://[^\s\"'<>]{120,}
-    replacement: '[URL]'
+    pattern: (https?://(?=[^\s"'<>]{112,})[^\s"'<>\x23?]+)[?\x23][^\s"'<>]+
+    replacement: \1
   compression_hint: 0.03

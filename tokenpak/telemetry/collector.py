@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +16,8 @@ import requests
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
+
+from tokenpak.core._limits import check_count
 
 # Re-export RequestStats for tests that import from this module
 from tokenpak.telemetry.proxy_collector import RequestStats as RequestStats  # noqa: F401
@@ -45,149 +49,253 @@ class FileState:
 
 
 class TelemetryCollector:
-    """Watches the tokenpak telemetry DB and emits events to subscribers."""
+    """Deliver JSONL records and single-object JSON files to the configured ingest service.
+
+    A checkpoint contains file offsets, never event bodies. Delivery is at least
+    once when retained source files are replayed after a crash or partial batch.
+    """
 
     def __init__(self, config: CollectorConfig):
+        check_count(config.batch_size, "batch_size")
+        if not 1 <= config.batch_size <= 100:
+            raise ValueError("batch_size must be between 1 and 100")
+        timeout = config.batch_timeout_seconds
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (float, int))
+            or not 0 < timeout <= threading.TIMEOUT_MAX
+        ):
+            raise ValueError("batch_timeout_seconds must be a positive, finite timeout")
         self.config = config
         self.file_states: dict[str, FileState] = {}
         self.pending_events: list[dict[str, Any]] = []
-        self.last_flush_time = time.time()
+        self._offsets: list[tuple[str, int]] = []
+        self._deferred: set[Path] = set()
+        self._lock = threading.RLock()
+        self._shutdown = threading.Event()
+        self._worker: Optional[threading.Thread] = None
+        self.last_flush_time = time.monotonic()
         self.observer: Optional[BaseObserver] = None
         self._running = False
         if config.state_file and config.state_file.exists():
             self._load_state()
 
     def start(self, blocking: bool = True) -> None:
-        """Start the file watcher background thread."""
-        self._running = True
-        if self.config.backfill_on_start:
-            self.backfill()
-        self.observer = Observer()
+        """Start the file watcher and flush partial batches even in background mode."""
+        if self._running:
+            raise RuntimeError("Collector is already running")
+        self._shutdown.clear()
+        observer = Observer()
         handler = _FileEventHandler(self._on_file_change)
         for watch_path in self.config.watch_paths:
-            if watch_path.exists():
-                self.observer.schedule(handler, str(watch_path), recursive=True)
-        self.observer.start()
-        if blocking:
-            try:
-                while self._running:
-                    time.sleep(1)
-                    self._check_flush_timeout()
-            except KeyboardInterrupt:
-                self.stop()
+            if watch_path.is_dir():
+                observer.schedule(handler, str(watch_path), recursive=True)
+        observer.start()
+        self.observer = observer
+        self._running = True
+        try:
+            if self.config.backfill_on_start:
+                self.backfill()
+            if blocking:
+                self._run()
+            else:
+                self._worker = threading.Thread(
+                    target=self._run, daemon=True, name="tokenpak-flush"
+                )
+                self._worker.start()
+        except KeyboardInterrupt:
+            self.stop()
+        except Exception:
+            self.stop()
+            raise
+
+    def _run(self) -> None:
+        while not self._shutdown.wait(self.config.batch_timeout_seconds):
+            self._check_flush_timeout()
 
     def stop(self) -> None:
-        """Stop the file watcher and clean up resources."""
+        """Stop the watcher, drain accepted batches and checkpoint retry positions."""
         self._running = False
+        self._shutdown.set()
         if self.observer:
             self.observer.stop()
             self.observer.join()
-        self._flush_batch(force=True)
-        self._save_state()
+            self.observer = None
+        if self._worker and self._worker.is_alive():
+            self._worker.join()
+        self._worker = None
+        self._drain()
 
     def backfill(self, paths: Optional[list[Path]] = None) -> None:
-        """Emit stored events from before the watcher was started."""
-        for base_path in paths or self.config.watch_paths:
-            if not base_path.exists():
+        """Read available records, resuming from the last saved offset."""
+        for base_path in self.config.watch_paths if paths is None else paths:
+            if not base_path.is_dir():
                 continue
             for pattern in self.config.file_patterns:
-                for file_path in base_path.rglob(pattern):
-                    self._process_file(file_path, from_start=True)
-        self._flush_batch(force=True)
+                for path in sorted(base_path.rglob(pattern)):
+                    if path.is_file():
+                        self._process_file(path)
+        self._drain()
 
     def _on_file_change(self, event: FileSystemEvent) -> None:
-        src_path = os.fsdecode(event.src_path)
-        file_path = Path(src_path)
+        file_path = Path(os.fsdecode(event.src_path))
         if any(file_path.match(p) for p in self.config.file_patterns):
             self._process_file(file_path)
 
     def _process_file(self, file_path: Path, from_start: bool = False) -> None:
+        """Track byte offsets so split UTF-8 writes can be retried without skipping data."""
+        checkpoint = self.config.state_file
+        if checkpoint and file_path.resolve() == checkpoint.resolve():
+            return
         key = str(file_path)
-        if key not in self.file_states:
-            self.file_states[key] = FileState(path=file_path)
-        state = self.file_states[key]
-        if from_start:
-            state.last_position = 0
-        try:
-            with open(file_path, "r") as f:
-                f.seek(state.last_position)
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        try:
-                            event = json.loads(line)
-                            event["_source_file"] = str(file_path)
-                            self.pending_events.append(event)
-                        except json.JSONDecodeError:
-                            pass
-                state.last_position = f.tell()
-                state.last_modified = time.time()
+        with self._lock:
+            state = self.file_states.setdefault(key, FileState(path=file_path))
             if len(self.pending_events) >= self.config.batch_size:
-                self._flush_batch()
-        except Exception as e:
-            logger.error(f"Error processing {file_path}: {e}")
+                self._deferred.add(file_path)
+                return
+            try:
+                with file_path.open("rb") as stream:
+                    if from_start or stream.seek(0, os.SEEK_END) < state.last_position:
+                        state.last_position = 0
+                    stream.seek(state.last_position)
+                    read = stream.read if file_path.suffix == ".json" else stream.readline
+                    while line := read():
+                        start = state.last_position
+                        if line.strip():
+                            try:
+                                event = json.loads(line)
+                            except (ValueError, UnicodeError):
+                                if file_path.suffix == ".json" or not line.endswith(b"\n"):
+                                    break  # The writer may still be completing this record.
+                                logger.warning(
+                                    "Skipping malformed telemetry record at byte %s", start
+                                )
+                            else:
+                                if isinstance(event, dict):
+                                    self.pending_events.append(event)
+                                    self._offsets.append((key, start))
+                        state.last_position = stream.tell()
+                        if (
+                            len(self.pending_events) >= self.config.batch_size
+                            and not self._flush_batch()
+                        ):
+                            self._deferred.add(file_path)
+                            break
+                    state.last_modified = time.time()
+            except OSError as exc:
+                logger.warning("Could not read telemetry input: %s", exc)
 
     def _check_flush_timeout(self) -> None:
-        if (
-            self.pending_events
-            and (time.time() - self.last_flush_time) >= self.config.batch_timeout_seconds
+        if (self.pending_events or self._deferred) and (
+            time.monotonic() - self.last_flush_time >= self.config.batch_timeout_seconds
         ):
-            self._flush_batch()
+            self._drain()
 
-    def _flush_batch(self, force: bool = False) -> None:
-        if not self.pending_events:
-            self.last_flush_time = time.time()
-            return
-        events = self.pending_events[: self.config.batch_size]
-        try:
-            response = requests.post(self.config.ingest_url, json={"events": events}, timeout=30)
-            response.raise_for_status()
-            for event in events:
-                source = event.get("_source_file")
-                if source and source in self.file_states:
-                    self.file_states[source].events_sent += 1
-            self.pending_events = self.pending_events[len(events) :]
-        except Exception as e:
-            logger.error(f"Failed to send events: {e}")
-        self.last_flush_time = time.time()
+    def _drain(self) -> None:
+        with self._lock:
+            if self._flush_batch(force=True) and self._deferred:
+                paths, self._deferred = self._deferred, set()
+                for path in sorted(paths):
+                    self._process_file(path)
+                self._flush_batch(force=True)
+            self._save_state()
+
+    def _flush_batch(self, force: bool = False) -> bool:
+        """Only retire acknowledged events. A failed batch ends this attempt."""
+        self.last_flush_time = time.monotonic()
+        while self.pending_events:
+            batch = self.pending_events[: self.config.batch_size]
+            try:
+                response = requests.post(self.config.ingest_url, json={"events": batch}, timeout=30)
+                response.raise_for_status()
+                body = {"success": True} if response.status_code == 204 else response.json()
+                accepted = _accepted_indices(body, len(batch))
+            except (requests.RequestException, ValueError, TypeError) as exc:
+                logger.warning("Telemetry delivery failed: %s", exc)
+                return False
+            for index in sorted(accepted, reverse=True):
+                key, _ = self._offsets.pop(index)
+                self.file_states[key].events_sent += 1
+                del self.pending_events[index]
+            if len(accepted) != len(batch):
+                logger.warning(
+                    "Telemetry service accepted %d of %d events", len(accepted), len(batch)
+                )
+                return False
+            if not force:
+                break
+        return True
 
     def _load_state(self) -> None:
         state_file = self.config.state_file
         if state_file is None:
             return
         try:
-            with open(state_file, "r") as f:
-                data = json.load(f)
-                for key, s in data.get("file_states", {}).items():
-                    self.file_states[key] = FileState(
-                        path=Path(s["path"]),
-                        last_position=s.get("last_position", 0),
-                        last_modified=s.get("last_modified", 0.0),
-                        events_sent=s.get("events_sent", 0),
-                    )
-        except Exception:
-            pass
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+            for key, row in data["file_states"].items():
+                offset, sent = row.get("last_position", 0), row.get("events_sent", 0)
+                check_count(offset, "last_position")
+                check_count(sent, "events_sent")
+                self.file_states[key] = FileState(
+                    path=Path(key),
+                    last_position=offset,
+                    last_modified=row.get("last_modified", 0.0),
+                    events_sent=sent,
+                )
+        except (OSError, AttributeError, TypeError, ValueError, KeyError) as exc:
+            logger.warning("Cannot load telemetry checkpoint: %s", exc)
 
     def _save_state(self) -> None:
-        if not self.config.state_file:
+        state_file = self.config.state_file
+        if not state_file:
             return
-        try:
-            data = {
-                "file_states": {
-                    k: {
-                        "path": str(s.path),
-                        "last_position": s.last_position,
-                        "last_modified": s.last_modified,
-                        "events_sent": s.events_sent,
-                    }
-                    for k, s in self.file_states.items()
+        retry = {key: offset for key, offset in reversed(self._offsets)}
+        data = {
+            "file_states": {
+                key: {
+                    "path": str(s.path),
+                    "last_position": retry.get(key, s.last_position),
+                    "last_modified": s.last_modified,
+                    "events_sent": s.events_sent,
                 }
+                for key, s in self.file_states.items()
             }
-            self.config.state_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.config.state_file, "w") as f:
+        }
+        tmp = None
+        try:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=state_file.parent, delete=False, suffix=".tmp"
+            ) as f:
+                tmp = Path(f.name)
                 json.dump(data, f, indent=2)
-        except Exception:
-            pass
+            tmp.replace(state_file)
+        except OSError as exc:
+            logger.warning("Cannot save telemetry checkpoint: %s", exc)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
+
+def _accepted_indices(body: Any, size: int) -> set[int]:
+    """Check the ingest service's per-event acknowledgements, including partial failures."""
+    if not isinstance(body, dict):
+        return set()
+    results = body.get("results")
+    if results is None:
+        return set(range(size)) if body.get("success") is True else set()
+    if not isinstance(results, list):
+        return set()
+    seen: set[int] = set()
+    accepted = set()
+    for item in results:
+        index = item.get("index") if isinstance(item, dict) else None
+        if type(index) is not int or not 0 <= index < size or index in seen:
+            return set()
+        seen.add(index)
+        if item.get("success") is True:
+            accepted.add(index)
+    return accepted
 
 
 class _FileEventHandler(FileSystemEventHandler):
@@ -220,3 +328,6 @@ def create_collector(
             state_file=Path(state_file) if state_file else None,
         )
     )
+
+
+__all__ = ["CollectorConfig", "FileState", "RequestStats", "TelemetryCollector", "create_collector"]

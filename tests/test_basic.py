@@ -1,23 +1,20 @@
-import pytest
-
-pytest.importorskip("tokenpak.registry", reason="module not available in current build")
 import hashlib
 import unittest
 from pathlib import Path
 
-from tokenpak.budget import BudgetBlock, quadratic_allocate
-from tokenpak.processors import get_processor
-from tokenpak.registry import Block, BlockRegistry
-from tokenpak.tokens import count_tokens
-from tokenpak.walker import walk_directory
-from tokenpak.wire import pack
+from tokenpak.compression.processors import get_processor
+from tokenpak.compression.wire import pack
+from tokenpak.core.registry import Block, BlockRegistry
+from tokenpak.core.tokens import count_tokens
+from tokenpak.telemetry.budget_allocator import BudgetBlock, quadratic_allocate
+from tokenpak.vault.walker import walk_directory
 
 
 class TokenPakSmokeTest(unittest.TestCase):
     def test_index_and_search_smoke(self):
         from tempfile import TemporaryDirectory
 
-        with TemporaryDirectory() as td:
+        with TemporaryDirectory() as td, BlockRegistry(str(Path(td) / "registry.db")) as reg:
             root = Path(td)
             d = root / "docs"
             d.mkdir()
@@ -26,9 +23,6 @@ class TokenPakSmokeTest(unittest.TestCase):
                 'import os\n\ndef hello(name):\n    """Say hi"""\n    print(name)'
             )
             (d / "c.json").write_text('{"name":"tokenpak","version":1,"items":[1,2,3]}')
-
-            db = root / "registry.db"
-            reg = BlockRegistry(str(db))
 
             files = walk_directory(str(root))
             self.assertGreaterEqual(len(files), 3)

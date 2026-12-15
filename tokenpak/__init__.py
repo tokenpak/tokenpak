@@ -79,6 +79,15 @@ def __getattr__(name: str) -> Any:
         "count_tokens": lambda: (
             __import__("tokenpak.telemetry.tokens", fromlist=["count_tokens"]).count_tokens
         ),
+        # Local recipe API
+        "RecipeSDK": lambda: (
+            __import__("tokenpak.compression.recipe_sdk", fromlist=["RecipeSDK"]).RecipeSDK
+        ),
+        "RecipeValidationError": lambda: (
+            __import__(
+                "tokenpak.compression.recipe_sdk", fromlist=["RecipeValidationError"]
+            ).RecipeValidationError
+        ),
         # Packing
         "pack_prompt": lambda: (
             __import__("tokenpak.compression.pack", fromlist=["pack_prompt"]).pack_prompt
@@ -205,6 +214,8 @@ __all__ = [
     "Decision",
     "ContextPack",
     "PackBlock",
+    "RecipeSDK",
+    "RecipeValidationError",
     "CompiledResult",
     # Incremental adoption helpers
     "count_tokens",

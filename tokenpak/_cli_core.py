@@ -9850,18 +9850,22 @@ def cmd_recipe_list(args: CommandArgs) -> None:
 
 def cmd_recipe_create(args: CommandArgs) -> None:
     """Scaffold a new custom recipe file."""
-    from tokenpak.compression.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError
 
     sdk = RecipeSDK()
-    out = sdk.create(
-        args.name,
-        output_dir=args.output_dir,
-        category=args.category or "general",
-        description=args.description or "",
-        match_mode=args.match_mode or "extension",
-        ext=args.ext or "txt",
-        domain_example=args.domain_example,
-    )
+    try:
+        out = sdk.create(
+            args.name,
+            output_dir=args.output_dir,
+            category=args.category or "general",
+            description=args.description or "",
+            match_mode=args.match_mode or "extension",
+            ext=args.ext or "txt",
+            domain_example=args.domain_example,
+        )
+    except RecipeValidationError as exc:
+        print(f"❌ {exc}")
+        raise SystemExit(1) from exc
     print(f"✅ Recipe scaffolded: {out}")
     print(f"   Next: tokenpak recipe validate {out}")
     print(f"         tokenpak recipe test {out}")
@@ -9911,10 +9915,18 @@ def cmd_recipe_test(args: CommandArgs) -> None:
     )
     print(f"  Filename hint  : {result['filename_hint']}")
     print(f"  Ops applied    : {', '.join(result['ops_applied']) or '(none)'}")
+    print(f"  Changed text   : {', '.join(result['ops_changed']) or '(none)'}")
+    for op in result["ops_skipped"]:
+        print(f"  Skipped {op['type']} ({op['reason']})")
+    print(
+        f"  Tokens ({result['tokenizer']})  : {result['input_tokens']} → {result['output_tokens']}"
+    )
     print(f"  Input chars    : {result['input_chars']}")
     print(f"  Output chars   : {result['output_chars']}")
     ratio_pct = round(result["compression_ratio"] * 100, 1)
-    print(f"  Compression    : {ratio_pct}% removed")
+    print(
+        f"  Compression    : {abs(ratio_pct)}% {'added' if ratio_pct < 0 else 'removed'} by character count"
+    )
     if result.get("compression_hint") is not None:
         hint_pct = round(result["compression_hint"] * 100, 1)
         print(f"  Hint vs actual : {hint_pct}% expected → {ratio_pct}% actual")
@@ -9933,15 +9945,20 @@ def cmd_recipe_benchmark(args: CommandArgs) -> None:
     samples = None
     if args.samples_file:
         import json as _json
+        from pathlib import Path as SamplePath
 
-        raw = open(args.samples_file).read()
+        try:
+            raw = SamplePath(args.samples_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            print(f"❌ Cannot read samples file: {exc}")
+            raise SystemExit(1) from exc
         try:
             loaded = _json.loads(raw)
             if isinstance(loaded, list):
-                samples = [str(s) for s in loaded]
+                samples = loaded
             else:
                 samples = [raw]
-        except Exception:
+        except _json.JSONDecodeError:
             samples = [raw]
 
     try:
@@ -9953,6 +9970,14 @@ def cmd_recipe_benchmark(args: CommandArgs) -> None:
     print(f"Benchmark: {result['recipe']}  [{result['category']}]")
     print("─" * 50)
     print(f"  Samples tested        : {result['samples_tested']}")
+    print(f"  Samples changed       : {result['samples_changed']}")
+    print(
+        f"  Tokens ({result['tokenizer']})  : {result['input_tokens']} → {result['output_tokens']}"
+    )
+    for warning in result["warnings"]:
+        print(f"  ⚠️  {warning}")
+    for op in result["ops_skipped"]:
+        print(f"  Sample {op['sample'] + 1} skipped {op['type']} ({op['reason']})")
     print(f"  Runs per sample       : {result['runs_per_sample']}")
     print(f"  Total chars processed : {result['total_chars_processed']:,}")
     print()

@@ -10,7 +10,10 @@ __all__ = (
     "truncate_to_tokens",
 )
 
-from functools import lru_cache
+from collections import OrderedDict as _OrderedDict
+from collections import namedtuple as _namedtuple
+from hashlib import sha256 as _sha256
+from threading import RLock as _RLock
 from typing import Optional, Protocol, Sequence, Tuple
 
 
@@ -49,7 +52,8 @@ def _get_encoder() -> Optional[_Encoder]:
             import tiktoken
 
             _ENC = tiktoken.get_encoding("cl100k_base")
-        except ImportError:
+        except (ImportError, OSError):
+            # Encoding files may be unavailable on an offline first run.
             _FALLBACK_MODE = True
     return _ENC
 
@@ -61,21 +65,48 @@ def tokenizer_name() -> Optional[str]:
     return "tiktoken:cl100k_base" if _get_encoder() is not None else None
 
 
-@lru_cache(maxsize=8192)
-def count_tokens(text: str) -> int:
-    """
-    Count tokens with LRU cache (8192 entries).
+# Bound both the entry count and the size of each key. A long-running
+# worker otherwise keeps entire source files and assembled prompts alive.
+_MAX_ENTRIES = 8192
+_MAX_TEXT_KEY = 1024
+_counts: _OrderedDict[str | bytes, int] = _OrderedDict()
+_lock = _RLock()
+_hits = _misses = 0
+_Info = _namedtuple("CacheInfo", "hits misses maxsize currsize")
 
-    Cache key is the text itself. Python interns short strings,
-    and for longer texts the hash collision rate is negligible.
+
+def count_tokens(text: str) -> int:
+    """Memoize counts in a bounded LRU. Large text is represented by its digest.
+
+    For a large input without a tokenizer, length is cheaper than hashing.
+    That path bypasses the cache and does not affect hit/miss statistics.
     """
-    if not text:
-        return 0
-    enc = _get_encoder()
-    if enc is not None:
-        return len(enc.encode(text))
-    # Fallback: ~4 chars per token
-    return max(1, len(text) // 4)
+    global _hits, _misses
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
+    # A small str subclass can carry a reference to an entire document tree.
+    # Cache the actual text, without retaining the parent or its custom hash.
+    if type(text) is not str:
+        text = str.__str__(text)
+    key: str | bytes = text
+    if len(text) > _MAX_TEXT_KEY:
+        if _get_encoder() is None:
+            return len(text) // 4
+        key = _sha256(text.encode("utf-8", "surrogatepass")).digest()
+    with _lock:
+        found = _counts.get(key)
+        if found is not None:
+            _counts.move_to_end(key)
+            _hits += 1
+            return found
+        _misses += 1
+    # Do not hold a process-wide cache lock while encoding a document.
+    value = count_tokens_uncached(text)
+    with _lock:
+        _counts[key] = value
+        if len(_counts) > _MAX_ENTRIES:
+            _counts.popitem(last=False)
+    return value
 
 
 def count_tokens_uncached(text: str) -> int:
@@ -84,8 +115,35 @@ def count_tokens_uncached(text: str) -> int:
         return 0
     enc = _get_encoder()
     if enc is not None:
-        return len(enc.encode(text))
+        # Source code, logs and examples may quote model control tokens.
+        # Treat their spellings literally, as part of the user's document.
+        encode = getattr(enc, "encode_ordinary", enc.encode)
+        return len(encode(text))
     return max(1, len(text) // 4)
+
+
+def _token_prefix(enc: _Encoder, text: str, limit: int) -> tuple[str, int] | None:
+    """Use the tokenizer's byte decoder when available. Verify the rendered prefix."""
+    decode = getattr(enc, "decode_bytes", None)
+    if not callable(decode):
+        return None
+    encode = getattr(enc, "encode_ordinary", enc.encode)
+    # Grow a prefix instead of re-encoding the entire tail for a small excerpt.
+    end = min(len(text), max(64, limit * 4))
+    while True:
+        ids = encode(text[:end])
+        if len(ids) > limit:
+            break
+        if end == len(text):
+            return text, len(ids)
+        end = min(len(text), end * 2)
+    # One character may span several tokens. Drop only a dangling partial
+    # code point. A non-prefix or an oversized re-encoding uses the fallback.
+    prefix = decode(ids[:limit]).decode("utf-8", errors="ignore")
+    if not text.startswith(prefix):
+        return None
+    used = count_tokens_uncached(prefix)
+    return (prefix, used) if used <= limit else None
 
 
 def truncate_to_tokens(text: str, max_tokens: int) -> Tuple[str, int]:
@@ -97,7 +155,7 @@ def truncate_to_tokens(text: str, max_tokens: int) -> Tuple[str, int]:
     Hardened for edge cases:
     - max_tokens <= 0 returns empty
     - Empty text returns ("", 0)
-    - High token-density text (CJK, emoji) handled via full-range search
+    - CJK text and emoji are never cut through a UTF-8 code point
     - Always respects max_tokens constraint
     """
     # Edge cases
@@ -110,45 +168,35 @@ def truncate_to_tokens(text: str, max_tokens: int) -> Tuple[str, int]:
     if current_tokens <= max_tokens:
         return text, current_tokens
 
-    # Binary search for optimal truncation point
-    # Use full text length as upper bound (handles high token-density text)
-    left = 0
-    right = len(text)
-    best_text = ""
-    best_count = 0
-
-    # Optimization: start with estimate to reduce iterations
-    estimate = min(len(text), max(1, max_tokens * 4))
-    est_tokens = count_tokens(text[:estimate])
-    if est_tokens <= max_tokens:
-        left = estimate
-        best_text = text[:estimate]
-        best_count = est_tokens
+    # Search character offsets, so a cut cannot split UTF-8 bytes. Avoid
+    # filling the shared LRU with transient slices of a large source file.
+    enc = _get_encoder()
+    if enc is None:
+        best_text = text[: max_tokens * 4]
+        best_count = count_tokens_uncached(best_text)
+    elif (direct := _token_prefix(enc, text, max_tokens)) is not None:
+        best_text, best_count = direct
     else:
-        right = estimate
+        left, right = 0, len(text) - 1
+        best_count = 0
+        while left < right:
+            mid = (left + right + 1) // 2
+            used = count_tokens_uncached(text[:mid])
+            if used <= max_tokens:
+                left, best_count = mid, used
+            else:
+                right = mid - 1
+        best_text = text[:left]
 
-    while left < right:
-        mid = (left + right + 1) // 2
-        candidate = text[:mid]
-        token_count = count_tokens(candidate)
-
-        if token_count <= max_tokens:
-            best_text = candidate
-            best_count = token_count
-            left = mid
-        else:
-            right = mid - 1
-
-    # Clean up at word boundary (only if we have content and spaces)
-    if best_text and len(best_text) > 10 and " " in best_text:
-        truncated = best_text.rsplit(" ", 1)[0]
-        if truncated:  # Don't truncate to empty
-            best_text = truncated + "…"
-            best_count = count_tokens(best_text)
-            # Safety: ensure we didn't exceed max_tokens with ellipsis
-            if best_count > max_tokens and len(truncated) > 1:
-                best_text = truncated[:-1] + "…"
-                best_count = count_tokens(best_text)
+    # A marker can cost several tokens. Keep the verified prefix when a
+    # word boundary would waste most of it or the marker does not fit.
+    if len(best_text) > 10:
+        boundary = best_text.rfind(" ")
+        if boundary * 4 >= len(best_text) * 3 and not best_text[boundary - 1].isspace():
+            marked = best_text[:boundary] + "…"
+            marked_count = count_tokens_uncached(marked)
+            if marked_count <= max_tokens:
+                return marked, marked_count
 
     return best_text, best_count
 
@@ -163,10 +211,25 @@ def estimate_tokens(text: str) -> int:
 
 
 def clear_cache() -> None:
-    """Clear the token count cache."""
-    count_tokens.cache_clear()
+    """Discard both short text keys and long document digests."""
+    global _hits, _misses
+    with _lock:
+        _counts.clear()
+        _hits = _misses = 0
 
 
 def cache_info() -> CacheStats:
-    """Get cache statistics."""
-    return count_tokens.cache_info()
+    """Report lookup counts and capacity for the local token count cache."""
+    with _lock:
+        return _Info(_hits, _misses, _MAX_ENTRIES, len(_counts))
+
+
+def _cache_parameters() -> dict[str, int | bool]:
+    return {"maxsize": _MAX_ENTRIES, "typed": False}
+
+
+# Preserve the original functools-style diagnostics for direct callers.
+count_tokens.cache_clear = clear_cache  # type: ignore[attr-defined]
+count_tokens.cache_info = cache_info  # type: ignore[attr-defined]
+count_tokens.cache_parameters = _cache_parameters  # type: ignore[attr-defined]
+count_tokens.__wrapped__ = count_tokens_uncached  # type: ignore[attr-defined]

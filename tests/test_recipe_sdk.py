@@ -31,19 +31,7 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
-
-# Residual import guard (slim-install surface).
-# tokenpak.recipe_sdk is not part of the slim OSS surface; tests reach
-# into it for scaffold/validate/test/benchmark behavior. PyYAML is also
-# an optional dep used by the recipe fixture writer.
-pytest.importorskip(
-    "tokenpak.recipe_sdk",
-    reason="recipe SDK not part of slim OSS surface — install full extras to exercise",
-)
-yaml = pytest.importorskip(
-    "yaml",
-    reason="PyYAML optional dep required by recipe-fixture writer",
-)
+import yaml
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -70,7 +58,7 @@ MINIMAL_VALID = {
 
 
 def test_create_generates_file(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK
 
     sdk = RecipeSDK()
     out = sdk.create("my-test-recipe", output_dir=str(tmp_path))
@@ -83,7 +71,7 @@ def test_create_generates_file(tmp_path):
 
 
 def test_create_domain_legal(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK
 
     sdk = RecipeSDK()
     out = sdk.create("legal-recipe", output_dir=str(tmp_path), domain_example="legal")
@@ -96,7 +84,7 @@ def test_create_domain_legal(tmp_path):
 
 
 def test_create_domain_medical(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK
 
     sdk = RecipeSDK()
     out = sdk.create("medical-recipe", output_dir=str(tmp_path), domain_example="medical")
@@ -108,7 +96,7 @@ def test_create_domain_medical(tmp_path):
 
 
 def test_validate_passes_valid(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK
 
     sdk = RecipeSDK()
     path = _write_recipe(tmp_path, MINIMAL_VALID)
@@ -120,7 +108,7 @@ def test_validate_passes_valid(tmp_path):
 
 
 def test_validate_fails_missing_field(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK, RecipeValidationError
+    from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError
 
     sdk = RecipeSDK()
     bad = {k: v for k, v in MINIMAL_VALID.items() if k != "name"}
@@ -133,7 +121,7 @@ def test_validate_fails_missing_field(tmp_path):
 
 
 def test_validate_fails_bad_compression_hint(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK, RecipeValidationError
+    from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError
 
     sdk = RecipeSDK()
     bad = {**MINIMAL_VALID, "action": {**MINIMAL_VALID["action"], "compression_hint": 1.5}}
@@ -146,7 +134,7 @@ def test_validate_fails_bad_compression_hint(tmp_path):
 
 
 def test_validate_warns_unknown_category(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK
 
     sdk = RecipeSDK()
     recipe = {**MINIMAL_VALID, "category": "financial"}
@@ -159,7 +147,7 @@ def test_validate_warns_unknown_category(tmp_path):
 
 
 def test_test_with_input_text(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK
 
     sdk = RecipeSDK()
     path = _write_recipe(tmp_path, MINIMAL_VALID)
@@ -175,7 +163,7 @@ def test_test_with_input_text(tmp_path):
 
 
 def test_test_pattern_match_extension(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK
 
     sdk = RecipeSDK()
     path = _write_recipe(tmp_path, MINIMAL_VALID)
@@ -191,7 +179,7 @@ def test_test_pattern_match_extension(tmp_path):
 
 
 def test_test_ops_applied(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK
 
     sdk = RecipeSDK()
     recipe = {
@@ -214,7 +202,7 @@ def test_test_ops_applied(tmp_path):
 
 
 def test_benchmark_keys(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK
 
     sdk = RecipeSDK()
     path = _write_recipe(tmp_path, MINIMAL_VALID)
@@ -232,7 +220,7 @@ def test_benchmark_keys(tmp_path):
 
 
 def test_benchmark_hint_vs_actual(tmp_path):
-    from tokenpak.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK
 
     sdk = RecipeSDK()
     path = _write_recipe(tmp_path, MINIMAL_VALID)
@@ -294,7 +282,7 @@ def test_cli_recipe_benchmark(tmp_path):
 
 
 def test_apply_regex_replace():
-    from tokenpak.recipe_sdk import _apply_operations
+    from tokenpak.compression.recipe_sdk import _apply_operations
 
     text = "foo bar baz"
     ops = [{"type": "regex_replace", "pattern": r"\bbar\b", "replacement": "REPLACED"}]
@@ -307,7 +295,7 @@ def test_apply_regex_replace():
 
 
 def test_apply_deduplicate_lines():
-    from tokenpak.recipe_sdk import _apply_operations
+    from tokenpak.compression.recipe_sdk import _apply_operations
 
     text = "line1\nline2\nline1\nline3\nline2"
     result, applied = _apply_operations(text, [{"type": "deduplicate_lines"}])
@@ -320,7 +308,7 @@ def test_apply_deduplicate_lines():
 
 
 def test_apply_collapse_whitespace():
-    from tokenpak.recipe_sdk import _apply_operations
+    from tokenpak.compression.recipe_sdk import _apply_operations
 
     text = "too   many   spaces\n\n\n\nmany blank lines"
     result, applied = _apply_operations(text, [{"type": "collapse_whitespace"}])
@@ -333,7 +321,7 @@ def test_apply_collapse_whitespace():
 
 
 def test_apply_json_compact():
-    from tokenpak.recipe_sdk import _apply_operations
+    from tokenpak.compression.recipe_sdk import _apply_operations
 
     text = json.dumps({"a": 1, "b": [1, 2, 3]}, indent=4)
     result, applied = _apply_operations(text, [{"type": "json_compact"}])
