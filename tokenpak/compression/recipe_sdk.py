@@ -71,6 +71,7 @@ RECIPE_SCHEMA: dict[str, Any] = {
         "html",
         "css",
         "general",
+        "common_patterns",
         "legal",
         "medical",
         "config",

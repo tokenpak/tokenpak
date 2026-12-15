@@ -481,6 +481,7 @@ _COMMAND_GROUPS = {
         ("diagnose", "Full health check"),
         ("dashboard", "Live dashboard"),
         ("reroute", "Continue-vs-cold-start session rerouting & Handoff Paks"),
+        ("context", "Verify local context and compare advisory projections"),
         ("cache-audit", "Prompt-cache forensics & invalidation root causes"),
         ("timeline", "View savings trend"),
         ("attribution", "Savings by source"),
@@ -569,6 +570,7 @@ _EXTRA_KNOWN_COMMANDS = {
     "monitor",
     "tip",
     "reroute",
+    "context",
     "cache-audit",
     "ica",
     "features",
@@ -780,6 +782,7 @@ def _print_quick_help() -> None:
         "  restart      Restart the proxy\n"
         "  status       Check proxy health, Spend Guard & savings\n"
         "  reroute      Continue-vs-cold-start session forecasting & Handoff Paks\n"
+        "  context      Verify local context and compare advisory projections\n"
         "  cache-audit  Prompt-cache hit rate & invalidation forensics\n"
         "  cost         View API spend & token telemetry\n"
         "  savings      View verified savings ledger\n"
@@ -4550,6 +4553,9 @@ def build_parser() -> argparse.ArgumentParser:
     _build_ica_parser(sub)
     _build_cache_audit_parser(sub)
     _build_reroute_parser(sub)
+    from tokenpak.cli.commands.context import build_context_parser
+
+    build_context_parser(sub)
     _build_tip_parser(sub)
     _build_features_parser(sub)
     _build_pakplan_parser(sub)
