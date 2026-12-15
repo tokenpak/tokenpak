@@ -8,6 +8,7 @@ Only allowlisted, verified fact lines leave this module.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -32,6 +33,7 @@ def verify_handoff(
     revision: str,
     session: str,
     records: dict[str, Any] | None = None,
+    lookup: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Reject conflicts, even with matching recovery evidence. Recover omissions only."""
     scope = {"workspace": workspace, "revision": revision, "session": session}
@@ -110,7 +112,16 @@ def verify_handoff(
             raise ValueError("conflicting evidence")
         if candidates and digest(candidates[0]) != expected:
             raise ValueError("conflicting evidence")
-        fact = candidates[0] if key in established else extra
+    # Finish checking all locally visible conflicts before reading any snapshot.
+    for key, expected in required.items():
+        if key in established:
+            fact = hits[key][0]
+        elif records is not None and key in records["facts"]:
+            fact = records["facts"][key]
+        elif lookup is not None:
+            fact = lookup(key)
+        else:
+            raise ValueError("missing evidence")
         if (
             not isinstance(fact, str)
             or not fact.startswith(key + " ")

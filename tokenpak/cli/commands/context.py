@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,10 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     )
     parser.set_defaults(func=_run, as_json=True)
     commands = parser.add_subparsers(dest="operation", required=True)
+    pilot = commands.add_parser("pilot", help="Evaluate paired, corrected usage per accepted task")
+    choice = pilot.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--csv", help="One comparison, anonymized numeric receipts")
+    choice.add_argument("--header", action="store_true", help="Print a blank CSV header")
     view = commands.add_parser("view", help="Encode exact repeats/tables or request a partial view")
     view.add_argument("source")
     view.add_argument("--sha256", help="Require this source digest before selecting")
@@ -25,13 +31,28 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         "--mode", choices=("auto", "select", "errors", "build", "changes"), default="auto"
     )
     view.add_argument("--contract", help="JSON file with id, field and keys for select")
+    view.add_argument("--cache", help="Cache cost assumptions for auto mode with --cl100k")
+    view.add_argument(
+        "--store", help="Opt in to keeping the full source locally for bounded lookup"
+    )
+    view.add_argument("--scope", help="Recipient and workspace scope file")
+    view.add_argument("--ttl", type=int, help="Snapshot lifetime in seconds (default 3600)")
+    recall = commands.add_parser("recall", help="Read selected records from a scoped ctx snapshot")
+    for field in ("store", "scope", "ref"):
+        recall.add_argument("--" + field, required=True)
+    select = recall.add_mutually_exclusive_group(required=True)
+    select.add_argument("--lines", help="Inclusive one-based range, e.g. 5:9")
+    select.add_argument("--match", help="Literal present in the requested lines")
+    select.add_argument("--pointer", help="Single JSON value, e.g. /3/version")
+    select.add_argument("--contract", help="JSON or CSV selector file")
+    recall.add_argument("--limit", type=int, default=16384, help="Maximum returned UTF-8 bytes")
     view.add_argument(
         "--cl100k", action="store_true", help="Use optional tiktoken (may fetch vocabulary)"
     )
     recover = commands.add_parser("recover", help="Recover a source only if its bytes still match")
     recover.add_argument("source")
     recover.add_argument("--sha256", required=True)
-    for command in (view, recover):
+    for command in (view, recover, recall):
         command.add_argument(
             "--body-only",
             action="store_true",
@@ -39,6 +60,22 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         )
     forecast = commands.add_parser("forecast", help="Estimate total tokens for an ongoing task")
     forecast.add_argument("input", help="JSON file containing current and history")
+    history = commands.add_parser(
+        "history", help="Export numeric task histories from explicit native logs"
+    )
+    history.add_argument("--log", required=True, nargs="+")
+    history.add_argument("--role", required=True)
+    progress = commands.add_parser(
+        "progress", help="Assess the last active task in an explicit native log"
+    )
+
+    def session_options(command: argparse.ArgumentParser, required: bool) -> None:
+        command.add_argument("--log", required=required, help="Native Codex session JSONL")
+        command.add_argument("--history", help="Earlier task activity from context history")
+        command.add_argument("--role", required=required)
+        command.add_argument("--plan", help="Request-bound output criteria")
+
+    session_options(progress, True)
     for name, help_text in (
         ("verify", "Check required TIP facts against a trusted manifest"),
         ("advise", "Compare cache-weighted inputs without switching"),
@@ -46,9 +83,16 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         command = commands.add_parser(name, help=help_text)
         if name == "advise":
             command.add_argument("input", help="JSON assumptions file")
+            session_options(command, False)
         for key in ("pak", "manifest", "workspace", "revision", "session"):
             command.add_argument("--" + key, required=name == "verify")
         command.add_argument("--records", help="Optional scoped recovery file")
+        command.add_argument(
+            "--fact-store", help="Resolve missing signed facts from this local ctx store"
+        )
+        command.add_argument("--signature", help="Base64 detached Ed25519 signature file")
+        command.add_argument("--trust", help="Receiver-controlled issuer registry file")
+        command.add_argument("--recipient", help="Expected receiving client")
 
 
 def _read(path: str) -> str:
@@ -78,6 +122,47 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("expected object")
         return data
 
+    from tokenpak.proxy.context_recovery import cache_guard, recall, remember
+    from tokenpak.proxy.session_progress import read_tasks
+    from tokenpak.proxy.work_outlook import outlook, session_advice
+
+    def tasks(path: str, plan: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        file = Path(path)
+        if not file.is_file():
+            raise ValueError("expected a local transcript")
+        with file.open("rb") as stream:
+            return list(
+                read_tasks(
+                    stream, role=args.role, plan=plan, completed_only=args.operation == "history"
+                )
+            )
+
+    if args.operation == "pilot":
+        from tokenpak.proxy.context_pilot import COLUMNS, assess_csv
+
+        if args.header:
+            return {"header": ",".join(COLUMNS)}
+        return assess_csv(_read(args.csv))
+    if args.operation == "history":
+        rows = []
+        for path in args.log:
+            for task in tasks(path):
+                if task["status"] == "completed":
+                    task["session"] = hashlib.sha256(task["session"].encode()).hexdigest()
+                    rows.append(task)
+        return {"history": rows}
+    if args.operation == "recall":
+        return recall(
+            Path(args.store),
+            obj(args.scope),
+            args.ref,
+            lines=args.lines,
+            match=args.match,
+            pointer=args.pointer,
+            contract=obj(args.contract) if args.contract else None,
+            limit=args.limit,
+        )
+
     if args.operation == "view":
         count = None
         if args.cl100k:
@@ -91,17 +176,43 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
         source = _read(args.source)
         if args.sha256 is not None:
             recover(source, args.sha256)
-        return view(
+        result = view(
             source,
             mode=args.mode,
             contract=obj(args.contract) if args.contract is not None else None,
             count=count,
         )
+        if args.cache is not None:
+            result = cache_guard(source, result, **obj(args.cache))
+        if args.store is not None or args.scope is not None or args.ttl is not None:
+            if not args.store or not args.scope or args.body_only:
+                raise ValueError("snapshot requires store, scope and a receipt")
+            result["reference"] = remember(
+                Path(args.store),
+                obj(args.scope),
+                source,
+                ttl=3600 if args.ttl is None else args.ttl,
+            )
+        return result
     if args.operation == "recover":
         return {"status": "recovered", "body": recover(_read(args.source), args.sha256)}
     if args.operation == "forecast":
         return forecast(**obj(args.input))
 
+    current = None
+    history = []
+    if args.operation in ("progress", "advise"):
+        if args.log is not None:
+            entries = tasks(args.log, obj(args.plan) if args.plan else None)
+            if not entries or entries[-1]["status"] != "active":
+                return {"mode": "advise", "status": "no_active_task", "recommendation": "continue"}
+            current = entries[-1]
+            if args.history:
+                history = obj(args.history)["history"]
+            if args.operation == "progress":
+                return outlook(current, history)
+        elif any(x is not None for x in (args.history, args.role, args.plan)):
+            raise ValueError("session options require a log")
     evidence = None
     if any(
         x is not None
@@ -112,16 +223,55 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
             args.revision,
             args.session,
             args.records,
+            args.fact_store,
+            args.trust,
+            args.signature,
+            args.recipient,
         )
     ):
+        from tokenpak.tip.manifest_trust import authenticated_manifest
+
+        wire = _read(args.manifest)
+        manifest = parse_json(wire)
+        signed = any(x is not None for x in (args.trust, args.signature, args.recipient)) or any(
+            k in manifest for k in ("issuer", "profile", "recipient", "issued")
+        )
+        if signed:
+            manifest = authenticated_manifest(
+                wire,
+                signature=_read(args.signature),
+                trust=obj(args.trust),
+                recipient=args.recipient,
+            )
+        if current is not None and (
+            current["session"] != args.session
+            or manifest["request_sha256"] != current["request_sha256"]
+            or manifest["start"] != current["start"]
+        ):
+            raise ValueError("different active task")
+        if args.fact_store is not None and not signed:
+            raise ValueError("snapshot recovery requires a signed manifest")
+
+        def lookup(key: str) -> str:
+            scope = {k: manifest[k] for k in ("workspace", "revision", "session", "recipient")}
+            result = recall(
+                Path(args.fact_store), scope, manifest["references"][key], match=key + " "
+            )
+            matches = [line for _, line in parse_json(result["body"]) if line.startswith(key + " ")]
+            if len(matches) != 1:
+                raise ValueError("ambiguous recovery")
+            return matches[0]
+
         evidence = verify_handoff(
             _read(args.pak),
-            obj(args.manifest),
+            manifest,
             workspace=args.workspace,
             revision=args.revision,
             session=args.session,
             records=obj(args.records) if args.records is not None else None,
+            lookup=lookup if args.fact_store is not None else None,
         )
+        evidence["trust"] = "signed" if signed else "caller_pinned"
     if args.operation == "verify":
         if evidence is None:
             raise ValueError("missing evidence")
@@ -129,6 +279,8 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
     assumptions = obj(args.input)
     if evidence and evidence["recovered"] and not assumptions.get("recovery"):
         raise ValueError("include recovered tokens")
+    if current is not None:
+        return session_advice(current, history, assumptions, verified=evidence is not None)
     return compare_paths(verified=evidence is not None, **assumptions)
 
 
@@ -145,6 +297,7 @@ def _run(args: argparse.Namespace) -> int:
         ImportError,
         OSError,
         csv.Error,
+        sqlite3.Error,
     ):
         # Never echo raw data, a partially verified fact or a library exception.
         print(
@@ -154,6 +307,9 @@ def _run(args: argparse.Namespace) -> int:
         return 2
     if getattr(args, "body_only", False):
         sys.stdout.buffer.write(result["body"].encode("utf-8"))
+        return 0
+    if args.operation == "pilot" and args.header:
+        print(result["header"])
         return 0
     print(json.dumps(result, allow_nan=False))
     return 0
