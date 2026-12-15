@@ -8,14 +8,12 @@ Tests cover:
 - Round-trip: all example files load and validate
 """
 
-import pytest
-
-pytest.importorskip("tokenpak.validator", reason="module not available in current build")
 import json
 from pathlib import Path
 
 import pytest
-from tokenpak.validator import (
+
+from tokenpak.core.validator import (
     INVALID_PACK_BAD_BLOCK_TYPE,
     INVALID_PACK_BAD_VERSION,
     INVALID_PACK_DUPLICATE_BLOCK_IDS,

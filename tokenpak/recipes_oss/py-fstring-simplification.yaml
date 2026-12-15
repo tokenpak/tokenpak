@@ -7,7 +7,5 @@ pattern:
   - .py
 action:
   operations:
-  - type: regex_replace
-    pattern: f"([^"{}]*)\{(\w+)\}([^"{}]*)"
-    replacement: '"\1{\2}\3" # f-str'
+  - type: python_fstring_hint
   compression_hint: 0.03

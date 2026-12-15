@@ -18,8 +18,8 @@ Routing rules
 
 Thread safety
 -------------
-Each underlying cache already holds its own lock, so CacheManager is
-thread-safe without an additional outer lock.
+The manager serializes operations across its two layers. Automatic writes
+remove stale copies in the other layer. Explicit writes remain independent.
 
 Context manager support
 -----------------------
@@ -45,14 +45,13 @@ Usage::
 
 from __future__ import annotations
 
-import logging
+import threading
 from types import TracebackType
 from typing import Any, Literal, Optional
 
+from tokenpak.cache._memory import _MISSING, _seconds
 from tokenpak.cache.stable_cache import StableCache
 from tokenpak.cache.volatile_cache import VolatileCache
-
-logger = logging.getLogger(__name__)
 
 # Threshold (seconds) below which data is considered "short-lived" → volatile
 _VOLATILE_THRESHOLD = 300.0
@@ -95,7 +94,8 @@ class CacheManager:
     ) -> None:
         self._volatile: VolatileCache = volatile_cache or VolatileCache(name="manager_volatile")
         self._stable: StableCache = stable_cache or StableCache(name="manager_stable")
-        self._threshold = volatile_threshold
+        self._threshold = _seconds(volatile_threshold, "volatile_threshold")
+        self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Public API
@@ -115,16 +115,15 @@ class CacheManager:
         default:
             Value returned when the key is not found (default ``None``).
         """
-        if layer == "volatile":
-            val = self._volatile.retrieve(key)
-        elif layer == "stable":
-            val = self._stable.retrieve(key)
-        else:  # "auto"
-            val = self._volatile.retrieve(key)
-            if val is None:
-                val = self._stable.retrieve(key)
-
-        return val if val is not None else default
+        with self._lock:
+            if layer == "volatile":
+                return self._volatile.get(key, default)
+            if layer == "stable":
+                return self._stable.get(key, default)
+            if layer != "auto":
+                raise ValueError("layer must be auto, volatile, or stable")
+            value = self._volatile.get(key, _MISSING)
+            return self._stable.get(key, default) if value is _MISSING else value
 
     def set(
         self,
@@ -148,30 +147,29 @@ class CacheManager:
             ``"volatile"`` — force volatile layer.
             ``"stable"``   — force stable layer.
         """
-        if layer == "volatile":
-            self._volatile.set(key, value, ttl=ttl)
-        elif layer == "stable":
-            self._stable.set(key, value, ttl=ttl)
-        else:  # "auto"
-            if ttl is not None and ttl < self._threshold:
-                logger.debug("[CacheManager] auto → volatile  key=%s ttl=%.1fs", key, ttl)
+        with self._lock:
+            if layer == "volatile":
                 self._volatile.set(key, value, ttl=ttl)
-            else:
-                logger.debug(
-                    "[CacheManager] auto → stable    key=%s ttl=%s",
-                    key,
-                    f"{ttl:.1f}s" if ttl is not None else "default",
-                )
+            elif layer == "stable":
                 self._stable.set(key, value, ttl=ttl)
+            elif layer != "auto":
+                raise ValueError("layer must be auto, volatile, or stable")
+            elif ttl is not None and _seconds(ttl) < self._threshold:
+                self._volatile.set(key, value, ttl=ttl)
+                self._stable.invalidate(key)
+            else:
+                self._stable.set(key, value, ttl=ttl)
+                self._volatile.invalidate(key)
 
     def delete(self, key: str) -> bool:
         """Remove *key* from both layers.
 
         Returns ``True`` if the key was found and removed from at least one layer.
         """
-        v_hit = self._volatile.invalidate(key)
-        s_hit = self._stable.invalidate(key)
-        return v_hit or s_hit
+        with self._lock:
+            v_hit = self._volatile.invalidate(key)
+            s_hit = self._stable.invalidate(key)
+            return v_hit or s_hit
 
     def clear(self, layer: Layer = "all") -> None:
         """Clear one or both layers.
@@ -183,10 +181,13 @@ class CacheManager:
             ``"volatile"`` — clear only the volatile layer.
             ``"stable"``   — clear only the stable layer.
         """
-        if layer in ("all", "volatile"):
-            self._volatile.clear()
-        if layer in ("all", "stable"):
-            self._stable.clear()
+        if layer not in ("all", "volatile", "stable"):
+            raise ValueError("layer must be all, volatile, or stable")
+        with self._lock:
+            if layer in ("all", "volatile"):
+                self._volatile.clear()
+            if layer in ("all", "stable"):
+                self._stable.clear()
 
     # ------------------------------------------------------------------
     # Accessors

@@ -102,6 +102,12 @@ code-compression = [
     # on 3.13 installations — acceptable per graceful-degradation pattern.
     "tree-sitter-languages>=1.8.0; python_version < '3.13'",
 ]
+# Syntax-aware transformations for JSX and TypeScript previews. Pure Python
+# recipes and the slim runtime do not import these native bindings.
+recipe-js = [
+    "tree-sitter>=0.23,<0.27",
+    "tree-sitter-typescript>=0.23,<0.24",
+]
 intelligence = [
     # scipy is the only intelligence-tier dep currently imported (guarded in
     # tokenpak/intelligence/ab_optimizer.py). scikit-learn / sympy were
@@ -139,9 +145,10 @@ dispatch = [
 # "everything bundled" install behavior for callers who don't want to pick
 # extras individually.
 full = [
-    "tokenpak[retrieval,code-compression,intelligence,data,compression,integrations-litellm,dispatch]",
+    "tokenpak[retrieval,code-compression,recipe-js,intelligence,data,compression,integrations-litellm,dispatch]",
 ]
 dev = [
+    "tokenpak[recipe-js]",
     "pytest>=7.0",
     "pytest-asyncio>=0.23.0",
     "pytest-cov>=7.1.0",
@@ -256,6 +263,7 @@ tokenpak = [
     "recipes_oss/*.yaml",
     "routing/model_tiers.json",
     "config/schema.json",
+    "schemas/tokenpak-v1.0.json",
     "state_schema.json",
     "core/registry/*.json",
     "models/data/*.json",

@@ -6,6 +6,9 @@ Adapted from TokenPak recipe_engine.py. No external package references.
 from __future__ import annotations
 
 import logging
+import threading
+from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, cast
@@ -13,6 +16,8 @@ from typing import Any, Mapping, cast
 import yaml
 
 from tokenpak import _paths
+from tokenpak.core._limits import check_count, check_text
+from tokenpak.core.tokens import count_tokens, estimate_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -59,14 +64,15 @@ class Recipe:
         if not isinstance(description, str) or not description.strip():
             raise ValueError(f"Recipe in {source} has invalid description")
         if not isinstance(required_blocks, list) or not all(
-            isinstance(b, str) for b in required_blocks
+            isinstance(b, str) and b.strip() for b in required_blocks
         ):
             raise ValueError(f"Recipe in {source} required_blocks must be list[str]")
         if not isinstance(optional_blocks, list) or not all(
-            isinstance(b, str) for b in optional_blocks
+            isinstance(b, str) and b.strip() for b in optional_blocks
         ):
             raise ValueError(f"Recipe in {source} optional_blocks must be list[str]")
-        if not isinstance(max_tokens, int) or max_tokens <= 0:
+        check_count(max_tokens, "max_tokens")
+        if max_tokens <= 0:
             raise ValueError(f"Recipe in {source} max_tokens must be positive int")
         if not isinstance(priority_order, list) or not all(
             isinstance(p, str) for p in priority_order
@@ -98,6 +104,7 @@ class RecipeEngine:
         if not recipe_files:
             raise ValueError(f"No recipe files found in {path}")
 
+        pending = self._recipes.copy()
         for recipe_file in recipe_files:
             with recipe_file.open("r", encoding="utf-8") as handle:
                 data = yaml.safe_load(handle)
@@ -105,9 +112,10 @@ class RecipeEngine:
                 raise ValueError(f"Recipe file {recipe_file} is empty")
 
             recipe = Recipe.from_dict(data, source=str(recipe_file))
-            if recipe.intent in self._recipes:
+            if recipe.intent in pending:
                 raise ValueError(f"Duplicate recipe intent: {recipe.intent}")
-            self._recipes[recipe.intent] = recipe
+            pending[recipe.intent] = recipe
+        self._recipes = pending
 
     def get_recipe(self, intent: str) -> Recipe | None:
         return self._recipes.get(intent)
@@ -120,6 +128,8 @@ class RecipeEngine:
         recipe: Recipe,
         available_blocks: Mapping[str, Any],
     ) -> list[dict[str, Any]]:
+        """Include each block once. Refuse an impossible required-content budget."""
+        check_count(recipe.max_tokens, "max_tokens")
         missing = [b for b in recipe.required_blocks if b not in available_blocks]
         if missing:
             raise MissingBlockError(
@@ -130,11 +140,8 @@ class RecipeEngine:
         current_tokens = 0
         order_counter = 0
 
-        def estimate_tokens(text: str) -> int:
-            return len(text) // 4
-
         def block_to_segment(block_id: str, block: Any, order: int) -> dict[str, Any]:
-            if isinstance(block, dict):
+            if isinstance(block, Mapping):
                 content = block.get("content", "")
                 return {
                     "segment_id": block.get("segment_id", block_id),
@@ -170,27 +177,32 @@ class RecipeEngine:
         def add_segment(block_id: str, block: Any, *, force: bool = False) -> bool:
             nonlocal current_tokens, order_counter
             segment = block_to_segment(block_id, block, order_counter)
-            tokens = estimate_tokens(segment.get("content", ""))
-            if force or current_tokens + tokens <= recipe.max_tokens:
+            check_text(segment["content"], block_id)
+            tokens = count_tokens(segment["content"])
+            if force and current_tokens + tokens > recipe.max_tokens:
+                raise ValueError(
+                    f"Required block {block_id!r} exceeds the {recipe.max_tokens}-token recipe budget"
+                )
+            if current_tokens + tokens <= recipe.max_tokens:
                 segments.append(segment)
                 current_tokens += tokens
                 order_counter += 1
                 return True
             return False
 
-        for block_id in recipe.required_blocks:
+        for block_id in dict.fromkeys(recipe.required_blocks):
             add_segment(block_id, available_blocks[block_id], force=True)
 
-        optional_blocks = list(recipe.optional_blocks)
+        required = set(recipe.required_blocks)
+        optional_blocks = [
+            key for key in dict.fromkeys(recipe.optional_blocks) if key not in required
+        ]
         if "optional_by_relevance" in recipe.priority_order:
             optional_blocks.sort(
-                key=lambda bid: (
-                    -float(
-                        available_blocks.get(bid, {}).get("relevance_score", 0.5)
-                        if isinstance(available_blocks.get(bid, {}), dict)
-                        else 0.5
-                    )
-                )
+                key=lambda bid: float(
+                    block_to_segment(bid, available_blocks.get(bid, ""), 0)["relevance_score"]
+                ),
+                reverse=True,
             )
 
         for block_id in optional_blocks:
@@ -233,18 +245,25 @@ class CompressionRecipe:
         for field in ("name", "category", "description", "pattern", "action"):
             if field not in data:
                 raise ValueError(f"CompressionRecipe in {source} missing field: {field}")
-        name = str(data["name"]).strip()
-        category = str(data["category"]).strip()
+        from ._recipe_ops import validate
+
+        if not all(isinstance(data[key], str) for key in ("name", "category", "description")):
+            raise ValueError(
+                f"CompressionRecipe in {source} needs a string name, category and description"
+            )
+        name = data["name"].strip()
+        category = data["category"].strip()
         if not name:
             raise ValueError(f"CompressionRecipe in {source} has empty name")
         if not category:
             raise ValueError(f"CompressionRecipe in {source} has empty category")
+        validate(data["pattern"], data["action"])
         return cls(
             name=name,
             category=category,
             description=str(data["description"]).strip(),
-            pattern=dict(cast(Mapping[str, object], data["pattern"])),
-            action=dict(cast(Mapping[str, object], data["action"])),
+            pattern=deepcopy(data["pattern"]),
+            action=deepcopy(data["action"]),
         )
 
     @property
@@ -254,7 +273,7 @@ class CompressionRecipe:
 
     @property
     def operations(self) -> list[dict[str, object]]:
-        return list(cast(list[dict[str, object]], self.action.get("operations", [])))
+        return deepcopy(cast(list[dict[str, object]], self.action.get("operations", [])))
 
     @property
     def match_mode(self) -> str:
@@ -263,6 +282,7 @@ class CompressionRecipe:
     def matches(self, filename: str = "", content_sample: str = "") -> bool:
         """Return True if this recipe is applicable to the given file/content."""
         mode = self.match_mode
+        filename = filename.replace("\\", "/")
         if mode == "any":
             return True
         if mode == "extension":
@@ -308,15 +328,15 @@ class CompressionRecipeEngine:
         recipe_files = sorted(list(root.glob("*.yaml")) + list(root.glob("*.yml")))
         loaded = 0
         for recipe_file in recipe_files:
-            with recipe_file.open("r", encoding="utf-8") as fh:
-                data = yaml.safe_load(fh)
-            if data is None:
-                logger.warning("Empty recipe file: %s", recipe_file)
-                continue
             try:
+                with recipe_file.open("r", encoding="utf-8") as fh:
+                    data = yaml.safe_load(fh)
+                if data is None:
+                    logger.warning("Empty recipe file: %s", recipe_file)
+                    continue
                 recipe = CompressionRecipe.from_dict(data, source=str(recipe_file))
-            except (ValueError, TypeError) as exc:
-                logger.error("Failed to load recipe %s: %s", recipe_file, exc)
+            except (ValueError, TypeError, OSError, yaml.YAMLError) as exc:
+                logger.error("Failed to load recipe %s (%s)", recipe_file, type(exc).__name__)
                 continue
             if recipe.name in self._recipes and not override_existing:
                 logger.warning("Duplicate recipe name %r — skipping %s", recipe.name, recipe_file)
@@ -370,24 +390,24 @@ class CompressionRecipeEngine:
     def summary(self) -> dict[str, Any]:
         """Return a summary dict suitable for CLI display."""
         self._ensure_loaded()
-        cats = self.categories()
-        return {
-            "total": len(self._recipes),
-            "categories": {cat: len(self.by_category(cat)) for cat in cats},
-        }
+        counts = Counter(recipe.category for recipe in self._recipes.values())
+        return {"total": len(self._recipes), "categories": dict(sorted(counts.items()))}
 
 
 # Module-level singleton (lazy-loaded)
 _oss_engine: CompressionRecipeEngine | None = None
+_oss_lock = threading.Lock()
 
 
 def get_oss_engine() -> CompressionRecipeEngine:
     """Return the module-level CompressionRecipeEngine, loading recipes on first call."""
     global _oss_engine
-    if _oss_engine is None:
-        _oss_engine = CompressionRecipeEngine()
-        _oss_engine.load_defaults()
-    return _oss_engine
+    with _oss_lock:
+        if _oss_engine is None:
+            engine = CompressionRecipeEngine()
+            engine.load_defaults()
+            _oss_engine = engine
+        return _oss_engine
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -411,8 +431,8 @@ from typing import List
 
 
 def _count_tokens(text: str) -> int:
-    """Approximate token count: 1 token ≈ 4 characters."""
-    return len(text) // 4
+    """Fast deterministic size estimate for the rule-selection threshold."""
+    return estimate_tokens(text)
 
 
 # ---------------------------------------------------------------------------
@@ -446,9 +466,7 @@ class ContentSegment:
 
     def with_content(self, new_content: str) -> "ContentSegment":
         """Return a new ContentSegment with updated content (and recounted tokens)."""
-        seg = dataclasses.replace(self, raw_content=new_content)
-        seg.raw_tokens = _count_tokens(new_content)
-        return seg
+        return dataclasses.replace(self, raw_content=new_content)
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +532,7 @@ class CompressionRuleEngine:
 
     def __init__(self) -> None:
         # Tracks how many times API-rate-limit text has been seen in this session
-        self._api_rate_limit_count: int = 0
+        self._api_rate_limit_count: dict[str, int] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -604,6 +622,8 @@ class CompressionRuleEngine:
                 if item_text in seen:
                     continue  # duplicate — drop it
                 seen.add(item_text)
+            else:
+                seen.clear()
             result.append(line)
 
         return "\n".join(result)
@@ -616,7 +636,7 @@ class CompressionRuleEngine:
         """
         for phrase, replacement in PHRASE_MAP.items():
             # Case-insensitive word-boundary-aware replacement
-            pattern = re.compile(re.escape(phrase), re.IGNORECASE)
+            pattern = re.compile(r"\b" + re.escape(phrase) + r"\b", re.IGNORECASE)
             content = pattern.sub(replacement, content)
         return content
 
@@ -646,8 +666,11 @@ class CompressionRuleEngine:
 
         # API rate-limit warnings: count occurrences, strip from 3rd onward
         def _rate_limit_replacer(m: re.Match[str]) -> str:
-            self._api_rate_limit_count += 1
-            if self._api_rate_limit_count >= 3:
+            message = m.group(0).strip()
+            if len(self._api_rate_limit_count) >= 128 and message not in self._api_rate_limit_count:
+                self._api_rate_limit_count.pop(next(iter(self._api_rate_limit_count)))
+            self._api_rate_limit_count[message] = self._api_rate_limit_count.get(message, 0) + 1
+            if self._api_rate_limit_count[message] >= 3:
                 return ""
             return m.group(0)
 
@@ -655,3 +678,18 @@ class CompressionRuleEngine:
         # Collapse any blank lines left behind by removals
         content = re.sub(r"\n{3,}", "\n\n", content)
         return content
+
+
+__all__ = [
+    "CompressionRecipe",
+    "CompressionRecipeEngine",
+    "CompressionRuleEngine",
+    "ContentSegment",
+    "MissingBlockError",
+    "PHRASE_MAP",
+    "Recipe",
+    "RecipeEngine",
+    "RecipeType",
+    "get_oss_engine",
+    "user_recipes_dir",
+]

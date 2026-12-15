@@ -7,7 +7,5 @@ pattern:
   - .py
 action:
   operations:
-  - type: regex_replace
-    pattern: (?m)(\s+)#(?!:)(?! type:)(?! noqa)(?! pragma).*$
-    replacement: ''
+  - type: python_remove_inline_comments
   compression_hint: 0.1

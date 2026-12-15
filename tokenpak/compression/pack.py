@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""tokenpak/pack.py — High-level ContextPack API with compile reports.
+"""tokenpak/compression/pack.py — High-level ContextPack API with compile reports.
 
 Provides the developer-facing compile() API with full transparency:
 
@@ -13,53 +13,25 @@ Provides the developer-facing compile() API with full transparency:
 
     compiled = pack.compile()
     print(compiled.report)              # human-readable terminal report
-    print(compiled.text)                # final wire-format text
+    print(compiled.text)                # rendered prompt
     print(compiled.report.to_json())    # Langfuse-ready dict
 
-Compile logic (in priority order):
-  1. CRITICAL blocks: always KEPT (never removed/truncated unless block-level max_tokens set)
-  2. HIGH blocks:     KEPT, truncated if block exceeds max_tokens
-  3. MEDIUM blocks:   KEPT if budget allows; quality-filtered first (removed if quality < threshold)
-  4. LOW blocks:      KEPT last, truncated to fill remaining budget; dropped if no room
-
-Quality filtering (for MEDIUM/LOW): blocks with quality < quality_threshold are REMOVED.
-Block-level max_tokens: blocks exceeding their own cap are COMPACTED (truncated within cap).
-Budget overflow: lowest-priority blocks REMOVED until within budget.
+Priority order is critical, high, medium, then low. Equal priorities keep
+insertion order. Only medium and low blocks are quality-filtered. Explicit
+block caps apply before the overall budget. Use compile(strict=True) to
+refuse a request if the critical instructions would be cut by the total cap.
 """
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Tuple
+
+from tokenpak.core._limits import check_count, check_fraction, check_text
+from tokenpak.core.tokens import count_tokens, tokenizer_name, truncate_to_tokens
 
 from .report import Action, CompileReport, Decision
-
-# ── Token counting (reuse budgeter's approach) ────────────────────────────
-
-try:
-    import tiktoken
-
-    _enc = tiktoken.encoding_for_model("gpt-4")
-
-    def _count_tokens(text: str) -> int:
-        return len(_enc.encode(text))
-
-    def _truncate_to_tokens(text: str, max_tokens: int) -> str:
-        tokens = _enc.encode(text)
-        if len(tokens) <= max_tokens:
-            return text
-        return cast(str, _enc.decode(tokens[:max_tokens])) + "..."
-
-except ImportError:
-
-    def _count_tokens(text: str) -> int:
-        return max(1, len(text) // 4)
-
-    def _truncate_to_tokens(text: str, max_tokens: int) -> str:
-        approx = max_tokens * 4
-        return text[:approx] + ("..." if len(text) > approx else "")
-
 
 # ── Priority ordering ─────────────────────────────────────────────────────
 
@@ -72,7 +44,11 @@ _PRIORITY_RANK: dict[str, int] = {
 
 
 def _priority_rank(p: str) -> int:
-    return _PRIORITY_RANK.get(p.lower(), 99)
+    check_text(p, "priority")
+    try:
+        return _PRIORITY_RANK[p.lower()]
+    except KeyError:
+        raise ValueError("priority must be critical, high, medium or low.") from None
 
 
 # ── PackBlock — input descriptor ─────────────────────────────────────────
@@ -83,12 +59,12 @@ class PackBlock:
     """A single content block to be evaluated during compile().
 
     Args:
-        id:         Unique identifier (used in report + final_order).
+        id:         Label used in the report. Use distinct names when possible.
         type:       Block type label (instructions, knowledge, evidence,
                     conversation, context, …).
         content:    Raw text content.
         priority:   'critical' | 'high' | 'medium' | 'low'
-        quality:    0–1 float. Blocks below quality_threshold are REMOVED.
+        quality:    0–1 score for filtering medium and low priority content.
         max_tokens: Per-block token cap. If set and block exceeds it,
                     the block is COMPACTED to fit.
     """
@@ -168,19 +144,24 @@ class CompiledResult:
             messages = compiled.to_messages_with_system("You are a helpful assistant.")
         """
         msgs: List[Dict[str, Any]] = []
+        if system is not None:
+            check_text(system, "system")
         if system:
             msgs.append({"role": "system", "content": system})
         if self.text:
             msgs.append({"role": "user", "content": self.text})
         return msgs
 
-    def to_anthropic(self) -> Tuple[str, List[Dict[str, Any]]]:
+    def to_anthropic(self, user: Optional[str] = None) -> Tuple[str, List[Dict[str, Any]]]:
         """Return ``(system_prompt, messages)`` in Anthropic SDK format.
+
+        Pass the current user turn for a sendable request. Omitting it
+        returns the context and an empty list for callers that add turns.
 
         Example::
 
             from anthropic import Anthropic
-            system, messages = compiled.to_anthropic()
+            system, messages = compiled.to_anthropic("Explain the change.")
             Anthropic().messages.create(
                 model="claude-3-5-sonnet-latest",
                 max_tokens=1024,
@@ -188,7 +169,10 @@ class CompiledResult:
                 messages=messages,
             )
         """
-        return (self.text, [])
+        if user is None:
+            return self.text, []
+        check_text(user, "user")
+        return self.text, [{"role": "user", "content": user}]
 
     def to_json(self) -> Dict[str, Any]:
         """Return the full compiled result as a JSON-serializable dict.
@@ -215,6 +199,8 @@ def pack_prompt(
     docs: Optional[str] = None,
     history: Optional[str] = None,
     budget: int = 8000,
+    *,
+    strict: bool = False,
 ) -> str:
     """Level 2 convenience helper — pack a prompt in one call.
 
@@ -222,10 +208,11 @@ def pack_prompt(
     priority-ranked blocks, compiles, and returns the plain-text result.
 
     Args:
-        system:  System/instruction text (critical priority — always kept).
+        system:  System/instruction text (critical priority).
         docs:    Knowledge/document text (high priority).
         history: Conversation history (low priority — first to be trimmed).
         budget:  Total token budget (default 8000).
+        strict:  Raise ValueError if the system text would be cut.
 
     Returns:
         Compiled plain-text prompt ready for any LLM.
@@ -236,13 +223,16 @@ def pack_prompt(
         prompt = pack_prompt(system="You are helpful.", docs=my_docs, budget=4096)
     """
     pack = ContextPack(budget=budget)
+    for name, value in (("system", system), ("docs", docs), ("history", history)):
+        if value is not None:
+            check_text(value, name)
     if system:
         pack.add(PackBlock(id="system", type="instructions", content=system, priority="critical"))
     if docs:
         pack.add(PackBlock(id="docs", type="knowledge", content=docs, priority="high"))
     if history:
         pack.add(PackBlock(id="history", type="conversation", content=history, priority="low"))
-    return pack.compile().to_prompt()
+    return pack.compile(strict=strict).to_prompt()
 
 
 # ── ContextPack — main class ──────────────────────────────────────────────
@@ -253,7 +243,7 @@ class ContextPack:
 
     Args:
         budget:            Total token budget for the compiled output.
-        quality_threshold: Blocks with quality < this are REMOVED (default 0.5).
+        quality_threshold: Filter optional evidence below this score (default 0.5).
         separator:         String placed between blocks in text output.
     """
 
@@ -278,178 +268,207 @@ class ContextPack:
         self._blocks.clear()
         return self
 
-    # ── Compile ───────────────────────────────────────────────────────────
-
-    def compile(self) -> CompiledResult:
-        """Compile all blocks into a budgeted output with a full report.
-
-        Returns:
-            CompiledResult with .text and .report attributes.
-        """
-        t_start = time.perf_counter()
-
-        # Measure raw token counts
-        block_tokens: dict[str, int] = {b.id: _count_tokens(b.content) for b in self._blocks}
-        input_tokens_total = sum(block_tokens.values())
-
-        decisions: list[Decision] = []
-        kept_blocks: list[tuple[PackBlock, str, int]] = []  # (block, text, tokens)
-
-        # Sort by priority (critical first) for deterministic ordering
-        ordered = sorted(self._blocks, key=lambda b: _priority_rank(b.priority))
-
-        for block in ordered:
-            raw_tokens = block_tokens[block.id]
-
-            # ── Quality filter (REMOVED) ──────────────────────────────
-            if block.quality is not None and block.quality < self.quality_threshold:
-                decisions.append(
-                    Decision(
-                        block_id=block.id,
-                        block_type=block.type,
-                        action=Action.REMOVED,
-                        reason=(
-                            f"below quality threshold "
-                            f"({block.quality:.2f} < {self.quality_threshold:.2f})"
-                        ),
-                        priority=block.priority,
-                        tokens_before=raw_tokens,
-                        tokens_after=0,
-                        quality=block.quality,
-                    )
+    def _fit(
+        self, order: list[int], parts: list[str], decisions: list[Decision], strict: bool
+    ) -> list[int]:
+        """Select whole blocks first, with a partial last high or critical block."""
+        # Measure the protected prefix as delivered. Tokens can merge at
+        # boundaries, so adding standalone counts can reject a valid prompt.
+        required = [i for i in order if self._blocks[i].priority.lower() == "critical"]
+        prefix = self.separator.join(parts[i] for i in required)
+        used = count_tokens(prefix)
+        if used > self.budget:
+            if strict:
+                raise ValueError(
+                    f"critical blocks need {used} tokens, budget is {self.budget}. "
+                    "Increase the budget or supply explicit block caps."
                 )
-                continue
+            required, prefix, used = [], "", 0
+
+        # The fallback counts the joined character length, including any
+        # remainder from previous parts. BPE counts are verified after joining.
+        by_chars = tokenizer_name() is None
+        remaining = self.budget - used
+        if by_chars:
+            remaining = 4 * self.budget + (3 if self.budget else 0) - len(prefix)
+        gap = len(self.separator) if by_chars else count_tokens(self.separator)
+        selected = required.copy()
+        for i in order[len(required) :]:
+            decision = decisions[i]
+            available = remaining - (gap if selected else 0)
+            cost = len(parts[i]) if by_chars else decision.tokens_after
+            if cost > available:
+                cap = available // 4 if by_chars else available
+                if by_chars and available > 0 and cap == 0 and self.budget:
+                    # The per-block counter has a one-token minimum.
+                    cap = 1
+                if cap > 0 and decision.priority.lower() in ("critical", "high"):
+                    source = parts[i][:available] if by_chars else parts[i]
+                    cut, actual = truncate_to_tokens(source, cap)
+                    if cut:
+                        parts[i] = cut
+                        decision.action = Action.TRUNCATED
+                        decision.reason = "truncated to fit total budget"
+                        decision.tokens_after = actual
+                        decision.method = None
+                        cost = len(cut) if by_chars else actual
+                if cost > available:
+                    _remove_for_budget(decision)
+                    continue
+            remaining = available - cost
+            selected.append(i)
+
+        # With subword tokenizers a boundary can also increase the count.
+        # Find a verified fitting prefix without removing a protected block.
+        if (
+            not by_chars
+            and count_tokens(self.separator.join(parts[i] for i in selected)) > self.budget
+        ):
+            lo, hi = len(required), len(selected) - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if (
+                    count_tokens(self.separator.join(parts[i] for i in selected[:mid]))
+                    <= self.budget
+                ):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            for i in selected[lo:]:
+                _remove_for_budget(decisions[i])
+            del selected[lo:]
+        return selected
+
+    def compile(self, *, strict: bool = False) -> CompiledResult:
+        """Render a prompt and one decision per input in insertion order.
+
+        Report totals count the entire input and output, including separators.
+        Per-block decisions count the text of that block alone. In strict mode
+        the total limit may never shorten or discard a critical block. A cap
+        explicitly set on a critical block still applies.
+        """
+        started = time.perf_counter()
+        check_count(self.budget, "budget")
+        check_fraction(self.quality_threshold, "quality_threshold")
+        check_text(self.separator, "separator")
+        if not isinstance(strict, bool):
+            raise ValueError("strict must be a boolean.")
+
+        # Use input positions as identity. Repeated labels from retrieval
+        # sources must not overwrite each other's content or token counts.
+        decisions: list[Decision] = []
+        parts: list[str] = []
+        tiers: list[list[int]] = [[], [], [], []]
+        cuts: dict[tuple[str, int], tuple[str, int]] = {}
+        modified = False
+        for index, block in enumerate(self._blocks):
+            check_text(block.id, "id")
+            check_text(block.type, "type")
+            check_text(block.content, "content")
+            rank = _priority_rank(block.priority)
+            tiers[rank].append(index)
+            if block.max_tokens is not None:
+                check_count(block.max_tokens, "max_tokens")
+            if block.quality is not None:
+                check_fraction(block.quality, "quality")
 
             text = block.content
-
-            # ── Block-level cap (COMPACTED) ───────────────────────────
-            if block.max_tokens is not None and raw_tokens > block.max_tokens:
-                text = _truncate_to_tokens(text, block.max_tokens)
-                after_tokens = _count_tokens(text)
-                decisions.append(
-                    Decision(
-                        block_id=block.id,
-                        block_type=block.type,
-                        action=Action.COMPACTED,
-                        reason=f"exceeded block budget (max {block.max_tokens:,})",
-                        method="extractive_truncation",
-                        priority=block.priority,
-                        tokens_before=raw_tokens,
-                        tokens_after=after_tokens,
-                    )
+            before = after = count_tokens(text)
+            action = Action.KEPT
+            reason = f"{block.priority} priority"
+            if rank >= 2 and block.quality is not None and block.quality < self.quality_threshold:
+                text, after = "", 0
+                action = Action.REMOVED
+                reason = (
+                    f"below quality threshold ({block.quality:.2f} < {self.quality_threshold:.2f})"
                 )
-                kept_blocks.append((block, text, after_tokens))
-                continue
+            elif block.max_tokens is not None and before > block.max_tokens:
+                # Retrieval can return identical code chunks with different
+                # source IDs. Reuse the cut while keeping distinct receipts.
+                key = (text, block.max_tokens)
+                if key not in cuts:
+                    cuts[key] = truncate_to_tokens(text, block.max_tokens)
+                text, after = cuts[key]
+                action = Action.COMPACTED if text else Action.REMOVED
+                reason = f"exceeded block budget (max {block.max_tokens:,})"
+            elif not text:
+                action = Action.REMOVED
+                reason = "empty content"
 
-            # ── Tentative KEPT ────────────────────────────────────────
-            kept_blocks.append((block, text, raw_tokens))
+            modified = modified or text is not block.content
+            parts.append(text)
+            decisions.append(
+                Decision(
+                    block_id=block.id,
+                    block_type=block.type,
+                    priority=block.priority,
+                    action=action,
+                    reason=reason,
+                    tokens_before=before,
+                    tokens_after=after,
+                    quality=block.quality,
+                    method="extractive_truncation" if action == Action.COMPACTED else None,
+                )
+            )
 
-        # ── Budget enforcement pass ───────────────────────────────────
-        # Remove lowest-priority blocks until we fit within budget.
-        # For blocks already in decisions (REMOVED/COMPACTED), they're done.
-        # For kept_blocks, we may need to drop the lowest-priority ones.
-        sum(t for _, _, t in kept_blocks)
-
-        # Sort kept by priority DESCENDING (lowest priority last → drop first)
-        kept_by_prio = sorted(
-            kept_blocks,
-            key=lambda x: _priority_rank(x[0].priority),
-            reverse=True,  # highest rank number = lowest priority = drop first
-        )
-
-        final_kept: list[tuple[PackBlock, str, int]] = []
-        running_total = 0
-
-        # We pass through from highest to lowest priority
-        # Flip to process highest-priority first
-        for block, text, tokens in reversed(kept_by_prio):
-            if running_total + tokens <= self.budget:
-                final_kept.append((block, text, tokens))
-                running_total += tokens
-            else:
-                # Can we TRUNCATE to fit remaining budget?
-                remaining = self.budget - running_total
-                if remaining > 0 and block.priority in ("critical", "high"):
-                    truncated = _truncate_to_tokens(text, remaining)
-                    after_tokens = _count_tokens(truncated)
-                    final_kept.append((block, truncated, after_tokens))
-                    running_total += after_tokens
-                    decisions.append(
-                        Decision(
-                            block_id=block.id,
-                            block_type=block.type,
-                            action=Action.TRUNCATED,
-                            reason="conversation budget exceeded",
-                            priority=block.priority,
-                            tokens_before=tokens,
-                            tokens_after=after_tokens,
-                        )
-                    )
-                else:
-                    # REMOVED due to budget
-                    decisions.append(
-                        Decision(
-                            block_id=block.id,
-                            block_type=block.type,
-                            action=Action.REMOVED,
-                            reason="over total budget — dropped lowest priority block",
-                            priority=block.priority,
-                            tokens_before=tokens,
-                            tokens_after=0,
-                            quality=block.quality,
-                        )
-                    )
-
-        # Blocks that were quietly KEPT (no special action) need decisions too
-        {b.id for b, _, _ in final_kept}
-        decision_ids = {d.block_id for d in decisions}
-
-        for block, text, tokens in final_kept:
-            if block.id not in decision_ids:
-                decisions.append(
-                    Decision(
-                        block_id=block.id,
-                        block_type=block.type,
-                        action=Action.KEPT,
-                        reason=(
-                            "critical priority"
-                            if block.priority == "critical"
-                            else f"{block.priority} priority — within budget"
-                        ),
-                        priority=block.priority,
-                        tokens_before=block_tokens[block.id],
-                        tokens_after=tokens,
-                        quality=block.quality,
+        ordered = [i for tier in tiers for i in tier]
+        survivors = [i for i in ordered if parts[i]]
+        output = None
+        if tokenizer_name() is None:
+            # Count characters across block boundaries before rendering.
+            # This avoids temporarily assembling every dropped file twice.
+            total_chars = sum(len(parts[i]) for i in survivors)
+            total_chars += max(0, len(survivors) - 1) * len(self.separator)
+            output_tokens = max(1, total_chars // 4) if survivors else 0
+            input_tokens = output_tokens
+            if modified:
+                contents = [b.content for b in self._blocks if b.content]
+                chars = sum(map(len, contents)) + (len(contents) - 1) * len(self.separator)
+                input_tokens = max(1, chars // 4) if contents else 0
+        else:
+            output = self.separator.join(parts[i] for i in survivors)
+            output_tokens = count_tokens(output)
+            input_tokens = output_tokens
+            if modified:
+                input_tokens = count_tokens(
+                    self.separator.join(
+                        self._blocks[i].content for i in ordered if self._blocks[i].content
                     )
                 )
 
-        # Sort final_kept back into priority order for output
-        priority_idx = {b.id: _priority_rank(b.priority) for b in self._blocks}
-        final_sorted = sorted(final_kept, key=lambda x: priority_idx[x[0].id])
-
-        # Sort decisions in evaluation order (priority, then original index)
-        original_order = {b.id: i for i, b in enumerate(self._blocks)}
-        decisions.sort(key=lambda d: (original_order.get(d.block_id, 999),))
-
-        # ── Build output text ─────────────────────────────────────────
-        parts = [text for _, text, _ in final_sorted]
-        output_text = self.separator.join(parts)
-
-        output_tokens = sum(t for _, _, t in final_sorted)
-        final_order = [b.id for b, _, _ in final_sorted]
-
-        t_end = time.perf_counter()
-        compile_time_ms = (t_end - t_start) * 1000.0
+        if output_tokens > self.budget:
+            survivors = self._fit(survivors, parts, decisions, strict)
+            output = None
+        if output is None:
+            output = self.separator.join(parts[i] for i in survivors)
+            output_tokens = count_tokens(output)
 
         report = CompileReport(
             input_blocks=len(self._blocks),
-            output_blocks=len(final_sorted),
-            input_tokens=input_tokens_total,
+            output_blocks=len(survivors),
+            input_tokens=input_tokens,
             output_tokens=output_tokens,
             budget=self.budget,
-            compile_time_ms=compile_time_ms,
+            compile_time_ms=(time.perf_counter() - started) * 1000,
             decisions=decisions,
-            final_order=final_order,
+            final_order=[self._blocks[i].id for i in survivors],
         )
+        return CompiledResult(text=output, report=report)
 
-        return CompiledResult(text=output_text, report=report)
+
+def _remove_for_budget(decision: Decision) -> None:
+    decision.action = Action.REMOVED
+    decision.reason = "over total budget"
+    decision.tokens_after = 0
+    decision.method = None
+
+
+__all__ = [
+    "Action",
+    "CompileReport",
+    "CompiledResult",
+    "ContextPack",
+    "Decision",
+    "PackBlock",
+    "pack_prompt",
+]

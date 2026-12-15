@@ -10,12 +10,4 @@ pattern:
 action:
   operations:
   - type: md_normalize_heading_levels
-  - type: regex_replace
-    pattern: \n(#{1,6} .+)\n(?!\n)
-    replacement: '
-
-      \1
-
-
-      '
   compression_hint: 0.02

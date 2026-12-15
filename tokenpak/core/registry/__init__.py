@@ -10,17 +10,17 @@ Hardened for stability:
 
 import atexit
 import hashlib
+import heapq
 import logging
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Generator, List, Optional
 
-if TYPE_CHECKING:
-    pass
+from tokenpak.core._limits import check_count
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +67,7 @@ def _default_registry_db_path() -> str:
 
 def _cleanup_all_registries() -> None:
     """Cleanup hook for process exit."""
-    for reg in _REGISTRIES:
+    for reg in tuple(_REGISTRIES):  # close() unregisters each instance
         try:
             reg.close()
         except Exception:
@@ -130,7 +130,11 @@ class BlockRegistry:
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._closed = False
-        self._init_db()
+        try:
+            self._init_db()
+        except Exception:
+            self.close()
+            raise
 
         # Register for cleanup
         _REGISTRIES.append(self)
@@ -179,12 +183,17 @@ class BlockRegistry:
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_type ON blocks(file_type)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_hash ON blocks(content_hash)")
+        # Older registries predate slice IDs. The column must exist before
+        # its index can be created, including when two readers upgrade at once.
+        if not any(row[1] == "slice_id" for row in conn.execute("PRAGMA table_info(blocks)")):
+            try:
+                conn.execute("ALTER TABLE blocks ADD COLUMN slice_id TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                if not any(
+                    row[1] == "slice_id" for row in conn.execute("PRAGMA table_info(blocks)")
+                ):
+                    raise
         conn.execute("CREATE INDEX IF NOT EXISTS idx_slice ON blocks(slice_id)")
-        # Migration: add slice_id column to existing DBs
-        try:
-            conn.execute("ALTER TABLE blocks ADD COLUMN slice_id TEXT NOT NULL DEFAULT ''")
-        except Exception:
-            pass  # Column already exists
         conn.commit()
 
     @contextmanager
@@ -301,51 +310,52 @@ class BlockRegistry:
 
     def get_block(self, path: str) -> Optional[Block]:
         """Retrieve a block by path."""
-        conn = self._get_connection()
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM blocks WHERE path = ?", (self._path_parameter(path),)
-        ).fetchone()
-        conn.row_factory = None
-        if not row:
-            return None
-        return self._block_from_row(row)
+        with closing(self._get_connection().cursor()) as cursor:
+            cursor.row_factory = sqlite3.Row
+            row = cursor.execute(
+                "SELECT * FROM blocks WHERE path = ?", (self._path_parameter(path),)
+            ).fetchone()
+            return self._block_from_row(row) if row else None
 
     def list_blocks(self, file_type: Optional[str] = None) -> List[Block]:
-        """List all blocks, optionally filtered by type."""
-        conn = self._get_connection()
-        conn.row_factory = sqlite3.Row
-        if file_type:
-            rows = conn.execute(
-                "SELECT * FROM blocks WHERE file_type = ? ORDER BY path", (file_type,)
-            ).fetchall()
-        else:
-            rows = conn.execute("SELECT * FROM blocks ORDER BY path").fetchall()
-        conn.row_factory = None
-        return [self._block_from_row(r) for r in rows]
+        """List blocks in path order without materializing intermediate rows."""
+        with closing(self._get_connection().cursor()) as cursor:
+            cursor.row_factory = sqlite3.Row
+            if file_type:
+                cursor.execute(
+                    "SELECT * FROM blocks WHERE file_type = ? ORDER BY path", (file_type,)
+                )
+            else:
+                cursor.execute("SELECT * FROM blocks ORDER BY path")
+            return [self._block_from_row(row) for row in cursor]
 
     def search(self, query: str, top_k: int = 10) -> List[Block]:
-        """Simple keyword search across compressed content."""
-        conn = self._get_connection()
-        conn.row_factory = sqlite3.Row
+        """Stream ranked matches and materialize only the best top_k blocks."""
+        check_count(top_k, "top_k")
         terms = query.lower().split()
-        if not terms:
+        if not top_k or not terms:
             return []
 
-        rows = conn.execute("SELECT * FROM blocks").fetchall()
-        conn.row_factory = None
+        def matches(cursor: sqlite3.Cursor) -> Generator[tuple[int, sqlite3.Row], None, None]:
+            for row in cursor:
+                content = row["compressed_content"].lower()
+                path = row["path"]
+                if isinstance(path, bytes):
+                    # Legacy BLOBs may be opaque bytes. Follow get_block's
+                    # decoding rules instead of assuming every BLOB is text.
+                    path = self._block_from_row(row).path
+                path = path.lower()
+                hits = sum(1 for term in terms if term in content or term in path)
+                if hits:
+                    yield hits, row
 
-        scored = []
-        for row in rows:
-            block = self._block_from_row(row)
-            content_lower = block.compressed_content.lower()
-            path_lower = block.path.lower()
-            score = sum(1 for term in terms if term in content_lower or term in path_lower)
-            if score > 0:
-                scored.append((score / len(terms), block))
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [block for _, block in scored[:top_k]]
+        # Python lower() preserves the Unicode matching behavior, unlike
+        # SQLite's built-in lower(). Equal scores retain original row order.
+        with closing(self._get_connection().cursor()) as cursor:
+            cursor.row_factory = sqlite3.Row
+            cursor.execute("SELECT * FROM blocks ORDER BY rowid")
+            best = heapq.nlargest(top_k, matches(cursor), key=lambda item: item[0])
+            return [self._block_from_row(row) for _, row in best]
 
     def get_stats(self) -> Dict[str, Any]:
         """Get registry statistics."""
@@ -401,3 +411,6 @@ class BlockRegistry:
 
     def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         self.close()
+
+
+__all__ = ["Block", "BlockRegistry", "LEGACY_CWD_DB_PATH", "TYPE_CHECKING"]

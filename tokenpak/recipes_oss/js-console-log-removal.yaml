@@ -13,7 +13,7 @@ pattern:
 action:
   operations:
   - type: regex_replace
-    pattern: ^\s*console\.(log|debug|info|warn)\(.*\);\s*$
+    pattern: ^[ \t]*console\.(log|debug|info)\([^;\n]*\);[ \t]*$
     replacement: ''
     flags: multiline
   compression_hint: 0.05

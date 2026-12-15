@@ -1,14 +1,13 @@
 """Unit tests for citation_tracker.py (Part A — Citation-Mapped Utility Scoring)."""
 
-import pytest
-
-pytest.importorskip("tokenpak.citation_tracker", reason="module not available in current build")
 import json
 import os
 import tempfile
 
 import pytest
-from tokenpak.citation_tracker import (
+
+from tokenpak.compression.wire import make_slice_id, pack
+from tokenpak.telemetry.citation_tracker import (
     CITE_DELTA,
     DECAY_DELTA,
     SCORE_MAX,
@@ -18,7 +17,6 @@ from tokenpak.citation_tracker import (
     track_citations,
     update_utility,
 )
-from tokenpak.wire import make_slice_id, pack
 
 # ---------------------------------------------------------------------------
 # make_slice_id
@@ -235,7 +233,7 @@ class TestUpdateUtility:
 
 class TestBudgetUtilityIntegration:
     def test_utility_weight_modulates_importance(self):
-        from tokenpak.budget import BudgetBlock, quadratic_allocate
+        from tokenpak.telemetry.budget_allocator import BudgetBlock, quadratic_allocate
 
         # Two identical blocks except utility_weight
         hot = BudgetBlock(
@@ -260,7 +258,7 @@ class TestBudgetUtilityIntegration:
         assert allocs["hot"] > allocs["cold"]
 
     def test_utility_weight_neutral_keeps_parity(self):
-        from tokenpak.budget import BudgetBlock, quadratic_allocate
+        from tokenpak.telemetry.budget_allocator import BudgetBlock, quadratic_allocate
 
         # Two identical blocks with neutral utility_weight
         a = BudgetBlock(

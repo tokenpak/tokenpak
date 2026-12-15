@@ -6,6 +6,6 @@ pattern:
 action:
   operations:
   - type: regex_replace
-    pattern: (?<=["\s:,])([A-Za-z0-9+/]{64,}={0,2})(?=["\s,}])
-    replacement: \1[:64]...
+    pattern: (?<=["\s:,])([A-Za-z0-9+/]{64})[A-Za-z0-9+/]{4,}={0,2}(?=["\s,}])
+    replacement: \1...
   compression_hint: 0.15

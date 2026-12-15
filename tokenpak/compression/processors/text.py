@@ -1,9 +1,9 @@
-"""Text processor for markdown, plaintext, and HTML files.
-
-Pre-compiled regex patterns for ~30% faster processing.
-"""
+# SPDX-License-Identifier: Apache-2.0
+"""Local text excerpts for Markdown, plaintext and HTML."""
 
 import re
+
+from .._text_markers import FENCE, IMPORTANT_LINE
 
 # ============================================================
 # PRE-COMPILED PATTERNS (module-level for reuse)
@@ -49,7 +49,7 @@ class TextProcessor:
 
     def process(self, content: str, path: str = "") -> str:
         """
-        Compress text content while preserving meaning.
+        Produce a shorter excerpt. Keep the original for edits and verification.
 
         Aggressive strategy (default):
         - Keep all headers (# ## ###)
@@ -61,36 +61,37 @@ class TextProcessor:
         - Remove excessive blank lines
         - Strip HTML tags for .html files
         """
-        if path.endswith((".html", ".htm")):
+        if path.lower().endswith((".html", ".htm")):
             content = self._strip_html(content)
 
         lines = content.split("\n")
         result = []
-        in_code_block = False
-        in_frontmatter = False
+        marker = ""
         prev_blank = False
         kept_in_section = 0
 
+        # A leading horizontal rule alone is not YAML frontmatter.
+        start = 0
+        if lines[0].strip() == "---":
+            for index, line in enumerate(lines[1:], 1):
+                if line.strip() in ("---", "..."):
+                    if any(re.match(r"^[\w.-]+:", s) for s in lines[1:index]):
+                        start = index + 1
+                    break
+
         for i, line in enumerate(lines):
+            if i < start:
+                continue
             stripped = line.strip()
 
-            # Handle YAML frontmatter
-            if i == 0 and stripped == "---":
-                in_frontmatter = True
-                continue
-            if in_frontmatter:
-                if stripped == "---":
-                    in_frontmatter = False
-                continue
-
-            # Handle fenced code blocks
-            if stripped.startswith("```"):
-                in_code_block = not in_code_block
-                result.append(line)
-                prev_blank = False
-                continue
-
-            if in_code_block:
+            # A shorter or different marker inside an example is literal code.
+            if marker or stripped.startswith(("\x60\x60\x60", "~~~")):
+                fence = FENCE.match(line)
+                if fence:
+                    if not marker:
+                        marker = fence[1]
+                    elif fence[1].startswith(marker) and not fence[2].strip():
+                        marker = ""
                 result.append(line)
                 prev_blank = False
                 continue
@@ -103,22 +104,27 @@ class TextProcessor:
                 continue
             prev_blank = False
 
-            # In aggressive mode, cap detail per section
-            if self.aggressive and kept_in_section >= 5 and not stripped.startswith("#"):
-                # Still allow occasional bullet with strong signal
-                if _BULLET.match(line) and self._has_signal(stripped):
-                    pass  # Allow through
-                else:
-                    continue
-
-            # Headers — always keep
+            # Keep headings and test failures even after ordinary detail is capped.
             if stripped.startswith("#"):
                 result.append(line)
                 kept_in_section = 0
                 continue
+            # Prefix diagnostics start with one of these letters. Typed
+            # exceptions and file locations can start anywhere but need ':'.
+            if (stripped[0] in "[AaEeFfNnPpTt" or ":" in stripped) and IMPORTANT_LINE.match(
+                stripped
+            ):
+                result.append(line)
+                continue
+            listed = (stripped[0] in "-*+•" and _BULLET.match(stripped)) or (
+                stripped[0].isdecimal() and _NUMBERED.match(stripped)
+            )
+            if self.aggressive and kept_in_section >= 5:
+                if not (listed and self._has_signal(stripped)):
+                    continue
 
             # Bullet/numbered points — truncate aggressively (using compiled patterns)
-            if _BULLET.match(line) or _NUMBERED.match(line):
+            if listed:
                 max_len = 80 if self.aggressive else 120
                 if len(stripped) > max_len:
                     result.append(line[:max_len].rsplit(" ", 1)[0] + "…")
@@ -148,7 +154,7 @@ class TextProcessor:
                 result.append(line)
             kept_in_section += 1
 
-        return "\n".join(result).strip()
+        return "\n".join(result).strip("\r\n")
 
     def _has_signal(self, line: str) -> bool:
         """Check if line contains high-signal keywords."""
@@ -177,7 +183,6 @@ class TextProcessor:
             "click here",
             "subscribe",
             "follow us",
-            "source:",
             "prepared by:",
             "powered by",
             "copyright",

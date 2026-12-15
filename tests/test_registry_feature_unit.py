@@ -1,12 +1,9 @@
-"""Unit tests for tokenpak.registry and tokenpak.pro.feature_matrix."""
+"""Unit tests for tokenpak.core.registry and tokenpak.pro.feature_matrix."""
 
-import pytest
-
-pytest.importorskip("tokenpak.registry", reason="module not available in current build")
 import pytest
 
 # ── Registry ──────────────────────────────────────────────────────────────────
-from tokenpak.registry import Block, BlockRegistry
+from tokenpak.core.registry import Block, BlockRegistry
 
 
 def _reg(tmp_path):
@@ -151,69 +148,74 @@ def test_block_slice_id_autogen():
 
 
 # ── FeatureMatrix ─────────────────────────────────────────────────────────────
-from tokenpak.pro.feature_matrix import ADAPTERS, FEATURES, FeatureMatrix
+@pytest.fixture
+def matrix_module():
+    return pytest.importorskip("tokenpak.pro.feature_matrix", reason="optional Pro feature matrix")
 
-FM = FeatureMatrix()
+
+@pytest.fixture
+def features(matrix_module):
+    return matrix_module.FeatureMatrix()
 
 
 # 14. anthropic supports function_calling and streaming
-def test_anthropic_core_features():
-    assert FM.is_supported("anthropic", "function_calling") is True
-    assert FM.is_supported("anthropic", "streaming") is True
+def test_anthropic_core_features(features):
+    assert features.is_supported("anthropic", "function_calling") is True
+    assert features.is_supported("anthropic", "streaming") is True
 
 
 # 15. google does NOT support function_calling (base matrix)
-def test_google_no_function_calling():
-    assert FM.is_supported("google", "function_calling") is False
+def test_google_no_function_calling(features):
+    assert features.is_supported("google", "function_calling") is False
 
 
 # 16. tokenpak-anthropic supports workflow (extra)
-def test_tokenpak_anthropic_workflow():
-    assert FM.is_supported("tokenpak-anthropic", "workflow") is True
+def test_tokenpak_anthropic_workflow(features):
+    assert features.is_supported("tokenpak-anthropic", "workflow") is True
 
 
 # 17. plain anthropic does NOT support workflow
-def test_anthropic_no_workflow():
-    assert FM.is_supported("anthropic", "workflow") is False
+def test_anthropic_no_workflow(features):
+    assert features.is_supported("anthropic", "workflow") is False
 
 
 # 18. unknown adapter returns False
-def test_unknown_adapter():
-    assert FM.is_supported("fakeprovider", "streaming") is False
+def test_unknown_adapter(features):
+    assert features.is_supported("fakeprovider", "streaming") is False
 
 
 # 19. unknown feature returns False
-def test_unknown_feature():
-    assert FM.is_supported("anthropic", "teleportation") is False
+def test_unknown_feature(features):
+    assert features.is_supported("anthropic", "teleportation") is False
 
 
 # 20. get_fallback returns non-empty string for known feature
-def test_get_fallback_known():
-    fb = FM.get_fallback("anthropic", "workflow")
+def test_get_fallback_known(features):
+    fb = features.get_fallback("anthropic", "workflow")
     assert isinstance(fb, str) and len(fb) > 0
 
 
 # 21. get_fallback returns fallback string for unknown feature
-def test_get_fallback_unknown():
-    fb = FM.get_fallback("anthropic", "fakefeat")
+def test_get_fallback_unknown(features):
+    fb = features.get_fallback("anthropic", "fakefeat")
     assert "No fallback" in fb
 
 
 # 22. get_matrix returns all adapters and features
-def test_get_matrix_shape():
-    matrix = FM.get_matrix()
-    for adapter in ADAPTERS:
+def test_get_matrix_shape(features, matrix_module):
+    matrix = features.get_matrix()
+    for adapter in matrix_module.ADAPTERS:
         assert adapter in matrix
-        for feature in FEATURES:
+        for feature in matrix_module.FEATURES:
             assert feature in matrix[adapter]
             assert isinstance(matrix[adapter][feature], bool)
 
 
 # 23. tokenpak-google inherits google base + workflow=True
-def test_tokenpak_google_workflow_true():
-    assert FM.is_supported("tokenpak-google", "workflow") is True
+def test_tokenpak_google_workflow_true(features):
+    assert features.is_supported("tokenpak-google", "workflow") is True
 
 
 # 24. tokenpak-google streaming still True (inherited)
-def test_tokenpak_google_streaming_inherited():
-    assert FM.is_supported("tokenpak-google", "streaming") is True
+def test_tokenpak_google_streaming_inherited(features):
+    assert features.is_supported("tokenpak-google", "streaming") is True

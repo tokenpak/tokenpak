@@ -7,7 +7,6 @@ pattern:
   - __init__.py
 action:
   operations:
-  - type: dedup_consecutive_lines
-    strip_before_compare: true
+  - type: python_import_dedup
   - type: python_init_dedup_all_entries
   compression_hint: 0.15
