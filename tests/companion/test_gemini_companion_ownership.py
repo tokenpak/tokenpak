@@ -19,6 +19,7 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import threading
 from pathlib import Path
 from unittest.mock import patch
@@ -649,6 +650,13 @@ MALFORMED_DOCUMENTS = {
     "string root": b'"x"',
     "number root": b"1.5",
     "bool root": b"true",
+    # Not JSON (NaN, Infinity), or a number Python reads as infinite and would
+    # write back as ``Infinity``, which the clients' JSON readers refuse.
+    "NaN": b'{"x": NaN}',
+    "Infinity": b'{"a": {"b": Infinity}}',
+    "-Infinity": b'{"x": [-Infinity]}',
+    "float too large": b'{"x": 1e400, "y": 1}',
+    "negative float too large": b'{"x": [-1e400]}',
 }
 
 
@@ -2008,3 +2016,249 @@ class TestAtomicWriteText:
         with pytest.raises(ValueError, match="cannot be encoded as UTF-8; left unchanged"):
             atomic_write_text(target, "rules \ud800")
         assert list(tmp_path.iterdir()) == []
+
+
+class TestNumbersAreWrittenBackAsTheClientsReadThem:
+    """Every number TokenPak writes back is one a strict JSON reader takes."""
+
+    @staticmethod
+    def _strict(raw: str) -> object:
+        def refuse(name: str) -> object:
+            raise AssertionError(f"{name} written")
+
+        return json.loads(raw, parse_constant=refuse)
+
+    def test_finite_numbers_survive_install_and_uninstall(self, tmp_path):
+        target = tmp_path / "settings.json"
+        big = 10**400
+        original = (
+            '{"a": 1.5, "b": -0.0, "c": 1e308, "d": -1e-320, "e": 0, "f": '
+            + str(big)
+            + ', "g": [2.5e-3]}'
+        )
+        target.write_text(original, encoding="utf-8")
+        mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target)
+        hooks.install_gemini_hooks(target)
+        installed = self._strict(target.read_text(encoding="utf-8"))
+        assert installed["f"] == big
+        assert installed["c"] == 1e308
+        mcp_config.unregister_mcp("gemini", config_path=target)
+        hooks.clean_gemini_hooks(target)
+        assert self._strict(target.read_text(encoding="utf-8")) == json.loads(original)
+
+    @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")], ids=str)
+    def test_writer_refuses_a_number_that_is_not_finite(self, tmp_path, value):
+        from tokenpak.companion.gemini import _atomic_io
+
+        target = tmp_path / "settings.json"
+        with pytest.raises(ValueError, match="not finite"):
+            _atomic_io.write_json_object(target, {"x": [value]})
+        assert not target.exists()
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("content", [b'{"x": 1e400}', b'{"x": NaN}'], ids=["1e400", "NaN"])
+    def test_launcher_and_doctor_refuse_and_keep_the_file(
+        self, tmp_path, monkeypatch, capsys, content
+    ):
+        gem = _fake_binary(tmp_path / "bin" / "gemini")
+        env = _isolated_env(tmp_path, TOKENPAK_GEMINI_BINARY=str(gem))
+        _apply_env(monkeypatch, env)
+        paths = clients.resolve_paths(env)
+        paths.gemini_settings.parent.mkdir(parents=True, exist_ok=True)
+        paths.gemini_settings.write_bytes(content)
+        assert launcher.main([], client="gemini", install_only=True) == 8
+        assert paths.gemini_settings.read_bytes() == content
+        assert doctor.run(client="gemini") != 0
+        assert paths.gemini_settings.read_bytes() == content
+
+
+def _leave_uninstalled_antigravity(tmp_path, monkeypatch) -> tuple[dict, Path]:
+    """Install for Antigravity, uninstall, then remove ``agy``: what a user is left with."""
+    agy = _fake_binary(tmp_path / "bin" / ("agy.exe" if os.name == "nt" else "agy"))
+    env = _isolated_env(
+        tmp_path,
+        TOKENPAK_ANTIGRAVITY_BINARY=str(agy),
+        # Keep the machine's own installed apps out of the lookup.
+        LOCALAPPDATA=str(tmp_path / "localappdata"),
+        APPDATA=str(tmp_path / "appdata"),
+    )
+    _apply_env(monkeypatch, env)
+    assert launcher.main([], client="antigravity", install_only=True) == 0
+    assert uninstall.main([], client="antigravity") == 0
+    agy.unlink()
+    return env, clients.resolve_paths(env).antigravity_config_dir
+
+
+class TestUninstalledClientIsNotFoundAgain:
+    def test_leftovers_are_not_an_antigravity_install(self, tmp_path, monkeypatch):
+        env, config_dir = _leave_uninstalled_antigravity(tmp_path, monkeypatch)
+        assert config_dir.is_dir()  # the lock files stay, by design
+        assert clients.find_antigravity_app(env) is None
+        assert clients.resolve_target_clients(None, env, include_config_only=True) == []
+        before = sorted(str(q) for q in config_dir.rglob("*"))
+        assert launcher.main([], client=None, install_only=True) == 4
+        assert sorted(str(q) for q in config_dir.rglob("*")) == before
+        from tokenpak.cli.commands import integrate
+
+        assert integrate._detect_antigravity_cli() is None
+
+    def test_leftover_names_match_what_tokenpak_writes(self):
+        from tokenpak.companion.codex import skills_installer
+        from tokenpak.companion.gemini import _atomic_io
+
+        assert clients._TOKENPAK_LEFTOVERS == {
+            _atomic_io.STATE_DIR_NAME,
+            ".skills" + skills_installer._LOCK_SUFFIX,
+        }
+
+    @pytest.mark.parametrize(
+        ("layout", "in_use"),
+        [
+            ([], True),  # a folder TokenPak never touched counts, as before
+            (["skills/"], True),
+            (["settings.json"], True),
+            ([".tpk-companion/", "skills/"], False),
+            ([".skills.tokenpak-install.lock"], False),
+            ([".tpk-companion/", "mcp_config.json"], True),
+            ([".tpk-companion/", "skills/x.md"], True),
+            ([".tpk-companion/", "skills"], True),  # a file named skills is not the folder
+        ],
+        ids=str,
+    )
+    def test_config_folder_rule(self, tmp_path, monkeypatch, layout, in_use):
+        from tokenpak.cli.commands import integrate
+
+        folder = tmp_path / "home" / ".gemini" / "config"
+        folder.mkdir(parents=True)
+        for name in layout:
+            item = folder / name.rstrip("/")
+            if name.endswith("/"):
+                item.mkdir(parents=True)
+            else:
+                item.parent.mkdir(parents=True, exist_ok=True)
+                item.write_text("x", encoding="utf-8")
+        assert clients.config_dir_in_use(folder) is in_use
+        assert integrate._config_dir_in_use(folder) is in_use
+
+    def test_a_missing_folder_is_not_in_use(self, tmp_path):
+        from tokenpak.cli.commands import integrate
+
+        assert clients.config_dir_in_use(tmp_path / "absent") is False
+        assert integrate._config_dir_in_use(tmp_path / "absent") is False
+
+
+class TestIntegrateFindsWhatTheCompanionFinds:
+    """``tokenpak integrate`` and the companion read the same places (one rule, two copies)."""
+
+    EXE = ".exe" if os.name == "nt" else ""
+
+    def _layouts(self, tmp_path):
+        home = tmp_path / "home"
+        agy, gem = f"agy{self.EXE}", ("gemini.cmd" if os.name == "nt" else "gemini")
+        return {
+            "nothing": ({}, []),
+            "agy on PATH": ({}, [f"path/{agy}"]),
+            "agy named by TOKENPAK_ANTIGRAVITY_BINARY": (
+                {"TOKENPAK_ANTIGRAVITY_BINARY": str(tmp_path / "tools" / agy)},
+                [f"tools/{agy}"],
+            ),
+            "missing TOKENPAK_ANTIGRAVITY_BINARY": (
+                {"TOKENPAK_ANTIGRAVITY_BINARY": str(tmp_path / "tools" / agy)},
+                [f"path/{agy}"],
+            ),
+            "agy in ~/.gemini/bin": ({}, [f"home/.gemini/bin/{agy}"]),
+            "agy in ~/.antigravity/bin": ({}, [f"home/.antigravity/bin/{agy}"]),
+            "agy in ~/.local/bin": ({}, [f"home/.local/bin/{agy}"]),
+            "empty Antigravity config folder": ({}, ["home/.gemini/config/"]),
+            "Antigravity config with a file": ({}, ["home/.gemini/config/mcp_config.json"]),
+            "only TokenPak leftovers": (
+                {},
+                ["home/.gemini/config/.tpk-companion/x.lock", "home/.gemini/config/skills/"],
+            ),
+            "TOKENPAK_ANTIGRAVITY_CONFIG_DIR": (
+                {"TOKENPAK_ANTIGRAVITY_CONFIG_DIR": str(tmp_path / "agycfg")},
+                ["agycfg/hooks.json"],
+            ),
+            "gemini on PATH": ({}, [f"path/{gem}"]),
+            "gemini named by TOKENPAK_GEMINI_BINARY": (
+                {"TOKENPAK_GEMINI_BINARY": str(tmp_path / "tools" / gem)},
+                [f"tools/{gem}"],
+            ),
+            "missing TOKENPAK_GEMINI_BINARY": (
+                {"TOKENPAK_GEMINI_BINARY": str(tmp_path / "tools" / gem)},
+                [f"path/{gem}"],
+            ),
+            "~/.gemini/settings.json": ({}, ["home/.gemini/settings.json"]),
+            "GEMINI_CLI_HOME": (
+                {"GEMINI_CLI_HOME": str(tmp_path / "cli-home")},
+                ["cli-home/.gemini/settings.json"],
+            ),
+            "GEMINI_CLI_HOME ending in .gemini": (
+                {"GEMINI_CLI_HOME": str(tmp_path / "cli-home" / ".gemini")},
+                ["cli-home/.gemini/settings.json"],
+            ),
+            "settings outside GEMINI_CLI_HOME": (
+                {"GEMINI_CLI_HOME": str(tmp_path / "cli-home")},
+                ["home/.gemini/settings.json"],
+            ),
+            "TOKENPAK_GEMINI_CONFIG_DIR": (
+                {"TOKENPAK_GEMINI_CONFIG_DIR": str(tmp_path / "gcfg")},
+                ["gcfg/settings.json", "gcfg/config/"],
+            ),
+            "npm folder in APPDATA": (
+                {"APPDATA": str(tmp_path / "appdata")},
+                ["appdata/npm/gemini.cmd"],
+            ),
+            "gemini in ~/.local/bin": ({}, ["home/.local/bin/gemini"]),
+            "Antigravity app in LOCALAPPDATA": (
+                {"LOCALAPPDATA": str(tmp_path / "local")},
+                ["local/Programs/antigravity/Antigravity.exe"],
+            ),
+        }, home
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "nothing",
+            "agy on PATH",
+            "agy named by TOKENPAK_ANTIGRAVITY_BINARY",
+            "missing TOKENPAK_ANTIGRAVITY_BINARY",
+            "agy in ~/.gemini/bin",
+            "agy in ~/.antigravity/bin",
+            "agy in ~/.local/bin",
+            "empty Antigravity config folder",
+            "Antigravity config with a file",
+            "only TokenPak leftovers",
+            "TOKENPAK_ANTIGRAVITY_CONFIG_DIR",
+            "gemini on PATH",
+            "gemini named by TOKENPAK_GEMINI_BINARY",
+            "missing TOKENPAK_GEMINI_BINARY",
+            "~/.gemini/settings.json",
+            "GEMINI_CLI_HOME",
+            "GEMINI_CLI_HOME ending in .gemini",
+            "settings outside GEMINI_CLI_HOME",
+            "TOKENPAK_GEMINI_CONFIG_DIR",
+            "npm folder in APPDATA",
+            "gemini in ~/.local/bin",
+            "Antigravity app in LOCALAPPDATA",
+        ],
+    )
+    def test_same_clients_found(self, tmp_path, monkeypatch, case):
+        from tokenpak.cli.commands import integrate
+
+        layouts, home = self._layouts(tmp_path)
+        extra, files = layouts[case]
+        (tmp_path / "path").mkdir()
+        env = _isolated_env(tmp_path, PATH=str(tmp_path / "path"), **extra)
+        for key in ("APPDATA", "LOCALAPPDATA"):
+            env.setdefault(key, str(tmp_path / f"no-{key.lower()}"))
+        _apply_env(monkeypatch, env)
+        for name in files:
+            item = tmp_path / name.rstrip("/")
+            if name.endswith("/"):
+                item.mkdir(parents=True, exist_ok=True)
+            else:
+                _fake_binary(item)
+        found = clients.detect_available_clients(include_config_only=True)
+        assert (integrate._detect_antigravity_cli() is not None) is ("antigravity" in found)
+        assert (integrate._detect_gemini_cli() is not None) is ("gemini" in found)
