@@ -263,3 +263,75 @@ def test_responses_inputs_keep_the_latest_task_and_tool_results():
 def test_bad_simulation_options_report_the_field(option, value):
     with pytest.raises(ValueError, match=option.removesuffix("_override")):
         evaluate_reroute({}, **{option: value})
+
+
+@pytest.mark.parametrize("shape", ["minimal", "no_id", "no_status", "current", "without_rowid"])
+def test_session_scan_with_older_column_sets(tmp_path, shape):
+    """Both forecast paths work without migrating or fetching prompt text."""
+    db = tmp_path / "history.db"
+    sid = "review 'June'?"
+    with closing(sqlite3.connect(db)) as conn:
+        if shape == "minimal":
+            conn.execute("CREATE TABLE requests(session_id TEXT, input_tokens INTEGER, body TEXT)")
+        elif shape == "no_id":
+            conn.execute(
+                "CREATE TABLE requests(session_id TEXT, input_tokens INTEGER, status_code INTEGER, "
+                "timestamp TEXT, cache_read_tokens INTEGER, body TEXT)"
+            )
+        elif shape == "no_status":
+            conn.execute(
+                "CREATE TABLE requests(id INTEGER, session_id TEXT, input_tokens INTEGER, "
+                "model TEXT, cache_read_tokens INTEGER, body TEXT)"
+            )
+        elif shape == "without_rowid":
+            conn.execute(
+                "CREATE TABLE requests(id INTEGER PRIMARY KEY, session_id TEXT, "
+                "input_tokens INTEGER, body TEXT) WITHOUT ROWID"
+            )
+        else:
+            conn.execute(
+                "CREATE TABLE requests(id INTEGER PRIMARY KEY, session_id TEXT, input_tokens INTEGER, "
+                "model TEXT, cache_read_tokens INTEGER, cache_creation_tokens INTEGER, "
+                "status_code INTEGER, timestamp TEXT, body TEXT)"
+            )
+
+        # An invalid UTF-8 payload would fail a SELECT * even on a small DB.
+        if shape != "without_rowid":
+            conn.executemany(
+                "INSERT INTO requests(session_id, input_tokens, body) VALUES (?, ?, CAST(x'ff' AS TEXT))",
+                [(sid, 100), (sid, 5200), ("", 123), (None, 123)],
+            )
+        else:
+            conn.executemany(
+                "INSERT INTO requests(id, session_id, input_tokens, body) VALUES (?, ?, ?, CAST(x'ff' AS TEXT))",
+                [(2, sid, 5200), (1, sid, 100)],
+            )
+        if shape in {"current", "no_id"}:
+            conn.execute("UPDATE requests SET status_code = 299, timestamp = datetime('now')")
+            conn.execute(
+                "INSERT INTO requests(session_id, input_tokens, timestamp, status_code) "
+                "VALUES (?, 19000, datetime('now'), 429)",
+                (sid,),
+            )
+        if shape == "no_status":
+            # Insertion order and declared order differ.
+            conn.execute("UPDATE requests SET id = rowid")
+            conn.execute(
+                "INSERT INTO requests(id, session_id, input_tokens) VALUES (0, ?, 10)", (sid,)
+            )
+        warm = shape in {"current", "no_id", "no_status"}
+        if warm:
+            conn.execute("UPDATE requests SET cache_read_tokens = 100 WHERE input_tokens = 5200")
+        conn.commit()
+    original = db.read_bytes()
+    found = scan_recent_reroute_opportunities(db, hours=1)
+    assert found["sessions_scanned"] == 1
+    summary = found["sessions"][0]
+    assert summary["session_id"] == sid
+    assert summary["turns"] == (3 if shape == "no_status" else 2)
+    assert summary["latest_input_tokens"] == 5200
+    assert summary["cache_state"] == ("warm" if warm else "cold")
+    live = evaluate_reroute({"messages": []}, db_path=db, session_id=sid, include_handoff=False)
+    assert live.history_tokens == 5200
+    assert live.cache_state == summary["cache_state"]
+    assert db.read_bytes() == original
