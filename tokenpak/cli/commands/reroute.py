@@ -12,12 +12,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from tokenpak.proxy.reroute import CacheWarmth, RerouteDecision
+
+
+_STATUS_CONTROL_CHARS = dict.fromkeys((*range(0x20), *range(0x7F, 0xA0)))
+
+
+def _clean_status_text(value: object) -> str:
+    return str(value).translate(_STATUS_CONTROL_CHARS)
 
 
 def _default_monitor_db() -> Path:
@@ -183,9 +191,9 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
         print()
         rows: list[list[str]] = []
         for s in scan["sessions"][:10]:
-            sid = str(s["session_id"])
+            sid = _clean_status_text(s["session_id"])
             sid_disp = sid if len(sid) <= 18 else sid[:15] + "..."
-            mod = str(s["model"] or "default")[:22]
+            mod = _clean_status_text(s["model"] or "default")[:22]
             cstate = str(s["cache_state"])
             c_role = "ok" if cstate == "warm" else ("warn" if cstate == "expired" else "dim")
             act = str(s["action"])
@@ -206,11 +214,11 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
             alignments=["l", "l", "r", "l", "l", "r"],
         ):
             print(line)
-        top_sid = str(scan["sessions"][0]["session_id"])
+        top_sid = _clean_status_text(scan["sessions"][0]["session_id"])
         for line in next_steps(
             [
                 (
-                    f"tokenpak reroute check --session {top_sid}",
+                    f"tokenpak reroute check --session {shlex.quote(top_sid)}",
                     "inspect turn-by-turn break-even curve",
                 ),
                 ("TOKENPAK_REROUTE_MODE=enforce", "auto-pause with HTTP 402 + TIP Handoff Pak"),

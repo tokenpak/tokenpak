@@ -808,6 +808,12 @@
                 .replace(/"/g, '&quot;');
         }
 
+        function quotePosixArg(value) {
+            const text = String(value);
+            if (text && !/[^A-Za-z0-9_@%+=:,./-]/.test(text)) return text;
+            return "'" + text.replace(/'/g, "'\"'\"'") + "'";
+        }
+
         function fmtNum(n) {
             const v = Number(n || 0);
             if (!Number.isFinite(v)) return '0';
@@ -1148,7 +1154,7 @@
                 `${candidates} candidate${candidates === 1 ? '' : 's'} of ${scanned} sessions scanned`;
 
             const sessions = Array.isArray(scan.sessions) ? scan.sessions.slice(0, 10) : [];
-            cachedRerouteCmds = sessions.map((s) => `tokenpak reroute check --session ${s.session_id}`);
+            cachedRerouteCmds = sessions.map((s) => `tokenpak reroute check --session ${quotePosixArg(s.session_id)}`);
             const radarWrap = document.getElementById('reroute-radar-wrap');
             if (sessions.length === 0) {
                 radarWrap.innerHTML =
