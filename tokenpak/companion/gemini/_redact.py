@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Show configured URLs without the parts that can carry credentials.
 
-A proxy or gateway URL can hold a credential in its user info, path, query or
-fragment (``https://user:key@host/key?key=...``). TokenPak's startup banner,
+A proxy or gateway URL can hold a credential in its user info (the part
+before ``@``), its path, its query or its fragment. TokenPak's startup banner,
 ``tokenpak gemini doctor`` and ``tokenpak integrate`` print URLs only through
 :func:`redact_url`, which keeps the scheme, host and port and replaces every
 other part with ``<redacted>``. Setup instructions that a user copies use

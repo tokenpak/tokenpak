@@ -260,9 +260,51 @@ def _instr_codex(proxy_url: str) -> str:
     )
 
 
-def _instr_antigravity(proxy_url: str) -> str:
-    from tokenpak.companion.gemini._redact import redact_url
+# The CLI may not import ``tokenpak.companion`` (see ``.importlinter``), so
+# these two helpers repeat ``tokenpak.companion.gemini._redact``;
+# ``tests/companion/test_gemini_companion_ownership.py`` runs every redaction
+# case through both copies.
+_REDACTED = "<redacted>"
+_UNPARSEABLE_URL = "<redacted URL>"
+_PROXY_URL_PLACEHOLDER = "<your TokenPak proxy URL>"
 
+
+def _redact_url(url: object) -> str:
+    """Return *url* with user info, path, query and fragment redacted."""
+    from urllib.parse import urlsplit
+
+    if not isinstance(url, str):
+        return _UNPARSEABLE_URL
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return _UNPARSEABLE_URL
+    host = parts.hostname
+    if not parts.scheme or not host:
+        return _UNPARSEABLE_URL
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    if parts.username is not None or parts.password is not None:
+        netloc = f"{_REDACTED}@{netloc}"
+    path = parts.path if parts.path in ("", "/") else f"/{_REDACTED}"
+    query = f"?{_REDACTED}" if parts.query else ""
+    fragment = f"#{_REDACTED}" if parts.fragment else ""
+    shown = f"{parts.scheme}://{netloc}{path}{query}{fragment}"
+    return "".join(
+        ch if " " < ch < "\x7f" else ch.encode("unicode_escape").decode() for ch in shown
+    )
+
+
+def _url_or_placeholder(url: object) -> str:
+    """Return *url* when it has nothing to redact, else a placeholder."""
+    if isinstance(url, str) and _redact_url(url) == url.strip():
+        return url.strip()
+    return _PROXY_URL_PLACEHOLDER
+
+
+def _instr_antigravity(proxy_url: str) -> str:
     return (
         f"Launch Antigravity CLI (`agy`) with the TokenPak companion:\n\n"
         f"    tokenpak gemini --client antigravity\n\n"
@@ -270,20 +312,18 @@ def _instr_antigravity(proxy_url: str) -> str:
         f"(CLI, Desktop, and IDE) without launching:\n\n"
         f"    tokenpak gemini --client antigravity --install-only\n"
         f"    tokenpak gemini doctor --client antigravity\n\n"
-        f"Companion MCP tools connect to the local TokenPak proxy at {redact_url(proxy_url)}."
+        f"Companion MCP tools connect to the local TokenPak proxy at {_redact_url(proxy_url)}."
     )
 
 
 def _instr_gemini_cli(proxy_url: str) -> str:
     # A configured URL can carry a gateway credential; never print it in a
     # copyable setup line (the launcher still passes the real value).
-    from tokenpak.companion.gemini._redact import url_or_placeholder
-
     return (
         f"Launch Gemini CLI (`gemini`) with TokenPak companion + proxy routing:\n\n"
         f"    tokenpak gemini --client gemini\n\n"
         f"Or point Gemini CLI directly at the TokenPak proxy with:\n\n"
-        f"    {_env('GOOGLE_GEMINI_BASE_URL', url_or_placeholder(proxy_url))}\n"
+        f"    {_env('GOOGLE_GEMINI_BASE_URL', _url_or_placeholder(proxy_url))}\n"
         f'    gemini -p "your prompt"\n\n'
         f"Provision MCP, lifecycle hooks, GEMINI.md, and skills without launching:\n"
         f"    tokenpak gemini --client gemini --install-only"

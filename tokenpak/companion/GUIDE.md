@@ -44,12 +44,18 @@ TokenPak changes only what it can prove it wrote:
   `<!-- tokenpak-companion:begin sha256=... -->` and `<!-- tokenpak-companion:end -->`
   marker lines, and only while the block's text still matches the digest in the
   begin marker. Text around the block, line endings, examples in code fences,
-  and a block you edited are left as they are.
+  and a block you edited are left as they are. When the file ends inside an
+  unclosed code fence or HTML comment, TokenPak adds no block (it would not be
+  read as rules) and `tokenpak gemini doctor` says why. Uninstall gives your
+  file back as it was and deletes `GEMINI.md` only when TokenPak created it.
 - In `settings.json`, `mcp_config.json` and `hooks.json` it records the digest of
   each value it writes in `.tokenpak-companion/<file>.owned.json` beside the file.
   A same-name MCP server or hook that TokenPak did not write, or one you edited
   after install, is never replaced or removed; `tokenpak gemini doctor` reports
-  it as a warning.
+  it as a warning. Uninstall removes an emptied `mcpServers`, `hooks` or event
+  list, or the whole file, only when TokenPak created it and it is still exactly
+  as TokenPak last wrote it; anything you wrote again, restored from a backup or
+  left after a failed write is kept.
 - Each update holds a lock (`.tokenpak-companion/<file>.lock`) across read,
   merge and write, so two TokenPak processes never undo each other's change.
   Lock files stay after `tokenpak gemini uninstall`, because removing a lock
@@ -60,6 +66,17 @@ the client with `doctor`, and `tokenpak gemini -- --install-only` launches it
 with `--install-only`. Startup output and `tokenpak gemini doctor` show proxy
 and gateway URLs with user info, path, query and fragment redacted; the client
 still receives the configured value.
+
+On Windows, TokenPak uses the same home folder as Gemini CLI (`USERPROFILE`).
+npm installs Gemini CLI as `gemini.cmd`, which runs through `cmd.exe`; `cmd.exe`
+would change or run arguments that hold `"`, `%`, `!`, `^`, `&`, `|`, `<`, `>`,
+`(`, `)` or a line break, so `tokenpak gemini` refuses to launch such a client
+with them (exit code 2) and sets nothing up.
+
+Checked on Windows 11 with Python 3.13.9 and stand-in `agy` and `gemini`
+executables; CI runs the tests on Ubuntu with Python 3.10 to 3.13. It was also
+run against Antigravity CLI 1.5.28. It has not been run against a real
+Gemini CLI.
 
 The companion starts, prints a startup banner to stderr, then execs into the
 `claude` binary with MCP tools, a settings overlay, and a system prompt

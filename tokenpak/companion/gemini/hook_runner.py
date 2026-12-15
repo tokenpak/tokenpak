@@ -122,7 +122,9 @@ def _estimate_tokens(transcript_path: str, prompt_text: str) -> int:
             size = os.path.getsize(transcript_path)
             if size > 0:
                 tokens += size // 4
-        except OSError:
+        except (OSError, ValueError):
+            # A path with a NUL byte raises ValueError; like an unreadable
+            # file it adds nothing, and the budget check still runs.
             pass
     if prompt_text:
         tokens += len(prompt_text) // 4

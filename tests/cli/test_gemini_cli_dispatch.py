@@ -186,3 +186,113 @@ class TestGeminiNativeSeparatorEndToEnd:
         assert [json.loads(line) for line in lines] == [native]
         assert "tokenpak gemini doctor:" not in res.stdout
         assert "tokenpak gemini uninstall:" not in res.stdout
+
+
+class TestGeminiThroughTheArgparseRoute:
+    """A global flag before ``gemini`` sends the command through ``build_parser``."""
+
+    @pytest.mark.parametrize("budget", ["inf", "nan", "-5", "1e400", "-0.5"])
+    def test_budget_rule_is_the_same(self, budget, monkeypatch):
+        from tokenpak._cli_core import build_parser
+
+        monkeypatch.delenv("TOKENPAK_COMPANION_BUDGET", raising=False)
+        ns = build_parser().parse_args(
+            ["--db", "x", "gemini", "--budget", budget, "--install-only"]
+        )
+        with (
+            patch("tokenpak.companion.gemini.launcher.main", return_value=0) as launch,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cmd_gemini(ns)
+        assert exc.value.code == 2
+        launch.assert_not_called()
+        assert "TOKENPAK_COMPANION_BUDGET" not in os.environ
+
+    @pytest.mark.parametrize("word", ["doctor", "uninstall"])
+    def test_words_after_separator_reach_the_client(self, word):
+        from tokenpak._cli_core import build_parser
+
+        ns = build_parser().parse_args(["--db", "x", "gemini", "--client", "gemini", "--", word])
+        with (
+            patch("tokenpak.companion.gemini.launcher.main", return_value=0) as launch,
+            patch(f"tokenpak.companion.gemini.{word}.main", return_value=0) as sub,
+            pytest.raises(SystemExit),
+        ):
+            cmd_gemini(ns)
+        sub.assert_not_called()
+        launch.assert_called_once_with(args=[word], client="gemini", install_only=False)
+
+    def test_valid_budget_and_subcommand_still_work(self, monkeypatch):
+        from tokenpak._cli_core import build_parser
+
+        monkeypatch.delenv("TOKENPAK_COMPANION_BUDGET", raising=False)
+        ns = build_parser().parse_args(["--db", "x", "gemini", "--budget", "2.5", "doctor"])
+        with (
+            patch("tokenpak.companion.gemini.doctor.main", return_value=0) as doc,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cmd_gemini(ns)
+        assert exc.value.code == 0
+        doc.assert_called_once_with([], client=None)
+        assert os.environ["TOKENPAK_COMPANION_BUDGET"] == "2.5"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe runs .cmd clients only on Windows")
+class TestBatchFileClientEndToEnd:
+    def test_cmd_special_characters_never_reach_cmd_exe(self, tmp_path):
+        client = _fake_native_client(tmp_path, "gemini")
+        assert client.suffix == ".cmd"
+        env = _subprocess_env(tmp_path, TOKENPAK_GEMINI_BINARY=str(client), SECRETVAR="expanded")
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "tokenpak.cli",
+                "gemini",
+                "--client",
+                "gemini",
+                "--",
+                "-p",
+                "R&echo.pwned>INJECTED.txt",
+                "-p",
+                "100%SECRETVAR%",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=str(tmp_path),
+            env=env,
+            timeout=120,
+        )
+        assert res.returncode == 2, res.stderr
+        assert "cmd.exe" in res.stderr
+        assert not (tmp_path / "INJECTED.txt").exists()
+        assert not (tmp_path / "argv.jsonl").exists()
+
+    def test_plain_arguments_still_reach_the_client(self, tmp_path):
+        client = _fake_native_client(tmp_path, "gemini")
+        env = _subprocess_env(tmp_path, TOKENPAK_GEMINI_BINARY=str(client))
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "tokenpak.cli",
+                "gemini",
+                "--client",
+                "gemini",
+                "--",
+                "-p",
+                "hello world",
+                "--model",
+                "m",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=str(tmp_path),
+            env=env,
+            timeout=120,
+        )
+        assert res.returncode == 0, res.stderr
+        import json
+
+        lines = (tmp_path / "argv.jsonl").read_text(encoding="utf-8").splitlines()
+        assert [json.loads(line) for line in lines] == [["-p", "hello world", "--model", "m"]]

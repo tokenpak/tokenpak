@@ -17,6 +17,8 @@ from tokenpak.proxy.router import ProviderRouter
         ("/v1beta/models/gemini-embedding-001:embedContent", {}),
         ("/v1beta/models/gemini-2.5-pro", {}),
         ("/v1/models/gemini-2.5-pro:streamGenerateContent", {}),
+        ("/v1/models/gemini-2.5-flash:countTokens", {}),
+        ("/v1/models/gemini-embedding-001:embedContent", {}),
         ("/v1beta/cachedContents", {"x-goog-api-key": "test-key"}),
     ],
 )

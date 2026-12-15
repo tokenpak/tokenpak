@@ -144,6 +144,7 @@ def _install_antigravity(target: Path) -> list[str]:
         existed = real.exists()
         data = read_json_object(real, allow_empty=True)
         record = OwnershipRecord(real)
+        record.trust_created(existed, data)
         spec = generate_antigravity_hook_spec()
         if ANTIGRAVITY_HOOK_KEY in data:
             current = data[ANTIGRAVITY_HOOK_KEY]
@@ -157,6 +158,7 @@ def _install_antigravity(target: Path) -> list[str]:
             record.created.add("file")
         data[ANTIGRAVITY_HOOK_KEY] = spec
         record.remember(_AGY_RECORD_KEY, spec)
+        record.wrote(data)
         record.save()
         write_json_object(real, data)
     return []
@@ -185,6 +187,7 @@ def _install_gemini(target: Path) -> list[str]:
         existed = real.exists()
         data = read_json_object(real, allow_empty=True)
         record = OwnershipRecord(real)
+        record.trust_created(existed, data)
         hooks_obj = data.get(_GEMINI_CONTAINER)
         if _GEMINI_CONTAINER not in data:
             hooks_obj = {}
@@ -226,6 +229,7 @@ def _install_gemini(target: Path) -> list[str]:
             record.remember(key, new_entry)
 
         if changed:
+            record.wrote(data)
             record.save()
             write_json_object(real, data)
     return notes
@@ -265,6 +269,7 @@ def clean_antigravity_hooks(
         if ANTIGRAVITY_HOOK_KEY not in data:
             return False, f"no {ANTIGRAVITY_HOOK_KEY} entry in {target}"
         record = OwnershipRecord(real)
+        record.trust_created(True, data)
         if not record.owns(_AGY_RECORD_KEY, data[ANTIGRAVITY_HOOK_KEY]):
             return (
                 False,
@@ -275,8 +280,10 @@ def clean_antigravity_hooks(
         if not data and "file" in record.created:
             detail = remove_or_empty(real, target) + " (no other hooks remained)"
             record.created.discard("file")
+            record.wrote({} if target.is_symlink() else None)
         else:
             write_json_object(real, data)
+            record.wrote(data)
             detail = f"removed {ANTIGRAVITY_HOOK_KEY} from {target}"
         record.forget(_AGY_RECORD_KEY)
         record.save()
@@ -311,6 +318,7 @@ def clean_gemini_hooks(
             return False, "no hooks object to clean"
 
         record = OwnershipRecord(real)
+        record.trust_created(True, data)
         changed = False
         for event, _name, _timeout in GEMINI_EVENTS:
             key = _gemini_record_key(event)
@@ -346,8 +354,10 @@ def clean_gemini_hooks(
         if not data and "file" in record.created:
             remove_or_empty(real, target)
             record.created.discard("file")
+            record.wrote({} if target.is_symlink() else None)
         else:
             write_json_object(real, data)
+            record.wrote(data)
         for event, _name, _timeout in GEMINI_EVENTS:
             record.forget(_gemini_record_key(event))
         record.save()
@@ -384,7 +394,7 @@ def antigravity_hooks_state(
         return "absent", f"{target} missing"
     try:
         real = resolve_write_target(target)
-        data = read_json_object(real, allow_empty=False)
+        data = read_json_object(real, allow_empty=True)
     except (OSError, ValueError) as exc:
         return "invalid", str(exc)
 
@@ -439,7 +449,7 @@ def gemini_hooks_state(
         return "absent", f"{target} missing"
     try:
         real = resolve_write_target(target)
-        data = read_json_object(real, allow_empty=False)
+        data = read_json_object(real, allow_empty=True)
     except (OSError, ValueError) as exc:
         return "invalid", str(exc)
 
