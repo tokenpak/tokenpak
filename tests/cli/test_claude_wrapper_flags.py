@@ -228,6 +228,45 @@ class TestArgparseRoute:
         assert BUDGET_ENV not in os.environ
 
 
+class TestAbbreviatedGlobalOption:
+    """``--d x`` before ``claude`` still goes through argparse and ``cmd_claude``'s own reading."""
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            ["hello", "--budget", "5"],
+            ["hello", "--budget=5"],
+            ["--budget", "1", "hello", "--budget", "4"],
+            ["--budget", "2.5", "hello"],
+            ["hello", "--", "--budget", "5"],
+            ["--budget", "3", "--", "--budget", "inf"],
+            ["hello", "world"],
+        ],
+    )
+    def test_same_result_as_the_direct_route(self, monkeypatch, tail):
+        direct = _run_main(monkeypatch, ["claude", *tail])
+        monkeypatch.delenv(BUDGET_ENV, raising=False)
+        routed = _run_main(monkeypatch, ["--d", "x", "claude", *tail])
+        assert routed == direct
+        assert direct[0] == 0
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            ["--budget", "inf"],
+            ["--budget", "-1"],
+            ["hello", "--budget", "nan"],
+            ["hello", "--budget"],
+        ],
+    )
+    def test_invalid_budget_exits_2_before_launch(self, monkeypatch, capsys, tail):
+        code, launches, _ = _run_main(monkeypatch, ["--d", "x", "claude", *tail])
+        assert code == 2
+        assert launches == []
+        assert BUDGET_ENV not in os.environ
+        assert "tokenpak claude: --budget" in capsys.readouterr().err
+
+
 def _fake_claude(tmp_path: Path) -> Path:
     """A stand-in Claude Code that records its argv and budget as JSON."""
     script = tmp_path / "claude_client.py"
