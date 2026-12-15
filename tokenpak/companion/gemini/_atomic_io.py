@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -164,12 +165,28 @@ def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> P
     return target
 
 
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not a JSON number")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"number {text[:40]} is too large to write back unchanged")
+    return value
+
+
 def read_json_object(path: Path, *, allow_empty: bool = True) -> dict[str, Any]:
     """Read a JSON object from *path*, returning ``{}`` when absent or blank.
 
     Fails closed (raises ``ValueError``) if an existing non-empty file is not
     UTF-8, contains invalid or too deeply nested JSON, or has a non-object
     root, so callers never clobber corrupted user configuration.
+
+    ``NaN``, ``Infinity`` and ``-Infinity`` are not JSON, and a number too
+    large for a float (``1e400``) would be written back as ``Infinity``,
+    which the clients' JSON readers refuse; such a file is refused too and
+    left unchanged.
     """
     if not path.exists():
         return {}
@@ -180,7 +197,7 @@ def read_json_object(path: Path, *, allow_empty: bool = True) -> dict[str, Any]:
     if allow_empty and not raw.strip():
         return {}
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_constant=_refuse_constant, parse_float=_finite_float)
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"{path} contains invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -215,9 +232,15 @@ def write_json_object(path: Path, data: dict[str, Any]) -> Path:
     """Serialize *data* as deterministic indented UTF-8 JSON and write atomically.
 
     Raises ``ValueError`` naming the JSON path of the first text that UTF-8
-    cannot encode (such as a lone surrogate), before touching the file.
+    cannot encode (such as a lone surrogate), and for a number that is not
+    finite (which JSON cannot hold), before touching the file.
     """
-    serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    try:
+        serialized = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    except ValueError:
+        raise ValueError(
+            f"{path} would hold a number that is not finite, which JSON cannot hold; left unchanged"
+        ) from None
     try:
         serialized.encode("utf-8")
     except UnicodeEncodeError:

@@ -310,7 +310,7 @@ class TestArgparseRouteMatchesDirectRoute:
             ["hello", "--budget=5"],
             ["doctor", "--client", "gemini"],
             ["uninstall", "--client=antigravity"],
-            ["hello", "--install-only"],
+            ["--install-only", "--client", "gemini"],
             ["hello", "--", "--budget", "5", "doctor"],
             ["--budget", "1", "hello", "--budget", "4"],
             ["--client", "gemini", "hello", "--client", "antigravity"],
@@ -332,7 +332,7 @@ class TestArgparseRouteMatchesDirectRoute:
             ["--budget", "1", "hello", "--budget", "4"],
             ["hello", "--client", "gemini"],
             ["--client", "gemini", "hello", "--client=antigravity"],
-            ["hello", "--install-only"],
+            ["--install-only", "--client", "gemini"],
             ["hello", "--", "--budget", "5", "--client", "agy"],
         ],
     )
@@ -597,6 +597,39 @@ class TestGlobalOptionsBeforeTheCommand:
         assert [name for name, _a, _k in calls] == [target]
         if sub_args is not None:
             assert list(calls[0][1][0]) == sub_args
+
+
+class TestInstallOnlyTakesNoClientArguments:
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["gemini", "--install-only", "-p", "hello", "--model", "m"],
+            ["gemini", "hello", "--install-only"],
+            ["gemini", "--install-only", "--", "-p", "x"],
+            ["--db", "x", "gemini", "--install-only", "hi"],
+            ["--d", "x", "gemini", "--install-only", "hi"],
+            ["--d", "x", "gemini", "hi", "--install-only"],
+        ],
+    )
+    def test_client_arguments_are_refused(self, monkeypatch, capsys, argv):
+        code, calls, _ = _dispatch_gemini(monkeypatch, argv)
+        assert code == 2
+        assert calls == []
+        assert "--install-only" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("argv", "client"),
+        [
+            (["gemini", "--install-only"], None),
+            (["gemini", "--install-only", "--client", "agy"], "agy"),
+            (["--db", "x", "gemini", "--client=gemini", "--install-only"], "gemini"),
+            (["--d", "x", "gemini", "--install-only"], None),
+        ],
+    )
+    def test_install_only_alone_still_sets_up(self, monkeypatch, argv, client):
+        code, calls, _ = _dispatch_gemini(monkeypatch, argv)
+        assert code == 0
+        assert calls == [("launcher", (), {"args": [], "client": client, "install_only": True})]
 
 
 class TestNoTuiAndTheSeparator:

@@ -98,28 +98,143 @@ def _detect_aider() -> Optional[str]:
     return _detect_binary("aider")
 
 
-def _detect_antigravity_cli() -> Optional[str]:
-    loc = _detect_binary("agy")
-    if loc:
-        return loc
+# The lookups of the ``tokenpak gemini`` companion
+# (``tokenpak/companion/gemini/clients.py``), repeated here because
+# ``tokenpak.cli`` may not import ``tokenpak.companion``. Both copies are run
+# with the same inputs in
+# ``tests/companion/test_gemini_companion_ownership.py::TestIntegrateFindsWhatTheCompanionFinds``.
+
+#: What TokenPak's own setup leaves in a client config folder after uninstall.
+_TOKENPAK_LEFTOVERS = frozenset({".tpk-companion", ".skills.tokenpak-install.lock"})
+
+
+def _client_home() -> Path:
+    names = ("USERPROFILE", "HOME") if os.name == "nt" else ("HOME", "USERPROFILE")
+    for name in names:
+        override = (os.environ.get(name) or "").strip()
+        if override:
+            return Path(override).expanduser()
+    return Path.home()
+
+
+def _gemini_dirs() -> tuple[Path, Path]:
+    """``(Gemini CLI folder, Antigravity config folder)``, as the companion reads them."""
+    explicit = (os.environ.get("TOKENPAK_GEMINI_CONFIG_DIR") or "").strip()
+    if explicit:
+        gemini_dir = Path(explicit).expanduser()
+    else:
+        cli_home = (os.environ.get("GEMINI_CLI_HOME") or "").strip()
+        if cli_home:
+            base = Path(cli_home).expanduser()
+            gemini_dir = base if base.name == ".gemini" else base / ".gemini"
+        else:
+            gemini_dir = _client_home() / ".gemini"
+    explicit_agy = (os.environ.get("TOKENPAK_ANTIGRAVITY_CONFIG_DIR") or "").strip()
+    agy_dir = Path(explicit_agy).expanduser() if explicit_agy else gemini_dir / "config"
+    return gemini_dir, agy_dir
+
+
+def _config_dir_in_use(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    try:
+        saw_leftover = False
+        for entry in directory.iterdir():
+            if entry.name in _TOKENPAK_LEFTOVERS:
+                saw_leftover = True
+                continue
+            if entry.name == "skills" and entry.is_dir() and not any(entry.iterdir()):
+                continue
+            return True
+    except OSError:
+        return True
+    return not saw_leftover
+
+
+def _which_on_path(name: str) -> Optional[str]:
+    found = shutil.which(name, path=os.environ.get("PATH"))
+    return found if found else None
+
+
+def _antigravity_binary() -> Optional[str]:
+    explicit = (os.environ.get("TOKENPAK_ANTIGRAVITY_BINARY") or "").strip()
+    if explicit:
+        candidate = Path(explicit).expanduser()
+        return str(candidate) if candidate.is_file() else None
     exe_names = ("agy.exe", "agy") if os.name == "nt" else ("agy",)
     for exe_name in exe_names:
-        candidate = Path.home() / ".gemini" / "bin" / exe_name
-        if candidate.is_file():
-            return str(candidate)
-    agy_cfg = Path.home() / ".gemini" / "config"
-    if agy_cfg.is_dir():
-        return str(agy_cfg)
+        found = _which_on_path(exe_name)
+        if found:
+            return found
+    home = _client_home()
+    for directory in (
+        home / ".gemini" / "bin",
+        home / ".antigravity" / "bin",
+        home / ".local" / "bin",
+    ):
+        for exe_name in exe_names:
+            candidate = directory / exe_name
+            if candidate.is_file():
+                return str(candidate)
     return None
+
+
+def _antigravity_app() -> Optional[str]:
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local_appdata = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_appdata:
+            candidates.append(Path(local_appdata) / "Programs" / "antigravity" / "Antigravity.exe")
+            candidates.append(
+                Path(local_appdata) / "Programs" / "Antigravity IDE" / "Antigravity IDE.exe"
+            )
+    else:
+        candidates.append(Path("/Applications/Antigravity.app"))
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    agy_dir = _gemini_dirs()[1]
+    return str(agy_dir) if _config_dir_in_use(agy_dir) else None
+
+
+def _gemini_cli_binary() -> Optional[str]:
+    explicit = (os.environ.get("TOKENPAK_GEMINI_BINARY") or "").strip()
+    if explicit:
+        candidate = Path(explicit).expanduser()
+        return str(candidate) if candidate.is_file() else None
+    names = ("gemini.cmd", "gemini.exe", "gemini") if os.name == "nt" else ("gemini",)
+    for name in names:
+        found = _which_on_path(name)
+        if found:
+            return found
+    if os.name == "nt":
+        appdata = (os.environ.get("APPDATA") or "").strip()
+        if appdata:
+            for name in ("gemini.cmd", "gemini.exe"):
+                candidate = Path(appdata) / "npm" / name
+                if candidate.is_file():
+                    return str(candidate)
+    else:
+        home = _client_home()
+        for candidate in (
+            home / ".local" / "bin" / "gemini",
+            home / ".npm-global" / "bin" / "gemini",
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def _detect_antigravity_cli() -> Optional[str]:
+    return _antigravity_binary() or _antigravity_app()
 
 
 def _detect_gemini_cli() -> Optional[str]:
-    loc = _detect_binary("gemini")
-    if loc:
-        return loc
-    if (Path.home() / ".gemini" / "settings.json").is_file():
-        return str(Path.home() / ".gemini" / "settings.json")
-    return None
+    found = _gemini_cli_binary()
+    if found:
+        return found
+    settings = _gemini_dirs()[0] / "settings.json"
+    return str(settings) if settings.is_file() else None
 
 
 # ---------------------------------------------------------------------------

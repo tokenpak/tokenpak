@@ -195,6 +195,38 @@ def find_antigravity_binary(environ: Mapping[str, str] | None = None) -> str | N
     return None
 
 
+#: What TokenPak's own setup leaves in a client config folder after uninstall:
+#: the state folder that holds its locks (``_atomic_io.STATE_DIR_NAME``) and
+#: the skills installer's lock (``.skills`` + ``skills_installer._LOCK_SUFFIX``).
+_TOKENPAK_LEFTOVERS = frozenset({".tpk-companion", ".skills.tokenpak-install.lock"})
+
+
+def config_dir_in_use(directory: Path) -> bool:
+    """Whether *directory* is a client's config folder, not TokenPak's leftovers.
+
+    A folder TokenPak has not touched counts whatever it holds, also when it
+    is empty. A folder that holds TokenPak's leftovers and nothing else
+    except an empty ``skills`` folder does not: it is what uninstall leaves,
+    and counting it would set an uninstalled client up again. A folder that
+    cannot be listed counts, as it did before.
+    """
+    if not directory.is_dir():
+        return False
+    try:
+        entries = list(directory.iterdir())
+        saw_leftover = False
+        for entry in entries:
+            if entry.name in _TOKENPAK_LEFTOVERS:
+                saw_leftover = True
+                continue
+            if entry.name == "skills" and entry.is_dir() and not any(entry.iterdir()):
+                continue
+            return True
+    except OSError:
+        return True
+    return not saw_leftover
+
+
 def find_antigravity_app(environ: Mapping[str, str] | None = None) -> str | None:
     """Locate an Antigravity desktop/IDE installation or global config directory."""
     env = _env(environ)
@@ -212,7 +244,7 @@ def find_antigravity_app(environ: Mapping[str, str] | None = None) -> str | None
         if candidate.exists():
             return str(candidate)
     paths = resolve_paths(env)
-    if paths.antigravity_config_dir.is_dir():
+    if config_dir_in_use(paths.antigravity_config_dir):
         return str(paths.antigravity_config_dir)
     return None
 

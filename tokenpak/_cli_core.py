@@ -3530,6 +3530,15 @@ def cmd_gemini(args: CommandArgs) -> None:
         sys.exit(uninstall_main(sub_args, client=client))
 
     install_only = bool(getattr(args, "install_only", False))
+    if install_only and (before or native):
+        # ``--install-only`` starts no client, so client arguments would be
+        # dropped without a word; report them instead.
+        print(
+            "tokenpak gemini: --install-only sets the client up and starts nothing; "
+            "it takes no client arguments",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     from .companion.gemini.launcher import main as gemini_launch
 
     sys.exit(gemini_launch(args=[*before, *native], client=client, install_only=install_only))
