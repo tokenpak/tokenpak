@@ -648,10 +648,11 @@ def test_cache_audit_calls_proxy_endpoint(tmp_path):
     assert result["hit_rate"] == pytest.approx(0.75)
 
 
-def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path):
+def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path, monkeypatch):
     from tokenpak.ica.ctx import ContextStore
 
     db_path = tmp_path / "ctx_store.db"
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(db_path))
     store = ContextStore(db_path)
     entry = store.put(
         b"exact-tier-1-payload",
@@ -665,7 +666,7 @@ def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path):
     res = json.loads(
         _handle_resolve_ctx(
             state,
-            {"sha256": f"ctx://{entry.sha256}", "store_path": str(db_path)},
+            {"sha256": f"ctx://{entry.sha256}"},
         )
     )
     assert res["sha256"] == entry.sha256
@@ -676,10 +677,375 @@ def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path):
     denied = json.loads(
         _handle_resolve_ctx(
             _make_state(tmp_path, session_id="worker-b"),
-            {"sha256": entry.sha256, "store_path": str(db_path)},
+            {"sha256": entry.sha256},
         )
     )
     assert denied["error"] == "not_resolvable"
+
+
+@pytest.mark.parametrize("path_kind", ["absolute", "parent", "symlink", "empty", "null"])
+def test_resolve_ctx_storage_is_operator_configured(tmp_path, monkeypatch, path_kind):
+    """Call arguments cannot choose storage, including empty values."""
+    from tokenpak.ica import ctx
+
+    data = tmp_path / "data"
+    data.mkdir()
+    outside = tmp_path / "other"
+    path = outside / "new" / "ctx.db"
+    if path_kind == "parent":
+        path = Path("..") / "other" / "new" / "ctx.db"
+    elif path_kind == "symlink":
+        (data / "linked").symlink_to(outside, target_is_directory=True)
+        path = data / "linked" / "new" / "ctx.db"
+    monkeypatch.chdir(data)
+    monkeypatch.setenv("TOKENPAK_HOME", str(data))
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(data / "configured.db"))
+    constructor = Mock()
+    constructor.return_value.resolve_chunk.return_value = b"sample"
+    monkeypatch.setattr(ctx, "ContextStore", constructor)
+    value = {"empty": "", "null": None}.get(path_kind, str(path))
+    result = json.loads(
+        _handle_resolve_ctx(
+            _make_state(tmp_path, "session-a"), {"sha256": "a" * 64, "store_path": value}
+        )
+    )
+    assert result.get("error") == "invalid_store_path"
+    constructor.assert_not_called()
+    assert not outside.exists()
+    assert not (data / "configured.db").exists()
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        "",
+        " ",
+        "unknown/value",
+        None,
+        [],
+        {},
+        0,
+        -1,
+        1.5,
+        True,
+        float("nan"),
+        float("inf"),
+        10**400,
+        "\ud800",
+        object(),
+    ],
+)
+def test_resolve_ctx_requires_session_identity(tmp_path, monkeypatch, identity):
+    from tokenpak.ica import ctx
+
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(tmp_path / "ctx.db"))
+    constructor = Mock()
+    constructor.return_value.resolve_chunk.return_value = b"sample"
+    monkeypatch.setattr(ctx, "ContextStore", constructor)
+    result = json.loads(
+        _handle_resolve_ctx(
+            _make_state(tmp_path, identity), {"sha256": "a" * 64, "recipient": "session-a"}
+        )
+    )
+    assert result.get("error") == "session_unavailable"
+    constructor.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "recipient",
+    [
+        "session-b",
+        "",
+        None,
+        [],
+        {},
+        0,
+        -1,
+        1.5,
+        True,
+        float("nan"),
+        float("inf"),
+        10**400,
+        "\ud800",
+        object(),
+    ],
+)
+def test_resolve_ctx_recipient_must_match_session(tmp_path, monkeypatch, recipient):
+    from tokenpak.ica import ctx
+
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(tmp_path / "ctx.db"))
+    constructor = Mock()
+    constructor.return_value.resolve_chunk.return_value = b"sample"
+    monkeypatch.setattr(ctx, "ContextStore", constructor)
+    result = json.loads(
+        _handle_resolve_ctx(
+            _make_state(tmp_path, "session-a"), {"sha256": "a" * 64, "recipient": recipient}
+        )
+    )
+    assert result.get("error") == "recipient_mismatch"
+    constructor.assert_not_called()
+
+
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("explicit_recipient", [False, True])
+def test_resolve_ctx_storage_and_audit_actor(tmp_path, monkeypatch, configured, explicit_recipient):
+    import sqlite3
+
+    from tokenpak import _paths
+    from tokenpak.ica.ctx import ContextStore
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("TOKENPAK_CTX_STORE", raising=False)
+    db_path = _paths.under("ctx_store.db")
+    if configured:
+        db_path = tmp_path / "configured" / "ctx.db"
+        monkeypatch.setenv("TOKENPAK_CTX_STORE", str(db_path))
+    store = ContextStore(db_path)
+    entry = store.put(b"sample", writer="writer", recipients=["session-a"])
+    args = {"sha256": entry.sha256}
+    if explicit_recipient:
+        args["recipient"] = "session-a"
+    result = json.loads(_handle_resolve_ctx(_make_state(tmp_path, "session-a"), args))
+    assert result["content"] == "sample"
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT actor, outcome FROM ctx_audit WHERE action='resolve'"
+        ).fetchall() == [("session-a", "ok")]
+    assert store.verify_audit_chain()
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_resolve_ctx_dispatch_without_marker_requires_identity(tmp_path, monkeypatch, scoped):
+    from tokenpak.companion.mcp import server
+    from tokenpak.ica import ctx
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(tmp_path / "ctx.db"))
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path / "journal"))
+    monkeypatch.delenv("TOKENPAK_COMPANION_SESSION_DIR", raising=False)
+    state = _make_state(tmp_path)
+    if scoped:
+        monkeypatch.setenv("TOKENPAK_COMPANION_SESSION_DIR", str(tmp_path / "launch"))
+        state.session_id = "session-before"
+    constructor = Mock()
+    constructor.return_value.resolve_chunk.return_value = b"sample"
+    monkeypatch.setattr(ctx, "ContextStore", constructor)
+    sent = []
+    monkeypatch.setattr(server, "_send", sent.append)
+    server._handle_tools_call(1, {"name": "resolve_ctx", "arguments": {"sha256": "a" * 64}}, state)
+    result = json.loads(sent[0]["result"]["content"][0]["text"])
+    assert result.get("error") == "session_unavailable"
+    constructor.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+def test_resolve_ctx_nonfinite_ceiling_uses_default(tmp_path, monkeypatch, value):
+    from tokenpak.ica import ctx
+
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(tmp_path / "ctx.db"))
+    constructor = Mock()
+    constructor.return_value.resolve_chunk.return_value = b"sample"
+    monkeypatch.setattr(ctx, "ContextStore", constructor)
+    result = json.loads(
+        _handle_resolve_ctx(
+            _make_state(tmp_path, "session-a"), {"sha256": "a" * 64, "max_bytes": value}
+        )
+    )
+    assert result["content"] == "sample"
+    constructor.return_value.resolve_chunk.assert_called_once_with(
+        "a" * 64, recipient="session-a", max_bytes=16384
+    )
+
+
+def test_resolve_ctx_schema_describes_session_and_storage():
+    tool = next(tool for tool in TOOLS if tool.name == "resolve_ctx")
+    assert "store_path" not in tool.input_schema["properties"]
+    assert "session" in tool.input_schema["properties"]["recipient"]["description"]
+    assert "operator" in tool.description
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, 16384),
+        ([], 16384),
+        ({}, 16384),
+        (object(), 16384),
+        (float("nan"), 16384),
+        ("unknown", 16384),
+        ("\ud800", 16384),
+        (0, 1),
+        (-1, 1),
+        (1.5, 1),
+        (True, 1),
+        (False, 1),
+        (10**400, 262144),
+        ("0", 1),
+        ("-0", 1),
+        (" 0 ", 1),
+        ("32", 32),
+    ],
+)
+def test_resolve_ctx_preserves_byte_ceiling(tmp_path, monkeypatch, value, expected):
+    from tokenpak.ica import ctx
+
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(tmp_path / "ctx.db"))
+    constructor = Mock()
+    constructor.return_value.resolve_chunk.return_value = b"x"
+    monkeypatch.setattr(ctx, "ContextStore", constructor)
+    result = json.loads(
+        _handle_resolve_ctx(
+            _make_state(tmp_path, "session-a"), {"sha256": "a" * 64, "max_bytes": value}
+        )
+    )
+    assert result["content"] == "x"
+    constructor.return_value.resolve_chunk.assert_called_once_with(
+        "a" * 64, recipient="session-a", max_bytes=expected
+    )
+
+
+@pytest.mark.parametrize("field", ["sha256", "uri"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        [],
+        {},
+        object(),
+        0,
+        -1,
+        1.5,
+        True,
+        float("nan"),
+        float("inf"),
+        10**400,
+        "",
+        "unknown",
+        "\ud800",
+    ],
+)
+def test_resolve_ctx_invalid_reference(tmp_path, monkeypatch, field, value):
+    from tokenpak.ica import ctx
+
+    constructor = Mock()
+    monkeypatch.setattr(ctx, "ContextStore", constructor)
+    result = json.loads(_handle_resolve_ctx(_make_state(tmp_path, "session-a"), {field: value}))
+    assert result["error"] == "invalid_sha256"
+    constructor.assert_not_called()
+
+
+def test_resolve_ctx_missing_reference(tmp_path):
+    result = json.loads(_handle_resolve_ctx(_make_state(tmp_path, "session-a"), {}))
+    assert result["error"] == "invalid_sha256"
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_resolve_ctx_dispatch_tracks_marker(tmp_path, monkeypatch, scoped):
+    from tokenpak.companion.mcp import server
+    from tokenpak.ica.ctx import ContextStore
+    from tokenpak.status import binding
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path / "journal"))
+    monkeypatch.delenv(binding.ENV, raising=False)
+    if scoped:
+        monkeypatch.setenv(binding.ENV, str(tmp_path / "launch"))
+    db_path = tmp_path / "ctx.db"
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(db_path))
+    store = ContextStore(db_path)
+    entry = store.put(b"sample", writer="writer", recipients=["session-a"])
+    sent = []
+    monkeypatch.setattr(server, "_send", sent.append)
+    state = _make_state(tmp_path)
+    call = {"name": "resolve_ctx", "arguments": {"sha256": entry.sha256}}
+    binding.write_session("session-a")
+    server._handle_tools_call(1, call, state)
+    assert json.loads(sent[-1]["result"]["content"][0]["text"])["content"] == "sample"
+    binding.write_session("session-b")
+    server._handle_tools_call(2, call, state)
+    assert json.loads(sent[-1]["result"]["content"][0]["text"])["error"] == "not_resolvable"
+
+
+def test_resolve_ctx_legacy_dispatch_preserves_bound_identity(tmp_path, monkeypatch):
+    from tokenpak.companion.mcp import server
+    from tokenpak.ica import ctx
+
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path / "journal"))
+    monkeypatch.delenv("TOKENPAK_COMPANION_SESSION_DIR", raising=False)
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(tmp_path / "ctx.db"))
+    constructor = Mock()
+    constructor.return_value.resolve_chunk.return_value = b"sample"
+    monkeypatch.setattr(ctx, "ContextStore", constructor)
+    sent = []
+    monkeypatch.setattr(server, "_send", sent.append)
+    server._handle_tools_call(
+        1,
+        {"name": "resolve_ctx", "arguments": {"sha256": "a" * 64}},
+        _make_state(tmp_path, "session-before"),
+    )
+    assert json.loads(sent[0]["result"]["content"][0]["text"])["content"] == "sample"
+    constructor.return_value.resolve_chunk.assert_called_once_with(
+        "a" * 64, recipient="session-before", max_bytes=16384
+    )
+
+
+@pytest.mark.parametrize("recipient", ["session-a", "session-b"])
+def test_resolve_ctx_audit_receives_acl_identity(tmp_path, monkeypatch, recipient):
+    from tokenpak.ica.ctx import ContextStore
+
+    db_path = tmp_path / "ctx.db"
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(db_path))
+    store = ContextStore(db_path)
+    entry = store.put(b"sample", writer="writer", recipients=["session-a"])
+    recorded = []
+    original_audit = ContextStore._audit
+
+    def audit(self, conn, action, actor, digest, outcome, now):
+        recorded.append((action, actor, outcome))
+        return original_audit(self, conn, action, actor, digest, outcome, now)
+
+    monkeypatch.setattr(ContextStore, "_audit", audit)
+    result = json.loads(
+        _handle_resolve_ctx(_make_state(tmp_path, recipient), {"sha256": entry.sha256})
+    )
+    expected = "ok" if recipient == "session-a" else "not_resolvable"
+    assert recorded == [("resolve", recipient, expected)]
+    if recipient == "session-a":
+        assert result["content"] == "sample"
+    else:
+        assert result["error"] == expected
+        assert "content" not in result
+
+
+@pytest.mark.parametrize(
+    "value", [[], {}, object(), True, 0, -1, 1.5, float("nan"), float("inf"), 10**400, "\ud800"]
+)
+def test_resolve_ctx_storage_argument_shapes(tmp_path, monkeypatch, value):
+    from tokenpak.ica import ctx
+
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(tmp_path / "ctx.db"))
+    constructor = Mock()
+    constructor.return_value.resolve_chunk.return_value = b"sample"
+    monkeypatch.setattr(ctx, "ContextStore", constructor)
+    result = json.loads(
+        _handle_resolve_ctx(
+            _make_state(tmp_path, "session-a"), {"sha256": "a" * 64, "store_path": value}
+        )
+    )
+    assert result.get("error") == "invalid_store_path"
+    constructor.assert_not_called()
+
+
+def test_resolve_ctx_reference_alias_and_binary_response(tmp_path, monkeypatch):
+    from tokenpak.ica.ctx import ContextStore
+
+    db_path = tmp_path / "ctx.db"
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(db_path))
+    entry = ContextStore(db_path).put(b"\xff", writer="writer", recipients=["session-a"])
+    result = json.loads(
+        _handle_resolve_ctx(_make_state(tmp_path, "session-a"), {"uri": f"ctx://{entry.sha256}"})
+    )
+    assert result == {"sha256": entry.sha256, "bytes": 1, "encoding": "base64", "content": "/w=="}
 
 
 def test_load_pak_lists_and_resumes_saved_reroute_handoff_pak(tmp_path, monkeypatch):
