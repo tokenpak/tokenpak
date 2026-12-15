@@ -189,7 +189,9 @@ def check_mcp_ping() -> tuple[bool, str]:
             continue
         try:
             msg = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
+            continue
+        if not isinstance(msg, dict):
             continue
         result = msg.get("result")
         if isinstance(result, dict):
