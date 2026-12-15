@@ -1,120 +1,87 @@
-"""
-analytics.py — Token analytics aggregation for Langfuse dashboards.
-
-Tracks compression savings and block usage over time via a lightweight
-in-memory store. Data can be flushed to Langfuse as custom events.
-"""
+"""Thread-safe in-session pack totals and the ten largest block occurrences."""
 
 from __future__ import annotations
-from typing import Any, Dict, List, Optional
+
+import heapq
 from collections import defaultdict
 from datetime import datetime, timezone
+from itertools import chain
+from operator import itemgetter
+from threading import Lock
+from typing import Any
+
+from tokenpak.core._limits import check_count
+
+from .visualization import blocks_to_metadata
 
 
 class TokenPakAnalytics:
-    """
-    In-session analytics aggregator for TokenPak traces.
-
-    Tracks:
-    - Token usage by block type across multiple packs
-    - Compression savings (before vs. after token counts)
-    - Top blocks by token usage
-
-    Usage:
-        analytics = TokenPakAnalytics()
-        analytics.record_pack(blocks=pack.blocks, budget=8000, raw_tokens=5000)
-        report = analytics.get_report()
-    """
+    """Count delivered tokens, preserving the compiler's measurement of separators."""
 
     def __init__(self) -> None:
-        self._type_tokens: Dict[str, int] = defaultdict(int)
-        self._type_counts: Dict[str, int] = defaultdict(int)
-        self._total_raw_tokens: int = 0
-        self._total_compiled_tokens: int = 0
-        self._pack_count: int = 0
-        self._top_blocks: List[Dict[str, Any]] = []
-        self._started_at: str = datetime.now(timezone.utc).isoformat()
+        self._lock = Lock()
+        self.reset()
 
     def record_pack(
         self,
-        blocks: List[Any],
-        budget: Optional[int] = None,
-        raw_tokens: Optional[int] = None,
+        blocks: list[Any],
+        budget: int | None = None,
+        raw_tokens: int | None = None,
+        *,
+        delivered_tokens: int | None = None,
     ) -> None:
-        """
-        Record one pack compilation for analytics aggregation.
+        """Validate the entire input before advancing any aggregate."""
+        meta = blocks_to_metadata(blocks, budget, delivered_tokens=delivered_tokens)
+        self._record(meta, raw_tokens)
 
-        Args:
-            blocks: List of block dicts or Block objects
-            budget: Token budget for this pack
-            raw_tokens: Total tokens BEFORE compression (for savings calc)
-        """
-        self._pack_count += 1
-
-        compiled_tokens = 0
-        for block in blocks:
-            if isinstance(block, dict):
-                btype = block.get("type", "unknown")
-                tok = block.get("tokens", 0)
-                bid = block.get("id", "unknown")
-            else:
-                btype = getattr(block, "type", "unknown")
-                tok = getattr(block, "tokens", 0)
-                bid = getattr(block, "id", "unknown")
-
-            self._type_tokens[btype] += tok
-            self._type_counts[btype] += 1
-            compiled_tokens += tok
-
-            # Track top blocks (keep top 10 by tokens)
-            self._top_blocks.append({"id": bid, "type": btype, "tokens": tok})
-            self._top_blocks.sort(key=lambda x: x["tokens"], reverse=True)
-            self._top_blocks = self._top_blocks[:10]
-
-        self._total_compiled_tokens += compiled_tokens
+    def _record(self, meta: dict[str, Any], raw_tokens: int | None) -> None:
         if raw_tokens is not None:
-            self._total_raw_tokens += raw_tokens
-        else:
-            # Assume no compression if raw_tokens not provided
-            self._total_raw_tokens += compiled_tokens
+            check_count(raw_tokens, "raw_tokens")
+        total = meta["total_tokens"]
+        largest = heapq.nlargest(10, meta["blocks"], key=itemgetter("tokens"))
+        rows = ({"id": b["id"], "tokens": b["tokens"], "type": b["type"]} for b in largest)
+        with self._lock:
+            self._pack_count += 1
+            self._total_compiled_tokens += total
+            self._total_raw_tokens += total if raw_tokens is None else raw_tokens
+            for kind, stats in meta["type_distribution"].items():
+                self._type_counts[kind] += stats["count"]
+                self._type_tokens[kind] += stats["tokens"]
+            self._top_blocks = heapq.nlargest(
+                10, chain(self._top_blocks, rows), key=itemgetter("tokens")
+            )
 
-    def get_report(self) -> Dict[str, Any]:
-        """
-        Return aggregated analytics suitable for Langfuse custom events.
-        """
-        savings = self._total_raw_tokens - self._total_compiled_tokens
-        savings_pct = (
-            round(savings / self._total_raw_tokens * 100, 1)
-            if self._total_raw_tokens > 0
-            else 0.0
-        )
-        compression_ratio = (
-            round(self._total_compiled_tokens / self._total_raw_tokens, 3)
-            if self._total_raw_tokens > 0
-            else 1.0
-        )
-
-        type_distribution = {}
-        grand_total = self._total_compiled_tokens or 1
-        for btype, tokens in self._type_tokens.items():
-            type_distribution[btype] = {
-                "tokens": tokens,
-                "count": self._type_counts[btype],
-                "percent": round(tokens / grand_total * 100, 1),
+    def get_report(self) -> dict[str, Any]:
+        """Return a detached snapshot. Type percentages use content only."""
+        with self._lock:
+            before, after = self._total_raw_tokens, self._total_compiled_tokens
+            saved = before - after
+            content = sum(self._type_tokens.values())
+            return {
+                "pack_count": self._pack_count,
+                "total_tokens_before": before,
+                "total_tokens_after": after,
+                "tokens_saved": saved,
+                "savings_percent": round(saved / before * 100, 1) if before else 0.0,
+                "compression_ratio": round(after / before, 3) if before else 1.0,
+                "type_distribution": {
+                    kind: {
+                        "tokens": tokens,
+                        "count": self._type_counts[kind],
+                        "percent": round(tokens / content * 100, 1) if content else 0,
+                    }
+                    for kind, tokens in self._type_tokens.items()
+                },
+                "top_blocks": [row.copy() for row in self._top_blocks],
+                "started_at": self._started_at,
             }
 
-        return {
-            "pack_count": self._pack_count,
-            "total_tokens_before": self._total_raw_tokens,
-            "total_tokens_after": self._total_compiled_tokens,
-            "tokens_saved": savings,
-            "savings_percent": savings_pct,
-            "compression_ratio": compression_ratio,
-            "type_distribution": type_distribution,
-            "top_blocks": self._top_blocks[:10],
-            "started_at": self._started_at,
-        }
-
     def reset(self) -> None:
-        """Reset all counters for a new analytics window."""
-        self.__init__()
+        with self._lock:
+            self._type_tokens: dict[str, int] = defaultdict(int)
+            self._type_counts: dict[str, int] = defaultdict(int)
+            self._total_raw_tokens = 0
+            self._total_compiled_tokens = 0
+            self._pack_count = 0
+            self._top_blocks: list[dict[str, Any]] = []
+            self._started_at = datetime.now(timezone.utc).isoformat()

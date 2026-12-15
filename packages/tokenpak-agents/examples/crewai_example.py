@@ -1,21 +1,32 @@
-"""Example usage for tokenpak_agents.crewai."""
+# SPDX-License-Identifier: Apache-2.0
+"""Move the latest test result between roles with a shared allowance."""
 
-from tokenpak_agents.crewai import TokenPakContext, TokenPakCrew, TokenPakHandoff
+from tempfile import TemporaryDirectory
+
+from tokenpak_agents.crewai import TokenPakContext, TokenPakHandoff
+
+from tokenpak.orchestration.handoff import HandoffManager
 
 
-ctx = TokenPakContext(total_budget=8000)
-ctx.record_usage("researcher", 320)
+def main():
+    context = TokenPakContext(total_budget=96, per_agent_budget=64)
+    context.record_usage("tester", 48)
+    with TemporaryDirectory() as folder:
+        handoff = TokenPakHandoff(
+            budget=context.allocate_budget("editor"), manager=HandoffManager(folder)
+        )
+        wire = handoff.prepare_handoff(
+            state={"log": "waiting " * 100, "failure": "assert cart([]) == 0"},
+            from_agent="tester",
+            to_agent="editor",
+            what_was_done="Reproduced the failure",
+            whats_next="Fix cart.py",
+        )
+        received = handoff.receive_handoff_wire(wire)
+        assert "cart([])" in received["prompt"] and "waiting" not in received["prompt"]
+        assert received["metadata"]["whats_next"] == "Fix cart.py"
+        print(received["prompt"], received["summary"])
 
-crew = TokenPakCrew(agents=["researcher", "writer"], tasks=["research", "draft"], budget=8000)
-print(crew.kickoff(topic="TokenPak"))
 
-handoff = TokenPakHandoff()
-wire = handoff.prepare_handoff(
-    state={"topic": "TokenPak", "status": "researched"},
-    from_agent="researcher",
-    to_agent="writer",
-    what_was_done="researched topic",
-    whats_next="write draft",
-)
-
-print(handoff.receive_handoff_wire(wire)["prompt"])
+if __name__ == "__main__":
+    main()

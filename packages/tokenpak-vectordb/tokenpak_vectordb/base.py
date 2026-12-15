@@ -9,25 +9,29 @@ Defines:
 
 from __future__ import annotations
 
-import hashlib
+import math
 import time
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
+from tokenpak.core._limits import check_count, check_text
 
 # ---------------------------------------------------------------------------
 # Token estimation (no hard dep on tiktoken)
 # ---------------------------------------------------------------------------
 
+
 def _estimate_tokens(text: str) -> int:
     """Rough token estimate: ~4 chars per token."""
-    return max(1, len(text) // 4)
+    return (len(text) + 3) // 4
 
 
 # ---------------------------------------------------------------------------
 # VectorBlock — portable TokenPak block for vector DB results
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class VectorBlock:
@@ -44,6 +48,7 @@ class VectorBlock:
       - provenance  → source attribution (db, collection, retrieved_at)
       - compressed  → whether content was truncated
     """
+
     id: str
     content: str
     block_type: str = "evidence"
@@ -55,6 +60,12 @@ class VectorBlock:
     _original_tokens: int = field(default=0, repr=False)
 
     def __post_init__(self):
+        check_count(self.tokens, "tokens")
+        check_text(self.content, "content")
+        if not math.isfinite(self.quality):
+            raise ValueError("quality must be finite")
+        self.metadata = deepcopy(self.metadata)
+        self.provenance = deepcopy(self.provenance)
         if not self.tokens:
             self.tokens = _estimate_tokens(self.content)
         if not self._original_tokens:
@@ -70,14 +81,15 @@ class VectorBlock:
             "content": self.content,
             "quality": self.quality,
             "tokens": self.tokens,
-            "metadata": self.metadata,
-            "provenance": self.provenance,
+            "metadata": deepcopy(self.metadata),
+            "provenance": deepcopy(self.provenance),
             "compressed": self.compressed,
         }
 
     def truncate(self, max_tokens: int) -> "VectorBlock":
         """Return a new VectorBlock with content truncated to max_tokens."""
-        if self.tokens <= max_tokens:
+        check_count(max_tokens, "max_tokens")
+        if self.tokens <= max_tokens and _estimate_tokens(self.content) <= max_tokens:
             return self
         char_limit = max_tokens * 4
         truncated = self.content[:char_limit].rstrip()
@@ -106,12 +118,15 @@ class VectorBlock:
 # BatchQueryResult — result from multi-query batch
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class BatchQueryResult:
     """Container for batch query results (one entry per query)."""
+
     queries: List[Any]
     results: List[List[VectorBlock]]
     elapsed_ms: float = 0.0
+    errors: dict[int, str] = field(default_factory=dict)
 
     @property
     def flat_blocks(self) -> List[VectorBlock]:
@@ -129,6 +144,7 @@ class BatchQueryResult:
 # VectorDBAdapter — abstract base
 # ---------------------------------------------------------------------------
 
+
 class VectorDBAdapter(ABC):
     """
     Abstract base class for TokenPak vector DB adapters.
@@ -144,6 +160,7 @@ class VectorDBAdapter(ABC):
 
     #: Subclasses set this for provenance tracking
     source_type: str = "vectordb"
+    _limit_alias: str | None = None
 
     def __init__(
         self,
@@ -152,8 +169,24 @@ class VectorDBAdapter(ABC):
         content_field: str = "text",
     ):
         self.default_block_type = default_block_type
+        check_count(default_limit, "default_limit")
         self.default_limit = default_limit
         self.content_field = content_field
+
+    def _limit(self, limit: int | None, options: dict[str, Any] | None = None) -> int:
+        """Validate limits once, including the provider's alias on single and batch calls."""
+        key = self._limit_alias
+        if key and options and key in options:
+            alias = options.pop(key)
+            if alias is not None:
+                check_count(alias, key)
+                if limit is None:
+                    limit = alias
+                elif alias != limit:
+                    raise ValueError(f"Use either limit or {key}, or give them the same value")
+        n = self.default_limit if limit is None else limit
+        check_count(n, "limit")
+        return n
 
     @abstractmethod
     def query_as_blocks(
@@ -182,6 +215,8 @@ class VectorDBAdapter(ABC):
         queries: Sequence[Any],
         limit: int | None = None,
         block_type: str | None = None,
+        *,
+        strict: bool = False,
         **kwargs,
     ) -> BatchQueryResult:
         """
@@ -190,16 +225,31 @@ class VectorDBAdapter(ABC):
         Default implementation loops over query_as_blocks().
         Subclasses may override for native batch API support.
         """
+        n = self._limit(limit, kwargs)
         t0 = time.monotonic()
+        inputs = list(queries)
         results = []
-        for q in queries:
+        errors = {}
+        for i, q in enumerate(inputs):
             try:
-                blocks = self.query_as_blocks(q, limit=limit, block_type=block_type, **kwargs)
-            except Exception:
+                blocks = (
+                    self.query_as_blocks(q, limit=n, block_type=block_type, **kwargs) if n else []
+                )
+            except Exception as exc:
+                if strict:
+                    raise
+                errors[i] = type(exc).__name__
                 blocks = []
             results.append(blocks)
         elapsed_ms = (time.monotonic() - t0) * 1000
-        return BatchQueryResult(queries=list(queries), results=results, elapsed_ms=elapsed_ms)
+        return BatchQueryResult(inputs, results, elapsed_ms, errors)
+
+    @staticmethod
+    def _sigmoid(value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("score must be finite")
+        tail = math.exp(-abs(value))
+        return 1.0 / (1.0 + tail) if value >= 0 else tail / (1.0 + tail)
 
     def _score_to_quality(self, score: float, invert: bool = False) -> float:
         """
@@ -209,6 +259,8 @@ class VectorDBAdapter(ABC):
             score: Raw score from vector DB (e.g. cosine similarity or distance)
             invert: True if lower score = better (e.g. L2 distance)
         """
+        if not math.isfinite(score):
+            raise ValueError("score must be finite")
         if invert:
             # For distance metrics: quality = 1 / (1 + distance)
             return 1.0 / (1.0 + max(0.0, score))
@@ -232,11 +284,11 @@ class VectorDBAdapter(ABC):
 
     def _extract_content(self, payload: Dict[str, Any]) -> str:
         """Extract text content from a metadata/payload dict."""
-        for field in (self.content_field, "text", "content", "body", "page_content", "chunk"):
-            if field in payload and isinstance(payload[field], str):
-                return payload[field]
+        for name in (self.content_field, "text", "content", "body", "page_content", "chunk"):
+            if name in payload and isinstance(payload[name], str):
+                return payload[name]
         # Fallback: join all string values
-        parts = [str(v) for v in payload.values() if isinstance(v, str)]
+        parts = [v for k, v in payload.items() if isinstance(v, str) and not k.startswith("_")]
         return " ".join(parts) if parts else ""
 
     @abstractmethod

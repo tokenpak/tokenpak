@@ -21,9 +21,10 @@ Usage:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Sequence
 
-from .base import VectorBlock, VectorDBAdapter
+from .base import BatchQueryResult, VectorBlock, VectorDBAdapter
 
 
 class ChromaAdapter(VectorDBAdapter):
@@ -38,7 +39,7 @@ class ChromaAdapter(VectorDBAdapter):
 
     Distance mapping:
       - L2 distance: quality = 1 / (1 + distance)
-      - Cosine distance: quality = 1 - distance (chroma cosine: 0=identical, 2=opposite)
+      - Cosine distance: quality = 1 - distance/2 (0=identical, 2=opposite)
     """
 
     source_type = "chroma"
@@ -66,6 +67,8 @@ class ChromaAdapter(VectorDBAdapter):
         )
         self._collection = collection
         self.distance_metric = distance_metric.lower()
+        if self.distance_metric not in ("cosine", "l2", "ip"):
+            raise ValueError("distance_metric must be cosine, l2 or ip")
         self.collection_name = getattr(collection, "name", "chroma")
 
     def query_as_blocks(
@@ -89,44 +92,86 @@ class ChromaAdapter(VectorDBAdapter):
         Returns:
             List[VectorBlock] ordered by descending quality
         """
-        n = limit or self.default_limit
-        btype = block_type or self.default_block_type
+        if where is not None:
+            kwargs["where"] = where
+        return self.batch_query_as_blocks([query], limit, block_type, strict=True, **kwargs)[0]
 
-        query_kwargs: Dict[str, Any] = {
-            "n_results": n,
-            "include": ["documents", "distances", "metadatas"],
-            **kwargs,
-        }
-        if where:
-            query_kwargs["where"] = where
+    def batch_query_as_blocks(
+        self,
+        queries: Sequence[Any],
+        limit: int | None = None,
+        block_type: str | None = None,
+        *,
+        strict: bool = False,
+        **kwargs: Any,
+    ) -> BatchQueryResult:
+        """Submit text and vector batches separately, keeping original positions."""
+        t0 = time.monotonic()
+        n = self._limit(limit)
+        batch = BatchQueryResult(list(queries), [])
+        batch.results = [[] for _ in batch.queries]
+        groups: dict[str, list[int]] = {}
+        if n:
+            for i, query in enumerate(batch.queries):
+                key = "query_texts" if isinstance(query, str) else "query_embeddings"
+                groups.setdefault(key, []).append(i)
+        for key, positions in groups.items():
+            request = {
+                "include": ["documents", "distances", "metadatas"],
+                **kwargs,
+                "n_results": n,
+                key: [batch.queries[i] for i in positions],
+            }
+            try:
+                response = self._collection.query(**request)
+            except Exception as exc:
+                if strict:
+                    raise
+                batch.errors.update({i: type(exc).__name__ for i in positions})
+                continue
+            for row, position in enumerate(positions):
+                try:
+                    batch.results[position] = self._row(
+                        response, row, n, block_type or self.default_block_type
+                    )
+                except Exception as exc:
+                    if strict:
+                        raise
+                    batch.errors[position] = type(exc).__name__
+        batch.elapsed_ms = (time.monotonic() - t0) * 1000
+        return batch
 
-        # Chroma accepts either query_embeddings or query_texts
-        if isinstance(query, str):
-            query_kwargs["query_texts"] = [query]
-        else:
-            query_kwargs["query_embeddings"] = [query]
+    def _row(
+        self,
+        response: dict[str, Any],
+        row: int,
+        limit: int,
+        block_type: str,
+    ) -> list[VectorBlock]:
+        ids = response.get("ids")
+        if ids is None or row >= len(ids):
+            raise ValueError("Chroma response missing query row")
 
-        response = self._collection.query(**query_kwargs)
-
-        # Response is parallel lists; results[0] = first query's results
-        ids = (response.get("ids") or [[]])[0]
-        documents = (response.get("documents") or [[]])[0]
-        distances = (response.get("distances") or [[]])[0]
-        metadatas = (response.get("metadatas") or [[]])[0]
+        def value(key: str, index: int) -> Any:
+            column = response.get(key)
+            if column is None or len(column) <= row or column[row] is None:
+                return None
+            return column[row][index] if index < len(column[row]) else None
 
         blocks = []
-        for i, result_id in enumerate(ids):
-            doc = documents[i] if i < len(documents) else ""
-            distance = distances[i] if i < len(distances) else 0.0
-            meta = metadatas[i] if i < len(metadatas) else {}
-
+        for i, result_id in enumerate(ids[row]):
             block = self._result_to_block(
-                {"id": result_id, "document": doc, "distance": distance, "metadata": meta},
-                btype,
+                {
+                    "id": result_id,
+                    "document": value("documents", i),
+                    "distance": value("distances", i),
+                    "metadata": value("metadatas", i),
+                },
+                block_type,
             )
             if block is not None:
                 blocks.append(block)
-        return blocks
+        return sorted(blocks, key=lambda b: b.quality, reverse=True)[:limit]
 
     def _result_to_block(
         self,
@@ -136,7 +181,7 @@ class ChromaAdapter(VectorDBAdapter):
         """Convert a Chroma result dict to VectorBlock."""
         result_id = str(result.get("id", "unknown"))
         document = result.get("document", "")
-        distance = float(result.get("distance", 0.0))
+        distance = result.get("distance")
         metadata = dict(result.get("metadata", {}) or {})
 
         # Content: prefer document field, fall back to metadata
@@ -145,11 +190,10 @@ class ChromaAdapter(VectorDBAdapter):
         else:
             content = self._extract_content(metadata)
 
-        quality = self._chroma_distance_to_quality(distance)
+        quality = self._chroma_distance_to_quality(float(distance)) if distance is not None else 0.5
 
         clean_meta = {
-            k: v for k, v in metadata.items()
-            if k not in (self.content_field, "text", "content")
+            k: v for k, v in metadata.items() if k not in (self.content_field, "text", "content")
         }
 
         return VectorBlock(
@@ -172,12 +216,11 @@ class ChromaAdapter(VectorDBAdapter):
         """Convert Chroma distance to quality score."""
         if self.distance_metric == "cosine":
             # Chroma cosine distance: 0 = identical, 2 = opposite
-            return max(0.0, min(1.0, 1.0 - distance / 2.0))
+            return self._score_to_quality(1.0 - distance / 2.0)
         elif self.distance_metric == "ip":
             # Inner product: higher is better; Chroma stores as negative distance
             # quality = sigmoid(-distance) ≈ 1/(1+e^distance)
-            import math
-            return 1.0 / (1.0 + math.exp(distance))
+            return self._sigmoid(-distance)
         else:
             # L2: lower distance = better quality; quality = 1/(1+d)
             return self._score_to_quality(distance, invert=True)

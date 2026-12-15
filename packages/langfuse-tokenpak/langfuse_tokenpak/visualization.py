@@ -6,8 +6,11 @@ data and ASCII summaries suitable for embedding in trace metadata.
 """
 
 from __future__ import annotations
+
 from typing import Any, Dict, List, Optional
 
+from tokenpak.core._limits import check_count
+from tokenpak.core.tokens import count_tokens
 
 # Block type icons for visual identification in dashboards
 BLOCK_TYPE_ICONS = {
@@ -32,48 +35,43 @@ PRIORITY_LABELS = {
 
 
 def block_to_dict(block: Any) -> Dict[str, Any]:
-    """
-    Convert a TokenPak block to a serializable dict for trace metadata.
+    """Normalize mappings, blocks and compile decisions without copying prompt text."""
 
-    Works with both real Block objects and plain dicts.
-    """
-    if isinstance(block, dict):
-        return {
-            "id": block.get("id", "unknown"),
-            "type": block.get("type", "unknown"),
-            "tokens": block.get("tokens", 0),
-            "priority": block.get("priority", "medium"),
-            "compacted": block.get("compacted", False),
-            "source": block.get("source"),
-            "icon": BLOCK_TYPE_ICONS.get(block.get("type", ""), "📄"),
-            "priority_label": PRIORITY_LABELS.get(block.get("priority", "medium"), "🟡"),
-        }
+    def read(field: str, default: Any = None) -> Any:
+        return (
+            block.get(field, default) if isinstance(block, dict) else getattr(block, field, default)
+        )
 
-    # Real Block object
-    d = {
-        "id": getattr(block, "id", "unknown"),
-        "type": getattr(block, "type", "unknown"),
-        "tokens": getattr(block, "tokens", 0),
-        "priority": getattr(block, "priority", "medium"),
-        "compacted": getattr(block, "compacted", False),
-        "source": getattr(block, "source", None),
+    btype = str(read("type", read("block_type", "unknown")))
+    priority = str(read("priority", "medium"))
+    tokens = read("tokens_after", read("tokens", read("token_count")))
+    if tokens is None:
+        tokens = count_tokens(read("content", ""))
+    check_count(tokens, "tokens")
+    action = read("action")
+    compacted = getattr(action, "value", action) in ("compacted", "truncated")
+    return {
+        "id": str(read("id", read("block_id", "unknown"))),
+        "type": btype,
+        "tokens": tokens,
+        "priority": priority,
+        "compacted": bool(read("compacted", read("compressed", compacted))),
+        "source": read("source"),
+        "icon": BLOCK_TYPE_ICONS.get(btype, "📄"),
+        "priority_label": PRIORITY_LABELS.get(priority, "🟡"),
     }
-    d["icon"] = BLOCK_TYPE_ICONS.get(d["type"], "📄")
-    d["priority_label"] = PRIORITY_LABELS.get(d["priority"], "🟡")
-    return d
 
 
-def blocks_to_metadata(blocks: List[Any], budget: Optional[int] = None) -> Dict[str, Any]:
-    """
-    Convert a list of blocks into Langfuse-ready trace metadata.
-
-    Returns a structured dict with:
-    - block breakdown with icons and stats
-    - aggregated totals
-    - compression info
-    """
+def blocks_to_metadata(
+    blocks: List[Any], budget: Optional[int] = None, *, delivered_tokens: Optional[int] = None
+) -> Dict[str, Any]:
+    """Prefer the real rendered total, including separators, when a receipt supplies it."""
     block_dicts = [block_to_dict(b) for b in blocks]
-    total_tokens = sum(b["tokens"] for b in block_dicts)
+    content_tokens = sum(b["tokens"] for b in block_dicts)
+    total_tokens = content_tokens if delivered_tokens is None else delivered_tokens
+    check_count(total_tokens, "total_tokens")
+    if budget is not None:
+        check_count(budget, "budget")
 
     # Type distribution
     type_counts: Dict[str, int] = {}
@@ -85,7 +83,7 @@ def blocks_to_metadata(blocks: List[Any], budget: Optional[int] = None) -> Dict[
 
     type_distribution = {}
     for btype, tokens in type_tokens.items():
-        pct = round(tokens / total_tokens * 100, 1) if total_tokens > 0 else 0
+        pct = round(tokens / content_tokens * 100, 1) if content_tokens else 0
         type_distribution[btype] = {
             "count": type_counts[btype],
             "tokens": tokens,

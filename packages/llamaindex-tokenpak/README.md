@@ -1,165 +1,38 @@
-# llamaindex-tokenpak
+# LlamaIndex with TokenPak
 
-TokenPak integration for LlamaIndex — automatic context compression for RAG pipelines.
+Compress retrieved nodes before synthesis and inspect the retained source labels. Without an LLM the synthesizer returns evidence and a receipt.
 
-Reduces token costs on retrieved nodes while preserving structure — measure your savings with `tokenpak savings`.
+## Try it locally
 
-[![PyPI version](https://img.shields.io/pypi/v/llamaindex-tokenpak)](https://pypi.org/project/llamaindex-tokenpak/)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-
----
-
-## Installation
+Use a virtual environment from the repository root. Install the core and this adapter from the same checkout. Published versions may differ.
 
 ```bash
-pip install llamaindex-tokenpak
+python -m pip install -e . -e ./packages/llamaindex-tokenpak
 ```
-
----
-
-## Quick Start
-
-### Synthesizer with compression
 
 ```python
 from llamaindex_tokenpak import TokenPakSynthesizer
 
-# Compress retrieved nodes before sending to LLM
-synthesizer = TokenPakSynthesizer(budget=4000)
-
-query_engine = index.as_query_engine(
-    synthesizer=synthesizer,
-)
-
-response = query_engine.query("What is context compression?")
+nodes = [
+    {"id": "test", "text": "assert cart([]) == 0", "score": 0.97,
+     "metadata": {"file_name": "test_cart.py"}},
+    {"id": "log", "text": "building " * 200, "score": 0.2},
+]
+synth = TokenPakSynthesizer(budget=96, system_prompt_reserve=16)
+result = synth.synthesize("Which test failed?", nodes)
+assert "assert cart([]) == 0" in result["response"]
+stats = result["compression_stats"]
+assert stats["prompt_tokens"] <= 80
+print(result["response"], stats)
 ```
 
-### Query engine wrapper
+## Connect a query engine
 
-```python
-from llamaindex_tokenpak import TokenPakQueryEngine
+Wrap a configured engine in `TokenPakQueryEngine(engine, budget=...)` and call `query` or `aquery`. For an engine with retrieval and synthesis methods, the wrapper selects nodes first and passes native nodes to the synthesizer. Check `compression_stats["mode"]`. A query-only engine uses `passthrough` and can already have incurred generation cost.
 
-base_engine = index.as_query_engine()
-tp_engine = TokenPakQueryEngine(
-    query_engine=base_engine,
-    budget=4000,
-)
+- `query_as_tokenpak` and `aquery_as_tokenpak` export evidence. Direct retrieval skips answer generation when available. A query-only fallback calls the engine.
+- The local renderer estimates four characters per token. The default system reserve is a quarter of the budget up to 500 tokens. `output_tokens` measures selected content. `prompt_tokens` includes rendered headings. Native templates may add more text.
+- `TokenPakIndex.from_documents` can use an installed LlamaIndex embedding model. Configure it explicitly before indexing. `MultiIndexFusion` combines evidence from multiple indexes.
+- `llamaindex_node_to_block` and `block_to_llamaindex_node` carry source metadata and scores between representations.
 
-response = tp_engine.query("Summarize the key points")
-await tp_engine.aquery("Async version also supported")
-```
-
-### Index with compression
-
-```python
-from llamaindex_tokenpak import TokenPakIndex
-
-index = TokenPakIndex.from_documents(
-    documents,
-    budget=2000,   # token budget for retrieved nodes
-)
-query_engine = index.as_query_engine()
-```
-
----
-
-## What is TokenPak?
-
-TokenPak is an open protocol for AI context optimization. It compresses context blocks to fit within token budgets while keeping the highest-priority content intact.
-
-Learn more: https://github.com/tokenpak/tokenpak
-
----
-
-## API Reference
-
-### `TokenPakSynthesizer`
-
-```python
-class TokenPakSynthesizer:
-    def __init__(
-        self,
-        budget: int = 4000,       # max tokens for context nodes
-        keep_headers: bool = True, # preserve markdown structure
-    ) -> None: ...
-
-    def synthesize(
-        self,
-        query: str,
-        nodes: List[Dict[str, Any]],
-    ) -> str: ...
-```
-
-### `TokenPakQueryEngine`
-
-```python
-class TokenPakQueryEngine:
-    def __init__(
-        self,
-        query_engine: Any,
-        budget: int = 4000,
-    ) -> None: ...
-
-    def query(self, query_str: str, **kwargs) -> Dict[str, Any]: ...
-    async def aquery(self, query_str: str, **kwargs) -> Dict[str, Any]: ...
-```
-
-### `TokenPakIndex`
-
-```python
-class TokenPakIndex:
-    def __init__(self, index: Any, budget: int = 2000) -> None: ...
-
-    @classmethod
-    def from_documents(
-        cls,
-        documents: List[Dict[str, Any]],
-        budget: int = 2000,
-        **kwargs,
-    ) -> "TokenPakIndex": ...
-
-    def as_query_engine(self, **kwargs) -> Any: ...
-```
-
-### Node Converters
-
-```python
-from llamaindex_tokenpak import (
-    llamaindex_node_to_block,
-    block_to_llamaindex_node,
-    llamaindex_nodes_to_blocks,
-    blocks_to_llamaindex_nodes,
-)
-
-# Single node ↔ block
-block = llamaindex_node_to_block(node, block_id="optional-id")
-node  = block_to_llamaindex_node(block)
-
-# Batch conversion
-blocks = llamaindex_nodes_to_blocks(nodes)
-nodes  = blocks_to_llamaindex_nodes(blocks)
-```
-
----
-
-## Performance
-
-Relative savings on RAG pipelines (measure your own with `tokenpak savings`):
-
-| Content Type      | Relative savings | Quality Impact |
-|-------------------|---------|----------------|
-| Narrative text    | High    | Minimal        |
-| Code blocks       | Low     | Low (preserved)|
-| Structured data   | Moderate | Minimal       |
-| Recent context    | None    | None (kept)    |
-
----
-
-## Support
-
-- Issues: https://github.com/tokenpak/tokenpak/issues
-- Discussions: https://github.com/tokenpak/tokenpak/discussions
-
-## License
-
-Apache-2.0
+See the [coding workflow](https://github.com/tokenpak/tokenpak/blob/main/docs/guides/sdk-workflows.md) for a full prompt budget, retention checks and an example that requires no provider. Licensed under Apache-2.0.

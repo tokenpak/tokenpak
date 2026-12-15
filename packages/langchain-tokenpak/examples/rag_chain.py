@@ -1,31 +1,22 @@
-"""RAG chain with TokenPak compression."""
+# SPDX-License-Identifier: Apache-2.0
+"""Budget LangChain documents before passing them to a generation step."""
 
+from langchain_core.documents import Document
+from langchain_core.runnables import RunnableLambda
 from langchain_tokenpak import TokenPakRetriever
 
 
-# Example RAG setup
 def setup_rag_with_compression():
-    """Example: RAG pipeline with automatic document compression."""
-    
-    # 1. Create your base retriever (from any vector store)
-    # base_retriever = vector_store.as_retriever()
-    
-    # 2. Wrap with TokenPak compression
-    # retriever = TokenPakRetriever(
-    #     retriever=base_retriever,
-    #     budget=4000,  # max tokens for retrieved docs
-    #     keep_headers=True,
-    #     keep_code=True,
-    # )
-    
-    # 3. Use in your chain
-    # query = "How do I use dependency injection?"
-    # compressed_docs = retriever.get_relevant_documents(query)
-    # 
-    # Now compress from 10 documents to fit in budget while
-    # preserving headers and code blocks
-    
-    print("RAG example: See comments above for implementation")
+    source = Document(
+        page_content="# Cart\n" + "notes\n" * 200 + "~~~py\nassert cart([]) == 0\n~~~",
+        metadata={"source": "cart.md", "score": 0.9},
+    )
+    retrieve = TokenPakRetriever(RunnableLambda(lambda query: [source]), budget=24)
+    doc = retrieve.invoke("Why does an empty cart fail?")[0]
+    assert doc.metadata["source"] == "cart.md"
+    assert "assert cart([]) == 0" in doc.page_content and len(doc.page_content) <= 96
+    assert len(source.page_content) > 1000
+    print(doc.page_content, retrieve.get_compression_stats())
 
 
 if __name__ == "__main__":

@@ -83,15 +83,19 @@ class WeaviateAdapter(VectorDBAdapter):
             limit: Max results
             block_type: TokenPak block type override
             mode: "near_text" or "near_vector"
-            certainty: Minimum certainty threshold (near_text mode)
+            certainty: Minimum threshold for near_text in certainty mode
             **kwargs: Extra args passed to Weaviate query
 
         Returns:
             List[VectorBlock] ordered by descending quality
         """
-        n = limit or self.default_limit
+        n = self._limit(limit)
+        if not n:
+            return []
         btype = block_type or self.default_block_type
 
+        if mode not in ("near_text", "near_vector"):
+            raise ValueError("mode must be near_text or near_vector")
         raw_results = self._run_query(query, n, mode, certainty, **kwargs)
         blocks = []
         for result in raw_results:
@@ -100,7 +104,7 @@ class WeaviateAdapter(VectorDBAdapter):
                 blocks.append(block)
         # Sort by quality descending
         blocks.sort(key=lambda b: b.quality, reverse=True)
-        return blocks
+        return blocks[:n]
 
     def _run_query(
         self,
@@ -126,23 +130,19 @@ class WeaviateAdapter(VectorDBAdapter):
     ) -> List[Dict[str, Any]]:
         """Weaviate client v4 query."""
         collection = self._client.collections.get(self.collection_name)
+        # Certainty is unavailable for some distance metrics. Explicit
+        # caller metadata is passed through (e.g. a native MetadataQuery).
+        kwargs.setdefault(
+            "return_metadata", ["distance"] if self.distance_metric else ["certainty", "distance"]
+        )
         if mode == "near_text":
-            response = collection.query.near_text(
-                query=str(query),
-                limit=limit,
-                certainty=certainty,
-                return_metadata=["certainty", "distance"],
-                **kwargs,
-            )
+            if not self.distance_metric and "distance" not in kwargs:
+                kwargs["certainty"] = certainty
+            response = collection.query.near_text(query=str(query), limit=limit, **kwargs)
         else:
-            response = collection.query.near_vector(
-                near_vector=query,
-                limit=limit,
-                return_metadata=["certainty", "distance"],
-                **kwargs,
-            )
+            response = collection.query.near_vector(near_vector=query, limit=limit, **kwargs)
         results = []
-        for obj in (response.objects or []):
+        for obj in response.objects or []:
             item = dict(obj.properties or {})
             meta = obj.metadata
             if meta:
@@ -162,21 +162,32 @@ class WeaviateAdapter(VectorDBAdapter):
     ) -> List[Dict[str, Any]]:
         """Weaviate client v3 query."""
         q = (
-            self._client.query
-            .get(self.collection_name)
+            self._client.query.get(self.collection_name)
             .with_limit(limit)
-            .with_additional(["id", "certainty", "distance"])
+            .with_additional(
+                ["id", "distance"] if self.distance_metric else ["id", "certainty", "distance"]
+            )
         )
         if mode == "near_text":
-            q = q.with_near_text({"concepts": [str(query)], "certainty": certainty})
+            near: Dict[str, Any] = {"concepts": [str(query)]}
+            if not self.distance_metric and "distance" not in kwargs:
+                near["certainty"] = certainty
+            if "distance" in kwargs:
+                near["distance"] = kwargs.pop("distance")
+            q = q.with_near_text(near)
         else:
-            q = q.with_near_vector({"vector": query})
+            near = {"vector": query}
+            if "distance" in kwargs:
+                near["distance"] = kwargs.pop("distance")
+            q = q.with_near_vector(near)
+        if "where" in kwargs:
+            q = q.with_where(kwargs.pop("where"))
+        if kwargs:
+            raise TypeError(f"Unsupported Weaviate v3 query options: {', '.join(kwargs)}")
         response = q.do()
-        items = (
-            response.get("data", {})
-            .get("Get", {})
-            .get(self.collection_name, [])
-        ) or []
+        if response.get("errors"):
+            raise RuntimeError("Weaviate returned query errors")
+        items = (response.get("data", {}).get("Get", {}).get(self.collection_name, [])) or []
         results = []
         for item in items:
             extra = item.get("_additional", {})
@@ -199,7 +210,7 @@ class WeaviateAdapter(VectorDBAdapter):
         # Determine quality from certainty or distance
         certainty = result.get("_certainty")
         distance = result.get("_distance")
-        if certainty is not None:
+        if certainty is not None and (distance is None or not self.distance_metric):
             quality = self._score_to_quality(float(certainty))
         elif distance is not None:
             # distance 0-2; quality = max(0, 1 - distance/2)
@@ -208,9 +219,9 @@ class WeaviateAdapter(VectorDBAdapter):
             quality = 0.5
 
         clean_meta = {
-            k: v for k, v in result.items()
-            if not k.startswith("_")
-            and k not in (self.content_field, "text", "content")
+            k: v
+            for k, v in result.items()
+            if not k.startswith("_") and k not in (self.content_field, "text", "content")
         }
 
         return VectorBlock(
