@@ -142,6 +142,27 @@ class TestDirectRouteBudget:
         assert launches == []
         assert "tokenpak claude" in capsys.readouterr().out
 
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["-h", "claude"],
+            ["--help", "claude", "--budget", "5"],
+            ["--db", "x", "-h", "claude", "-p", "hi"],
+            ["-h", "--db=x", "claude", "--", "--budget", "inf"],
+            ["--he", "claude", "doctor"],
+            # Words argparse would refuse after the command: help still wins.
+            ["-h", "claude", "-p", "hi"],
+            ["--help", "claude", "--budget"],
+        ],
+    )
+    def test_help_before_claude_launches_nothing(self, monkeypatch, capsys, argv):
+        code, launches, seen = _run_main(monkeypatch, argv)
+        assert code == 0
+        assert launches == []
+        out = capsys.readouterr().out
+        assert "tokenpak claude" in out and "TokenPak flags:" in out
+        assert BUDGET_ENV not in os.environ
+
 
 class TestArgparseRoute:
     """A global flag before ``claude`` sends the command through ``build_parser``."""
@@ -332,3 +353,25 @@ class TestEndToEnd:
         assert "tokenpak claude: --budget" in res.stderr
         assert not (tmp_path / "argv.jsonl").exists()
         assert not (tmp_path / "journal").exists()
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["-h", "claude"], ["--db", "x", "--help", "claude", "-p", "hi"]],
+        ids=["help-first", "help-after-db"],
+    )
+    def test_help_before_claude_starts_and_writes_nothing(self, tmp_path, argv):
+        fake = _fake_claude(tmp_path)
+        res = subprocess.run(
+            [sys.executable, "-c", _DRIVER, *argv],
+            capture_output=True,
+            text=True,
+            cwd=str(REPO_ROOT),
+            env=_isolated_env(tmp_path, fake),
+            timeout=120,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "tokenpak claude" in res.stdout
+        assert not (tmp_path / "argv.jsonl").exists()
+        assert not (tmp_path / "journal").exists()
+        assert not (tmp_path / "tokenpak-home").exists()
+        assert list((tmp_path / "home").iterdir()) == []

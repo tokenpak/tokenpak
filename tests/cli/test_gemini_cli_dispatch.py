@@ -237,7 +237,17 @@ class TestGeminiThroughTheArgparseRoute:
         from tokenpak._cli_core import build_parser
 
         monkeypatch.delenv("TOKENPAK_COMPANION_BUDGET", raising=False)
-        ns = build_parser().parse_args(["--db", "x", "gemini", "--budget", "2.5", "doctor"])
+        ns = build_parser().parse_args(["--db", "x", "gemini", "--budget", "2.5", "hello"])
+        with (
+            patch("tokenpak.companion.gemini.launcher.main", return_value=0) as launch,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cmd_gemini(ns)
+        assert exc.value.code == 0
+        launch.assert_called_once_with(args=["hello"], client=None, install_only=False)
+        assert os.environ["TOKENPAK_COMPANION_BUDGET"] == "2.5"
+
+        ns = build_parser().parse_args(["--db", "x", "gemini", "doctor"])
         with (
             patch("tokenpak.companion.gemini.doctor.main", return_value=0) as doc,
             pytest.raises(SystemExit) as exc,
@@ -245,7 +255,21 @@ class TestGeminiThroughTheArgparseRoute:
             cmd_gemini(ns)
         assert exc.value.code == 0
         doc.assert_called_once_with([], client=None)
-        assert os.environ["TOKENPAK_COMPANION_BUDGET"] == "2.5"
+
+    def test_budget_with_doctor_is_refused(self, monkeypatch, capsys):
+        """``doctor`` launches nothing, so a budget given with it is a mistake."""
+        from tokenpak._cli_core import build_parser
+
+        ns = build_parser().parse_args(["--db", "x", "gemini", "--budget", "2.5", "doctor"])
+        with (
+            patch("tokenpak.companion.gemini.doctor.main", return_value=0) as doc,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cmd_gemini(ns)
+        assert exc.value.code == 2
+        doc.assert_not_called()
+        assert "TOKENPAK_COMPANION_BUDGET" not in os.environ
+        assert "--budget only applies when launching a client" in capsys.readouterr().err
 
 
 def _dispatch_gemini(monkeypatch, argv):
@@ -365,6 +389,196 @@ class TestArgparseRouteMatchesDirectRoute:
         assert "tokenpak gemini" in capsys.readouterr().out
 
 
+class TestGlobalOptionsBeforeTheCommand:
+    """Help, ``--db`` and launch flags read the same way wherever they appear."""
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["-h", "gemini"],
+            ["--help", "gemini", "--client", "gemini"],
+            ["--db", "x", "-h", "gemini", "-p", "hi"],
+            ["-h", "--db=x", "gemini", "--budget", "5"],
+            ["-h", "gemini", "--", "--client", "agy"],
+            ["--he", "gemini", "--client", "gemini"],
+            # Words argparse would refuse after the command: help still wins.
+            ["-h", "gemini", "-p", "hi"],
+            ["--help", "gemini", "--client"],
+        ],
+    )
+    def test_help_before_gemini_launches_nothing(self, monkeypatch, capsys, argv):
+        code, calls, seen = _dispatch_gemini(monkeypatch, argv)
+        assert code == 0
+        assert calls == []
+        out = capsys.readouterr().out
+        # The wrapper's own help, not the general help system's page.
+        assert "tokenpak gemini" in out and "TokenPak flags:" in out
+        assert os.environ.get("TOKENPAK_COMPANION_BUDGET") is None
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["-h", "codex"],
+            ["--db", "x", "--help", "codex", "exec", "y"],
+            ["--he", "codex"],
+            ["-h", "codex", "--receipt-out"],
+        ],
+    )
+    def test_help_before_codex_runs_nothing(self, monkeypatch, capsys, argv):
+        from tokenpak import _cli_core
+
+        ran = []
+        monkeypatch.setattr(sys, "argv", ["tokenpak", *argv])
+        monkeypatch.setattr(_cli_core, "_is_first_run", lambda: False)
+        monkeypatch.setattr(_cli_core, "_maybe_prompt_for_update", lambda *a, **k: None)
+        monkeypatch.setattr(_cli_core, "cmd_codex", lambda args: ran.append(args))
+        with pytest.raises(SystemExit) as stopped:
+            _cli_core.main()
+        assert stopped.value.code == 0
+        assert ran == []
+        out = capsys.readouterr().out
+        assert "tokenpak codex" in out and "TokenPak flags:" in out
+
+    @pytest.mark.parametrize("glob", [["--db", "x"], ["--db=x"], ["--db", "-1"]])
+    def test_codex_after_db_still_reaches_codex(self, monkeypatch, glob):
+        """Only help is read before ``codex``; ``--db`` leaves it to argparse as before."""
+        from tokenpak import _cli_core
+
+        ran = []
+        monkeypatch.setattr(sys, "argv", ["tokenpak", *glob, "codex", "exec", "y"])
+        monkeypatch.setattr(_cli_core, "_is_first_run", lambda: False)
+        monkeypatch.setattr(_cli_core, "_maybe_prompt_for_update", lambda *a, **k: None)
+        monkeypatch.setattr(
+            _cli_core, "cmd_codex", lambda args: ran.append((args.command, args.db, args.args))
+        )
+        _cli_core.main()
+        assert ran == [("codex", glob[-1].removeprefix("--db="), ["exec", "y"])]
+
+    @pytest.mark.parametrize("argv", [["-h", "status"], ["--db", "x", "--help", "status"]])
+    def test_help_before_another_command_runs_nothing(self, monkeypatch, capsys, argv):
+        from tokenpak import _cli_core
+
+        ran, asked = [], []
+        monkeypatch.setattr(sys, "argv", ["tokenpak", *argv])
+        monkeypatch.setattr(_cli_core, "_is_first_run", lambda: False)
+        monkeypatch.setattr(_cli_core, "_maybe_prompt_for_update", lambda *a, **k: None)
+        monkeypatch.setattr(_cli_core, "cmd_status", lambda args: ran.append(args))
+        monkeypatch.setattr(_cli_core, "cmd_help", lambda args: asked.append(args.cmd_name))
+        with pytest.raises(SystemExit) as stopped:
+            _cli_core.main()
+        assert stopped.value.code == 0
+        assert ran == []
+        assert asked == ["status"]
+
+    def test_help_with_only_global_options_prints_quick_help(self, monkeypatch, capsys):
+        from tokenpak import _cli_core
+
+        shown = []
+        monkeypatch.setattr(sys, "argv", ["tokenpak", "--db", "x", "-h"])
+        monkeypatch.setattr(_cli_core, "_is_first_run", lambda: False)
+        monkeypatch.setattr(_cli_core, "_maybe_prompt_for_update", lambda *a, **k: None)
+        monkeypatch.setattr(_cli_core, "_print_quick_help", lambda: shown.append(True))
+        with pytest.raises(SystemExit) as stopped:
+            _cli_core.main()
+        assert stopped.value.code == 0
+        assert shown == [True]
+
+    @pytest.mark.parametrize("word", ["claude", "gemini"])
+    @pytest.mark.parametrize(
+        "glob",
+        [
+            ["--db", "-1"],
+            ["--db", "-"],
+            ["--db", "-1.5"],
+            ["--db", "-.5"],
+            ["--db", "-x y"],
+            ["--db", "claude"],
+            ["--db", "gemini"],
+            ["--db", "codex"],
+            ["--db", "a", "--db", "-2"],
+        ],
+    )
+    def test_a_db_value_argparse_accepts_takes_the_direct_route(self, monkeypatch, word, glob):
+        """Every ``--db`` value argparse accepts reaches the command, read as on the direct route."""
+        from tokenpak import _cli_core
+
+        seen = []
+        monkeypatch.setattr(sys, "argv", ["tokenpak", *glob, word, "-p", "hi", "--budget", "3"])
+        monkeypatch.setattr(_cli_core, "_is_first_run", lambda: False)
+        monkeypatch.setattr(_cli_core, "_maybe_prompt_for_update", lambda *a, **k: None)
+        monkeypatch.setattr(
+            _cli_core,
+            f"cmd_{word}",
+            lambda args: seen.append((args.db, args.budget, list(args.args))),
+        )
+        _cli_core.main()
+        assert seen == [(glob[-1], 3.0, ["-p", "hi"])]
+
+    @pytest.mark.parametrize("argv", [["--db", "x", "--", "gemini", "hi"], ["--", "gemini", "hi"]])
+    def test_a_separator_before_the_command_is_left_to_argparse(self, monkeypatch, argv):
+        """Argparse's own reading applies (Python 3.10 refuses it, 3.13 accepts it)."""
+        from tokenpak import _cli_core
+
+        seen = []
+        monkeypatch.setattr(sys, "argv", ["tokenpak", *argv])
+        monkeypatch.setattr(_cli_core, "_is_first_run", lambda: False)
+        monkeypatch.setattr(_cli_core, "_maybe_prompt_for_update", lambda *a, **k: None)
+        monkeypatch.setattr(
+            _cli_core, "cmd_gemini", lambda args: seen.append(getattr(args, "native_args", None))
+        )
+        try:
+            _cli_core.main()
+        except SystemExit as stopped:
+            assert stopped.code == 2
+            assert seen == []
+        else:
+            # The argparse namespace, not the direct route's.
+            assert seen == [None]
+
+    @pytest.mark.parametrize("value", ["-x", "-1e5", "-h", "--client"])
+    def test_a_db_value_argparse_refuses_is_still_refused(self, monkeypatch, value):
+        code, calls, _ = _dispatch_gemini(monkeypatch, ["--db", value, "gemini", "hi"])
+        assert code == 2
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["gemini", "doctor", "--budget", "5"],
+            ["gemini", "doctor", "--budget=5"],
+            ["gemini", "--budget", "2", "doctor"],
+            ["gemini", "uninstall", "--install-only"],
+            ["gemini", "--install-only", "uninstall", "--client", "gemini"],
+            ["gemini", "doctor", "--install-only", "--budget", "1"],
+            ["--db", "x", "gemini", "doctor", "--budget", "5"],
+            ["--d", "x", "gemini", "--budget", "5", "uninstall"],
+            ["--d", "x", "gemini", "--install-only", "doctor"],
+            ["--d", "x", "gemini", "doctor", "--install-only"],
+        ],
+    )
+    def test_doctor_and_uninstall_refuse_launch_flags(self, monkeypatch, capsys, argv):
+        code, calls, _ = _dispatch_gemini(monkeypatch, argv)
+        assert code == 2
+        assert calls == []
+        assert "only applies when launching a client" in capsys.readouterr().err
+        assert os.environ.get("TOKENPAK_COMPANION_BUDGET") is None
+
+    @pytest.mark.parametrize(
+        ("argv", "target", "sub_args"),
+        [
+            (["gemini", "doctor", "--", "--budget", "5"], "doctor", ["--", "--budget", "5"]),
+            (["gemini", "uninstall", "--client", "gemini"], "uninstall", []),
+            (["gemini", "hello", "--budget", "5", "doctor"], "launcher", None),
+        ],
+    )
+    def test_launch_flags_elsewhere_are_unchanged(self, monkeypatch, argv, target, sub_args):
+        code, calls, _ = _dispatch_gemini(monkeypatch, argv)
+        assert code == 0
+        assert [name for name, _a, _k in calls] == [target]
+        if sub_args is not None:
+            assert list(calls[0][1][0]) == sub_args
+
+
 class TestNoTuiAndTheSeparator:
     @pytest.fixture(autouse=True)
     def _restore_no_tui(self, monkeypatch):
@@ -482,6 +696,39 @@ class TestDoctorAndUninstallArguments:
         res = run("uninstall", "--dry-run")
         assert res.returncode == 2
         assert settings.read_bytes() == installed
+
+    def test_help_first_and_doctor_budget_end_to_end_change_nothing(self, tmp_path):
+        client = _fake_native_client(tmp_path, "gemini")
+        env = _subprocess_env(tmp_path, TOKENPAK_GEMINI_BINARY=str(client))
+        home = tmp_path / "home"
+        home.mkdir(exist_ok=True)
+
+        def run(*argv):
+            return subprocess.run(
+                [sys.executable, "-m", "tokenpak.cli", *argv],
+                capture_output=True,
+                text=True,
+                cwd=str(REPO_ROOT),
+                env=env,
+                timeout=120,
+            )
+
+        before = sorted(str(q) for q in tmp_path.rglob("*"))
+        for argv in (
+            ["-h", "gemini", "--client", "gemini"],
+            ["--db", "x", "--help", "gemini", "--client", "gemini", "-p", "hi"],
+        ):
+            res = run(*argv)
+            assert res.returncode == 0, res.stderr
+            assert "tokenpak gemini" in res.stdout
+        # Help prints before anything else runs: not even the first-run note.
+        assert sorted(str(q) for q in tmp_path.rglob("*")) == before
+        res = run("gemini", "--client", "gemini", "doctor", "--budget", "5")
+        assert res.returncode == 2
+        assert "only applies when launching a client" in res.stderr
+        assert list(home.iterdir()) == []
+        assert not (tmp_path / "journal").exists()
+        assert not (tmp_path / "argv.jsonl").exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="cmd.exe runs .cmd clients only on Windows")
