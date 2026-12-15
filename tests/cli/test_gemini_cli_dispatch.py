@@ -345,6 +345,19 @@ class TestArgparseRouteMatchesDirectRoute:
         assert code == 2
         assert calls == []
 
+    @pytest.mark.parametrize("word", ["claude", "gemini"])
+    @pytest.mark.parametrize("glob", [["--db", "reg.db"], ["--db=reg.db"]])
+    def test_the_global_db_still_reaches_the_command(self, monkeypatch, word, glob):
+        from tokenpak import _cli_core
+
+        seen = []
+        monkeypatch.setattr(sys, "argv", ["tokenpak", *glob, word, "hi"])
+        monkeypatch.setattr(_cli_core, "_is_first_run", lambda: False)
+        monkeypatch.setattr(_cli_core, "_maybe_prompt_for_update", lambda *a, **k: None)
+        monkeypatch.setattr(_cli_core, f"cmd_{word}", lambda args: seen.append(args.db) or 0)
+        _cli_core.main()
+        assert seen == ["reg.db"]
+
     def test_wrapper_help_on_the_argparse_route(self, monkeypatch, capsys):
         code, calls, _ = _dispatch_gemini(monkeypatch, ["--db", "x", "gemini", "--help"])
         assert code == 0
@@ -414,7 +427,14 @@ class TestDoctorAndUninstallArguments:
     @pytest.mark.parametrize("word", ["doctor", "uninstall"])
     @pytest.mark.parametrize(
         ("extra", "client"),
-        [([], None), (["--client", "gemini"], "gemini"), (["--client=agy"], "agy")],
+        [
+            ([], None),
+            (["--client", "gemini"], "gemini"),
+            (["--client=agy"], "agy"),
+            # The first --client wins, as it did before arguments were checked.
+            (["--client", "gemini", "--client", "agy"], "gemini"),
+            (["--client=agy", "--client", "gemini"], "agy"),
+        ],
     )
     def test_client_still_selects(self, word, extra, client):
         module = __import__(f"tokenpak.companion.gemini.{word}", fromlist=["run"])
