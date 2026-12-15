@@ -465,7 +465,7 @@ class ProviderRouter:
         Detection priority:
         1. Path patterns (/v1/messages → anthropic, /v1/responses → openai-codex,
            a Gemini operation such as ``/models/<model>:countTokens`` → google).
-           Gemini operations are read from the path, never from the query.
+           Every path pattern is read from the path, never from the query.
         2. Anthropic-specific headers (x-api-key, anthropic-version)
         3. Body model name (claude → anthropic, codex → openai-codex, gpt → openai)
         4. Bearer token presence (non-Google Bearer → openai)
@@ -473,22 +473,23 @@ class ProviderRouter:
            path) → google, so that they never override 1 to 4
         6. Default: anthropic
         """
-        # Path-based detection (highest priority)
-        if "/v1/messages" in path:
+        # Path-based detection (highest priority). The query is not the path:
+        # text after ``?`` never selects a provider.
+        route_path = path.split("?", 1)[0]
+        if "/v1/messages" in route_path:
             return "anthropic"
-        if "/codex/responses" in path or "/v1/codex/responses" in path:
+        if "/codex/responses" in route_path or "/v1/codex/responses" in route_path:
             # ChatGPT Codex backend path (OpenClaw's tokenpak-openai-codex
             # provider posts here). Proxy injects the JWT from
             # ~/.codex/auth.json and rewrites to chatgpt.com/backend-api.
             return "openai-codex"
-        if "/v1/responses" in path:
+        if "/v1/responses" in route_path:
             # The same Responses path is used by both OpenAI API-key clients
             # and Codex subscription clients.  Preserve API-key traffic on
             # api.openai.com; only an OAuth bearer selects the ChatGPT backend.
             return "openai-codex" if _is_codex_oauth_authorization(headers) else "openai"
-        if "/chat/completions" in path:
+        if "/chat/completions" in route_path:
             return "openai"
-        route_path = path.split("?", 1)[0]
         if "/models/" in route_path and (
             "generateContent" in route_path or _gemini_operation(route_path) in _GEMINI_OPERATIONS
         ):
@@ -514,9 +515,9 @@ class ProviderRouter:
         # Header-based detection (lower priority than path/body)
         auth = lower_headers.get("authorization", "")
         if auth.lower().startswith("bearer "):
-            if "google" in path.lower():
+            if "google" in route_path.lower():
                 return "google"
-            if path.split("?", 1)[0] == "/v1/models" and _is_codex_oauth_authorization(headers):
+            if route_path == "/v1/models" and _is_codex_oauth_authorization(headers):
                 # Model-catalog listing with a subscription OAuth bearer.
                 # The API-platform models endpoint rejects subscription
                 # scope, so list from the ChatGPT backend catalog instead.

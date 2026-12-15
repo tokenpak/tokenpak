@@ -175,6 +175,29 @@ class TestArgparseRoute:
         direct = _run_main(monkeypatch, ["claude", *tail])
         assert direct == (0, [forwarded], [budget])
 
+    @pytest.mark.parametrize(
+        ("tail", "budget", "forwarded"),
+        [
+            (["-p", "x"], None, ["-p", "x"]),
+            (["--bud", "5"], None, ["--bud", "5"]),
+            (["-p", "x", "--", "--budget", "3"], None, ["-p", "x", "--", "--budget", "3"]),
+            (["--model", "m", "--budget", "2"], "2.0", ["--model", "m"]),
+        ],
+    )
+    @pytest.mark.parametrize("glob", [["--db", "x"], ["--db=x"]])
+    def test_client_flags_first_are_read_as_on_the_direct_route(
+        self, monkeypatch, tail, budget, forwarded, glob
+    ):
+        code, launches, seen = _run_main(monkeypatch, [*glob, "claude", *tail])
+        assert (code, launches, seen) == (0, [forwarded], [budget])
+
+    def test_no_tui_after_separator_reaches_claude(self, monkeypatch):
+        from tokenpak import _interactive
+
+        monkeypatch.setattr(_interactive, "_NO_TUI_FLAG", _interactive._NO_TUI_FLAG)
+        code, launches, _ = _run_main(monkeypatch, ["claude", "--", "--no-tui", "-p", "x"])
+        assert (code, launches) == (0, [["--no-tui", "-p", "x"]])
+
     def test_budget_after_a_word_still_follows_the_rule(self, monkeypatch, capsys):
         code, launches, _ = _run_main(
             monkeypatch, ["--db", "x", "claude", "doctor", "--budget", "inf"]

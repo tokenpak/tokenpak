@@ -84,6 +84,11 @@ SAME_AS_BASE = [
     ("/v1/chat/completions", _GOOG, None, "openai"),
     ("/v1/responses", _GOOG, None, "openai"),
     ("/googleapis/v1/models/x", _BEARER, None, "google"),
+    # An operation outside a ``/models/`` path is not a Gemini operation.
+    ("/v1/x:generateContent", _BEARER, None, "openai"),
+    ("/v1/files/x:countTokens", _BEARER, None, "openai"),
+    ("/v1/tunedModels/x:embedContent", {}, None, "anthropic"),
+    ("/v1/x:streamGenerateContent", {}, None, "anthropic"),
 ]
 
 # What this change adds on purpose: the documented Gemini operations on the
@@ -178,3 +183,32 @@ def test_a_body_model_with_a_lone_surrogate_is_read_as_text():
 def test_a_full_url_route_reads_the_same_model(body):
     result = ProviderRouter().route("https://api.example.test/v1/foo", {}, body)
     assert result.model == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("path", "headers", "expected"),
+    [
+        # A path pattern in the query no longer outranks the real path.
+        (
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&next=/chat/completions",
+            _GOOG,
+            "google",
+        ),
+        ("/v1beta/models/gemini-2.5-flash:countTokens?x=/v1/messages", _GOOG, "google"),
+        ("/v1beta/models/gemini-embedding-001:embedContent?r=/v1/responses", _GOOG, "google"),
+        ("/v1beta/models/gemini-2.5-pro:generateContent?r=/codex/responses", {}, "google"),
+        ("/v1/foo?u=/v1/messages", _BEARER, "openai"),
+        ("/v1/foo?u=/chat/completions", {}, "anthropic"),
+        ("/v1/foo?u=/v1/responses", {}, "anthropic"),
+        ("/v1/foo?u=/codex/responses", {}, "anthropic"),
+        ("/v1/foo?provider=google", _BEARER, "openai"),
+        # The real path still decides, with or without a query.
+        ("/v1/messages?beta=true", _BEARER, "anthropic"),
+        ("/v1/chat/completions?stream=1", {}, "openai"),
+        ("/v1/responses?x=1", {}, "openai"),
+        ("/codex/responses?x=1", {}, "openai-codex"),
+        ("/google/v1/foo?x=1", _BEARER, "google"),
+    ],
+)
+def test_query_text_never_selects_a_provider(path, headers, expected):
+    assert ProviderRouter().route(path, headers).provider == expected
