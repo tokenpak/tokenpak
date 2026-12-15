@@ -6,6 +6,13 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.35.0] — 2026-12-15
+
+### Changed
+
+- The redesigned local dashboard lets you select time ranges, search recent requests, review Spend Guard warnings and blocks, and estimate savings from rerouting a session. ([#735](https://github.com/tokenpak/tokenpak/pull/735))
+- Raised the minimum Axios version for the source-only TypeScript SDK from 1.21.1 to 1.22.0. ([#737](https://github.com/tokenpak/tokenpak/pull/737))
+
 ## [1.34.0] — 2026-12-11
 
 ### Added
