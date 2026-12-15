@@ -8,7 +8,7 @@ Handles provider detection, cost estimation, and URL construction.
 import json
 import posixpath
 from dataclasses import dataclass
-from typing import Collection, Dict, Mapping, Optional, cast
+from typing import Collection, Dict, Mapping, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 # Provider base URLs
@@ -463,11 +463,15 @@ class ProviderRouter:
         """Detect provider from path, headers, and body.
 
         Detection priority:
-        1. Path patterns (/v1/messages → anthropic, /v1/responses → openai-codex)
+        1. Path patterns (/v1/messages → anthropic, /v1/responses → openai-codex,
+           a Gemini operation such as ``/models/<model>:countTokens`` → google).
+           Gemini operations are read from the path, never from the query.
         2. Anthropic-specific headers (x-api-key, anthropic-version)
         3. Body model name (claude → anthropic, codex → openai-codex, gpt → openai)
         4. Bearer token presence (non-Google Bearer → openai)
-        5. Default: anthropic
+        5. Google-only signals (an x-goog-api-key header or a ``/v1beta/models/``
+           path) → google, so that they never override 1 to 4
+        6. Default: anthropic
         """
         # Path-based detection (highest priority)
         if "/v1/messages" in path:
@@ -484,19 +488,14 @@ class ProviderRouter:
             return "openai-codex" if _is_codex_oauth_authorization(headers) else "openai"
         if "/chat/completions" in path:
             return "openai"
-        path_lower = path.lower()
-        if "/models/" in path_lower and (
-            "generatecontent" in path_lower
-            or "counttokens" in path_lower
-            or "embedcontent" in path_lower
-            or "/v1beta/models/" in path_lower
+        route_path = path.split("?", 1)[0]
+        if "/models/" in route_path and (
+            "generateContent" in route_path or _gemini_operation(route_path) in _GEMINI_OPERATIONS
         ):
             return "google"
 
-        # Provider-specific header detection
+        # Anthropic-specific header detection
         lower_headers = {k.lower(): v for k, v in headers.items()}
-        if lower_headers.get("x-goog-api-key"):
-            return "google"
         if lower_headers.get("x-api-key") or lower_headers.get("anthropic-version"):
             return "anthropic"
 
@@ -524,16 +523,39 @@ class ProviderRouter:
                 return "openai-codex"
             return "openai"
 
+        # Google-only signals decide only when nothing above did.
+        if lower_headers.get("x-goog-api-key") or "/v1beta/models/" in route_path:
+            return "google"
+
         # Default to Anthropic (most common reverse-proxy use case)
         return "anthropic"
 
     def _extract_model(self, body: bytes) -> str:
-        """Extract model name from request body."""
+        """Extract model name from request body.
+
+        Only a text ``model`` in a JSON object counts; any other body reads
+        as ``"unknown"``.
+        """
         try:
             data = json.loads(body)
-            return cast(str, data.get("model", "unknown"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return "unknown"
+        model = data.get("model", "unknown") if isinstance(data, dict) else "unknown"
+        return model if isinstance(model, str) else "unknown"
+
+
+#: Gemini model operations, read after the last ``:`` of a ``/models/`` path.
+#: ``generateContent`` and ``streamGenerateContent`` are also matched anywhere
+#: in the path, as before.
+_GEMINI_OPERATIONS = frozenset(
+    {"streamGenerateContent", "countTokens", "embedContent", "batchEmbedContents"}
+)
+
+
+def _gemini_operation(route_path: str) -> str:
+    """The operation of a ``/models/<model>:<operation>`` path, else ``""``."""
+    segment = route_path.rsplit("/", 1)[-1]
+    return segment.rsplit(":", 1)[1] if ":" in segment else ""
 
 
 def estimate_cost(

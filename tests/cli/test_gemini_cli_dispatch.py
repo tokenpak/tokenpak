@@ -18,6 +18,17 @@ from tokenpak.cli.commands.integrate import INTEGRATIONS, run_integrate
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(autouse=True)
+def _restore_companion_budget(monkeypatch):
+    """``cmd_gemini`` sets the budget in this process; undo it after each test.
+
+    ``monkeypatch.delenv`` on an absent variable records nothing to undo, so
+    setting it first is what makes the teardown remove a value set later.
+    """
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "")
+    monkeypatch.delenv("TOKENPAK_COMPANION_BUDGET")
+
+
 class TestGeminiNamespaceParsing:
     def test_extracts_client_budget_and_install_only_preserving_passthrough(self):
         ns = _gemini_namespace_from_tail(
@@ -235,6 +246,72 @@ class TestGeminiThroughTheArgparseRoute:
         assert exc.value.code == 0
         doc.assert_called_once_with([], client=None)
         assert os.environ["TOKENPAK_COMPANION_BUDGET"] == "2.5"
+
+
+def _dispatch_gemini(monkeypatch, argv):
+    """Run the real ``main`` with stand-in launch, doctor and uninstall.
+
+    Returns ``(exit code, [(target, args, kwargs)], budget at that call)``.
+    """
+    from tokenpak import _cli_core
+
+    calls: list[tuple[str, tuple, dict]] = []
+    seen: list[str | None] = []
+
+    def recorder(name):
+        def record(*args, **kwargs):
+            calls.append((name, args, kwargs))
+            seen.append(os.environ.get("TOKENPAK_COMPANION_BUDGET"))
+            return 0
+
+        return record
+
+    monkeypatch.setattr(sys, "argv", ["tokenpak", *argv])
+    monkeypatch.setattr(_cli_core, "_is_first_run", lambda: False)
+    monkeypatch.setattr(_cli_core, "_maybe_prompt_for_update", lambda *a, **k: None)
+    for name in ("launcher", "doctor", "uninstall"):
+        monkeypatch.setattr(f"tokenpak.companion.gemini.{name}.main", recorder(name))
+    with pytest.raises(SystemExit) as stopped:
+        _cli_core.main()
+    return stopped.value.code, calls, seen
+
+
+class TestArgparseRouteMatchesDirectRoute:
+    """TokenPak flags after a word and before ``--`` are read on both routes."""
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            ["hello", "--budget", "5"],
+            ["hello", "--budget=5"],
+            ["doctor", "--client", "gemini"],
+            ["uninstall", "--client=antigravity"],
+            ["hello", "--install-only"],
+            ["hello", "--", "--budget", "5", "doctor"],
+            ["--budget", "1", "hello", "--budget", "4"],
+            ["--client", "gemini", "hello", "--client", "antigravity"],
+            ["--", "doctor"],
+        ],
+    )
+    def test_same_call_and_budget(self, monkeypatch, tail):
+        direct = _dispatch_gemini(monkeypatch, ["gemini", *tail])
+        monkeypatch.delenv("TOKENPAK_COMPANION_BUDGET", raising=False)
+        routed = _dispatch_gemini(monkeypatch, ["--db", "x", "gemini", *tail])
+        assert routed == direct
+        assert direct[0] == 0
+
+    @pytest.mark.parametrize("value", ["inf", "nan", "-1", "1e400", "abc", ""])
+    def test_budget_after_a_word_follows_the_rule(self, monkeypatch, capsys, value):
+        code, calls, _ = _dispatch_gemini(
+            monkeypatch, ["--db", "x", "gemini", "hello", "--budget", value]
+        )
+        assert code == 2
+        assert calls == []
+        assert "TOKENPAK_COMPANION_BUDGET" not in os.environ
+        assert "Traceback" not in capsys.readouterr().err
+
+    def test_budget_does_not_leak_out_of_a_test(self):
+        assert "TOKENPAK_COMPANION_BUDGET" not in os.environ
 
 
 @pytest.mark.skipif(os.name != "nt", reason="cmd.exe runs .cmd clients only on Windows")
