@@ -88,7 +88,23 @@ def test_archive_metadata_does_not_overwrite_embedded_pak_json(tmp_path):
     restored = tmp_path / "restored"
     assert cmd_pak_export(argparse.Namespace(pak_ref=str(out), output=str(restored))) == 0
     assert (restored / "pak.json").read_text() == "{}"
-    assert json.loads((restored / ".tokenpak-pak.json").read_text()) == payload
+    assert json.loads((restored / "pak.manifest.json").read_text()) == payload
+
+
+def test_export_reserves_anchor_directories_and_alternate_manifest_names(tmp_path):
+    src = tmp_path / "src"
+    (src / "pak.json").mkdir(parents=True)
+    (src / "pak.json" / "cart.py").write_bytes(b"sample")
+    (src / "PAK.MANIFEST.JSON").write_bytes(b"first")
+    (src / "pak.manifest.2.json").write_bytes(b"second")
+    out = tmp_path / "export.pak"
+    payload = make_pak(src, out)
+    restored = tmp_path / "restored"
+    assert cmd_pak_export(argparse.Namespace(pak_ref=str(out), output=str(restored))) == 0
+    assert (restored / "pak.json" / "cart.py").read_bytes() == b"sample"
+    assert (restored / "PAK.MANIFEST.JSON").read_bytes() == b"first"
+    assert (restored / "pak.manifest.2.json").read_bytes() == b"second"
+    assert json.loads((restored / "pak.manifest.3.json").read_text()) == payload
 
 
 def test_export_checks_declared_checksum_before_writing_content(tmp_path):
