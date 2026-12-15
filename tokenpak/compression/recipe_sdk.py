@@ -740,14 +740,18 @@ def _check_record_text(record: dict[str, Any]) -> None:
 @lru_cache(maxsize=64)
 def _builtin_recipe(name: str) -> tuple[Any, tuple[str, ...]]:
     """Cache validated packaged records. Never hand out the cached warning list."""
+    import errno
+
     from .recipes import _OSS_RECIPES_DIR
 
     path = Path(_OSS_RECIPES_DIR) / f"{name}.yaml"
     try:
         found = path.is_file()
-    except OSError:
-        # For example a name longer than the file system allows.
-        found = False
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            # The lookup could not run, so do not call a packaged name unknown.
+            raise RecipeValidationError(f"Cannot read built-in recipe {name!r}: {exc}") from exc
+        found = False  # No packaged recipe has a name the file system refuses.
     if not found:
         raise RecipeValidationError(f"Unknown built-in recipe {name!r}.")
     item, warnings = _load_recipe(path)

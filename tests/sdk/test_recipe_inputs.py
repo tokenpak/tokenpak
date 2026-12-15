@@ -296,7 +296,35 @@ def test_builtin_names_the_file_system_refuses_are_unknown(monkeypatch):
     monkeypatch.setattr(Path, "is_file", too_long)
     recipe_sdk._builtin_recipe.cache_clear()
     try:
-        with pytest.raises(RecipeValidationError, match="Unknown built-in recipe"):
-            sdk.apply_builtin("cp-log-output-compression", input_text="x")
+        with pytest.raises(RecipeValidationError, match="Unknown built-in recipe 'b{300}'"):
+            sdk.apply_builtin("b" * 300, input_text="x")
     finally:
         recipe_sdk._builtin_recipe.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(errno.EACCES, "Permission denied"),
+        OSError(errno.EIO, "Input/output error"),
+        OSError(errno.ELOOP, "Too many levels of symbolic links"),
+        OSError("no errno"),
+    ],
+)
+def test_builtin_lookup_that_cannot_run_is_not_called_unknown(monkeypatch, error):
+    def fails(path):
+        raise error
+
+    monkeypatch.setattr(Path, "is_file", fails)
+    recipe_sdk._builtin_recipe.cache_clear()
+    try:
+        with pytest.raises(
+            RecipeValidationError, match="Cannot read built-in recipe 'cp-log-output-compression'"
+        ) as caught:
+            RecipeSDK().apply_builtin("cp-log-output-compression", input_text="x")
+        assert caught.value.__cause__ is error
+    finally:
+        recipe_sdk._builtin_recipe.cache_clear()
+    monkeypatch.undo()
+    out = RecipeSDK().apply_builtin("cp-log-output-compression", input_text="x\n")
+    assert out["output"] == "x\n"
