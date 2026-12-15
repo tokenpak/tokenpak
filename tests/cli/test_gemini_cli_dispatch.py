@@ -324,6 +324,26 @@ class TestArgparseRouteMatchesDirectRoute:
         assert routed == direct
         assert direct[0] == 0
 
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            ["hello", "--budget", "5"],
+            ["hello", "--budget=5"],
+            ["--budget", "1", "hello", "--budget", "4"],
+            ["hello", "--client", "gemini"],
+            ["--client", "gemini", "hello", "--client=antigravity"],
+            ["hello", "--install-only"],
+            ["hello", "--", "--budget", "5", "--client", "agy"],
+        ],
+    )
+    def test_same_call_after_an_abbreviated_option(self, monkeypatch, tail):
+        """``--d x`` still goes through argparse and ``cmd_gemini``'s own reading."""
+        direct = _dispatch_gemini(monkeypatch, ["gemini", *tail])
+        monkeypatch.delenv("TOKENPAK_COMPANION_BUDGET", raising=False)
+        routed = _dispatch_gemini(monkeypatch, ["--d", "x", "gemini", *tail])
+        assert routed == direct
+        assert direct[0] == 0
+
     @pytest.mark.parametrize("value", ["inf", "nan", "-1", "1e400", "abc", ""])
     def test_budget_after_a_word_follows_the_rule(self, monkeypatch, capsys, value):
         code, calls, _ = _dispatch_gemini(
