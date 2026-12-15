@@ -5,7 +5,12 @@ Manages state in multi-agent workflows with automatic context compression
 between agent calls.
 """
 
+from copy import deepcopy
 from typing import Any, Dict, Optional
+
+from tokenpak.core._limits import check_count, check_text
+
+from ..memory import _history_view
 
 
 class TokenPakState:
@@ -25,6 +30,8 @@ class TokenPakState:
         self,
         max_tokens: int = 4000,
         keep_recent_messages: int = 10,
+        *,
+        strict: bool = False,
     ):
         """
         Initialize TokenPakState.
@@ -33,6 +40,9 @@ class TokenPakState:
             max_tokens: Maximum tokens in the state
             keep_recent_messages: Number of recent messages to preserve uncompressed
         """
+        check_count(max_tokens, "max_tokens")
+        check_count(keep_recent_messages, "keep_recent_messages")
+        self.strict = strict
         self.max_tokens = max_tokens
         self.keep_recent_messages = keep_recent_messages
         self._messages: list[Dict[str, Any]] = []
@@ -44,47 +54,21 @@ class TokenPakState:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Add a message from an agent."""
-        self._messages.append({
-            "agent": agent,
-            "content": content,
-            "metadata": metadata or {},
-        })
+        check_text(content, "content")
+        self._messages.append(
+            {
+                "agent": agent,
+                "content": content,
+                "metadata": deepcopy(metadata or {}),
+            }
+        )
 
     @property
     def messages(self) -> list[Dict[str, Any]]:
         """Get messages, compressing older ones if needed."""
-        if self._estimate_tokens() <= self.max_tokens:
-            return self._messages
-
-        # Keep recent messages
-        keep_count = self.keep_recent_messages
-        if len(self._messages) <= keep_count:
-            return self._messages
-
-        recent = self._messages[-keep_count:]
-        older = self._messages[:-keep_count]
-
-        # Compress older messages
-        compressed_older = [self._compress_message(m) for m in older]
-        return compressed_older + recent
-
-    def _estimate_tokens(self) -> int:
-        """Estimate total tokens in state."""
-        return sum(len(m.get("content", "")) // 4 for m in self._messages)
-
-    def _compress_message(self, msg: Dict[str, Any]) -> Dict[str, Any]:
-        """Compress a single message."""
-        content = msg.get("content", "")
-        if len(content) <= 100:
-            return msg
-
-        # Keep first and last parts
-        compressed = content[:50] + f"\n[...{len(content)-100} chars...]\n" + content[-50:]
-        return {
-            **msg,
-            "content": compressed,
-            "_compressed": True,
-        }
+        return _history_view(
+            self._messages, self.max_tokens, self.keep_recent_messages, self.strict
+        )
 
     def clear(self) -> None:
         """Clear all messages."""

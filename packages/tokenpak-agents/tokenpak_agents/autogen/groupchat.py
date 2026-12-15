@@ -1,14 +1,18 @@
 """TokenPakGroupChat for AutoGen-style group conversations."""
 
+from copy import deepcopy
 from typing import Any, Dict, List
 
-from .message import TokenPakMessage
+from tokenpak.core._limits import check_count
+
+from .message import budget_history
 
 
 class TokenPakGroupChat:
     """Group chat container with optional budget-based compression."""
 
     def __init__(self, agents: List[Any], budget: int = 8000, **kwargs):
+        check_count(budget, "budget")
         self.agents = agents
         self.budget = budget
         self.kwargs = kwargs
@@ -16,16 +20,8 @@ class TokenPakGroupChat:
 
     def add_message(self, message: Dict[str, Any]) -> None:
         """Append a message dict to history."""
-        self.messages.append(message)
+        self.messages.append(deepcopy(message))
 
     def _compress_history(self) -> List[Dict[str, Any]]:
         """Return history compressed to current budget."""
-        compressed: List[Dict[str, Any]] = []
-        token_estimate = 0
-        for message in reversed(self.messages):
-            est = len(message.get("content", "")) // 4
-            if token_estimate + est > self.budget:
-                break
-            compressed.insert(0, TokenPakMessage.compress_message(message, max_tokens=200))
-            token_estimate += est
-        return compressed
+        return budget_history(self.messages, self.budget)

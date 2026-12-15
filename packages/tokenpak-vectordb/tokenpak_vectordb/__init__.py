@@ -5,7 +5,7 @@ Convert vector DB query results directly into TokenPak blocks for seamless
 RAG pipelines.
 
 Supported adapters:
-  - PineconeAdapter   → Pinecone (pinecone-client v3+)
+  - PineconeAdapter   → Pinecone (pinecone v5+)
   - WeaviateAdapter   → Weaviate (v3 and v4 client)
   - QdrantAdapter     → Qdrant (qdrant-client v1.6+)
   - ChromaAdapter     → Chroma (chromadb v0.4+)
@@ -19,15 +19,15 @@ Quick start:
     from tokenpak_vectordb import PineconeAdapter, VectorBlock
 
     adapter = PineconeAdapter(pinecone_index)
-    blocks = adapter.query_as_blocks(query_embedding, top_k=10)
+    blocks = adapter.query_as_blocks(query_embedding, limit=10)
     # blocks: List[VectorBlock], each with .quality, .content, .provenance
 """
 
-from .base import VectorBlock, VectorDBAdapter, BatchQueryResult
-from .pinecone import PineconeAdapter
-from .weaviate import WeaviateAdapter
-from .qdrant import QdrantAdapter
+from .base import BatchQueryResult, VectorBlock, VectorDBAdapter
 from .chroma import ChromaAdapter
+from .pinecone import PineconeAdapter
+from .qdrant import QdrantAdapter
+from .weaviate import WeaviateAdapter
 
 __version__ = "0.1.0"
 __all__ = [

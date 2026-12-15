@@ -5,13 +5,17 @@ Converts between LangChain's Document format and TokenPak's Block format
 for seamless integration in RAG pipelines.
 """
 
-from typing import Optional, Any, Dict, List
-from dataclasses import dataclass, asdict
+from copy import deepcopy
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+from tokenpak.sdk.langchain.converters import doc_to_block
 
 
 @dataclass
 class Block:
     """Minimal Block representation for TokenPak."""
+
     id: str
     content: str
     metadata: Dict[str, Any]
@@ -19,24 +23,28 @@ class Block:
     encoding: str = "utf-8"
 
 
-def langchain_document_to_block(doc: Dict[str, Any], block_id: Optional[str] = None) -> Block:
+def langchain_document_to_block(doc: Any, block_id: Optional[str] = None) -> Block:
     """
     Convert a LangChain Document to a TokenPak Block.
 
     Args:
-        doc: LangChain Document dict with 'page_content' and 'metadata'
+        doc: LangChain Document or mapping with 'page_content' and 'metadata'
         block_id: Optional custom block ID (auto-generated if not provided)
 
     Returns:
         TokenPak Block
     """
-    page_content = doc.get("page_content", "")
-    metadata = doc.get("metadata", {})
-    
+    converted = doc_to_block(doc)
+    page_content = converted.content
+    metadata = converted.metadata
+    original_id = doc.get("id") if isinstance(doc, dict) else getattr(doc, "id", None)
+    block_id = block_id or original_id or metadata.get("block_id")
+
     if not block_id:
         import hashlib
+
         block_id = f"doc_{hashlib.md5(page_content.encode()).hexdigest()[:12]}"
-    
+
     return Block(
         id=block_id,
         content=page_content,
@@ -56,10 +64,10 @@ def block_to_langchain_document(block: Block, **extra_metadata) -> Dict[str, Any
     Returns:
         LangChain Document dict
     """
-    metadata = {**block.metadata, **extra_metadata}
+    metadata = deepcopy({**block.metadata, **extra_metadata})
     metadata["block_id"] = block.id
     metadata["block_type"] = block.block_type
-    
+
     return {
         "page_content": block.content,
         "metadata": metadata,

@@ -1,99 +1,41 @@
-# crewai-tokenpak
+# CrewAI with TokenPak
 
-TokenPak integration for CrewAI with a minimal hook that intercepts crew context assembly and compresses task context before it reaches each agent.
+Preview what a later task will receive after long build logs. Keep a task requirement and an agent’s prefix or suffix whenever they fit.
 
-## Installation
+## Try it locally
+
+Use a virtual environment from the repository root. Install the core and this adapter from the same checkout. Published versions may differ.
 
 ```bash
-pip install crewai-tokenpak
+python -m pip install -e . -e ./packages/crewai-tokenpak
 ```
 
-## Quick Start
-
 ```python
-from crewai import Agent, Crew, Task
-from crewai_tokenpak import AgentContextConfig, TokenPakCrewAIHook
+from types import SimpleNamespace
+from crewai_tokenpak import TokenPakCrewAIHook
 
-researcher = Agent(role="researcher", goal="Find the best evidence", backstory="...")
-writer = Agent(role="writer", goal="Draft the answer", backstory="...")
-
-research_task = Task(
-    description="Research the topic from prior notes",
-    expected_output="Key findings",
-    agent=researcher,
-)
-write_task = Task(
-    description="Write the final brief",
-    expected_output="Executive summary",
-    agent=writer,
-    context=[research_task],
-)
-
-crew = Crew(agents=[researcher, writer], tasks=[research_task, write_task])
+task = SimpleNamespace(name="review", agent=SimpleNamespace(role="editor"))
 hook = TokenPakCrewAIHook(
-    total_budget=4000,
-    shared_context="Company style guide: concise, source-backed, no filler.",
-    task_context={"Write the final brief": "Audience: executive staff."},
-    agent_overrides={
-        "writer": AgentContextConfig(budget=900, prefix="Focus on synthesis.")
-    },
+    total_budget=128, per_agent_budget=48,
+    shared_context="Keep refunds working.",
+    task_context={"review": "Reproduce the empty cart failure."},
+    strict_instructions=True,
 )
-hook.apply_to_crew(crew)
-
-result = crew.kickoff()
-print(result)
-print(hook.compression_report())
+log = "waiting for fixture\n" * 150 + "assert cart([]) == 0"
+text = hook.build_context(task, [], base_context=log)
+assert "assert cart([]) == 0" in text and "Keep refunds" in text
+assert text.endswith("Reproduce the empty cart failure.")
+assert hook.last_report.compressed_tokens <= 48
+print(text, hook.compression_report())
 ```
 
-## API Reference
+## Run with a crew
 
-### `TokenPakCrewAIHook`
+Wrap a configured crew with `TokenPakCrew(crew, hook=hook)`. Call `wrapper.kickoff(inputs={"file": "cart.py"})` or `await wrapper.akickoff(file="cart.py")`. The wrapper resets usage for each run and delegates once. It temporarily patches the crew’s `_get_context` method, a framework implementation detail. Verify the hook after upgrading CrewAI.
 
-Primary integration point. Patches one crew instance by replacing its `_get_context(...)` method, then:
+- A non-streamed run removes its automatic patch on exit. If you install the hook manually or consume a background stream, call `hook.restore_crew(crew)` after it finishes.
+- The global limit covers each agent’s latest assembled context. By default each agent can use one quarter of the total. Use `AgentContextConfig` to override that share. Estimates use four characters per token.
+- `strict_instructions=True` refuses oversized shared, agent or task instructions. With the default option the hook may shorten them when they alone exceed the allowance. Prior outputs can be clipped. Check `last_report` and `compression_report()` before enabling it on a production task.
+- `TokenPakHandoff` transports state, evidence and follow-up instructions between roles. The rendered prompt and the metadata are separate.
 
-- collects shared crew context
-- resolves task-level context dependencies
-- injects optional task-specific context
-- applies optional per-agent budget overrides
-- compresses the final assembled context deterministically
-- stores a compression report per task
-
-### `TokenPakCrew`
-
-Thin wrapper that applies `TokenPakCrewAIHook` before delegating to `crew.kickoff()` or `crew.akickoff()`.
-
-### `TokenPakContext`
-
-Budget allocator and deterministic compressor used by the hook. It does not require the `crewai` package at import time.
-
-### `AgentContextConfig`
-
-Per-agent override object with:
-
-- `budget`: custom compression budget for that agent
-- `prefix`: agent-specific text injected before assembled crew context
-- `suffix`: agent-specific text injected after assembled crew context
-
-## Compression Report Example
-
-```python
-{
-    "tasks": 2,
-    "original_tokens": 1120,
-    "compressed_tokens": 540,
-    "saved_tokens": 580,
-    "agents": ["researcher", "writer"],
-}
-```
-
-Each task also records a `TokenPakCompressionReport` with per-task budgets, token counts, and which context sections were injected.
-
-## Design Notes
-
-- Mirrors the lightweight adapter style used by `langchain-tokenpak`.
-- Keeps `crewai` imports lazy so the package remains importable in restricted environments.
-- Uses a simple deterministic compressor for stable tests and predictable behavior.
-
-## License
-
-Apache-2.0
+See the [coding workflow](https://github.com/tokenpak/tokenpak/blob/main/docs/guides/sdk-workflows.md) for a full prompt budget, retention checks and an example that requires no provider. Licensed under Apache-2.0.

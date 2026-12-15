@@ -1,48 +1,47 @@
-# TokenPak Adapter Packages
+# Choose a TokenPak adapter
 
-Standalone in-repo adapter packages for integrating TokenPak with external AI frameworks.
+Start with the [local debugging workflow](../docs/guides/sdk-workflows.md) to build a prompt from a task, files and logs. The core package includes `ContextPack`, `RecipeSDK`, `TokenPakClient` and the provider wrappers. Add a framework adapter when you want to control the context inside that framework.
 
-## Packages
+## Python packages
 
-| Package | Framework | Status |
-|---------|-----------|--------|
-| **[langchain-tokenpak](./langchain-tokenpak/)** | LangChain pipelines | In-repo (not yet published to PyPI) |
-| **[llamaindex-tokenpak](./llamaindex-tokenpak/)** | LlamaIndex query engines | In-repo (not yet published to PyPI) |
-| **[langfuse-tokenpak](./langfuse-tokenpak/)** | Langfuse observability | In-repo (not yet published to PyPI) |
-| **[crewai-tokenpak](./crewai-tokenpak/)** | CrewAI multi-agent systems | In-repo (not yet published to PyPI) |
-| **[autogen-tokenpak](./autogen-tokenpak/)** | AutoGen conversations | In-repo (not yet published to PyPI) |
+These adapters are developed in this repository. Each guide includes a small example and explains where the budget applies.
 
-> Core `tokenpak` is published on PyPI (`pip install tokenpak`). For most Python
-> workloads, use `from tokenpak.sdk import TokenPakClient, wrap_anthropic, wrap_openai`
-> directly rather than installing a separate adapter package.
+| Goal | Package |
+| --- | --- |
+| Limit retrieved documents before a LangChain call | [langchain-tokenpak](./langchain-tokenpak/) |
+| Select sources before LlamaIndex synthesis | [llamaindex-tokenpak](./llamaindex-tokenpak/) |
+| Compare estimated usage across traces | [langfuse-tokenpak](./langfuse-tokenpak/) |
+| Budget a crew’s context and carry task state forward | [crewai-tokenpak](./crewai-tokenpak/) |
+| Reduce an AgentChat conversation and restore the original method | [autogen-tokenpak](./autogen-tokenpak/) |
+| Transfer state between agent helpers | [tokenpak-agents](./tokenpak-agents/) |
+| Leave reply room for local model servers | [tokenpak-local](./tokenpak-local/) |
+| Adapt vector search results into blocks | [tokenpak-vectordb](./tokenpak-vectordb/) |
 
-## Local Installation & Development
+### Install a matching pair
 
-Each package is a standalone Python project you can install from this repository:
+Use a virtual environment in the repository root. The installation example was checked on Windows 11 Home build 26300 with Python 3.12.11 for pip and Python 3.13.9 for uv 0.9.6. Install the core and adapter together from the **same checkout**. Installing an adapter alone with pip can select an older core that lacks its SDK helpers.
 
 ```bash
-cd packages/langchain-tokenpak
-pip install -e ".[dev]"
-pytest
+python -m pip install -e . -e "./packages/langchain-tokenpak[dev]"
+python -m pytest packages/langchain-tokenpak/tests
 ```
 
-## What is TokenPak?
+For a different adapter, replace the directory in both commands. Omit `[dev]` if you only want to run the example. Each adapter also declares the local core as a uv project source.
 
-TokenPak is a local **TIP (Token Intelligence Protocol) Control Plane** for coding agents and LLM workflows:
+```bash
+uv run --project packages/langchain-tokenpak --extra dev python -m pytest packages/langchain-tokenpak/tests
+```
 
-- **Pre-send Spend Guard**: Hard token and cost caps before a request hits the provider API
-- **Automatic Session Reroute**: Continue-vs-cold-start forecasting across cache warmth, TTL cliffs, and topic drift with portable TIP Handoff Paks
-- **Prompt-Cache Forensics**: Cache hit-rate attribution and invalidation root-cause auditing
-- **Portable Knowledge Paks**: Reusable session context and selective `ctx://` resolution across agents
+Use a separate environment for each framework if its dependencies conflict with another adapter. Core budgeting and local tests can run without a paid model account.
 
-Learn more: https://github.com/tokenpak/tokenpak
+### Before distribution
+
+The adapters are source packages. A wheel does not carry the local uv source override. Before publishing an adapter, set its minimum `tokenpak` dependency to the first release containing its SDK helpers. Check both wheels together in a clean environment and run the adapter’s tests there.
+
+## JavaScript and TypeScript
+
+Use [tokenpak-js](./tokenpak-js/) to assemble and budget prompts locally in a browser or Node. Use the [HTTP SDK](../sdk/) to talk to a configured service. Both are private source builds named `tokenpak`. Follow the build instructions in the selected directory.
 
 ## Support
 
-- Issues: https://github.com/tokenpak/tokenpak/issues
-- Discussions: https://github.com/tokenpak/tokenpak/discussions
-- Email: hello@tokenpak.ai
-
-## License
-
-Apache-2.0
+[Issues](https://github.com/tokenpak/tokenpak/issues) · [Discussions](https://github.com/tokenpak/tokenpak/discussions) · [Apache 2.0 license](./LICENSE)

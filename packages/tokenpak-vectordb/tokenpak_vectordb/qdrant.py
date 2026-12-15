@@ -65,6 +65,8 @@ class QdrantAdapter(VectorDBAdapter):
         self._client = client
         self.collection_name = collection_name
         self.score_metric = score_metric.lower()
+        if self.score_metric not in ("euclid", "dot", "cosine"):
+            raise ValueError("score_metric must be euclid, dot or cosine")
 
     def query_as_blocks(
         self,
@@ -91,7 +93,9 @@ class QdrantAdapter(VectorDBAdapter):
         Returns:
             List[VectorBlock] ordered by descending quality
         """
-        n = limit or self.default_limit
+        n = self._limit(limit)
+        if not n:
+            return []
         btype = block_type or self.default_block_type
 
         search_kwargs: Dict[str, Any] = {
@@ -106,14 +110,22 @@ class QdrantAdapter(VectorDBAdapter):
         if query_filter is not None:
             search_kwargs["query_filter"] = query_filter
 
-        hits = self._client.search(**search_kwargs)
+        # Prefer the unified API on native clients. Older clients expose search only.
+        if callable(getattr(type(self._client), "query_points", None)) or not callable(
+            getattr(self._client, "search", None)
+        ):
+            search_kwargs["query"] = search_kwargs.pop("query_vector")
+            response = self._client.query_points(**search_kwargs)
+            hits = response["points"] if isinstance(response, dict) else response.points
+        else:
+            hits = self._client.search(**search_kwargs)
 
         blocks = []
         for hit in hits:
             block = self._result_to_block(hit, btype)
             if block is not None:
                 blocks.append(block)
-        return blocks
+        return sorted(blocks, key=lambda b: b.quality, reverse=True)[:n]
 
     def _result_to_block(
         self,
@@ -135,8 +147,7 @@ class QdrantAdapter(VectorDBAdapter):
         quality = self._normalize_qdrant_score(score)
 
         clean_meta = {
-            k: v for k, v in payload.items()
-            if k not in (self.content_field, "text", "content")
+            k: v for k, v in payload.items() if k not in (self.content_field, "text", "content")
         }
 
         return VectorBlock(
@@ -162,8 +173,7 @@ class QdrantAdapter(VectorDBAdapter):
             return self._score_to_quality(score, invert=True)
         elif self.score_metric == "dot":
             # Dot product: unbounded; use sigmoid approximation
-            import math
-            return 1.0 / (1.0 + math.exp(-score))
+            return self._sigmoid(score)
         else:
             # Cosine: already -1 to 1; map to 0-1
-            return max(0.0, min(1.0, (score + 1.0) / 2.0))
+            return self._score_to_quality((score + 1.0) / 2.0)

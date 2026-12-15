@@ -10,11 +10,11 @@ readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "TokenPak Team" }]
 license = { text = "Apache-2.0" }
-dependencies = ["tokenpak>=1.5.0"]
+dependencies = ["tokenpak>=1.34.0"]
 
 [project.optional-dependencies]
 crewai = ["crewai>=0.1.0"]
-autogen = ["pyautogen>=0.2.0"]
+autogen = ["autogen-agentchat>=0.7.5"]
 semantic-kernel = ["semantic-kernel>=0.4.0"]
 dev = [
   "pytest>=7.0",
@@ -23,12 +23,22 @@ dev = [
 ]
 all = [
   "crewai>=0.1.0",
-  "pyautogen>=0.2.0",
+  "autogen-agentchat>=0.7.5",
   "semantic-kernel>=0.4.0",
   "pytest>=7.0",
   "pytest-asyncio>=0.21.0",
   "pytest-mock>=3.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/tokenpak/tokenpak"
+Documentation = "https://github.com/tokenpak/tokenpak/blob/main/packages/tokenpak-agents/README.md"
+Repository = "https://github.com/tokenpak/tokenpak"
+Issues = "https://github.com/tokenpak/tokenpak/issues"
+
+# In-tree adapters use the SDK from this checkout during development.
+[tool.uv.sources]
+tokenpak = { path = "../..", editable = true }
 
 [tool.setuptools.packages.find]
 where = ["."]

@@ -1,140 +1,94 @@
-"""
-callback.py — Callback handlers for LangChain and generic Python pipelines.
-
-Provides:
-- TokenPakCallbackHandler: Generic Python callback for pack compile events
-- TokenPakLangChainCallback: LangChain-compatible callback handler
-- TokenPakLlamaIndexCallback: LlamaIndex-compatible callback handler
-"""
+"""TokenPak compile, LangChain and LlamaIndex callback bridges."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from contextvars import ContextVar
+from typing import Any
 
-from .visualization import blocks_to_metadata
 from .analytics import TokenPakAnalytics
+from .tracer import TokenPakTracer, _read
+
+try:
+    from langchain_core.callbacks import BaseCallbackHandler
+except ImportError:
+
+    class BaseCallbackHandler:  # type: ignore[no-redef]
+        """Optional protocol fallback when LangChain is absent."""
 
 
 class TokenPakCallbackHandler:
-    """
-    Generic Python callback for TokenPak compile events.
-
-    Register this with any pipeline that emits on_tokenpak_compile().
-
-    Usage:
-        handler = TokenPakCallbackHandler(langfuse_client)
-        pipeline.register_callback(handler)
-    """
-
     def __init__(
         self,
         langfuse: Any,
         *,
         trace_name: str = "tokenpak_compile",
-        analytics: Optional[TokenPakAnalytics] = None,
+        analytics: TokenPakAnalytics | None = None,
     ) -> None:
-        self._langfuse = langfuse
         self.trace_name = trace_name
-        self.analytics = analytics or TokenPakAnalytics()
+        self.tracer = TokenPakTracer(langfuse, analytics=analytics)
+        self.analytics = self.tracer.analytics
 
     def on_tokenpak_compile(self, pack: Any, compiled: Any) -> None:
-        """
-        Called when a TokenPak is compiled.
-
-        Args:
-            pack: The original TokenPak pack object.
-            compiled: The compiled result (has .blocks, .total_tokens, etc.)
-        """
-        blocks = getattr(compiled, "blocks", [])
-        total_tokens = getattr(compiled, "total_tokens", 0)
-        compression_ratio = getattr(compiled, "compression_ratio", 1.0)
-        budget = getattr(pack, "budget", None)
-
-        meta = blocks_to_metadata(blocks, budget=budget)
-        meta["compression_ratio"] = compression_ratio
-
-        self.analytics.record_pack(blocks, budget=budget)
-
-        try:
-            self._langfuse.trace(
-                name=self.trace_name,
-                input={"type": "tokenpak_compile", "tokenpak": meta},
-                metadata={"compression_ratio": compression_ratio, "total_tokens": total_tokens},
-                tags=["tokenpak", "compile"],
-            )
-        except Exception:
+        """Prefer the compiler receipt over independently summed block estimates."""
+        meta = self.tracer._measure(compiled, budget=_read(pack, "budget"))
+        payload = {"type": "tokenpak_compile", "tokenpak": meta}
+        with self.tracer._observe(self.trace_name, payload, ["tokenpak", "compile"]):
             pass
 
 
-class TokenPakLangChainCallback:
-    """
-    LangChain-compatible callback handler for TokenPak + Langfuse.
+class TokenPakLangChainCallback(BaseCallbackHandler):
+    """Associate one pack with the next chain started in the same task."""
 
-    Instruments LangChain chains to record TokenPak metadata alongside
-    standard LangChain traces.
-
-    Usage:
-        from langfuse.callback import CallbackHandler
-        from langfuse_tokenpak import TokenPakLangChainCallback
-
-        callback = TokenPakLangChainCallback(
-            langfuse_handler=CallbackHandler(),
-            trace_blocks=True,
-        )
-        chain.invoke({"input": "..."}, config={"callbacks": [callback]})
-    """
+    run_inline = True
 
     def __init__(
         self,
-        langfuse_handler: Optional[Any] = None,
+        langfuse_handler: Any = None,
         *,
         trace_blocks: bool = True,
         trace_compression: bool = True,
-        analytics: Optional[TokenPakAnalytics] = None,
+        analytics: TokenPakAnalytics | None = None,
     ) -> None:
         self.langfuse_handler = langfuse_handler
         self.trace_blocks = trace_blocks
         self.trace_compression = trace_compression
-        self.analytics = analytics or TokenPakAnalytics()
-        self._current_pack_meta: Optional[Dict[str, Any]] = None
+        self.tracer = TokenPakTracer(
+            None,
+            trace_blocks=trace_blocks,
+            trace_compression=trace_compression,
+            analytics=analytics,
+        )
+        self.analytics = self.tracer.analytics
+        self._pending: ContextVar[dict[str, Any] | None] = ContextVar("tokenpak_meta", default=None)
+
+    @property
+    def _current_pack_meta(self) -> dict[str, Any] | None:
+        return self._pending.get()
 
     def on_tokenpak_pack(self, pack: Any, **kwargs: Any) -> None:
-        """Called when a TokenPak pack is compiled in a LangChain step."""
-        blocks = getattr(pack, "blocks", [])
-        budget = getattr(pack, "budget", None)
-        meta = blocks_to_metadata(blocks, budget=budget)
-        self._current_pack_meta = meta
-        self.analytics.record_pack(blocks, budget=budget)
+        self._pending.set(None)
+        self._pending.set(self.tracer._measure(pack))
 
-    def on_chain_start(
-        self,
-        serialized: Dict[str, Any],
-        inputs: Dict[str, Any],
-        **kwargs: Any,
-    ) -> None:
-        """Intercept chain start to inject TokenPak metadata if available."""
+    def on_chain_start(self, serialized: Any, inputs: Any, **kwargs: Any) -> None:
+        meta = self._pending.get()
+        self._pending.set(None)
         if self.langfuse_handler and hasattr(self.langfuse_handler, "on_chain_start"):
-            if self._current_pack_meta:
-                inputs = dict(inputs)
-                inputs["_tokenpak"] = self._current_pack_meta
+            if meta is not None:
+                data = dict(inputs) if isinstance(inputs, dict) else {"input": inputs}
+                inputs = {**data, "_tokenpak": meta}
             self.langfuse_handler.on_chain_start(serialized, inputs, **kwargs)
 
-    def on_chain_end(self, outputs: Dict[str, Any], **kwargs: Any) -> None:
+    def on_chain_end(self, outputs: Any, **kwargs: Any) -> None:
+        self._pending.set(None)
         if self.langfuse_handler and hasattr(self.langfuse_handler, "on_chain_end"):
             self.langfuse_handler.on_chain_end(outputs, **kwargs)
-        self._current_pack_meta = None
 
-    def on_chain_error(self, error: Exception, **kwargs: Any) -> None:
+    def on_chain_error(self, error: BaseException, **kwargs: Any) -> None:
+        self._pending.set(None)
         if self.langfuse_handler and hasattr(self.langfuse_handler, "on_chain_error"):
             self.langfuse_handler.on_chain_error(error, **kwargs)
-        self._current_pack_meta = None
 
-    def on_llm_start(
-        self,
-        serialized: Dict[str, Any],
-        prompts: List[str],
-        **kwargs: Any,
-    ) -> None:
+    def on_llm_start(self, serialized: Any, prompts: list[str], **kwargs: Any) -> None:
         if self.langfuse_handler and hasattr(self.langfuse_handler, "on_llm_start"):
             self.langfuse_handler.on_llm_start(serialized, prompts, **kwargs)
 
@@ -144,86 +98,62 @@ class TokenPakLangChainCallback:
 
 
 class TokenPakLlamaIndexCallback:
-    """
-    LlamaIndex-compatible callback for TokenPak + Langfuse.
-
-    Captures TokenPak metadata at query time and uploads it alongside
-    LlamaIndex events in Langfuse.
-
-    Usage:
-        from langfuse_tokenpak import TokenPakLlamaIndexCallback
-
-        cb = TokenPakLlamaIndexCallback(langfuse_client)
-        Settings.callback_manager = CallbackManager([cb])
-    """
+    """Track metadata between paired framework events, scoped to a trace."""
 
     def __init__(
         self,
         langfuse: Any,
         *,
-        event_starts_to_ignore: Optional[List[str]] = None,
-        event_ends_to_ignore: Optional[List[str]] = None,
-        analytics: Optional[TokenPakAnalytics] = None,
+        event_starts_to_ignore: list[str] | None = None,
+        event_ends_to_ignore: list[str] | None = None,
+        analytics: TokenPakAnalytics | None = None,
     ) -> None:
-        self._langfuse = langfuse
+        self.tracer = TokenPakTracer(langfuse, analytics=analytics)
+        self.analytics = self.tracer.analytics
         self.event_starts_to_ignore = event_starts_to_ignore or []
         self.event_ends_to_ignore = event_ends_to_ignore or []
-        self.analytics = analytics or TokenPakAnalytics()
-        self._active_packs: Dict[str, Any] = {}
+        self._events: ContextVar[dict[str, Any] | None] = ContextVar(
+            "tokenpak_events", default=None
+        )
+
+    @property
+    def _active_packs(self) -> dict[str, Any]:
+        return self._events.get() or {}
 
     def on_event_start(
         self,
         event_type: str,
-        payload: Optional[Dict[str, Any]] = None,
+        payload: dict[str, Any] | None = None,
         event_id: str = "",
         **kwargs: Any,
     ) -> str:
-        """Handle LlamaIndex event start — capture TokenPak metadata if present."""
-        if event_type in self.event_starts_to_ignore:
-            return event_id
-
-        if payload and "tokenpak_pack" in payload:
-            pack = payload["tokenpak_pack"]
-            blocks = getattr(pack, "blocks", [])
-            budget = getattr(pack, "budget", None)
-            meta = blocks_to_metadata(blocks, budget=budget)
-            self._active_packs[event_id] = meta
-            self.analytics.record_pack(blocks, budget=budget)
-
+        if event_type not in self.event_starts_to_ignore and payload and "tokenpak_pack" in payload:
+            meta = self.tracer._measure(payload["tokenpak_pack"])
+            self._events.set({**self._active_packs, event_id: meta})
         return event_id
 
     def on_event_end(
         self,
         event_type: str,
-        payload: Optional[Dict[str, Any]] = None,
+        payload: dict[str, Any] | None = None,
         event_id: str = "",
         **kwargs: Any,
     ) -> None:
-        """Handle LlamaIndex event end — upload trace if TokenPak data was captured."""
+        if event_id not in self._active_packs:
+            return
+        current = self._active_packs.copy()
+        meta = current.pop(event_id)
+        self._events.set(current)
         if event_type in self.event_ends_to_ignore:
             return
-
-        meta = self._active_packs.pop(event_id, None)
-        if meta is None:
-            return
-
-        try:
-            self._langfuse.trace(
-                name=f"llamaindex_{event_type}",
-                input={"type": "tokenpak_pack", "tokenpak": meta},
-                tags=["tokenpak", "llamaindex"],
-            )
-        except Exception:
+        data = {"type": "tokenpak_pack", "tokenpak": meta}
+        with self.tracer._observe(f"llamaindex_{event_type}", data, ["tokenpak", "llamaindex"]):
             pass
 
-    def start_trace(self, trace_id: Optional[str] = None) -> None:
-        """LlamaIndex callback protocol: start_trace."""
-        pass
+    def start_trace(self, trace_id: str | None = None) -> None:
+        self._events.set({})
 
     def end_trace(
-        self,
-        trace_id: Optional[str] = None,
-        trace_map: Optional[Dict[str, Any]] = None,
+        self, trace_id: str | None = None, trace_map: dict[str, Any] | None = None
     ) -> None:
-        """LlamaIndex callback protocol: end_trace."""
-        pass
+        self._events.set(None)

@@ -1,4 +1,7 @@
-# PyPI Readiness Report — tokenpak-vectordb
+# Historical package review of tokenpak-vectordb
+
+> The March review below predates the current adapters. Use the [package guide](README.md)
+> and [project metadata](pyproject.toml) for current dependencies and install commands.
 
 **Generated:** 2026-03-08 21:08 UTC  
 **Package:** tokenpak-vectordb  

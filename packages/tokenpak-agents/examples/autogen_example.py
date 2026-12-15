@@ -1,18 +1,26 @@
-"""Example usage for tokenpak_agents.autogen."""
+# SPDX-License-Identifier: Apache-2.0
+"""Transfer the current test with disposable tracking and no model call."""
 
-from tokenpak_agents.autogen import TokenPakAssistant, TokenPakGroupChat
+from tempfile import TemporaryDirectory
+
+from tokenpak_agents.autogen import TokenPakAssistant
+
+from tokenpak.orchestration.handoff import HandoffManager
 
 
-alice = TokenPakAssistant(name="alice", budget=4000)
-bob = TokenPakAssistant(name="bob", budget=4000)
+def main():
+    with TemporaryDirectory() as folder:
+        manager = HandoffManager(folder)
+        author = TokenPakAssistant("author", budget=48, manager=manager)
+        author.receive_message("debug " * 200, sender_name="build")
+        author.receive_message("assert cart([]) == 0", sender_name="tester")
+        wire = author.prepare_handoff("reviewer", whats_next="Run test_cart.py")
+        reviewer = TokenPakAssistant("reviewer", manager=manager)
+        prompt = reviewer.apply_handoff_wire(wire).to_prompt()
+        assert "cart([])" in prompt and "Run test_cart.py" in prompt
+        assert "debug" not in prompt and len(prompt) <= 48 * 4
+        print(prompt)
 
-alice.receive_message("Please research memory compression.", sender_name="user")
-wire = alice.prepare_handoff(to_agent="bob", what_was_done="researched", whats_next="summarize")
-bob.apply_handoff_wire(wire)
 
-chat = TokenPakGroupChat(agents=[alice, bob], budget=8000)
-chat.add_message({"role": "alice", "content": "research complete"})
-chat.add_message({"role": "bob", "content": "preparing summary"})
-
-print(bob.generate_reply())
-print(chat._compress_history())
+if __name__ == "__main__":
+    main()

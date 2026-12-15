@@ -1,267 +1,39 @@
-# langchain-tokenpak
+# LangChain with TokenPak
 
-TokenPak integration for LangChain — automatic context compression for RAG and chat chains.
+Keep a failing test and its source file in the retrieved documents before generation. The example uses a local runnable with one Markdown document.
 
-Reduces token costs on retrieved documents and chat history while preserving recent context — measure your savings with `tokenpak savings`.
+## Try it locally
 
-## Installation
+Use a virtual environment from the repository root. Install the core and this adapter from the same checkout. Published versions may differ.
 
 ```bash
-pip install langchain-tokenpak
+python -m pip install -e . -e ./packages/langchain-tokenpak
 ```
 
-## Quick Start
-
-### Compress Retrieved Documents
-
 ```python
+from langchain_core.documents import Document
+from langchain_core.runnables import RunnableLambda
 from langchain_tokenpak import TokenPakRetriever
 
-# Wrap your existing retriever
-base_retriever = vector_store.as_retriever()
-tp_retriever = TokenPakRetriever(
-    retriever=base_retriever,
-    budget=4000,  # max tokens for all docs
-    keep_headers=True,  # preserve markdown structure
+source = Document(
+    page_content="# Cart\n" + "notes\n"*200 + "~~~py\nassert cart([]) == 0\n~~~",
+    metadata={"source": "cart.md", "score": 0.9},
 )
-
-# Use in your chain
-compressed_docs = tp_retriever.get_relevant_documents(query)
+retrieve = TokenPakRetriever(RunnableLambda(lambda query: [source]), budget=24)
+doc = retrieve.invoke("Why does an empty cart fail?")[0]
+assert doc.metadata["source"] == "cart.md"
+assert "assert cart([]) == 0" in doc.page_content and len(doc.page_content) <= 96
+assert len(source.page_content) > 1000
+print(doc.page_content, retrieve.get_compression_stats())
 ```
 
-### Compress Chat History
+## Connect a retriever
 
-```python
-from langchain_tokenpak import TokenPakMemory
+Replace `RunnableLambda(...)` with your vector store’s `as_retriever()`. Call `invoke(query)` or `await ainvoke(query)` on the wrapper. To compose a runnable pipeline, wrap `retrieve.invoke` and `retrieve.ainvoke` with `RunnableLambda`. Older retrieval methods are supported too.
 
-# Replace your message history
-memory = TokenPakMemory(
-    max_tokens=2000,
-    keep_recent_turns=4,  # always preserve last 4 exchanges
-)
+- `budget` covers the selected page content, estimated at four characters per token. Account for the instructions, chat history, separators, tool definitions and reply separately.
+- `keep_headers` and `keep_code` favor headings and complete fenced blocks when they fit. Larger blocks can be omitted. Keep required tests in a separate critical block if their loss must stop a request.
+- `min_score` filters results. Use `get_compression_stats()` to compare document counts and estimated input and output tokens. Inspect `_tokenpak_compressed` in the returned metadata.
+- `TokenPakMemory` budgets chat content. `TokenPakContextManager` partitions a window. `TokenPakState` exposes state for LangGraph. The converters preserve document identifiers and source metadata.
 
-# Add messages as usual
-memory.add_user_message("What is dependency injection?")
-memory.add_ai_message("It's a design pattern...")
-
-# Messages auto-compress when over budget
-messages = memory.messages
-```
-
-### Coordinate Budgets
-
-```python
-from langchain_tokenpak import TokenPakContextManager
-
-# Split a total budget between documents and chat
-ctx_mgr = TokenPakContextManager(
-    total_budget=8000,
-    doc_ratio=0.7,  # 70% for docs, 30% for memory
-)
-
-doc_budget = ctx_mgr.document_budget()      # 5600
-memory_budget = ctx_mgr.memory_budget()     # 2400
-```
-
-## What is TokenPak?
-
-TokenPak is an open protocol for AI context optimization. It defines:
-
-- **Blocks**: The fundamental unit of context (documents, chunks, messages)
-- **Recipes**: Compression strategies for different content types
-- **Budgets**: Token limits that guide compression decisions
-
-Learn more: https://github.com/tokenpak/tokenpak
-
-## Features
-
-### TokenPakRetriever
-
-Wraps any LangChain retriever and automatically compresses results:
-
-```python
-retriever = TokenPakRetriever(
-    retriever=base_retriever,
-    budget=4000,
-    keep_headers=True,
-    keep_code=True,
-    min_score=0.5,  # filter low-relevance docs
-)
-```
-
-- **budget**: Max tokens for all retrieved documents
-- **keep_headers**: Preserve markdown/HTML structure
-- **keep_code**: Don't compress code blocks
-- **min_score**: Minimum relevance threshold (0-1)
-
-### TokenPakMemory
-
-Automatic chat history compression with priority for recent turns:
-
-```python
-memory = TokenPakMemory(
-    max_tokens=2000,
-    keep_recent_turns=4,
-    session_id="user_123",
-)
-
-memory.add_user_message("...")
-memory.add_ai_message("...")
-messages = memory.messages  # auto-compressed
-memory.clear()
-```
-
-### TokenPakContextManager
-
-Intelligent budget allocation for multi-component chains:
-
-```python
-ctx_mgr = TokenPakContextManager(
-    total_budget=8000,
-    doc_ratio=0.7,
-    min_memory_tokens=500,
-)
-
-# Get dynamic budgets based on actual usage
-budgets = ctx_mgr.adjust_budget(
-    doc_tokens=5000,
-    memory_tokens=2500,
-)
-```
-
-## Conversions
-
-Convert between LangChain Documents and TokenPak Blocks:
-
-```python
-from langchain_tokenpak import (
-    langchain_document_to_block,
-    block_to_langchain_document,
-)
-
-# Document → Block
-block = langchain_document_to_block({
-    "page_content": "...",
-    "metadata": {"source": "..."},
-})
-
-# Block → Document
-doc = block_to_langchain_document(block)
-```
-
-## LangGraph Integration
-
-Manage state in multi-agent workflows:
-
-```python
-from langchain_tokenpak.langgraph import TokenPakState
-
-state = TokenPakState(max_tokens=4000)
-state.append_message("agent_1", "response...")
-state.append_message("agent_2", "response...")
-
-# Messages auto-compress when over budget
-messages = state.messages
-```
-
-## API Reference
-
-### TokenPakRetriever
-
-```python
-class TokenPakRetriever:
-    def __init__(
-        self,
-        retriever: Any,
-        budget: int = 4000,
-        keep_headers: bool = True,
-        keep_code: bool = True,
-        min_score: float = 0.0,
-    ) -> None: ...
-
-    def get_relevant_documents(self, query: str) -> List[Dict[str, Any]]: ...
-    async def aget_relevant_documents(self, query: str) -> List[Dict[str, Any]]: ...
-    def get_compression_stats(self) -> Dict[str, Any]: ...
-```
-
-### TokenPakMemory
-
-```python
-class TokenPakMemory:
-    def __init__(
-        self,
-        max_tokens: int = 2000,
-        keep_recent_turns: int = 4,
-        session_id: Optional[str] = None,
-    ) -> None: ...
-
-    def add_user_message(self, content: str) -> None: ...
-    def add_ai_message(self, content: str) -> None: ...
-    def add_message(self, role: str, content: str) -> None: ...
-
-    @property
-    def messages(self) -> List[Dict[str, Any]]: ...
-
-    def clear(self) -> None: ...
-```
-
-### TokenPakContextManager
-
-```python
-class TokenPakContextManager:
-    def __init__(
-        self,
-        total_budget: int = 8000,
-        doc_ratio: float = 0.7,
-        min_memory_tokens: int = 500,
-    ) -> None: ...
-
-    def document_budget(self) -> int: ...
-    def memory_budget(self) -> int: ...
-    def adjust_budget(
-        self,
-        doc_tokens: int,
-        memory_tokens: int,
-    ) -> Dict[str, int]: ...
-```
-
-## Examples
-
-See [examples/](./examples/) for complete working examples:
-
-- `rag_chain.py` — RAG pipeline with compression
-- `chat_history.py` — Chat with automatic memory management
-- `multi_agent.py` — LangGraph workflows with state compression
-- `budget_allocation.py` — Dynamic budget coordination
-
-## Performance
-
-Relative savings by component (measure your own with `tokenpak savings`):
-
-| Component | Relative savings | Quality Impact |
-|-----------|---------|---|
-| Retrieved docs (RAG) | High | Minimal (keep headers, code) |
-| Chat history | Moderate | Low (preserve recent turns) |
-| Combined chain | Moderate–High | Low (coordinated budgets) |
-
-Compressibility varies by content type:
-
-- **Narrative text**: high compression
-- **Code**: low compression (preserved for quality)
-- **Structured data**: moderate compression
-- **Recent context**: not compressed (preserved entirely)
-
-## Documentation
-
-- **Docs**: https://github.com/tokenpak/tokenpak
-- **Protocol**: https://tokenpak.dev/protocol
-
-## Support
-
-- Issues: https://github.com/tokenpak/tokenpak/issues
-- Discussions: https://github.com/tokenpak/tokenpak/discussions
-- Email: support@tokenpak.dev
-
-## License
-
-Apache-2.0
+See the [coding workflow](https://github.com/tokenpak/tokenpak/blob/main/docs/guides/sdk-workflows.md) for a full prompt budget, retention checks and an example that requires no provider. Licensed under Apache-2.0.

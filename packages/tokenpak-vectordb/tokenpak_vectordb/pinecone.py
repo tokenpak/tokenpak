@@ -2,7 +2,7 @@
 TokenPak adapter for Pinecone vector database.
 
 Converts Pinecone query results into TokenPak VectorBlocks.
-Works with pinecone-client v3+ (new pinecone package).
+Use the pinecone extra to install the Python client.
 
 Usage:
     from pinecone import Pinecone
@@ -13,7 +13,7 @@ Usage:
     adapter = PineconeAdapter(index)
 
     query_embedding = [0.1, 0.2, ...]  # your embedding
-    blocks = adapter.query_as_blocks(query_embedding, top_k=10)
+    blocks = adapter.query_as_blocks(query_embedding, limit=10)
     for block in blocks:
         print(block.quality, block.content[:80])
 """
@@ -31,13 +31,14 @@ class PineconeAdapter(VectorDBAdapter):
 
     Pinecone returns:
       - id (str)
-      - score (float, cosine similarity 0-1)
+      - score (float, depends on the index metric)
       - metadata (dict, includes text/content fields)
 
-    The adapter maps score → quality directly (cosine similarity is already 0-1).
+    Quality is clamped to [0, 1]. The original score remains in provenance.
     """
 
     source_type = "pinecone"
+    _limit_alias = "top_k"
 
     def __init__(
         self,
@@ -88,7 +89,9 @@ class PineconeAdapter(VectorDBAdapter):
         Returns:
             List[VectorBlock] ordered by descending similarity score
         """
-        top_k = limit or self.default_limit
+        top_k = self._limit(limit, kwargs)
+        if not top_k:
+            return []
         btype = block_type or self.default_block_type
         ns = namespace if namespace is not None else self.namespace
 
@@ -106,12 +109,13 @@ class PineconeAdapter(VectorDBAdapter):
         response = self._index.query(**query_kwargs)
 
         blocks = []
-        matches = getattr(response, "matches", None) or response.get("matches", [])
-        for match in matches:
+        matches = response.get("matches") if isinstance(response, dict) else response.matches
+        for match in matches or []:
             block = self._result_to_block(match, btype)
             if block is not None:
+                block.provenance["namespace"] = ns
                 blocks.append(block)
-        return blocks
+        return sorted(blocks, key=lambda b: b.quality, reverse=True)[:top_k]
 
     def _result_to_block(
         self,
@@ -129,15 +133,17 @@ class PineconeAdapter(VectorDBAdapter):
             score = float(result.get("score", 0.0))
             metadata = dict(result.get("metadata", {}) or {})
 
-        if not result_id:
+        if result_id is None or result_id == "":
             return None
+        result_id = str(result_id)
 
         content = self._extract_content(metadata)
-        quality = self._score_to_quality(score)  # cosine sim is already 0-1
+        quality = self._score_to_quality(score)
 
         # Remove content field from metadata to avoid duplication
-        clean_meta = {k: v for k, v in metadata.items()
-                      if k not in (self.content_field, "text", "content")}
+        clean_meta = {
+            k: v for k, v in metadata.items() if k not in (self.content_field, "text", "content")
+        }
 
         return VectorBlock(
             id=result_id,
@@ -151,7 +157,7 @@ class PineconeAdapter(VectorDBAdapter):
                     "raw_score": score,
                     "namespace": self.namespace,
                     "index": getattr(self._index, "name", None)
-                        or getattr(self._index, "_name", "pinecone"),
+                    or getattr(self._index, "_name", "pinecone"),
                 },
             ),
         )
