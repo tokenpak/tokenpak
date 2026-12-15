@@ -482,12 +482,13 @@
             color: var(--text-secondary);
             border-color: var(--border-subtle);
         }
+        #reroute-radar-wrap td:has(.reroute-copy-reason) {
+            padding-block: 0.125rem;
+        }
         .reroute-copy-reason {
             display: block;
-            margin: 0.25rem 0 0 auto;
-            max-width: 22ch;
-            font-size: 0.75rem;
-            white-space: normal;
+            font-size: 0.72rem;
+            line-height: 1.2;
         }
 
         .filter-input {
@@ -1178,9 +1179,15 @@
                     const sidShort = sid?.length > 14 ? sid.slice(0, 14) + '…' : sid;
                     let copyReason = '';
                     if (sid === null) {
-                        copyReason = 'Session ID must be text.';
-                    } else if (/[\p{Cc}\p{Cf}]/u.test(sid)) {
-                        copyReason = 'ID contains a control or format character.';
+                        copyReason = 'Non-text ID';
+                    } else if (/\p{Cc}/u.test(sid)) {
+                        copyReason = 'Control char';
+                    } else if (/\p{Cf}/u.test(sid)) {
+                        copyReason = 'Format char';
+                    } else if (/\p{Zl}/u.test(sid)) {
+                        copyReason = 'Line break';
+                    } else if (/\p{Zp}/u.test(sid)) {
+                        copyReason = 'Para. break';
                     }
                     cachedRerouteCmds[idx] = copyReason ? null : `tokenpak reroute check --session ${quotePosixArg(sid)}`;
                     const copyButton = copyReason
