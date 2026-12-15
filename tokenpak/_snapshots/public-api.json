@@ -97,6 +97,14 @@
     },
     {
       "module": "tokenpak",
+      "name": "RecipeSDK"
+    },
+    {
+      "module": "tokenpak",
+      "name": "RecipeValidationError"
+    },
+    {
+      "module": "tokenpak",
       "name": "RerouteDecision"
     },
     {
