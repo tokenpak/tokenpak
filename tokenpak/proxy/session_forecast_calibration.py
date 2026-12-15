@@ -50,6 +50,7 @@ from tokenpak.core.contracts.session_economics import (
     ValueState,
 )
 from tokenpak.proxy.spend_guard.session_state import _reasoning_effort_cell
+from tokenpak.services.providers._registry import get_input_tokens_include_cache
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +136,13 @@ _CORPUS_QUERY_BY_EFFORT_PROVENANCE: dict[tuple[bool, bool], str] = {
     ),
 }
 
+# Keep the legacy projections available for ledgers without provider identity.
+# All eight queries use constants. No names come from the database.
+_CORPUS_QUERY_WITH_PROVIDER = {
+    key: query.replace("SELECT session_id,", "SELECT provider_usage_provider, session_id,", 1)
+    for key, query in _CORPUS_QUERY_BY_EFFORT_PROVENANCE.items()
+}
+
 #: Built-in prior samples of the log remaining multiplier, expressed per
 #: turn-bucket as conservative wide shapes. Used only for internal pooling
 #: while a cell is cold; a cold cell still renders ``learning``.
@@ -186,6 +194,17 @@ def _row_total(row: sqlite3.Row) -> float:
         ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"),
     ):
         values = [row[c] for c in cols]
+        if (
+            cols[0] == "provider_input_tokens"
+            and "provider_usage_provider" in row.keys()
+            and isinstance(values[0], (int, float))
+            and not isinstance(values[0], bool)
+            and values[0] >= 0
+            and get_input_tokens_include_cache(str(row["provider_usage_provider"]).strip()) is True
+        ):
+            # Match the live session's normalized counts. Cache reads and writes
+            # are already part of provider input for an inclusive provider.
+            values = values[:2]
         if any(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in values):
             return float(
                 sum(
@@ -262,7 +281,12 @@ def _connect_ro(path: str) -> sqlite3.Connection:
 
 def _parse_corpus(conn: sqlite3.Connection) -> tuple[_CorpusEntry, ...]:
     available = {str(row[1]) for row in conn.execute("PRAGMA table_info(requests)").fetchall()}
-    query = _CORPUS_QUERY_BY_EFFORT_PROVENANCE[
+    projections = (
+        _CORPUS_QUERY_WITH_PROVIDER
+        if "provider_usage_provider" in available
+        else _CORPUS_QUERY_BY_EFFORT_PROVENANCE
+    )
+    query = projections[
         (
             "reasoning_effort_source" in available,
             "reasoning_effort_raw" in available,
