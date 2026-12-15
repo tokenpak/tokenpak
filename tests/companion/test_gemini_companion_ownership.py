@@ -2103,13 +2103,13 @@ class TestUninstalledClientIsNotFoundAgain:
         assert integrate._detect_antigravity_cli() is None
 
     def test_leftover_names_match_what_tokenpak_writes(self):
+        from tokenpak.cli.commands import integrate
         from tokenpak.companion.codex import skills_installer
         from tokenpak.companion.gemini import _atomic_io
 
-        assert clients._TOKENPAK_LEFTOVERS == {
-            _atomic_io.STATE_DIR_NAME,
-            ".skills" + skills_installer._LOCK_SUFFIX,
-        }
+        expected = {_atomic_io.STATE_DIR_NAME, ".skills" + skills_installer._LOCK_SUFFIX}
+        assert clients._TOKENPAK_LEFTOVERS == expected
+        assert integrate._TOKENPAK_LEFTOVERS == expected
 
     @pytest.mark.parametrize(
         ("layout", "in_use"),
