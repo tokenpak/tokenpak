@@ -600,8 +600,8 @@ class TestProxyHandlerHandle:
 
         compiled_calls = []
 
-        def mock_compile(pack, budget, compaction, existing_messages=None):
-            compiled_calls.append({"budget": budget, "compaction": compaction})
+        def mock_compile(pack, budget, compaction, existing_messages=None, *, strict=False):
+            compiled_calls.append({"budget": budget, "compaction": compaction, "strict": strict})
             return [{"role": "system", "content": "packed"}]
 
         mock_response = MagicMock()
@@ -614,6 +614,7 @@ class TestProxyHandlerHandle:
 
         assert compiled_calls[0]["budget"] == 2000
         assert compiled_calls[0]["compaction"] == "aggressive"
+        assert compiled_calls[0]["strict"] is False
 
     def test_starlette_request_body_parsed(self):
         """handle() also accepts a Starlette-like request object with async .body()."""

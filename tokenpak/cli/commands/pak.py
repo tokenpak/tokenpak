@@ -122,7 +122,7 @@ def build_pak_parser(sub: Any) -> None:
         "--max-bytes",
         type=int,
         default=2_000_000,
-        help="Skip files larger than this when embedding content (default: 2 MiB)",
+        help="Skip files larger than this when embedding content (default: 2,000,000 bytes)",
     )
     p_create.set_defaults(func=cmd_pak_create)
 
@@ -238,11 +238,7 @@ def cmd_pak_inspect(args: Any) -> int:
     pak_ref: str = args.pak_ref
     as_json: bool = getattr(args, "json", False)
 
-    # Path form: read Pak from disk (JSON file).
-    if "/" in pak_ref or pak_ref.endswith(".pak") or pak_ref.endswith(".json"):
-        return _inspect_from_file(pak_ref, as_json=as_json)
-
-    # ID form: dispatch by prefix.
+    # A Vault ID can itself contain a relative file path.
     if pak_ref.startswith("vault:"):
         return _inspect_vault_id(pak_ref, as_json=as_json)
 
@@ -251,7 +247,7 @@ def cmd_pak_inspect(args: Any) -> int:
     if pak_ref.startswith("pak:"):
         from tokenpak import _paths
 
-        safe_id = pak_ref.replace(":", "_").replace("/", "_")
+        safe_id = pak_ref.replace(":", "_").replace("/", "_").replace("\\", "_")
         candidate = _paths.under("paks") / f"{safe_id}.pak.json"
         if candidate.exists():
             return _inspect_from_file(str(candidate), as_json=as_json)
@@ -261,6 +257,14 @@ def cmd_pak_inspect(args: Any) -> int:
         else:
             print(f"✗ tokenpak pak inspect — {msg}", file=sys.stderr)
         return 1
+
+    if (
+        "/" in pak_ref
+        or "\\" in pak_ref
+        or pak_ref.endswith((".pak", ".json"))
+        or Path(pak_ref).is_file()
+    ):
+        return _inspect_from_file(pak_ref, as_json=as_json)
 
     # Daemon-required subtypes (interaction:, decision:, recall:, handoff:)
     return _emit_pro_required(
@@ -315,7 +319,7 @@ def cmd_pak_export(args: Any) -> int:
     if pak_ref.startswith("pak:"):
         from tokenpak import _paths
 
-        safe_id = pak_ref.replace(":", "_").replace("/", "_")
+        safe_id = pak_ref.replace(":", "_").replace("/", "_").replace("\\", "_")
         candidate = _paths.under("paks") / f"{safe_id}.pak.json"
         if not candidate.exists():
             print(
@@ -326,7 +330,12 @@ def cmd_pak_export(args: Any) -> int:
         return _export_file_pak(str(candidate), out_dir)
 
     # Path form — file-on-disk Pak
-    if "/" in pak_ref or pak_ref.endswith(".pak") or pak_ref.endswith(".json"):
+    if (
+        "/" in pak_ref
+        or "\\" in pak_ref
+        or pak_ref.endswith((".pak", ".json"))
+        or Path(pak_ref).is_file()
+    ):
         return _export_file_pak(pak_ref, out_dir)
 
     return _emit_pro_required(
@@ -349,6 +358,26 @@ def _within_dir(base: Path, rel: str) -> bool:
     return (base_resolved / rel).resolve().is_relative_to(base_resolved)
 
 
+def _read_pak_file(path: Path) -> dict[str, Any]:
+    """Read either supported archive version and check fields used by the CLI."""
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("Pak file is not a JSON object")
+    for key in ("pak_id", "checksum"):
+        if key in data and not isinstance(data[key], str):
+            raise ValueError(f"{key} must be a string")
+    if data.get("scope") is not None and not isinstance(data["scope"], dict):
+        raise ValueError("scope must be an object")
+    anchors = data.get("anchors", [])
+    if not isinstance(anchors, list) or not all(isinstance(item, dict) for item in anchors):
+        raise ValueError("anchors must be a list of objects")
+    for item in anchors:
+        for key in ("path", "content", "encoding"):
+            if item.get(key) is not None and not isinstance(item[key], str):
+                raise ValueError(f"anchor {key} must be a string")
+    return data
+
+
 def _export_file_pak(path: str, out_dir: Path) -> int:
     """Write a file-form Pak's anchors back to ``out_dir``.
 
@@ -361,16 +390,31 @@ def _export_file_pak(path: str, out_dir: Path) -> int:
         print(f"✗ tokenpak pak export — file not found: {path}", file=sys.stderr)
         return 1
     try:
-        payload = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = _read_pak_file(p)
+    except (OSError, ValueError) as exc:
         print(f"✗ tokenpak pak export — cannot parse Pak file: {exc}", file=sys.stderr)
         return 1
 
-    pak_json = out_dir / "pak.json"
-    pak_json.write_text(json.dumps(payload, indent=2))
+    if payload.get("checksum") and payload["checksum"] != _compute_checksum(payload):
+        print("✗ tokenpak pak export — checksum mismatch", file=sys.stderr)
+        return 1
     anchors = payload.get("anchors") or []
+    # Keep the user's original pak.json and our manifest as distinct files.
+    reserved = {Path(a["path"]) for a in anchors if a.get("path")}
+    manifest = Path("pak.json")
+    if manifest in reserved:
+        manifest = Path(".tokenpak-pak.json")
+        while manifest in reserved:
+            manifest = Path("." + manifest.name)
+    pak_json = out_dir / manifest
+    try:
+        pak_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except OSError as exc:
+        print(f"✗ tokenpak pak export — cannot write metadata: {exc}", file=sys.stderr)
+        return 1
     written = 0
     skipped = 0
+    failed = 0
     for anchor in anchors:
         rel = anchor.get("path")
         content = anchor.get("content")
@@ -388,24 +432,48 @@ def _export_file_pak(path: str, out_dir: Path) -> int:
             skipped += 1
             continue
         target = out_dir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
         try:
+            target.parent.mkdir(parents=True, exist_ok=True)
             if encoding == "base64":
                 import base64
 
-                target.write_bytes(base64.b64decode(content))
+                target.write_bytes(base64.b64decode("".join(content.split()), validate=True))
+            elif encoding == "utf-8":
+                # Preserve the bytes that produced the anchor's source hash.
+                target.write_bytes(content.encode("utf-8"))
             else:
-                target.write_text(content, encoding="utf-8")
+                raise ValueError(f"Unsupported anchor encoding: {encoding}")
             written += 1
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             print(
                 f"⚠️  Could not write {rel}: {exc}",
                 file=sys.stderr,
             )
-            skipped += 1
-    print(f"✅ Exported Pak {payload.get('pak_id', '?')} → {out_dir}")
-    print(f"   files written: {written}  skipped: {skipped}  metadata: {pak_json}")
-    return 0
+            failed += 1
+    status = "⚠️  Partial export of" if failed else "✅ Exported"
+    print(f"{status} Pak {payload.get('pak_id', '?')} → {out_dir}")
+    print(
+        f"   files written: {written}  skipped: {skipped}  failed: {failed}  metadata: {pak_json}"
+    )
+    return 1 if failed else 0
+
+
+def _file_content(path: Path, limit: int) -> tuple[str, int, bytearray | None]:
+    """Hash the entire file but retain at most the requested inline content."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    size = 0
+    data = bytearray() if limit >= 0 else None
+    with path.open("rb") as stream:
+        while chunk := stream.read(64 * 1024):
+            digest.update(chunk)
+            size += len(chunk)
+            if size > limit:
+                data = None
+            elif data is not None:
+                data.extend(chunk)
+    return digest.hexdigest(), size, data
 
 
 def cmd_pak_create(args: Any) -> int:
@@ -422,8 +490,6 @@ def cmd_pak_create(args: Any) -> int:
     canonical ``recall`` — the ruled resolution of the retired ``context``
     alias — never a deprecated name.
     """
-    import hashlib
-
     from tokenpak.tip.pak import (
         Pak,
         PakAuthority,
@@ -453,23 +519,23 @@ def cmd_pak_create(args: Any) -> int:
 
     anchors: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    for path in sorted(src.rglob("*")):
+    destination = out.absolute()
+    for path in sorted(src.rglob("*"), key=Path.as_posix):
         # A2 (codex-review-1): never follow symlinks — a link to e.g.
         # /etc/hostname would otherwise be read as a file and its target
         # content embedded into the Pak. Skip before the is_file() probe.
         if path.is_symlink():
             continue
-        if not path.is_file():
+        if not path.is_file() or path.absolute() == destination:
             continue
         if any(part.startswith(".") for part in path.relative_to(src).parts):
             continue
-        rel = str(path.relative_to(src))
+        rel = path.relative_to(src).as_posix()
         try:
-            data = path.read_bytes()
+            sha, size, data = _file_content(path, max_bytes if include_content else -1)
         except OSError as exc:
             skipped.append({"path": rel, "reason": f"read_error: {exc}"})
             continue
-        sha = hashlib.sha256(data).hexdigest()
         # Canonical anchor record (anchor_id / source_hash / snippet_available
         # per the Pak contract) extended with the file-form fields that make
         # the payload self-contained (path / bytes / content / encoding).
@@ -478,9 +544,9 @@ def cmd_pak_create(args: Any) -> int:
             "source_hash": sha,
             "snippet_available": False,
             "path": rel,
-            "bytes": len(data),
+            "bytes": size,
         }
-        if include_content and len(data) <= max_bytes:
+        if data is not None:
             try:
                 anchor["content"] = data.decode("utf-8")
                 anchor["encoding"] = "utf-8"
@@ -491,7 +557,7 @@ def cmd_pak_create(args: Any) -> int:
                 anchor["encoding"] = "base64"
             anchor["snippet_available"] = True
         elif include_content:
-            skipped.append({"path": rel, "reason": f"oversized: {len(data)}>{max_bytes}"})
+            skipped.append({"path": rel, "reason": f"oversized: {size}>{max_bytes}"})
         anchors.append(anchor)
 
     created_at = _utc_now_iso()
@@ -576,17 +642,10 @@ def cmd_pak_import(args: Any) -> int:
         return 1
 
     try:
-        payload = json.loads(src.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = _read_pak_file(src)
+    except (OSError, ValueError) as exc:
         print(
             f"✗ tokenpak pak import — cannot parse Pak file: {exc}",
-            file=sys.stderr,
-        )
-        return 1
-
-    if not isinstance(payload, dict):
-        print(
-            "✗ tokenpak pak import — Pak file is not a JSON object",
             file=sys.stderr,
         )
         return 1
@@ -604,7 +663,7 @@ def cmd_pak_import(args: Any) -> int:
     pak_id = payload.get("pak_id") or _derive_pak_id(actual)
     store_dir = _paths.write_under("paks")
     store_dir.mkdir(parents=True, exist_ok=True)
-    safe_id = pak_id.replace(":", "_").replace("/", "_")
+    safe_id = pak_id.replace(":", "_").replace("/", "_").replace("\\", "_")
     target = store_dir / f"{safe_id}.pak.json"
 
     if target.exists() and not getattr(args, "force", False):
@@ -649,13 +708,9 @@ def cmd_pak_migrate(args: Any) -> int:
         return 1
 
     try:
-        payload = json.loads(src.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = _read_pak_file(src)
+    except (OSError, ValueError) as exc:
         print(f"✗ tokenpak pak migrate — cannot parse Pak file: {exc}", file=sys.stderr)
-        return 1
-
-    if not isinstance(payload, dict):
-        print("✗ tokenpak pak migrate — Pak file is not a JSON object", file=sys.stderr)
         return 1
 
     declared = payload.get("checksum", "")
@@ -868,16 +923,10 @@ def _utc_now_iso() -> str:
 
 
 def _estimate_tokens(anchors: list[dict[str, Any]]) -> int:
-    """Rough token estimate (chars / 4) over embedded anchor content.
+    """Estimate each embedded file with the shared UTF-8 byte heuristic."""
+    from tokenpak.core.tokens import estimate_tokens
 
-    Beta 1 placeholder — Pro adds real model-specific tokenizers.
-    """
-    total_chars = 0
-    for a in anchors:
-        c = a.get("content")
-        if isinstance(c, str):
-            total_chars += len(c)
-    return total_chars // 4
+    return sum(estimate_tokens(a["content"]) for a in anchors if isinstance(a.get("content"), str))
 
 
 # ---------------------------------------------------------------------------
@@ -1010,8 +1059,8 @@ def _inspect_from_file(path: str, *, as_json: bool) -> int:
             print(f"✗ tokenpak pak inspect — {msg}", file=sys.stderr)
         return 1
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = _read_pak_file(p)
+    except (OSError, ValueError) as exc:
         msg = f"cannot parse Pak file: {exc}"
         if as_json:
             print(json.dumps({"error": "invalid_pak_file", "detail": msg}))
@@ -1049,7 +1098,7 @@ def _print_pak_text(payload: dict[str, Any]) -> None:
     src = display.get("source") or {}
     if isinstance(src, dict) and src:
         print(f"  source      : {src.get('platform', '?')} ({src.get('source_type', '?')})")
-        src_hash = src.get("source_hash", "") or ""
+        src_hash = str(src.get("source_hash", "") or "")
         print(f"  source_hash : {src_hash[:16]}…" if src_hash else "  source_hash : ")
         print(f"  created_at  : {src.get('created_at', '?')}")
     scope = display.get("scope", {}) or {}

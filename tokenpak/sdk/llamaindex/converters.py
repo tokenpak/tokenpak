@@ -9,9 +9,14 @@ objects when llama-index-core is installed.
 from __future__ import annotations
 
 import hashlib
+import math
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
+from tokenpak.core._limits import check_count, check_text
+from tokenpak.sdk._context import estimate
 
 # ---------------------------------------------------------------------------
 # Lightweight Block representation (no hard dep on tokenpak-sdk)
@@ -42,7 +47,17 @@ class LlamaBlock:
     compressed: bool = False
     _original_tokens: int = 0  # before compression
 
-    def __post_init__(self):
+    _raw: Any = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        check_text(self.content, "content")
+        check_count(self.tokens, "tokens")
+        if (
+            isinstance(self.quality, bool)
+            or not isinstance(self.quality, (int, float))
+            or not math.isfinite(self.quality)
+        ):
+            raise ValueError("Node quality must be finite")
         if not self.tokens:
             self.tokens = _estimate_tokens(self.content)
         if not self._original_tokens:
@@ -50,17 +65,7 @@ class LlamaBlock:
 
     def to_llamaindex_node(self) -> Dict[str, Any]:
         """Export as LlamaIndex-compatible dict."""
-        return {
-            "id": self.id,
-            "text": self.content,
-            "metadata": {
-                **self.metadata,
-                **self.provenance,
-                "_tokenpak_quality": self.quality,
-                "_tokenpak_compressed": self.compressed,
-                "_tokenpak_tokens": self.tokens,
-            },
-        }
+        return block_to_llamaindex_node(self)
 
     def to_tokenpak_dict(self) -> Dict[str, Any]:
         """Export as TokenPak wire format."""
@@ -70,8 +75,8 @@ class LlamaBlock:
             "content": self.content,
             "quality": self.quality,
             "tokens": self.tokens,
-            "metadata": self.metadata,
-            "provenance": self.provenance,
+            "metadata": deepcopy(self.metadata),
+            "provenance": deepcopy(self.provenance),
             "compressed": self.compressed,
         }
 
@@ -87,13 +92,13 @@ Node = LlamaBlock
 
 def _estimate_tokens(text: str) -> int:
     """Estimate token count (1 token ≈ 4 chars). Fast, no imports."""
-    return max(1, len(text) // 4)
+    return estimate(text)
 
 
 def _make_node_id(text: str, metadata: Dict[str, Any]) -> str:
     """Stable ID from content hash."""
-    source = metadata.get("file_name") or metadata.get("source") or text[:64]
-    digest = hashlib.sha256(f"{source}:{text[:128]}".encode()).hexdigest()[:12]
+    source = metadata.get("file_name") or metadata.get("source") or metadata.get("url") or ""
+    digest = hashlib.sha256(f"{len(str(source))}:{source}{text}".encode()).hexdigest()[:16]
     return f"node_{digest}"
 
 
@@ -114,28 +119,35 @@ def llamaindex_node_to_block(
       - dict: {text, id, metadata, score?, node_type?}
       - llama_index TextNode / NodeWithScore objects (when installed)
     """
-    # --- Handle NodeWithScore wrapper ---
-    score = 1.0
-    if hasattr(node, "score") and hasattr(node, "node"):
-        score = float(node.score or 1.0)
+    raw = node
+    score = getattr(node, "score", None)
+    if hasattr(node, "node") and hasattr(node, "score"):
         node = node.node
 
-    # --- Extract fields ---
     if isinstance(node, dict):
-        text = node.get("text") or node.get("content") or ""
-        metadata = dict(node.get("metadata", {}))
-        node_id = block_id or node.get("id") or _make_node_id(text, metadata)
-        score = node.get("score", score)
+        text = node.get("text", node.get("content", ""))
+        metadata = deepcopy(dict(node.get("metadata") or {}))
+        node_id = node.get("id", node.get("node_id", node.get("id_")))
+        if score is None:
+            score = node.get("score")
     else:
-        # Real llama_index objects
-        text = getattr(node, "text", None) or getattr(node, "get_content", lambda: "")()
-        metadata = dict(getattr(node, "metadata", {}) or {})
-        node_id = block_id or getattr(node, "node_id", None) or _make_node_id(text, metadata)
-
-    # --- Build provenance ---
+        text = getattr(node, "text", None)
+        if text is None:
+            text = node.get_content()
+        metadata = deepcopy(dict(getattr(node, "metadata", None) or {}))
+        node_id = getattr(node, "node_id", None)
+    check_text(text, "text")
+    if block_id is not None:
+        node_id = block_id
+    if node_id is None or node_id == "":
+        node_id = _make_node_id(text, metadata)
+    saved_score = metadata.pop("_tokenpak_quality", 1.0)
+    compressed = metadata.pop("_tokenpak_compressed", False)
+    metadata.pop("_tokenpak_tokens", None)
     provenance: Dict[str, Any] = {
-        "source_type": "llamaindex",
-        "retrieved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source_type": metadata.pop("source_type", "llamaindex"),
+        "retrieved_at": metadata.pop("retrieved_at", None)
+        or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     for key in ("file_name", "file_path", "url", "source", "doc_id", "page_label"):
         if key in metadata:
@@ -145,7 +157,9 @@ def llamaindex_node_to_block(
         id=str(node_id),
         content=str(text),
         block_type=block_type,
-        quality=float(score),
+        quality=float(saved_score if score is None else score),
+        compressed=bool(compressed),
+        _raw=raw,
         metadata=metadata,
         provenance=provenance,
     )
@@ -159,11 +173,12 @@ def block_to_llamaindex_node(block: LlamaBlock, **extra_metadata) -> Dict[str, A
         **extra_metadata,
         "_tokenpak_quality": block.quality,
         "_tokenpak_compressed": block.compressed,
+        "_tokenpak_tokens": block.tokens,
     }
     return {
         "id": block.id,
         "text": block.content,
-        "metadata": metadata,
+        "metadata": deepcopy(metadata),
     }
 
 
@@ -178,3 +193,13 @@ def llamaindex_nodes_to_blocks(
 def blocks_to_llamaindex_nodes(blocks: List[LlamaBlock]) -> List[Dict[str, Any]]:
     """Batch convert LlamaBlocks to LlamaIndex node dicts."""
     return [block_to_llamaindex_node(b) for b in blocks]
+
+
+__all__ = [
+    "LlamaBlock",
+    "Node",
+    "block_to_llamaindex_node",
+    "blocks_to_llamaindex_nodes",
+    "llamaindex_node_to_block",
+    "llamaindex_nodes_to_blocks",
+]

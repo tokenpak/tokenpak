@@ -1,9 +1,16 @@
 """AutoGen conversation context compression via TokenPak."""
 
+import inspect
 import json
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+
+from tokenpak.core._limits import check_count, check_text
+from tokenpak.sdk._context import select_history
+
+from .message import compress_messages
 
 
 @dataclass
@@ -54,219 +61,242 @@ class AgentContextConfig:
     compress_history: bool = True
 
 
+@dataclass
+class _Binding:
+    agent: Any
+    target: Any
+    method: str
+    original: Any
+    wrapper: Any
+    name: str
+    inherited: bool
+
+
+def _message_info(message: Any) -> dict[str, Any]:
+    """Measure a native AgentChat message without converting the value sent to the model."""
+    if isinstance(message, dict):
+        size = len(_encode(message))
+        kind, role = message.get("type"), message.get("role")
+        calls = message.get("tool_calls") or message.get("function_call")
+        content = message.get("content")
+    elif callable(getattr(message, "model_dump_json", None)):
+        size = len(message.model_dump_json())
+        kind, role = getattr(message, "type", None), None
+        content = getattr(message, "content", None)
+        calls = False
+    else:
+        raise TypeError("Expected a model message with model_dump_json() or a dictionary")
+    if kind == "SystemMessage":
+        role = "system"
+    elif kind == "FunctionExecutionResultMessage":
+        role = "tool"
+    elif kind == "AssistantMessage" and isinstance(content, list):
+        calls = True
+    return {"message": message, "role": role, "tool_calls": bool(calls), "size": size + 1}
+
+
 class TokenPakConversationHook:
-    """Hook for AutoGen agents to apply TokenPak context compression.
+    """Budget AgentChat model history or a custom agent's get_context() dictionary.
 
-    This hook intercepts AutoGen conversation context assembly and applies
-    TokenPak compression to system prompts, conversation history, and tool
-    definitions. It integrates transparently with AutoGen agents without
-    requiring API modifications.
-
-    Example:
-        >>> hook = TokenPakConversationHook()
-        >>> agent = AssistantAgent("agent", llm_config={...})
-        >>> hook.compress_agent(agent)
-        >>> # Conversation proceeds normally; compression applied automatically
+    Native history budgets include the serialized message list. Reserve space
+    separately for system messages and tools appended by the agent itself.
     """
 
     def __init__(self) -> None:
-        """Initialize TokenPakConversationHook."""
         self.agents_patched: List[str] = []
         self.reports: Dict[str, TokenPakCompressionReport] = {}
+        self._originals: dict[int, _Binding] = {}
 
     def compress_agent(
         self,
         agent: Any,
         config: Optional[AgentContextConfig] = None,
     ) -> None:
-        """Patch an AutoGen agent to apply TokenPak compression.
-
-        Args:
-            agent: AutoGen agent instance (UserProxyAgent, AssistantAgent, etc.)
-            config: Optional AgentContextConfig for per-agent tuning
-
-        Returns:
-            None
-        """
-        if config is None:
-            config = AgentContextConfig()
-
-        agent_name = getattr(agent, "name", "unknown")
-
-        if agent_name in self.agents_patched:
+        """Patch one context instance. Repeated installation on the same agent is a no-op."""
+        key = id(agent)
+        if key in self._originals:
             return
+        settings = config or AgentContextConfig()
+        name = getattr(agent, "name", "unknown")
+        target, method = agent, "get_context"
+        transform: Callable[[Any, str, AgentContextConfig], Any] = self._compress_context
+        if not callable(getattr(agent, method, None)):
+            target, method = getattr(agent, "model_context", None), "get_messages"
+            transform = self._select_model_messages
+        original = getattr(target, method, None)
+        if not callable(original):
+            raise TypeError("Agent needs get_context() or model_context.get_messages()")
+        if any(entry.target is target for entry in self._originals.values()):
+            raise ValueError("This model context is already attached to another agent")
 
-        # Patch _get_context or get_context method
-        original_get_context = self._get_original_method(agent, "get_context")
+        @wraps(original)
+        def compressed_get_context(*args: Any, **kwargs: Any) -> Any:
+            return transform(original(*args, **kwargs), name, settings)
 
-        @wraps(original_get_context)
-        def compressed_get_context(*args: Any, **kwargs: Any) -> Dict[str, Any]:
-            """Get context with TokenPak compression applied."""
-            context = original_get_context(*args, **kwargs)
-            return self._compress_context(context, agent_name, config)
+        @wraps(original)
+        async def async_get_context(*args: Any, **kwargs: Any) -> Any:
+            return transform(await original(*args, **kwargs), name, settings)
 
-        agent.get_context = compressed_get_context
-        self.agents_patched.append(agent_name)
+        wrapper = (
+            async_get_context if inspect.iscoroutinefunction(original) else compressed_get_context
+        )
+        inherited = (
+            hasattr(target, "__dict__")
+            and method not in vars(target)
+            and inspect.isfunction(getattr(type(target), method, None))
+        )
+        setattr(target, method, wrapper)
+        self._originals[key] = _Binding(agent, target, method, original, wrapper, name, inherited)
+        self.agents_patched.append(name)
 
     def restore_agent(self, agent: Any) -> None:
-        """Restore original get_context method (remove compression hook).
+        """Restore the original callable without overwriting a newer external patch."""
+        entry = self._originals.pop(id(agent), None)
+        if entry:
+            if getattr(entry.target, entry.method, None) is entry.wrapper:
+                if entry.inherited:
+                    delattr(entry.target, entry.method)
+                else:
+                    setattr(entry.target, entry.method, entry.original)
+            self.agents_patched.remove(entry.name)
 
-        Args:
-            agent: AutoGen agent instance
-
-        Returns:
-            None
-        """
-        agent_name = getattr(agent, "name", "unknown")
-        if agent_name in self.agents_patched:
-            self.agents_patched.remove(agent_name)
+    def _select_model_messages(
+        self, messages: list[Any], agent_name: str, config: AgentContextConfig
+    ) -> list[Any]:
+        """Select a view over native messages. Never edit the agent's stored conversation."""
+        self.reports.pop(agent_name, None)
+        check_count(config.max_tokens, "max_tokens")
+        check_count(config.preserve_recent_messages, "preserve_recent_messages")
+        if not isinstance(messages, list):
+            raise TypeError("model_context.get_messages() must return a list")
+        rows = [_message_info(item) for item in messages]
+        # Each row includes one comma. Add one bracket here to account for
+        # both array delimiters, then the extra character for an empty list.
+        size = 1 + sum(row["size"] for row in rows) + int(not rows)
+        limit = config.max_tokens * 4
+        selected = rows
+        if size > limit and config.compress_history and rows:
+            selected = select_history(
+                rows,
+                limit - 1,
+                lambda row: row["size"],
+                keep_recent=max(1, config.preserve_recent_messages),
+                field="max_tokens",
+            )
+        after = 1 + sum(row["size"] for row in selected) + int(not selected)
+        if after > limit:
+            raise ValueError("Required model context exceeds max_tokens")
+        before_tokens, after_tokens = (size + 3) // 4, (after + 3) // 4
+        self.reports[agent_name] = TokenPakCompressionReport(
+            agent_name=agent_name,
+            original_tokens=before_tokens,
+            compressed_tokens=after_tokens,
+            compression_ratio=(before_tokens - after_tokens) / before_tokens,
+            messages_compressed=len(rows) - len(selected),
+            tools_compressed=0,
+            system_prompt_length=0,
+        )
+        return [row["message"] for row in selected]
 
     def get_report(self, agent_name: str) -> Optional[TokenPakCompressionReport]:
-        """Get compression report for an agent.
-
-        Args:
-            agent_name: Name of the agent
-
-        Returns:
-            TokenPakCompressionReport if available, None otherwise
-        """
+        """Return the last successful compression for this display name."""
         return self.reports.get(agent_name)
 
-    def _get_original_method(self, agent: Any, method_name: str) -> Any:
-        """Get original unpatched method from agent."""
-        if not hasattr(agent, method_name):
-            # Fallback: return identity function
-            return lambda *args, **kwargs: {}
-        return getattr(agent, method_name)
-
     def _compress_context(
-        self,
-        context: Dict[str, Any],
-        agent_name: str,
-        config: AgentContextConfig,
+        self, context: Dict[str, Any], agent_name: str, config: AgentContextConfig
     ) -> Dict[str, Any]:
-        """Apply TokenPak compression to context.
-
-        Args:
-            context: Original AutoGen context dict
-            agent_name: Name of the agent
-            config: Compression configuration
-
-        Returns:
-            Compressed context dict
-        """
-        compressed = dict(context)
-
-        # Count original tokens (simplified: approximate as chars / 4)
-        original_tokens = self._estimate_tokens(json.dumps(context))
-
-        messages_compressed = 0
-        tools_compressed = 0
-        system_prompt_length = 0
-
-        # Compress system prompt
-        if config.compress_system_prompt and "system_prompt" in compressed:
-            system_prompt = compressed["system_prompt"]
-            if isinstance(system_prompt, str):
-                compressed["system_prompt"] = self._normalize_text(system_prompt)
-                system_prompt_length = len(compressed["system_prompt"])
-
-        # Compress conversation history
-        if config.compress_history and "messages" in compressed:
-            messages = compressed["messages"]
-            if isinstance(messages, list):
-                # Keep recent messages, compress older ones
-                recent_idx = max(0, len(messages) - config.preserve_recent_messages)
-                compressed_messages = []
-
-                for i, msg in enumerate(messages):
-                    if i >= recent_idx:
-                        # Keep recent messages as-is
-                        compressed_messages.append(msg)
-                    else:
-                        # Compress older messages
-                        if isinstance(msg, dict) and "content" in msg:
-                            msg_copy = dict(msg)
-                            msg_copy["content"] = self._normalize_text(msg.get("content", ""))
-                            compressed_messages.append(msg_copy)
-                            messages_compressed += 1
-                        else:
-                            compressed_messages.append(msg)
-
-                compressed["messages"] = compressed_messages
-
-        # Compress tool/function definitions
-        if config.compress_tools and "tools" in compressed:
-            tools = compressed["tools"]
-            if isinstance(tools, list):
-                compressed_tools = []
-                for tool in tools:
-                    if isinstance(tool, dict):
-                        tool_copy = dict(tool)
-                        if "description" in tool_copy:
-                            tool_copy["description"] = self._normalize_text(
-                                tool_copy["description"]
-                            )
-                        if "parameters" in tool_copy and isinstance(tool_copy["parameters"], dict):
-                            params = tool_copy["parameters"]
-                            if "properties" in params:
-                                for prop_key in params["properties"]:
-                                    prop = params["properties"][prop_key]
-                                    if isinstance(prop, dict) and "description" in prop:
-                                        prop["description"] = self._normalize_text(
-                                            prop["description"]
-                                        )
-                        compressed_tools.append(tool_copy)
-                        tools_compressed += 1
-                    else:
-                        compressed_tools.append(tool)
-
-                compressed["tools"] = compressed_tools
-
-        # Calculate compression ratio
-        compressed_tokens = self._estimate_tokens(json.dumps(compressed))
-        compression_ratio = (
-            (original_tokens - compressed_tokens) / original_tokens if original_tokens > 0 else 0.0
-        )
-
-        # Store report
+        self.reports.pop(agent_name, None)
+        check_count(config.max_tokens, "max_tokens")
+        check_count(config.preserve_recent_messages, "preserve_recent_messages")
+        if not isinstance(context, dict):
+            raise TypeError("get_context must return a dictionary")
+        original_tokens = self._estimate_tokens(_encode(context))
+        result = dict(context)
+        messages_compressed = tools_compressed = 0
+        if config.compress_system_prompt and isinstance(result.get("system_prompt"), str):
+            result["system_prompt"] = self._normalize_text(result["system_prompt"])
+        if config.compress_tools and isinstance(context.get("tools"), list):
+            result["tools"] = deepcopy(context["tools"])
+            for before, tool in zip(context["tools"], result["tools"]):
+                if isinstance(tool, dict):
+                    _normalize_descriptions(tool)
+                    tools_compressed += int(tool != before)
+        if config.compress_history and isinstance(context.get("messages"), list):
+            messages = list(context["messages"])
+            cutoff = max(0, len(messages) - config.preserve_recent_messages)
+            changed = set()
+            for i, msg in enumerate(messages[:cutoff]):
+                if (
+                    isinstance(msg, dict)
+                    and isinstance(msg.get("content"), str)
+                    and msg.get("role") not in ("system", "developer", "tool", "function")
+                    and not msg.get("tool_calls")
+                    and not msg.get("function_call")
+                ):
+                    content = self._normalize_text(msg["content"])
+                    if content != msg["content"]:
+                        messages[i] = {**msg, "content": content}
+                        changed.add(id(messages[i]))
+            result["messages"] = []
+            # An empty array already includes both brackets. Reserve a comma
+            # per retained item and refund one comma for the first item.
+            available = config.max_tokens * 4 - len(_encode(result)) + 1
+            if all(isinstance(msg, dict) for msg in messages):
+                messages = select_history(
+                    messages,
+                    available,
+                    lambda msg: len(_encode(msg)) + 1,
+                    keep_recent=config.preserve_recent_messages,
+                    field="max_tokens",
+                )
+            messages_compressed = len(context["messages"]) - len(messages)
+            messages_compressed += sum(id(msg) in changed for msg in messages)
+            result["messages"] = messages
+        compressed_tokens = self._estimate_tokens(_encode(result))
+        if compressed_tokens > config.max_tokens:
+            raise ValueError("Required context exceeds max_tokens")
+        prompt = result.get("system_prompt")
         self.reports[agent_name] = TokenPakCompressionReport(
             agent_name=agent_name,
             original_tokens=original_tokens,
             compressed_tokens=compressed_tokens,
-            compression_ratio=compression_ratio,
+            compression_ratio=(original_tokens - compressed_tokens) / original_tokens,
             messages_compressed=messages_compressed,
             tools_compressed=tools_compressed,
-            system_prompt_length=system_prompt_length,
+            system_prompt_length=len(prompt) if isinstance(prompt, str) else 0,
         )
-
-        return compressed
+        return result
 
     @staticmethod
     def _normalize_text(text: str) -> str:
-        """Normalize text by removing excess whitespace and deduplicating.
-
-        Args:
-            text: Input text
-
-        Returns:
-            Normalized text
-        """
-        # Remove excessive whitespace
-        lines = [line.strip() for line in text.split("\n") if line.strip()]
-        return " ".join(lines)
+        if "```" in text or "~~~" in text or "\t" in text or "`" in text:
+            return text
+        # Preserve common unfenced code, stack traces, patches and structured data.
+        if any(c in text for c in ("=", "{", "}", ";", "\n    ", ":\n", "\n+", "\n-", "\n#")):
+            return text
+        return " ".join(text.split())
 
     @staticmethod
     def _estimate_tokens(text: str) -> int:
-        """Estimate token count (approximate: chars / 4).
+        return max(1, (len(text) + 3) // 4)
 
-        Args:
-            text: Input text
 
-        Returns:
-            Estimated token count
-        """
-        return max(1, len(text) // 4)
+def _encode(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _normalize_descriptions(tool: dict[str, Any]) -> None:
+    """Normalize schema descriptions on a private copy, leaving defaults and examples alone."""
+    if isinstance(tool.get("description"), str):
+        tool["description"] = TokenPakConversationHook._normalize_text(tool["description"])
+    for key in ("function", "parameters", "items"):
+        if isinstance(tool.get(key), dict):
+            _normalize_descriptions(tool[key])
+    props = tool.get("properties")
+    if isinstance(props, dict):
+        for prop in props.values():
+            if isinstance(prop, dict):
+                _normalize_descriptions(prop)
 
 
 class TokenPakAssistant:
@@ -277,6 +307,7 @@ class TokenPakAssistant:
     """
 
     def __init__(self, name: str, budget: int = 4000, manager=None):
+        check_count(budget, "budget")
         self.name = name
         self.budget = budget
         self.manager = manager
@@ -284,22 +315,15 @@ class TokenPakAssistant:
 
     def receive_message(self, content: str, sender_name: str = "user") -> None:
         """Record an incoming message."""
+        check_text(content, "content")
+        check_text(sender_name, "sender_name")
         self._messages.append({"role": "user", "name": sender_name, "content": content})
 
     def get_messages(self, compress: bool = False) -> List[Dict[str, Any]]:
         """Return messages, optionally compressed to budget."""
         if not compress or not self._messages:
-            return list(self._messages)
-        # Simple budget-aware truncation
-        result = []
-        tokens_used = 0
-        for msg in reversed(self._messages):
-            est = len(msg.get("content", "")) // 4
-            if tokens_used + est > self.budget:
-                break
-            result.insert(0, msg)
-            tokens_used += est
-        return result if result else self._messages[-1:]
+            return [message.copy() for message in self._messages]
+        return [message.copy() for message in compress_messages(self._messages, budget=self.budget)]
 
     def prepare_handoff(
         self,
@@ -323,59 +347,37 @@ class TokenPakAssistant:
         Returns:
             HandoffWire JSON string
         """
-        # Import from the tokenpak package (may be on PYTHONPATH)
-        try:
-            from tokenpak.orchestration.handoff import (
-                HandoffBlock as HBlock,
-            )
-            from tokenpak.orchestration.handoff import (
-                HandoffWire,
-                TokenPak,
-            )
-        except ImportError:
-            # Fallback: return simple JSON if tokenpak not available
-            recipient = to_agent or target
-            return json.dumps(
-                {
-                    "version": "tokpak-handoff:1",
-                    "id": f"hw-{self.name}-{recipient}",
-                    "from_agent": self.name,
-                    "to_agent": recipient,
-                    "summary": what_was_done,
-                    "metadata": {"whats_next": whats_next},
-                    "created_at": 0.0,
-                    "pack": {
-                        "blocks": [
-                            {
-                                "type": "history",
-                                "id": "msg0",
-                                "content": m.get("content", ""),
-                                "metadata": {},
-                            }
-                            for m in self._messages
-                        ],
-                        "metadata": {},
-                    },
-                }
-            )
+        from tokenpak.orchestration.handoff import HandoffWire
+
+        from ._conversation import _fit_handoff
 
         recipient = to_agent or target
-        # Build a TokenPak with message history + summary blocks
-        blocks = []
-        for i, msg in enumerate(self.get_messages(compress=True)):
-            blocks.append(HBlock(type="history", id=f"msg{i}", content=msg.get("content", "")))
-        if what_was_done:
-            blocks.append(HBlock(type="summary", id="done", content=what_was_done))
-        if whats_next:
-            blocks.append(HBlock(type="task_state", id="next", content=whats_next))
-        if extra_blocks:
-            blocks.extend(extra_blocks)
-
-        pack = TokenPak(blocks=blocks)
-        wire = HandoffWire(
-            pack=pack, from_agent=self.name, to_agent=recipient, summary=what_was_done
+        pack = _fit_handoff(
+            self._messages,
+            self.budget,
+            self.name,
+            what_was_done,
+            whats_next,
+            extra_blocks,
+            joined=False,
         )
-        return wire.to_wire()
+        wire = HandoffWire(
+            pack=pack,
+            from_agent=self.name,
+            to_agent=recipient,
+            summary=what_was_done,
+            metadata={**kwargs, "whats_next": whats_next},
+        )
+        payload = wire.to_wire()
+        if self.manager is not None:
+            self.manager.create_handoff(
+                from_agent=self.name,
+                to_agent=recipient,
+                what_was_done=what_was_done,
+                whats_next=whats_next,
+                metadata={"wire_id": wire.id},
+            )
+        return payload
 
     def apply_handoff_wire(self, wire: str) -> List[Dict[str, Any]]:
         """Apply a HandoffWire JSON string, loading its context into this agent.
@@ -383,26 +385,31 @@ class TokenPakAssistant:
         Returns:
             List of loaded message dicts
         """
-        try:
-            from tokenpak.orchestration.handoff import HandoffWire
-        except ImportError:
-            import json as _json
-
-            payload = _json.loads(wire)
-            blocks = payload.get("pack", {}).get("blocks", [])
-            msgs = [
-                {"role": "user", "content": b["content"]}
-                for b in blocks
-                if b.get("type") == "history"
-            ]
-            self._messages.extend(msgs)
-            return msgs
+        from tokenpak.orchestration.handoff import HandoffWire
 
         hw = HandoffWire.from_wire(wire)
         msgs = []
         for block in hw.pack.blocks:
-            if block.type in ("history", "summary", "task_state"):
-                msg = {"role": "user", "content": block.content, "name": hw.from_agent}
+            if block.type in (
+                "history",
+                "conversation",
+                "summary",
+                "task_state",
+                "evidence",
+                "code",
+                "memory",
+            ):
+                sender = block.metadata.get("sender") if block.type == "history" else None
+                name = sender if isinstance(sender, str) and sender.strip() else hw.from_agent
+                msg = {"role": "user", "content": block.content, "name": name}
                 self._messages.append(msg)
-                msgs.append(msg)
+                msgs.append(msg.copy())
         return msgs
+
+
+__all__ = [
+    "AgentContextConfig",
+    "TokenPakAssistant",
+    "TokenPakCompressionReport",
+    "TokenPakConversationHook",
+]

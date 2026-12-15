@@ -862,6 +862,16 @@ def decide(
                 risk=estimate,
             )
 
+    # A malformed max must not turn a bounded approval into an unlimited one.
+    if tip is not None and "max=parse_error" in tip.unknown_keys:
+        return PreflightDecision(
+            decision="block",
+            reason="invalid_tip_ceiling",
+            requires_approval=False,
+            threshold_hit="tip_ceiling",
+            risk=estimate,
+        )
+
     # Persistent grants retain their context-percent scope. One-request
     # approvals also release the legacy soft bands, after all hard caps.
     context_scope = tip is not None and bool(

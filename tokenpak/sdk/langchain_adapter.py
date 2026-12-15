@@ -100,13 +100,24 @@ class LangChainAdapter(TokenPakAdapter):
 
     provider_name: str = "langchain"
 
-    def __init__(self, base_url: str, api_key: str, timeout_s: float | None = None) -> None:
-        super().__init__(base_url, api_key, timeout_s)
-        self._openai = OpenAIAdapter(base_url, api_key, timeout_s)
-        self._anthropic = AnthropicAdapter(base_url, api_key, timeout_s)
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        timeout_s: float | None = None,
+        *,
+        session_id: str = "",
+        agent_id: str = "",
+    ) -> None:
+        options = {"session_id": session_id, "agent_id": agent_id}
+        super().__init__(base_url, api_key, timeout_s, **options)
+        self._openai = OpenAIAdapter(base_url, api_key, timeout_s, **options)
+        self._anthropic = AnthropicAdapter(base_url, api_key, timeout_s, **options)
 
     def _get_delegate(self, provider: str) -> TokenPakAdapter:
         """Return the underlying provider adapter."""
+        if not isinstance(provider, str):
+            raise TokenPakConfigError("provider must be a string.")
         p = provider.lower()
         if p in ("openai", "gpt", "chatgpt"):
             return self._openai
@@ -149,15 +160,28 @@ class LangChainAdapter(TokenPakAdapter):
             len(prepared["messages"]),
         )
 
-        return delegate.prepare_request(prepared)
+        prepared = delegate.prepare_request(prepared)
+        # Keep the chosen endpoint with this specific request so aliases
+        # and interleaved calls cannot change its route.
+        prepared["_tokenpak_provider"] = delegate.provider_name
+        return prepared
 
     def send(self, prepared_request: dict[str, Any]) -> dict[str, Any]:
-        """Delegate send to the matching provider adapter."""
-        # Infer provider from prepared request shape
-        model: str = prepared_request.get("model", "")
-        if model.startswith(("claude", "anthropic")):
-            return self._anthropic.send(prepared_request)
-        return self._openai.send(prepared_request)
+        """Forward only provider fields and copy the latest TIP decision."""
+        payload = dict(prepared_request)
+        provider = payload.pop("_tokenpak_provider", None)
+        payload.pop("_tokenpak_source", None)
+        if provider is None:
+            model = payload.get("model", "")
+            provider = "anthropic" if model.startswith(("claude", "anthropic")) else "openai"
+            delegate = self._get_delegate(provider)
+        else:
+            delegate = self._get_delegate(provider)
+        try:
+            return delegate.send(payload)
+        finally:
+            self.last_request_id = delegate.last_request_id
+            self.last_reroute = delegate.last_reroute
 
     def parse_response(self, response: dict[str, Any]) -> dict[str, Any]:
         """Delegate response parsing to the matching provider adapter."""

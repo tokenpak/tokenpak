@@ -2295,9 +2295,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             db_path=_RR_DB,
                             session_id=_rr_session,
                             config=_rr_cfg,
-                            include_handoff=(
-                                _rr_cfg.mode == "enforce" or _rr_cfg.write_handoff_pak
-                            ),
+                            include_handoff=not _rr_pre_bypass
+                            and (_rr_cfg.mode == "enforce" or _rr_cfg.write_handoff_pak),
                         )
                         _rr_bypassed = bool(
                             _rr_decision.bypassed or _rr_pre_bypass or _rr_body_has_skip
@@ -4321,36 +4320,27 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             return
 
         if not isinstance(payload, dict) or (
-            not isinstance(payload.get("messages"), list) and payload.get("history_tokens") is None
+            not isinstance(payload.get("messages"), list)
+            and not isinstance(payload.get("input"), (list, str))
+            and payload.get("history_tokens") is None
         ):
-            _send_err("Request body must include a 'messages' array (or 'history_tokens')")
+            _send_err("Request body must include a 'messages' array, 'input', or 'history_tokens'")
             return
 
         try:
             session_id = _resolve_session_id(self.headers, "")
-            cache_override = payload.get("cache_state")
-            if cache_override not in ("warm", "expired", "cold"):
-                cache_override = None
-            horizon_raw = payload.get("horizon_turns")
-            horizon_override = int(horizon_raw) if horizon_raw is not None else None
-            drift_raw = payload.get("drift")
-            drift_override = float(drift_raw) if drift_raw is not None else None
-            hist_raw = payload.get("history_tokens")
-            hist_override = int(hist_raw) if hist_raw is not None else None
-            sys_raw = payload.get("system_tokens")
-            sys_override = int(sys_raw) if sys_raw is not None else None
-            include_handoff = bool(payload.get("include_handoff", True))
-
+            # Preserve the original types for the same validation used by
+            # direct SDK callers. In particular, "false" is truthy in Python.
             decision = evaluate_reroute(
                 payload,
                 db_path=MONITOR_DB,
                 session_id=session_id,
-                cache_state_override=cache_override,
-                horizon_turns_override=horizon_override,
-                drift_override=drift_override,
-                history_tokens_override=hist_override,
-                system_tokens_override=sys_override,
-                include_handoff=include_handoff,
+                cache_state_override=payload.get("cache_state"),
+                horizon_turns_override=payload.get("horizon_turns"),
+                drift_override=payload.get("drift"),
+                history_tokens_override=payload.get("history_tokens"),
+                system_tokens_override=payload.get("system_tokens"),
+                include_handoff=payload.get("include_handoff", True),
             )
             result = decision.to_dict()
         except Exception as exc:

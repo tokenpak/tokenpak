@@ -12,6 +12,5 @@ __all__ = [
     "crew",
     "examples",
     "handoff",
-    "tests",
 ]
 __version__ = "0.1.0"

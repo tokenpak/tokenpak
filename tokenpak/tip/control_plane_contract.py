@@ -15,16 +15,45 @@ without pulling in proxy or adapter code.
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Mapping, Optional
 
 TIP_CONTROL_PLANE_VERSION: str = "1.1"
+# Each forecast materializes one cost point per turn in the response.
+MAX_REROUTE_TURNS = 1000
 
 # Canonical HTTP 402 error.type identifiers emitted by the local TIP proxy.
 ERR_SPEND_GUARD_BLOCKED: str = "tokenpak_spend_guard_blocked"
 ERR_SPEND_GUARD_HARD_BLOCKED: str = "tokenpak_spend_guard_hard_blocked"
 ERR_SESSION_REROUTE_RECOMMENDED: str = "tokenpak_reroute_recommended"
+
+_GUARD_STOPS = frozenset((ERR_SPEND_GUARD_HARD_BLOCKED, "tokenpak_spend_guard_rolling_cap_blocked"))
+_GUARD_ERRORS = _GUARD_STOPS | {
+    ERR_SPEND_GUARD_BLOCKED,
+    "tokenpak_spend_guard_unavailable",
+    "tokenpak_spend_guard_reservation_blocked",
+    "tokenpak_spend_guard_pending",
+    "tokenpak_spend_guard_reprompt",
+}
+
+
+def _finite_amount(value: Any) -> float | None:
+    """Accept finite numbers and decimal strings from older proxy releases."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        amount = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return amount if math.isfinite(amount) else None
+
+
+def _count(value: Any) -> int | None:
+    n = _finite_amount(value)
+    return int(n) if n is not None and n.is_integer() and 0 <= n < 2**53 else None
+
 
 # Canonical [TIP: ...] directive keys ratified in TIP-1.x.
 TIP_DIRECTIVE_KEYS: frozenset[str] = frozenset(
@@ -79,6 +108,10 @@ class SpendGuardBlockPayload:
     approval_prompt: Optional[str] = None
     retryable: bool = True
 
+    def __post_init__(self) -> None:
+        if self.error_type in _GUARD_STOPS or self.retryable is not True:
+            object.__setattr__(self, "retryable", False)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "type": "error",
@@ -98,19 +131,20 @@ class SpendGuardBlockPayload:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "SpendGuardBlockPayload":
-        err = payload.get("error") if isinstance(payload.get("error"), Mapping) else payload
+        inner = payload.get("error")
+        err = inner if isinstance(inner, Mapping) else payload
         err_type = str(err.get("type") or ERR_SPEND_GUARD_BLOCKED)
         return cls(
             error_type=err_type,
             message=str(err.get("message") or ""),
             reason=str(err.get("reason") or ""),
             threshold_hit=err.get("threshold_hit"),
-            projected_input_tokens=err.get("projected_input_tokens"),
-            projected_output_tokens=err.get("projected_output_tokens"),
-            projected_cost_usd=err.get("projected_cost_usd"),
+            projected_input_tokens=_count(err.get("projected_input_tokens")),
+            projected_output_tokens=_count(err.get("projected_output_tokens")),
+            projected_cost_usd=_finite_amount(err.get("projected_cost_usd")),
             pending_id=err.get("pending_id"),
             approval_prompt=err.get("approval_prompt"),
-            retryable=bool(err.get("retryable", err_type != ERR_SPEND_GUARD_HARD_BLOCKED)),
+            retryable=err.get("retryable", True) is True,
         )
 
 
@@ -131,6 +165,7 @@ class SessionReroutePayload:
     handoff_pak_path: Optional[str] = None
     seed_prompt: Optional[str] = None
     bypass_directive: str = "[TIP: reroute=skip]"
+    topic_drift: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -150,24 +185,30 @@ class SessionReroutePayload:
                 "handoff_pak_path": self.handoff_pak_path,
                 "seed_prompt": self.seed_prompt,
                 "bypass_directive": self.bypass_directive,
+                **({"topic_drift": dict(self.topic_drift)} if self.topic_drift else {}),
             },
         }
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "SessionReroutePayload":
-        err = payload.get("error") if isinstance(payload.get("error"), Mapping) else payload
-        reasons_raw = err.get("reasons") or ()
+        inner = payload.get("error")
+        err = inner if isinstance(inner, Mapping) else payload
+        reasons_raw = err.get("reasons")
+        drift = err.get("topic_drift")
         return cls(
             action=str(err.get("action") or "reroute"),
             message=str(err.get("message") or ""),
             cache_state=str(err.get("cache_state") or "unknown"),
-            continue_horizon_usd=float(err.get("continue_horizon_usd") or 0.0),
-            cold_start_horizon_usd=float(err.get("cold_start_horizon_usd") or 0.0),
-            savings_usd=float(err.get("savings_usd") or 0.0),
-            savings_pct=float(err.get("savings_pct") or 0.0),
-            break_even_turns=err.get("break_even_turns"),
-            tokens_shed=int(err.get("tokens_shed") or 0),
-            reasons=tuple(str(r) for r in reasons_raw),
+            continue_horizon_usd=_finite_amount(err.get("continue_horizon_usd")) or 0.0,
+            cold_start_horizon_usd=_finite_amount(err.get("cold_start_horizon_usd")) or 0.0,
+            savings_usd=_finite_amount(err.get("savings_usd")) or 0.0,
+            savings_pct=_finite_amount(err.get("savings_pct")) or 0.0,
+            break_even_turns=_count(err.get("break_even_turns")),
+            tokens_shed=_count(err.get("tokens_shed")) or 0,
+            reasons=tuple(r for r in reasons_raw if isinstance(r, str))
+            if isinstance(reasons_raw, (list, tuple))
+            else (),
+            topic_drift=dict(drift) if isinstance(drift, Mapping) else {},
             handoff_pak_path=err.get("handoff_pak_path"),
             seed_prompt=err.get("seed_prompt"),
             bypass_directive=str(err.get("bypass_directive") or "[TIP: reroute=skip]"),
@@ -214,6 +255,7 @@ class RerouteHeaderContract:
 
 __all__ = [
     "TIP_CONTROL_PLANE_VERSION",
+    "MAX_REROUTE_TURNS",
     "ERR_SPEND_GUARD_BLOCKED",
     "ERR_SPEND_GUARD_HARD_BLOCKED",
     "ERR_SESSION_REROUTE_RECOMMENDED",

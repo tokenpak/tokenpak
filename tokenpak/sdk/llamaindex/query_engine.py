@@ -1,61 +1,88 @@
-"""
-TokenPakQueryEngine — Query engine wrapper with compression + pack export.
-
-Wraps any LlamaIndex query engine and adds:
-  - Automatic context compression via TokenPakSynthesizer
-  - query_as_tokenpak() for structured pack export
-  - Compression stats tracking
-"""
+# SPDX-License-Identifier: Apache-2.0
+"""LlamaIndex query wrapper and portable evidence export."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import asyncio
+from copy import deepcopy
+from typing import Any
 
-from .converters import (
-    llamaindex_nodes_to_blocks,
-)
+from .converters import LlamaBlock, llamaindex_nodes_to_blocks
 from .synthesizer import TokenPakSynthesizer
 
 
+def _retrieval(engine: Any, query: Any, *, asynchronous: bool = False) -> tuple[Any, Any]:
+    """Honor native QueryBundle inputs without importing LlamaIndex for duck types."""
+    method = getattr(engine, "aretrieve", None) if asynchronous else None
+    method = method or getattr(engine, "retrieve", None)
+    if any(base.__module__.startswith("llama_index.") for base in type(engine).__mro__):
+        from llama_index.core.base.base_query_engine import BaseQueryEngine
+        from llama_index.core.schema import QueryBundle
+
+        if getattr(method, "__func__", None) is BaseQueryEngine.retrieve:
+            method = None
+        if isinstance(query, str):
+            query = QueryBundle(query)
+    return method, query
+
+
+async def _dispatch(engine: Any, name: str, *args: Any, **kwargs: Any) -> Any:
+    """Dispatch once, keeping a synchronous backend off the caller's event loop."""
+    method = getattr(engine, "a" + name, None)
+    if method is not None:
+        return await method(*args, **kwargs)
+    return await asyncio.to_thread(getattr(engine, name), *args, **kwargs)
+
+
+def _source_nodes(response: Any) -> list[Any]:
+    if isinstance(response, (list, tuple)):
+        return list(response)
+    if isinstance(response, dict):
+        return list(response.get("source_nodes") or [])
+    return list(getattr(response, "source_nodes", None) or [])
+
+
+def _native_node(block: LlamaBlock) -> Any:
+    """Update only the selected node copy. Native synthesis still sees IDs and scores."""
+    if isinstance(block._raw, dict):
+        result = {**deepcopy(block._raw), **block.to_llamaindex_node()}
+        if "content" in result:
+            result["content"] = block.content
+        return result
+    result = deepcopy(block._raw)
+    node = getattr(result, "node", result)
+    if hasattr(node, "set_content"):
+        node.set_content(block.content)
+    else:
+        node.text = block.content
+    return result
+
+
+def _token_report(stats: dict[str, Any], budget: int) -> dict[str, Any]:
+    return {
+        "input": stats["input_tokens"],
+        "output": stats["output_tokens"],
+        "context": stats["context_tokens"],
+        "budget": budget,
+        "ratio": stats["compression_ratio"],
+    }
+
+
 class TokenPakQueryEngine:
-    """
-    LlamaIndex QueryEngine wrapper with TokenPak compression.
+    """Compress retrieved evidence before synthesis when the backend exposes both stages.
 
-    Automatically compresses retrieved nodes before synthesis.
-
-    Usage:
-        base_engine = index.as_query_engine()
-        tp_engine = TokenPakQueryEngine(
-            query_engine=base_engine,
-            budget=4000,
-        )
-
-        # Standard query (compressed)
-        response = tp_engine.query("What is context compression?")
-
-        # Structured pack export
-        pack = tp_engine.query_as_tokenpak("What is context compression?")
-        print(pack["blocks"])   # compressed evidence blocks
-        print(pack["context"])  # formatted context string
-        print(pack["tokens"])   # token counts
+    Query-only engines delegate unchanged. Their export can compact the returned
+    evidence for reuse but cannot reduce an already completed model request.
     """
 
     def __init__(
         self,
         query_engine: Any,
         budget: int = 4000,
-        llm: Optional[Any] = None,
+        llm: Any = None,
         keep_headers: bool = True,
         keep_code: bool = True,
-    ):
-        """
-        Args:
-            query_engine: Any LlamaIndex query engine instance.
-            budget: Max tokens for compressed context.
-            llm: Optional LLM for synthesis (uses engine's LLM if None).
-            keep_headers: Preserve markdown headers in compression.
-            keep_code: Preserve code blocks verbatim.
-        """
+    ) -> None:
         self.query_engine = query_engine
         self.budget = budget
         self.llm = llm
@@ -65,150 +92,113 @@ class TokenPakQueryEngine:
             keep_headers=keep_headers,
             keep_code=keep_code,
         )
+        self._stats: dict[str, Any] = {}
 
-    # ------------------------------------------------------------------
-    # Standard query interface
-    # ------------------------------------------------------------------
+    def _select(self, query: Any, nodes: list[Any], mode: str) -> tuple[list[LlamaBlock], str]:
+        blocks = llamaindex_nodes_to_blocks(nodes)
+        selected, context = self._synthesizer._select(
+            str(getattr(query, "query_str", query)),
+            blocks,
+            completion=self.llm is not None and mode == "pre_synthesis",
+        )
+        self._stats = {**self._synthesizer.last_stats, "mode": mode}
+        return selected, context
 
-    def query(self, query_str: str, **kwargs) -> Any:
-        """
-        Execute query with compression.
+    def query(self, query_str: str, **kwargs: Any) -> Any:
+        self._stats = {}
+        engine = self.query_engine
+        fetch, question = _retrieval(engine, query_str)
+        if fetch is None or (
+            self.llm is None and not callable(getattr(engine, "synthesize", None))
+        ):
+            self._stats = {"mode": "passthrough"}
+            return engine.query(query_str, **kwargs)
+        selected, context = self._select(
+            query_str, list(fetch(question, **kwargs)), "pre_synthesis"
+        )
+        if self.llm is not None:
+            return self._synthesizer._call_llm(query_str, context)
+        return engine.synthesize(question, [_native_node(b) for b in selected])
 
-        Returns the underlying engine's response object.
-        If nodes are accessible, they are compressed before synthesis.
-        """
-        response = self.query_engine.query(query_str, **kwargs)
-        return response
+    async def aquery(self, query_str: str, **kwargs: Any) -> Any:
+        self._stats = {}
+        engine = self.query_engine
+        fetch, question = _retrieval(engine, query_str, asynchronous=True)
+        if fetch is None or (
+            self.llm is None
+            and not any(
+                callable(getattr(engine, name, None)) for name in ("asynthesize", "synthesize")
+            )
+        ):
+            self._stats = {"mode": "passthrough"}
+            return await _dispatch(engine, "query", query_str, **kwargs)
+        nodes = await _dispatch(engine, "retrieve", question, **kwargs)
+        selected, context = self._select(query_str, list(nodes), "pre_synthesis")
+        if self.llm is not None:
+            return await self._synthesizer._acall_llm(query_str, context)
+        return await _dispatch(engine, "synthesize", question, [_native_node(b) for b in selected])
 
-    async def aquery(self, query_str: str, **kwargs) -> Any:
-        """Async query execution with compression."""
-        if hasattr(self.query_engine, "aquery"):
-            return await self.query_engine.aquery(query_str, **kwargs)
-        return self.query(query_str, **kwargs)
-
-    # ------------------------------------------------------------------
-    # TokenPak pack export
-    # ------------------------------------------------------------------
+    def _export(
+        self,
+        query: str,
+        nodes: list[Any],
+        extra: list[Any] | None,
+        raw: Any = None,
+    ) -> dict[str, Any]:
+        nodes.extend(extra or [])
+        if not nodes and raw is not None:
+            answer = raw.get("response", raw) if isinstance(raw, dict) else raw
+            nodes = [
+                {
+                    "id": "response_0",
+                    "text": str(answer),
+                    "metadata": {"source": "query_engine_response"},
+                }
+            ]
+        selected, context = self._select(
+            query, nodes, "post_query" if raw is not None else "retrieval"
+        )
+        return {
+            "query": query,
+            "context": context,
+            "blocks": [block.to_tokenpak_dict() for block in selected],
+            "tokens": _token_report(self._stats, self.budget),
+            "source_nodes": [block.to_llamaindex_node() for block in selected],
+            "raw_response": raw,
+        }
 
     def query_as_tokenpak(
         self,
         query_str: str,
-        extra_nodes: Optional[List[Any]] = None,
-        **kwargs,
-    ) -> Dict[str, Any]:
-        """
-        Execute query and return a structured TokenPak pack.
-
-        Returns:
-            {
-                "query":   str — original query,
-                "context": str — formatted, compressed context,
-                "blocks":  List[dict] — compressed evidence blocks,
-                "tokens": {
-                    "input":  int — tokens before compression,
-                    "output": int — tokens after compression,
-                    "budget": int — configured budget,
-                    "ratio":  float — compression ratio,
-                },
-                "source_nodes": List[dict] — LlamaIndex-format nodes,
-                "raw_response": Any — response from query engine (if available),
-            }
-        """
-        # Get raw response from engine
-        raw_response = self.query_engine.query(query_str, **kwargs)
-
-        # Extract source nodes if available
-        nodes = []
-        if hasattr(raw_response, "source_nodes"):
-            nodes = raw_response.source_nodes or []
-        if extra_nodes:
-            nodes = list(nodes) + list(extra_nodes)
-
-        # If no nodes from response, create a synthetic node from response text
-        if not nodes:
-            response_text = str(raw_response)
-            nodes = [
-                {
-                    "id": "response_0",
-                    "text": response_text,
-                    "metadata": {"source": "query_engine_response"},
-                    "score": 1.0,
-                }
-            ]
-
-        # Convert + compress
-        blocks = llamaindex_nodes_to_blocks(nodes)
-        compressed_blocks = self._synthesizer._compress_blocks(blocks)
-        context = self._synthesizer._blocks_to_context(compressed_blocks, query_str)
-
-        input_tokens = sum(b._original_tokens for b in compressed_blocks)
-        output_tokens = sum(b.tokens for b in compressed_blocks)
-
-        return {
-            "query": query_str,
-            "context": context,
-            "blocks": [b.to_tokenpak_dict() for b in compressed_blocks],
-            "tokens": {
-                "input": input_tokens,
-                "output": output_tokens,
-                "budget": self.budget,
-                "ratio": round(output_tokens / max(1, input_tokens), 3),
-            },
-            "source_nodes": [b.to_llamaindex_node() for b in compressed_blocks],
-            "raw_response": raw_response,
-        }
+        extra_nodes: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Export evidence. Skip answer generation whenever direct retrieval is possible."""
+        self._stats = {}
+        fetch, question = _retrieval(self.query_engine, query_str)
+        if fetch is not None:
+            return self._export(query_str, list(fetch(question, **kwargs)), extra_nodes)
+        raw = self.query_engine.query(query_str, **kwargs)
+        return self._export(query_str, _source_nodes(raw), extra_nodes, raw)
 
     async def aquery_as_tokenpak(
         self,
         query_str: str,
-        extra_nodes: Optional[List[Any]] = None,
-        **kwargs,
-    ) -> Dict[str, Any]:
-        """Async version of query_as_tokenpak."""
-        if hasattr(self.query_engine, "aquery"):
-            raw_response = await self.query_engine.aquery(query_str, **kwargs)
-        else:
-            raw_response = self.query_engine.query(query_str, **kwargs)
-
-        nodes = []
-        if hasattr(raw_response, "source_nodes"):
-            nodes = raw_response.source_nodes or []
-        if extra_nodes:
-            nodes = list(nodes) + list(extra_nodes)
-
-        if not nodes:
-            response_text = str(raw_response)
-            nodes = [
-                {
-                    "id": "response_0",
-                    "text": response_text,
-                    "metadata": {"source": "query_engine_response"},
-                    "score": 1.0,
-                }
-            ]
-
-        blocks = llamaindex_nodes_to_blocks(nodes)
-        compressed_blocks = self._synthesizer._compress_blocks(blocks)
-        context = self._synthesizer._blocks_to_context(compressed_blocks, query_str)
-
-        input_tokens = sum(b._original_tokens for b in compressed_blocks)
-        output_tokens = sum(b.tokens for b in compressed_blocks)
-
-        return {
-            "query": query_str,
-            "context": context,
-            "blocks": [b.to_tokenpak_dict() for b in compressed_blocks],
-            "tokens": {
-                "input": input_tokens,
-                "output": output_tokens,
-                "budget": self.budget,
-                "ratio": round(output_tokens / max(1, input_tokens), 3),
-            },
-            "source_nodes": [b.to_llamaindex_node() for b in compressed_blocks],
-            "raw_response": raw_response,
-        }
+        extra_nodes: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        self._stats = {}
+        engine = self.query_engine
+        fetch, question = _retrieval(engine, query_str, asynchronous=True)
+        if fetch is not None:
+            nodes = await _dispatch(engine, "retrieve", question, **kwargs)
+            return self._export(query_str, list(nodes), extra_nodes)
+        raw = await _dispatch(engine, "query", query_str, **kwargs)
+        return self._export(query_str, _source_nodes(raw), extra_nodes, raw)
 
     @property
-    def compression_stats(self) -> Dict[str, Any]:
-        """Stats from last synthesizer run."""
-        return self._synthesizer.last_stats
+    def compression_stats(self) -> dict[str, Any]:
+        return self._stats.copy()
+
+
+__all__ = ["TokenPakQueryEngine", "TokenPakSynthesizer", "llamaindex_nodes_to_blocks"]

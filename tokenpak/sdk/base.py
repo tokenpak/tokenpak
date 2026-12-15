@@ -32,6 +32,7 @@ Log levels:
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from abc import ABC, abstractmethod
@@ -66,6 +67,30 @@ class TokenPakAuthError(TokenPakAdapterError):
 
 
 # ── Base adapter ───────────────────────────────────────────────────────────
+
+
+def _invalid_json_path(value: Any, path: str = "request") -> str:
+    """Locate the first invalid field only after an encoding error."""
+    if path.count(".") + path.count("[") >= 32:
+        return path
+    if isinstance(value, (dict, list, tuple)):
+        entries = value.items() if isinstance(value, dict) else enumerate(value)
+        for key, part in entries:
+            try:
+                json.dumps(part, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError, RecursionError):
+                suffix = f".{key}" if isinstance(key, str) and key.isidentifier() else f"[{key!r}]"
+                return _invalid_json_path(part, path + suffix)
+    return path
+
+
+def _check_timeout(timeout_s: float) -> None:
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (float, int))
+        or not 0 < timeout_s < 2**53
+    ):
+        raise TokenPakConfigError("timeout_s must be a finite, positive number of seconds.")
 
 
 class TokenPakAdapter(ABC):
@@ -108,6 +133,7 @@ class TokenPakAdapter(ABC):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout_s = timeout_s if timeout_s is not None else self.DEFAULT_TIMEOUT_S
+        _check_timeout(self.timeout_s)
         self.session_id = session_id
         self.agent_id = agent_id
         self.last_reroute: RerouteHeaderSummary | None = None
@@ -223,6 +249,8 @@ class TokenPakAdapter(ABC):
         request:
             Raw SDK-style request dict.
         """
+        self.last_request_id = None
+        self.last_reroute = None
         t0 = time.monotonic()
         prepared = self.prepare_request(request)
         raw_response = self.send(prepared)

@@ -103,6 +103,7 @@ from .formatter import (
     _COMPACTION_STRATEGIES,
     _InvalidField,
     _validate_pack_blocks,
+    _validate_text,
     compile_pack,
 )
 from .parser import _exact_budget, _read_budget
@@ -128,6 +129,9 @@ class ProxyHandler:
         default_model: Fallback model if request doesn't specify one.
         budget: Default token budget.
         compaction: Default compaction strategy.
+        strict: Count wire text, existing instructions and turns. Fit whole
+            source blocks, returning a 400 if required text exceeds the budget.
+            This mode requires text messages with a role.
         litellm_kwargs: Extra kwargs forwarded to every ``litellm.completion`` call.
     """
 
@@ -136,11 +140,14 @@ class ProxyHandler:
         default_model: str = "gpt-4",
         budget: int = 8000,
         compaction: str = "balanced",
+        *,
+        strict: bool = False,
         **litellm_kwargs: Any,
     ) -> None:
         self.default_model = default_model
         self.budget = budget
         self.compaction = compaction
+        self.strict = strict
         self.litellm_kwargs = litellm_kwargs
 
     async def handle(self, request: Any) -> Any:
@@ -208,6 +215,7 @@ class ProxyHandler:
                 budget=budget,
                 compaction=str(compaction),
                 existing_messages=extra_messages,
+                strict=self.strict,
             )
         except _InvalidField as exc:
             return _json_error(400, str(exc))
@@ -226,19 +234,28 @@ class ProxyHandler:
 
         # Attach stats
         try:
-            usage = getattr(response, "usage", None)
-            system_tokens = sum(
-                len(m.get("content", "")) // 4 for m in messages if m.get("role") == "system"
+            from tokenpak.core.tokens import count_tokens
+
+            usage = (
+                response.get("usage")
+                if isinstance(response, dict)
+                else getattr(response, "usage", None)
             )
-            response.tokenpak_stats = {
+            stats = {
                 "compile_ms": compile_ms,
                 "budget": stats_budget,
                 "compaction": compaction,
-                "system_tokens": system_tokens,
-                "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                "system_tokens": count_tokens(messages[0]["content"]),
+                "prompt_tokens": usage.get("prompt_tokens")
+                if isinstance(usage, dict)
+                else getattr(usage, "prompt_tokens", None),
             }
-        except Exception:
-            pass
+            if isinstance(response, dict):
+                response["tokenpak_stats"] = stats
+            else:
+                response.tokenpak_stats = stats
+        except Exception as exc:
+            logger.debug("Could not attach TokenPak stats (%s)", type(exc).__name__)
 
         return response
 
@@ -274,8 +291,9 @@ class ProxyHandler:
         model = body.get("model")
         if model is None or model == "":
             model = self.default_model
-        elif not isinstance(model, str):
+        if not isinstance(model, str):
             raise _InvalidField("model", "a model name string")
+        _validate_text("model", model)
 
         messages = body.get("messages")
         if messages is None:
@@ -339,13 +357,18 @@ def _validate_messages(messages: Any) -> None:
         role = message.get("role")
         if role is not None and not isinstance(role, str):
             raise _InvalidField(f"messages[{index}].role", "a string")
+        _validate_text(f"messages[{index}].role", role, nullable=True)
         content = message.get("content")
         if content is None or isinstance(content, str):
+            _validate_text(f"messages[{index}].content", content, nullable=True)
             continue
         if not isinstance(content, list) or not all(isinstance(p, dict) for p in content):
             raise _InvalidField(
                 f"messages[{index}].content", "a string, a list of content-part objects, or null"
             )
+        for part_index, part in enumerate(content):
+            if isinstance(part.get("text"), str):
+                _validate_text(f"messages[{index}].content[{part_index}].text", part["text"])
 
 
 def _read_compaction(value: Any, field: str) -> Optional[str]:

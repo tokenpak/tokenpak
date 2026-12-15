@@ -24,5 +24,4 @@ __all__ = [
     "langgraph",
     "memory",
     "retrievers",
-    "tests",
 ]

@@ -1,6 +1,6 @@
 """Tests for TokenPakSynthesizer."""
 
-from llamaindex_tokenpak import TokenPakSynthesizer
+from tokenpak.sdk.llamaindex import TokenPakSynthesizer
 
 
 def make_nodes(count=5, tokens_each=1000, scores=None):
@@ -154,5 +154,5 @@ class TestAsyncSynthesizer:
         async def _run():
             return await s.asynthesize("question", nodes)
 
-        result = asyncio.get_event_loop().run_until_complete(_run())
+        result = asyncio.run(_run())
         assert "query" in result

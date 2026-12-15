@@ -46,6 +46,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from tokenpak.sdk._provider import validate_model
 from tokenpak.sdk.anthropic import AnthropicAdapter
 from tokenpak.sdk.base import (
     TokenPakAdapter,
@@ -121,10 +122,19 @@ class LiteLLMAdapter(TokenPakAdapter):
 
     provider_name: str = "litellm"
 
-    def __init__(self, base_url: str, api_key: str, timeout_s: float | None = None) -> None:
-        super().__init__(base_url, api_key, timeout_s)
-        self._openai = OpenAIAdapter(base_url, api_key, timeout_s)
-        self._anthropic = AnthropicAdapter(base_url, api_key, timeout_s)
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        timeout_s: float | None = None,
+        *,
+        session_id: str = "",
+        agent_id: str = "",
+    ) -> None:
+        options = {"session_id": session_id, "agent_id": agent_id}
+        super().__init__(base_url, api_key, timeout_s, **options)
+        self._openai = OpenAIAdapter(base_url, api_key, timeout_s, **options)
+        self._anthropic = AnthropicAdapter(base_url, api_key, timeout_s, **options)
         self._delegates: dict[str, TokenPakAdapter] = {
             "openai": self._openai,
             "anthropic": self._anthropic,
@@ -154,6 +164,7 @@ class LiteLLMAdapter(TokenPakAdapter):
                 "LiteLLMAdapter.prepare_request: 'messages' field is required."
             )
 
+        validate_model(request["model"])
         delegate, bare_model = self._delegate_for_model(request["model"])
 
         prepared = dict(request)
@@ -167,13 +178,29 @@ class LiteLLMAdapter(TokenPakAdapter):
             len(request.get("messages", [])),
         )
 
-        return delegate.prepare_request(prepared)
+        prepared = delegate.prepare_request(prepared)
+        # Keep the chosen endpoint with this specific request so aliases
+        # and interleaved calls cannot change its route.
+        prepared["_tokenpak_provider"] = delegate.provider_name
+        return prepared
 
     def send(self, prepared_request: dict[str, Any]) -> dict[str, Any]:
-        """Delegate send based on the resolved provider."""
-        model: str = prepared_request.get("model", "")
-        delegate, _ = self._delegate_for_model(model)
-        return delegate.send(prepared_request)
+        """Forward only provider fields and copy the latest TIP decision."""
+        payload = dict(prepared_request)
+        provider = payload.pop("_tokenpak_provider", None)
+        payload.pop("_tokenpak_source", None)
+        if provider is None:
+            model = payload.get("model", "")
+            delegate, _ = self._delegate_for_model(model)
+        else:
+            if provider not in ("openai", "anthropic"):
+                raise TokenPakConfigError("Unknown prepared provider.")
+            delegate = self._delegates[provider]
+        try:
+            return delegate.send(payload)
+        finally:
+            self.last_request_id = delegate.last_request_id
+            self.last_reroute = delegate.last_reroute
 
     def parse_response(self, response: dict[str, Any]) -> dict[str, Any]:
         """Delegate response parsing based on response shape."""
@@ -187,3 +214,12 @@ class LiteLLMAdapter(TokenPakAdapter):
         if "content" in response and "stop_reason" in response:
             return self._anthropic.extract_tokens(response)
         return self._openai.extract_tokens(response)
+
+
+__all__ = [
+    "AnthropicAdapter",
+    "LiteLLMAdapter",
+    "OpenAIAdapter",
+    "TokenPakAdapter",
+    "TokenPakConfigError",
+]

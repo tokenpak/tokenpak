@@ -535,6 +535,39 @@ def test_proxy_reroute_endpoint_and_enforce_advise_modes(
         }
         big_bytes = json.dumps(big_req).encode("utf-8")
 
+        for name, value in (
+            ("include_handoff", "false"),
+            ("horizon_turns", 1.5),
+            ("history_tokens", True),
+            ("cache_state", "invalid"),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
+            conn.request(
+                "POST", "/v1/messages/reroute", body=json.dumps({"messages": [], name: value})
+            )
+            resp = conn.getresponse()
+            error = json.loads(resp.read())["error"]
+            assert resp.status == 400 and name in error["message"]
+            conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
+        conn.request(
+            "POST",
+            "/v1/messages/reroute",
+            body=json.dumps(
+                {
+                    "model": "demo",
+                    "input": "[TIP: reroute=skip] Continue",
+                    "include_handoff": False,
+                }
+            ),
+        )
+        resp = conn.getresponse()
+        assert resp.status == 200 and json.loads(resp.read())["bypassed"]
+        assert resp.getheader("X-TokenPak-Reroute-Bypassed") == "true"
+        assert not received_bodies
+        conn.close()
+
         # 2. Proxy in ADVISE mode -> forwards upstream and stamps X-TokenPak-Reroute headers
         monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
         conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
@@ -592,3 +625,37 @@ def test_proxy_reroute_endpoint_and_enforce_advise_modes(
     finally:
         server.stop()
         upstream.shutdown()
+
+
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        ("bypass=off", False),
+        ("bypass=false", False),
+        ("bypass=on bypass=off", False),
+        ("bypass = off", False),
+        ("reroute = on", False),
+        ("bypass=yes", True),
+        ('reason="try bypass during a refactor"', False),
+        ('reason="reroute=skip"', False),
+        ('reason="allow=once"', False),
+        ("allow=15m", True),
+        ("reroute=skip reroute=on", False),
+        ("reroute=off", True),
+        ("bypass=off reroute=skip", True),
+        ("bypass=unknown", False),
+    ],
+)
+def test_reroute_obeys_the_parsed_directive(fields, expected):
+    text = f"[TIP: {fields}] code"
+    body = {"messages": [{"role": "user", "content": text}]}
+    assert has_reroute_skip_directive(body) is expected
+
+
+def test_reroute_only_reads_latest_users_first_text():
+    skip = "[TIP: reroute=skip] build"
+    blocks = [{"type": "text", "text": ""}, {"type": "text", "text": skip}]
+    body = {"messages": [{"role": "user", "content": skip}, {"role": "user", "content": blocks}]}
+    assert not has_reroute_skip_directive(body)
+    blocks[0] = {"type": "image", "source": {"text": "data"}}
+    assert has_reroute_skip_directive(body)

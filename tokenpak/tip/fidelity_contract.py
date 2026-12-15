@@ -13,13 +13,8 @@ that constrains what the optimization pipeline may do to request bytes.
 from __future__ import annotations
 
 from enum import Enum
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    # Forward-ref type only — actual import is delayed inside
-    # default_policy_for_route() to avoid the circular dependency with
-    # route_contract noted there.
-    from tokenpak.tip.route_contract import OptimizationRouteClass
+from .route_contract import OptimizationRouteClass
 
 
 class FidelityPolicy(str, Enum):
@@ -80,45 +75,43 @@ class FidelityPolicy(str, Enum):
 
     @property
     def allows_compression(self) -> bool:
-        return self in {
-            FidelityPolicy.SEMANTIC_SAFE,
-            FidelityPolicy.AGGRESSIVE_OK,
-            FidelityPolicy.CACHE_RESPONSE_SAFE,
-        }
+        return self in _COMPRESSIBLE
 
     @property
     def requires_protected_span_check(self) -> bool:
         return self != FidelityPolicy.NO_OPTIMIZE
 
 
-# Default policy mapping per OptimizationRouteClass.
-# Proxy stages resolve the active policy from this map unless
-# an adapter or caller supplies an explicit override.
-#
-# Import note: delayed import to avoid circular dependency with route_contract.
-def default_policy_for_route(route_class: "OptimizationRouteClass") -> FidelityPolicy:
-    """Return the default ``FidelityPolicy`` for a given route class."""
-    from tokenpak.tip.route_contract import OptimizationRouteClass  # local import
+_COMPRESSIBLE = frozenset(
+    (
+        FidelityPolicy.SEMANTIC_SAFE,
+        FidelityPolicy.AGGRESSIVE_OK,
+        FidelityPolicy.CACHE_RESPONSE_SAFE,
+    )
+)
+_DEFAULTS: dict[OptimizationRouteClass, FidelityPolicy] = {
+    OptimizationRouteClass.GENERAL_CHAT: FidelityPolicy.SEMANTIC_SAFE,
+    OptimizationRouteClass.STATUS_CHECK: FidelityPolicy.CACHE_RESPONSE_SAFE,
+    OptimizationRouteClass.CONFIGURATION_INSPECTION: FidelityPolicy.CACHE_RESPONSE_SAFE,
+    OptimizationRouteClass.CODE_GENERATION: FidelityPolicy.LOSSLESS_REQUIRED,
+    OptimizationRouteClass.CODE_EDIT: FidelityPolicy.LOSSLESS_REQUIRED,
+    OptimizationRouteClass.CODE_REVIEW: FidelityPolicy.LOSSLESS_REQUIRED,
+    OptimizationRouteClass.DEBUGGING: FidelityPolicy.LOSSLESS_REQUIRED,
+    OptimizationRouteClass.TEST_FAILURE: FidelityPolicy.LOSSLESS_REQUIRED,
+    OptimizationRouteClass.LOG_ANALYSIS: FidelityPolicy.LOSSLESS_REQUIRED,
+    OptimizationRouteClass.GIT_DIFF_REVIEW: FidelityPolicy.LOSSLESS_REQUIRED,
+    OptimizationRouteClass.SHELL_COMMAND_ANALYSIS: FidelityPolicy.LOSSLESS_REQUIRED,
+    OptimizationRouteClass.DOCUMENTATION_GENERATION: FidelityPolicy.SEMANTIC_SAFE,
+    OptimizationRouteClass.SUMMARIZATION: FidelityPolicy.AGGRESSIVE_OK,
+    OptimizationRouteClass.RESEARCH: FidelityPolicy.SEMANTIC_SAFE,
+    OptimizationRouteClass.PLANNING: FidelityPolicy.SEMANTIC_SAFE,
+    OptimizationRouteClass.UNKNOWN: FidelityPolicy.LOSSLESS_REQUIRED,
+}
 
-    _MAP: dict["OptimizationRouteClass", FidelityPolicy] = {
-        OptimizationRouteClass.GENERAL_CHAT: FidelityPolicy.SEMANTIC_SAFE,
-        OptimizationRouteClass.STATUS_CHECK: FidelityPolicy.CACHE_RESPONSE_SAFE,
-        OptimizationRouteClass.CONFIGURATION_INSPECTION: FidelityPolicy.CACHE_RESPONSE_SAFE,
-        OptimizationRouteClass.CODE_GENERATION: FidelityPolicy.LOSSLESS_REQUIRED,
-        OptimizationRouteClass.CODE_EDIT: FidelityPolicy.LOSSLESS_REQUIRED,
-        OptimizationRouteClass.CODE_REVIEW: FidelityPolicy.LOSSLESS_REQUIRED,
-        OptimizationRouteClass.DEBUGGING: FidelityPolicy.LOSSLESS_REQUIRED,
-        OptimizationRouteClass.TEST_FAILURE: FidelityPolicy.LOSSLESS_REQUIRED,
-        OptimizationRouteClass.LOG_ANALYSIS: FidelityPolicy.LOSSLESS_REQUIRED,
-        OptimizationRouteClass.GIT_DIFF_REVIEW: FidelityPolicy.LOSSLESS_REQUIRED,
-        OptimizationRouteClass.SHELL_COMMAND_ANALYSIS: FidelityPolicy.LOSSLESS_REQUIRED,
-        OptimizationRouteClass.DOCUMENTATION_GENERATION: FidelityPolicy.SEMANTIC_SAFE,
-        OptimizationRouteClass.SUMMARIZATION: FidelityPolicy.AGGRESSIVE_OK,
-        OptimizationRouteClass.RESEARCH: FidelityPolicy.SEMANTIC_SAFE,
-        OptimizationRouteClass.PLANNING: FidelityPolicy.SEMANTIC_SAFE,
-        OptimizationRouteClass.UNKNOWN: FidelityPolicy.LOSSLESS_REQUIRED,
-    }
-    return _MAP.get(route_class, FidelityPolicy.LOSSLESS_REQUIRED)
+
+def default_policy_for_route(route_class: "OptimizationRouteClass") -> FidelityPolicy:
+    """Return the default fidelity policy, preserving exact text for unknown routes."""
+    return _DEFAULTS.get(route_class, FidelityPolicy.LOSSLESS_REQUIRED)
 
 
 __all__ = ["FidelityPolicy", "default_policy_for_route"]

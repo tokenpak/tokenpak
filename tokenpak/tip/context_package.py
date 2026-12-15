@@ -21,6 +21,8 @@ from dataclasses import asdict, dataclass
 from enum import Enum, IntEnum
 from typing import Any, Mapping, Optional
 
+from ._fields import count, flag, string_list
+
 # ---------------------------------------------------------------------------
 # Delivery levels and coverage states
 # ---------------------------------------------------------------------------
@@ -57,6 +59,9 @@ _CONTEXT_LEVEL_LABELS: Mapping[ContextLevel, str] = {
 }
 
 
+_LEVEL_BY_LABEL = {label: level for level, label in _CONTEXT_LEVEL_LABELS.items()}
+
+
 def context_level_label(level: ContextLevel) -> str:
     """Wire-form (``snake_case`` string) for a ``ContextLevel``.
 
@@ -69,12 +74,11 @@ def context_level_label(level: ContextLevel) -> str:
 
 def parse_context_level(value: int | str) -> ContextLevel:
     """Parse a level from either the integer or string wire form."""
-    if isinstance(value, int):
+    if isinstance(value, int) and not isinstance(value, bool):
         return ContextLevel(value)
-    inverse = {label: level for level, label in _CONTEXT_LEVEL_LABELS.items()}
-    if value not in inverse:
+    if not isinstance(value, str) or value not in _LEVEL_BY_LABEL:
         raise ValueError(f"unknown context level label: {value!r}")
-    return inverse[value]
+    return _LEVEL_BY_LABEL[value]
 
 
 class CoverageState(str, Enum):
@@ -224,10 +228,10 @@ class OrderingHints:
                 f"{[v.value for v in AnchorBlockPosition]!r}"
             ) from exc
         return cls(
-            stable_first=bool(data.get("stable_first", True)),
-            task_delta_after_stable_context=bool(data.get("task_delta_after_stable_context", True)),
-            output_requirements_near_end=bool(data.get("output_requirements_near_end", True)),
-            cache_sensitive_blocks=tuple(data.get("cache_sensitive_blocks", ())),
+            stable_first=flag(data, "stable_first", True),
+            task_delta_after_stable_context=flag(data, "task_delta_after_stable_context", True),
+            output_requirements_near_end=flag(data, "output_requirements_near_end", True),
+            cache_sensitive_blocks=string_list(data, "cache_sensitive_blocks"),
             anchor_block_position=pos,
         )
 
@@ -323,23 +327,23 @@ class ContextPackage:
             ),
             recall_query=data["recall_query"],
             context_level=parse_context_level(data["context_level"]),
-            included_pak_ids=tuple(data.get("included_pak_ids", ())),
-            hydrated_anchor_ids=tuple(data.get("hydrated_anchor_ids", ())),
+            included_pak_ids=string_list(data, "included_pak_ids"),
+            hydrated_anchor_ids=string_list(data, "hydrated_anchor_ids"),
             coverage=CoverageReport(
                 state=CoverageState(coverage_d["state"]),
-                required_paks=coverage_d.get("required_paks", 0),
-                included_paks=coverage_d.get("included_paks", 0),
-                hydrated_anchors=coverage_d.get("hydrated_anchors", 0),
-                missing_context=tuple(coverage_d.get("missing_context", ())),
+                required_paks=count(coverage_d.get("required_paks", 0), "required_paks"),
+                included_paks=count(coverage_d.get("included_paks", 0), "included_paks"),
+                hydrated_anchors=count(coverage_d.get("hydrated_anchors", 0), "hydrated_anchors"),
+                missing_context=string_list(coverage_d, "missing_context"),
                 confidence=CoverageConfidence(coverage_d.get("confidence", "medium")),
             ),
             policy=PolicyDecision(
-                cross_project_blocked=policy_d.get("cross_project_blocked", False),
-                sensitive_blocked=policy_d.get("sensitive_blocked", False),
-                hydration_budget_exceeded=policy_d.get("hydration_budget_exceeded", False),
-                blocked_pak_ids=tuple(policy_d.get("blocked_pak_ids", ())),
-                blocked_anchor_ids=tuple(policy_d.get("blocked_anchor_ids", ())),
-                reasons=tuple(policy_d.get("reasons", ())),
+                cross_project_blocked=flag(policy_d, "cross_project_blocked", False),
+                sensitive_blocked=flag(policy_d, "sensitive_blocked", False),
+                hydration_budget_exceeded=flag(policy_d, "hydration_budget_exceeded", False),
+                blocked_pak_ids=string_list(policy_d, "blocked_pak_ids"),
+                blocked_anchor_ids=string_list(policy_d, "blocked_anchor_ids"),
+                reasons=string_list(policy_d, "reasons"),
             ),
             generated_at=data["generated_at"],
             memory_horizon=data.get("memory_horizon", "recent"),

@@ -1,26 +1,23 @@
----
-title: "llamaindex-tokenpak"
-description: "llamaindex-tokenpak"
-status: active
-maintainer: tokenpak
-created: 2026-03-11
-tags: [project]
----
-# llamaindex-tokenpak
+# LlamaIndex in the Python SDK
 
-TokenPak integration for LlamaIndex.
+This module ships with the core package. Install it with `python -m pip install -e .` at the repository root.
 
-## Installation
-```
-pip install llamaindex-tokenpak
-```
-
-## Quick Start
 ```python
-from llamaindex_tokenpak import TokenPakIndex
+from tokenpak.sdk.llamaindex import TokenPakSynthesizer
 
-tp_index = TokenPakIndex(index=your_index, default_budget=4000)
-engine = tp_index.as_query_engine()
+nodes = [
+    {"id": "test", "text": "assert cart([]) == 0", "score": 0.97,
+     "metadata": {"file_name": "test_cart.py"}},
+    {"id": "log", "text": "building " * 200, "score": 0.2},
+]
+synth = TokenPakSynthesizer(budget=96, system_prompt_reserve=16)
+result = synth.synthesize("Which test failed?", nodes)
+assert "assert cart([]) == 0" in result["response"]
+stats = result["compression_stats"]
+assert stats["prompt_tokens"] <= 80
+print(result["response"], stats)
 ```
 
-See: https://github.com/tokenpak/tokenpak-spec
+The synthesizer works with plain mappings. With a native engine, check `TokenPakQueryEngine.compression_stats` to distinguish pre-synthesis selection from passthrough. The standalone package installs LlamaIndex Core.
+
+See the [llamaindex-tokenpak package guide](../../../packages/llamaindex-tokenpak/README.md) for third-party dependencies, API details and budget limits.

@@ -48,7 +48,12 @@ class CompressionPolicy:
         """Return a copy of this policy with compression bypassed for *reason*."""
         from dataclasses import replace
 
-        return replace(self, bypass_reason=reason)
+        return replace(
+            self,
+            bypass_reason=reason,
+            recipe_ids=list(self.recipe_ids),
+            protected_span_types=list(self.protected_span_types),
+        )
 
 
 class ProtectedSpanType:

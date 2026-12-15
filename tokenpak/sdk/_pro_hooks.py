@@ -8,7 +8,10 @@ extension system. Without tokenpak-pro installed all getters return None / empty
 from __future__ import annotations
 
 import importlib.metadata
+import logging
 from typing import Any, Dict, Optional
+
+logger = logging.getLogger(__name__)
 
 # ── Internal registries ────────────────────────────────────────────────────
 
@@ -64,7 +67,7 @@ def get_router(name: str) -> Optional[Any]:
 
 
 def get_cli_commands() -> Dict[str, Any]:
-    return dict(_cli_commands)
+    return {name: command.copy() for name, command in _cli_commands.items()}
 
 
 def get_dashboard_pages() -> Dict[str, Any]:
@@ -95,10 +98,10 @@ def _load_plugins() -> None:
                 plugin = ep.load()
                 if callable(getattr(plugin, "register", None)):
                     plugin.register()
-            except Exception:
-                pass  # broken plugins must not crash core
-    except Exception:
-        pass
+            except Exception as exc:
+                logger.debug("TokenPak plugin registration failed (%s)", type(exc).__name__)
+    except Exception as exc:
+        logger.debug("TokenPak plugin discovery failed (%s)", type(exc).__name__)
 
 
 # Auto-load on import

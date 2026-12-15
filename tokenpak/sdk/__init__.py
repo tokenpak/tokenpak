@@ -1,7 +1,7 @@
 """
 tokenpak.sdk — Unified SDK/framework adapter layer.
 
-All adapters share the ``TokenPakAdapter`` base contract:
+Provider adapters share the ``TokenPakAdapter`` base contract:
 
     prepare_request(request)  → normalised proxy dict
     send(prepared_request)    → raw proxy response dict
@@ -10,17 +10,19 @@ All adapters share the ``TokenPakAdapter`` base contract:
 
 Quick start
 -----------
->>> from tokenpak.sdk import TokenPakClient, wrap_anthropic, tip_directive
->>> tp = TokenPakClient("http://127.0.0.1:8766")
->>> forecast = tp.forecast(model="claude-sonnet-4-6", messages=[{"role": "user", "content": "Hi"}])
->>> reroute = tp.reroute(model="claude-sonnet-4-6", messages=[{"role": "user", "content": "Hi"}])
+>>> from tokenpak import ContextPack, PackBlock
+>>> from tokenpak.sdk import OpenAIAdapter
+>>> pack = ContextPack(budget=128)
+>>> _ = pack.add(PackBlock("test", "code", "assert cart([]) == 0", priority="critical"))
+>>> result = pack.compile(strict=True)
+>>> adapter = OpenAIAdapter("http://127.0.0.1:8766", api_key="example")
+>>> request = adapter.prepare_request({"model": "example", "messages": result.to_messages()})
+>>> request["messages"][0]["content"]
+'assert cart([]) == 0'
 
-Adapter usage
--------------
->>> from tokenpak.sdk import AnthropicAdapter, OpenAIAdapter
->>> adapter = OpenAIAdapter(base_url="http://127.0.0.1:8766", api_key="sk-...")
->>> response = adapter.call({"model": "gpt-4o", "messages": [...]})
->>> usage = adapter.extract_tokens(response)
+Run ``python -m tokenpak.sdk --help`` for local files and piped output.
+The example only prepares JSON. Call ``send`` or ``call`` with a configured
+adapter when ready to contact a provider.
 
 See also
 --------
