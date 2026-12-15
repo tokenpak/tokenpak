@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -362,6 +363,46 @@ class RecipeSDK:
 
         return warnings
 
+    # ── Apply (local excerpts with receipts) ──────────────────────────────────
+
+    def apply_builtin(
+        self, name: str, *, input_text: str, filename_hint: str = "", require_match: bool = True
+    ) -> dict[str, Any]:
+        """Apply one packaged recipe by name, without local overrides.
+
+        A known rule loads without discovering the entire catalog. Only
+        disable the match check for content you have explicitly classified;
+        the receipt still reports the actual pattern match. Use ``apply``
+        with a catalog record or YAML path for custom behaviour.
+
+        Raises:
+            RecipeValidationError: for an unknown name, a path instead of a
+                name, a non-boolean ``require_match`` or input that is not
+                valid UTF-8 text.
+        """
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+            raise RecipeValidationError("Expected a built-in recipe name, not a file path.")
+        if not isinstance(require_match, bool):
+            raise RecipeValidationError("require_match must be a boolean.")
+        item, warnings = _builtin_recipe(name)
+        return _apply_result(item, input_text, filename_hint, list(warnings), require_match)
+
+    def apply(
+        self,
+        recipe: str | Path | Any,
+        *,
+        input_text: str,
+        filename_hint: str = "",
+    ) -> dict[str, Any]:
+        """Return the transformed text and a receipt. Unmatched input is left intact.
+
+        ``recipe`` is a YAML path or a ``CompressionRecipe`` such as one from
+        ``get_oss_engine().get_recipe()``. Treat ``output`` as a model-facing
+        excerpt and always edit the original file.
+        """
+        item, warnings = _load_recipe(recipe)
+        return _apply_result(item, input_text, filename_hint, warnings, True)
+
     # ── Test ─────────────────────────────────────────────────────────────────
 
     def test(
@@ -603,6 +644,116 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
                 applied.append(op_type)
 
     return result, applied
+
+
+# ── Apply helpers (used only by RecipeSDK.apply and apply_builtin) ───────────
+
+
+def _load_recipe(source: Any) -> tuple[Any, list[str]]:
+    """Load and fully validate a recipe for the local operation engine."""
+    from ._recipe_ops import OPERATIONS, validate
+    from .recipes import CompressionRecipe
+
+    if isinstance(source, CompressionRecipe):
+        pattern, action = source.pattern, source.action
+        recipe = source
+        if not all(isinstance(v, str) for v in (recipe.name, recipe.category, recipe.description)):
+            raise RecipeValidationError("A recipe needs a string name, category and description")
+    elif isinstance(source, (str, Path)):
+        try:
+            data = yaml.safe_load(Path(source).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError, ValueError) as exc:
+            raise RecipeValidationError(f"Cannot read recipe: {exc}") from exc
+        if not isinstance(data, dict):
+            raise RecipeValidationError("Recipe must be a YAML mapping at the top level.")
+        missing = [k for k in RECIPE_SCHEMA["required_top_level"] if k not in data]
+        if missing:
+            raise RecipeValidationError("Missing required field: " + ", ".join(missing))
+        if not all(isinstance(data[k], str) for k in ("name", "category", "description")):
+            raise RecipeValidationError("A recipe needs a string name, category and description")
+        pattern, action = data["pattern"], data["action"]
+        recipe = None
+    else:
+        raise RecipeValidationError("recipe must be a YAML path or a CompressionRecipe")
+    try:
+        validate(pattern, action)
+        if recipe is None:
+            recipe = CompressionRecipe.from_dict(data, source=str(source))
+    except (ValueError, TypeError) as exc:
+        raise RecipeValidationError(str(exc)) from exc
+    warnings = []
+    # Packaged cp-* recipes use the common_patterns category.
+    if recipe.category not in (*RECIPE_SCHEMA["known_categories"], "common_patterns"):
+        warnings.append(f"Unknown category '{recipe.category}'. Check discoverability.")
+    if not recipe.description:
+        warnings.append("Add a description to make the recipe easier to discover.")
+    operations = recipe.action.get("operations", [])
+    if not operations:
+        warnings.append("action.operations is empty. The recipe has no effect.")
+    for i, op in enumerate(operations):
+        if op["type"] not in OPERATIONS:
+            warnings.append(
+                f"Custom operation {op['type']!r} at index {i} has no local implementation."
+            )
+    return recipe, warnings
+
+
+@lru_cache(maxsize=64)
+def _builtin_recipe(name: str) -> tuple[Any, tuple[str, ...]]:
+    """Cache validated packaged records. Never hand out the cached warning list."""
+    from .recipes import _OSS_RECIPES_DIR
+
+    path = Path(_OSS_RECIPES_DIR) / f"{name}.yaml"
+    if not path.is_file():
+        raise RecipeValidationError(f"Unknown built-in recipe {name!r}.")
+    item, warnings = _load_recipe(path)
+    if item.name != name:
+        raise RecipeValidationError(f"Packaged recipe name mismatch for {name!r}.")
+    return item, tuple(warnings)
+
+
+def _apply_result(
+    recipe: Any, text: Any, filename: Any, warnings: list[str], require_match: bool
+) -> dict[str, Any]:
+    from copy import deepcopy
+
+    from tokenpak.core._limits import check_text
+    from tokenpak.core.tokens import tokenizer_name
+
+    from ._recipe_ops import execute
+    from ._token_budget import count
+
+    try:
+        check_text(text, "input_text")
+        check_text(filename, "filename_hint")
+    except ValueError as exc:
+        raise RecipeValidationError(str(exc)) from exc
+    matched = recipe.matches(filename=filename.replace("\\", "/"), content_sample=text)
+    if not matched and not require_match:
+        warnings.append("Applied the selected rule despite a pattern mismatch by explicit request.")
+    operations = (
+        deepcopy(recipe.action.get("operations", [])) if matched or not require_match else []
+    )
+    output, applied, changed, skipped = execute(text, operations)
+    before = count(text)
+    after = count(output) if output != text else before
+    return {
+        "valid": True,
+        "warnings": warnings,
+        "pattern_match": matched,
+        "filename_hint": filename or "(none)",
+        "ops_applied": applied,
+        "ops_changed": changed,
+        "ops_skipped": skipped,
+        "input_chars": len(text),
+        "output_chars": len(output),
+        "input_tokens": before,
+        "output_tokens": after,
+        "tokenizer": tokenizer_name() or "chars/4",
+        "compression_ratio": round((len(text) - len(output)) / max(len(text), 1), 4),
+        "compression_hint": recipe.action.get("compression_hint"),
+        "output": output,
+    }
 
 
 # ── Sample generator ──────────────────────────────────────────────────────────

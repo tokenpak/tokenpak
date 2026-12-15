@@ -174,13 +174,16 @@ class CompiledResult:
             msgs.append({"role": "user", "content": self.text})
         return msgs
 
-    def to_anthropic(self) -> Tuple[str, List[Dict[str, Any]]]:
+    def to_anthropic(self, user: Optional[str] = None) -> Tuple[str, List[Dict[str, Any]]]:
         """Return ``(system_prompt, messages)`` in Anthropic SDK format.
+
+        Without ``user`` the message list is empty, for callers that add
+        their own turns. Pass the current user turn for a sendable request.
 
         Example::
 
             from anthropic import Anthropic
-            system, messages = compiled.to_anthropic()
+            system, messages = compiled.to_anthropic("Explain the change.")
             Anthropic().messages.create(
                 model="claude-3-5-sonnet-latest",
                 max_tokens=1024,
@@ -188,7 +191,12 @@ class CompiledResult:
                 messages=messages,
             )
         """
-        return (self.text, [])
+        if user is None:
+            return (self.text, [])
+        from tokenpak.core._limits import check_text
+
+        check_text(user, "user")
+        return (self.text, [{"role": "user", "content": user}])
 
     def to_json(self) -> Dict[str, Any]:
         """Return the full compiled result as a JSON-serializable dict.
@@ -215,6 +223,8 @@ def pack_prompt(
     docs: Optional[str] = None,
     history: Optional[str] = None,
     budget: int = 8000,
+    *,
+    strict: bool = False,
 ) -> str:
     """Level 2 convenience helper — pack a prompt in one call.
 
@@ -226,6 +236,9 @@ def pack_prompt(
         docs:    Knowledge/document text (high priority).
         history: Conversation history (low priority — first to be trimmed).
         budget:  Total token budget (default 8000).
+        strict:  Opt in to ``ContextPack.compile(strict=True)``: the whole
+                 rendered prompt fits ``budget`` and ``ValueError`` is raised
+                 if the system text would be cut.
 
     Returns:
         Compiled plain-text prompt ready for any LLM.
@@ -235,6 +248,13 @@ def pack_prompt(
         from tokenpak import pack_prompt
         prompt = pack_prompt(system="You are helpful.", docs=my_docs, budget=4096)
     """
+    if strict is not False:
+        _check_strict(strict)
+        from tokenpak.core._limits import check_text
+
+        for name, value in (("system", system), ("docs", docs), ("history", history)):
+            if value is not None:
+                check_text(value, name)
     pack = ContextPack(budget=budget)
     if system:
         pack.add(PackBlock(id="system", type="instructions", content=system, priority="critical"))
@@ -242,7 +262,12 @@ def pack_prompt(
         pack.add(PackBlock(id="docs", type="knowledge", content=docs, priority="high"))
     if history:
         pack.add(PackBlock(id="history", type="conversation", content=history, priority="low"))
-    return pack.compile().to_prompt()
+    return pack.compile(strict=strict).to_prompt()
+
+
+def _check_strict(strict: object) -> None:
+    if not isinstance(strict, bool):
+        raise ValueError("strict must be a boolean.")
 
 
 # ── ContextPack — main class ──────────────────────────────────────────────
@@ -280,12 +305,22 @@ class ContextPack:
 
     # ── Compile ───────────────────────────────────────────────────────────
 
-    def compile(self) -> CompiledResult:
+    def compile(self, *, strict: bool = False) -> CompiledResult:
         """Compile all blocks into a budgeted output with a full report.
+
+        ``strict=True`` opts in to a whole rendered prompt limit: the text,
+        separators included, fits ``budget``, critical blocks are never cut
+        or dropped by the total limit, and ``ValueError`` is raised when they
+        cannot fit. The default keeps the per-block accounting below.
 
         Returns:
             CompiledResult with .text and .report attributes.
         """
+        if strict is not False:
+            _check_strict(strict)
+            from ._bounded_pack import compile_strict
+
+            return compile_strict(self)
         t_start = time.perf_counter()
 
         # Measure raw token counts

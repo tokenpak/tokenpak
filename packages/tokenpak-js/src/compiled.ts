@@ -6,6 +6,18 @@
  */
 
 import { Block } from './block';
+import { estimateTokens } from './utils';
+
+/** Content budget receipt from TokenPak.compile(). Wire payloads omit it. */
+export interface BudgetReport {
+  inputLimit?: number;
+  originalTokens: number;
+  retainedTokens: number;
+  tokensRemoved: number;
+  blocksDropped: number;
+  overBudgetBy: number;
+  violations: string[];
+}
 
 /** Raw wire format object */
 export interface WireObject {
@@ -35,7 +47,7 @@ export interface WireObject {
 export class CompiledPack {
   private readonly _wire: WireObject;
 
-  constructor(wire: WireObject) {
+  constructor(wire: WireObject, readonly report?: BudgetReport) {
     this._wire = wire;
   }
 
@@ -102,6 +114,11 @@ export class CompiledPack {
     }
 
     return parts.join('\n').trimEnd();
+  }
+
+  /** Estimate of toPrompt(), including task, source, headings and separators. */
+  get promptTokens(): number {
+    return estimateTokens(this.toPrompt());
   }
 
   /** Total token count across all blocks */
