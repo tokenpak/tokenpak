@@ -473,7 +473,8 @@ Auto-detects installed clients (preferring Antigravity `agy` over
 Gemini CLI `gemini` when both are installed), registers the companion
 MCP server, installs lifecycle hooks, updates GEMINI.md, installs
 companion skills, routes Gemini CLI traffic through the local proxy
-when healthy, and forwards all other arguments verbatim.
+when healthy, and forwards all other arguments verbatim. Arguments
+after `--` always go to the client, never to TokenPak.
 
 Examples:
   tokenpak gemini                              # auto-detect (agy -> gemini)
@@ -483,13 +484,14 @@ Examples:
   tokenpak gemini doctor                       # verify installation
   tokenpak gemini uninstall                    # remove TokenPak config
   tokenpak gemini --budget 5.00 -p "Review PR"
+  tokenpak gemini -- doctor                    # pass `doctor` to the client
 
 **Flags:**
 
 - `--client` — Target client: auto (default: antigravity then gemini), antigravity|agy, gemini|gemini-cli, or all (for --install-only/doctor/uninstall)
 - `--budget` — Daily spend cap in USD; sets TOKENPAK_COMPANION_BUDGET env var
 - `--install-only` — Provision MCP, hooks, GEMINI.md, and skills without launching a client
-- `ARGS` — Arguments forwarded verbatim to `agy` or `gemini` (or `doctor` / `uninstall`)
+- `ARGS` — Arguments forwarded verbatim to `agy` or `gemini` (or `doctor` / `uninstall` as the first argument before `--`)
 
 ---
 

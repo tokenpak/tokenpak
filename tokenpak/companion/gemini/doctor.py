@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Callable
 
 from .. import _proxy_endpoint as _endpoint
+from ._redact import redact_url
 from .clients import (
     AUTO_PRIORITY,
     CLIENT_ANTIGRAVITY,
@@ -25,10 +26,10 @@ from .clients import (
     resolve_paths,
     resolve_target_clients,
 )
-from .gemini_md import SECTION_MARKER
-from .hooks import check_antigravity_hooks, check_gemini_hooks
+from .gemini_md import gemini_md_state
+from .hooks import antigravity_hooks_state, gemini_hooks_state
 from .launcher import _local_proxy_is_healthy
-from .mcp_config import SERVER_NAME, is_mcp_registered
+from .mcp_config import mcp_registration_state
 from .skills import bundled_skill_names, list_client_skills, skills_dir_for_client
 
 __all__ = ["main", "run"]
@@ -67,27 +68,36 @@ def check_client_binary(
         return True, f"{binary} (present)"
 
 
+def _from_state(state: str, detail: str) -> tuple[bool | str, str]:
+    """Map an ownership state to a check result.
+
+    TokenPak's own value passes; a same-name value TokenPak did not write is
+    the user's, kept as is, and only warns; anything else fails.
+    """
+    if state == "owned":
+        return True, detail
+    if state in ("user-owned", "user-edited"):
+        return _WARN, detail
+    return False, detail
+
+
 def check_client_mcp(
     client: str,
     *,
     environ: Mapping[str, str] | None = None,
-) -> tuple[bool, str]:
-    paths = resolve_paths(environ)
-    target = paths.antigravity_mcp_config if client == CLIENT_ANTIGRAVITY else paths.gemini_settings
-    if is_mcp_registered(client, environ=environ):
-        return True, f"{SERVER_NAME} registered in {target}"
-    return False, f"{SERVER_NAME} not registered in {target}"
+) -> tuple[bool | str, str]:
+    return _from_state(*mcp_registration_state(client, environ=environ))
 
 
 def check_client_hooks(
     client: str,
     *,
     environ: Mapping[str, str] | None = None,
-) -> tuple[bool, str]:
+) -> tuple[bool | str, str]:
     if client == CLIENT_ANTIGRAVITY:
-        return check_antigravity_hooks(environ=environ)
+        return _from_state(*antigravity_hooks_state(environ=environ))
     if client == CLIENT_GEMINI:
-        return check_gemini_hooks(environ=environ)
+        return _from_state(*gemini_hooks_state(environ=environ))
     return False, f"unsupported client: {client!r}"
 
 
@@ -111,18 +121,25 @@ def check_gemini_md(
     *,
     path: Path | None = None,
     environ: Mapping[str, str] | None = None,
-) -> tuple[bool, str]:
+) -> tuple[bool | str, str]:
+    """Check ``GEMINI.md`` with the same ownership rule install and uninstall use."""
     target = path or resolve_paths(environ).gemini_md
     if not target.exists():
         return False, f"{target} missing"
-    content = target.read_text(encoding="utf-8")
-    if SECTION_MARKER not in content:
-        return False, f"TokenPak section missing from {target}"
-    return True, f"{target} ({len(content)} bytes)"
+    try:
+        content = target.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return False, f"{target} is not valid UTF-8"
+    state, detail = gemini_md_state(content)
+    if state == "owned":
+        return True, f"{target} ({detail})"
+    if state == "absent":
+        return False, f"TokenPak block missing from {target}"
+    return _from_state(state, f"{target}: {detail}")
 
 
 def check_proxy_health(*, environ: Mapping[str, str] | None = None) -> tuple[bool | str, str]:
-    url = _endpoint.proxy_base_url(environ)
+    url = redact_url(_endpoint.proxy_base_url(environ))
     if _local_proxy_is_healthy(environ):
         return True, f"healthy at {url}"
     return _WARN, f"offline at {url} (run `tokenpak start` for proxy routing & telemetry)"

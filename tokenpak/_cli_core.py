@@ -3120,6 +3120,8 @@ def _print_companion_wrapper_help(name: str) -> None:
         print(
             "  uninstall              Remove companion state Gemini/Antigravity provisioning created"
         )
+        print()
+        print("Arguments after `--` always go to the client, including `doctor` and `uninstall`.")
     print()
     if name == "gemini":
         from .companion.gemini.clients import find_antigravity_binary, find_gemini_cli_binary
@@ -3366,7 +3368,10 @@ def cmd_gemini(args: CommandArgs) -> None:
     """Launch Antigravity (`agy`) or Gemini CLI (`gemini`) with TokenPak companion active.
 
     Also routes the ``doctor`` and ``uninstall`` subcommands when they appear
-    as the first positional argument.
+    as the first argument before ``--``. ``args.args`` holds the arguments
+    before the separator and ``args.native_args`` everything after it; words
+    after ``--`` always go to the client verbatim and are never read as a
+    TokenPak subcommand or flag.
     """
     import os
 
@@ -3375,37 +3380,42 @@ def cmd_gemini(args: CommandArgs) -> None:
     if budget is not None:
         os.environ["TOKENPAK_COMPANION_BUDGET"] = str(budget)
 
-    forwarded = list(args.args)
-    if forwarded[:1] == ["--"]:
-        forwarded = forwarded[1:]
+    before = list(args.args)
+    native = list(getattr(args, "native_args", None) or [])
 
-    if forwarded and forwarded[0] == "doctor":
+    if before and before[0] == "doctor":
         from .companion.gemini.doctor import main as doctor_main
 
-        sys.exit(doctor_main(forwarded[1:], client=client))
-    if forwarded and forwarded[0] == "uninstall":
+        sys.exit(doctor_main(before[1:], client=client))
+    if before and before[0] == "uninstall":
         from .companion.gemini.uninstall import main as uninstall_main
 
-        sys.exit(uninstall_main(forwarded[1:], client=client))
+        sys.exit(uninstall_main(before[1:], client=client))
 
     install_only = bool(getattr(args, "install_only", False))
     from .companion.gemini.launcher import main as gemini_launch
 
-    sys.exit(gemini_launch(args=forwarded, client=client, install_only=install_only))
+    sys.exit(gemini_launch(args=[*before, *native], client=client, install_only=install_only))
 
 
 def _gemini_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
-    """Parse TokenPak-owned ``gemini`` flags while preserving client-native flags."""
+    """Parse TokenPak-owned ``gemini`` flags while preserving client-native flags.
+
+    TokenPak flags are read only before the first ``--``. Everything after it
+    is kept apart in ``native_args`` so that no later step can read a native
+    argument as a TokenPak subcommand or flag.
+    """
     budget: float | None = None
     client: str | None = None
     install_only = False
     passthrough: list[str] = []
+    native: list[str] = []
 
     index = 0
     while index < len(tail):
         token = tail[index]
         if token == "--":
-            passthrough.extend(tail[index + 1 :])
+            native = list(tail[index + 1 :])
             break
         if token == "--budget":
             if index + 1 >= len(tail):
@@ -3443,6 +3453,7 @@ def _gemini_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
         client=client,
         install_only=install_only,
         args=passthrough,
+        native_args=native,
         db=".tokenpak/registry.db",
     )
 
@@ -3696,7 +3707,8 @@ def _build_gemini_parser(sub: Subparsers) -> None:
             "Gemini CLI `gemini` when both are installed), registers the companion\n"
             "MCP server, installs lifecycle hooks, updates GEMINI.md, installs\n"
             "companion skills, routes Gemini CLI traffic through the local proxy\n"
-            "when healthy, and forwards all other arguments verbatim.\n\n"
+            "when healthy, and forwards all other arguments verbatim. Arguments\n"
+            "after `--` always go to the client, never to TokenPak.\n\n"
             "Examples:\n"
             "  tokenpak gemini                              # auto-detect (agy -> gemini)\n"
             "  tokenpak gemini --client antigravity         # launch Antigravity CLI\n"
@@ -3704,7 +3716,8 @@ def _build_gemini_parser(sub: Subparsers) -> None:
             "  tokenpak gemini --install-only               # provision without launching\n"
             "  tokenpak gemini doctor                       # verify installation\n"
             "  tokenpak gemini uninstall                    # remove TokenPak config\n"
-            '  tokenpak gemini --budget 5.00 -p "Review PR"'
+            '  tokenpak gemini --budget 5.00 -p "Review PR"\n'
+            "  tokenpak gemini -- doctor                    # pass `doctor` to the client"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -3732,7 +3745,10 @@ def _build_gemini_parser(sub: Subparsers) -> None:
     p.add_argument(
         "args",
         nargs=argparse.REMAINDER,
-        help="Arguments forwarded verbatim to `agy` or `gemini` (or `doctor` / `uninstall`)",
+        help=(
+            "Arguments forwarded verbatim to `agy` or `gemini` (or `doctor` / `uninstall` "
+            "as the first argument before `--`)"
+        ),
     )
     p.set_defaults(func=cmd_gemini)
 
@@ -7460,8 +7476,8 @@ def main() -> None:
             sys.exit(0)
         args = _codex_namespace_from_tail(codex_tail)
     elif raw_cmd == "gemini":
-        gemini_idx = sys.argv.index("gemini")
-        gemini_tail = sys.argv[gemini_idx + 1 :]
+        # raw_cmd is sys.argv[1]; slice by position, not by searching for the word.
+        gemini_tail = sys.argv[2:]
         if _wants_wrapper_help(gemini_tail):
             _print_companion_wrapper_help("gemini")
             sys.exit(0)

@@ -31,12 +31,35 @@ What `tokenpak gemini` configures per client:
 |---|---|---|
 | MCP server | `~/.gemini/config/mcp_config.json` (`tokenpak-companion`) | `~/.gemini/settings.json` (`mcpServers.tokenpak-companion`) |
 | Lifecycle hooks | `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) | `~/.gemini/settings.json` (`SessionStart`, `BeforeAgent`, `AfterAgent`) |
-| Global rules | `~/.gemini/GEMINI.md` (`# TokenPak Companion` section) | `~/.gemini/GEMINI.md` (`# TokenPak Companion` section) |
+| Global rules | `~/.gemini/GEMINI.md` (TokenPak block between `tokenpak-companion:begin`/`end` markers) | `~/.gemini/GEMINI.md` (same shared block) |
 | Bundled skills | `~/.gemini/config/skills/` | `~/.gemini/skills/` |
 | Proxy routing | `TOKENPAK_PROXY_URL` passed to MCP tools (`check_reroute`, `cache_audit`, etc.) | `GOOGLE_GEMINI_BASE_URL` routed to healthy local proxy (preserves inherited overrides) |
 
 Set `TOKENPAK_GEMINI_CLIENT=antigravity|gemini|auto` to pin a default client, or
 `TOKENPAK_ANTIGRAVITY_BINARY` / `TOKENPAK_GEMINI_BINARY` for non-PATH executables.
+
+TokenPak changes only what it can prove it wrote:
+
+- In `GEMINI.md` it owns only the block between its
+  `<!-- tokenpak-companion:begin sha256=... -->` and `<!-- tokenpak-companion:end -->`
+  marker lines, and only while the block's text still matches the digest in the
+  begin marker. Text around the block, line endings, examples in code fences,
+  and a block you edited are left as they are.
+- In `settings.json`, `mcp_config.json` and `hooks.json` it records the digest of
+  each value it writes in `.tokenpak-companion/<file>.owned.json` beside the file.
+  A same-name MCP server or hook that TokenPak did not write, or one you edited
+  after install, is never replaced or removed; `tokenpak gemini doctor` reports
+  it as a warning.
+- Each update holds a lock (`.tokenpak-companion/<file>.lock`) across read,
+  merge and write, so two TokenPak processes never undo each other's change.
+  Lock files stay after `tokenpak gemini uninstall`, because removing a lock
+  file that another process waits on would break the lock.
+
+Arguments after `--` always go to the client: `tokenpak gemini -- doctor` runs
+the client with `doctor`, and `tokenpak gemini -- --install-only` launches it
+with `--install-only`. Startup output and `tokenpak gemini doctor` show proxy
+and gateway URLs with user info, path, query and fragment redacted; the client
+still receives the configured value.
 
 The companion starts, prints a startup banner to stderr, then execs into the
 `claude` binary with MCP tools, a settings overlay, and a system prompt
