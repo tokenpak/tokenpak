@@ -698,33 +698,47 @@ def _session_rows(
     session_id: str | None = None,
     cutoff: float | None = None,
 ) -> sqlite3.Cursor:
-    """Project only the measurements used here and ignore unsuccessful calls."""
-    names = (
-        "session_id",
-        "model",
-        "timestamp",
-        "input_tokens",
-        "cache_read_tokens",
-        "cache_creation_tokens",
-    )
-    selected = ", ".join(name for name in names if name in columns)
-    order = "id" if "id" in columns else "rowid"
-    filters = ["status_code BETWEEN 200 AND 299"] if "status_code" in columns else []
+    """Read only forecast fields, with bound values and fixed SQL identifiers."""
+    sql = """
+        SELECT session_id, model, timestamp, input_tokens,
+               cache_read_tokens, cache_creation_tokens
+        FROM requests"""
+    if (
+        not {"model", "timestamp", "input_tokens", "cache_read_tokens", "cache_creation_tokens"}
+        <= columns
+    ):
+        # Some older monitors lack one or more measurements. An empty
+        # right side adds NULL only for missing names. Shared names come
+        # from requests. This avoids reading large request/response bodies
+        # even on older layouts, without changing the database.
+        sql += """
+            NATURAL LEFT JOIN (
+                SELECT NULL AS model, NULL AS timestamp, NULL AS input_tokens,
+                       NULL AS cache_read_tokens, NULL AS cache_creation_tokens
+                WHERE 0
+            )"""
+
     params: list[Any] = []
     if session_id is not None:
-        filters.append("session_id = ?")
+        sql += " WHERE session_id = ?"
         params.append(session_id)
-        ordering = f"ORDER BY {order} DESC LIMIT 1"
     else:
-        filters.append("session_id IS NOT NULL AND TRIM(session_id) != ''")
+        sql += " WHERE session_id IS NOT NULL AND TRIM(session_id) != ''"
         if cutoff is not None and "timestamp" in columns:
             # Cheap date prefilter. The exact pass below respects offsets.
-            filters.append("timestamp >= ?")
+            sql += " AND timestamp >= ?"
             params.append(datetime.fromtimestamp(cutoff - 86400, timezone.utc).date().isoformat())
-        ordering = f"ORDER BY {order} ASC"
-    return conn.execute(
-        f"SELECT {selected} FROM requests WHERE {' AND '.join(filters)} {ordering}", params
-    )
+    if "status_code" in columns:
+        sql += " AND status_code BETWEEN 200 AND 299"
+    if session_id is not None:
+        sql += (
+            " ORDER BY id DESC LIMIT 1"
+            if "id" in columns
+            else " ORDER BY requests.rowid DESC LIMIT 1"
+        )
+    else:
+        sql += " ORDER BY id ASC" if "id" in columns else " ORDER BY requests.rowid ASC"
+    return conn.execute(sql, params)
 
 
 def _read_session_cache_context(
