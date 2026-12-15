@@ -477,6 +477,18 @@
             cursor: pointer;
         }
         .copy-btn:hover { border-color: var(--tp-accent); color: var(--tp-accent); }
+        #reroute-radar-wrap .copy-btn:disabled {
+            cursor: not-allowed;
+            color: var(--text-secondary);
+            border-color: var(--border-subtle);
+        }
+        .reroute-copy-reason {
+            display: block;
+            margin: 0.25rem 0 0 auto;
+            max-width: 22ch;
+            font-size: 0.75rem;
+            white-space: normal;
+        }
 
         .filter-input {
             background: var(--bg-elevated);
@@ -1154,15 +1166,27 @@
                 `${candidates} candidate${candidates === 1 ? '' : 's'} of ${scanned} sessions scanned`;
 
             const sessions = Array.isArray(scan.sessions) ? scan.sessions.slice(0, 10) : [];
-            cachedRerouteCmds = sessions.map((s) => `tokenpak reroute check --session ${quotePosixArg(s.session_id)}`);
+            cachedRerouteCmds = [];
             const radarWrap = document.getElementById('reroute-radar-wrap');
             if (sessions.length === 0) {
                 radarWrap.innerHTML =
                     `<p class="empty-state">No reroute opportunities in this window. Test break-even math anytime with <code>tokenpak reroute simulate --history-tokens 80000 --cache expired</code>.</p>`;
             } else {
-                const rows = sessions.map((s, idx) => {
-                    const sid = String(s.session_id || '');
-                    const sidShort = sid.length > 14 ? sid.slice(0, 14) + '…' : sid;
+                const rows = sessions.map((session, idx) => {
+                    const s = session ?? {};
+                    const sid = typeof s.session_id === 'string' ? s.session_id : null;
+                    const sidShort = sid?.length > 14 ? sid.slice(0, 14) + '…' : sid;
+                    let copyReason = '';
+                    if (sid === null) {
+                        copyReason = 'Session ID must be text.';
+                    } else if (/[\p{Cc}\p{Cf}]/u.test(sid)) {
+                        copyReason = 'ID contains a control or format character.';
+                    }
+                    cachedRerouteCmds[idx] = copyReason ? null : `tokenpak reroute check --session ${quotePosixArg(sid)}`;
+                    const copyButton = copyReason
+                        ? `<button class="copy-btn" type="button" disabled aria-describedby="rr-copy-reason-${idx}">Copy CLI</button>
+                           <small class="reroute-copy-reason" id="rr-copy-reason-${idx}">${copyReason}</small>`
+                        : `<button class="copy-btn" type="button" onclick="window.__copyRrCmd(${idx}, this)">Copy CLI</button>`;
                     const cState = String(s.cache_state || 'unknown');
                     const cCls = cState === 'warm' ? 'ok' : (cState === 'expired' ? 'warn' : '');
                     const act = String(s.action || 'continue');
@@ -1173,7 +1197,7 @@
                         <td><span class="pill ${cCls}">${esc(cState)}</span></td>
                         <td><span class="pill ${aCls}">${esc(act)}</span></td>
                         <td class="num gold">${fmtUsd(s.savings_usd || 0)}</td>
-                        <td class="num"><button class="copy-btn" type="button" onclick="window.__copyRrCmd(${idx}, this)">Copy CLI</button></td>
+                        <td class="num">${copyButton}</td>
                     </tr>`;
                 }).join('');
                 radarWrap.innerHTML =
