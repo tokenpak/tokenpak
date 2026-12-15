@@ -39,6 +39,9 @@ export interface WireObject {
   [key: string]: unknown;
 }
 
+/** Receipts live outside the instance so its own properties stay `_wire` only. */
+const reports = new WeakMap<CompiledPack, BudgetReport>();
+
 /**
  * A compiled, ready-to-transmit TokenPak.
  *
@@ -47,8 +50,17 @@ export interface WireObject {
 export class CompiledPack {
   private readonly _wire: WireObject;
 
-  constructor(wire: WireObject, readonly report?: BudgetReport) {
+  constructor(wire: WireObject, report?: BudgetReport) {
     this._wire = wire;
+    if (report !== undefined) reports.set(this, report);
+  }
+
+  /**
+   * Content budget receipt from `TokenPak.compile()`. It is not part of the
+   * wire, so a pack read with `fromWire()` has none.
+   */
+  get report(): BudgetReport | undefined {
+    return reports.get(this);
   }
 
   /**

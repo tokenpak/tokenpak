@@ -119,13 +119,29 @@ test('unknown priorities stay protected, as in the content budget', () => {
   expect(() => pack.compile({maxPromptTokens: 5})).toThrow(/Protected context/);
 });
 
-test.each([0, -1, 1.5, NaN, Infinity, 2 ** 53, '10', null, true])(
-  'maxPromptTokens %p is refused', (value) => {
-    expect(() => context().compile({maxPromptTokens: value as never})).toThrow(/maxPromptTokens/);
+// compile() took no options before, so a value it does not accept is
+// skipped and the default behavior applies, as it did then.
+test.each([0, -1, 1.5, NaN, Infinity, -Infinity, 2 ** 53, '10', null, true, {}, [5]])(
+  'maxPromptTokens %p is ignored, as before', (value) => {
+    const pack = context().add({type: 'evidence', id: 'log', priority: 'low', content: 'x '.repeat(40)});
+    const result = pack.compile({maxPromptTokens: value as never});
+    expect(result.toPrompt()).toBe(pack.compile().toPrompt());
+    expect(result.report?.blocksDropped).toBe(0);
   });
 
-test.each([1, 'yes', null, {}])('strict %p is refused', (value) => {
-  expect(() => context().compile({strict: value as never})).toThrow(/strict must be a boolean/);
+test.each([1, 'yes', 'true', null, {}, false])('strict %p is ignored, as before', (value) => {
+  const pack = context(2);
+  const result = pack.compile({strict: value as never});
+  expect(result.toPrompt()).toBe(pack.compile().toPrompt());
+  expect(result.report?.violations).toEqual(['total']);
+});
+
+test('the receipt is not an own property, so a compiled pack compares as before', () => {
+  const compiled = context(8).compile({strict: true});
+  expect(compiled.report).toBeDefined();
+  expect(Object.keys(compiled)).toEqual(['_wire']);
+  expect(CompiledPack.fromWire(compiled.toWire())).toStrictEqual(compiled);
+  expect(JSON.parse(JSON.stringify(compiled))).toEqual(compiled.toJSON());
 });
 
 test('a receipt is not part of a deserialized pack', () => {

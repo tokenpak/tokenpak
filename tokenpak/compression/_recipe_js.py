@@ -16,7 +16,8 @@ def _languages() -> tuple[Any, Any]:
         from tree_sitter_typescript import language_tsx, language_typescript
     except ImportError as exc:
         raise ValueError(
-            "install tree-sitter and tree-sitter-typescript for structured JS and TS recipes"
+            'install "tree-sitter>=0.23,<0.27" and "tree-sitter-typescript>=0.23,<0.24" '
+            "for structured JS and TS recipes"
         ) from exc
     return Language(language_tsx()), Language(language_typescript())
 

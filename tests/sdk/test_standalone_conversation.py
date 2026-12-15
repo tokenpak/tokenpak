@@ -146,7 +146,9 @@ def test_collaborators_and_flags_are_checked():
 @pytest.mark.parametrize(
     "extra, field",
     [
-        ("block", "extra_blocks"),
+        ("block", "extra_blocks must be a list of HandoffBlock objects"),
+        (5, "extra_blocks must be a list of HandoffBlock objects"),
+        ({"type": "code"}, "extra_blocks must be a list of HandoffBlock objects"),
         ([{"type": "code"}], "extra_blocks\\[0\\]"),
         ([HandoffBlock("code", "x", 5)], "extra_blocks\\[0\\].content"),
         ([HandoffBlock(None, "x", "y")], "extra_blocks\\[0\\].type"),
@@ -200,8 +202,10 @@ def test_malformed_wires_raise_value_errors_and_change_nothing(wire):
 @pytest.mark.parametrize(
     "messages, field",
     [
-        ("text", "messages"),
-        ({"role": "user"}, "messages"),
+        ("text", "messages must be a list of message objects"),
+        ({"role": "user"}, "messages must be a list of message objects"),
+        (5, "messages must be a list of message objects"),
+        (None, "messages must be a list of message objects"),
         ([5], "messages\\[0\\]"),
         ([{"role": "user", "content": object()}], "messages\\[0\\]"),
         ([{"role": "user", "content": "\ud800"}], "messages\\[0\\]"),
@@ -250,7 +254,12 @@ def test_long_latest_turn_is_clipped_with_the_mark_inside_the_estimate():
         (lambda: _context.fit_document("x", 10, rate=0), "avg_tokens_per_char"),
         (lambda: _context.fit_document("x", 10, rate=math.nan), "avg_tokens_per_char"),
         (lambda: _context.fit_document("x", 10, marker=None), "marker"),
+        (lambda: _context.fit_document("x", 10, rate=True), "avg_tokens_per_char"),
+        (lambda: _context.fit_document("x", 10, rate="0.25"), "avg_tokens_per_char"),
+        (lambda: _context.fit_document("x", 10, rate=10**400), "avg_tokens_per_char"),
+        (lambda: _context.fit_document("x", 10, rate=-math.inf), "avg_tokens_per_char"),
         (lambda: _context.fit_document("x", 10, keep_code=1), "keep_headers and keep_code"),
+        (lambda: _context.fit_document("x", 10, keep_headers="yes"), "keep_headers and keep_code"),
     ],
 )
 def test_fit_document_checks_inputs(call, message):
@@ -288,3 +297,24 @@ def test_limit_checks_accept_valid_values():
     check_text("漢字🧾", "t")
     with pytest.raises(ValueError, match="t must be valid UTF-8"):
         check_text("a\ud800", "t")
+
+
+def test_empty_prompt_delegates_the_existing_history():
+    delegate = Mock()
+    delegate.generate_reply.return_value = "ok"
+    reader = TokenPakAssistant("reader", agent=delegate, budget=1000)
+    reader.receive_message("Earlier question", sender_name="user")
+    assert reader.generate_reply("") == "ok"
+    sent = delegate.generate_reply.call_args.kwargs["messages"]
+    assert [m["content"] for m in sent] == ["Earlier question"]
+
+
+def test_handoff_keeps_recent_turns_in_one_transcript_block():
+    author = TokenPakAssistant("author", manager=Mock(), budget=1000)
+    author.receive_message("first", sender_name="user")
+    author.receive_message("second", sender_name="critic")
+    pack = TokenPakAssistant("reader").apply_handoff_wire(
+        author.prepare_handoff("reader", whats_next="Ship")
+    )
+    assert pack.get("history").content == "user: first\ncritic: second"
+    assert pack.get("next").content == "Ship"

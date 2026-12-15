@@ -10076,7 +10076,7 @@ def to_anthropic(self, user: Optional[str] = None) -> Tuple[str, List[Dict[str, 
 ```
 
 - **Returns:** `Tuple[str, List[Dict[str, Any]]]`
-- **Description:** Return ``(system_prompt, messages)`` in Anthropic SDK format. Without `user` the message list is empty; pass the current user turn for a sendable request.
+- **Description:** Return ``(system_prompt, messages)`` in Anthropic SDK format. Without `user` the message list is empty; pass the current, nonempty user turn for a sendable request.
 
 #### `to_json`
 

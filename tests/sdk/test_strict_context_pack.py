@@ -212,6 +212,10 @@ def test_to_anthropic_user_turn():
     assert compiled.to_anthropic() == ("ctx", [])
     assert compiled.to_anthropic(None) == ("ctx", [])
     assert compiled.to_anthropic("Explain") == ("ctx", [{"role": "user", "content": "Explain"}])
-    for bad in (5, b"x", "\ud800", True):
-        with pytest.raises(ValueError, match="user"):
+    for bad in (5, b"x", "\ud800", True, ["Explain"]):
+        with pytest.raises(ValueError, match="user must be"):
             compiled.to_anthropic(bad)
+    # The Messages API refuses an empty user turn.
+    for empty in ("", "  \n"):
+        with pytest.raises(ValueError, match="user must not be empty"):
+            compiled.to_anthropic(empty)

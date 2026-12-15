@@ -145,8 +145,10 @@ export class TokenPak {
    *
    * The result carries a content budget receipt in `report`. Opt in with
    * `strict: true` to throw a RangeError when protected blocks exceed the
-   * budget, and with `maxPromptTokens` to drop non-critical blocks until the
-   * whole rendered prompt fits. Without options the output is unchanged.
+   * budget, and with `maxPromptTokens` (a safe integer >= 1) to drop
+   * non-critical blocks until the whole rendered prompt fits. Other values
+   * are ignored, as compile() ignored any argument before. Without options
+   * the output is unchanged.
    */
   compile(options: {strict?: boolean; maxPromptTokens?: number} = {}): CompiledPack {
     const {strict, maxPromptTokens} = readCompileOptions(options);
