@@ -7,6 +7,7 @@ import json
 import re
 import shlex
 import subprocess
+import unicodedata
 from html.parser import HTMLParser
 
 import pytest
@@ -36,6 +37,10 @@ SESSION_IDS = [
     "x" * 15,
     "a<&\"'b" + "x" * 20,
     "left~right",
+    " ",
+    "left\u2003right",
+    "left\u2027right",
+    "left\u202fright",
 ]
 
 DISABLED_IDS = [
@@ -53,7 +58,18 @@ DISABLED_IDS = [
     "\x00",
     "\x1bleft",
     "\u202eright",
+    "\u2028right",
+    "left\u2028right",
+    "left\u2028",
+    "x" * 14 + "\u2028tail",
+    "\u2029right",
+    "left\u2029right",
+    "left\u2029",
+    "x" * 14 + "\u2029tail",
+    "\ufeffright",
 ]
+
+COPY_REASONS = {"Cc": "Control char", "Cf": "Format char", "Zl": "Line break", "Zp": "Para. break"}
 
 # Run the shipped script with only browser I/O replaced. The startup fetch stays
 # pending; each test supplies its own scan directly to the real renderer.
@@ -123,6 +139,7 @@ class _Buttons(HTMLParser):
             self.prefixes.append("")
             self.current = "prefix"
         if tag == "small":
+            assert attrs["class"] == "reroute-copy-reason"
             assert "hidden" not in attrs and "aria-hidden" not in attrs
             self.current = attrs["id"]
             assert self.current not in self.reasons
@@ -174,11 +191,10 @@ def _check_rows(result, ids, disabled=()):
     for i, expected in enumerate(ids):
         button = parsed.buttons[i]
         if i in disabled:
-            assert "disabled" in button and "onclick" not in button
+            assert "disabled" in button and not any(key.startswith("on") for key in button)
             assert button["aria-describedby"] == f"rr-copy-reason-{i}"
-            assert parsed.reasons[button["aria-describedby"]] == (
-                "ID contains a control or format character."
-            )
+            reason = parsed.reasons[button["aria-describedby"]]
+            assert reason in {COPY_REASONS.get(unicodedata.category(char)) for char in expected}
             assert result["cache"][i] is None
             assert result["clicks"][i] == []
             continue
@@ -203,7 +219,7 @@ def test_copy_cli_preserves_selected_row_argument(index, rendered_commands):
 
 
 @pytest.mark.parametrize("index", range(len(DISABLED_IDS)))
-def test_copy_cli_disabled_for_control_and_format_text(index, rendered_commands):
+def test_copy_cli_disabled_for_controls_formats_and_breaks(index, rendered_commands):
     result = rendered_commands[len(SESSION_IDS) + index]
     _check_rows(result, ["first-row", DISABLED_IDS[index], "last-row"], disabled=(1,))
 
@@ -211,9 +227,13 @@ def test_copy_cli_disabled_for_control_and_format_text(index, rendered_commands)
 def test_copy_cli_refresh_replaces_rows():
     before = [f"row-{i}" for i in range(11)]
     after = ["first\x1b", "middle", "last\u202e"]
-    full, mixed, refreshed = _render([_scan(*before), _scan(*after), _scan("new")])
+    breaks = ["first\u2028", "middle", "last\u2029"]
+    full, mixed, separated, refreshed = _render(
+        [_scan(*before), _scan(*after), _scan(*breaks), _scan("new")]
+    )
     _check_rows(full, before[:10])
     _check_rows(mixed, after, disabled=(0, 2))
+    _check_rows(separated, breaks, disabled=(0, 2))
     _check_rows(refreshed, ["new"])
 
 
@@ -231,7 +251,7 @@ def test_copy_cli_requires_a_text_id():
     parsed.feed(result["html"])
     assert len(parsed.buttons) == len(rows)
     for button in parsed.buttons:
-        assert "disabled" in button and "onclick" not in button
-        assert parsed.reasons[button["aria-describedby"]] == "Session ID must be text."
+        assert "disabled" in button and not any(key.startswith("on") for key in button)
+        assert parsed.reasons[button["aria-describedby"]] == "Non-text ID"
     assert result["cache"] == [None] * len(rows)
     assert result["clicks"] == [[] for _ in rows]
