@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Each recipe field that RecipeSDK.apply reads is refused by name when malformed."""
 
+import errno
 import importlib.util
 import math
+from pathlib import Path
 
 import pytest
 import yaml
@@ -281,3 +283,20 @@ def test_json_lines_objects_are_deduplicated():
 def test_unparseable_script_is_kept_and_explained():
     result = _apply([{"type": "js_stub_functions"}], text="function (")
     assert result["output"] == "function ("
+
+
+def test_builtin_names_the_file_system_refuses_are_unknown(monkeypatch):
+    sdk = RecipeSDK()
+    with pytest.raises(RecipeValidationError, match="Unknown built-in recipe"):
+        sdk.apply_builtin("a" * 300, input_text="x")
+
+    def too_long(path):
+        raise OSError(errno.ENAMETOOLONG, "File name too long", str(path))
+
+    monkeypatch.setattr(Path, "is_file", too_long)
+    recipe_sdk._builtin_recipe.cache_clear()
+    try:
+        with pytest.raises(RecipeValidationError, match="Unknown built-in recipe"):
+            sdk.apply_builtin("cp-log-output-compression", input_text="x")
+    finally:
+        recipe_sdk._builtin_recipe.cache_clear()

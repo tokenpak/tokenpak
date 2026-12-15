@@ -743,7 +743,12 @@ def _builtin_recipe(name: str) -> tuple[Any, tuple[str, ...]]:
     from .recipes import _OSS_RECIPES_DIR
 
     path = Path(_OSS_RECIPES_DIR) / f"{name}.yaml"
-    if not path.is_file():
+    try:
+        found = path.is_file()
+    except OSError:
+        # For example a name longer than the file system allows.
+        found = False
+    if not found:
         raise RecipeValidationError(f"Unknown built-in recipe {name!r}.")
     item, warnings = _load_recipe(path)
     if item.name != name:
