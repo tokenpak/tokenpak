@@ -84,13 +84,10 @@ def _fit_handoff(
     done: str,
     next_task: str,
     extra: Optional[List[HandoffBlock]],
-    *,
-    joined: bool,
 ) -> TokenPak:
-    """Keep required work, evidence and the latest turn in the rendered budget.
+    """Keep required work, evidence and the latest turns in the rendered budget.
 
-    The standalone API uses one transcript. The bundled assistant uses
-    individually addressable history blocks with the original senders.
+    Recent turns go into one transcript block.
     """
     check_count(budget, "budget")
     check_text(done, "what_was_done")
@@ -102,7 +99,7 @@ def _fit_handoff(
         blocks.append(HandoffBlock("task_state", "next", next_task))
     blocks.extend(_check_blocks(extra))
     limit = budget * 4
-    if messages and joined:
+    if messages:
         transcript = HandoffBlock(
             "conversation", "history", "", metadata={"agent": name, "budget": budget}
         )
@@ -114,23 +111,6 @@ def _fit_handoff(
             lambda msg: len(msg["role"]) + 3 + len(msg["content"]),
         )
         transcript.content = "\n".join(f"{m['role']}: {m['content']}" for m in recent)
-    elif messages:
-        remaining = limit - len(TokenPak(blocks).to_prompt())
-        count = 0
-        for msg in reversed(messages):
-            # The cost of msg0..msgN depends only on the number retained.
-            heading = TokenPak([HandoffBlock("history", f"msg{count}", "")]).to_prompt()
-            size = len(heading) + len(msg["content"]) + (2 if blocks or count else 0)
-            if size > remaining:
-                if not count:
-                    raise ValueError("Latest message and required handoff exceed budget")
-                break
-            remaining -= size
-            count += 1
-        blocks[:0] = [
-            HandoffBlock("history", f"msg{i}", msg["content"], {"sender": msg["name"]})
-            for i, msg in enumerate(messages[-count:])
-        ]
     pack = TokenPak(blocks)
     if len(pack.to_prompt()) > limit:
         raise ValueError("Rendered handoff exceeds budget")
@@ -228,7 +208,6 @@ class TokenPakAssistant:
             what_was_done,
             whats_next,
             extra_blocks,
-            joined=True,
         )
         summary = ""
         if what_was_done or whats_next:

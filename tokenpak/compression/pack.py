@@ -178,7 +178,8 @@ class CompiledResult:
         """Return ``(system_prompt, messages)`` in Anthropic SDK format.
 
         Without ``user`` the message list is empty, for callers that add
-        their own turns. Pass the current user turn for a sendable request.
+        their own turns. Pass the current, nonempty user turn for a sendable
+        request.
 
         Example::
 
@@ -196,6 +197,8 @@ class CompiledResult:
         from tokenpak.core._limits import check_text
 
         check_text(user, "user")
+        if not user.strip():
+            raise ValueError("user must not be empty.")
         return (self.text, [{"role": "user", "content": user}])
 
     def to_json(self) -> Dict[str, Any]:

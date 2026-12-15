@@ -18,19 +18,17 @@ export interface CompileOptions {
   maxPromptTokens?: number;
 }
 
-/** Read only an options object. compile() ignored any argument before. */
+/**
+ * Read the options compile() accepts: `strict: true` and `maxPromptTokens`
+ * as a safe integer >= 1. compile() ignored every argument before, so any
+ * other argument or value is skipped and the default behavior applies.
+ */
 export function readCompileOptions(options: unknown): CompileOptions {
   if (options === null || typeof options !== 'object') return {};
   const {strict, maxPromptTokens} = options as Record<string, unknown>;
-  if (strict !== undefined && typeof strict !== 'boolean') {
-    throw new TypeError('strict must be a boolean.');
-  }
-  if (maxPromptTokens !== undefined &&
-      (typeof maxPromptTokens !== 'number' || !Number.isSafeInteger(maxPromptTokens) ||
-       maxPromptTokens < 1)) {
-    throw new RangeError('maxPromptTokens must be a safe integer >= 1.');
-  }
-  return {strict: strict as boolean | undefined, maxPromptTokens: maxPromptTokens as number | undefined};
+  const limit = typeof maxPromptTokens === 'number' && Number.isSafeInteger(maxPromptTokens) &&
+    maxPromptTokens >= 1 ? maxPromptTokens : undefined;
+  return {strict: strict === true, maxPromptTokens: limit};
 }
 
 const sum = (blocks: Block[]) => blocks.reduce((total, b) => total + b.tokens, 0);

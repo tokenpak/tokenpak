@@ -675,6 +675,15 @@ def _load_recipe(source: Any) -> tuple[Any, list[str]]:
         recipe = None
     else:
         raise RecipeValidationError("recipe must be a YAML path or a CompressionRecipe")
+    _check_record_text(
+        {
+            "name": recipe.name if recipe else data["name"],
+            "category": recipe.category if recipe else data["category"],
+            "description": recipe.description if recipe else data["description"],
+            "pattern": pattern,
+            "action": action,
+        }
+    )
     try:
         validate(pattern, action)
         if recipe is None:
@@ -696,6 +705,28 @@ def _load_recipe(source: Any) -> tuple[Any, list[str]]:
                 f"Custom operation {op['type']!r} at index {i} has no local implementation."
             )
     return recipe, warnings
+
+
+def _check_record_text(record: dict[str, Any]) -> None:
+    """Refuse text that cannot be written as UTF-8 before it reaches output or a receipt."""
+    stack: list[tuple[str, Any]] = [(key, value) for key, value in record.items()]
+    while stack:
+        where, value = stack.pop()
+        if isinstance(value, str):
+            texts = [value]
+        elif isinstance(value, dict):
+            texts = [key for key in value if isinstance(key, str)]
+            stack.extend((f"{where}.{key}", item) for key, item in value.items())
+        elif isinstance(value, list):
+            texts = []
+            stack.extend((f"{where}[{i}]", item) for i, item in enumerate(value))
+        else:
+            continue
+        for text in texts:
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError:
+                raise RecipeValidationError(f"{where} must be valid UTF-8 text.") from None
 
 
 @lru_cache(maxsize=64)

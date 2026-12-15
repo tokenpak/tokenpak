@@ -74,6 +74,7 @@ def _validate_operation(op: dict[str, Any]) -> None:
         "stub_class_bodies",
         "strip_line_comments",
         "collapse_whitespace",
+        "keep_headers",
     ):
         if key in op and not isinstance(op[key], bool):
             raise ValueError(f"{key} must be true or false")
@@ -113,11 +114,20 @@ def _validate_operation(op: dict[str, Any]) -> None:
         value = op["similarity_threshold"]
         if type(value) not in (int, float) or not 0 <= value <= 1:
             raise ValueError("similarity_threshold must be in [0, 1]")
-    if kind == "dedup_repeated_lines" and not isinstance(op.get("annotation", ""), str):
+    # Both run-folding operations render the annotation into the output.
+    if kind in ("dedup_consecutive_lines", "dedup_repeated_lines") and not isinstance(
+        op.get("annotation", ""), str
+    ):
         raise ValueError("line annotation must be a string")
     if kind == "json_array_dedup_objects" and not isinstance(op.get("annotation", {}), dict):
         raise ValueError("JSON annotation must be an object")
     if kind == "remove_lines" and op.get("condition") not in ("comment_only", "blank_only"):
+        raise ValueError("condition must be comment_only or blank_only")
+    # strip_comments shares the implementation; its condition is optional.
+    if kind == "strip_comments" and op.get("condition", "comment_only") not in (
+        "comment_only",
+        "blank_only",
+    ):
         raise ValueError("condition must be comment_only or blank_only")
     if kind == "env_dedup_keys" and op.get("keep", "last") not in ("first", "last"):
         raise ValueError("keep must be first or last")
@@ -195,7 +205,8 @@ def execute(
             # Avoid carrying sample data (e.g. a YAML parser excerpt) into a
             # report. Missing parsers need a specific, actionable explanation.
             reason = (
-                "install tree-sitter and tree-sitter-typescript to enable syntax-aware JS and TS"
+                'install "tree-sitter>=0.23,<0.27" and "tree-sitter-typescript>=0.23,<0.24" '
+                "to enable syntax-aware JS and TS"
                 if isinstance(exc.__cause__, ImportError)
                 else f"could not transform input ({type(exc).__name__})"
             )
