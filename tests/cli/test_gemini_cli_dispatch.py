@@ -339,6 +339,12 @@ class TestArgparseRouteMatchesDirectRoute:
         assert code == 2
         assert calls == []
 
+    def test_a_db_value_that_looks_like_an_option_goes_to_argparse(self, monkeypatch):
+        """``--db -x`` is refused by argparse as before; it is not read as a db path."""
+        code, calls, _ = _dispatch_gemini(monkeypatch, ["--db", "-x", "gemini", "hi"])
+        assert code == 2
+        assert calls == []
+
     def test_wrapper_help_on_the_argparse_route(self, monkeypatch, capsys):
         code, calls, _ = _dispatch_gemini(monkeypatch, ["--db", "x", "gemini", "--help"])
         assert code == 0
