@@ -285,19 +285,42 @@ def test_unparseable_script_is_kept_and_explained():
     assert result["output"] == "function ("
 
 
-def test_builtin_names_the_file_system_refuses_are_unknown(monkeypatch):
-    sdk = RecipeSDK()
+def _stat_fails_for(monkeypatch, name, error):
+    """Make Path.stat raise ``error`` for one packaged file only."""
+    real = Path.stat
+
+    def stat(path, *args, **kwargs):
+        if path.name == f"{name}.yaml":
+            raise error
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+
+
+def _windows_error(code, message):
+    error = OSError(errno.EINVAL, message)
+    error.winerror = code
+    return error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.ENAMETOOLONG, "File name too long"),
+        FileNotFoundError(errno.ENOENT, "No such file or directory"),
+        NotADirectoryError(errno.ENOTDIR, "Not a directory"),
+        _windows_error(123, "The filename, directory name, or volume label syntax is incorrect"),
+        _windows_error(206, "The filename or extension is too long"),
+    ],
+)
+def test_builtin_names_the_file_system_does_not_hold_are_unknown(monkeypatch, error):
     with pytest.raises(RecipeValidationError, match="Unknown built-in recipe"):
-        sdk.apply_builtin("a" * 300, input_text="x")
-
-    def too_long(path):
-        raise OSError(errno.ENAMETOOLONG, "File name too long", str(path))
-
-    monkeypatch.setattr(Path, "is_file", too_long)
+        RecipeSDK().apply_builtin("a" * 300, input_text="x")
+    _stat_fails_for(monkeypatch, "b" * 300, error)
     recipe_sdk._builtin_recipe.cache_clear()
     try:
         with pytest.raises(RecipeValidationError, match="Unknown built-in recipe 'b{300}'"):
-            sdk.apply_builtin("b" * 300, input_text="x")
+            RecipeSDK().apply_builtin("b" * 300, input_text="x")
     finally:
         recipe_sdk._builtin_recipe.cache_clear()
 
@@ -309,13 +332,12 @@ def test_builtin_names_the_file_system_refuses_are_unknown(monkeypatch):
         OSError(errno.EIO, "Input/output error"),
         OSError(errno.ELOOP, "Too many levels of symbolic links"),
         OSError("no errno"),
+        _windows_error(21, "The device is not ready"),
+        _windows_error(1921, "The name of the file cannot be resolved by the system"),
     ],
 )
 def test_builtin_lookup_that_cannot_run_is_not_called_unknown(monkeypatch, error):
-    def fails(path):
-        raise error
-
-    monkeypatch.setattr(Path, "is_file", fails)
+    _stat_fails_for(monkeypatch, "cp-log-output-compression", error)
     recipe_sdk._builtin_recipe.cache_clear()
     try:
         with pytest.raises(
@@ -328,3 +350,22 @@ def test_builtin_lookup_that_cannot_run_is_not_called_unknown(monkeypatch, error
     monkeypatch.undo()
     out = RecipeSDK().apply_builtin("cp-log-output-compression", input_text="x\n")
     assert out["output"] == "x\n"
+
+
+def test_builtin_lookup_reads_the_real_file_status(monkeypatch, tmp_path):
+    """A directory is not a recipe, and a symlink loop is not a missing file."""
+    (tmp_path / "folder.yaml").mkdir()
+    monkeypatch.setattr(recipes, "_OSS_RECIPES_DIR", tmp_path)
+    recipe_sdk._builtin_recipe.cache_clear()
+    try:
+        for name in ("folder", "missing"):
+            with pytest.raises(RecipeValidationError, match=f"Unknown built-in recipe '{name}'"):
+                RecipeSDK().apply_builtin(name, input_text="x")
+        try:
+            (tmp_path / "loop.yaml").symlink_to(tmp_path / "loop.yaml")
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks are not available here: {exc}")
+        with pytest.raises(RecipeValidationError, match="Cannot read built-in recipe 'loop'"):
+            RecipeSDK().apply_builtin("loop", input_text="x")
+    finally:
+        recipe_sdk._builtin_recipe.cache_clear()

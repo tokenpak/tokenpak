@@ -37,19 +37,20 @@ def _kickoff_args(method: _Callable[..., _Any], values: _Mapping[str, _Any]) -> 
         raise ValueError("kickoff values must be an object of named variables.")
     values = dict(values)
     _check_names(values, "kickoff variable")
-    inputs = values.get("inputs")
-    if "inputs" in values and inputs is not None:
-        if not isinstance(inputs, _Mapping):
-            raise ValueError("kickoff inputs must be an object of named variables or null.")
-        _check_names(inputs, "kickoff input")
     try:
         params = _inspect.signature(method).parameters
     except (TypeError, ValueError):
         return values
     field = params.get("inputs")
     if field is None or field.kind == _inspect.Parameter.VAR_KEYWORD:
+        # Every name, ``inputs`` included, is a keyword of the method.
         return values
     if "inputs" in values:
+        inputs = values["inputs"]
+        if inputs is not None:
+            if not isinstance(inputs, _Mapping):
+                raise ValueError("kickoff inputs must be an object of named variables or null.")
+            _check_names(inputs, "kickoff input")
         # Explicit inputs: any other name must be a parameter of the method
         # unless it takes ``**`` options, or the call would fail with a
         # TypeError that adapters take as a signature mismatch.

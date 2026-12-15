@@ -496,6 +496,24 @@ def test_kickoff_args_keeps_crewai_controls_and_files():
     assert _kickoff_args(CheckpointCrew().kickoff, explicit) == explicit
 
 
+@pytest.mark.parametrize(
+    "method", [KeywordCrew().kickoff, NoInputs().kickoff, MessagesAgent().kickoff]
+)
+@pytest.mark.parametrize("inputs", ["topic", 5, [1], {1: "x"}, {"\ud800": "x"}])
+def test_inputs_is_an_ordinary_name_for_a_method_without_an_inputs_parameter(method, inputs):
+    values = {"inputs": inputs}
+    routed = _kickoff_args(method, values)
+    assert routed == values and routed["inputs"] is inputs
+
+
+def test_inputs_passes_through_when_no_signature_is_known(monkeypatch):
+    def no_signature(method):
+        raise ValueError("no signature")
+
+    monkeypatch.setattr(crew_module._inspect, "signature", no_signature)
+    assert _kickoff_args(NativeCrew().kickoff, {"inputs": "topic"}) == {"inputs": "topic"}
+
+
 def test_kickoff_args_keeps_any_mapping_as_inputs():
     from types import MappingProxyType
 
