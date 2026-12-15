@@ -90,10 +90,18 @@ def _env(environ: Mapping[str, str] | None) -> Mapping[str, str]:
 
 
 def _home_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """The home folder the native clients use.
+
+    Gemini CLI (Node's ``os.homedir()``) and ``Path.home()`` read
+    ``USERPROFILE`` on Windows and ``HOME`` elsewhere, so TokenPak writes
+    config where the client and ``tokenpak integrate`` read it.
+    """
     env = _env(environ)
-    override = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
-    if override:
-        return Path(override).expanduser()
+    names = ("USERPROFILE", "HOME") if os.name == "nt" else ("HOME", "USERPROFILE")
+    for name in names:
+        override = (env.get(name) or "").strip()
+        if override:
+            return Path(override).expanduser()
     return Path.home()
 
 

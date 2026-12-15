@@ -71,6 +71,31 @@ _EXIT_CORRUPT_STATE = 8
 
 _DEFAULT_PROBE_TIMEOUT_S = 0.5
 
+_IS_WINDOWS = os.name == "nt"
+
+# A ``.cmd`` or ``.bat`` client (npm installs ``gemini.cmd``) runs through
+# cmd.exe, which reads these characters in its command line even where
+# ``subprocess`` quotes an argument: ``%`` expands variables inside quotes,
+# ``"`` ends a quoted argument, and ``&``, ``|``, ``<``, ``>``, ``^`` and the
+# parentheses act outside quotes. No quoting passes them through unchanged.
+_CMD_SPECIAL = frozenset('"%!^&|<>()\r\n\x00')
+
+
+def _cmd_shell_refusal(binary: str, forwarded: list[str]) -> str | None:
+    """Why *forwarded* cannot reach a batch-file client unchanged, or ``None``."""
+    if not _IS_WINDOWS or Path(binary).suffix.lower() not in (".cmd", ".bat"):
+        return None
+    found = sorted({ch for arg in forwarded for ch in arg if ch in _CMD_SPECIAL})
+    if not found:
+        return None
+    shown = " ".join(ascii(ch) for ch in found)
+    return (
+        f"tokenpak gemini: {Path(binary).name} runs through cmd.exe, which would change "
+        f"arguments holding {shown} or run part of them as commands; nothing was set up "
+        "or launched. Pass such text another way (for example in a file), or run the "
+        "client directly."
+    )
+
 
 def _local_proxy_is_healthy(
     environ: Mapping[str, str] | None = None,
@@ -329,6 +354,11 @@ def main(
     if resolved_client is None or binary is None:
         safe_stderr_line(_missing_client_message(client))
         return _EXIT_MISSING_PREREQUISITE
+
+    refusal = _cmd_shell_refusal(binary, forwarded)
+    if refusal is not None:
+        safe_stderr_line(refusal)
+        return _EXIT_USAGE
 
     proxy_healthy = _local_proxy_is_healthy()
     inherited_base_url = os.environ.get("GOOGLE_GEMINI_BASE_URL")

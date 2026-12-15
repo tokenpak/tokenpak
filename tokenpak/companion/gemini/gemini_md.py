@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import _style
-from ._atomic_io import atomic_write_text, locked
+from ._atomic_io import OwnershipRecord, atomic_write_text, locked
 from .clients import resolve_paths
 
 __all__ = [
@@ -132,6 +132,7 @@ class _Block:
 class _Scan:
     blocks: tuple[_Block, ...]
     stray_markers: int  # begin markers without an end, or end markers without a begin
+    open_at_end: bool  # the text ends inside a code fence or an HTML comment
 
 
 def _scan(lines: list[str]) -> _Scan:
@@ -177,7 +178,8 @@ def _scan(lines: list[str]) -> _Scan:
             in_comment = "-->" not in stripped[4:]
     if open_begin is not None:
         stray += 1
-    return _Scan(tuple(blocks), stray)
+    open_at_end = open_begin is None and (fence is not None or in_comment)
+    return _Scan(tuple(blocks), stray, open_at_end)
 
 
 def _newline_of(text: str) -> str:
@@ -198,6 +200,12 @@ def _split_bom(text: str) -> tuple[str, str]:
     return "", text
 
 
+_OPEN_AT_END = (
+    "ends inside an unclosed code fence or HTML comment, so a TokenPak block added "
+    "there would not be read as rules (not added)"
+)
+
+
 def gemini_md_state(text: str) -> tuple[str, str]:
     """Classify *text*: ``owned``, ``user-edited``, ``ambiguous`` or ``absent``."""
     scan = _scan(_split_bom(text)[1].splitlines(keepends=True))
@@ -209,6 +217,8 @@ def gemini_md_state(text: str) -> tuple[str, str]:
         return "user-edited", "TokenPak block edited by the user (left unmanaged)"
     if scan.stray_markers:
         return "ambiguous", "unmatched TokenPak block marker (left unmanaged)"
+    if scan.open_at_end:
+        return "ambiguous", _OPEN_AT_END
     return "absent", "no TokenPak block"
 
 
@@ -231,7 +241,11 @@ def _merge(existing: str, tokenpak_section: str) -> str:
     if any(not b.owned for b in scan.blocks) or scan.stray_markers:
         return existing
     if not scan.blocks:
-        if not existing.strip():
+        if scan.open_at_end:
+            # Appended text would be code or comment, never rules, and the
+            # next scan would not find it either, so each launch would add one.
+            return existing
+        if not existing:
             return "".join(block)
         prefix = existing if existing.endswith(("\n", "\r")) else existing + newline
         return prefix + newline + "".join(block)
@@ -297,10 +311,23 @@ def install_gemini_md(
     target = path or resolve_paths(environ).gemini_md
     section = generate_gemini_md(style=style).rstrip() + "\n"
     with locked(target) as real:
-        existing = _read_text(real) if real.exists() else ""
+        exists = real.exists()
+        existing = _read_text(real) if exists else ""
+        record = OwnershipRecord(real)
+        record.trust_created(exists, existing)
         merged = merge_gemini_md(existing, section)
-        if merged != existing or not real.exists():
-            atomic_write_text(real, merged)
+        if merged == existing and exists:
+            return target
+        if gemini_md_state(existing)[0] == "absent":
+            # Appending: note what uninstall must undo to give the text back.
+            body = _split_bom(existing)[1]
+            if not exists:
+                record.created.add("file")
+            elif body and not body.endswith(("\n", "\r")):
+                record.created.add("eol")
+        record.wrote(merged)
+        record.save()
+        atomic_write_text(real, merged)
     return target
 
 
@@ -318,15 +345,28 @@ def clean_gemini_md(
         if not real.exists():
             return False, f"{target} absent"
         existing = _read_text(real)
+        record = OwnershipRecord(real)
+        record.trust_created(True, existing)
         remaining, removed = remove_gemini_md_blocks(existing)
         if not removed:
             state, detail = gemini_md_state(existing)
             return False, detail if state != "absent" else "no TokenPak block to remove"
-        if _is_blank(remaining):
+        if "eol" in record.created and remaining.endswith(("\n", "\r")):
+            # The file is as TokenPak left it, so the block ends it and the
+            # line before it had no line ending until TokenPak added one.
+            remaining = remaining[:-2] if remaining.endswith("\r\n") else remaining[:-1]
+        created_file = "file" in record.created
+        record.created.clear()
+        record.wrote(None)
+        if created_file and _is_blank(remaining):
             if target.is_symlink():
                 atomic_write_text(real, "")
-                return True, f"cleared {target} (symlink preserved)"
-            real.unlink()
-            return True, f"deleted {target} (only TokenPak block inside)"
-        atomic_write_text(real, remaining)
-    return True, f"removed TokenPak block from {target}"
+                detail = f"cleared {target} (symlink preserved)"
+            else:
+                real.unlink()
+                detail = f"deleted {target} (TokenPak created it; only its block was inside)"
+        else:
+            atomic_write_text(real, remaining)
+            detail = f"removed TokenPak block from {target}"
+        record.save()
+    return True, detail

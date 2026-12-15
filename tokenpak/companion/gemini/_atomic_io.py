@@ -25,6 +25,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from collections.abc import Iterator
@@ -38,6 +39,7 @@ _RECORD_VERSION = 1
 #: How many digests of earlier TokenPak writes are kept per value. A value an
 #: older install wrote stays TokenPak's after a later write was interrupted.
 _DIGEST_HISTORY = 8
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 #: Wall-clock bound for waiting on another TokenPak process's lock.
 LOCK_TIMEOUT_SECONDS = 10.0
 _LOCK_POLL_SECONDS = 0.05
@@ -139,7 +141,10 @@ def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> P
     Raises ``ValueError`` before touching the filesystem if *content* cannot be
     encoded as UTF-8 (for example, lone surrogates).
     """
-    encoded = content.encode("utf-8")
+    try:
+        encoded = content.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{path} content cannot be encoded as UTF-8; left unchanged") from None
     target = resolve_write_target(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
@@ -183,9 +188,43 @@ def read_json_object(path: Path, *, allow_empty: bool = True) -> dict[str, Any]:
     return parsed
 
 
+def _unencodable_at(data: Any) -> str | None:
+    """JSON path of the first key or string in *data* that UTF-8 cannot encode."""
+    stack: list[tuple[str, Any]] = [("$", data)]
+    while stack:
+        where, value = stack.pop()
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                return where
+        elif isinstance(value, dict):
+            for key, item in reversed(list(value.items())):
+                shown = json.dumps(key, ensure_ascii=True)
+                try:
+                    str(key).encode("utf-8")
+                except UnicodeEncodeError:
+                    return f"{where}[{shown}]"
+                stack.append((f"{where}[{shown}]", item))
+        elif isinstance(value, list):
+            stack.extend((f"{where}[{i}]", item) for i, item in reversed(list(enumerate(value))))
+    return None
+
+
 def write_json_object(path: Path, data: dict[str, Any]) -> Path:
-    """Serialize *data* as deterministic indented UTF-8 JSON and write atomically."""
+    """Serialize *data* as deterministic indented UTF-8 JSON and write atomically.
+
+    Raises ``ValueError`` naming the JSON path of the first text that UTF-8
+    cannot encode (such as a lone surrogate), before touching the file.
+    """
     serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    try:
+        serialized.encode("utf-8")
+    except UnicodeEncodeError:
+        where = _unencodable_at(data) or "$"
+        raise ValueError(
+            f"{path} would hold text that cannot be encoded as UTF-8 at {where}; left unchanged"
+        ) from None
     return atomic_write_text(path, serialized)
 
 
@@ -204,21 +243,44 @@ def value_digest(value: Any) -> str:
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
+_MISSING = object()
+
+
+def _created_value(content: Any, name: str) -> Any:
+    """The value a ``created`` name stands for in *content*, or ``_MISSING``.
+
+    ``file`` and ``eol`` stand for the whole content; other names are paths of
+    object keys such as ``hooks/SessionStart``.
+    """
+    if name in ("file", "eol"):
+        return content
+    current = content
+    for part in name.split("/"):
+        if not isinstance(current, dict) or part not in current:
+            return _MISSING
+        current = current[part]
+    return current
+
+
 class OwnershipRecord:
     """Digests of the values TokenPak wrote into one config file.
 
     ``owned`` maps a value key (such as ``mcpServers/tokenpak-companion``) to
     the digests of the values TokenPak wrote there, newest last. ``created``
-    names the containers (and ``"file"`` for the file itself) that TokenPak
-    created, which uninstall may remove once TokenPak's values leave them
-    empty. An unreadable or malformed record proves nothing: it is read as
-    empty, so no existing value counts as TokenPak's.
+    names the containers (``mcpServers``, ``hooks``, ``hooks/<event>``, and
+    ``"file"`` for the whole file) that TokenPak created, which uninstall may
+    remove once TokenPak's values leave them empty. ``shapes`` holds the
+    digest of each of them as TokenPak last wrote it: a container counts as
+    created only while it is still exactly that (see :meth:`trust_created`).
+    An unreadable or malformed record proves nothing: it is read as empty, so
+    no existing value counts as TokenPak's.
     """
 
     def __init__(self, target: Path) -> None:
         self.path = state_dir_for(target) / f"{target.name}{_RECORD_SUFFIX}"
         self.owned: dict[str, list[str]] = {}
         self.created: set[str] = set()
+        self.shapes: dict[str, str] = {}
         self._load()
 
     def _load(self) -> None:
@@ -243,6 +305,38 @@ class OwnershipRecord:
         created = parsed.get("created")
         if isinstance(created, list):
             self.created = {c for c in created if isinstance(c, str)}
+        shapes = parsed.get("shapes")
+        if isinstance(shapes, dict):
+            self.shapes = {
+                name: digest
+                for name, digest in shapes.items()
+                if isinstance(digest, str) and _DIGEST_RE.fullmatch(digest)
+            }
+
+    def trust_created(self, exists: bool, content: Any) -> None:
+        """Keep a ``created`` name only while its value is as TokenPak last wrote it.
+
+        A container the user wrote again after deleting TokenPak's, changed,
+        or that a failed write never reached may look like one TokenPak once
+        created; it is the user's, so uninstall keeps it. *content* is the
+        file's parsed JSON (or ``GEMINI.md`` text). Call this right after
+        reading the file, before changing it.
+        """
+        for name in list(self.created):
+            current = _created_value(content, name) if exists else _MISSING
+            expected = self.shapes.get(name)
+            if current is _MISSING or expected is None or value_digest(current) != expected:
+                self.created.discard(name)
+
+    def wrote(self, content: Any | None) -> None:
+        """Note what TokenPak is about to write (``None``: the file is deleted)."""
+        self.shapes = {}
+        if content is None:
+            return
+        for name in self.created:
+            current = _created_value(content, name)
+            if current is not _MISSING:
+                self.shapes[name] = value_digest(current)
 
     def owns(self, key: str, value: Any) -> bool:
         """Whether *value* at *key* is exactly a value TokenPak wrote there."""
@@ -264,9 +358,11 @@ class OwnershipRecord:
             with contextlib.suppress(FileNotFoundError):
                 self.path.unlink()
             return
-        payload = {
+        payload: dict[str, Any] = {
             "version": _RECORD_VERSION,
             "owned": self.owned,
             "created": sorted(self.created),
         }
+        if self.shapes:
+            payload["shapes"] = self.shapes
         atomic_write_text(self.path, json.dumps(payload, indent=2, sort_keys=True) + "\n")

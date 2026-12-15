@@ -3377,11 +3377,19 @@ def cmd_gemini(args: CommandArgs) -> None:
 
     client = getattr(args, "client", None)
     budget = getattr(args, "budget", None)
+    native_args = getattr(args, "native_args", None)
+    if native_args is None:
+        # Reached through the argparse parser (a global flag came before
+        # ``gemini``). Apply the direct route's budget rule and ``--`` boundary.
+        if budget is not None:
+            budget = _parse_companion_budget(str(budget), "gemini")
+        raw = list(args.args)
+        cut = raw.index("--") if "--" in raw else len(raw)
+        before, native = raw[:cut], raw[cut + 1 :]
+    else:
+        before, native = list(args.args), list(native_args)
     if budget is not None:
         os.environ["TOKENPAK_COMPANION_BUDGET"] = str(budget)
-
-    before = list(args.args)
-    native = list(getattr(args, "native_args", None) or [])
 
     if before and before[0] == "doctor":
         from .companion.gemini.doctor import main as doctor_main

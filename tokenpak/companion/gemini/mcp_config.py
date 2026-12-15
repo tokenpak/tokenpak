@@ -157,6 +157,7 @@ def register_mcp_status(
         existed = real.exists()
         data = read_json_object(real, allow_empty=True)
         record = OwnershipRecord(real)
+        record.trust_created(existed, data)
         servers = data.get(_CONTAINER)
         if _CONTAINER not in data:
             servers = {}
@@ -177,8 +178,10 @@ def register_mcp_status(
                 return "unchanged"
         servers[SERVER_NAME] = entry
         # Record first: a crash between the two writes leaves an entry whose
-        # digest is still on record, so it stays TokenPak's.
+        # digest is still on record, so it stays TokenPak's. A write that then
+        # fails leaves the file unlike ``written``, so ``created`` stops counting.
         record.remember(_RECORD_KEY, entry)
+        record.wrote(data)
         record.save()
         write_json_object(real, data)
     return "written"
@@ -264,6 +267,7 @@ def unregister_mcp(
             return False, f"invalid JSON, leaving alone: {exc}"
 
         record = OwnershipRecord(real)
+        record.trust_created(True, data)
         servers = data.get(_CONTAINER)
         if not isinstance(servers, dict) or SERVER_NAME not in servers:
             return False, f"{SERVER_NAME} not present in {target}"
@@ -278,8 +282,10 @@ def unregister_mcp(
         if not data and "file" in record.created:
             detail = remove_or_empty(real, target)
             record.created.discard("file")
+            record.wrote({} if target.is_symlink() else None)
         else:
             write_json_object(real, data)
+            record.wrote(data)
             detail = f"removed {SERVER_NAME} from {target}"
         record.forget(_RECORD_KEY)
         record.save()
