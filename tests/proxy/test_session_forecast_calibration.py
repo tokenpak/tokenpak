@@ -143,6 +143,30 @@ def _seed_history_db(path, sessions, *, active_rows=0):
     conn.close()
 
 
+@pytest.mark.parametrize(
+    ("provider", "expected"),
+    [("openai-codex", 110), ("openai", 110), ("anthropic", 155), (None, 155), ("other", 155)],
+)
+def test_calibration_counts_inclusive_cache_once(tmp_path, provider, expected):
+    db = tmp_path / "monitor.db"
+    _seed_history_db(db, _corpus(1))
+    conn = sqlite3.connect(str(db))
+    try:
+        if provider is not None:
+            conn.execute("ALTER TABLE requests ADD COLUMN provider_usage_provider TEXT")
+            conn.execute("UPDATE requests SET provider_usage_provider = ?", (provider,))
+        conn.execute(
+            "UPDATE requests SET provider_input_tokens=100, provider_output_tokens=10,"
+            " provider_cache_read_tokens=40, provider_cache_creation_tokens=5"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    history = cal.read_history(str(db), now=NOW)
+    assert len(history) == 1
+    assert set(history[0].turn_costs) == {expected}
+
+
 def test_read_history_groups_and_gates(tmp_path):
     db = tmp_path / "monitor.db"
     sessions = _corpus(6)
