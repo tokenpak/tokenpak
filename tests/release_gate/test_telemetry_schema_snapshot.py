@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sqlite3
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -119,3 +121,58 @@ def test_check_rejects_a_changed_monitor_column(
 
     out.write_text(json.dumps(snapshot))
     assert schema_snapshot.main() == 0
+
+
+@pytest.mark.parametrize("store", ["telemetry", "monitor", "spend_guard"])
+def test_snapshot_releases_its_connections_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: str
+) -> None:
+    # Hold references across the call. POSIX can unlink open databases, which
+    # would otherwise mask the cleanup error on Windows.
+    opened = []
+
+    def connect(*args, **kwargs):
+        conn = sqlite3.connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(
+        schema_snapshot, "sqlite3", SimpleNamespace(connect=connect, Error=sqlite3.Error)
+    )
+    path = tmp_path / f"{store}.db"
+    try:
+        schema_snapshot._MATERIALIZERS[store](path)
+        ddl = schema_snapshot.collect_ddl(path)
+        assert ddl and ddl["objects"] and opened
+        for conn in opened:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+    finally:
+        for conn in opened:
+            conn.close()
+
+
+def test_snapshot_read_error_still_releases_connection(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "invalid.db"
+    path.write_bytes(b"invalid sqlite database" * 10)
+    conn = sqlite3.connect(path)
+    monkeypatch.setattr(
+        schema_snapshot,
+        "sqlite3",
+        SimpleNamespace(connect=lambda *args, **kwargs: conn, Error=sqlite3.Error),
+    )
+    try:
+        assert "error" in schema_snapshot.collect_ddl(path)
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+    finally:
+        conn.close()
+
+
+def test_snapshot_cannot_report_success_for_unwritable_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(schema_snapshot, "build_snapshot", lambda: {"stores": []})
+    monkeypatch.setattr(sys, "argv", [str(_SCRIPT), "--out", str(tmp_path)])
+    with pytest.raises(OSError):
+        schema_snapshot.main()

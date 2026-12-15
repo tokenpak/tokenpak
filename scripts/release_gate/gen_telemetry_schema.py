@@ -20,6 +20,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 # Mark this process as a snapshot-generation run before any tokenpak module
@@ -57,7 +58,9 @@ def collect_ddl(db_path: Path) -> dict | None:
     if not db_path.is_file():
         return None
     try:
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as con:
+        # A SQLite transaction context does not close the handle. Release it
+        # before TemporaryDirectory tries to remove the database on Windows.
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as con:
             rows = con.execute(
                 "SELECT type, name, sql FROM sqlite_master "
                 "WHERE type IN ('table', 'index', 'view') "
@@ -92,7 +95,7 @@ def _materialize_spend_guard(db_path: Path) -> None:
         PendingStore(str(db_path)).get_by_session("__snapshot__")
         ContextApprovals(db_path)
         query_recent(str(db_path), limit=1)
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             reservation_schema(conn)
     finally:
         reset_schema_cache_for_testing()
@@ -109,7 +112,7 @@ def _materialize_monitor(db_path: Path) -> None:
     # monitor.db has more than one schema owner. The proxy Monitor initializes
     # the request ledger, while the companion stream guard owns the additive
     # provider-event ledger in the same canonical store.
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         _ensure_events_table(conn)
 
 
