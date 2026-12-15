@@ -29,9 +29,6 @@ JS_AST = {
     "js-test-skeleton",
     "ts-interface-extraction",
 }
-# The packaged YAML replacement keeps the whole payload. Its fix edits
-# tokenpak/recipes_oss, which this change does not touch.
-KNOWN_DATA_ISSUES = {"cp-base64-truncation"}
 INSTRUCTION = (
     "Always keep the selected project, the task description, and the failing test in view."
 )
@@ -247,18 +244,7 @@ def test_every_packaged_recipe_has_a_behavioral_example():
     assert sorted(EXAMPLES) == sorted(path.stem for path in ROOT.glob("*.yaml"))
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        pytest.param(
-            name,
-            marks=pytest.mark.xfail(strict=True, reason="packaged YAML fix ships with #739")
-            if name in KNOWN_DATA_ISSUES
-            else (),
-        )
-        for name in sorted(EXAMPLES)
-    ],
-)
+@pytest.mark.parametrize("name", sorted(EXAMPLES))
 def test_named_recipe_on_representative_input(name):
     text, kept, removed = EXAMPLES[name]
     record = get_oss_engine().get_recipe(name)
@@ -280,13 +266,13 @@ def test_named_recipe_on_representative_input(name):
         ast.parse(report["output"])
 
 
-@pytest.mark.xfail(strict=True, reason="packaged YAML fix ships with #739")
 def test_packaged_fstring_hint_keeps_python_valid():
     code = 'print(f"total {amount}", file=out)\n'
     report = RecipeSDK().apply_builtin(
         "py-fstring-simplification", input_text=code, filename_hint="app.py"
     )
-    assert report["ops_changed"]
+    assert report["ops_changed"] == ["python_fstring_hint"]
+    assert report["output"] == 'print("total {amount}", file=out)\n'
     ast.parse(report["output"])
 
 

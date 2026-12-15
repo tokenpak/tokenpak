@@ -651,7 +651,10 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
 
 def _load_recipe(source: Any) -> tuple[Any, list[str]]:
     """Load and fully validate a recipe for the local operation engine."""
+    from dataclasses import replace
+
     from ._recipe_ops import OPERATIONS, validate
+    from ._recipe_packaged import corrected_operations
     from .recipes import CompressionRecipe
 
     if isinstance(source, CompressionRecipe):
@@ -690,6 +693,11 @@ def _load_recipe(source: Any) -> tuple[Any, list[str]]:
             recipe = CompressionRecipe.from_dict(data, source=str(source))
     except (ValueError, TypeError) as exc:
         raise RecipeValidationError(str(exc)) from exc
+    fixed = corrected_operations(recipe.name, recipe.action.get("operations"))
+    if fixed is not None:
+        # A packaged record that still carries known-wrong operations runs the
+        # corrected ones. The caller's record and the YAML file stay as they are.
+        recipe = replace(recipe, action={**recipe.action, "operations": fixed})
     warnings = []
     # Packaged cp-* recipes use the common_patterns category.
     if recipe.category not in (*RECIPE_SCHEMA["known_categories"], "common_patterns"):
