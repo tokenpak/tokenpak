@@ -396,45 +396,125 @@ def _deep(depth):
     return value
 
 
+class CheckpointCrew:
+    """The parameters of ``crewai.Crew.kickoff`` in crewai 1.15."""
+
+    def kickoff(self, inputs=None, input_files=None, from_checkpoint=None):
+        return inputs, input_files, from_checkpoint
+
+
+class OptionsCrew:
+    def kickoff(self, inputs=None, **options):
+        return inputs, options
+
+
+class MessagesAgent:
+    """The shape of ``crewai.Agent.kickoff``: no ``inputs`` parameter."""
+
+    def kickoff(self, messages, response_format=None):
+        return messages, response_format
+
+
 @pytest.mark.parametrize(
     ("values", "match"),
     [
-        ({1: "x"}, "names must be text"),
-        ({"\ud800": "x"}, "variable name"),
-        ({"t": "\ud800"}, "'t'"),
-        ({"t": math.nan}, "finite"),
-        ({"t": -math.inf}, "finite"),
-        ({"t": object()}, "'t' must be null"),
-        ({"t": ("a",)}, "'t' must be null"),
-        ({"t": b"x"}, "'t' must be null"),
-        ({"t": {1, 2}}, "'t' must be null"),
-        ({"t": [1, [b"x"]]}, "'t' must be null"),
-        ({"t": {1: "x"}}, "keys must be text"),
-        ({"t": {"\ud800": 1}}, "'t' key"),
-        ({"t": {"k": ["\ud800"]}}, "'t'"),
-        ({"t": _cycle()}, "contain itself"),
+        ({1: "x"}, "variable names must be text"),
+        ({None: "x"}, "variable names must be text"),
+        ({"\ud800": "x"}, "variable name must be valid UTF-8"),
+        ({"t": "\ud800"}, "variable 't' must be valid UTF-8"),
         ({"inputs": [1]}, "inputs must be an object"),
         ({"inputs": "topic"}, "inputs must be an object"),
         ({"inputs": 5}, "inputs must be an object"),
-        ({"inputs": {"a": object()}}, "'inputs' must be null"),
+        ({"inputs": {1: "x"}}, "input names must be text"),
+        ({"inputs": {"\ud800": "x"}}, "input name must be valid UTF-8"),
+        ({"inputs": {"t": "\ud800"}}, "input 't' must be valid UTF-8"),
         ({"inputs": {"a": 1}, "topic": "x"}, "not both: 'topic'"),
     ],
 )
-def test_kickoff_args_refuses_values_crewai_cannot_carry(values, match):
+def test_kickoff_args_refuses_what_it_cannot_route(values, match):
     with pytest.raises(ValueError, match=match):
         _kickoff_args(NativeCrew().kickoff, values)
 
 
 @pytest.mark.parametrize(
-    "value",
-    [None, True, 0, -1, 1.5, 10**400, "", "text", [], {}, {"a": [1, {"b": None}]}, _deep(100000)],
+    "method", [NativeCrew().kickoff, KeywordCrew().kickoff, MessagesAgent().kickoff]
 )
-def test_kickoff_args_accepts_what_crewai_interpolates(value):
-    assert _kickoff_args(NativeCrew().kickoff, {"t": value}) == {"inputs": {"t": value}}
-    shared = [1, 2]
-    assert (
-        _kickoff_args(KeywordCrew().kickoff, {"a": shared, "b": shared, "c": value})["b"] is shared
+def test_kickoff_args_checks_names_for_every_method(method):
+    with pytest.raises(ValueError, match="variable names must be text"):
+        _kickoff_args(method, {1: "x"})
+    with pytest.raises(ValueError, match="variable 't' must be valid UTF-8"):
+        _kickoff_args(method, {"t": "\ud800"})
+
+
+class TextFile:
+    pass
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        True,
+        0,
+        -1,
+        1.5,
+        math.nan,
+        10**400,
+        "",
+        "text",
+        [],
+        {},
+        {"a": [1, {"b": None}]},
+        ["\ud800"],
+        {"k": "\ud800"},
+        object(),
+        TextFile(),
+        b"x",
+        _cycle(),
+        _deep(100000),
+    ],
+)
+def test_kickoff_args_routes_other_values_unchanged(value):
+    """CrewAI checks the values it interpolates; the helper only routes them."""
+    routed = _kickoff_args(NativeCrew().kickoff, {"t": value})
+    assert list(routed) == ["inputs"] and list(routed["inputs"]) == ["t"]
+    assert routed["inputs"]["t"] is value
+    assert _kickoff_args(KeywordCrew().kickoff, {"t": value})["t"] is value
+    assert _kickoff_args(NativeCrew().kickoff, {"inputs": {"t": value}})["inputs"]["t"] is value
+
+
+def test_kickoff_args_keeps_crewai_controls_and_files():
+    checkpoint, files, doc = object(), {"doc": TextFile()}, TextFile()
+    routed = _kickoff_args(
+        CheckpointCrew().kickoff,
+        {"topic": "x", "from_checkpoint": checkpoint, "input_files": files},
     )
+    assert routed == {"from_checkpoint": checkpoint, "input_files": files, "inputs": {"topic": "x"}}
+    assert routed["from_checkpoint"] is checkpoint and routed["input_files"] is files
+    assert CheckpointCrew().kickoff(**routed) == ({"topic": "x"}, files, checkpoint)
+    explicit = {"inputs": {"doc": doc, "topic": "x"}, "from_checkpoint": checkpoint}
+    assert _kickoff_args(CheckpointCrew().kickoff, explicit) == explicit
+
+
+def test_kickoff_args_keeps_any_mapping_as_inputs():
+    from types import MappingProxyType
+
+    inputs = MappingProxyType({"a": 1})
+    routed = _kickoff_args(NativeCrew().kickoff, {"inputs": inputs})
+    assert routed["inputs"] is inputs
+
+
+def test_kickoff_args_keeps_options_for_a_method_with_keyword_options():
+    values = {"inputs": {"topic": "x"}, "stream": True}
+    routed = _kickoff_args(OptionsCrew().kickoff, values)
+    assert routed == values
+    assert OptionsCrew().kickoff(**routed) == ({"topic": "x"}, {"stream": True})
+
+
+def test_kickoff_args_leaves_a_method_without_inputs_alone():
+    values = {"messages": "hi", "response_format": dict}
+    routed = _kickoff_args(MessagesAgent().kickoff, values)
+    assert routed == values and routed["response_format"] is dict
 
 
 @pytest.mark.parametrize(

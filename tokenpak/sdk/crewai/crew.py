@@ -1,5 +1,4 @@
 import inspect as _inspect
-import math as _math
 from collections.abc import Callable as _Callable
 from collections.abc import Mapping as _Mapping
 from typing import Any as _Any
@@ -10,51 +9,21 @@ from .context import TokenPakContext
 from .handoff import TokenPakHandoff
 
 
-def _check_variables(values: dict[str, _Any]) -> None:
-    """Accept the value types that CrewAI interpolates, with finite numbers and UTF-8 text.
+def _check_names(values: _Mapping[_Any, _Any], field: str) -> None:
+    """Check what this helper reads: names and top-level text.
 
-    That is null, a boolean, an integer, a finite float, text, a list or an
-    object with text keys, nested to any depth but not containing itself.
-    Everything else is refused.
+    Names become keyword arguments or template keys, so they must be text.
+    Top-level text reaches the prompt as written, so it must be valid UTF-8.
+    Every other value, such as a CrewAI checkpoint setting or a file object,
+    goes to the method unchanged; CrewAI checks what it interpolates and
+    escapes text nested in lists and objects when it writes them as JSON.
     """
-    # Entries are (field, value, container id to leave the current path, or None).
-    stack: list[tuple[str, _Any, int | None]] = []
     for key, value in values.items():
         if not isinstance(key, str):
-            raise ValueError("kickoff variable names must be text.")
-        _check_text(key, "kickoff variable name")
-        stack.append((f"kickoff variable {key!r}", value, None))
-    path: set[int] = set()
-    while stack:
-        field, value, leave = stack.pop()
-        if leave is not None:
-            path.discard(leave)
-            continue
-        if value is None or isinstance(value, (bool, int)):
-            continue
-        if isinstance(value, float):
-            if not _math.isfinite(value):
-                raise ValueError(f"{field} must be a finite number.")
-            continue
+            raise ValueError(f"{field} names must be text.")
+        _check_text(key, f"{field} name")
         if isinstance(value, str):
-            _check_text(value, field)
-            continue
-        if not isinstance(value, (list, dict)):
-            raise ValueError(
-                f"{field} must be null, a boolean, a number, text, a list or an object."
-            )
-        if id(value) in path:
-            raise ValueError(f"{field} must not contain itself.")
-        path.add(id(value))
-        stack.append((field, None, id(value)))
-        if isinstance(value, list):
-            stack.extend((field, item, None) for item in value)
-            continue
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValueError(f"{field} keys must be text.")
-            _check_text(key, f"{field} key")
-            stack.append((field, item, None))
+            _check_text(value, f"{field} {key!r}")
 
 
 def _kickoff_args(method: _Callable[..., _Any], values: _Mapping[str, _Any]) -> dict[str, _Any]:
@@ -67,9 +36,12 @@ def _kickoff_args(method: _Callable[..., _Any], values: _Mapping[str, _Any]) -> 
     if not isinstance(values, _Mapping):
         raise ValueError("kickoff values must be an object of named variables.")
     values = dict(values)
-    _check_variables(values)
-    if "inputs" in values and not (values["inputs"] is None or isinstance(values["inputs"], dict)):
-        raise ValueError("kickoff inputs must be an object of named variables or null.")
+    _check_names(values, "kickoff variable")
+    inputs = values.get("inputs")
+    if "inputs" in values and inputs is not None:
+        if not isinstance(inputs, _Mapping):
+            raise ValueError("kickoff inputs must be an object of named variables or null.")
+        _check_names(inputs, "kickoff input")
     try:
         params = _inspect.signature(method).parameters
     except (TypeError, ValueError):
@@ -78,10 +50,11 @@ def _kickoff_args(method: _Callable[..., _Any], values: _Mapping[str, _Any]) -> 
     if field is None or field.kind == _inspect.Parameter.VAR_KEYWORD:
         return values
     if "inputs" in values:
-        # Explicit inputs: any other name must be a parameter of the method,
-        # or the call would fail with a TypeError that adapters take as a
-        # signature mismatch.
-        extra = sorted(k for k in values if k not in params)
+        # Explicit inputs: any other name must be a parameter of the method
+        # unless it takes ``**`` options, or the call would fail with a
+        # TypeError that adapters take as a signature mismatch.
+        takes_options = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values())
+        extra = [] if takes_options else sorted(k for k in values if k not in params)
         if extra:
             raise ValueError(
                 "Pass template variables in inputs or as names, not both: "
