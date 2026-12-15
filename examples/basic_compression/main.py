@@ -10,14 +10,8 @@ Expected compression: varies by input; measure in your own workflow.
 Setup: pip install tokenpak
 """
 
-import sys
-import os
-
-# Add tokenpak to path if running from examples directory
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
-
 from tokenpak import HeuristicEngine
-from tokenpak.engines.base import CompactionHints
+from tokenpak.compression.engines.base import CompactionHints
 
 
 def compress_prose():
@@ -48,7 +42,7 @@ def compress_prose():
 
     print(f"Original:   ~{original_tokens} tokens ({len(verbose_text)} chars)")
     print(f"Compressed: ~{compressed_tokens} tokens ({len(compressed)} chars)")
-    print(f"Savings:    {1 - compressed_tokens/original_tokens:.0%}\n")
+    print(f"Savings:    {1 - compressed_tokens / original_tokens:.0%}\n")
     print("--- Compressed Output ---")
     print(compressed)
 
@@ -59,17 +53,19 @@ def compress_with_target():
 
     engine = HeuristicEngine()
 
-    long_text = "\n".join([
-        f"Step {i}: This is instruction number {i} explaining how to complete the task."
-        for i in range(1, 20)
-    ])
+    long_text = "\n".join(
+        [
+            f"Step {i}: This is instruction number {i} explaining how to complete the task."
+            for i in range(1, 20)
+        ]
+    )
 
     hints = CompactionHints(target_tokens=100)
     compressed = engine.compact(long_text, hints)
 
     print(f"Original:   ~{len(long_text) // 4} tokens")
     print(f"Compressed: ~{len(compressed) // 4} tokens")
-    print(f"Target was: 100 tokens\n")
+    print("Target was: 100 tokens\n")
     print("--- Compressed Output ---")
     print(compressed)
 
@@ -110,7 +106,7 @@ def calculate_statistics(numbers):
     compressed = engine.compact(verbose_code)
     print(f"Original:   ~{len(verbose_code) // 4} tokens")
     print(f"Compressed: ~{len(compressed) // 4} tokens")
-    print(f"Savings:    {1 - len(compressed)/len(verbose_code):.0%}\n")
+    print(f"Savings:    {1 - len(compressed) / len(verbose_code):.0%}\n")
     print("--- Compressed Output ---")
     print(compressed)
 

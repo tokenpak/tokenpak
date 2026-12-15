@@ -1,124 +1,104 @@
-"""
-FastAPI Middleware Integration
-==============================
-TokenPak as FastAPI middleware — automatic request body compression.
+"""Use ASGI middleware to send a compressed JSON body to a FastAPI route."""
 
-Problem: LLM-facing FastAPI apps receive verbose user inputs that inflate token costs.
-Solution: Middleware intercepts requests and compresses prompt fields transparently.
-
-Expected savings: varies by input; measure in your own workflow.
-Setup (verified with Python 3.11.14 on Windows 11 build 26300):
-    python -m pip install tokenpak fastapi uvicorn "opentelemetry-api<1.46"
-"""
-
-import sys
-import os
-import time
 import json
-from typing import Callable
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 
 from fastapi import FastAPI, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from tokenpak import HeuristicEngine
 
 
-# ---------------------------------------------------------------------------
-# Compression Middleware
-# ---------------------------------------------------------------------------
+def record_sizes(headers: MutableHeaders, before: int, after: int) -> None:
+    headers["X-TokenPak-Original-Tokens"] = str(before)
+    headers["X-TokenPak-Compressed-Tokens"] = str(after)
+    headers["X-TokenPak-Savings-Pct"] = str(int((1 - after / before) * 100) if before else 0)
 
-class TokenPakMiddleware(BaseHTTPMiddleware):
-    """
-    Middleware that compresses the 'prompt' or 'messages' fields in JSON request bodies.
-    Attaches compression stats to response headers for observability.
-    """
 
-    def __init__(self, app, compress_fields: list[str] = None, min_tokens: int = 50):
-        super().__init__(app)
+class TokenPakMiddleware:
+    """Buffer a JSON request once and rewrite only the configured prompt fields."""
+
+    def __init__(
+        self, app: ASGIApp, compress_fields: list[str] | None = None, min_tokens: int = 50
+    ):
+        self.app = app
         self.engine = HeuristicEngine()
-        self.compress_fields = compress_fields or ["prompt", "content", "text", "query"]
-        self.min_tokens = min_tokens  # skip compression for short inputs
+        self.compress_fields = set(
+            ["prompt", "query"] if compress_fields is None else compress_fields
+        )
+        self.min_tokens = min_tokens
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        # Only process JSON POST/PUT requests
-        if request.method not in ("POST", "PUT") or "application/json" not in request.headers.get("content-type", ""):
-            return await call_next(request)
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] != "http"
+            or scope["method"] not in ("POST", "PUT")
+            or scope["path"] == "/demo/compress"
+            or "application/json" not in Headers(scope=scope).get("content-type", "").lower()
+        ):
+            await self.app(scope, receive, send)
+            return
 
+        raw = await Request(scope, receive).body()
+        before = after = 0
         try:
-            body_bytes = await request.body()
-            body = json.loads(body_bytes)
-        except Exception:
-            return await call_next(request)
+            body = json.loads(raw)
+        except (ValueError, RecursionError):
+            # Replay the original bytes for the framework's validation handler.
+            body = None
 
-        original_tokens = 0
-        compressed_tokens = 0
+        if isinstance(body, dict):
+            try:
+                before, after, changed = await run_in_threadpool(self._compress_fields, body)
+            except ValueError as exc:
+                await JSONResponse({"detail": str(exc)}, status_code=422)(scope, receive, send)
+                return
+            if changed:
+                raw = json.dumps(body).encode()
+                scope = {**scope, "headers": list(scope["headers"])}
+                MutableHeaders(scope=scope)["content-length"] = str(len(raw))
 
-        # Compress targeted string fields
-        body, original_tokens, compressed_tokens = self._compress_fields(body)
+        # BaseHTTPMiddleware can replay a cached original body. Deliver the
+        # new bytes at the ASGI boundary so handlers and headers agree.
+        sent = False
 
-        # Rebuild request with compressed body
-        compressed_bytes = json.dumps(body).encode()
-        async def receive():
-            return {"type": "http.request", "body": compressed_bytes}
-        request = Request(request.scope, receive)
+        async def replay() -> Message:
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": raw, "more_body": False}
 
-        response = await call_next(request)
+        async def report(message: Message) -> None:
+            if message["type"] == "http.response.start" and before:
+                record_sizes(MutableHeaders(scope=message), before, after)
+            await send(message)
 
-        # Attach stats headers
-        if original_tokens > 0:
-            savings_pct = int((1 - compressed_tokens / original_tokens) * 100)
-            response.headers["X-TokenPak-Original-Tokens"] = str(original_tokens)
-            response.headers["X-TokenPak-Compressed-Tokens"] = str(compressed_tokens)
-            response.headers["X-TokenPak-Savings-Pct"] = str(savings_pct)
+        await self.app(scope, replay, report)
 
-        return response
+    def _compress_fields(self, body: dict) -> tuple[int, int, bool]:
+        before = after = 0
+        changed = False
+        for key in self.compress_fields:
+            value = body.get(key)
+            if isinstance(value, str):
+                tokens = len(value) // 4
+                before += tokens
+                if tokens >= self.min_tokens:
+                    body[key] = self.engine.compact(value)
+                    changed |= body[key] != value
+                after += len(body[key]) // 4
+        return before, after, changed
 
-    def _compress_fields(self, obj, depth=0) -> tuple:
-        """Recursively compress string fields in JSON body."""
-        original_tokens = 0
-        compressed_tokens = 0
-
-        if isinstance(obj, dict):
-            for key, value in obj.items():
-                if key in self.compress_fields and isinstance(value, str):
-                    orig_t = len(value) // 4
-                    if orig_t >= self.min_tokens:
-                        compressed = self.engine.compact(value)
-                        comp_t = len(compressed) // 4
-                        obj[key] = compressed
-                        original_tokens += orig_t
-                        compressed_tokens += comp_t
-                    else:
-                        original_tokens += orig_t
-                        compressed_tokens += orig_t
-                elif isinstance(value, (dict, list)) and depth < 3:
-                    value, ot, ct = self._compress_fields(value, depth + 1)
-                    original_tokens += ot
-                    compressed_tokens += ct
-        elif isinstance(obj, list):
-            for i, item in enumerate(obj):
-                item, ot, ct = self._compress_fields(item, depth + 1)
-                obj[i] = item
-                original_tokens += ot
-                compressed_tokens += ct
-
-        return obj, original_tokens, compressed_tokens
-
-
-# ---------------------------------------------------------------------------
-# App
-# ---------------------------------------------------------------------------
 
 app = FastAPI(title="TokenPak FastAPI Middleware Demo", version="1.0.0")
 
-# Attach middleware — runs on every request
-app.add_middleware(TokenPakMiddleware, compress_fields=["prompt", "content", "text", "query"])
+
+app.add_middleware(TokenPakMiddleware, compress_fields=["prompt", "query"])
 
 
 @app.exception_handler(RequestValidationError)
@@ -142,15 +122,11 @@ async def handle_request_validation_error(
 # Models
 # ---------------------------------------------------------------------------
 
+
 class CompletionRequest(BaseModel):
     prompt: str
     model: str = "gpt-4o"
     max_tokens: int = 1000
-
-
-class ChatRequest(BaseModel):
-    messages: list[dict]
-    model: str = "gpt-4o"
 
 
 class SearchRequest(BaseModel):
@@ -162,6 +138,7 @@ class SearchRequest(BaseModel):
 # Routes
 # ---------------------------------------------------------------------------
 
+
 @app.post("/v1/completions")
 async def create_completion(request: CompletionRequest):
     """
@@ -170,7 +147,9 @@ async def create_completion(request: CompletionRequest):
     """
     return {
         "received_prompt_tokens": len(request.prompt) // 4,
-        "prompt_preview": request.prompt[:200] + "..." if len(request.prompt) > 200 else request.prompt,
+        "prompt_preview": request.prompt[:200] + "..."
+        if len(request.prompt) > 200
+        else request.prompt,
         "model": request.model,
         "note": "Prompt was compressed by TokenPak middleware. Check X-TokenPak-* headers.",
     }
@@ -197,16 +176,22 @@ async def health():
 
 _demo_engine = HeuristicEngine()
 
+
 class DemoRequest(BaseModel):
     text: str
 
+
 @app.post("/demo/compress")
-async def demo_compress(request: DemoRequest):
+async def demo_compress(request: DemoRequest, response: Response):
     """Direct compression endpoint for testing."""
     original = request.text
-    compressed = _demo_engine.compact(original)
+    try:
+        compressed = await run_in_threadpool(_demo_engine.compact, original)
+    except ValueError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=422)
     orig_tokens = len(original) // 4
     comp_tokens = len(compressed) // 4
+    record_sizes(response.headers, orig_tokens, comp_tokens)
     return {
         "original_tokens": orig_tokens,
         "compressed_tokens": comp_tokens,
@@ -217,7 +202,8 @@ async def demo_compress(request: DemoRequest):
 
 if __name__ == "__main__":
     import uvicorn
+
     print("Starting FastAPI + TokenPak middleware...")
     print("API docs: http://localhost:8000/docs")
     print("Try: POST /demo/compress with {'text': 'your verbose text here'}")
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000)

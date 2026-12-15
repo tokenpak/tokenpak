@@ -10,15 +10,10 @@ Solution: Wrapper classes with fallback, retry, and circuit-breaker patterns.
 Setup: pip install tokenpak
 """
 
-import sys
-import os
-import time
 import logging
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
+import time
 
 from tokenpak import HeuristicEngine
-from tokenpak.engines.base import CompactionHints
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger("tokenpak.error_handling")
@@ -30,14 +25,15 @@ log = logging.getLogger("tokenpak.error_handling")
 
 _engine = HeuristicEngine()
 
+
 def safe_compress(text: str, fallback: str = None) -> str:
     """
     Compress with graceful fallback. Never raises — returns original on failure.
-    
+
     Args:
         text: Input text to compress.
         fallback: Custom fallback string. Defaults to original text.
-    
+
     Returns:
         Compressed text, or fallback/original if compression fails.
     """
@@ -57,7 +53,9 @@ def demo_safe_compress():
     print("=== Pattern 1: Safe Compress with Fallback ===\n")
 
     # Normal case
-    result = safe_compress("The verbose text that contains many redundant words and filler phrases.")
+    result = safe_compress(
+        "The verbose text that contains many redundant words and filler phrases."
+    )
     print(f"  Normal:  {len(result)} chars (compressed)")
 
     # Empty input
@@ -78,10 +76,11 @@ def demo_safe_compress():
 # Pattern 2: Retry with backoff
 # ---------------------------------------------------------------------------
 
+
 def compress_with_retry(text: str, max_attempts: int = 3, base_delay: float = 0.1) -> str:
     """
     Compress with exponential backoff retry.
-    
+
     Useful when compression is backed by a network service (e.g., HTTP compression proxy).
     """
     last_error = None
@@ -90,8 +89,10 @@ def compress_with_retry(text: str, max_attempts: int = 3, base_delay: float = 0.
             return _engine.compact(text)
         except Exception as e:
             last_error = e
-            delay = base_delay * (2 ** attempt)
-            log.warning(f"compress_with_retry: attempt {attempt + 1}/{max_attempts} failed, retrying in {delay:.2f}s")
+            delay = base_delay * (2**attempt)
+            log.warning(
+                f"compress_with_retry: attempt {attempt + 1}/{max_attempts} failed, retrying in {delay:.2f}s"
+            )
             time.sleep(delay)
 
     log.error(f"compress_with_retry: all {max_attempts} attempts failed, returning original")
@@ -100,7 +101,7 @@ def compress_with_retry(text: str, max_attempts: int = 3, base_delay: float = 0.
 
 def demo_retry():
     print("=== Pattern 2: Retry with Backoff ===\n")
-    
+
     text = "Important context that must be preserved through all retry attempts."
     result = compress_with_retry(text, max_attempts=2)
     print(f"  Result: {len(result)} chars")
@@ -111,12 +112,16 @@ def demo_retry():
 # Pattern 3: Input validation
 # ---------------------------------------------------------------------------
 
+
 class CompressionError(Exception):
     """Base class for TokenPak compression errors."""
+
     pass
+
 
 class InputTooLargeError(CompressionError):
     pass
+
 
 class InputTooSmallError(CompressionError):
     pass
@@ -152,7 +157,10 @@ def demo_validation():
 
     cases = [
         ("short", "Hi"),
-        ("valid", "The quarterly report shows improvement in key metrics across all divisions, with revenue up 23%."),
+        (
+            "valid",
+            "The quarterly report shows improvement in key metrics across all divisions, with revenue up 23%.",
+        ),
         ("wrong type", 12345),
     ]
 
@@ -173,15 +181,16 @@ def demo_validation():
 # Pattern 4: Circuit breaker
 # ---------------------------------------------------------------------------
 
+
 class CompressionCircuitBreaker:
     """
     Circuit breaker for compression service.
-    
+
     States:
         CLOSED   → normal operation
         OPEN     → failing, reject requests fast
         HALF_OPEN → testing if service recovered
-    
+
     Use when compression is backed by an external service.
     """
 
@@ -231,13 +240,13 @@ class CompressionCircuitBreaker:
 
 def demo_circuit_breaker():
     print("=== Pattern 4: Circuit Breaker ===\n")
-    
+
     cb = CompressionCircuitBreaker(failure_threshold=3, recovery_timeout=5.0)
     text = "The system experienced significant performance degradation due to resource contention."
 
     for i in range(5):
         result = cb.compress(text)
-        print(f"  Request {i+1}: state={cb._state}, result_len={len(result)}")
+        print(f"  Request {i + 1}: state={cb._state}, result_len={len(result)}")
     print()
 
 
@@ -247,10 +256,11 @@ def demo_circuit_breaker():
 
 import threading
 
+
 def compress_with_timeout(text: str, timeout_seconds: float = 5.0) -> str:
     """
     Compress with a hard timeout — fallback to original if too slow.
-    
+
     Critical for real-time applications where latency matters more than savings.
     """
     result_container = [None]
@@ -279,7 +289,7 @@ def compress_with_timeout(text: str, timeout_seconds: float = 5.0) -> str:
 
 def demo_timeout():
     print("=== Pattern 5: Timeout Handling ===\n")
-    
+
     text = "Context that must be delivered within latency budget regardless of compression outcome."
     result = compress_with_timeout(text, timeout_seconds=10.0)
     print(f"  Result ({len(result)} chars): compressed within timeout")

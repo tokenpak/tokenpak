@@ -11,14 +11,9 @@ Expected savings: varies by input; measure in your own workflow.
 Setup: pip install tokenpak
 """
 
-import sys
-import os
 import json
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
-
 from tokenpak import HeuristicEngine
-
 
 engine = HeuristicEngine()
 
@@ -69,10 +64,25 @@ GITHUB_ISSUE = {
     - [ ] Documentation and examples
     """,
     "labels": [
-        {"id": 111, "name": "enhancement", "color": "a2eeef", "description": "New feature or request"},
+        {
+            "id": 111,
+            "name": "enhancement",
+            "color": "a2eeef",
+            "description": "New feature or request",
+        },
         {"id": 222, "name": "api", "color": "0075ca", "description": "API-related changes"},
     ],
-    "reactions": {"total_count": 12, "+1": 10, "-1": 0, "laugh": 0, "hooray": 2, "confused": 0, "heart": 0, "rocket": 0, "eyes": 0},
+    "reactions": {
+        "total_count": 12,
+        "+1": 10,
+        "-1": 0,
+        "laugh": 0,
+        "hooray": 2,
+        "confused": 0,
+        "heart": 0,
+        "rocket": 0,
+        "eyes": 0,
+    },
     "url": "https://api.github.com/repos/example/tokenpak/issues/42",
     "html_url": "https://github.com/example/tokenpak/issues/42",
     "repository_url": "https://api.github.com/repos/example/tokenpak",
@@ -151,7 +161,11 @@ def compress_api_payload(payload: dict, prose_fields: list[str] = None) -> dict:
 
     compressed, orig_chars, comp_chars = compress_recursive(payload)
     savings_pct = (1 - comp_chars / orig_chars) * 100 if orig_chars > 0 else 0
-    return compressed, {"original_chars": orig_chars, "compressed_chars": comp_chars, "savings_pct": savings_pct}
+    return compressed, {
+        "original_chars": orig_chars,
+        "compressed_chars": comp_chars,
+        "savings_pct": savings_pct,
+    }
 
 
 def main():
@@ -165,17 +179,23 @@ def main():
     compressed_json_size = len(json.dumps(compressed_issue))
 
     print(f"  Raw API response:    {raw_json_size:,} chars (~{raw_json_size // 4} tokens)")
-    print(f"  After extract+compress: {compressed_json_size:,} chars (~{compressed_json_size // 4} tokens)")
-    print(f"  Total reduction:     {(1 - compressed_json_size/raw_json_size)*100:.0f}%")
-    print(f"  Body compression:    {orig_len}→{comp_len} chars ({(1 - comp_len/orig_len)*100:.0f}% saved)\n")
-    print(f"  LLM-ready payload:")
+    print(
+        f"  After extract+compress: {compressed_json_size:,} chars (~{compressed_json_size // 4} tokens)"
+    )
+    print(f"  Total reduction:     {(1 - compressed_json_size / raw_json_size) * 100:.0f}%")
+    print(
+        f"  Body compression:    {orig_len}→{comp_len} chars ({(1 - comp_len / orig_len) * 100:.0f}% saved)\n"
+    )
+    print("  LLM-ready payload:")
     print(json.dumps(compressed_issue, indent=2)[:600] + "...")
 
     # --- Approach 2: Generic recursive compression ---
-    print(f"\n\n📥 Approach 2: Generic Recursive Compression\n")
+    print("\n\n📥 Approach 2: Generic Recursive Compression\n")
     compressed_payload, stats = compress_api_payload(GITHUB_ISSUE)
-    print(f"  Compressed {stats['original_chars']:,}→{stats['compressed_chars']:,} prose chars ({stats['savings_pct']:.0f}% saved)")
-    print(f"  All other fields (IDs, dates, counts) preserved exactly")
+    print(
+        f"  Compressed {stats['original_chars']:,}→{stats['compressed_chars']:,} prose chars ({stats['savings_pct']:.0f}% saved)"
+    )
+    print("  All other fields (IDs, dates, counts) preserved exactly")
 
 
 if __name__ == "__main__":

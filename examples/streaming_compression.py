@@ -1,48 +1,39 @@
-"""Streaming compression for large inputs.
+"""Reduce repeated log lines in batches. Reads and writes one batch at a time."""
 
-Run:
-    python examples/streaming_compression.py
-"""
+from collections.abc import Iterable, Iterator
+from itertools import islice
 
-from __future__ import annotations
-
-from collections.abc import Iterator
+from tokenpak.compression.recipe_sdk import RecipeSDK
+from tokenpak.compression.recipes import get_oss_engine
 
 
-def count_tokens(text: str) -> int:
-    return len(text.split())
+def compress_batches(lines: Iterable[str], size: int = 50) -> Iterator[dict]:
+    """Limit the buffered line count. A run crossing a boundary is reduced in each batch."""
+    if size < 1:
+        raise ValueError("size must be positive")
+    sdk = RecipeSDK()
+    recipe = get_oss_engine().get_recipe("cp-log-output-compression")
+    if recipe is None:
+        raise RuntimeError("Missing bundled log recipe")
+    stream = iter(lines)
+    while batch := list(islice(stream, size)):
+        yield sdk.apply(recipe, input_text="\n".join(s.rstrip("\r\n") for s in batch))
 
 
-class TokenPakClient:
-    def compress(self, text: str) -> str:
-        words = text.split()
-        return " ".join(words[: max(1, int(len(words) * 0.6))])
-
-
-def chunk_text(text: str, chunk_words: int = 60) -> Iterator[str]:
-    words = text.split()
-    for i in range(0, len(words), chunk_words):
-        yield " ".join(words[i : i + chunk_words])
+def sample_lines() -> Iterator[str]:
+    for i in range(200):
+        yield "ERROR build failed on step 95" if i == 95 else "INFO polling worker"
 
 
 def main() -> None:
-    client = TokenPakClient()
-    large_prompt = " ".join(["workflow context and constraints"] * 1200)
-
-    peak_in_memory_tokens = 0
-    streamed_output: list[str] = []
-
-    for chunk in chunk_text(large_prompt):
-        chunk_tokens = count_tokens(chunk)
-        peak_in_memory_tokens = max(peak_in_memory_tokens, chunk_tokens)
-        streamed_output.append(client.compress(chunk))
-
-    compressed = "\n".join(streamed_output)
-
-    print(f"Input tokens:      {count_tokens(large_prompt)}")
-    print(f"Output tokens:     {count_tokens(compressed)}")
-    print(f"Peak chunk tokens: {peak_in_memory_tokens}")
-    print("Memory efficiency: only one chunk processed at a time")
+    before = after = peak = 0
+    for result in compress_batches(sample_lines()):
+        before += result["input_tokens"]
+        after += result["output_tokens"]
+        peak = max(peak, result["input_tokens"])
+        print(result["output"])
+    print(f"Estimated batch totals  {before} -> {after} tokens")
+    print(f"Largest input batch     {peak} tokens")
 
 
 if __name__ == "__main__":

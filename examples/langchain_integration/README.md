@@ -1,51 +1,13 @@
-# LangChain Integration Example
+# LangChain history and retrieval
 
-**Problem:** LangChain chains pass verbose documents, chat history, and retrieved context to LLMs — often wasting a large share of tokens on redundant content.
+Run `python examples/langchain_integration/main.py` with the matching TokenPak
+checkout installed. The script uses local data and makes no provider requests.
 
-**Solution:** Drop-in TokenPak-backed components:
-- `TokenPakChatMessageHistory`: Compresses older turns automatically
-- `TokenPakDocumentCompressor`: Shrinks retrieved docs before they hit the LLM
+`TokenPakMemory` keeps an excerpt of older conversation when its content
+budget fills. Read the resulting role and content dictionaries with
+`get_history()`. The excerpt is literal text and can omit details.
 
-## What This Shows
-
-- LangChain-compatible `ChatMessageHistory` with automatic compression
-- RAG pipeline document compression
-- Compression that preserves recent context (sliding window)
-
-## Setup
-
-```bash
-pip install -r requirements.txt
-```
-
-## Run
-
-```bash
-python main.py
-```
-
-## LangChain Integration
-
-```python
-from main import TokenPakChatMessageHistory, TokenPakDocumentCompressor
-from langchain.chains import ConversationChain
-
-# Drop-in for any LangChain memory
-history = TokenPakChatMessageHistory(max_tokens=2000, keep_recent_turns=4)
-messages = history.messages  # Automatically compressed when over budget
-
-# RAG document compression
-compressor = TokenPakDocumentCompressor(target_tokens=200)
-compressed_docs = compressor.compress_documents(retrieved_docs, query)
-```
-
-## Token Budget Impact
-
-| History | Without TokenPak | With TokenPak | Savings |
-|---|---|---|---|
-| 10 turns | ~2,000 | ~1,100 | 45% |
-| 20 turns | ~4,000 | ~1,700 | 58% |
-
-## Time to Complete
-
-~15 minutes
+`TokenPakRetriever` takes any retriever with `invoke` or
+`get_relevant_documents`. Swap `LocalDocs()` for a configured retriever to
+use native documents. Inspect `get_compression_stats()` after each call.
+Budget separately for the question, prompt formatting, tools and answer.
