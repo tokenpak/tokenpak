@@ -13,7 +13,7 @@ TokenPak's only when its digest is one TokenPak recorded, so a same-name value
 the user wrote, or a TokenPak value the user edited, is never replaced or
 deleted.
 
-The lock file and the record live in a ``.tokenpak-companion`` folder beside
+The lock file and the record live in a ``.tpk-companion`` folder beside
 the real file (after symlinks are resolved). Lock files are kept after an
 uninstall: deleting a lock file that another process may be waiting on would
 let two processes hold "the" lock at once.
@@ -32,7 +32,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, cast
 
-STATE_DIR_NAME = ".tokenpak-companion"
+STATE_DIR_NAME = ".tpk-companion"
 _LOCK_SUFFIX = ".lock"
 _RECORD_SUFFIX = ".owned.json"
 _RECORD_VERSION = 1

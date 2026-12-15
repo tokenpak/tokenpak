@@ -49,14 +49,14 @@ TokenPak changes only what it can prove it wrote:
   read as rules) and `tokenpak gemini doctor` says why. Uninstall gives your
   file back as it was and deletes `GEMINI.md` only when TokenPak created it.
 - In `settings.json`, `mcp_config.json` and `hooks.json` it records the digest of
-  each value it writes in `.tokenpak-companion/<file>.owned.json` beside the file.
+  each value it writes in `.tpk-companion/<file>.owned.json` beside the file.
   A same-name MCP server or hook that TokenPak did not write, or one you edited
   after install, is never replaced or removed; `tokenpak gemini doctor` reports
   it as a warning. Uninstall removes an emptied `mcpServers`, `hooks` or event
   list, or the whole file, only when TokenPak created it and it is still exactly
   as TokenPak last wrote it; anything you wrote again, restored from a backup or
   left after a failed write is kept.
-- Each update holds a lock (`.tokenpak-companion/<file>.lock`) across read,
+- Each update holds a lock (`.tpk-companion/<file>.lock`) across read,
   merge and write, so two TokenPak processes never undo each other's change.
   Lock files stay after `tokenpak gemini uninstall`, because removing a lock
   file that another process waits on would break the lock.
