@@ -313,6 +313,150 @@ class TestArgparseRouteMatchesDirectRoute:
     def test_budget_does_not_leak_out_of_a_test(self):
         assert "TOKENPAK_COMPANION_BUDGET" not in os.environ
 
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            ["-p", "hi"],
+            ["--model", "m", "-p", "hi"],
+            ["--cl", "agy", "hi"],
+            ["--inst", "hi"],
+            ["--b", "3", "hi"],
+            ["--client", "gemini", "-p", "hi"],
+            ["--budget", "2", "--model", "m"],
+        ],
+    )
+    @pytest.mark.parametrize("glob", [["--db", "x"], ["--db=x"], ["--db", "x", "--db", "y"]])
+    def test_client_flags_first_are_read_as_on_the_direct_route(self, monkeypatch, tail, glob):
+        direct = _dispatch_gemini(monkeypatch, ["gemini", *tail])
+        monkeypatch.delenv("TOKENPAK_COMPANION_BUDGET", raising=False)
+        routed = _dispatch_gemini(monkeypatch, [*glob, "gemini", *tail])
+        assert routed == direct
+        assert direct[0] == 0
+
+    def test_argparse_never_abbreviates_a_tokenpak_flag(self, monkeypatch, capsys):
+        """An abbreviated global option still goes through argparse; it refuses ``--cl``."""
+        code, calls, _ = _dispatch_gemini(monkeypatch, ["--d", "x", "gemini", "--cl", "agy", "hi"])
+        assert code == 2
+        assert calls == []
+
+    def test_wrapper_help_on_the_argparse_route(self, monkeypatch, capsys):
+        code, calls, _ = _dispatch_gemini(monkeypatch, ["--db", "x", "gemini", "--help"])
+        assert code == 0
+        assert calls == []
+        assert "tokenpak gemini" in capsys.readouterr().out
+
+
+class TestNoTuiAndTheSeparator:
+    @pytest.fixture(autouse=True)
+    def _restore_no_tui(self, monkeypatch):
+        from tokenpak import _interactive
+
+        monkeypatch.setattr(_interactive, "_NO_TUI_FLAG", _interactive._NO_TUI_FLAG)
+
+    @pytest.mark.parametrize(
+        ("tail", "launched"),
+        [
+            (["--", "--no-tui", "-p", "x"], ["--no-tui", "-p", "x"]),
+            (["-p", "x", "--", "--no-tui"], ["-p", "x", "--no-tui"]),
+        ],
+    )
+    def test_no_tui_after_separator_reaches_the_client(self, monkeypatch, tail, launched):
+        from tokenpak import _interactive
+
+        code, calls, _ = _dispatch_gemini(monkeypatch, ["gemini", "--client", "gemini", *tail])
+        assert code == 0
+        assert [c[2]["args"] for c in calls] == [launched]
+        assert _interactive._no_tui() is False
+
+    def test_no_tui_before_separator_is_still_tokenpaks(self, monkeypatch):
+        from tokenpak import _interactive
+
+        code, calls, _ = _dispatch_gemini(
+            monkeypatch, ["--no-tui", "gemini", "--client", "gemini", "-p", "x", "--", "y"]
+        )
+        assert code == 0
+        assert [c[2]["args"] for c in calls] == [["-p", "x", "y"]]
+        assert _interactive._no_tui() is True
+
+
+class TestDoctorAndUninstallArguments:
+    """``doctor`` and ``uninstall`` take only ``--client``; anything else stops them."""
+
+    @pytest.mark.parametrize("word", ["doctor", "uninstall"])
+    @pytest.mark.parametrize("extra", [["--help"], ["-h"], ["--client", "gemini", "--help"]])
+    def test_help_prints_usage_and_does_nothing(self, monkeypatch, capsys, word, extra):
+        module = __import__(f"tokenpak.companion.gemini.{word}", fromlist=["run"])
+        with patch.object(module, "run", return_value=0) as run:
+            assert module.main(extra) == 0
+        run.assert_not_called()
+        assert f"usage: tokenpak gemini {word}" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("word", ["doctor", "uninstall"])
+    @pytest.mark.parametrize(
+        "extra",
+        [["--dry-run"], ["extra"], ["--client"], ["--", "x"], ["--cliet", "gemini"], ["\udcff"]],
+    )
+    def test_unknown_argument_exits_2_and_does_nothing(self, monkeypatch, capsys, word, extra):
+        module = __import__(f"tokenpak.companion.gemini.{word}", fromlist=["run"])
+        with patch.object(module, "run", return_value=0) as run:
+            assert module.main(extra) == 2
+        run.assert_not_called()
+        err = capsys.readouterr().err
+        assert f"usage: tokenpak gemini {word}" in err
+        assert "Traceback" not in err
+
+    @pytest.mark.parametrize("word", ["doctor", "uninstall"])
+    @pytest.mark.parametrize(
+        ("extra", "client"),
+        [([], None), (["--client", "gemini"], "gemini"), (["--client=agy"], "agy")],
+    )
+    def test_client_still_selects(self, word, extra, client):
+        module = __import__(f"tokenpak.companion.gemini.{word}", fromlist=["run"])
+        with patch.object(module, "run", return_value=0) as run:
+            assert module.main(extra) == 0
+        run.assert_called_once_with(client=client)
+
+    @pytest.mark.parametrize("word", ["doctor", "uninstall"])
+    def test_native_words_after_a_subcommand_are_refused(self, monkeypatch, word):
+        from tokenpak import _cli_core
+
+        module = __import__(f"tokenpak.companion.gemini.{word}", fromlist=["run"])
+        monkeypatch.setattr(sys, "argv", ["tokenpak", "gemini", word, "--", "x"])
+        monkeypatch.setattr(_cli_core, "_is_first_run", lambda: False)
+        with patch.object(module, "run", return_value=0) as run:
+            with pytest.raises(SystemExit) as stopped:
+                _cli_core.main()
+        assert stopped.value.code == 2
+        run.assert_not_called()
+
+    def test_uninstall_help_end_to_end_keeps_the_setup(self, tmp_path):
+        client = _fake_native_client(tmp_path, "gemini")
+        env = _subprocess_env(tmp_path, TOKENPAK_GEMINI_BINARY=str(client))
+        settings = tmp_path / "home" / ".gemini" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text('{"theme": "x"}', encoding="utf-8")
+
+        def run(*argv):
+            return subprocess.run(
+                [sys.executable, "-m", "tokenpak.cli", "gemini", *argv],
+                capture_output=True,
+                text=True,
+                cwd=str(REPO_ROOT),
+                env=env,
+                timeout=120,
+            )
+
+        assert run("--client", "gemini", "--install-only").returncode == 0
+        installed = settings.read_bytes()
+        assert b"tokenpak-companion" in installed
+        res = run("uninstall", "--help")
+        assert res.returncode == 0, res.stderr
+        assert "usage: tokenpak gemini uninstall" in res.stdout
+        assert settings.read_bytes() == installed
+        res = run("uninstall", "--dry-run")
+        assert res.returncode == 2
+        assert settings.read_bytes() == installed
+
 
 @pytest.mark.skipif(os.name != "nt", reason="cmd.exe runs .cmd clients only on Windows")
 class TestBatchFileClientEndToEnd:

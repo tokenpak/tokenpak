@@ -289,22 +289,46 @@ def run(
     return 1 if any_fail else 0
 
 
-def _parse_client_arg(argv: list[str]) -> str | None:
+_USAGE = "usage: tokenpak gemini doctor [--client auto|antigravity|agy|gemini|gemini-cli|all]"
+
+
+def _parse_args(argv: list[str]) -> tuple[str | None, int | None]:
+    """Read ``--client``; return ``(client, None)`` or ``(None, exit code)``.
+
+    ``-h``/``--help`` prints the usage and stops with 0. Any other argument
+    stops with 2 before anything is read or changed.
+    """
+    client: str | None = None
     idx = 0
     while idx < len(argv):
         tok = argv[idx]
-        if tok == "--client" and idx + 1 < len(argv):
-            return argv[idx + 1]
+        if tok in ("-h", "--help"):
+            print(_USAGE)
+            return None, 0
+        if tok == "--client":
+            if idx + 1 >= len(argv):
+                print(_USAGE, file=sys.stderr)
+                print("tokenpak gemini doctor: --client requires a client name", file=sys.stderr)
+                return None, 2
+            client = client or argv[idx + 1]
+            idx += 2
+            continue
         if tok.startswith("--client="):
-            return tok.split("=", 1)[1]
-        idx += 1
-    return None
+            client = client or tok.split("=", 1)[1]
+            idx += 1
+            continue
+        print(_USAGE, file=sys.stderr)
+        print(f"tokenpak gemini doctor: unrecognized argument {tok!r}", file=sys.stderr)
+        return None, 2
+    return client, None
 
 
 def main(argv: list[str] | None = None, *, client: str | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    selected = _parse_client_arg(args) or client
-    return run(client=selected)
+    selected, stop = _parse_args(args)
+    if stop is not None:
+        return stop
+    return run(client=selected or client)
 
 
 if __name__ == "__main__":

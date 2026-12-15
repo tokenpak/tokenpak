@@ -3234,6 +3234,31 @@ def _claude_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
     )
 
 
+def _wrapper_after_global_flags(argv: list[str]) -> tuple[str, int, str] | None:
+    """``(command, index, db)`` when only ``--db`` options precede a wrapper.
+
+    Covers ``tokenpak --db X claude ...`` and ``tokenpak --db=X gemini ...``
+    (``--db`` is the only global option that takes a value). Anything else,
+    such as an abbreviated option, returns ``None`` and goes to argparse.
+    """
+    db: str | None = None
+    idx = 1
+    while idx < len(argv):
+        token = argv[idx]
+        if token == "--db" and idx + 1 < len(argv) and not argv[idx + 1].startswith("-"):
+            db = argv[idx + 1]
+            idx += 2
+            continue
+        if token.startswith("--db="):
+            db = token.split("=", 1)[1]
+            idx += 1
+            continue
+        break
+    if db is not None and idx < len(argv) and argv[idx] in ("claude", "gemini"):
+        return argv[idx], idx, db
+    return None
+
+
 def cmd_codex(args: CommandArgs) -> None:
     """Launch Codex with tokenpak companion active.
 
@@ -3452,14 +3477,17 @@ def cmd_gemini(args: CommandArgs) -> None:
     if budget is not None:
         os.environ["TOKENPAK_COMPANION_BUDGET"] = str(budget)
 
+    # ``doctor`` and ``uninstall`` take no client arguments: anything after a
+    # separator reaches them too, and they refuse it instead of ignoring it.
+    sub_args = [*before[1:], *(["--", *native] if native else [])]
     if before and before[0] == "doctor":
         from .companion.gemini.doctor import main as doctor_main
 
-        sys.exit(doctor_main(before[1:], client=client))
+        sys.exit(doctor_main(sub_args, client=client))
     if before and before[0] == "uninstall":
         from .companion.gemini.uninstall import main as uninstall_main
 
-        sys.exit(uninstall_main(before[1:], client=client))
+        sys.exit(uninstall_main(sub_args, client=client))
 
     install_only = bool(getattr(args, "install_only", False))
     from .companion.gemini.launcher import main as gemini_launch
@@ -3768,6 +3796,7 @@ def _build_codex_parser(sub: Subparsers) -> None:
 def _build_gemini_parser(sub: Subparsers) -> None:
     p = sub.add_parser(
         "gemini",
+        allow_abbrev=False,
         help="Launch Antigravity or Gemini CLI with companion active",
         description=(
             "Launch Google Antigravity CLI (`agy`) or Google Gemini CLI (`gemini`)\n"
@@ -7415,10 +7444,12 @@ def _bare_help(
 
 def main() -> None:
     # Strip --no-tui from argv before any other parsing so per-subcommand
-    # parsers don't need to know about it.
-    if "--no-tui" in sys.argv:
+    # parsers don't need to know about it. Words after ``--`` are arguments,
+    # not options: they are left as they are.
+    _cut = sys.argv.index("--") if "--" in sys.argv else len(sys.argv)
+    if "--no-tui" in sys.argv[:_cut]:
         _interactive._set_no_tui()
-        sys.argv = [a for a in sys.argv if a != "--no-tui"]
+        sys.argv = [a for a in sys.argv[:_cut] if a != "--no-tui"] + sys.argv[_cut:]
 
     parser = build_parser()
 
@@ -7534,6 +7565,20 @@ def main() -> None:
             _print_companion_wrapper_help("gemini")
             sys.exit(0)
         args = _gemini_namespace_from_tail(gemini_tail)
+    elif (_routed := _wrapper_after_global_flags(sys.argv)) is not None:
+        # Only global ``--db`` options come before ``claude`` or ``gemini``:
+        # read the rest exactly as the direct route does, so argparse never
+        # abbreviates TokenPak flags or refuses the client's own flags.
+        _wrapper, _wrapper_idx, _db = _routed
+        _wrapper_tail = sys.argv[_wrapper_idx + 1 :]
+        if _wants_wrapper_help(_wrapper_tail):
+            _print_companion_wrapper_help(_wrapper)
+            sys.exit(0)
+        if _wrapper == "claude":
+            args = _claude_namespace_from_tail(_wrapper_tail)
+        else:
+            args = _gemini_namespace_from_tail(_wrapper_tail)
+        args.db = _db
     else:
         args = parser.parse_args()
 
