@@ -18,6 +18,15 @@ TokenPak sits locally between Claude Code, Codex, or your LLM SDK and your upstr
 
 ---
 
+## Who benefits from TokenPak?
+
+- **Developers who switch between projects** can carry a short decision record into the next session. A useful handoff names the revision, what changed and where to verify it.
+- **Developers who run long coding sessions** can compare continuing a thread with starting fresh. Cache history helps explain why two similar requests can cost different amounts.
+- **People running unattended agents** can set spending limits and check whether a run is consuming its budget faster than expected.
+- **Teams sharing work across tools** can pass along a portable Pak with the task, key decisions and remaining checks. The next developer can verify those details against the current code.
+
+If you usually finish a task in one conversation, resuming that thread or keeping a short project note may be enough.
+
 ## Up and running in three commands
 
 Prerequisites: Python 3.10+ and an already authenticated coding-agent client (Claude Code, Codex, or an Anthropic/OpenAI SDK workflow).
