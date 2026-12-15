@@ -1,0 +1,1146 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Ownership, locking, redaction and argument-boundary tests for ``tokenpak gemini``.
+
+Each class covers one review finding of PR 736:
+
+* ``GEMINI.md`` updates and removal touch only a bounded, provably managed block.
+* Install and uninstall replace or delete only MCP entries and hooks that TokenPak
+  wrote, and never other peer data in the same file.
+* Read, merge and write of each config file and ``GEMINI.md`` run under one lock.
+* Startup, doctor and integrate output never show credentials from a configured URL.
+* Native arguments after ``--`` never reach TokenPak's subcommands or flags.
+
+All tests use temporary homes, explicit config paths and fake client binaries.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import threading
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from tokenpak._cli_core import _gemini_namespace_from_tail, cmd_gemini
+from tokenpak.cli.commands.integrate import run_integrate
+from tokenpak.companion.gemini import (
+    clients,
+    doctor,
+    gemini_md,
+    hooks,
+    launcher,
+    mcp_config,
+    uninstall,
+)
+
+SECRET = "redact-me-value"
+CREDENTIAL_URL = f"https://tpuser:{SECRET}@gateway.example.test/{SECRET}/v1?key={SECRET}#{SECRET}"
+
+
+def _isolated_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    env = {
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "PATH": str(tmp_path / "empty-bin"),
+        "TOKENPAK_HOME": str(tmp_path / "tokenpak-home"),
+        "TOKENPAK_COMPANION_JOURNAL_DIR": str(tmp_path / "journal"),
+    }
+    env.update(extra)
+    return env
+
+
+def _apply_env(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
+    for key in (
+        "TOKENPAK_ANTIGRAVITY_BINARY",
+        "TOKENPAK_GEMINI_BINARY",
+        "TOKENPAK_GEMINI_CLIENT",
+        "TOKENPAK_GEMINI_CONFIG_DIR",
+        "TOKENPAK_ANTIGRAVITY_CONFIG_DIR",
+        "GEMINI_CLI_HOME",
+        "GOOGLE_GEMINI_BASE_URL",
+        "TOKENPAK_PROXY_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+
+def _fake_binary(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _write_json(path: Path, data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# ── Finding 1: GEMINI.md managed block ───────────────────────────────────────
+
+USER_TAIL_CASES = {
+    "second-level heading": "## My rules\n\nAlways answer in French.\n",
+    "setext heading": "My rules\n========\n\nAlways answer in French.\n",
+    "setext second level": "My rules\n--------\n\nAlways answer in French.\n",
+    "html comment": "<!-- my-rules -->\nAlways answer in French.\n<!-- /my-rules -->\n",
+    "plain paragraph": "Always answer in French.\n",
+}
+
+
+class TestGeminiMdOwnership:
+    @pytest.mark.parametrize("case", sorted(USER_TAIL_CASES))
+    def test_update_and_removal_keep_user_rules_after_the_block(self, tmp_path, case):
+        md = tmp_path / "GEMINI.md"
+        head = "# Project rules\n\nUse tabs.\n"
+        md.write_text(head, encoding="utf-8")
+        gemini_md.install_gemini_md(md)
+        # The user appends rules after the TokenPak block.
+        tail = USER_TAIL_CASES[case]
+        md.write_text(md.read_text(encoding="utf-8") + "\n" + tail, encoding="utf-8")
+
+        gemini_md.install_gemini_md(md, style="lean")
+        updated = md.read_text(encoding="utf-8")
+        assert updated.startswith(head)
+        assert updated.endswith(tail)
+        assert updated.count(gemini_md.SECTION_MARKER) == 1
+
+        changed, _ = gemini_md.clean_gemini_md(md)
+        assert changed is True
+        remaining = md.read_text(encoding="utf-8")
+        assert gemini_md.SECTION_MARKER not in remaining
+        assert remaining.startswith(head)
+        assert remaining.endswith(tail)
+        assert "Always answer in French." in remaining
+
+    def test_install_then_uninstall_restores_original_bytes(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        original = "# Rules\n\n## Section\nKeep me.\n\n<!-- note -->\nlast line\n"
+        md.write_bytes(original.encode("utf-8"))
+        gemini_md.install_gemini_md(md)
+        gemini_md.install_gemini_md(md, style="lean")
+        gemini_md.clean_gemini_md(md)
+        assert md.read_bytes() == original.encode("utf-8")
+
+    def test_crlf_line_endings_are_preserved(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        original = b"# Rules\r\n\r\nUse tabs.\r\n"
+        md.write_bytes(original)
+        gemini_md.install_gemini_md(md)
+        installed = md.read_bytes()
+        assert installed.startswith(original)
+        assert b"\n" not in installed.replace(b"\r\n", b"")
+        gemini_md.clean_gemini_md(md)
+        assert md.read_bytes() == original
+
+    def test_fenced_example_with_marker_is_not_owned(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        fenced = (
+            "# Notes\n\n"
+            "```markdown\n"
+            "# TokenPak Companion\n\n"
+            "example text the user keeps\n"
+            "```\n\n"
+            "## After the fence\nUser rule.\n"
+        )
+        md.write_text(fenced, encoding="utf-8")
+        env = {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+
+        ok, detail = doctor.check_gemini_md(path=md, environ=env)
+        assert ok is False, detail
+
+        changed, _ = gemini_md.clean_gemini_md(md)
+        assert changed is False
+        assert md.read_text(encoding="utf-8") == fenced
+
+        gemini_md.install_gemini_md(md)
+        installed = md.read_text(encoding="utf-8")
+        assert installed.startswith(fenced)
+        assert installed.count(gemini_md.SECTION_MARKER) == 2
+
+        gemini_md.clean_gemini_md(md)
+        assert md.read_text(encoding="utf-8") == fenced
+
+    def test_user_edited_block_is_kept_by_install_and_uninstall(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        md.write_text("# Rules\n", encoding="utf-8")
+        gemini_md.install_gemini_md(md)
+        edited = md.read_text(encoding="utf-8").replace(
+            "Prefer targeted file reads", "Prefer MY OWN targeted file reads"
+        )
+        assert "MY OWN" in edited
+        md.write_text(edited, encoding="utf-8")
+
+        gemini_md.install_gemini_md(md, style="lean")
+        assert md.read_text(encoding="utf-8") == edited
+
+        changed, _ = gemini_md.clean_gemini_md(md)
+        assert changed is False
+        assert md.read_text(encoding="utf-8") == edited
+
+    def test_unmarked_heading_from_user_is_not_owned(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        user = "# TokenPak Companion\n\nMy own notes about TokenPak.\n\n## More\nkeep\n"
+        md.write_text(user, encoding="utf-8")
+        changed, _ = gemini_md.clean_gemini_md(md)
+        assert changed is False
+        assert md.read_text(encoding="utf-8") == user
+
+
+# ── Finding 2: MCP and hook ownership ────────────────────────────────────────
+
+USER_MCP_ENTRY = {"command": "node", "args": ["user-server.js"], "env": {"MODE": "mine"}}
+
+
+def _mcp_target(client: str, tmp_path: Path) -> Path:
+    name = "mcp_config.json" if client == "antigravity" else "settings.json"
+    return tmp_path / client / name
+
+
+class TestMcpOwnership:
+    @pytest.mark.parametrize("client", ["antigravity", "gemini"])
+    def test_same_name_user_entry_survives_install_and_uninstall(self, tmp_path, client):
+        target = _mcp_target(client, tmp_path)
+        _write_json(target, {"mcpServers": {mcp_config.SERVER_NAME: USER_MCP_ENTRY}})
+
+        mcp_config.register_mcp(client, env_vars={"K": "v"}, config_path=target)
+        assert _read_json(target)["mcpServers"][mcp_config.SERVER_NAME] == USER_MCP_ENTRY
+
+        mcp_config.unregister_mcp(client, config_path=target)
+        assert _read_json(target)["mcpServers"][mcp_config.SERVER_NAME] == USER_MCP_ENTRY
+
+    @pytest.mark.parametrize("client", ["antigravity", "gemini"])
+    def test_user_edit_after_install_is_kept(self, tmp_path, client):
+        target = _mcp_target(client, tmp_path)
+        mcp_config.register_mcp(client, env_vars={"K": "v1"}, config_path=target)
+        data = _read_json(target)
+        data["mcpServers"][mcp_config.SERVER_NAME]["env"]["K"] = "user-choice"
+        _write_json(target, data)
+        edited = _read_json(target)["mcpServers"][mcp_config.SERVER_NAME]
+
+        mcp_config.register_mcp(client, env_vars={"K": "v2"}, config_path=target)
+        assert _read_json(target)["mcpServers"][mcp_config.SERVER_NAME] == edited
+
+        mcp_config.unregister_mcp(client, config_path=target)
+        assert _read_json(target)["mcpServers"][mcp_config.SERVER_NAME] == edited
+
+    @pytest.mark.parametrize("client", ["antigravity", "gemini"])
+    def test_unchanged_value_from_older_install_is_updated_and_removed(self, tmp_path, client):
+        target = _mcp_target(client, tmp_path)
+        _write_json(target, {"other": 1, "mcpServers": {"peer": {"command": "peer"}}})
+        mcp_config.register_mcp(client, env_vars={"K": "old"}, config_path=target)
+        mcp_config.register_mcp(client, env_vars={"K": "new"}, config_path=target)
+        entry = _read_json(target)["mcpServers"][mcp_config.SERVER_NAME]
+        assert entry["env"] == {"K": "new"}
+
+        changed, _ = mcp_config.unregister_mcp(client, config_path=target)
+        assert changed is True
+        data = _read_json(target)
+        assert mcp_config.SERVER_NAME not in data["mcpServers"]
+        assert data["mcpServers"]["peer"] == {"command": "peer"}
+        assert data["other"] == 1
+
+    def test_user_empty_mcp_servers_object_is_kept_after_uninstall(self, tmp_path):
+        target = _mcp_target("gemini", tmp_path)
+        _write_json(target, {"mcpServers": {}, "theme": "dark"})
+        mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target)
+        mcp_config.unregister_mcp("gemini", config_path=target)
+        assert _read_json(target) == {"mcpServers": {}, "theme": "dark"}
+
+    def test_tokenpak_like_user_entry_is_not_reported_as_registered(self, tmp_path):
+        env = _isolated_env(tmp_path)
+        paths = clients.resolve_paths(env)
+        user_entry = {
+            "command": "python",
+            "args": ["-m", mcp_config.MCP_MODULE],
+            "env": {"TOKENPAK_PROXY_URL": "http://proxy.example.test"},
+        }
+        _write_json(paths.gemini_settings, {"mcpServers": {mcp_config.SERVER_NAME: user_entry}})
+        assert mcp_config.is_mcp_registered("gemini", environ=env) is False
+        status, _detail = doctor.check_client_mcp("gemini", environ=env)
+        assert status is not True
+
+
+USER_AGY_BLOCK = {
+    "enabled": True,
+    "Stop": [{"type": "command", "command": "my-own-stop.sh", "timeout": 3}],
+}
+
+
+class TestAntigravityHookOwnership:
+    def test_same_name_user_block_survives_install_and_uninstall(self, tmp_path):
+        target = tmp_path / "hooks.json"
+        _write_json(target, {hooks.ANTIGRAVITY_HOOK_KEY: USER_AGY_BLOCK, "peer": {"x": 1}})
+
+        hooks.install_antigravity_hooks(target)
+        assert _read_json(target)[hooks.ANTIGRAVITY_HOOK_KEY] == USER_AGY_BLOCK
+
+        hooks.clean_antigravity_hooks(target)
+        assert _read_json(target) == {hooks.ANTIGRAVITY_HOOK_KEY: USER_AGY_BLOCK, "peer": {"x": 1}}
+
+    def test_user_disabled_block_is_kept(self, tmp_path):
+        target = tmp_path / "hooks.json"
+        hooks.install_antigravity_hooks(target)
+        data = _read_json(target)
+        data[hooks.ANTIGRAVITY_HOOK_KEY]["enabled"] = False
+        _write_json(target, data)
+
+        hooks.install_antigravity_hooks(target)
+        assert _read_json(target)[hooks.ANTIGRAVITY_HOOK_KEY]["enabled"] is False
+        hooks.clean_antigravity_hooks(target)
+        assert _read_json(target)[hooks.ANTIGRAVITY_HOOK_KEY]["enabled"] is False
+
+    def test_owned_block_is_removed_and_peers_kept(self, tmp_path):
+        target = tmp_path / "hooks.json"
+        _write_json(target, {"peer": {"x": 1}})
+        hooks.install_antigravity_hooks(target)
+        changed, _ = hooks.clean_antigravity_hooks(target)
+        assert changed is True
+        assert _read_json(target) == {"peer": {"x": 1}}
+
+
+USER_LOOKALIKE_HOOK = {
+    "name": "tokenpak-companion-audit",
+    "type": "command",
+    "command": "my-audit.sh",
+}
+
+
+def _gemini_settings_with_peer_shapes() -> dict:
+    return {
+        "theme": "dark",
+        "hooks": {
+            "BeforeAgent": [{"matcher": "*", "hooks": [dict(USER_LOOKALIKE_HOOK)]}],
+            "Notification": [],
+            "BeforeTool": [{"matcher": "shell", "hooks": []}, "not-an-object", 3],
+            "Custom": {"user": "object"},
+            "AfterAgent": [{"matcher": "x"}],
+        },
+    }
+
+
+class TestGeminiHookOwnership:
+    def test_install_keeps_lookalike_hook_and_untouched_peer_shapes(self, tmp_path):
+        target = tmp_path / "settings.json"
+        original = _gemini_settings_with_peer_shapes()
+        _write_json(target, original)
+
+        hooks.install_gemini_hooks(target)
+        data = _read_json(target)
+        assert data["theme"] == "dark"
+        for event in ("Notification", "BeforeTool", "Custom"):
+            assert data["hooks"][event] == original["hooks"][event], event
+        assert data["hooks"]["BeforeAgent"][0] == original["hooks"]["BeforeAgent"][0]
+        assert data["hooks"]["AfterAgent"][0] == original["hooks"]["AfterAgent"][0]
+        ok, detail = hooks.check_gemini_hooks(target)
+        assert ok is True, detail
+
+    def test_uninstall_removes_only_owned_hooks_and_keeps_peer_shapes(self, tmp_path):
+        target = tmp_path / "settings.json"
+        original = _gemini_settings_with_peer_shapes()
+        _write_json(target, original)
+        hooks.install_gemini_hooks(target)
+        changed, _ = hooks.clean_gemini_hooks(target)
+        assert changed is True
+        assert _read_json(target) == original
+
+    def test_lookalike_name_alone_is_not_removed(self, tmp_path):
+        target = tmp_path / "settings.json"
+        settings = {"hooks": {"BeforeAgent": [{"matcher": "*", "hooks": [USER_LOOKALIKE_HOOK]}]}}
+        _write_json(target, settings)
+        changed, _ = hooks.clean_gemini_hooks(target)
+        assert changed is False
+        assert _read_json(target) == settings
+        assert hooks.check_gemini_hooks(target)[0] is False
+
+    def test_user_edit_of_installed_hook_is_kept(self, tmp_path):
+        target = tmp_path / "settings.json"
+        hooks.install_gemini_hooks(target)
+        data = _read_json(target)
+        data["hooks"]["AfterAgent"][0]["hooks"][0]["timeout"] = 99999
+        _write_json(target, data)
+        edited = data["hooks"]["AfterAgent"][0]
+
+        hooks.install_gemini_hooks(target)
+        assert edited in _read_json(target)["hooks"]["AfterAgent"]
+        hooks.clean_gemini_hooks(target)
+        assert _read_json(target)["hooks"]["AfterAgent"] == [edited]
+
+    def test_install_and_uninstall_round_trip_from_empty(self, tmp_path):
+        target = tmp_path / "settings.json"
+        _write_json(target, {"theme": "dark"})
+        hooks.install_gemini_hooks(target)
+        hooks.install_gemini_hooks(target)
+        data = _read_json(target)
+        for event, _name, _ms in hooks.GEMINI_EVENTS:
+            assert len(data["hooks"][event]) == 1
+        hooks.clean_gemini_hooks(target)
+        assert _read_json(target) == {"theme": "dark"}
+
+
+class TestPeerHandlingUsesOwnership:
+    def test_user_lookalike_peer_does_not_keep_gemini_md(self, tmp_path, monkeypatch):
+        gem = _fake_binary(tmp_path / "bin" / "gemini")
+        env = _isolated_env(tmp_path, TOKENPAK_GEMINI_BINARY=str(gem))
+        _apply_env(monkeypatch, env)
+        assert launcher.main([], client="gemini", install_only=True) == 0
+        paths = clients.resolve_paths(env)
+        # A user-written Antigravity block that names the TokenPak runner.
+        user_block = {"enabled": True}
+        for event, _ in hooks.ANTIGRAVITY_EVENTS:
+            user_block[event] = [
+                {"type": "command", "command": f"python -m {hooks.HOOK_RUNNER_MODULE} x"}
+            ]
+        _write_json(paths.antigravity_hooks_config, {hooks.ANTIGRAVITY_HOOK_KEY: user_block})
+
+        assert uninstall.run(client="gemini", environ=env) == 0
+        assert not paths.gemini_md.exists() or gemini_md.SECTION_MARKER not in (
+            paths.gemini_md.read_text(encoding="utf-8")
+        )
+        assert _read_json(paths.antigravity_hooks_config)[hooks.ANTIGRAVITY_HOOK_KEY] == user_block
+
+
+# ── Finding 3: one lock across read, merge and write ─────────────────────────
+
+
+def _pause_after_read(module, name: str, started: threading.Event, release: threading.Event):
+    original = getattr(module, name)
+    calls = {"n": 0}
+
+    def wrapper(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            started.set()
+            # Give the competing writer a chance to finish while this one holds
+            # the data it has already read. With a lock it cannot finish.
+            release.wait(timeout=1.5)
+        return original(*args, **kwargs)
+
+    return patch.object(module, name, wrapper)
+
+
+class TestConcurrentUpdates:
+    def _run_interleaved(self, first, second, pause_ctx, started, release):
+        errors: list[BaseException] = []
+
+        def run(fn):
+            try:
+                fn()
+            except BaseException as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        with pause_ctx:
+            t1 = threading.Thread(target=run, args=(first,))
+            t1.start()
+            assert started.wait(timeout=10)
+            t2 = threading.Thread(target=run, args=(second,))
+            t2.start()
+            t2.join(timeout=0.5)
+            if not t2.is_alive():
+                release.set()
+            t1.join(timeout=20)
+            t2.join(timeout=20)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert errors == []
+
+    def test_mcp_registration_does_not_roll_back_hook_update(self, tmp_path):
+        target = tmp_path / "settings.json"
+        _write_json(target, {"theme": "dark"})
+        started, release = threading.Event(), threading.Event()
+        self._run_interleaved(
+            lambda: mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target),
+            lambda: hooks.install_gemini_hooks(target),
+            _pause_after_read(mcp_config, "build_server_entry", started, release),
+            started,
+            release,
+        )
+        assert mcp_config.is_mcp_registered("gemini", config_path=target)
+        assert hooks.check_gemini_hooks(target)[0] is True
+        assert _read_json(target)["theme"] == "dark"
+
+    def test_hook_update_does_not_roll_back_mcp_registration(self, tmp_path):
+        target = tmp_path / "settings.json"
+        _write_json(target, {"theme": "dark"})
+        started, release = threading.Event(), threading.Event()
+        self._run_interleaved(
+            lambda: hooks.install_gemini_hooks(target),
+            lambda: mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target),
+            _pause_after_read(hooks, "generate_gemini_hooks_block", started, release),
+            started,
+            release,
+        )
+        assert mcp_config.is_mcp_registered("gemini", config_path=target)
+        assert hooks.check_gemini_hooks(target)[0] is True
+
+    def test_gemini_md_install_does_not_roll_back_removal(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        md.write_text("# Rules\n", encoding="utf-8")
+        gemini_md.install_gemini_md(md)
+        started, release = threading.Event(), threading.Event()
+        self._run_interleaved(
+            lambda: gemini_md.install_gemini_md(md, style="lean"),
+            lambda: gemini_md.clean_gemini_md(md),
+            _pause_after_read(gemini_md, "merge_gemini_md", started, release),
+            started,
+            release,
+        )
+        assert md.read_text(encoding="utf-8") == "# Rules\n"
+
+
+# ── Finding 4: redacted URLs in informational output ─────────────────────────
+
+
+class TestUrlRedaction:
+    @pytest.mark.parametrize("inherited", [False, True])
+    def test_launch_banner_redacts_and_child_keeps_value(
+        self, tmp_path, monkeypatch, capsys, inherited
+    ):
+        gem = _fake_binary(tmp_path / "bin" / "gemini")
+        extra = {"TOKENPAK_GEMINI_BINARY": str(gem), "TOKENPAK_PROXY_URL": CREDENTIAL_URL}
+        if inherited:
+            extra["GOOGLE_GEMINI_BASE_URL"] = CREDENTIAL_URL
+        env = _isolated_env(tmp_path, **extra)
+        _apply_env(monkeypatch, env)
+        captured: dict[str, object] = {}
+
+        def fake_run(cmd, child_env):
+            captured["env"] = child_env
+            return 0
+
+        with (
+            patch.object(launcher, "_local_proxy_is_healthy", return_value=True),
+            patch.object(launcher, "_run_client_process", side_effect=fake_run),
+        ):
+            assert launcher.main([], client="gemini") == 0
+        out = capsys.readouterr()
+        assert SECRET not in out.err + out.out
+        assert "gateway.example.test" in out.err
+        child_env = captured["env"]
+        assert isinstance(child_env, dict)
+        assert child_env["TOKENPAK_PROXY_URL"] == CREDENTIAL_URL
+        assert child_env["GOOGLE_GEMINI_BASE_URL"] == CREDENTIAL_URL
+
+    @pytest.mark.parametrize("healthy", [False, True])
+    def test_antigravity_banner_redacts(self, tmp_path, monkeypatch, capsys, healthy):
+        agy = _fake_binary(tmp_path / "bin" / "agy")
+        env = _isolated_env(
+            tmp_path, TOKENPAK_ANTIGRAVITY_BINARY=str(agy), TOKENPAK_PROXY_URL=CREDENTIAL_URL
+        )
+        _apply_env(monkeypatch, env)
+        with (
+            patch.object(launcher, "_local_proxy_is_healthy", return_value=healthy),
+            patch.object(launcher, "_run_client_process", return_value=0),
+        ):
+            assert launcher.main([], client="antigravity") == 0
+        out = capsys.readouterr()
+        assert SECRET not in out.err + out.out
+
+    @pytest.mark.parametrize("healthy", [False, True])
+    def test_doctor_proxy_check_redacts(self, healthy):
+        env = {"TOKENPAK_PROXY_URL": CREDENTIAL_URL}
+        with patch.object(doctor, "_local_proxy_is_healthy", return_value=healthy):
+            _status, detail = doctor.check_proxy_health(environ=env)
+        assert SECRET not in detail
+        assert "gateway.example.test" in detail
+
+    @pytest.mark.parametrize("key", ["antigravity", "gemini"])
+    def test_integrate_instructions_hide_credentials(self, key, capsys):
+        args = argparse.Namespace(
+            client=key, all=False, proxy_url=CREDENTIAL_URL, apply=False, revert=False
+        )
+        with patch("tokenpak.cli.commands.integrate._is_interactive", return_value=False):
+            assert run_integrate(args) == 0
+        out = capsys.readouterr()
+        assert SECRET not in out.out + out.err
+
+
+# ── Finding 5: native arguments after the separator ──────────────────────────
+
+
+class TestNativeArgumentBoundary:
+    @pytest.mark.parametrize("word", ["doctor", "uninstall"])
+    def test_subcommand_word_after_separator_is_forwarded(self, word):
+        ns = _gemini_namespace_from_tail(["--client", "gemini", "--", word, "--client", "x"])
+        with (
+            patch("tokenpak.companion.gemini.doctor.main", return_value=0) as doc,
+            patch("tokenpak.companion.gemini.uninstall.main", return_value=0) as un,
+            patch("tokenpak.companion.gemini.launcher.main", return_value=0) as launch,
+        ):
+            with pytest.raises(SystemExit) as exc:
+                cmd_gemini(ns)
+        assert exc.value.code == 0
+        doc.assert_not_called()
+        un.assert_not_called()
+        launch.assert_called_once()
+        assert launch.call_args.kwargs["args"] == [word, "--client", "x"]
+        assert launch.call_args.kwargs["client"] == "gemini"
+        assert launch.call_args.kwargs["install_only"] is False
+
+    @pytest.mark.parametrize("word", ["doctor", "uninstall"])
+    def test_subcommand_word_before_separator_still_routes(self, word):
+        ns = _gemini_namespace_from_tail([word, "--client", "gemini"])
+        target = f"tokenpak.companion.gemini.{word}.main"
+        with patch(target, return_value=0) as sub:
+            with pytest.raises(SystemExit):
+                cmd_gemini(ns)
+        sub.assert_called_once_with([], client="gemini")
+
+    def test_setup_only_flag_after_separator_reaches_client(self, tmp_path, monkeypatch):
+        gem = _fake_binary(tmp_path / "bin" / "gemini")
+        env = _isolated_env(tmp_path, TOKENPAK_GEMINI_BINARY=str(gem))
+        _apply_env(monkeypatch, env)
+        captured: dict[str, object] = {}
+
+        def fake_run(cmd, child_env):
+            captured["cmd"] = cmd
+            return 0
+
+        ns = _gemini_namespace_from_tail(["--client", "gemini", "--", "--install-only", "-p", "x"])
+        with (
+            patch.object(launcher, "_local_proxy_is_healthy", return_value=False),
+            patch.object(launcher, "_run_client_process", side_effect=fake_run),
+        ):
+            with pytest.raises(SystemExit) as exc:
+                cmd_gemini(ns)
+        assert exc.value.code == 0
+        assert captured["cmd"] == [str(gem), "--install-only", "-p", "x"]
+
+    def test_launcher_forwards_setup_only_word_verbatim(self, tmp_path, monkeypatch):
+        agy = _fake_binary(tmp_path / "bin" / "agy")
+        env = _isolated_env(tmp_path, TOKENPAK_ANTIGRAVITY_BINARY=str(agy))
+        _apply_env(monkeypatch, env)
+        captured: dict[str, object] = {}
+
+        def fake_run(cmd, child_env):
+            captured["cmd"] = cmd
+            return 0
+
+        with (
+            patch.object(launcher, "_local_proxy_is_healthy", return_value=False),
+            patch.object(launcher, "_run_client_process", side_effect=fake_run),
+        ):
+            assert launcher.main(["--install-only"], client="antigravity") == 0
+        assert captured["cmd"] == [str(agy), "--install-only"]
+
+
+# ── Inputs: ownership records, config files and GEMINI.md guards ─────────────
+
+DEEP_ARRAY = "[" * 100_000 + "]" * 100_000
+DEEP_OBJECT = '{"a":' * 100_000 + "1" + "}" * 100_000
+HUGE_INT = "1" * 5000
+MALFORMED_DOCUMENTS = {
+    "deep array": DEEP_ARRAY.encode(),
+    "deep object": DEEP_OBJECT.encode(),
+    "huge integer": HUGE_INT.encode(),
+    "invalid utf-8": b"\xff\xfe{",
+    "list root": b"[]",
+    "null root": b"null",
+    "string root": b'"x"',
+    "number root": b"1.5",
+    "bool root": b"true",
+}
+
+
+def _record_file(config: Path) -> Path:
+    return config.parent / ".tokenpak-companion" / f"{config.name}.owned.json"
+
+
+RECORD_SHAPES = {
+    **MALFORMED_DOCUMENTS,
+    "empty file": b"",
+    "object without version": b'{"owned": {}}',
+    "wrong version": b'{"version": 2, "owned": {}}',
+    "version as text": b'{"version": "1", "owned": {}}',
+    "owned list": b'{"version": 1, "owned": []}',
+    "owned null": b'{"version": 1, "owned": null}',
+    "owned string": b'{"version": 1, "owned": "x"}',
+    "owned number": b'{"version": 1, "owned": 3}',
+    "owned bool": b'{"version": 1, "owned": true}',
+    "owned empty object": b'{"version": 1, "owned": {}}',
+    "digests object": b'{"version": 1, "owned": {"mcpServers/tokenpak-companion": {}}}',
+    "digests empty": b'{"version": 1, "owned": {"mcpServers/tokenpak-companion": []}}',
+    "digests numbers": b'{"version": 1, "owned": {"mcpServers/tokenpak-companion": [1, null]}}',
+    "digest surrogate": b'{"version": 1, "owned": {"mcpServers/tokenpak-companion": ["\\ud800"]}}',
+}
+
+
+class TestOwnershipRecordInputs:
+    @pytest.mark.parametrize("shape", sorted(RECORD_SHAPES))
+    def test_unreadable_record_proves_nothing(self, tmp_path, shape):
+        target = _mcp_target("gemini", tmp_path)
+        mcp_config.register_mcp("gemini", env_vars={"K": "v1"}, config_path=target)
+        installed = _read_json(target)
+        _record_file(target).write_bytes(RECORD_SHAPES[shape])
+
+        mcp_config.register_mcp("gemini", env_vars={"K": "v2"}, config_path=target)
+        assert _read_json(target) == installed
+        changed, _ = mcp_config.unregister_mcp("gemini", config_path=target)
+        assert changed is False
+        assert _read_json(target) == installed
+        assert mcp_config.is_mcp_registered("gemini", config_path=target) is False
+
+    @pytest.mark.parametrize(
+        "created", ["[1, null]", "null", '"mcpServers"', "{}", "true", "[]"], ids=str
+    )
+    def test_malformed_created_list_only_keeps_containers(self, tmp_path, created):
+        target = _mcp_target("gemini", tmp_path)
+        mcp_config.register_mcp("gemini", env_vars={"K": "v1"}, config_path=target)
+        record = json.loads(_record_file(target).read_text(encoding="utf-8"))
+        text = json.dumps(record).replace(json.dumps(record["created"]), created)
+        _record_file(target).write_text(text, encoding="utf-8")
+
+        changed, _ = mcp_config.unregister_mcp("gemini", config_path=target)
+        assert changed is True
+        assert _read_json(target) == {"mcpServers": {}}
+
+    def test_record_and_lock_live_beside_the_file(self, tmp_path):
+        target = _mcp_target("gemini", tmp_path)
+        mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target)
+        state = target.parent / ".tokenpak-companion"
+        assert (state / "settings.json.lock").exists()
+        assert _record_file(target).exists()
+        mcp_config.unregister_mcp("gemini", config_path=target)
+        assert not target.exists()
+        assert not _record_file(target).exists()
+        assert (state / "settings.json.lock").exists()
+
+
+class TestConfigFileInputs:
+    @pytest.mark.parametrize("shape", sorted(MALFORMED_DOCUMENTS))
+    def test_malformed_config_fails_closed_everywhere(self, tmp_path, shape):
+        target = tmp_path / "settings.json"
+        target.write_bytes(MALFORMED_DOCUMENTS[shape])
+        before = target.read_bytes()
+
+        with pytest.raises(ValueError):
+            mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target)
+        with pytest.raises(ValueError):
+            hooks.install_gemini_hooks(target)
+        assert mcp_config.unregister_mcp("gemini", config_path=target)[0] is False
+        assert hooks.clean_gemini_hooks(target)[0] is False
+        assert mcp_config.mcp_registration_state("gemini", config_path=target)[0] == "invalid"
+        assert hooks.gemini_hooks_state(target)[0] == "invalid"
+        assert mcp_config.is_mcp_registered("gemini", config_path=target) is False
+        assert target.read_bytes() == before
+
+        agy = tmp_path / "hooks.json"
+        agy.write_bytes(MALFORMED_DOCUMENTS[shape])
+        with pytest.raises(ValueError):
+            hooks.install_antigravity_hooks(agy)
+        assert hooks.clean_antigravity_hooks(agy)[0] is False
+        assert hooks.antigravity_hooks_state(agy)[0] == "invalid"
+        assert agy.read_bytes() == MALFORMED_DOCUMENTS[shape]
+
+    @pytest.mark.parametrize("value", ["[]", "null", '"x"', "1", "true"], ids=str)
+    def test_non_object_containers_fail_closed(self, tmp_path, value):
+        target = tmp_path / "settings.json"
+        target.write_text(f'{{"mcpServers": {value}, "hooks": {value}}}', encoding="utf-8")
+        before = target.read_bytes()
+        with pytest.raises(ValueError, match="mcpServers"):
+            mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target)
+        with pytest.raises(ValueError, match="hooks"):
+            hooks.install_gemini_hooks(target)
+        assert target.read_bytes() == before
+        assert mcp_config.mcp_registration_state("gemini", config_path=target)[0] == "invalid"
+
+    def test_empty_config_file_is_treated_as_empty_object(self, tmp_path):
+        target = tmp_path / "settings.json"
+        target.write_bytes(b"")
+        mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target)
+        hooks.install_gemini_hooks(target)
+        assert mcp_config.is_mcp_registered("gemini", config_path=target)
+        assert hooks.check_gemini_hooks(target)[0] is True
+
+    @pytest.mark.parametrize("value", ["null", "{}", '"x"', "3"], ids=str)
+    def test_non_list_value_of_tokenpak_event_is_left_alone(self, tmp_path, value):
+        target = tmp_path / "settings.json"
+        target.write_text(f'{{"hooks": {{"BeforeAgent": {value}}}}}', encoding="utf-8")
+        notes = hooks._install_gemini(target)
+        assert any("BeforeAgent" in note for note in notes)
+        data = _read_json(target)
+        assert data["hooks"]["BeforeAgent"] == json.loads(value)
+        assert hooks.check_gemini_hooks(target)[0] is False
+        hooks.clean_gemini_hooks(target)
+        assert _read_json(target) == {"hooks": {"BeforeAgent": json.loads(value)}}
+
+    def test_user_empty_event_list_and_group_without_hooks_are_kept(self, tmp_path):
+        target = tmp_path / "settings.json"
+        original = {
+            "hooks": {
+                "SessionStart": [],
+                "BeforeAgent": [{"matcher": "*"}],
+                "AfterAgent": [{"matcher": "*", "hooks": "not-a-list"}],
+            }
+        }
+        _write_json(target, original)
+        hooks.install_gemini_hooks(target)
+        assert hooks.check_gemini_hooks(target)[0] is True
+        hooks.clean_gemini_hooks(target)
+        assert _read_json(target) == original
+
+    def test_unencodable_env_value_names_the_field(self, tmp_path):
+        target = _mcp_target("gemini", tmp_path)
+        _write_json(target, {"theme": "dark"})
+        before = target.read_bytes()
+        with pytest.raises(ValueError, match="TOKENPAK_PROXY_URL"):
+            mcp_config.register_mcp(
+                "gemini",
+                env_vars={"TOKENPAK_PROXY_URL": "http://\ud800.example.test"},
+                config_path=target,
+            )
+        assert target.read_bytes() == before
+
+
+BEGIN_PREFIX = "<!-- tokenpak-companion:begin sha256="
+END_MARKER = "<!-- tokenpak-companion:end -->"
+
+
+def _digest(body: str) -> str:
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _block(body: str) -> str:
+    """The documented managed-block format, built independently of the module."""
+    return f"{BEGIN_PREFIX}{_digest(body)} -->\n{body}\n{END_MARKER}\n"
+
+
+GOOD_BODY = "# TokenPak Companion\n\nbody line"
+
+
+class TestGeminiMdGuards:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "```\n" + _block(GOOD_BODY) + "```\n",
+            "~~~md\n" + _block(GOOD_BODY) + "~~~\n",
+            "````\n```\n" + _block(GOOD_BODY) + "````\n",
+            "<!--\n" + _block(GOOD_BODY) + "-->\n",
+            " " + _block(GOOD_BODY),
+            _block(GOOD_BODY).replace(" -->\n", " --> trailing\n", 1),
+            _block(GOOD_BODY).replace("sha256=", "SHA256=", 1),
+            _block(GOOD_BODY).replace("tokenpak-companion:begin", "tokenpak-companion:Begin", 1),
+            _block(GOOD_BODY).replace(END_MARKER, END_MARKER + " "),
+        ],
+        ids=[
+            "backtick fence",
+            "tilde fence",
+            "long fence not closed by short",
+            "html comment",
+            "indented begin",
+            "text after begin",
+            "upper-case prefix",
+            "wrong begin word",
+            "text after end",
+        ],
+    )
+    def test_marker_lines_that_are_not_exact_are_not_owned(self, tmp_path, text):
+        md = tmp_path / "GEMINI.md"
+        md.write_bytes(text.encode("utf-8"))
+        assert gemini_md.clean_gemini_md(md)[0] is False
+        assert md.read_bytes() == text.encode("utf-8")
+        ok, _ = doctor.check_gemini_md(path=md, environ={})
+        assert ok is not True
+
+    def test_upper_case_digest_is_not_owned(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        block = _block(GOOD_BODY)
+        digest = _digest(GOOD_BODY)
+        text = block.replace(digest, digest.upper())
+        md.write_text(text, encoding="utf-8")
+        assert gemini_md.clean_gemini_md(md)[0] is False
+        assert md.read_text(encoding="utf-8") == text
+
+    def test_exact_block_is_owned(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        md.write_text("# Mine\n\n" + _block(GOOD_BODY), encoding="utf-8")
+        assert doctor.check_gemini_md(path=md, environ={})[0] is True
+        assert gemini_md.clean_gemini_md(md)[0] is True
+        assert md.read_text(encoding="utf-8") == "# Mine\n"
+
+    def test_backtick_info_with_backtick_is_not_a_fence(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        md.write_text("``` a`b\n" + _block(GOOD_BODY), encoding="utf-8")
+        assert gemini_md.clean_gemini_md(md)[0] is True
+
+    def test_four_space_indent_is_not_a_fence(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        md.write_text("    ```\n" + _block(GOOD_BODY), encoding="utf-8")
+        assert gemini_md.clean_gemini_md(md)[0] is True
+
+    def test_single_line_html_comment_does_not_hide_the_block(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        md.write_text("<!-- note -->\n" + _block(GOOD_BODY), encoding="utf-8")
+        assert gemini_md.clean_gemini_md(md)[0] is True
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            _block(GOOD_BODY).replace(END_MARKER + "\n", ""),
+            "intro\n" + END_MARKER + "\n",
+            _block(GOOD_BODY).replace(END_MARKER + "\n", "") + _block(GOOD_BODY),
+        ],
+        ids=["begin without end", "end without begin", "nested begin"],
+    )
+    def test_unmatched_markers_are_left_alone(self, tmp_path, text):
+        md = tmp_path / "GEMINI.md"
+        md.write_text(text, encoding="utf-8")
+        before = md.read_bytes()
+        gemini_md.install_gemini_md(md)
+        assert md.read_bytes() == before
+        ok, _ = doctor.check_gemini_md(path=md, environ={})
+        assert ok is False
+
+    def test_two_owned_blocks_are_both_updated_and_removed(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        md.write_text("a\n\n" + _block(GOOD_BODY) + "b\n\n" + _block(GOOD_BODY), encoding="utf-8")
+        gemini_md.install_gemini_md(md, style="lean")
+        text = md.read_text(encoding="utf-8")
+        assert text.count(END_MARKER) == 2
+        assert "body line" not in text
+        gemini_md.clean_gemini_md(md)
+        assert md.read_text(encoding="utf-8") == "a\n\nb\n"
+
+    def test_edited_and_owned_blocks_together(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        edited = _block(GOOD_BODY).replace("body line", "my line")
+        md.write_text(edited + "\n" + _block(GOOD_BODY), encoding="utf-8")
+        before = md.read_bytes()
+        gemini_md.install_gemini_md(md)
+        assert md.read_bytes() == before
+        assert gemini_md.clean_gemini_md(md)[0] is True
+        assert md.read_text(encoding="utf-8") == edited
+
+    @pytest.mark.parametrize(
+        ("original", "after_uninstall"),
+        [
+            ("", None),
+            ("﻿", None),
+            ("\n\n", None),
+            ("no newline", "no newline\n"),
+            ("﻿# BOM rules\n", "﻿# BOM rules\n"),
+        ],
+        ids=["empty", "bom only", "blank lines", "no final newline", "bom with text"],
+    )
+    def test_prefix_only_and_unterminated_files(self, tmp_path, original, after_uninstall):
+        md = tmp_path / "GEMINI.md"
+        md.write_bytes(original.encode("utf-8"))
+        gemini_md.install_gemini_md(md)
+        installed = md.read_text(encoding="utf-8")
+        assert installed.startswith(original.rstrip("\n"))
+        assert doctor.check_gemini_md(path=md, environ={})[0] is True
+        gemini_md.clean_gemini_md(md)
+        if after_uninstall is None:
+            assert not md.exists()
+        else:
+            assert md.read_bytes() == after_uninstall.encode("utf-8")
+
+    def test_block_at_end_without_newline_keeps_that_shape(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        md.write_text("x\n\n" + _block(GOOD_BODY).rstrip("\n"), encoding="utf-8")
+        gemini_md.install_gemini_md(md, style="lean")
+        text = md.read_text(encoding="utf-8")
+        assert text.endswith(END_MARKER)
+        assert doctor.check_gemini_md(path=md, environ={})[0] is True
+
+    def test_invalid_utf8_is_never_rewritten(self, tmp_path):
+        md = tmp_path / "GEMINI.md"
+        md.write_bytes(b"# Rules\n\xff\n")
+        with pytest.raises(ValueError, match="UTF-8"):
+            gemini_md.install_gemini_md(md)
+        with pytest.raises(ValueError, match="UTF-8"):
+            gemini_md.clean_gemini_md(md)
+        assert md.read_bytes() == b"# Rules\n\xff\n"
+        assert doctor.check_gemini_md(path=md, environ={})[0] is False
+
+
+# ── Ownership across install cycles and settings ─────────────────────────────
+
+
+class TestOwnershipSequences:
+    def test_value_equal_to_an_earlier_cycle_after_uninstall_is_the_users(self, tmp_path):
+        target = _mcp_target("antigravity", tmp_path)
+        mcp_config.register_mcp("antigravity", env_vars={"K": "v"}, config_path=target)
+        ours = _read_json(target)["mcpServers"][mcp_config.SERVER_NAME]
+        mcp_config.unregister_mcp("antigravity", config_path=target)
+        # The user writes back the value from the earlier cycle by hand.
+        _write_json(target, {"mcpServers": {mcp_config.SERVER_NAME: ours}})
+        mcp_config.register_mcp("antigravity", env_vars={"K": "other"}, config_path=target)
+        assert _read_json(target)["mcpServers"][mcp_config.SERVER_NAME] == ours
+        assert mcp_config.unregister_mcp("antigravity", config_path=target)[0] is False
+
+    def test_backup_copy_from_earlier_cycle_restored_by_user_is_kept(self, tmp_path):
+        target = tmp_path / "hooks.json"
+        hooks.install_antigravity_hooks(target)
+        backup = target.read_bytes()
+        hooks.clean_antigravity_hooks(target)
+        target.write_bytes(backup)
+        hooks.install_antigravity_hooks(target)
+        assert target.read_bytes() == backup
+        assert hooks.clean_antigravity_hooks(target)[0] is False
+        assert target.read_bytes() == backup
+
+    def test_reinstall_after_uninstall_owns_again(self, tmp_path):
+        target = _mcp_target("gemini", tmp_path)
+        for _ in range(2):
+            mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target)
+            assert mcp_config.is_mcp_registered("gemini", config_path=target)
+            assert mcp_config.unregister_mcp("gemini", config_path=target)[0] is True
+        assert not target.exists()
+
+    def test_config_dir_setting_selects_the_file_and_its_record(self, tmp_path, monkeypatch):
+        gem = _fake_binary(tmp_path / "bin" / "gemini")
+        first = _isolated_env(
+            tmp_path,
+            TOKENPAK_GEMINI_BINARY=str(gem),
+            TOKENPAK_GEMINI_CONFIG_DIR=str(tmp_path / "one"),
+        )
+        _apply_env(monkeypatch, first)
+        assert launcher.main([], client="gemini", install_only=True) == 0
+        settings_one = (tmp_path / "one" / "settings.json").read_bytes()
+
+        second = dict(first, TOKENPAK_GEMINI_CONFIG_DIR=str(tmp_path / "two"))
+        assert uninstall.run(client="gemini", environ=second) == 0
+        assert (tmp_path / "one" / "settings.json").read_bytes() == settings_one
+        assert uninstall.run(client="gemini", environ=first) == 0
+        assert not (tmp_path / "one" / "settings.json").exists()
+
+
+# ── Lock failures ────────────────────────────────────────────────────────────
+
+
+class TestLockFailures:
+    def test_held_lock_times_out_and_leaves_file_unchanged(self, tmp_path, monkeypatch):
+        from tokenpak.companion.gemini import _atomic_io
+
+        target = tmp_path / "settings.json"
+        _write_json(target, {"theme": "dark"})
+        before = target.read_bytes()
+        monkeypatch.setattr(_atomic_io, "LOCK_TIMEOUT_SECONDS", 0.2)
+        holding, done = threading.Event(), threading.Event()
+
+        def hold():
+            with _atomic_io.locked(target):
+                holding.set()
+                done.wait(timeout=10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        try:
+            assert holding.wait(timeout=10)
+            with pytest.raises(_atomic_io.ConfigBusyError):
+                mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target)
+            with pytest.raises(OSError):
+                hooks.clean_gemini_hooks(target)
+        finally:
+            done.set()
+            holder.join(timeout=10)
+        assert not holder.is_alive()
+        assert target.read_bytes() == before
+
+    def test_launcher_reports_busy_config(self, tmp_path, monkeypatch, capsys):
+        from tokenpak.companion.gemini import _atomic_io
+
+        gem = _fake_binary(tmp_path / "bin" / "gemini")
+        env = _isolated_env(tmp_path, TOKENPAK_GEMINI_BINARY=str(gem))
+        _apply_env(monkeypatch, env)
+
+        def busy(*_a, **_k):
+            raise _atomic_io.ConfigBusyError("settings.json is being updated")
+
+        monkeypatch.setattr(_atomic_io, "_acquire", busy)
+        assert launcher.main([], client="gemini", install_only=True) == 1
+        assert "being updated" in capsys.readouterr().err
+
+    def test_state_folder_blocked_by_a_file(self, tmp_path):
+        target = tmp_path / "settings.json"
+        _write_json(target, {"theme": "dark"})
+        (tmp_path / ".tokenpak-companion").write_text("not a folder", encoding="utf-8")
+        before = target.read_bytes()
+        with pytest.raises(OSError):
+            mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=target)
+        with pytest.raises(OSError):
+            gemini_md.install_gemini_md(tmp_path / "GEMINI.md")
+        assert target.read_bytes() == before
+        assert not (tmp_path / "GEMINI.md").exists()
+
+    def test_symlinked_config_is_written_through_and_locked_at_the_real_file(self, tmp_path):
+        real = tmp_path / "dotfiles" / "settings.json"
+        _write_json(real, {"theme": "dark"})
+        link = tmp_path / "home" / "settings.json"
+        link.parent.mkdir()
+        try:
+            link.symlink_to(real)
+        except OSError:
+            pytest.skip("symlinks unavailable in this environment")
+        mcp_config.register_mcp("gemini", env_vars={"K": "v"}, config_path=link)
+        hooks.install_gemini_hooks(link)
+        assert link.is_symlink()
+        assert (real.parent / ".tokenpak-companion" / "settings.json.lock").exists()
+        assert mcp_config.is_mcp_registered("gemini", config_path=link)
+        mcp_config.unregister_mcp("gemini", config_path=link)
+        hooks.clean_gemini_hooks(link)
+        assert link.is_symlink()
+        assert _read_json(real) == {"theme": "dark"}
+
+
+# ── URL redaction helper ─────────────────────────────────────────────────────
+
+
+class TestRedactUrl:
+    @pytest.mark.parametrize(
+        ("url", "shown"),
+        [
+            ("http://127.0.0.1:8766", "http://127.0.0.1:8766"),
+            ("http://localhost:8766/", "http://localhost:8766/"),
+            ("https://u:p@h.example.test", "https://<redacted>@h.example.test"),
+            ("https://u@h.example.test", "https://<redacted>@h.example.test"),
+            ("https://h.example.test/v1", "https://h.example.test/<redacted>"),
+            ("https://h.example.test?key=x", "https://h.example.test?<redacted>"),
+            ("https://h.example.test#x", "https://h.example.test#<redacted>"),
+            ("http://[::1]:8766", "http://[::1]:8766"),
+            ("http://h.example.test:notaport", "<redacted URL>"),
+            ("no-scheme-or-host", "<redacted URL>"),
+            ("", "<redacted URL>"),
+            (None, "<redacted URL>"),
+            (8766, "<redacted URL>"),
+            ("http://\ud800.example.test", "http://\\ud800.example.test"),
+        ],
+    )
+    def test_redact_url(self, url, shown):
+        from tokenpak.companion.gemini._redact import redact_url
+
+        assert redact_url(url) == shown
+        redact_url(url).encode("ascii")
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("http://127.0.0.1:8766", "http://127.0.0.1:8766"),
+            (" http://127.0.0.1:8766 ", "http://127.0.0.1:8766"),
+            (CREDENTIAL_URL, "<your TokenPak proxy URL>"),
+            ("https://h.example.test/v1", "<your TokenPak proxy URL>"),
+            ("HTTP://127.0.0.1:8766", "<your TokenPak proxy URL>"),
+            (None, "<your TokenPak proxy URL>"),
+        ],
+    )
+    def test_url_or_placeholder(self, url, expected):
+        from tokenpak.companion.gemini._redact import url_or_placeholder
+
+        assert url_or_placeholder(url) == expected
+
+    def test_plain_local_url_is_still_printed_in_integrate(self, capsys):
+        args = argparse.Namespace(
+            client="gemini", all=False, proxy_url="http://127.0.0.1:8766", apply=False, revert=False
+        )
+        with patch("tokenpak.cli.commands.integrate._is_interactive", return_value=False):
+            assert run_integrate(args) == 0
+        assert "http://127.0.0.1:8766" in capsys.readouterr().out

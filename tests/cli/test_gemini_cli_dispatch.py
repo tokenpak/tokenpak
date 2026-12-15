@@ -45,7 +45,9 @@ class TestGeminiNamespaceParsing:
         )
         assert ns.client == "gemini"
         assert ns.budget == 2.25
-        assert ns.args == ["--client", "passthrough", "--budget", "99"]
+        # Native arguments after the separator are kept apart from TokenPak's.
+        assert ns.args == []
+        assert ns.native_args == ["--client", "passthrough", "--budget", "99"]
 
     @pytest.mark.parametrize(
         "tail",
@@ -121,3 +123,66 @@ class TestIntegrateGeminiAndAntigravity:
         assert rc == 0
         out = capsys.readouterr().out
         assert "tokenpak gemini" in out
+
+
+def _fake_native_client(tmp_path: Path, name: str) -> Path:
+    """Write a fake native client that records its argv as JSON and exits 0."""
+    script = tmp_path / f"{name}_client.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "with open(os.environ['FAKE_CLIENT_LOG'], 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        launcher = tmp_path / f"{name}.cmd"
+        launcher.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    else:
+        launcher = tmp_path / name
+        launcher.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8"
+        )
+        launcher.chmod(0o755)
+    return launcher
+
+
+def _subprocess_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("TOKENPAK_", "GOOGLE_"))}
+    env.update(
+        HOME=str(home),
+        USERPROFILE=str(home),
+        TOKENPAK_HOME=str(tmp_path / "tokenpak-home"),
+        TOKENPAK_COMPANION_JOURNAL_DIR=str(tmp_path / "journal"),
+        TOKENPAK_PROXY_URL="http://127.0.0.1:9",
+        FAKE_CLIENT_LOG=str(tmp_path / "argv.jsonl"),
+    )
+    env.update(extra)
+    return env
+
+
+class TestGeminiNativeSeparatorEndToEnd:
+    @pytest.mark.parametrize(
+        "native",
+        [["doctor"], ["uninstall", "--client", "antigravity"], ["--install-only", "-p", "a b"]],
+        ids=["doctor", "uninstall", "install-only"],
+    )
+    def test_words_after_separator_reach_the_client(self, tmp_path, native):
+        client = _fake_native_client(tmp_path, "gemini")
+        env = _subprocess_env(tmp_path, TOKENPAK_GEMINI_BINARY=str(client))
+        res = subprocess.run(
+            [sys.executable, "-m", "tokenpak.cli", "gemini", "--client", "gemini", "--", *native],
+            capture_output=True,
+            text=True,
+            cwd=str(REPO_ROOT),
+            env=env,
+            timeout=120,
+        )
+        assert res.returncode == 0, res.stderr
+        import json
+
+        lines = (tmp_path / "argv.jsonl").read_text(encoding="utf-8").splitlines()
+        assert [json.loads(line) for line in lines] == [native]
+        assert "tokenpak gemini doctor:" not in res.stdout
+        assert "tokenpak gemini uninstall:" not in res.stdout

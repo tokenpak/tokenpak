@@ -261,6 +261,8 @@ def _instr_codex(proxy_url: str) -> str:
 
 
 def _instr_antigravity(proxy_url: str) -> str:
+    from tokenpak.companion.gemini._redact import redact_url
+
     return (
         f"Launch Antigravity CLI (`agy`) with the TokenPak companion:\n\n"
         f"    tokenpak gemini --client antigravity\n\n"
@@ -268,16 +270,20 @@ def _instr_antigravity(proxy_url: str) -> str:
         f"(CLI, Desktop, and IDE) without launching:\n\n"
         f"    tokenpak gemini --client antigravity --install-only\n"
         f"    tokenpak gemini doctor --client antigravity\n\n"
-        f"Companion MCP tools connect to the local TokenPak proxy at {proxy_url}."
+        f"Companion MCP tools connect to the local TokenPak proxy at {redact_url(proxy_url)}."
     )
 
 
 def _instr_gemini_cli(proxy_url: str) -> str:
+    # A configured URL can carry a gateway credential; never print it in a
+    # copyable setup line (the launcher still passes the real value).
+    from tokenpak.companion.gemini._redact import url_or_placeholder
+
     return (
         f"Launch Gemini CLI (`gemini`) with TokenPak companion + proxy routing:\n\n"
         f"    tokenpak gemini --client gemini\n\n"
         f"Or point Gemini CLI directly at the TokenPak proxy with:\n\n"
-        f"    {_env('GOOGLE_GEMINI_BASE_URL', proxy_url)}\n"
+        f"    {_env('GOOGLE_GEMINI_BASE_URL', url_or_placeholder(proxy_url))}\n"
         f'    gemini -p "your prompt"\n\n'
         f"Provision MCP, lifecycle hooks, GEMINI.md, and skills without launching:\n"
         f"    tokenpak gemini --client gemini --install-only"

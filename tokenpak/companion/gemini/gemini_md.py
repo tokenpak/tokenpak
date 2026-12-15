@@ -1,19 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Generate, install, and clean the TokenPak section in ``GEMINI.md``.
+"""Generate, install, and clean the TokenPak block in ``GEMINI.md``.
 
 Both Google Antigravity and Google Gemini CLI load global rules from
 ``~/.gemini/GEMINI.md`` and merge them with project-level ``GEMINI.md`` files.
-Only the ``# TokenPak Companion`` section is owned by TokenPak; all surrounding
-user rules (including HTML comments and other top-level headings) are preserved.
+
+TokenPak owns only a bounded block that it can prove it wrote::
+
+    <!-- tokenpak-companion:begin sha256=<digest of the block body> -->
+    # TokenPak Companion
+    ...
+    <!-- tokenpak-companion:end -->
+
+Each marker is a whole line at the start of the line, outside fenced code and
+HTML comment blocks, and the begin marker records the SHA-256 of the lines
+between the markers. A block whose body no longer matches its digest was
+edited by the user and is left alone, as are unmatched markers, fenced
+examples and any ``# TokenPak Companion`` heading without markers. Everything
+outside TokenPak's own blocks, including the file's line endings, is kept
+byte for byte.
 """
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from .. import _style
-from ._atomic_io import atomic_write_text
+from ._atomic_io import atomic_write_text, locked
 from .clients import resolve_paths
 
 __all__ = [
@@ -53,44 +68,219 @@ far — never spend one on routine bookkeeping.
 """
 
 
+BEGIN_PREFIX = "<!-- tokenpak-companion:begin sha256="
+BEGIN_SUFFIX = " -->"
+END_MARKER = "<!-- tokenpak-companion:end -->"
+
+
 def generate_gemini_md(style: str | None = None) -> str:
     """Return the managed TokenPak section for ``GEMINI.md``."""
     return _GEMINI_MD_CONTENT + _style.directive(style)
 
 
+def _body_digest(body_lines: list[str]) -> str:
+    """SHA-256 of the block body, independent of the file's line endings."""
+    return hashlib.sha256("\n".join(body_lines).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _render_block(section: str, newline: str) -> list[str]:
+    """Return the managed block for *section* as lines ending in *newline*."""
+    body = section.rstrip("\n").split("\n")
+    lines = [f"{BEGIN_PREFIX}{_body_digest(body)}{BEGIN_SUFFIX}", *body, END_MARKER]
+    return [line + newline for line in lines]
+
+
+def _strip_eol(line: str) -> str:
+    if line.endswith("\r\n"):
+        return line[:-2]
+    if line.endswith(("\n", "\r")):
+        return line[:-1]
+    return line
+
+
+def _fence_open(line: str) -> tuple[str, int] | None:
+    """Return ``(char, length)`` when *line* opens a CommonMark code fence."""
+    stripped = line.lstrip(" ")
+    if len(line) - len(stripped) > 3 or stripped[:1] not in ("`", "~"):
+        return None
+    char = stripped[0]
+    length = len(stripped) - len(stripped.lstrip(char))
+    if length < 3:
+        return None
+    if char == "`" and "`" in stripped[length:]:
+        return None
+    return char, length
+
+
+def _fence_closes(line: str, fence: tuple[str, int]) -> bool:
+    stripped = line.lstrip(" ")
+    if len(line) - len(stripped) > 3:
+        return False
+    char, length = fence
+    run = len(stripped) - len(stripped.lstrip(char))
+    return run >= length and not stripped[run:].strip()
+
+
+@dataclass(frozen=True)
+class _Block:
+    start: int  # index of the begin marker line
+    end: int  # index of the end marker line
+    owned: bool  # body matches the digest in the begin marker
+
+
+@dataclass(frozen=True)
+class _Scan:
+    blocks: tuple[_Block, ...]
+    stray_markers: int  # begin markers without an end, or end markers without a begin
+
+
+def _scan(lines: list[str]) -> _Scan:
+    """Find TokenPak marker pairs outside fenced code and HTML comment blocks."""
+    blocks: list[_Block] = []
+    stray = 0
+    fence: tuple[str, int] | None = None
+    in_comment = False
+    open_begin: int | None = None
+    open_digest = ""
+    for index, raw in enumerate(lines):
+        line = _strip_eol(raw)
+        if fence is not None:
+            if _fence_closes(line, fence):
+                fence = None
+            continue
+        if in_comment:
+            if "-->" in line:
+                in_comment = False
+            continue
+        if line.startswith(BEGIN_PREFIX) and line.endswith(BEGIN_SUFFIX):
+            if open_begin is not None:
+                stray += 1
+            open_begin = index
+            open_digest = line[len(BEGIN_PREFIX) : len(line) - len(BEGIN_SUFFIX)]
+            continue
+        if line == END_MARKER:
+            if open_begin is None:
+                stray += 1
+                continue
+            body = [_strip_eol(x) for x in lines[open_begin + 1 : index]]
+            blocks.append(_Block(open_begin, index, open_digest == _body_digest(body)))
+            open_begin = None
+            continue
+        if open_begin is not None:
+            continue  # body lines of a candidate block are not Markdown structure
+        opened = _fence_open(line)
+        if opened is not None:
+            fence = opened
+            continue
+        stripped = line.lstrip(" ")
+        if len(line) - len(stripped) <= 3 and stripped.startswith("<!--"):
+            in_comment = "-->" not in stripped[4:]
+    if open_begin is not None:
+        stray += 1
+    return _Scan(tuple(blocks), stray)
+
+
+def _newline_of(text: str) -> str:
+    first = text.find("\n")
+    if first > 0 and text[first - 1] == "\r":
+        return "\r\n"
+    return "\n"
+
+
+def _is_blank(text: str) -> bool:
+    return not text.lstrip("\ufeff").strip()
+
+
+def _split_bom(text: str) -> tuple[str, str]:
+    """Split a leading UTF-8 BOM off *text*, so it is kept but never part of a line."""
+    if text.startswith("\ufeff"):
+        return "\ufeff", text[1:]
+    return "", text
+
+
+def gemini_md_state(text: str) -> tuple[str, str]:
+    """Classify *text*: ``owned``, ``user-edited``, ``ambiguous`` or ``absent``."""
+    scan = _scan(_split_bom(text)[1].splitlines(keepends=True))
+    owned = [b for b in scan.blocks if b.owned]
+    edited = [b for b in scan.blocks if not b.owned]
+    if owned and not edited and not scan.stray_markers:
+        return "owned", f"{len(owned)} TokenPak block(s)"
+    if edited:
+        return "user-edited", "TokenPak block edited by the user (left unmanaged)"
+    if scan.stray_markers:
+        return "ambiguous", "unmatched TokenPak block marker (left unmanaged)"
+    return "absent", "no TokenPak block"
+
+
 def merge_gemini_md(existing: str, tokenpak_section: str) -> str:
-    """Replace the ``# TokenPak Companion`` section while preserving user rules."""
-    if SECTION_MARKER not in existing:
-        separator = "\n\n" if existing.rstrip() else ""
-        return existing.rstrip() + separator + tokenpak_section.rstrip() + "\n"
+    """Return *existing* with TokenPak's own block(s) set to *tokenpak_section*.
 
-    lines = existing.splitlines()
-    before: list[str] = []
-    after: list[str] = []
-    in_section = False
-    past_section = False
+    Appends one managed block when the text has no TokenPak marker at all.
+    Returns *existing* unchanged when it holds a user-edited block or an
+    unmatched marker, so user text is never rewritten.
+    """
+    bom, existing = _split_bom(existing)
+    return bom + _merge(existing, tokenpak_section)
 
-    for line in lines:
-        if line.strip() == SECTION_MARKER:
-            in_section = True
-            continue
-        if in_section and not past_section:
-            if line.startswith("# ") and line.strip() != SECTION_MARKER:
-                past_section = True
-                in_section = False
-                after.append(line)
-            continue
-        if past_section:
-            after.append(line)
-        else:
-            before.append(line)
 
-    before_text = "\n".join(before).rstrip()
-    after_text = "\n".join(after).rstrip()
-    parts = [before_text, tokenpak_section.rstrip()]
-    if after_text:
-        parts.append(after_text)
-    return "\n\n".join(p for p in parts if p) + "\n"
+def _merge(existing: str, tokenpak_section: str) -> str:
+    lines = existing.splitlines(keepends=True)
+    scan = _scan(lines)
+    newline = _newline_of(existing)
+    block = _render_block(tokenpak_section, newline)
+    if any(not b.owned for b in scan.blocks) or scan.stray_markers:
+        return existing
+    if not scan.blocks:
+        if not existing.strip():
+            return "".join(block)
+        prefix = existing if existing.endswith(("\n", "\r")) else existing + newline
+        return prefix + newline + "".join(block)
+    out: list[str] = []
+    cursor = 0
+    for found in scan.blocks:
+        out.extend(lines[cursor : found.start])
+        rendered = list(block)
+        if not lines[found.end].endswith(("\n", "\r")):
+            rendered[-1] = _strip_eol(rendered[-1])
+        out.extend(rendered)
+        cursor = found.end + 1
+    out.extend(lines[cursor:])
+    return "".join(out)
+
+
+def remove_gemini_md_blocks(existing: str) -> tuple[str, int]:
+    """Return *existing* without TokenPak's own blocks, and how many were removed.
+
+    A removed block that ends the file also takes the one blank separator line
+    that :func:`merge_gemini_md` put before it.
+    """
+    bom, existing = _split_bom(existing)
+    remaining, removed = _remove(existing)
+    return bom + remaining, removed
+
+
+def _remove(existing: str) -> tuple[str, int]:
+    lines = existing.splitlines(keepends=True)
+    owned = [b for b in _scan(lines).blocks if b.owned]
+    if not owned:
+        return existing, 0
+    out: list[str] = []
+    cursor = 0
+    for found in owned:
+        out.extend(lines[cursor : found.start])
+        cursor = found.end + 1
+        if cursor >= len(lines) and out and not _strip_eol(out[-1]):
+            out.pop()
+    out.extend(lines[cursor:])
+    return "".join(out), len(owned)
+
+
+def _read_text(target: Path) -> str:
+    """Read *target* as UTF-8 without newline translation (keeps CRLF)."""
+    try:
+        return target.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{target} is not valid UTF-8; left unchanged: {exc}") from exc
 
 
 def install_gemini_md(
@@ -99,12 +289,18 @@ def install_gemini_md(
     style: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> Path:
-    """Install or update the TokenPak section in ``GEMINI.md`` atomically."""
+    """Install or update the TokenPak block in ``GEMINI.md`` atomically.
+
+    Leaves the file unchanged when it holds a user-edited TokenPak block or an
+    unmatched marker (see :func:`gemini_md_state`).
+    """
     target = path or resolve_paths(environ).gemini_md
     section = generate_gemini_md(style=style).rstrip() + "\n"
-    existing = target.read_text(encoding="utf-8") if target.exists() else ""
-    merged = merge_gemini_md(existing, section)
-    atomic_write_text(target, merged)
+    with locked(target) as real:
+        existing = _read_text(real) if real.exists() else ""
+        merged = merge_gemini_md(existing, section)
+        if merged != existing or not real.exists():
+            atomic_write_text(real, merged)
     return target
 
 
@@ -113,36 +309,24 @@ def clean_gemini_md(
     *,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
-    """Remove only the ``# TokenPak Companion`` section from ``GEMINI.md``."""
+    """Remove only TokenPak's own blocks from ``GEMINI.md``."""
     target = path or resolve_paths(environ).gemini_md
     if not target.exists():
         return False, f"{target} absent"
 
-    existing = target.read_text(encoding="utf-8")
-    if SECTION_MARKER not in existing:
-        return False, "no TokenPak section to remove"
-
-    lines = existing.splitlines()
-    kept: list[str] = []
-    in_section = False
-    for line in lines:
-        if line.strip() == SECTION_MARKER:
-            in_section = True
-            continue
-        if in_section:
-            if line.startswith("# ") and line.strip() != SECTION_MARKER:
-                in_section = False
-                kept.append(line)
-            continue
-        kept.append(line)
-
-    remaining = "\n".join(kept).strip()
-    if not remaining:
-        if target.is_symlink():
-            atomic_write_text(target, "")
-            return True, f"cleared {target} (symlink preserved)"
-        target.unlink()
-        return True, f"deleted {target} (only TokenPak section inside)"
-
-    atomic_write_text(target, remaining + "\n")
-    return True, f"removed TokenPak section from {target}"
+    with locked(target) as real:
+        if not real.exists():
+            return False, f"{target} absent"
+        existing = _read_text(real)
+        remaining, removed = remove_gemini_md_blocks(existing)
+        if not removed:
+            state, detail = gemini_md_state(existing)
+            return False, detail if state != "absent" else "no TokenPak block to remove"
+        if _is_blank(remaining):
+            if target.is_symlink():
+                atomic_write_text(real, "")
+                return True, f"cleared {target} (symlink preserved)"
+            real.unlink()
+            return True, f"deleted {target} (only TokenPak block inside)"
+        atomic_write_text(real, remaining)
+    return True, f"removed TokenPak block from {target}"

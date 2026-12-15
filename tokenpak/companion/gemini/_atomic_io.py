@@ -1,14 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Atomic, symlink-preserving file I/O helpers for the Gemini/Antigravity companion."""
+"""Locked, atomic, symlink-preserving file I/O for the Gemini/Antigravity companion.
+
+Every TokenPak change to a client config file (``settings.json``,
+``mcp_config.json``, ``hooks.json``) or to ``GEMINI.md`` runs inside
+:func:`locked`, which holds one interprocess lock per real file across the
+read, the merge and the write (or deletion). Two TokenPak processes that
+update the same file therefore never write a stale copy over each other.
+
+Ownership of values inside a JSON config is kept in an :class:`OwnershipRecord`
+beside the file: the SHA-256 digests of the values TokenPak wrote. A value is
+TokenPak's only when its digest is one TokenPak recorded, so a same-name value
+the user wrote, or a TokenPak value the user edited, is never replaced or
+deleted.
+
+The lock file and the record live in a ``.tokenpak-companion`` folder beside
+the real file (after symlinks are resolved). Lock files are kept after an
+uninstall: deleting a lock file that another process may be waiting on would
+let two processes hold "the" lock at once.
+"""
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import tempfile
+import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, cast
+
+STATE_DIR_NAME = ".tokenpak-companion"
+_LOCK_SUFFIX = ".lock"
+_RECORD_SUFFIX = ".owned.json"
+_RECORD_VERSION = 1
+#: How many digests of earlier TokenPak writes are kept per value. A value an
+#: older install wrote stays TokenPak's after a later write was interrupted.
+_DIGEST_HISTORY = 8
+#: Wall-clock bound for waiting on another TokenPak process's lock.
+LOCK_TIMEOUT_SECONDS = 10.0
+_LOCK_POLL_SECONDS = 0.05
+
+
+class ConfigBusyError(OSError):
+    """Another TokenPak process held a config lock past the wait bound."""
 
 
 def resolve_write_target(path: Path) -> Path:
@@ -20,6 +56,81 @@ def resolve_write_target(path: Path) -> Path:
     if path.is_symlink():
         return path.resolve(strict=False)
     return path
+
+
+def state_dir_for(target: Path) -> Path:
+    """Folder that holds the lock and ownership record for *target*."""
+    return target.parent / STATE_DIR_NAME
+
+
+def _acquire(fd: int, *, deadline: float, target: Path) -> Callable[[], None] | None:
+    """Take an exclusive lock on *fd* before *deadline*; return its release."""
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None  # type: ignore[assignment]
+    if fcntl is not None:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lambda: fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ConfigBusyError(
+                        f"{target} is being updated by another TokenPak process; try again"
+                    ) from None
+                time.sleep(_LOCK_POLL_SECONDS)
+    try:
+        import msvcrt
+    except ImportError:  # pragma: no cover - platforms with neither primitive
+        return None
+    locking = cast(Callable[[int, int, int], None], getattr(msvcrt, "locking"))
+    lock_nonblocking = cast(int, getattr(msvcrt, "LK_NBLCK"))
+    unlock = cast(int, getattr(msvcrt, "LK_UNLCK"))
+    while True:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            locking(fd, lock_nonblocking, 1)
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise ConfigBusyError(
+                    f"{target} is being updated by another TokenPak process; try again"
+                ) from None
+            time.sleep(_LOCK_POLL_SECONDS)
+            continue
+
+        def release() -> None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            locking(fd, unlock, 1)
+
+        return release
+
+
+@contextlib.contextmanager
+def locked(path: Path, *, timeout: float | None = None) -> Iterator[Path]:
+    """Hold the interprocess lock of *path*'s real file; yield that real file.
+
+    Callers read, merge and write (or delete) the yielded path inside the
+    ``with`` block. Raises :class:`ConfigBusyError` (an ``OSError``) when the
+    lock stays taken past *timeout* seconds.
+    """
+    target = resolve_write_target(path)
+    lock_dir = state_dir_for(target)
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / f"{target.name}{_LOCK_SUFFIX}"
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        wait = LOCK_TIMEOUT_SECONDS if timeout is None else timeout
+        release = _acquire(fd, deadline=time.monotonic() + wait, target=target)
+        try:
+            yield target
+        finally:
+            if release is not None:
+                with contextlib.suppress(OSError):
+                    release()
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> Path:
@@ -51,18 +162,21 @@ def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> P
 def read_json_object(path: Path, *, allow_empty: bool = True) -> dict[str, Any]:
     """Read a JSON object from *path*, returning ``{}`` when absent or blank.
 
-    Fails closed (raises ``ValueError``) if an existing non-empty file contains
-    invalid JSON or a non-object root, so callers never clobber corrupted user
-    configuration.
+    Fails closed (raises ``ValueError``) if an existing non-empty file is not
+    UTF-8, contains invalid or too deeply nested JSON, or has a non-object
+    root, so callers never clobber corrupted user configuration.
     """
     if not path.exists():
         return {}
-    raw = path.read_text(encoding="utf-8")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path} is not valid UTF-8: {exc}") from exc
     if allow_empty and not raw.strip():
         return {}
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError(f"{path} contains invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"{path} root must be a JSON object")
@@ -73,3 +187,82 @@ def write_json_object(path: Path, data: dict[str, Any]) -> Path:
     """Serialize *data* as deterministic indented UTF-8 JSON and write atomically."""
     serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     return atomic_write_text(path, serialized)
+
+
+def remove_or_empty(target: Path, original: Path) -> str:
+    """Delete *target*, or empty it when *original* is a symlink to it."""
+    if original.is_symlink():
+        write_json_object(target, {})
+        return f"cleared {original} (symlink preserved)"
+    target.unlink()
+    return f"deleted {original}"
+
+
+def value_digest(value: Any) -> str:
+    """SHA-256 of *value*'s canonical JSON (ASCII-escaped, so never unencodable)."""
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+class OwnershipRecord:
+    """Digests of the values TokenPak wrote into one config file.
+
+    ``owned`` maps a value key (such as ``mcpServers/tokenpak-companion``) to
+    the digests of the values TokenPak wrote there, newest last. ``created``
+    names the containers (and ``"file"`` for the file itself) that TokenPak
+    created, which uninstall may remove once TokenPak's values leave them
+    empty. An unreadable or malformed record proves nothing: it is read as
+    empty, so no existing value counts as TokenPak's.
+    """
+
+    def __init__(self, target: Path) -> None:
+        self.path = state_dir_for(target) / f"{target.name}{_RECORD_SUFFIX}"
+        self.owned: dict[str, list[str]] = {}
+        self.created: set[str] = set()
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+        except (OSError, ValueError, RecursionError):
+            return
+        if not isinstance(parsed, dict) or parsed.get("version") != _RECORD_VERSION:
+            return
+        owned = parsed.get("owned")
+        if isinstance(owned, dict):
+            for key, digests in owned.items():
+                if isinstance(digests, list):
+                    kept = [d for d in digests if isinstance(d, str)]
+                    if kept:
+                        self.owned[key] = kept[-_DIGEST_HISTORY:]
+        created = parsed.get("created")
+        if isinstance(created, list):
+            self.created = {c for c in created if isinstance(c, str)}
+
+    def owns(self, key: str, value: Any) -> bool:
+        """Whether *value* at *key* is exactly a value TokenPak wrote there."""
+        digests = self.owned.get(key)
+        return bool(digests) and value_digest(value) in cast(list[str], digests)
+
+    def remember(self, key: str, value: Any) -> None:
+        digest = value_digest(value)
+        history = [d for d in self.owned.get(key, []) if d != digest]
+        history.append(digest)
+        self.owned[key] = history[-_DIGEST_HISTORY:]
+
+    def forget(self, key: str) -> None:
+        self.owned.pop(key, None)
+
+    def save(self) -> None:
+        """Write the record, or delete it once it records nothing."""
+        if not self.owned and not self.created:
+            with contextlib.suppress(FileNotFoundError):
+                self.path.unlink()
+            return
+        payload = {
+            "version": _RECORD_VERSION,
+            "owned": self.owned,
+            "created": sorted(self.created),
+        }
+        atomic_write_text(self.path, json.dumps(payload, indent=2, sort_keys=True) + "\n")

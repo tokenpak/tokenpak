@@ -16,8 +16,13 @@ What it does:
        - Bundled TokenPak companion skills
     5. Routes Gemini CLI API traffic through ``GOOGLE_GEMINI_BASE_URL`` when the
        local proxy is healthy and the user has not already set a custom base URL.
-    6. Spawns the resolved CLI binary with all unrecognized arguments forwarded
-       verbatim.
+    6. Spawns the resolved CLI binary with *args* forwarded verbatim. TokenPak
+       flags (``--client``, ``--budget``, ``--install-only``) are parsed by the
+       ``tokenpak gemini`` command line before the ``--`` separator only; this
+       module never reads TokenPak flags out of the native arguments.
+
+Configured URLs are shown only through :func:`._redact.redact_url`, because a
+gateway URL can carry a credential. The child process still gets the value.
 """
 
 from __future__ import annotations
@@ -40,6 +45,8 @@ from tokenpak.status.binding import create_launch_dir
 from .. import _proxy_endpoint as _endpoint
 from .._formatting_compat import safe_stderr_line
 from ..config import CompanionConfig
+from . import hooks as _hooks
+from ._redact import redact_url
 from .clients import (
     CLIENT_ANTIGRAVITY,
     CLIENT_BINARIES,
@@ -51,9 +58,8 @@ from .clients import (
     resolve_paths,
     resolve_target_clients,
 )
-from .gemini_md import install_gemini_md
-from .hooks import install_hooks
-from .mcp_config import build_mcp_env, register_mcp
+from .gemini_md import gemini_md_state, install_gemini_md
+from .mcp_config import build_mcp_env, register_mcp_status
 from .skills import install_client_skills
 
 __all__ = ["main", "provision_client"]
@@ -105,6 +111,7 @@ def _print_banner(
 ) -> None:
     """Print a concise, legacy-encoding-safe startup banner to stderr."""
     label = CLIENT_LABELS.get(client, client)
+    shown_proxy = redact_url(proxy_url)
     mode = config.profile.capitalize()
     budget = f"${config.budget_daily_usd:.2f}/day" if config.budget_daily_usd > 0 else "Unlimited"
 
@@ -114,22 +121,22 @@ def _print_banner(
     if client == CLIENT_GEMINI:
         if inherited_base_url:
             safe_stderr_line(
-                f"  Routed by inherited GOOGLE_GEMINI_BASE_URL -> {inherited_base_url} "
+                f"  Routed by inherited GOOGLE_GEMINI_BASE_URL -> {redact_url(inherited_base_url)} "
                 "(not overridden by TokenPak)"
             )
         elif proxy_healthy:
-            safe_stderr_line(f"  Proxy active -> {proxy_url} (GOOGLE_GEMINI_BASE_URL)")
+            safe_stderr_line(f"  Proxy active -> {shown_proxy} (GOOGLE_GEMINI_BASE_URL)")
         else:
             safe_stderr_line(
-                f"  Local proxy offline at {proxy_url} -> continuing direct "
+                f"  Local proxy offline at {shown_proxy} -> continuing direct "
                 "(run `tokenpak start` to enable proxy routing)"
             )
     else:
         if proxy_healthy:
-            safe_stderr_line(f"  MCP + hooks active | Proxy reachable -> {proxy_url}")
+            safe_stderr_line(f"  MCP + hooks active | Proxy reachable -> {shown_proxy}")
         else:
             safe_stderr_line(
-                f"  MCP + hooks active | Local proxy offline at {proxy_url} "
+                f"  MCP + hooks active | Local proxy offline at {shown_proxy} "
                 "(run `tokenpak start` for telemetry/reroute tools)"
             )
     safe_stderr_line("")
@@ -160,10 +167,19 @@ def provision_client(
     proxy_url: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Provision MCP, hooks, ``GEMINI.md``, and skills for one client."""
+    """Provision MCP, hooks, ``GEMINI.md``, and skills for one client.
+
+    Values TokenPak did not write (a same-name MCP entry or hook block, a
+    user-edited ``GEMINI.md`` block) are kept; ``notes`` in the result names
+    each one.
+    """
+    if client not in (CLIENT_ANTIGRAVITY, CLIENT_GEMINI):
+        raise ValueError(f"unsupported client: {client!r}")
     config.journal_dir.mkdir(parents=True, exist_ok=True)
+    paths = resolve_paths(environ)
     mcp_path: Path | None = None
     hooks_path: Path | None = None
+    notes: list[str] = []
 
     if config.mcp_enabled:
         mcp_env = build_mcp_env(
@@ -172,12 +188,29 @@ def provision_client(
             proxy_url=proxy_url,
             environ=environ,
         )
-        mcp_path = register_mcp(client, env_vars=mcp_env, environ=environ)
+        mcp_path = (
+            paths.antigravity_mcp_config if client == CLIENT_ANTIGRAVITY else paths.gemini_settings
+        )
+        if register_mcp_status(client, env_vars=mcp_env, environ=environ) == "user-owned":
+            notes.append(
+                f"kept the tokenpak-companion MCP entry in {mcp_path}: not written by TokenPak"
+            )
 
     if config.hooks_enabled:
-        hooks_path = install_hooks(client, environ=environ)
+        if client == CLIENT_ANTIGRAVITY:
+            hooks_path = paths.antigravity_hooks_config
+            notes.extend(_hooks._install_antigravity(hooks_path))
+        else:
+            hooks_path = paths.gemini_settings
+            notes.extend(_hooks._install_gemini(hooks_path))
 
     gemini_md_path = install_gemini_md(style=config.style, environ=environ)
+    try:
+        md_state, md_detail = gemini_md_state(gemini_md_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        md_state, md_detail = "owned", ""
+    if md_state != "owned":
+        notes.append(f"{gemini_md_path}: {md_detail}")
     skills_installed = install_client_skills(client, environ=environ)
 
     return {
@@ -186,6 +219,7 @@ def provision_client(
         "hooks_path": str(hooks_path) if hooks_path else None,
         "gemini_md_path": str(gemini_md_path),
         "skills_count": len(skills_installed),
+        "notes": notes,
     }
 
 
@@ -244,11 +278,11 @@ def main(
     install_only: bool = False,
 ) -> int:
     """Entry point for ``tokenpak gemini``."""
+    # *args* are the client's native arguments, forwarded verbatim. TokenPak's
+    # own flags were already taken out before the ``--`` separator by the
+    # ``tokenpak gemini`` command line; reading them here again would let a
+    # native argument such as ``--install-only`` after ``--`` stop the launch.
     forwarded = list(args if args is not None else sys.argv[1:])
-
-    if "--install-only" in forwarded:
-        install_only = True
-        forwarded = [a for a in forwarded if a != "--install-only"]
 
     config = CompanionConfig.from_env()
     config.profile_overrides()
@@ -275,6 +309,8 @@ def main(
                 )
                 return _EXIT_CORRUPT_STATE if isinstance(exc, ValueError) else 1
             label = CLIENT_LABELS[target_client]
+            for note in summary["notes"]:
+                safe_stderr_line(f"tokenpak: note: {note}")
             safe_stderr_line(
                 f"tokenpak: {label} companion configured "
                 f"(MCP: {summary['mcp_path'] or 'disabled'}, "
@@ -301,7 +337,7 @@ def main(
     session_dir = create_launch_dir(config.run_dir)
 
     try:
-        provision_client(
+        summary = provision_client(
             resolved_client,
             config,
             session_dir=session_dir,
@@ -328,6 +364,8 @@ def main(
     if resolved_client == CLIENT_GEMINI and proxy_healthy and not inherited_base_url:
         env["GOOGLE_GEMINI_BASE_URL"] = proxy_url
 
+    for note in summary["notes"]:
+        safe_stderr_line(f"tokenpak: note: {note}")
     _print_banner(
         client=resolved_client,
         config=config,
