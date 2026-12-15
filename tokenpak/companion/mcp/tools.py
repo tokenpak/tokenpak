@@ -743,6 +743,13 @@ def _handle_resolve_ctx(state: CompanionState, args: dict[str, Any]) -> str:
     """Tier-1 selective pull for a content-addressed ``ctx://`` artifact from ContextStore."""
     import base64
 
+    from tokenpak.status.binding import valid_session
+
+    if "store_path" in args:
+        return json.dumps(
+            {"error": "invalid_store_path", "detail": "storage is configured by the operator"}
+        )
+
     raw_ref = str(args.get("sha256") or args.get("uri") or "").strip()
     if raw_ref.startswith("ctx://"):
         raw_ref = raw_ref[len("ctx://") :]
@@ -752,19 +759,27 @@ def _handle_resolve_ctx(state: CompanionState, args: dict[str, Any]) -> str:
             {"error": "invalid_sha256", "detail": "provide a 64-hex sha256 or ctx://<sha256>"}
         )
 
-    recipient = str(args.get("recipient") or state.session_id or "agent").strip()
+    recipient = state.session_id
+    if not valid_session(recipient):
+        return json.dumps(
+            {"error": "session_unavailable", "detail": "a bound session identity is required"}
+        )
+    if "recipient" in args and args["recipient"] != recipient:
+        return json.dumps(
+            {"error": "recipient_mismatch", "detail": "recipient must match the bound session"}
+        )
     try:
         max_bytes = max(1, min(262_144, int(args.get("max_bytes", 16_384))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         max_bytes = 16_384
 
-    store_arg = str(args.get("store_path") or _os.environ.get("TOKENPAK_CTX_STORE") or "").strip()
+    store_arg = str(_os.environ.get("TOKENPAK_CTX_STORE") or "").strip()
     if store_arg:
         db_path = Path(store_arg)
     else:
         from tokenpak import _paths
 
-        db_path = _paths.data_dir() / "ctx_store.db"
+        db_path = _paths.under("ctx_store.db")
 
     from tokenpak.ica.ctp import CTPError
     from tokenpak.ica.ctx import ContextStore
@@ -1073,7 +1088,8 @@ TOOLS: list[ToolDef] = [
         name="resolve_ctx",
         description=(
             "Tier-1 selective pull for a content-addressed ctx://<sha256> artifact from the "
-            "local ICA ContextStore with recipient ACL and SHA-256 verification."
+            "operator-configured local ICA ContextStore with session ACL and SHA-256 verification. "
+            "Requires a bound session; storage defaults to the TokenPak data directory."
         ),
         input_schema={
             "type": "object",
@@ -1084,16 +1100,12 @@ TOOLS: list[ToolDef] = [
                 },
                 "recipient": {
                     "type": "string",
-                    "description": "Recipient identity for ACL check (default: current session or agent)",
+                    "description": "Optional recipient confirmation; must match the bound session identity",
                 },
                 "max_bytes": {
                     "type": "integer",
                     "default": 16384,
                     "description": "Maximum byte ceiling for selective pull (default 16384)",
-                },
-                "store_path": {
-                    "type": "string",
-                    "description": "Optional explicit SQLite ContextStore path",
                 },
             },
             "required": ["sha256"],
