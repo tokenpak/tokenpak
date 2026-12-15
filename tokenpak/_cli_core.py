@@ -3164,20 +3164,74 @@ def _require_companion_client(name: str) -> None:
 
 
 def cmd_claude(args: CommandArgs) -> None:
-    """Launch Claude Code with tokenpak companion active."""
+    """Launch Claude Code with tokenpak companion active.
+
+    ``--budget`` is TokenPak's only flag here. It is read only before the
+    first ``--`` and must be a finite number of 0 or more; everything else
+    reaches Claude Code unchanged.
+    """
     import os
 
+    budget = getattr(args, "budget", None)
+    forwarded = list(args.args)
+    if not getattr(args, "wrapper_flags_read", False):
+        # Reached through the argparse parser (a global flag came before
+        # ``claude``). Apply the direct route's budget rule, and read a
+        # ``--budget`` that argparse left among the arguments before ``--``.
+        if budget is not None:
+            budget = _parse_companion_budget(str(budget), "claude")
+        rest = _claude_namespace_from_tail(forwarded)
+        if rest.budget is not None:
+            budget = rest.budget
+        forwarded = rest.args
     _require_companion_client("claude")
-    if getattr(args, "budget", None) is not None:
-        os.environ["TOKENPAK_COMPANION_BUDGET"] = str(args.budget)
+    if budget is not None:
+        os.environ["TOKENPAK_COMPANION_BUDGET"] = str(budget)
     from .companion import launch
 
-    forwarded = list(args.args)
     if forwarded[:1] == ["--"]:
         forwarded = forwarded[1:]
     # Exec replaces this process on success; a returned status is a refusal
     # (for example, no reachable proxy) and must reach the shell.
     sys.exit(launch(args=forwarded))
+
+
+def _claude_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
+    """Read TokenPak's ``--budget`` from the ``claude`` arguments.
+
+    Only tokens before the first ``--`` are read. The separator and every
+    token after it stay in ``args`` unchanged; ``cmd_claude`` drops a leading
+    separator before launching, as it always has.
+    """
+    budget: float | None = None
+    passthrough: list[str] = []
+    index = 0
+    while index < len(tail):
+        token = tail[index]
+        if token == "--":
+            passthrough.extend(tail[index:])
+            break
+        if token == "--budget":
+            if index + 1 >= len(tail):
+                print("tokenpak claude: --budget requires USD", file=sys.stderr)
+                sys.exit(2)
+            budget = _parse_companion_budget(tail[index + 1], "claude")
+            index += 2
+            continue
+        if token.startswith("--budget="):
+            budget = _parse_companion_budget(token.split("=", 1)[1], "claude")
+            index += 1
+            continue
+        passthrough.append(token)
+        index += 1
+    return argparse.Namespace(
+        command="claude",
+        func=cmd_claude,
+        budget=budget,
+        args=passthrough,
+        wrapper_flags_read=True,
+        db=".tokenpak/registry.db",
+    )
 
 
 def cmd_codex(args: CommandArgs) -> None:
@@ -3380,12 +3434,19 @@ def cmd_gemini(args: CommandArgs) -> None:
     native_args = getattr(args, "native_args", None)
     if native_args is None:
         # Reached through the argparse parser (a global flag came before
-        # ``gemini``). Apply the direct route's budget rule and ``--`` boundary.
+        # ``gemini``). Apply the direct route's budget rule and ``--``
+        # boundary, and read the TokenPak flags that argparse left among the
+        # arguments before ``--``, as the direct route does.
         if budget is not None:
             budget = _parse_companion_budget(str(budget), "gemini")
-        raw = list(args.args)
-        cut = raw.index("--") if "--" in raw else len(raw)
-        before, native = raw[:cut], raw[cut + 1 :]
+        rest = _gemini_namespace_from_tail(list(args.args))
+        if rest.budget is not None:
+            budget = rest.budget
+        if rest.client is not None:
+            client = rest.client
+        if rest.install_only:
+            args.install_only = True
+        before, native = list(rest.args), list(rest.native_args)
     else:
         before, native = list(args.args), list(native_args)
     if budget is not None:
@@ -7448,8 +7509,8 @@ def main() -> None:
     # parse_args()/parse_known_args() would mishandle flags like
     # permission-bypass flags or split --model <value> pairs.
     if raw_cmd == "claude":
-        claude_idx = sys.argv.index("claude")
-        claude_tail = sys.argv[claude_idx + 1 :]
+        # raw_cmd is sys.argv[1]; slice by position, not by searching for the word.
+        claude_tail = sys.argv[2:]
         # `tokenpak claude --help` asks about *this* wrapper. Verbatim
         # passthrough sent it to the client instead, so the user got the
         # client's help — or, when the client was absent, provisioning ran
@@ -7458,24 +7519,7 @@ def main() -> None:
         if _wants_wrapper_help(claude_tail):
             _print_companion_wrapper_help("claude")
             sys.exit(0)
-        # Extract --budget (the only tokenpak-owned flag) if present
-        budget = None
-        passthrough = []
-        i = 0
-        while i < len(claude_tail):
-            if claude_tail[i] == "--budget" and i + 1 < len(claude_tail):
-                budget = float(claude_tail[i + 1])
-                i += 2
-            else:
-                passthrough.append(claude_tail[i])
-                i += 1
-        args = argparse.Namespace(
-            command="claude",
-            func=cmd_claude,
-            budget=budget,
-            args=passthrough,
-            db=".tokenpak/registry.db",
-        )
+        args = _claude_namespace_from_tail(claude_tail)
     elif raw_cmd == "codex":
         codex_idx = sys.argv.index("codex")
         codex_tail = sys.argv[codex_idx + 1 :]
