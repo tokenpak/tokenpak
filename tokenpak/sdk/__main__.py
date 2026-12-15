@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from tokenpak import ContextPack, PackBlock
-from tokenpak.compression._token_budget import count
 from tokenpak.core._limits import check_count, check_text
+from tokenpak.core.tokens import _count_ordinary as count
 from tokenpak.core.tokens import tokenizer_name
 
 

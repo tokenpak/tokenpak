@@ -61,6 +61,21 @@ def tokenizer_name() -> Optional[str]:
     return "tiktoken:cl100k_base" if _get_encoder() is not None else None
 
 
+def _count_ordinary(text: str) -> int:
+    """Count control-token spellings such as ``<|endoftext|>`` as plain text.
+
+    Only the opt-in bounded prompt paths use this; ``count_tokens`` and
+    ``count_tokens_uncached`` keep their behavior.
+    """
+    if not text:
+        return 0
+    enc = _get_encoder()
+    if enc is not None:
+        encode = getattr(enc, "encode_ordinary", enc.encode)
+        return len(encode(text))
+    return max(1, len(text) // 4)
+
+
 @lru_cache(maxsize=8192)
 def count_tokens(text: str) -> int:
     """

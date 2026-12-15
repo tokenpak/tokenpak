@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from tokenpak.core.tokens import _get_encoder
+from tokenpak.core.tokens import _count_ordinary, _get_encoder
 
 
 def _encode(enc: Any) -> Any:
@@ -20,12 +20,7 @@ def _encode(enc: Any) -> Any:
 
 def count(text: str) -> int:
     """Count with cl100k_base when installed, otherwise about four characters a token."""
-    if not text:
-        return 0
-    enc = _get_encoder()
-    if enc is not None:
-        return len(_encode(enc)(text))
-    return max(1, len(text) // 4)
+    return _count_ordinary(text)
 
 
 def _token_prefix(enc: Any, text: str, limit: int) -> Optional[tuple[str, int]]:
