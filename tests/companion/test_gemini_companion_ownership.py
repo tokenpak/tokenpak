@@ -2214,6 +2214,11 @@ class TestIntegrateFindsWhatTheCompanionFinds:
                 {"LOCALAPPDATA": str(tmp_path / "local")},
                 ["local/Programs/antigravity/Antigravity.exe"],
             ),
+            # The first home variable is blank: both read the second one.
+            "blank first home variable": (
+                {("USERPROFILE" if os.name == "nt" else "HOME"): ""},
+                [f"home/.gemini/bin/{agy}", "home/.gemini/settings.json"],
+            ),
         }, home
 
     @pytest.mark.parametrize(
@@ -2241,6 +2246,7 @@ class TestIntegrateFindsWhatTheCompanionFinds:
             "npm folder in APPDATA",
             "gemini in ~/.local/bin",
             "Antigravity app in LOCALAPPDATA",
+            "blank first home variable",
         ],
     )
     def test_same_clients_found(self, tmp_path, monkeypatch, case):
