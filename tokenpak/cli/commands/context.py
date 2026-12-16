@@ -24,6 +24,11 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     choice = pilot.add_mutually_exclusive_group(required=True)
     choice.add_argument("--csv", help="One comparison, anonymized numeric receipts")
     choice.add_argument("--header", action="store_true", help="Print a blank CSV header")
+    pilot.add_argument(
+        "--billed",
+        action="store_true",
+        help="Include measured charges in the header or require them when scoring",
+    )
     view = commands.add_parser("view", help="Encode exact repeats/tables or request a partial view")
     view.add_argument("source")
     view.add_argument("--sha256", help="Require this source digest before selecting")
@@ -65,13 +70,37 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     )
     history.add_argument("--log", required=True, nargs="+")
     history.add_argument("--role", required=True)
+    evaluate = commands.add_parser(
+        "evaluate", help="Replay earlier forecasts against completed tasks at a fixed call number"
+    )
+    evaluate.add_argument(
+        "--history",
+        required=True,
+        action="append",
+        help="Numeric history file. Repeat for additional files",
+    )
+    evaluate.add_argument(
+        "--at-call", type=int, default=1, help="Score once per ongoing task at this call number"
+    )
+    evaluate.add_argument(
+        "--minimum-calls", type=int, required=True, help="Future calls needed to justify a handoff"
+    )
+    evaluate.add_argument(
+        "--since-ms",
+        type=int,
+        help="Freeze training before this Unix millisecond and evaluate tasks started since",
+    )
     progress = commands.add_parser(
         "progress", help="Assess the last active task in an explicit native log"
     )
 
     def session_options(command: argparse.ArgumentParser, required: bool) -> None:
         command.add_argument("--log", required=required, help="Native Codex session JSONL")
-        command.add_argument("--history", help="Earlier task activity from context history")
+        command.add_argument(
+            "--history",
+            action="append",
+            help="Earlier task activity from context history. Repeat for additional files",
+        )
         command.add_argument("--role", required=required)
         command.add_argument("--plan", help="Request-bound output criteria")
 
@@ -126,6 +155,27 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
     from tokenpak.proxy.session_progress import read_tasks
     from tokenpak.proxy.work_outlook import outlook, session_advice
 
+    def histories(paths: list[str]) -> list[dict[str, Any]]:
+        if len(paths) > 8:
+            raise ValueError("too many history files")
+        rows = []
+        for path in paths:
+            part = obj(path)["history"]
+            if not isinstance(part, list):
+                raise ValueError("expected a history array")
+            rows.extend(part)
+        return rows
+
+    if args.operation == "evaluate":
+        from tokenpak.proxy.context_evaluation import evaluate
+
+        return evaluate(
+            histories(args.history),
+            at_call=args.at_call,
+            minimum_calls=args.minimum_calls,
+            since_ms=args.since_ms,
+        )
+
     def tasks(path: str, plan: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         file = Path(path)
         if not file.is_file():
@@ -138,11 +188,14 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
             )
 
     if args.operation == "pilot":
-        from tokenpak.proxy.context_pilot import COLUMNS, assess_csv
+        from tokenpak.proxy.context_pilot import BILLED_COLUMNS, COLUMNS, assess_csv
 
         if args.header:
-            return {"header": ",".join(COLUMNS)}
-        return assess_csv(_read(args.csv))
+            return {"header": ",".join(BILLED_COLUMNS if args.billed else COLUMNS)}
+        result = assess_csv(_read(args.csv))
+        if args.billed and not result.get("billing") and result["pairs"]:
+            raise ValueError("expected measured charges")
+        return result
     if args.operation == "history":
         rows = []
         for path in args.log:
@@ -208,7 +261,7 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
                 return {"mode": "advise", "status": "no_active_task", "recommendation": "continue"}
             current = entries[-1]
             if args.history:
-                history = obj(args.history)["history"]
+                history = histories(args.history)
             if args.operation == "progress":
                 return outlook(current, history)
         elif any(x is not None for x in (args.history, args.role, args.plan)):

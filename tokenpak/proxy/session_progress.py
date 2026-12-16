@@ -100,6 +100,7 @@ def read_tasks(
             pending = set()
             settings = set()
             done = set()
+            reopened = set()
             valid = True
             request = ""
             started = False
@@ -180,14 +181,20 @@ def read_tasks(
             else:
                 phase = "work"
             if rules:
+                # One contradictory output cannot both reopen and clear the
+                # same check. Only a later clean result can clear it.
+                failures = set()
                 for line in text.splitlines():
                     if line in rules:
                         key, passed, _ = rules[line]
                         hits += 1
                         if passed and phase != "repair":
                             done.add(key)
+                            reopened.discard(key)
                         else:
-                            done.discard(key)
+                            failures.add(key)
+                reopened.update(failures)
+                done.difference_update(failures)
         elif kind == "event_msg" and tag in ("task_complete", "turn_aborted", "task_aborted"):
             if (
                 tag == "task_complete"
@@ -221,6 +228,7 @@ def read_tasks(
             completed = sum(weights[k] for k in done)
             task["progress"] = {
                 "observed": sorted(done),
+                "reopened": sorted(reopened),
                 "outstanding": sorted(weights.keys() - done),
                 "completed_weight": completed,
                 "total_weight": sum(weights.values()),

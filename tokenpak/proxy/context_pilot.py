@@ -17,15 +17,18 @@ COLUMNS = "cohort,team,task,use_case,model,effort,client,cache,comparator,first,
 )
 
 
+BILLED_COLUMNS = COLUMNS + ["currency", "charge_micros"]
+
+
 def assess_csv(text: str) -> dict[str, Any]:
     reader = csv.DictReader(io.StringIO(text.removeprefix("\ufeff"), newline=""), strict=True)
-    if reader.fieldnames != COLUMNS:
+    if reader.fieldnames not in (COLUMNS, BILLED_COLUMNS):
         raise ValueError("unexpected pilot columns")
     return assess(reader)
 
 
 def parse(s: dict[str, str]) -> dict[str, Any]:
-    if set(s) != set(COLUMNS) or any(
+    if set(s) not in (set(COLUMNS), set(BILLED_COLUMNS)) or any(
         not isinstance(v, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,72}", v) for v in s.values()
     ):
         raise ValueError("Malformed value or unexpected column")
@@ -41,6 +44,12 @@ def parse(s: dict[str, str]) -> dict[str, Any]:
     if any(s[k] not in ("0", "1") for k in COLUMNS[11:16]):
         raise ValueError("binary fields require 0 or 1")
     v: dict[str, Any] = dict(s)
+    if "currency" in s:
+        if not re.fullmatch(r"[A-Z]{3}", s["currency"]) or not re.fullmatch(
+            r"[0-9]{1,18}", s["charge_micros"]
+        ):
+            raise ValueError("invalid measured charge")
+        v["charge_micros"] = int(s["charge_micros"])
     for k in COLUMNS[11:21]:
         if not s[k].isdigit():
             raise ValueError("invalid count")
@@ -50,7 +59,7 @@ def parse(s: dict[str, str]) -> dict[str, Any]:
     v["fresh"] = v["input_inclusive"] - v["cached"]
     if (
         not math.isfinite(v["seconds"])
-        or v["seconds"] < 0
+        or not 0 <= v["seconds"] <= 10**12
         or v["fresh"] < 0
         or v["raw"] <= 0
         or v["retry_part_raw"] > v["raw"] - v["setup_extra_raw"]
@@ -61,12 +70,13 @@ def parse(s: dict[str, str]) -> dict[str, Any]:
     return v
 
 
-def ratio(pairs):
-    raw = [sum(p[i]["raw"] for p in pairs) for i in (0, 1)]
+def ratio(pairs, metric="raw"):
+    raw = [sum(p[i][metric] for p in pairs) for i in (0, 1)]
     ok = [sum(p[i]["accepted"] for p in pairs) for i in (0, 1)]
-    if not min(ok):
+    if not min(ok) or not raw[0]:
         return None
-    return 100 * (1 - raw[1] * ok[0] / raw[0] / ok[1])
+    control = raw[0] * ok[1]
+    return 100 * (control - raw[1] * ok[0]) / control
 
 
 def assess(records):
@@ -94,9 +104,15 @@ def assess(records):
     for k in ["use_case", "cohort", "comparator", "model", "effort", "client"]:
         if len({p[0][k] for p in pairs}) != 1:
             raise ValueError("split separate comparisons into separate files")
+    currencies = {r.get("currency") for pair in pairs for r in pair}
+    if len(currencies) != 1:
+        raise ValueError("do not mix currencies or billed and unbilled records")
+    currency = currencies.pop()
     delta = ratio(pairs)
     why = []
-    lower = upper = None
+    samples: dict[str, list[float]] = {"raw": []}
+    if currency:
+        samples["charge_micros"] = []
     if pairs[0][0]["cohort"] != "external":
         why.append("no external cohort")
     if len(groups) < 3:
@@ -116,21 +132,35 @@ def assess(records):
     if len(groups) >= 3 and len(pairs) >= 30:
         rng = random.Random(12015)
         teams = list(groups.values())
-        samples = []
         for _ in range(3000):
             resampled = [
                 pair for g in rng.choices(teams, k=len(teams)) for pair in rng.choices(g, k=len(g))
             ]
-            v = ratio(resampled)
-            if v is None:
-                break
-            samples.append(v)
-        if len(samples) == 3000:
-            samples.sort()
-            lower = samples[74]
-            upper = samples[2925]
+            for metric, values in samples.items():
+                v = ratio(resampled, metric)
+                if v is not None:
+                    values.append(v)
+
+    def interval(metric):
+        values = sorted(samples[metric])
+        return [values[74], values[2925]] if len(values) == 3000 else [None, None]
+
+    lower, upper = interval("raw")
     if lower is None or lower <= 0:
         why.append("efficiency benefit uncertain")
+    billing = None
+    if currency:
+        measured = ratio(pairs, "charge_micros")
+        bounds = interval("charge_micros")
+        billing = dict(
+            currency=currency,
+            saving_per_accepted_pct=measured,
+            paired_cluster_interval_pct=bounds,
+        )
+        if measured is None or measured <= 0:
+            why.append("no measured charge reduction per accepted task")
+        if bounds[0] is None or bounds[0] <= 0:
+            why.append("charge reduction uncertain")
     # One-sided 95% exact bound on losing a control success, if no losses.
     denom = sum(a["accepted"] for a, b in pairs)
     lost = sum(a["accepted"] and not b["accepted"] for a, b in pairs)
@@ -155,12 +185,18 @@ def assess(records):
             )
         }
         t["raw_per_accepted"] = t["raw"] / t["accepted"] if t["accepted"] else None
+        t["seconds_per_accepted"] = t["seconds"] / t["accepted"] if t["accepted"] else None
+        if currency:
+            charge = sum(p[i]["charge_micros"] for p in pairs)
+            t["charge_micros"] = charge
+            t["charge_micros_per_accepted"] = charge / t["accepted"] if t["accepted"] else None
         return t
 
     return dict(
         pairs=len(pairs),
         teams=len(groups),
         orders=dict(orders),
+        billing=billing,
         control=total(0),
         candidate=total(1),
         saving_per_accepted_pct=delta,

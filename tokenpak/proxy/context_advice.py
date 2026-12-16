@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import statistics
 from datetime import datetime, timezone
+from fractions import Fraction
 from typing import Any
 
 from tokenpak.services.optimization.verified_context import parse_json, recover, view
@@ -77,7 +78,17 @@ def compare_paths(
     else:
         crossover = None
         read_condition = "always" if delta > 0 else "never"
-    worst = cost(warm, 1) - cold - preparation + (turns - 1) * min(gap, gap * weight)
+    # Compare in integer units so an exact tie at the crossover never
+    # produces a tiny positive floating point saving and a false flag.
+    numerator, denominator = Fraction(str(weight)).as_integer_ratio()
+    initial = warm * numerator - (cold + preparation) * denominator
+    increment = min(gap * denominator, gap * numerator)
+    worst = (initial + (turns - 1) * increment) / denominator
+    first_robust = None
+    if increment > 0:
+        crossing = 1 if initial > 0 else 2 + (-initial // increment)
+        if crossing <= 10000:
+            first_robust = crossing
     best = warm - cost(cold, 1) - preparation + (turns - 1) * max(gap, gap * weight)
     if not verified:
         reason = "unverified_evidence"
@@ -101,6 +112,7 @@ def compare_paths(
         "verified": verified,
         "turns": turns,
         "first_favorable_turn": breakeven,
+        "first_favorable_across_cache_range": first_robust,
         "resume": round(cost(warm, resume_hit) + (turns - 1) * cost(warm, later_hit), 4),
         "handoff": round(
             preparation + cost(cold, seed_hit) + (turns - 1) * cost(cold, later_hit), 4
