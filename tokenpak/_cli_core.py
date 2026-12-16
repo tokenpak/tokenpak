@@ -569,6 +569,7 @@ _EXTRA_KNOWN_COMMANDS = {
     "monitor",
     "tip",
     "reroute",
+    "context",
     "cache-audit",
     "ica",
     "features",
@@ -4550,6 +4551,9 @@ def build_parser() -> argparse.ArgumentParser:
     _build_ica_parser(sub)
     _build_cache_audit_parser(sub)
     _build_reroute_parser(sub)
+    from tokenpak.cli.commands.context import build_context_parser
+
+    build_context_parser(sub)
     _build_tip_parser(sub)
     _build_features_parser(sub)
     _build_pakplan_parser(sub)

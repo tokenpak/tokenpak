@@ -861,6 +861,16 @@
       ]
     },
     {
+      "command": "context",
+      "tier": "oss",
+      "category": "TIP Spine",
+      "description": "Verified local context views, handoff checks and advisory forecasts",
+      "aliases": [],
+      "usage": "/tokenpak context {view,recover,verify,advise,forecast} [options]",
+      "detail": "Select or recover local evidence, check a TIP handoff against a trusted manifest, and compare input projections without changing routes.",
+      "related": ["reroute", "pak", "cache-audit"]
+    },
+    {
       "command": "reroute",
       "tier": "oss",
       "category": "TIP Spine",
