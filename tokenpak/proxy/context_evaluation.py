@@ -1,4 +1,4 @@
-"""Point-in-time replay on numeric histories. No provider or fleet access."""
+"""Replay forecast decisions offline using only the supplied numeric histories."""
 
 from __future__ import annotations
 
