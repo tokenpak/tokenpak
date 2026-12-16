@@ -12,10 +12,14 @@ from html.parser import HTMLParser
 
 import pytest
 
+from tokenpak._cli_core import build_parser
 from tokenpak.dashboard import DASHBOARD_DIR
 
 SESSION_IDS = [
     "plain-id_01",
+    "-case",
+    "--help",
+    "-a b'c",
     "left;right",
     "left$(",
     "left`right",
@@ -29,7 +33,6 @@ SESSION_IDS = [
     "0",
     "",
     'left<&"right',
-    "a\ud800b",
     "safe_@%+=:,./-09",
     "'left'right'",
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@%+=:,./-",
@@ -44,6 +47,8 @@ SESSION_IDS = [
 ]
 
 DISABLED_IDS = [
+    "--",
+    "a\ud800b",
     "left\nright",
     "left\x1b[31mright",
     "left\x7fright",
@@ -69,7 +74,13 @@ DISABLED_IDS = [
     "\ufeffright",
 ]
 
-COPY_REASONS = {"Cc": "Control char", "Cf": "Format char", "Zl": "Line break", "Zp": "Para. break"}
+COPY_REASONS = {
+    "Cc": "Control char",
+    "Cf": "Format char",
+    "Cs": "Invalid text",
+    "Zl": "Line break",
+    "Zp": "Para. break",
+}
 
 # Run the shipped script with only browser I/O replaced. The startup fetch stays
 # pending; each test supplies its own scan directly to the real renderer.
@@ -194,7 +205,10 @@ def _check_rows(result, ids, disabled=()):
             assert "disabled" in button and not any(key.startswith("on") for key in button)
             assert button["aria-describedby"] == f"rr-copy-reason-{i}"
             reason = parsed.reasons[button["aria-describedby"]]
-            assert reason in {COPY_REASONS.get(unicodedata.category(char)) for char in expected}
+            if expected == "--":
+                assert reason == "Reserved ID"
+            else:
+                assert reason in {COPY_REASONS.get(unicodedata.category(char)) for char in expected}
             assert result["cache"][i] is None
             assert result["clicks"][i] == []
             continue
@@ -202,10 +216,16 @@ def _check_rows(result, ids, disabled=()):
         assert button["onclick"] == f"window.__copyRrCmd({i}, this)"
         (command,) = result["clicks"][i]
         assert result["cache"][i] == command
-        assert command == "tokenpak reroute check --session " + shlex.quote(expected)
+        separator = "=" if expected.startswith("-") else " "
+        assert command == "tokenpak reroute check --session" + separator + shlex.quote(expected)
         parser = shlex.shlex(command, posix=True, punctuation_chars=True)
         parser.whitespace_split = True
-        assert list(parser) == ["tokenpak", "reroute", "check", "--session", expected]
+        argv = list(parser)
+        assert argv[:3] == ["tokenpak", "reroute", "check"]
+        if expected.startswith("-"):
+            assert build_parser().parse_args(argv[1:]).session == expected
+        else:
+            assert argv[3:] == ["--session", expected]
 
 
 @pytest.fixture(scope="module")
