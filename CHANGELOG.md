@@ -6,12 +6,22 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [1.35.0] — 2026-12-15
+## [1.35.0] — 2026-12-16
+
+### Added
+
+- Opt-in context recovery, signed TIP checks, session progress estimates, advisory routing scenarios, forecast selection and paired cost evaluation. ([#746](https://github.com/tokenpak/tokenpak/pull/746))
 
 ### Changed
 
 - The redesigned local dashboard lets you select time ranges, search recent requests, review Spend Guard warnings and blocks, and estimate savings from rerouting a session. ([#735](https://github.com/tokenpak/tokenpak/pull/735))
 - Raised the minimum Axios version for the source-only TypeScript SDK from 1.21.1 to 1.22.0. ([#737](https://github.com/tokenpak/tokenpak/pull/737))
+- The README and bundled documentation explain when TokenPak can help developers and teams. ([#743](https://github.com/tokenpak/tokenpak/pull/743))
+
+### Fixed
+
+- Reroute estimates and copied commands keep distinct session IDs separate. The dashboard explains when it cannot offer an exact command. ([#741](https://github.com/tokenpak/tokenpak/pull/741))
+- Compile latency checks now measure both commits on the same runner for every pull request. ([#694](https://github.com/tokenpak/tokenpak/pull/694))
 
 ## [1.34.0] — 2026-12-11
 
