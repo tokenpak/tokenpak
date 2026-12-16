@@ -129,6 +129,13 @@ def test_duplicate_metadata_key_is_malformed(tmp_path, monkeypatch):
     assert excinfo.value.reason == "oss_metadata_malformed"
 
 
+# The build subprocess already enforces a 120-second deadline. On Windows,
+# archive creation can exceed pytest's 30-second default. Allow another 30
+# seconds for the test, regardless of which one first requests the fixture.
+def _build_timeout(test):
+    return pytest.mark.timeout(150)(test) if sys.platform == "win32" else test
+
+
 @pytest.fixture(scope="module")
 def built_distributions(tmp_path_factory):
     # A source install can leave a build/ namespace directory even when the
@@ -169,6 +176,7 @@ def _isolated_import(path: Path, cwd: Path) -> str:
     return result.stdout.strip()
 
 
+@_build_timeout
 def test_built_wheel_contains_and_imports_metadata(built_distributions, tmp_path):
     wheel, _sdist = built_distributions
     with zipfile.ZipFile(wheel) as archive:
@@ -176,6 +184,7 @@ def test_built_wheel_contains_and_imports_metadata(built_distributions, tmp_path
     assert _isolated_import(wheel, tmp_path) == f"{tokenpak.__version__}|1.0"
 
 
+@_build_timeout
 def test_built_sdist_contains_and_source_imports_metadata(built_distributions, tmp_path):
     _wheel, sdist = built_distributions
     with tarfile.open(sdist, "r:gz") as archive:
@@ -199,3 +208,24 @@ def test_built_sdist_contains_and_source_imports_metadata(built_distributions, t
 
     source_root = next(path for path in tmp_path.iterdir() if path.is_dir())
     assert _isolated_import(source_root, tmp_path) == f"{tokenpak.__version__}|1.0"
+
+
+@_build_timeout
+def test_built_pricing_files_agree(built_distributions):
+    """The telemetry resource must stay readable even when Git flattens links."""
+    wheel, sdist = built_distributions
+    seed = "tokenpak/models/data/seed_catalog.json"
+    alias = "tokenpak/telemetry/data/pricing_catalog.json"
+    source = (ROOT / seed).read_bytes()
+    assert json.loads(source)["models"]
+
+    with zipfile.ZipFile(wheel) as archive:
+        assert archive.read(seed) == archive.read(alias) == source
+
+    with tarfile.open(sdist, "r:gz") as archive:
+        for path in (seed, alias):
+            (member,) = [m for m in archive.getmembers() if m.name.endswith("/" + path)]
+            data = archive.extractfile(member)
+            assert data is not None
+            with data:
+                assert data.read() == source
