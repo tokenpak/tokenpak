@@ -1,17 +1,18 @@
 # TokenPak — TypeScript SDK (source only)
 
-> A source-only TypeScript client for an HTTP service that serves compression, cache, content-block and telemetry endpoints (default `http://localhost:8000`); it is not published to npm.
+> TypeScript client for the local **TokenPak TIP Control Plane** (`http://127.0.0.1:8766`) — pre-send spend forecasting, automatic Session Reroute, prompt-cache forensics, saved TIP Handoff Paks, typed HTTP 402 errors, and `[TIP: ...]` directive helpers — plus legacy standalone HTTP compression/cache/block clients. Not published to npm.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 ## Installation
 
-This package is not published to npm, so `npm install tokenpak` does not install it. Build it from this repository (see [Development setup](#development-setup)) and import it from the built `dist/` directory.
+This package is source-only (not published to npm). Build it from this repository (see [Development Setup](#development-setup)) and import from `dist/`.
 
 ## Requirements
 
 - Node.js ≥ 18
-- A running HTTP service that implements the paths the client calls: `/compress`, `/compress/conversation`, `/cache`, `/blocks` and `/telemetry`. The `tokenpak serve` proxy does not serve these paths. [`examples/api_server`](../examples/api_server) serves the compression paths only.
+- A running local TokenPak proxy (`tokenpak serve`, default `http://127.0.0.1:8766`) for `TokenPakControlClient`.
+- Legacy clients (`CompressionEngine`, `CacheManager`, `BlockRegistry`, `TelemetryCollector`) target a standalone HTTP service on `http://localhost:8000` (e.g., [`examples/api_server`](../examples/api_server)).
 
 ---
 
@@ -19,230 +20,91 @@ This package is not published to npm, so `npm install tokenpak` does not install
 
 ```bash
 cd sdk/
-npm install --include=dev
+npm ci
 npm run build
 npm test
 ```
 
-> **Note:** Binaries (jest, tsc) install to `~/.npm-global/bin/` if your `~/.npmrc` sets a global prefix.
-> The `npm run build` script uses `node_modules/.bin/tsc` (always available after `npm ci`).
-> The `npm test` script is pre-configured to find jest correctly.
-
 ---
 
-## Quick Start
-
-The examples import from `'tokenpak'`. With a local build, import from the built `dist/` directory instead.
-
-### Compress a single prompt
+## Quick Start — TIP Control Plane (`http://127.0.0.1:8766`)
 
 ```typescript
-import { CompressionEngine } from 'tokenpak';
+import {
+  TokenPakControlClient,
+  SpendGuardBlockedError,
+  SessionRerouteError,
+  parseRerouteHeaders,
+  prependTipDirective,
+} from './dist';
 
-const engine = new CompressionEngine(); // connects to http://localhost:8000
+const tp = new TokenPakControlClient({
+  baseUrl: 'http://127.0.0.1:8766',
+  sessionId: 'auth-refactor',
+});
 
-const result = await engine.compress(`
-  Here is a very long document that needs to be summarized...
-  [thousands of tokens of context]
-`);
+// 1. Pre-send calibrated spend & latency forecast
+const forecast = await tp.forecast({
+  model: 'claude-sonnet-4-6',
+  messages: [{ role: 'user', content: 'Refactor token refresh middleware' }],
+});
 
-console.log(`Original: ${result.originalTokens} tokens`);
-console.log(`Compressed: ${result.compressedTokens} tokens`);
-console.log(`Saved: ${result.savingsPct.toFixed(1)}%`);
+// 2. Continue-vs-cold-start Session Reroute evaluation
+const decision = await tp.reroute({
+  model: 'claude-sonnet-4-6',
+  messages: [{ role: 'user', content: 'Switch to Kubernetes ingress rules' }],
+});
 
-// Use the compressed text with any LLM
-const response = await openai.chat.completions.create({
-  model: 'gpt-4o',
-  messages: [{ role: 'user', content: result.compressedText }],
+// 3. Prompt-cache forensics & saved TIP-1.x Handoff Paks
+const audit = await tp.cacheAudit({ hours: 24 });
+const handoffs = await tp.handoffs({ limit: 10 });
+
+// 4. Canonical [TIP: ...] inline directives
+const prompt = prependTipDirective('Continue anyway', {
+  reroute: 'skip',
+  maxCostUsd: 2.5,
 });
 ```
 
-### Compress a conversation history
+### Handling HTTP 402 Interventions
 
 ```typescript
-import { CompressionEngine } from 'tokenpak';
+import {
+  parseControlPlaneError,
+  SpendGuardBlockedError,
+  SessionRerouteError,
+} from './dist';
 
-const engine = new CompressionEngine();
-
-const messages = [
-  { role: 'system', content: 'You are a helpful assistant.' },
-  { role: 'user', content: 'Earlier in our conversation we discussed...' },
-  // ... many more messages
-  { role: 'user', content: 'What was the conclusion?' }, // latest — keep intact
-];
-
-const { messages: compressed } = await engine.compressConversation(messages, {
-  keepRecent: 3,       // preserve last 3 messages
-  targetTokens: 4000,  // target budget
-});
-
-const response = await openai.chat.completions.create({
-  model: 'gpt-4o',
-  messages: compressed,
-});
+const err = parseControlPlaneError(response.status, responseBody);
+if (err instanceof SpendGuardBlockedError) {
+  console.log(err.reason, err.projectedCostUsd, err.isHardStop);
+} else if (err instanceof SessionRerouteError) {
+  console.log(err.savingsUsd, err.handoffPakPath, err.seedPrompt);
+}
 ```
 
 ---
 
 ## API Reference
 
-### `CompressionEngine`
+### `TokenPakControlClient`
 
-```typescript
-const engine = new CompressionEngine(config?: TokenPakConfig);
+| Method | Proxy Endpoint | Purpose |
+|---|---|---|
+| `health(deep?)` | `GET /health` | Proxy health and circuit-breaker status |
+| `status()` | `GET /status` | Runtime configuration and proxy status |
+| `stats()` | `GET /stats` | Current session token/request statistics |
+| `savings()` | `GET /savings` | Aggregated savings telemetry |
+| `forecast(req)` | `POST /v1/messages/forecast` | Calibrated cost & latency bands before send |
+| `reroute(req)` | `POST /v1/messages/reroute` | Continue-vs-cold-start math + TIP Handoff Pak |
+| `sessionEconomics(req?)` | `POST /v1/messages/session-economics` | Deterministic session runway & guard state |
+| `countTokens(req)` | `POST /v1/messages/count_tokens` | Local token count without upstream call |
+| `cacheAudit(opts?)` | `GET /v1/cache-audit` | Prompt-cache hit rate & invalidation causes |
+| `handoffs(opts?)` | `GET /v1/paks/handoffs` | Saved TIP-1.x reroute Handoff Paks |
 
-// Compress text
-const result = await engine.compress(text: string, options?: CompressOptions): Promise<CompressResult>
+### Legacy Standalone Clients (`http://localhost:8000`)
 
-// Compress conversation history
-const result = await engine.compressConversation(
-  messages: ConversationMessage[],
-  options?: ConversationCompressOptions
-): Promise<ConversationCompressResult>
-```
-
-**`CompressOptions`**:
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `targetTokens` | `number` | — | Target token count |
-| `strategy` | `'heuristic' \| 'semantic' \| 'aggressive' \| 'conservative'` | `'heuristic'` | Compression strategy |
-| `cache` | `boolean` | `true` | Use cache for repeated inputs |
-| `preserveCode` | `boolean` | `true` | Preserve code blocks intact |
-| `preserveStructure` | `boolean` | `true` | Preserve headers and structure |
-
-**`CompressResult`**:
-```typescript
-{
-  originalText: string;
-  compressedText: string;
-  originalTokens: number;
-  compressedTokens: number;
-  savingsPct: number;      // 0–100
-  cacheHit: boolean;
-  elapsedMs: number;
-}
-```
-
----
-
-### `CacheManager`
-
-```typescript
-const cache = new CacheManager(config?: TokenPakConfig);
-
-await cache.set('my-key', 'my-value', ttl: 300); // 5 min TTL
-const value = await cache.get('my-key');          // string | null
-await cache.delete('my-key');
-await cache.clear();
-const stats = await cache.stats(); // CacheStats
-```
-
----
-
-### `BlockRegistry`
-
-```typescript
-const registry = new BlockRegistry(config?: TokenPakConfig);
-
-// Register a named content block
-await registry.register({
-  id: 'system-v1',
-  type: 'system',
-  content: 'You are a helpful assistant...',
-  metadata: { version: 1 },
-});
-
-const block = await registry.get('system-v1');
-const blocks = await registry.list(type?: string);
-await registry.delete('system-v1');
-const stats = await registry.stats();
-```
-
----
-
-### `TelemetryCollector`
-
-```typescript
-const telemetry = new TelemetryCollector(config?: TokenPakConfig);
-
-// Record an event
-await telemetry.record({
-  eventType: 'completion',
-  data: { tokensIn: 1200, tokensOut: 350, costUsd: 0.0042 },
-  model: 'gpt-4o',
-});
-
-const events = await telemetry.list(limit: 100, model?: string);
-const stats = await telemetry.stats(); // TelemetryStats
-await telemetry.reset();
-```
-
----
-
-## Configuration
-
-```typescript
-const config: TokenPakConfig = {
-  baseUrl: 'http://localhost:8000',  // TokenPak server URL
-  timeout: 30_000,                   // Request timeout (ms)
-  apiKey: 'your-api-key',            // Optional auth
-  headers: { 'X-Custom': 'value' }, // Extra headers
-};
-
-const engine = new CompressionEngine(config);
-```
-
----
-
-## Error Handling
-
-```typescript
-import {
-  CompressionEngine,
-  TokenPakError,
-  TokenPakConnectionError,
-  TokenPakTimeoutError,
-} from 'tokenpak';
-
-const engine = new CompressionEngine();
-
-try {
-  const result = await engine.compress(text);
-} catch (err) {
-  if (err instanceof TokenPakConnectionError) {
-    console.error('TokenPak server is not running:', err.message);
-    // Fall back to uncompressed text
-  } else if (err instanceof TokenPakTimeoutError) {
-    console.error('Request timed out');
-  } else if (err instanceof TokenPakError) {
-    console.error(`TokenPak error (${err.statusCode}):`, err.message);
-  }
-}
-```
-
----
-
-## TypeScript Support
-
-Full TypeScript support included — no `@types/` package needed.
-
-```typescript
-import type {
-  CompressResult,
-  ConversationMessage,
-  TelemetryStats,
-  TokenPakConfig,
-} from 'tokenpak';
-```
-
----
-
-## Links
-
-- [Full documentation](https://github.com/tokenpak/tokenpak/blob/main/README.md)
-- [TPK Protocol spec](https://github.com/tokenpak/tokenpak)
-- [Python package (PyPI)](https://pypi.org/project/tokenpak/)
-- [Issue tracker](https://github.com/tokenpak/tokenpak/issues)
+`CompressionEngine`, `CacheManager`, `BlockRegistry`, `TelemetryCollector`, and `TokenPakHttpClient` remain exported for backwards compatibility with standalone HTTP services implementing `/compress`, `/cache`, `/blocks`, and `/telemetry`.
 
 ## License
 

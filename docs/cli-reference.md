@@ -13,22 +13,23 @@ Guided first-run configuration. Prompts interactively when stdin is a terminal. 
 
 **Flags:**
 
-- `--profile` — Compression profile to use, instead of prompting — choices: `minimal`, `balanced`, `aggressive`
+- `--profile` — TIP Control-Plane profile to use, instead of prompting — choices: `minimal`, `balanced`, `aggressive`
 - `--port` — Proxy port to configure (default 8766)
+- `--reroute-mode` — TIP Session Reroute mode to write into config.yaml (off, advise, enforce) — choices: `off`, `advise`, `enforce`
+- `--budget-daily` — Optional daily Spend Guard budget cap in USD
 - `--yes` — Overwrite an existing config without confirming
 - `--start` — Also start the proxy after writing config (default: config only)
 
 ### `tokenpak start`
 
-Start the TokenPak proxy server, which routes LLM API requests through
-Prompt Packing. The proxy listens on localhost:PORT and forwards
-compressed requests to your configured LLM providers.
+Start the TokenPak local TIP Control-Plane proxy on localhost:PORT.
+Provides pre-send Spend Guard, automatic Session Reroute, prompt-cache
+forensics, calibrated forecasting, and optional context compaction.
 
 Example:
-  tokenpak start --port 8888 --workers 4
+  tokenpak start --port 8766
 
-(See also `tokenpak serve` for telemetry/ingest variants.)
-The proxy reads config from tokenpak.yaml or ~/.tokenpak/config.yaml
+(See also `tokenpak serve` for foreground execution.)
 
 **Flags:**
 
@@ -89,9 +90,12 @@ Check proxy health
 - `--by-source` — Breakdown by request source (Claude Code, Codex, API, etc.)
 - `--by-provider` — Breakdown by provider (Anthropic, OpenAI, Google, etc.)
 - `--tip-cache` — Show compact TIP cache attribution only
+- `--watch` — Live split-pane TIP Control-Plane HUD (refreshes every 2s)
+- `--interval` — Refresh interval in seconds for --watch (default: 2.0) (default: 2.0)
+- `--once` — ==SUPPRESS==
 - `--minimal` — One-line savings summary
 - `--json` — Full JSON data dump
-- `--no-meme` — Suppress tagline
+- `--no-meme` — ==SUPPRESS==
 - `--days` — Filter to last N days (combinable with --hours)
 - `--hours` — Filter to last N hours (combinable with --days)
 - `--fleet` — Fleet rollup view — reads rollup_daily

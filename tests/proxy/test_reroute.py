@@ -242,6 +242,35 @@ def test_bypass_directive_detection():
     assert has_reroute_skip_directive(body_normal) is False
 
 
+def test_scan_preserves_session_keys_used_by_cache_lookup(tmp_path: Path):
+    from tokenpak.proxy.reroute import _read_session_cache_context
+
+    db = tmp_path / "monitor.db"
+    expected = {"demo": 2000, "demo\t": 60000, " demo": 7200, "demo ": 12000}
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            "CREATE TABLE requests (id INTEGER PRIMARY KEY, timestamp TEXT, model TEXT, "
+            "session_id TEXT, input_tokens INTEGER, cache_read_tokens INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO requests (timestamp,model,session_id,input_tokens,cache_read_tokens) "
+            "VALUES (datetime('now'),'claude-sonnet-4-6',?,?,0)",
+            [*expected.items(), ("\t", 50), ("", 40), (None, 30)],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    for hours in (0, 24):
+        rows = scan_recent_reroute_opportunities(db, hours=hours)["sessions"]
+        assert {s["session_id"]: s["latest_input_tokens"] for s in rows} == expected
+        for row in rows:
+            assert row["turns"] == 1
+            assert (
+                _read_session_cache_context(db, row["session_id"])[2] == row["latest_input_tokens"]
+            )
+
+
 def test_monitor_db_detects_expired_cache_ttl_and_retrospective_scan(tmp_path: Path):
     db = tmp_path / "monitor.db"
     conn = sqlite3.connect(str(db))

@@ -6,6 +6,52 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.35.0] — 2026-12-15
+
+### Changed
+
+- The redesigned local dashboard lets you select time ranges, search recent requests, review Spend Guard warnings and blocks, and estimate savings from rerouting a session. ([#735](https://github.com/tokenpak/tokenpak/pull/735))
+- Raised the minimum Axios version for the source-only TypeScript SDK from 1.21.1 to 1.22.0. ([#737](https://github.com/tokenpak/tokenpak/pull/737))
+
+## [1.34.0] — 2026-12-11
+
+### Added
+
+- **Live split-pane TIP Control-Plane HUD (`tokenpak status --watch`)** and shared stdlib CLI visual helpers (`tokenpak/cli/_ui.py`) with `NO_COLOR`, `TERM=dumb`, non-TTY, and Windows cp1252-safe badges, aligned tables, thousands-formatted USD, and actionable next-step footers. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- **TIP Control-Plane web dashboard panels (`tokenpak/dashboard/index.html`)** — live **Spend Guard & Session Runway** (`POST /v1/messages/session-economics`), **Prompt-Cache Forensics (24h)** (`GET /v1/cache-audit?hours=24`), and **Session Reroute Handoff Paks** (`GET /v1/paks/handoffs`) with one-click **Copy seed** buttons; replaced placeholder zeros in `CLI`, `IDE`, and `cron` mode tabs with real live telemetry. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- **Estimated USD rewrite impact on cache invalidations** — `tokenpak cache-audit` and `GET /v1/cache-audit` estimate USD rewrite cost per invalidation cause when raw event rows do not record an explicit loss (`lost_savings_source: "estimated"`). ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- **`tokenpak setup` TIP Control-Plane options** — added `--reroute-mode {off,advise,enforce}` and `--budget-daily USD` flags and reframed onboarding around Spend Guard, Session Reroute, and Prompt-Cache Forensics. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+
+### Changed
+
+- Rebuilt `tokenpak demo` (and synced `README.md`) around the 3-pillar TIP Control-Plane offline fixture (Session Reroute break-even + Handoff Pak, Spend Guard HTTP `402`, Cache Audit, and optional compaction). ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- Upgraded `tokenpak reroute status` / `check` and `tokenpak cache-audit` terminal output with aligned tables, semantic status pills, and copy-pasteable next steps. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- Updated `docs/cli-reference.md` and `tokenpak/dashboard/README.md` to match the TIP Control-Plane CLI and dashboard. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+
+### Fixed
+
+- Fixed stale `OPENAI_PROXY_URL` default port (`8767` → `8766`) in `tokenpak/cli/commands/setup.py`. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- Silenced stray `Could not load plugin` warnings for malformed non-dotted plugin entries in `tokenpak/plugins/registry.py`. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+
+## [1.33.0] — 2026-12-11
+
+### Added
+
+- **TIP Control-Plane Python SDK & 1-line drop-in wrappers (`tokenpak.sdk`)** — added `TokenPakClient` and `AsyncTokenPakClient` (`http://127.0.0.1:8766`), typed HTTP `402` exceptions (`SpendGuardBlockedError`, `SessionRerouteError`), `parse_control_plane_error()`, `parse_reroute_headers()`, `tip_directive()`, `prepend_tip_directive()`, and 1-line wrappers `wrap_anthropic()` / `wrap_openai()` (sync, async, streaming, and OpenAI Responses API). Upgraded `AnthropicAdapter` and `OpenAIAdapter` with typed `402` decoding, `X-TokenPak-Reroute*` header capture, optional `session_id`/`agent_id` headers, and `OpenAIAdapter.call_responses()`. ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+- **Proxy control-plane read endpoints** — added `GET /v1/cache-audit` (`?hours=24&model=&session_id=`) backed by `tokenpak.proxy.cache_audit.run_cache_audit` and `GET /v1/paks/handoffs` (`?limit=20&session_id=`) to query prompt-cache forensics and saved TIP-1.x Session Reroute Handoff Paks over HTTP. ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+- **Companion MCP control-plane tools & Handoff Pak resume** — added `check_reroute`, `cache_audit`, and `resolve_ctx` (Tier-1 selective pull from `tokenpak.ica.ContextStore`) with `core=False` for zero lean-profile prompt overhead, and upgraded `load_pak` to list and resume saved TIP-1.x reroute Handoff Paks (including `session_id="latest"`). ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+- **Formal TIP-1.x control-plane wire contracts & TypeScript SDK parity** — added `tokenpak.tip.control_plane_contract` (`SpendGuardBlockPayload`, `SessionReroutePayload`, `RerouteHeaderContract`, `CacheInvalidationReason`, `TIP_DIRECTIVE_KEYS`), registered `tip.spend-guard.v1` / `tip.reroute.v1` / `tip.cache.audit.v1`, officially registered `reroute` (`[TIP: reroute=skip]`) in `DIRECTIVE_REGISTRY`, and added `TokenPakControlClient` targeting `127.0.0.1:8766` to the TypeScript SDK (`sdk/`). ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+### Fixed
+
+- Render shared CLI headings safely on legacy terminal encodings. ([#726](https://github.com/tokenpak/tokenpak/pull/726))
+- Keep readable entries intact in journal responses. ([#698](https://github.com/tokenpak/tokenpak/pull/698))
+- Run upstream retry policy tests in Windows CI. ([#723](https://github.com/tokenpak/tokenpak/pull/723))
+- Remove hardcoded agent names from `tokenpak.orchestration.handoff` (open by default with optional `allowed_agents` / `TOKENPAK_REGISTERED_AGENTS`) and align `packages/README.md`. ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
 ## [1.32.0] — 2026-12-10
 
 ### Added

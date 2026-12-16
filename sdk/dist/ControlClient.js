@@ -1,0 +1,368 @@
+"use strict";
+/**
+ * TokenPak TIP Control-Plane TypeScript Client.
+ *
+ * Targets the live local TokenPak proxy (default: http://127.0.0.1:8766):
+ *   - POST /v1/messages/forecast           (calibrated spend & latency bands)
+ *   - POST /v1/messages/reroute            (continue-vs-cold-start + TIP Handoff Pak)
+ *   - POST /v1/messages/session-economics  (deterministic session runway)
+ *   - POST /v1/messages/count_tokens       (local token count)
+ *   - GET  /v1/cache-audit                 (prompt-cache hit rate & invalidation forensics)
+ *   - GET  /v1/paks/handoffs               (saved TIP-1.x Handoff Paks)
+ *   - GET  /health, /status, /stats, /savings
+ *
+ * Also exports typed HTTP 402 control-plane errors (SpendGuardBlockedError,
+ * SessionRerouteError), X-TokenPak-Reroute* header parsing, and [TIP: ...]
+ * directive formatting helpers.
+ */
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.TokenPakControlClient = exports.SessionRerouteError = exports.SpendGuardBlockedError = exports.DEFAULT_PROXY_URL = void 0;
+exports.parseControlPlaneError = parseControlPlaneError;
+exports.parseRerouteHeaders = parseRerouteHeaders;
+exports.tipDirective = tipDirective;
+exports.prependTipDirective = prependTipDirective;
+const axios_1 = __importDefault(require("axios"));
+const types_1 = require("./types");
+exports.DEFAULT_PROXY_URL = 'http://127.0.0.1:8766';
+const DEFAULT_CONTROL_TIMEOUT_MS = 10000;
+class SpendGuardBlockedError extends types_1.TokenPakError {
+    constructor(message, details) {
+        super(message, 402, details.raw);
+        this.name = 'SpendGuardBlockedError';
+        this.errorType = details.errorType;
+        this.reason = details.reason;
+        this.thresholdHit = details.thresholdHit ?? null;
+        this.projectedInputTokens = details.projectedInputTokens ?? null;
+        this.projectedOutputTokens = details.projectedOutputTokens ?? null;
+        this.projectedCostUsd = details.projectedCostUsd ?? null;
+        this.pendingId = details.pendingId ?? null;
+        this.approvalPrompt = details.approvalPrompt ?? null;
+        this.retryable = details.retryable;
+    }
+    get isHardStop() {
+        return this.errorType === 'tokenpak_spend_guard_hard_blocked' || !this.retryable;
+    }
+}
+exports.SpendGuardBlockedError = SpendGuardBlockedError;
+class SessionRerouteError extends types_1.TokenPakError {
+    constructor(message, details) {
+        super(message, 402, details.raw);
+        this.errorType = 'tokenpak_reroute_recommended';
+        this.retryable = true;
+        this.name = 'SessionRerouteError';
+        this.action = details.action;
+        this.cacheState = details.cacheState;
+        this.continueHorizonUsd = details.continueHorizonUsd;
+        this.coldStartHorizonUsd = details.coldStartHorizonUsd;
+        this.savingsUsd = details.savingsUsd;
+        this.savingsPct = details.savingsPct;
+        this.breakEvenTurns = details.breakEvenTurns ?? null;
+        this.tokensShed = details.tokensShed;
+        this.topicDrift = details.topicDrift ?? {};
+        this.reasons = details.reasons;
+        this.handoffPakPath = details.handoffPakPath ?? null;
+        this.seedPrompt = details.seedPrompt ?? null;
+        this.bypassDirective = details.bypassDirective;
+    }
+}
+exports.SessionRerouteError = SessionRerouteError;
+/**
+ * Translate a TokenPak HTTP 402 JSON body into a typed SpendGuardBlockedError
+ * or SessionRerouteError, or return null if the payload is not a TIP 402 error.
+ */
+function parseControlPlaneError(statusCode, body) {
+    if (statusCode !== 402 || !body || typeof body !== 'object') {
+        return null;
+    }
+    const obj = body;
+    const err = obj.error && typeof obj.error === 'object'
+        ? obj.error
+        : obj;
+    const errType = String(err.type ?? '');
+    const message = String(err.message ?? 'TokenPak control-plane intervention (HTTP 402)');
+    if (errType === 'tokenpak_reroute_recommended') {
+        const reasons = Array.isArray(err.reasons) ? err.reasons.map(String) : [];
+        const topicDrift = err.topic_drift && typeof err.topic_drift === 'object'
+            ? err.topic_drift
+            : {};
+        return new SessionRerouteError(message, {
+            action: String(err.action ?? 'reroute'),
+            cacheState: String(err.cache_state ?? 'unknown'),
+            continueHorizonUsd: Number(err.continue_horizon_usd ?? 0),
+            coldStartHorizonUsd: Number(err.cold_start_horizon_usd ?? 0),
+            savingsUsd: Number(err.savings_usd ?? 0),
+            savingsPct: Number(err.savings_pct ?? 0),
+            breakEvenTurns: typeof err.break_even_turns === 'number' ? err.break_even_turns : null,
+            tokensShed: Number(err.tokens_shed ?? 0),
+            topicDrift,
+            reasons,
+            handoffPakPath: typeof err.handoff_pak_path === 'string' ? err.handoff_pak_path : null,
+            seedPrompt: typeof err.seed_prompt === 'string' ? err.seed_prompt : null,
+            bypassDirective: String(err.bypass_directive ?? '[TIP: reroute=skip]'),
+            raw: body,
+        });
+    }
+    if (errType === 'tokenpak_spend_guard_blocked' ||
+        errType === 'tokenpak_spend_guard_hard_blocked') {
+        return new SpendGuardBlockedError(message, {
+            errorType: errType,
+            reason: String(err.reason ?? ''),
+            thresholdHit: typeof err.threshold_hit === 'string' ? err.threshold_hit : null,
+            projectedInputTokens: typeof err.projected_input_tokens === 'number'
+                ? err.projected_input_tokens
+                : null,
+            projectedOutputTokens: typeof err.projected_output_tokens === 'number'
+                ? err.projected_output_tokens
+                : null,
+            projectedCostUsd: typeof err.projected_cost_usd === 'number' ? err.projected_cost_usd : null,
+            pendingId: typeof err.pending_id === 'string' ? err.pending_id : null,
+            approvalPrompt: typeof err.approval_prompt === 'string' ? err.approval_prompt : null,
+            retryable: Boolean(err.retryable ?? errType !== 'tokenpak_spend_guard_hard_blocked'),
+            raw: body,
+        });
+    }
+    return null;
+}
+/**
+ * Parse ``X-TokenPak-Reroute*`` headers from a proxy response.
+ */
+function parseRerouteHeaders(headers) {
+    const lowered = {};
+    for (const [k, v] of Object.entries(headers)) {
+        if (v === undefined)
+            continue;
+        lowered[k.toLowerCase()] = Array.isArray(v) ? v[0] ?? '' : String(v);
+    }
+    const action = lowered['x-tokenpak-reroute'];
+    if (!action) {
+        return null;
+    }
+    const parseNum = (raw) => {
+        if (raw === undefined || raw === '')
+            return null;
+        const n = Number(raw);
+        return Number.isFinite(n) ? n : null;
+    };
+    return {
+        action,
+        savingsUsd: parseNum(lowered['x-tokenpak-reroute-savings-usd']),
+        savingsPct: parseNum(lowered['x-tokenpak-reroute-savings-pct']),
+        cacheState: lowered['x-tokenpak-reroute-cache-state'] ??
+            lowered['x-tokenpak-reroute-cache'] ??
+            null,
+        topicDrift: lowered['x-tokenpak-reroute-drift'] ??
+            lowered['x-tokenpak-reroute-topic-drift'] ??
+            null,
+        handoffPakPath: lowered['x-tokenpak-reroute-handoff-path'] ??
+            lowered['x-tokenpak-reroute-handoff-pak'] ??
+            null,
+    };
+}
+/**
+ * Format a canonical ``[TIP: ...]`` inline directive prefix.
+ */
+function tipDirective(options) {
+    const parts = [];
+    if (options.allow) {
+        parts.push(`allow=${options.allow}`);
+    }
+    if (options.bypass) {
+        parts.push('bypass=on');
+    }
+    if (options.maxCostUsd !== undefined) {
+        parts.push(`max=$${options.maxCostUsd.toFixed(2).replace(/\.?0+$/, '')}`);
+    }
+    if (options.maxTokens !== undefined) {
+        parts.push(`max=${Math.trunc(options.maxTokens)}_tokens`);
+    }
+    if (options.estimate) {
+        parts.push('estimate=on');
+    }
+    if (options.cancel) {
+        parts.push('cancel=on');
+    }
+    if (options.reroute) {
+        parts.push(`reroute=${options.reroute}`);
+    }
+    if (options.reason) {
+        const safe = options.reason.replace(/"/g, "'");
+        parts.push(`reason="${safe}"`);
+    }
+    if (parts.length === 0) {
+        throw new Error('tipDirective() requires at least one directive option.');
+    }
+    return `[TIP: ${parts.join(' ')}]`;
+}
+/**
+ * Prepend a canonical ``[TIP: ...]`` directive to a user prompt string.
+ */
+function prependTipDirective(text, options) {
+    const prefix = tipDirective(options);
+    return text ? `${prefix} ${text}` : prefix;
+}
+function isSameOrigin(requestUrl, redirectUrl) {
+    try {
+        return new URL(requestUrl).origin === new URL(redirectUrl).origin;
+    }
+    catch {
+        return false;
+    }
+}
+class TokenPakControlClient {
+    constructor(config = {}) {
+        this.baseUrl = (config.baseUrl ?? exports.DEFAULT_PROXY_URL).replace(/\/+$/, '');
+        this.timeoutMs = config.timeout ?? DEFAULT_CONTROL_TIMEOUT_MS;
+        this.sessionId = config.sessionId;
+        this.agentId = config.agentId;
+        const headers = {
+            'Content-Type': 'application/json',
+            ...(config.authToken ? { Authorization: `Bearer ${config.authToken}` } : {}),
+            ...(config.sessionId ? { 'X-TokenPak-Session': config.sessionId } : {}),
+            ...(config.agentId ? { 'X-TokenPak-Agent': config.agentId } : {}),
+            ...config.headers,
+        };
+        this.http = axios_1.default.create({
+            adapter: 'http',
+            baseURL: this.baseUrl,
+            timeout: this.timeoutMs,
+            headers,
+        });
+        // Strip Authorization header on cross-origin redirects.
+        this.http.interceptors.request.use((request) => {
+            const requestUrl = this.http.getUri(request);
+            request.beforeRedirect = (options) => {
+                if (!isSameOrigin(requestUrl, options.href)) {
+                    for (const name of Object.keys(options.headers)) {
+                        if (name.toLowerCase() === 'authorization') {
+                            delete options.headers[name];
+                        }
+                    }
+                }
+            };
+            return request;
+        });
+    }
+    wrapError(err) {
+        if (axios_1.default.isAxiosError(err)) {
+            const axiosErr = err;
+            if (axiosErr.code === 'ECONNREFUSED' || axiosErr.code === 'ENOTFOUND') {
+                return new types_1.TokenPakConnectionError(this.baseUrl, err);
+            }
+            if (axiosErr.code === 'ECONNABORTED' || axiosErr.message?.includes('timeout')) {
+                return new types_1.TokenPakTimeoutError(this.timeoutMs);
+            }
+            const typed402 = parseControlPlaneError(axiosErr.response?.status, axiosErr.response?.data);
+            if (typed402) {
+                return typed402;
+            }
+            return new types_1.TokenPakError(axiosErr.message, axiosErr.response?.status, err);
+        }
+        return new types_1.TokenPakError(String(err), undefined, err);
+    }
+    async get(path, params) {
+        try {
+            const cleanParams = {};
+            if (params) {
+                for (const [k, v] of Object.entries(params)) {
+                    if (v !== undefined && v !== '') {
+                        cleanParams[k] = v;
+                    }
+                }
+            }
+            const resp = await this.http.get(path, {
+                params: Object.keys(cleanParams).length > 0 ? cleanParams : undefined,
+            });
+            return resp.data;
+        }
+        catch (err) {
+            throw this.wrapError(err);
+        }
+    }
+    async post(path, body, extraHeaders) {
+        try {
+            const resp = await this.http.post(path, body, {
+                headers: extraHeaders,
+            });
+            return resp.data;
+        }
+        catch (err) {
+            throw this.wrapError(err);
+        }
+    }
+    async health(deep = false) {
+        return this.get('/health', deep ? { deep: 'true' } : undefined);
+    }
+    async status() {
+        return this.get('/status');
+    }
+    async stats() {
+        return this.get('/stats');
+    }
+    async savings() {
+        return this.get('/savings');
+    }
+    async forecast(req) {
+        const payload = {
+            model: req.model,
+            messages: req.messages,
+            ...(req.system !== undefined ? { system: req.system } : {}),
+            ...(req.tools !== undefined ? { tools: req.tools } : {}),
+            ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
+            ...(req.extra ?? {}),
+        };
+        const sid = req.sessionId ?? this.sessionId;
+        return this.post('/v1/messages/forecast', payload, sid ? { 'X-TokenPak-Session': sid } : undefined);
+    }
+    async reroute(req) {
+        const payload = {
+            model: req.model,
+            messages: req.messages,
+            ...(req.system !== undefined ? { system: req.system } : {}),
+            ...(req.tools !== undefined ? { tools: req.tools } : {}),
+            ...(req.horizonTurns !== undefined ? { horizon_turns: req.horizonTurns } : {}),
+            ...(req.emitHandoffPak !== undefined
+                ? { emit_handoff_pak: req.emitHandoffPak }
+                : {}),
+            ...(req.cacheWarmth !== undefined ? { cache_warmth: req.cacheWarmth } : {}),
+            ...(req.extra ?? {}),
+        };
+        const sid = req.sessionId ?? this.sessionId;
+        if (sid) {
+            payload.session_id = sid;
+        }
+        return this.post('/v1/messages/reroute', payload, sid ? { 'X-TokenPak-Session': sid } : undefined);
+    }
+    async sessionEconomics(req = {}) {
+        const sid = req.sessionId ?? this.sessionId;
+        const payload = sid ? { session_id: sid } : {};
+        return this.post('/v1/messages/session-economics', payload);
+    }
+    async countTokens(req) {
+        const payload = {
+            model: req.model,
+            messages: req.messages,
+            ...(req.system !== undefined ? { system: req.system } : {}),
+            ...(req.tools !== undefined ? { tools: req.tools } : {}),
+        };
+        return this.post('/v1/messages/count_tokens', payload);
+    }
+    async cacheAudit(options = {}) {
+        const params = {
+            hours: options.hours === null ? 'all' : options.hours ?? 24,
+            model: options.model,
+            session_id: options.sessionId,
+        };
+        return this.get('/v1/cache-audit', params);
+    }
+    async handoffs(options = {}) {
+        return this.get('/v1/paks/handoffs', {
+            limit: options.limit ?? 20,
+            session_id: options.sessionId,
+        });
+    }
+}
+exports.TokenPakControlClient = TokenPakControlClient;
+//# sourceMappingURL=ControlClient.js.map

@@ -237,6 +237,9 @@ cost estimation and budget enforcement out-of-band in all profiles.
 | `session_info` | Return companion version, session ID, call count, config summary, and session cost/request counts. |
 | `vault_search` | Search indexed vault blocks with BM25 and return block IDs, relevance scores, paths, and token metadata. |
 | `vault_retrieve` | Fetch full vault block content and metadata by exact `block_id` or by path substring. |
+| `check_reroute` | Evaluate continue-vs-cold-start session economics (cache warmth, TTL cliff, topic drift) via `/v1/messages/reroute` and optionally emit a TIP Handoff Pak. |
+| `cache_audit` | Run read-only prompt-cache forensics over recent proxy traffic (`/v1/cache-audit`): hit rate, net savings, and top invalidation causes. |
+| `resolve_ctx` | Tier-1 selective pull for a content-addressed `ctx://<sha256>` artifact from the local ICA `ContextStore` with recipient ACL and SHA-256 verification. |
 
 `vault_search` and `vault_retrieve` are relevance-ranked BM25 search/retrieval
 over indexed vault blocks. They are not structured Pak or MultiPak recall.
@@ -299,6 +302,21 @@ and short snippets. `limit` defaults to 5 and is capped at 20.
 ```
 Returns one block's `content` plus metadata such as `block_id`, `path`,
 `source_path`, `tokens`, and `resolution`.
+
+**`check_reroute`**
+```json
+{ "prompt": "Switch to Kubernetes ingress debugging", "horizon_turns": 5 }
+```
+
+**`cache_audit`**
+```json
+{ "hours": 24, "model": "claude-sonnet-4-6" }
+```
+
+**`resolve_ctx`**
+```json
+{ "sha256": "ctx://<64-hex-sha256>", "max_bytes": 16384 }
+```
 
 ---
 

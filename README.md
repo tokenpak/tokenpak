@@ -18,6 +18,15 @@ TokenPak sits locally between Claude Code, Codex, or your LLM SDK and your upstr
 
 ---
 
+## Who benefits from TokenPak?
+
+- **Developers who switch between projects** can carry a short decision record into the next session. A useful handoff names the revision, what changed and where to verify it.
+- **Developers who run long coding sessions** can compare continuing a thread with starting fresh. Cache history helps explain why two similar requests can cost different amounts.
+- **People running unattended agents** can set spending limits and check whether a run is consuming its budget faster than expected.
+- **Teams sharing work across tools** can pass along a portable Pak with the task, key decisions and remaining checks. The next developer can verify those details against the current code.
+
+If you usually finish a task in one conversation, resuming that thread or keeping a short project note may be enough.
+
 ## Up and running in three commands
 
 Prerequisites: Python 3.10+ and an already authenticated coding-agent client (Claude Code, Codex, or an Anthropic/OpenAI SDK workflow).
@@ -83,26 +92,29 @@ Exposing the proxy beyond `127.0.0.1`? Set `TOKENPAK_PROXY_AUTH_TOKEN` to requir
 - **Dispatch (v0.1-alpha preview)** — scoped, resumable workflow-control runtime (`[dispatch]` optional extra). See [docs/guides/dispatch.md](docs/guides/dispatch.md).
 
 <details>
-<summary>Optional offline compression fixture (<code>tokenpak demo</code>)</summary>
+<summary>Offline TIP Control-Plane demo (<code>tokenpak demo</code>)</summary>
 
-Run `tokenpak demo` to inspect explicit context compaction on a built-in fixture without provider credentials or spend:
+Run `tokenpak demo` to inspect Session Reroute break-even math, Spend Guard, Cache Audit, and optional compaction on a built-in fixture without provider credentials or spend:
 
 ```
-┌──────────────────────────────────────────────────────┐
-│  TokenPak — Offline Fixture Demo                     │
-├──────────────────────────────────────────────────────┤
-│  Scenario              DevOps agent (config + logs)  │
-│  Data source                built-in sample fixture  │
-│  Savings drivers                      dedup + alias  │
-├──────────────────────────────────────────────────────┤
-│  Original                                747 tokens  │
-│  Compressed                              502 tokens  │
-│  Fixture delta                  245 tokens  (32.8%)  │
-│  Fixture cost delta            $0.00073 per fixture  │
-│  Receipt status               not a savings receipt  │
-├──────────────────────────────────────────────────────┤
-│  Stages: dedup, alias, segmentize, directives        │
-└──────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│  TokenPak — TIP Control Plane (Offline Fixture Demo)         │
+├──────────────────────────────────────────────────────────────┤
+│  Data source                        built-in sample fixture  │
+│  Receipt status                       not a savings receipt  │
+├──────────────────────────────────────────────────────────────┤
+│  Session Reroute        80k stale history, 5m cache expired  │
+│    Verdict                     REROUTE (break-even: turn 1)  │
+│    6-turn cost            $0.51 vs $0.10 (save $0.42 / 81%)  │
+│    Handoff Pak                      ~250 tok (sheds 79,750)  │
+├──────────────────────────────────────────────────────────────┤
+│  Spend Guard    HTTP 402 pre-send pause + [TIP: allow=once]  │
+│  Cache Audit           tracks hit rate & tools/system busts  │
+├──────────────────────────────────────────────────────────────┤
+│  Optional compaction                      747 -> 502 tokens  │
+│  Fixture delta                          245 tokens  (32.8%)  │
+│  Fixture cost delta                    $0.00073 per fixture  │
+└──────────────────────────────────────────────────────────────┘
 ```
 
 This is an illustrative offline fixture, not a measured request receipt. For local runnable scripts (which are not bundled in the PyPI wheel), clone `https://github.com/tokenpak/tokenpak.git`, run `python examples/basic_compression.py`, or browse [examples/README.md](examples/README.md).
