@@ -135,6 +135,13 @@ def _task(row: dict[str, Any], *, completed: bool) -> list[int]:
     return [_count(x, positive=True) for x in calls]
 
 
+def _check_session_aliases(identities: set[tuple[str, int]]) -> None:
+    """Reject evidence that represents one peer under two different IDs."""
+    sessions = {session for session, _ in identities}
+    if any(len(s) == 64 for s in sessions) and any(digest(s) in sessions for s in sessions):
+        raise ValueError("mixed raw and exported session IDs")
+
+
 def _same_session(session: str):
     """Compare raw IDs and the SHA-256 IDs emitted by context history."""
     exported = digest(session)
@@ -201,6 +208,7 @@ def forecast(current: dict[str, Any], history: list[dict[str, Any]]) -> dict[str
         matches.append(
             (distance, spent + remaining * scale, spent + remaining * math.sqrt(scale * pace))
         )
+    _check_session_aliases(seen)
     sample = sorted(matches, key=lambda item: item[0])[:25]
     result: dict[str, Any] = {
         "mode": "advise",

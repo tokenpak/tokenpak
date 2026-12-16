@@ -6,7 +6,13 @@ import math
 import statistics
 from typing import Any
 
-from tokenpak.proxy.context_advice import _count, _same_session, _task, compare_paths
+from tokenpak.proxy.context_advice import (
+    _check_session_aliases,
+    _count,
+    _same_session,
+    _task,
+    compare_paths,
+)
 
 
 def _signals(row: dict[str, Any], k: int) -> dict[str, Any]:
@@ -111,6 +117,7 @@ def outlook(current: dict[str, Any], history: list[dict[str, Any]]) -> dict[str,
         examples.append(
             (distance, len(costs) - k, sum(costs[k:]), prior["session"], prior["start"])
         )
+    _check_session_aliases(seen)
     # Break distance ties using metadata available at the start of each
     # historical task. File order and eventual duration must not decide.
     examples.sort(key=lambda row: (row[0], row[4], row[3]))

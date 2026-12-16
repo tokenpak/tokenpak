@@ -6,7 +6,7 @@ import statistics
 from collections import Counter
 from typing import Any
 
-from tokenpak.proxy.context_advice import _count, _task
+from tokenpak.proxy.context_advice import _check_session_aliases, _count, _task
 from tokenpak.proxy.forecast_selection import Selector, prefix
 from tokenpak.proxy.work_outlook import _signals, outlook
 
@@ -83,6 +83,7 @@ def evaluate(
         if since_ms is None or row["start"] >= since_ms:
             targets.append(row)
 
+    _check_session_aliases(seen)
     rows = []
     sessions = set()
     selector = Selector(training) if adaptive else None
