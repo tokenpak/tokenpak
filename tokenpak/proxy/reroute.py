@@ -1242,7 +1242,11 @@ def scan_recent_reroute_opportunities(
 
         by_sess: dict[str, list[sqlite3.Row]] = {}
         for r in rows:
-            sid = str(r["session_id"]).strip()
+            # Group by the same exact identifier used in the cache lookup.
+            # A trimmed key can merge another session's costs into this one.
+            sid = r["session_id"]
+            if not isinstance(sid, str) or not sid.strip():
+                continue
             by_sess.setdefault(sid, []).append(r)
 
         sess_rows: list[dict[str, Any]] = []
