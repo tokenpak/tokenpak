@@ -86,8 +86,7 @@ COPY_REASONS = {
 # pending; each test supplies its own scan directly to the real renderer.
 DRIVER = r"""
 const vm = require('node:vm');
-const fs = require('node:fs');
-const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const { json } = require('node:stream/consumers');
 const elements = new Map();
 const writes = [];
 const context = vm.createContext({
@@ -104,8 +103,10 @@ const context = vm.createContext({
     AbortController,
     setTimeout() {}, clearTimeout() {}, setInterval() {},
 });
-vm.runInContext(input.script, context, {timeout: 1000});
 (async () => {
+    // Wait for the complete dashboard and all cases, even across multiple pipe writes.
+    const input = await json(process.stdin);
+    vm.runInContext(input.script, context, {timeout: 1000});
     const results = [];
     for (const scan of input.scans) {
         context.data = {scan};
@@ -177,8 +178,13 @@ def _render(scans):
         errors="strict",
         capture_output=True,
         timeout=15,
-        check=True,
+        check=False,
     )
+    if result.returncode:
+        pytest.fail(
+            f"Dashboard renderer exited with code {result.returncode}: {result.stderr.strip()}",
+            pytrace=False,
+        )
     assert result.stderr == ""
     results = json.loads(result.stdout)
     assert [result["scan"] for result in results] == scans
