@@ -4,6 +4,23 @@
 [![Python 3.10+](https://img.shields.io/pypi/pyversions/tokenpak.svg)](https://pypi.org/project/tokenpak/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
 
+## Try a failing test offline
+
+Give your coding assistant the failing assertion, the code and the test. TokenPak folds repeated log lines and shows how much space is left for the reply. Try the sample without a proxy, project files or a provider account.
+
+From this SDK preview checkout in a fresh Python 3.10+ environment, run
+
+```sh
+python -m pip install .
+python -m tokenpak.sdk
+```
+
+Compare with `python -m tokenpak.sdk --short-log`. The shorter example has nothing to compress. [Use your own files or a piped diff](docs/guides/coding-prompts.md).
+
+On the published 1.34.0 package, use `tokenpak demo` for an offline tour of session costs and handoffs. The prompt command above requires the preview.
+
+## How TokenPak works with your agent
+
 > **The open logistics layer for AI context — built on the TokenPak Integrity Protocol (TIP): pre-send Spend Guard, automatic Session Reroute, prompt-cache forensics, calibrated forecasting, and portable Knowledge Paks.**
 
 TokenPak sits locally between Claude Code, Codex, or your LLM SDK and your upstream provider. Default passthrough preserves conversation turns byte-for-byte so provider prompt caches stay intact, while giving you real-time visibility and pre-send control over every request:
