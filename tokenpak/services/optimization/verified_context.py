@@ -45,7 +45,7 @@ def recover(source: str, sha256: str) -> str:
     return source
 
 
-def _json_candidates(source: str) -> list[tuple[str, str | None]]:
+def _json_candidates(source: str, *, patterns: bool = False) -> list[tuple[str, str | None]]:
     if not source.startswith(("[\n ", "{\n ", "[{")):
         return []
     indent = None if source.startswith("[{") else (4 if source[2:6] == "    " else 2)
@@ -71,6 +71,10 @@ def _json_candidates(source: str) -> list[tuple[str, str | None]]:
                 return json.dumps(records, indent=indent)
 
             choices.append((method, _table(source, rows, render)))
+            if patterns:
+                from .pattern_view import patterned_rows
+
+                choices.append(("pattern_rows", patterned_rows(source, rows, render)))
         return choices
     except (ValueError, RecursionError):
         return []
@@ -292,10 +296,13 @@ def view(
     mode: str = "auto",
     contract: dict[str, Any] | None = None,
     count: Callable[[str], int] | None = None,
+    patterns: bool = False,
 ) -> dict[str, Any]:
     """Compare full wire sizes. Never broaden an explicit field request."""
     if contract is not None and mode != "select":
         raise ValueError("unexpected selector")
+    if patterns and mode != "auto":
+        raise ValueError("patterns require automatic selection")
     unit = "bytes" if count is None else "tokens"
     measure = count or (lambda s: len(s.encode()))
     initial = measure(source)
@@ -306,7 +313,7 @@ def view(
         best = initial
         lines = source.splitlines(keepends=True)
         for kind, candidate in (
-            *_json_candidates(source),
+            *_json_candidates(source, patterns=patterns),
             ("runs", _runs(lines)),
             ("search_hits", _search(source, lines)),
             ("csv_table", _delimited(source)),
@@ -314,6 +321,12 @@ def view(
         ):
             if candidate is not None and (size := measure(candidate)) < best:
                 method, body, best = kind, candidate, size
+        if patterns:
+            from .pattern_view import repeated_blocks
+
+            for candidate in repeated_blocks(source):
+                if (size := measure(candidate)) < best:
+                    method, body, best = "repeated_blocks", candidate, size
     elif mode == "select" and isinstance(contract, dict):
         body = _rows(source, contract)
     elif mode in ("errors", "build"):
