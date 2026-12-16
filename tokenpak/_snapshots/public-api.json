@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-15T16:29:08Z",
+  "generated_at": "2026-12-16T04:12:27Z",
   "package_version": "1.35.0",
   "symbols": [
     {
@@ -826,6 +826,10 @@
     {
       "module": "tokenpak.cli.commands.config_env",
       "name": "write_env_stub"
+    },
+    {
+      "module": "tokenpak.cli.commands.context",
+      "name": "build_context_parser"
     },
     {
       "module": "tokenpak.cli.commands.cost",
@@ -10024,6 +10028,106 @@
       "name": "reset_global_pool"
     },
     {
+      "module": "tokenpak.proxy.context_advice",
+      "name": "compare_paths"
+    },
+    {
+      "module": "tokenpak.proxy.context_advice",
+      "name": "forecast"
+    },
+    {
+      "module": "tokenpak.proxy.context_advice",
+      "name": "parse_json"
+    },
+    {
+      "module": "tokenpak.proxy.context_advice",
+      "name": "recover"
+    },
+    {
+      "module": "tokenpak.proxy.context_advice",
+      "name": "verify_handoff"
+    },
+    {
+      "module": "tokenpak.proxy.context_advice",
+      "name": "view"
+    },
+    {
+      "module": "tokenpak.proxy.context_evaluation",
+      "name": "Selector"
+    },
+    {
+      "module": "tokenpak.proxy.context_evaluation",
+      "name": "evaluate"
+    },
+    {
+      "module": "tokenpak.proxy.context_evaluation",
+      "name": "outlook"
+    },
+    {
+      "module": "tokenpak.proxy.context_evaluation",
+      "name": "prefix"
+    },
+    {
+      "module": "tokenpak.proxy.context_pilot",
+      "name": "BILLED_COLUMNS"
+    },
+    {
+      "module": "tokenpak.proxy.context_pilot",
+      "name": "COLUMNS"
+    },
+    {
+      "module": "tokenpak.proxy.context_pilot",
+      "name": "assess"
+    },
+    {
+      "module": "tokenpak.proxy.context_pilot",
+      "name": "assess_csv"
+    },
+    {
+      "module": "tokenpak.proxy.context_pilot",
+      "name": "example_csv"
+    },
+    {
+      "module": "tokenpak.proxy.context_pilot",
+      "name": "parse"
+    },
+    {
+      "module": "tokenpak.proxy.context_pilot",
+      "name": "price_scenario"
+    },
+    {
+      "module": "tokenpak.proxy.context_pilot",
+      "name": "ratio"
+    },
+    {
+      "module": "tokenpak.proxy.context_recovery",
+      "name": "ContextStore"
+    },
+    {
+      "module": "tokenpak.proxy.context_recovery",
+      "name": "cache_guard"
+    },
+    {
+      "module": "tokenpak.proxy.context_recovery",
+      "name": "digest"
+    },
+    {
+      "module": "tokenpak.proxy.context_recovery",
+      "name": "parse_json"
+    },
+    {
+      "module": "tokenpak.proxy.context_recovery",
+      "name": "recall"
+    },
+    {
+      "module": "tokenpak.proxy.context_recovery",
+      "name": "remember"
+    },
+    {
+      "module": "tokenpak.proxy.context_recovery",
+      "name": "view"
+    },
+    {
       "module": "tokenpak.proxy.credential_passthrough",
       "name": "CredentialPassthrough"
     },
@@ -10358,6 +10462,22 @@
     {
       "module": "tokenpak.proxy.forecast_endpoint",
       "name": "resolve_default_session_id"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_selection",
+      "name": "Selector"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_selection",
+      "name": "estimates"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_selection",
+      "name": "outlook"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_selection",
+      "name": "prefix"
     },
     {
       "module": "tokenpak.proxy.guard_snapshot_endpoint",
@@ -11800,6 +11920,18 @@
       "name": "wrap_marker"
     },
     {
+      "module": "tokenpak.proxy.session_progress",
+      "name": "digest"
+    },
+    {
+      "module": "tokenpak.proxy.session_progress",
+      "name": "parse_json"
+    },
+    {
+      "module": "tokenpak.proxy.session_progress",
+      "name": "read_tasks"
+    },
+    {
       "module": "tokenpak.proxy.shadow_hook",
       "name": "DEFAULT_LEDGER_PATH"
     },
@@ -12806,6 +12938,18 @@
     {
       "module": "tokenpak.proxy.websocket",
       "name": "start_ws_server"
+    },
+    {
+      "module": "tokenpak.proxy.work_outlook",
+      "name": "compare_paths"
+    },
+    {
+      "module": "tokenpak.proxy.work_outlook",
+      "name": "outlook"
+    },
+    {
+      "module": "tokenpak.proxy.work_outlook",
+      "name": "session_advice"
     },
     {
       "module": "tokenpak.release_metadata",
@@ -14588,6 +14732,18 @@
       "name": "build_contract"
     },
     {
+      "module": "tokenpak.services.optimization.diff_view",
+      "name": "changed_files"
+    },
+    {
+      "module": "tokenpak.services.optimization.pattern_view",
+      "name": "patterned_rows"
+    },
+    {
+      "module": "tokenpak.services.optimization.pattern_view",
+      "name": "repeated_blocks"
+    },
+    {
       "module": "tokenpak.services.optimization.pipeline",
       "name": "OptimizationPipeline"
     },
@@ -14734,6 +14890,22 @@
     {
       "module": "tokenpak.services.optimization.trace",
       "name": "StageTrace"
+    },
+    {
+      "module": "tokenpak.services.optimization.verified_context",
+      "name": "digest"
+    },
+    {
+      "module": "tokenpak.services.optimization.verified_context",
+      "name": "parse_json"
+    },
+    {
+      "module": "tokenpak.services.optimization.verified_context",
+      "name": "recover"
+    },
+    {
+      "module": "tokenpak.services.optimization.verified_context",
+      "name": "view"
     },
     {
       "module": "tokenpak.services.preview",
@@ -18862,6 +19034,30 @@
     {
       "module": "tokenpak.tip.fidelity_contract",
       "name": "default_policy_for_route"
+    },
+    {
+      "module": "tokenpak.tip.handoff_evidence",
+      "name": "Pak"
+    },
+    {
+      "module": "tokenpak.tip.handoff_evidence",
+      "name": "digest"
+    },
+    {
+      "module": "tokenpak.tip.handoff_evidence",
+      "name": "parse_json"
+    },
+    {
+      "module": "tokenpak.tip.handoff_evidence",
+      "name": "verify_handoff"
+    },
+    {
+      "module": "tokenpak.tip.manifest_trust",
+      "name": "authenticated_manifest"
+    },
+    {
+      "module": "tokenpak.tip.manifest_trust",
+      "name": "parse_json"
     },
     {
       "module": "tokenpak.tip.optimization_contract",

@@ -629,7 +629,7 @@
                     <span class="kpi-label" id="kpi-spend-label">API Spend (24h)</span>
                     <span class="pill" id="kpi-errors-pill">0 errors</span>
                 </div>
-                <div class="kpi-value" id="kpi-spend-value">$0.00</div>
+                <div class="kpi-value" id="kpi-spend-value">Loading…</div>
                 <div class="kpi-sub" id="kpi-spend-sub">Waiting for telemetry…</div>
             </div>
 
@@ -638,7 +638,7 @@
                     <span class="kpi-label" id="kpi-cache-label">Prompt-Cache Value (24h)</span>
                     <span class="pill ok" id="kpi-cache-hit-pill">0% hit</span>
                 </div>
-                <div class="kpi-value signal-gold" id="kpi-cache-value">$0.00</div>
+                <div class="kpi-value signal-gold" id="kpi-cache-value">Loading…</div>
                 <div class="kpi-sub" id="kpi-cache-sub">Waiting for cache audit…</div>
             </div>
 
@@ -647,7 +647,7 @@
                     <span class="kpi-label">Spend Guard</span>
                     <span class="pill" id="kpi-guard-pill">Checking</span>
                 </div>
-                <div class="kpi-value signal-teal" id="kpi-guard-value">Active</div>
+                <div class="kpi-value signal-teal" id="kpi-guard-value">Loading…</div>
                 <div class="kpi-sub" id="kpi-guard-sub">Loading guard policy…</div>
             </div>
 
@@ -656,7 +656,7 @@
                     <span class="kpi-label">Reroute Saveable</span>
                     <span class="pill" id="kpi-reroute-pill">Scanning</span>
                 </div>
-                <div class="kpi-value signal-warn" id="kpi-reroute-value">$0.00</div>
+                <div class="kpi-value signal-warn" id="kpi-reroute-value">Loading…</div>
                 <div class="kpi-sub" id="kpi-reroute-sub">Scanning sessions…</div>
             </div>
         </section>
@@ -1277,16 +1277,21 @@
                     let copyReason = '';
                     if (sid === null) {
                         copyReason = 'Non-text ID';
+                    } else if (sid === '--') {
+                        copyReason = 'Reserved ID';
                     } else if (/\p{Cc}/u.test(sid)) {
                         copyReason = 'Control char';
                     } else if (/\p{Cf}/u.test(sid)) {
                         copyReason = 'Format char';
+                    } else if (/\p{Cs}/u.test(sid)) {
+                        copyReason = 'Invalid text';
                     } else if (/\p{Zl}/u.test(sid)) {
                         copyReason = 'Line break';
                     } else if (/\p{Zp}/u.test(sid)) {
                         copyReason = 'Para. break';
                     }
-                    cachedRerouteCmds[idx] = copyReason ? null : `tokenpak reroute check --session${sid.startsWith('-') ? '=' : ' '}${quotePosixArg(sid)}`;
+                    const separator = sid?.startsWith('-') ? '=' : ' ';
+                    cachedRerouteCmds[idx] = copyReason ? null : `tokenpak reroute check --session${separator}${quotePosixArg(sid)}`;
                     const copyButton = copyReason
                         ? `<button class="copy-btn" type="button" disabled aria-describedby="rr-copy-reason-${idx}">Copy CLI</button>
                            <small class="reroute-copy-reason" id="rr-copy-reason-${idx}">${copyReason}</small>`
@@ -1416,10 +1421,43 @@
         }
 
         // ── Independent Non-Blocking Refresh Loop ────────────────────────
+        function showWindowLoading() {
+            const label = windowLabel();
+            document.getElementById('last-update').textContent = `Loading ${label}…`;
+            document.getElementById('kpi-spend-label').textContent = `API Spend (${label})`;
+            document.getElementById('kpi-cache-label').textContent = `Prompt-Cache Value (${label})`;
+            for (const key of ['spend', 'cache', 'guard', 'reroute']) {
+                document.getElementById(`kpi-${key}-value`).textContent = 'Loading…';
+                document.getElementById(`kpi-${key}-sub`).textContent = '';
+            }
+            for (const id of ['kpi-errors-pill', 'kpi-cache-hit-pill', 'cache-origin-pill',
+                              'kpi-guard-pill', 'kpi-reroute-pill']) {
+                const pill = document.getElementById(id);
+                pill.className = 'pill';
+                pill.textContent = '…';
+            }
+            for (const id of ['mix-read', 'mix-write', 'mix-uncached']) {
+                document.getElementById(id).style.width = '0%';
+            }
+            document.getElementById('mix-legend').textContent = '';
+            document.getElementById('cache-findings-wrap').textContent = '';
+            cachedRerouteCmds = [];
+            for (const id of ['cache-models-wrap', 'cache-invalidations-wrap',
+                              'guard-events-wrap', 'reroute-radar-wrap']) {
+                document.getElementById(id).textContent = 'Loading…';
+            }
+        }
+
         let activeRefresh;
+        let requestedHours = activeHours;
         async function refreshAll() {
             // Cancel obsolete work. Ignore callbacks already queued when the window changed.
             activeRefresh?.abort();
+            // Keep current data visible on a periodic refresh of the same window.
+            if (requestedHours !== activeHours) {
+                requestedHours = activeHours;
+                showWindowLoading();
+            }
             const refresh = new AbortController();
             activeRefresh = refresh;
             const timeout = setTimeout(() => refresh.abort(), FETCH_TIMEOUT_MS);

@@ -79,7 +79,19 @@ async function run() {
         })};
     };
     const refresh = hours => vm.runInContext("activeHours = '" + hours + "'; refreshAll()", context);
+    await refresh(24);
+    const sameWindow = refresh(24);
+    assert.equal(text("kpi-spend-value"), "$175.00");
+    await sameWindow;
     const old = refresh(1);
+    for (const field of ["spend", "reroute", "cache", "guard"]) {
+        assert.equal(text("kpi-" + field + "-value"), "Loading…", field);
+    }
+    assert.match(text("kpi-spend-label"), /1h/);
+    assert.match(text("kpi-cache-label"), /1h/);
+    assert.equal(text("reroute-radar-wrap"), "Loading…");
+    assert.equal(element("mix-read").style.width, "0%");
+    assert.match(text("last-update"), /Loading/);
     await refresh(168);
     assert.equal(text("kpi-spend-value"), "$175.00");
     assert.match(text("kpi-spend-label"), /7d/);

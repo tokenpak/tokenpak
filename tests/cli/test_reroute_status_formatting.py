@@ -14,6 +14,14 @@ from tokenpak.proxy import reroute
 
 TEXT_CASES = [
     pytest.param("plain-id_01", "plain-id_01", id="plain"),
+    pytest.param("-case", "-case", id="leading-dash"),
+    pytest.param("--help", "--help", id="option-name"),
+    pytest.param("--", "--", id="end-options"),
+    pytest.param("-a b'c", "-a b'c", id="quoted-leading-dash"),
+    pytest.param("a\u202eb", "ab", id="format"),
+    pytest.param("a\u2028b", "ab", id="line-separator"),
+    pytest.param("a\u2029b", "ab", id="paragraph-separator"),
+    pytest.param("a\ud800b", "ab", id="unpaired-surrogate"),
     pytest.param("left;right", "left;right", id="semicolon"),
     pytest.param("left$(", "left$(", id="dollar-parenthesis"),
     pytest.param("left`right", "left`right", id="backtick"),
@@ -89,13 +97,17 @@ def test_status_formats_session_and_model(
     status_scan["sessions"] = [_row(raw, raw)]
     original = copy.deepcopy(status_scan)
     output = _status(cli_parser, capsys, tmp_path, implicit=implicit)
-    prefix = "tokenpak reroute check --session "
-    command_line = next(line for line in output.split("\n") if prefix in line)
-    command = command_line.strip().rsplit("  ", 2)[0].rstrip()
-    assert command == prefix + shlex.quote(cleaned)
-    parser = shlex.shlex(command, posix=True, punctuation_chars=True)
-    parser.whitespace_split = True
-    assert list(parser) == ["tokenpak", "reroute", "check", "--session", cleaned]
+    prefix = "tokenpak reroute check --session"
+    if raw != cleaned or raw == "--":
+        assert prefix not in output
+        assert "tokenpak reroute status --json" in output
+    else:
+        command_line = next(line for line in output.split("\n") if prefix in line)
+        command = command_line.strip().rsplit("  ", 2)[0].rstrip()
+        assert command == prefix + ("=" if raw.startswith("-") else " ") + shlex.quote(raw)
+        parser = shlex.shlex(command, posix=True, punctuation_chars=True)
+        parser.whitespace_split = True
+        assert cli_parser.parse_args(list(parser)[1:]).session == raw
     assert all(ord(c) >= 32 and not 127 <= ord(c) <= 159 for c in output.replace("\n", ""))
     lines = output.split("\n")
     header = next(i for i, line in enumerate(lines) if "In Tokens" in line)
