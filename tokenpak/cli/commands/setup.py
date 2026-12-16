@@ -19,7 +19,7 @@ from tokenpak.cli.commands.install import (
 )
 
 PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
-OPENAI_PROXY_URL = os.environ.get("TOKENPAK_OPENAI_PROXY_URL", "http://127.0.0.1:8767")
+OPENAI_PROXY_URL = os.environ.get("TOKENPAK_OPENAI_PROXY_URL", "http://127.0.0.1:8766")
 
 # RFC 3986 URI components. A percent escape is a single grammar token.
 _REG_NAME_CHAR = r"(?:[a-z0-9._~!$&'()*+,;=-]|%[a-f0-9]{2})"

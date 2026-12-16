@@ -35,7 +35,11 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any
+
+if _TYPE_CHECKING:
+    from tokenpak.sdk.client import RerouteHeaderSummary
 
 # ── Canonical exception hierarchy ─────────────────────────────────────────
 
@@ -70,12 +74,16 @@ class TokenPakAdapter(ABC):
     Parameters
     ----------
     base_url:
-        TokenPak proxy endpoint, e.g. ``"http://127.0.0.1:8767"``.
+        TokenPak proxy endpoint, e.g. ``"http://127.0.0.1:8766"``.
         Must not have a trailing slash.
     api_key:
         Provider API key forwarded transparently through the proxy.
     timeout_s:
         Request timeout in seconds.  Defaults to 120.
+    session_id:
+        Optional TIP session identifier sent as ``X-TokenPak-Session``.
+    agent_id:
+        Optional agent identifier sent as ``X-TokenPak-Agent``.
     """
 
     #: Subclasses set this to a stable, lowercase identifier (e.g. "anthropic").
@@ -83,7 +91,15 @@ class TokenPakAdapter(ABC):
 
     DEFAULT_TIMEOUT_S: float = 120.0
 
-    def __init__(self, base_url: str, api_key: str = "", timeout_s: float | None = None) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str = "",
+        timeout_s: float | None = None,
+        *,
+        session_id: str = "",
+        agent_id: str = "",
+    ) -> None:
         if not base_url:
             raise TokenPakConfigError("base_url must not be empty.")
         if not api_key and self.provider_name not in ("claude_cli", "generic"):
@@ -92,7 +108,20 @@ class TokenPakAdapter(ABC):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout_s = timeout_s if timeout_s is not None else self.DEFAULT_TIMEOUT_S
+        self.session_id = session_id
+        self.agent_id = agent_id
+        self.last_reroute: RerouteHeaderSummary | None = None
+        self.last_request_id: str | None = None
         self.logger = logging.getLogger(f"tokenpak.sdk.{self.provider_name}")
+
+    def _tip_request_headers(self) -> dict[str, str]:
+        """Return optional TIP correlation headers for outbound proxy requests."""
+        headers: dict[str, str] = {}
+        if self.session_id:
+            headers["X-TokenPak-Session"] = self.session_id
+        if self.agent_id:
+            headers["X-TokenPak-Agent"] = self.agent_id
+        return headers
 
     # ── Lifecycle hooks ────────────────────────────────────────────────────
 

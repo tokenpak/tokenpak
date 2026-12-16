@@ -148,6 +148,24 @@ MULTIPAK_CAPABILITIES: frozenset[str] = frozenset(
     }
 )
 
+# --- Control Plane (TIP-1.1 additive capabilities) ---
+TIP_SPEND_GUARD_V1: str = "tip.spend-guard.v1"
+"""Component supports pre-send Spend Guard risk estimation and HTTP 402 pause/hard-block."""
+
+TIP_SESSION_REROUTE_V1: str = "tip.reroute.v1"
+"""Component supports continue-vs-cold-start Session Reroute forecasting and Handoff Pak generation."""
+
+TIP_CACHE_AUDIT_V1: str = "tip.cache.audit.v1"
+"""Component supports prompt-cache hit-rate attribution and invalidation forensics."""
+
+CONTROL_PLANE_CAPABILITIES: frozenset[str] = frozenset(
+    {
+        TIP_SPEND_GUARD_V1,
+        TIP_SESSION_REROUTE_V1,
+        TIP_CACHE_AUDIT_V1,
+    }
+)
+
 # --- Aggregated set of all optimization vocabulary labels ---
 ALL_OPTIMIZATION_CAPABILITIES: frozenset[str] = frozenset(
     {
@@ -165,6 +183,7 @@ ALL_OPTIMIZATION_CAPABILITIES: frozenset[str] = frozenset(
         TIP_TOOL_SCHEMA_STABILITY_V1,
         TIP_CAPSULES_V1,
         *MULTIPAK_CAPABILITIES,
+        *CONTROL_PLANE_CAPABILITIES,
     }
 )
 
@@ -194,5 +213,10 @@ __all__ = [
     "TIP_CONTEXT_COVERAGE",
     "TIP_CONTEXT_POLICY",
     "MULTIPAK_CAPABILITIES",
+    # Control Plane:
+    "TIP_SPEND_GUARD_V1",
+    "TIP_SESSION_REROUTE_V1",
+    "TIP_CACHE_AUDIT_V1",
+    "CONTROL_PLANE_CAPABILITIES",
     "ALL_OPTIMIZATION_CAPABILITIES",
 ]

@@ -1200,17 +1200,17 @@ def cmd_setup(args: CommandArgs) -> int:
             return 2
 
     # Ask for profile
-    print("\nChoose a compression profile:")
+    print("\nChoose a TIP Control-Plane profile:")
     # No savings percentages here. TokenPak cannot know what a given
     # workload will save before measuring it, and a number printed at the
     # moment of choice is read as a promise. Savings are reported only
     # after measurement, with the input and configuration identified.
-    print("  [1] minimal    — compression only; the most conservative option")
-    print("  [2] balanced   — compression + caching + routing (recommended default)")
-    print("  [3] aggressive — all modules enabled; most aggressive rewriting")
+    print("  [1] minimal    — passthrough proxy + Spend Guard + Session Reroute (advise)")
+    print("  [2] balanced   — TIP Control Plane + prompt-cache forensics + routing (recommended)")
+    print("  [3] aggressive — TIP Control Plane + optional context compaction enabled")
     print()
     print("  Savings depend on your traffic. Measure yours with `tokenpak savings`")
-    print("  once requests have flowed through the proxy.")
+    print("  or `tokenpak cache-audit` once requests flow through the proxy.")
 
     profile_map = {"1": "minimal", "2": "balanced", "3": "aggressive"}
     if cli_profile is not None:
@@ -1250,6 +1250,13 @@ def cmd_setup(args: CommandArgs) -> int:
     config["modules"] = profile["features"]
     config["profile"] = profile_name
 
+    reroute_mode = getattr(args, "reroute_mode", None)
+    if reroute_mode in ("off", "advise", "enforce"):
+        config["reroute"] = {"mode": reroute_mode}
+    budget_daily = getattr(args, "budget_daily", None)
+    if budget_daily is not None and float(budget_daily) > 0:
+        config["spend_guard"] = {"daily_budget_usd": float(budget_daily)}
+
     # Create config directory (0700) and write config (0600). The config can
     # carry provider settings, so it must not be group/world readable.
     _tp_paths.ensure_home()
@@ -1260,6 +1267,10 @@ def cmd_setup(args: CommandArgs) -> int:
 
     print(f"\n✅ Configuration saved to {config_file}")
     print(f"   Profile: {profile_name} — {profile['description']}")
+    if reroute_mode in ("off", "advise", "enforce"):
+        print(f"   Session Reroute: {reroute_mode}")
+    if budget_daily is not None and float(budget_daily) > 0:
+        print(f"   Spend Guard daily cap: ${float(budget_daily):,.2f}")
 
     # Starting a background daemon is opt-in. Setup used to spawn one
     # unasked and then tell the user, in its own next-steps, to stop it
@@ -1269,9 +1280,10 @@ def cmd_setup(args: CommandArgs) -> int:
     if not bool(getattr(args, "start", False)):
         print("\nConfigured. No proxy was started.")
         print("\nNext steps:")
-        print(f"  1. Start it when you want it:  tokenpak start   (port {port})")
-        print("  2. Route your client:          tokenpak integrate")
-        print("  3. Check state any time:       tokenpak status")
+        print(f"  1. Start the local proxy:      tokenpak start   (port {port})")
+        print("  2. Connect your client:        tokenpak integrate")
+        print("  3. Live Spend Guard & HUD:     tokenpak status --watch")
+        print("  4. Prompt-cache forensics:     tokenpak cache-audit")
         print("\n  To configure and start in one step: tokenpak setup --start")
         return 0
 
@@ -4047,13 +4059,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         choices=["minimal", "balanced", "aggressive"],
         default=None,
-        help="Compression profile to use, instead of prompting",
+        help="TIP Control-Plane profile to use, instead of prompting",
     )
     p_setup.add_argument(
         "--port",
         type=int,
         default=None,
         help="Proxy port to configure (default 8766)",
+    )
+    p_setup.add_argument(
+        "--reroute-mode",
+        dest="reroute_mode",
+        choices=["off", "advise", "enforce"],
+        default=None,
+        help="TIP Session Reroute mode to write into config.yaml (off, advise, enforce)",
+    )
+    p_setup.add_argument(
+        "--budget-daily",
+        dest="budget_daily",
+        type=float,
+        default=None,
+        help="Optional daily Spend Guard budget cap in USD",
     )
     p_setup.add_argument(
         "--yes",
@@ -4069,15 +4095,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_start = sub.add_parser(
         "start",
-        help="Start the proxy (localhost:8766)",
+        help="Start the local TIP proxy (localhost:8766)",
         description=(
-            "Start the TokenPak proxy server, which routes LLM API requests through\n"
-            "Prompt Packing. The proxy listens on localhost:PORT and forwards\n"
-            "compressed requests to your configured LLM providers.\n\n"
+            "Start the TokenPak local TIP Control-Plane proxy on localhost:PORT.\n"
+            "Provides pre-send Spend Guard, automatic Session Reroute, prompt-cache\n"
+            "forensics, calibrated forecasting, and optional context compaction.\n\n"
             "Example:\n"
-            "  tokenpak start --port 8888 --workers 4\n\n"
-            "(See also `tokenpak serve` for telemetry/ingest variants.)\n"
-            "The proxy reads config from tokenpak.yaml or ~/.tokenpak/config.yaml"
+            "  tokenpak start --port 8766\n\n"
+            "(See also `tokenpak serve` for foreground execution.)"
         ),
     )
     # default=None, not 8766: cmd_start must be able to tell "user passed a
@@ -4846,7 +4871,18 @@ def cmd_status(args: CommandArgs) -> None:
 
     session_id = getattr(args, "session_id", "")
     one_line = getattr(args, "one_line", False)
+    watch = getattr(args, "watch", False)
     proxy_url = _proxy_base_url()
+    if watch:
+        from tokenpak.cli._ui import run_status_watch
+
+        run_status_watch(
+            proxy_url,
+            session_id=session_id,
+            interval=float(getattr(args, "interval", 2.0) or 2.0),
+            once=bool(getattr(args, "once", False)),
+        )
+        return
     if one_line:
         if any(
             (
@@ -5375,9 +5411,21 @@ def _build_status_parser(sub: Subparsers) -> None:
         action="store_true",
         help="Show compact TIP cache attribution only",
     )
+    p_status.add_argument(
+        "--watch",
+        action="store_true",
+        help="Live split-pane TIP Control-Plane HUD (refreshes every 2s)",
+    )
+    p_status.add_argument(
+        "--interval",
+        type=float,
+        default=2.0,
+        help="Refresh interval in seconds for --watch (default: 2.0)",
+    )
+    p_status.add_argument("--once", action="store_true", help=argparse.SUPPRESS)
     p_status.add_argument("--minimal", action="store_true", help="One-line savings summary")
     p_status.add_argument("--json", dest="as_json", action="store_true", help="Full JSON data dump")
-    p_status.add_argument("--no-meme", dest="no_meme", action="store_true", help="Suppress tagline")
+    p_status.add_argument("--no-meme", dest="no_meme", action="store_true", help=argparse.SUPPRESS)
     p_status.add_argument(
         "--days", type=int, default=0, help="Filter to last N days (combinable with --hours)"
     )
@@ -9617,7 +9665,31 @@ def _run_compression_demo() -> None:
     cost_per_token = 3.00 / 1_000_000
     cost_saved = saved * cost_per_token
 
-    W = 56
+    # Deterministic Session Reroute fixture (80k stale history after 5m TTL expiry)
+    from tokenpak.proxy.reroute import evaluate_reroute, load_reroute_config
+
+    rr_cfg = load_reroute_config()
+    rr_dec = evaluate_reroute(
+        {"model": "claude-sonnet-4-6", "messages": []},
+        db_path=None,
+        session_id="demo-fixture",
+        config=rr_cfg,
+        cache_state_override="expired",
+        history_tokens_override=80_000,
+        system_tokens_override=4_000,
+        current_turn_tokens_override=600,
+        drift_override=0.82,
+        horizon_turns_override=6,
+        include_handoff=False,
+    )
+    rr_be = f"turn {rr_dec.break_even_turns}" if rr_dec.break_even_turns else "horizon"
+    rr_verdict = f"{rr_dec.action.upper()} (break-even: {rr_be})"
+    rr_costs = (
+        f"${rr_dec.continue_cost_usd:.2f} vs ${rr_dec.cold_start_cost_usd:.2f} "
+        f"(save ${rr_dec.savings_usd:.2f} / {rr_dec.savings_pct:.0f}%)"
+    )
+
+    W = 64
 
     def _row(label: str, value: str) -> None:
         # W chars total: │(1) + 2 spaces + label + pad + value + 2 spaces + │(1) = W
@@ -9627,31 +9699,37 @@ def _run_compression_demo() -> None:
 
     print()
     print("┌" + "─" * (W - 2) + "┐")
-    _row("TokenPak — Offline Fixture Demo", "")
+    _row("TokenPak — TIP Control Plane (Offline Fixture Demo)", "")
     print("├" + "─" * (W - 2) + "┤")
-    _row("Scenario", "DevOps agent (config + logs)")
     _row("Data source", "built-in sample fixture")
-    _row("Savings drivers", "dedup + alias")
-    print("├" + "─" * (W - 2) + "┤")
-    _row("Original", f"{raw:,} tokens")
-    _row("Compressed", f"{after:,} tokens")
-    _row("Fixture delta", f"{saved:,} tokens  ({pct:.1f}%)")
-    _row("Fixture cost delta", f"${cost_saved:.5f} per fixture")
     _row("Receipt status", "not a savings receipt")
     print("├" + "─" * (W - 2) + "┤")
-    stages_str = ", ".join(result.stages_run)
-    print("│  Stages: " + stages_str + " " * (W - 12 - len(stages_str)) + "│")
+    _row("Session Reroute", "80k stale history, 5m cache expired")
+    _row("  Verdict", rr_verdict)
+    _row("  6-turn cost", rr_costs)
+    _row(
+        "  Handoff Pak", f"~{rr_dec.effective_handoff_tokens:,} tok (sheds {rr_dec.tokens_shed:,})"
+    )
+    print("├" + "─" * (W - 2) + "┤")
+    _row("Spend Guard", "HTTP 402 pre-send pause + [TIP: allow=once]")
+    _row("Cache Audit", "tracks hit rate & tools/system busts")
+    print("├" + "─" * (W - 2) + "┤")
+    _row("Optional compaction", f"{raw:,} -> {after:,} tokens")
+    _row("Fixture delta", f"{saved:,} tokens  ({pct:.1f}%)")
+    _row("Fixture cost delta", f"${cost_saved:.5f} per fixture")
     print("└" + "─" * (W - 2) + "┘")
     print()
     # These used to open with `tokenpak serve` described as "zero-config",
     # which contradicted both setup's own instructions and doctor's
     # "no config → Run: tokenpak setup". The real first step is setup.
     print("  Measure this on your own traffic:")
-    print("    tokenpak setup        → choose a profile and write config")
-    print("    tokenpak start        → run the proxy")
-    print("    tokenpak integrate    → point your client at it")
-    print("    tokenpak savings      → your measured numbers, once traffic flows")
-    print("    tokenpak demo --list  → browse built-in compression recipes")
+    print("    tokenpak setup          → configure proxy, Spend Guard & Reroute")
+    print("    tokenpak start          → start the local proxy (localhost:8766)")
+    print("    tokenpak integrate      → connect Claude Code, Codex, or SDK")
+    print("    tokenpak cache-audit    → audit prompt-cache hit rate & busts")
+    print("    tokenpak reroute status → scan sessions for cold-start savings")
+    print("    tokenpak savings        → your measured numbers, once traffic flows")
+    print("    tokenpak status --watch → live split-pane Spend Guard & cache HUD")
     print()
 
 

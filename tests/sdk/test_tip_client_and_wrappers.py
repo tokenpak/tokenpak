@@ -1,0 +1,511 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Comprehensive unit and live-proxy tests for the TIP Control-Plane Python SDK,
+drop-in Anthropic/OpenAI wrappers, adapter upgrades, TIP-1.x contracts, and
+proxy read endpoints (/v1/cache-audit, /v1/paks/handoffs).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import httpx
+import pytest
+
+from tokenpak.orchestration.handoff import HandoffManager
+from tokenpak.proxy.server import ProxyServer
+from tokenpak.proxy.spend_guard.tip_header import DIRECTIVE_REGISTRY, parse_tip_header
+from tokenpak.sdk import (
+    DEFAULT_PROXY_URL,
+    AnthropicAdapter,
+    AsyncTokenPakClient,
+    OpenAIAdapter,
+    RerouteHeaderSummary,
+    SessionRerouteError,
+    SpendGuardBlockedError,
+    TokenPakClient,
+    parse_control_plane_error,
+    parse_reroute_headers,
+    prepend_tip_directive,
+    tip_directive,
+    wrap_anthropic,
+    wrap_openai,
+)
+from tokenpak.tip import (
+    ALL_OPTIMIZATION_CAPABILITIES,
+    CONTROL_PLANE_CAPABILITIES,
+    ERR_SESSION_REROUTE_RECOMMENDED,
+    ERR_SPEND_GUARD_BLOCKED,
+    ERR_SPEND_GUARD_HARD_BLOCKED,
+    TIP_CACHE_AUDIT_V1,
+    TIP_DIRECTIVE_KEYS,
+    TIP_SESSION_REROUTE_V1,
+    TIP_SPEND_GUARD_V1,
+    CacheInvalidationReason,
+    RerouteHeaderContract,
+    SessionReroutePayload,
+    SpendGuardBlockPayload,
+)
+
+# ---------------------------------------------------------------------------
+# Live local ProxyServer fixture
+# ---------------------------------------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@pytest.fixture
+def live_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    handoff_dir = tmp_path / "handoffs"
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    pak_file = handoff_dir / "reroute_20261211_sess_demo.pak.json"
+    pak_file.write_text(
+        json.dumps(
+            {
+                "pak": {
+                    "pak_id": "pak_demo_001",
+                    "pak_type": "handoff",
+                    "title": "Handoff from sess-demo",
+                    "source": {"created_at": "2026-12-11T00:00:00Z"},
+                    "reroute_metadata": {"source_session_id": "sess-demo"},
+                },
+                "seed_prompt": "## Resumed Context\nContinue API migration.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TOKENPAK_REROUTE_HANDOFF_DIR", str(handoff_dir))
+
+    port = _free_port()
+    srv = ProxyServer(host="127.0.0.1", port=port, intercept_hosts={"127.0.0.1"})
+    t = threading.Thread(target=srv.start, kwargs={"blocking": True}, daemon=True)
+    t.start()
+
+    base_url = f"http://127.0.0.1:{port}"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            r = httpx.get(f"{base_url}/health", timeout=0.5)
+            if r.status_code == 200:
+                break
+        except Exception:
+            time.sleep(0.05)
+    else:
+        pytest.fail("ProxyServer did not become healthy in time")
+
+    try:
+        yield base_url
+    finally:
+        srv.stop()
+
+
+# ---------------------------------------------------------------------------
+# Live proxy integration: TokenPakClient & AsyncTokenPakClient
+# ---------------------------------------------------------------------------
+
+
+def test_sync_client_live_control_plane_endpoints(live_proxy: str):
+    with TokenPakClient(live_proxy, session_id="sess-sdk-sync", agent_id="coder") as tp:
+        health = tp.health()
+        assert health.get("status") in ("ok", "degraded")
+
+        status = tp.status()
+        assert isinstance(status, dict)
+
+        forecast = tp.forecast(
+            model="claude-sonnet-4-6",
+            messages=[{"role": "user", "content": "Refactor the auth middleware."}],
+        )
+        assert isinstance(forecast, dict)
+        assert "projected_input_tokens" in forecast or "cost_usd" in forecast or "model" in forecast
+
+        decision = tp.reroute(
+            model="claude-sonnet-4-6",
+            messages=[{"role": "user", "content": "Switch to debugging a Kubernetes ingress."}],
+            include_handoff=False,
+        )
+        assert decision["action"] in ("continue", "warn_reroute", "reroute")
+
+        audit = tp.cache_audit(hours=24)
+        assert isinstance(audit, dict)
+        assert "error" not in audit or audit.get("total_requests", 0) == 0
+
+        handoffs = tp.handoffs(limit=10)
+        assert handoffs["count"] == 1
+        assert handoffs["handoffs"][0]["pak_id"] == "pak_demo_001"
+        assert handoffs["handoffs"][0]["source_session_id"] == "sess-demo"
+
+        filtered = tp.handoffs(session_id="sess-demo")
+        assert filtered["count"] == 1
+        empty = tp.handoffs(session_id="does-not-exist")
+        assert empty["count"] == 0
+
+
+def test_async_client_live_control_plane_endpoints(live_proxy: str):
+    async def _run():
+        async with AsyncTokenPakClient(live_proxy, session_id="sess-sdk-async") as tp:
+            health = await tp.health()
+            assert health.get("status") in ("ok", "degraded")
+
+            decision = await tp.reroute(
+                model="claude-sonnet-4-6",
+                messages=[{"role": "user", "content": "Hello"}],
+                include_handoff=False,
+            )
+            assert "action" in decision
+
+            handoffs = await tp.handoffs(limit=5)
+            assert handoffs["count"] == 1
+
+            audit = await tp.cache_audit(hours=12)
+            assert isinstance(audit, dict)
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Typed 402 decoding, headers, directives, and TIP-1.x contracts
+# ---------------------------------------------------------------------------
+
+
+def test_parse_control_plane_errors_and_headers():
+    sg_payload = SpendGuardBlockPayload(
+        error_type=ERR_SPEND_GUARD_BLOCKED,
+        message="Turn exceeds $1.00 cap",
+        reason="projected_cost_exceeded",
+        threshold_hit="max_cost_usd",
+        projected_input_tokens=80_000,
+        projected_cost_usd=1.45,
+        pending_id="pend-42",
+        retryable=True,
+    ).to_dict()
+    sg_err = parse_control_plane_error(402, sg_payload)
+    assert isinstance(sg_err, SpendGuardBlockedError)
+    assert not sg_err.is_hard_stop
+    assert sg_err.projected_cost_usd == pytest.approx(1.45)
+    assert sg_err.pending_id == "pend-42"
+
+    hard_payload = SpendGuardBlockPayload(
+        error_type=ERR_SPEND_GUARD_HARD_BLOCKED,
+        message="Daily hard cap exceeded",
+        reason="daily_hard_cap",
+        retryable=False,
+    ).to_dict()
+    hard_err = parse_control_plane_error(402, hard_payload)
+    assert isinstance(hard_err, SpendGuardBlockedError)
+    assert hard_err.is_hard_stop
+
+    rr_payload = SessionReroutePayload(
+        action="reroute",
+        message="Cold-start saves 76%",
+        cache_state="expired",
+        continue_horizon_usd=0.50,
+        cold_start_horizon_usd=0.12,
+        savings_usd=0.38,
+        savings_pct=76.0,
+        break_even_turns=1,
+        tokens_shed=52_000,
+        reasons=("cache_ttl_expired", "topic_pivot"),
+        handoff_pak_path="/tmp/reroute.pak.json",
+        seed_prompt="Resume work.",
+    ).to_dict()
+    rr_err = parse_control_plane_error(402, rr_payload)
+    assert isinstance(rr_err, SessionRerouteError)
+    assert rr_err.error_type == ERR_SESSION_REROUTE_RECOMMENDED
+    assert rr_err.savings_usd == pytest.approx(0.38)
+    assert rr_err.tokens_shed == 52_000
+    assert rr_err.seed_prompt == "Resume work."
+
+    hdrs = RerouteHeaderContract(
+        action="warn_reroute",
+        savings_usd=0.25,
+        savings_pct=62.5,
+        cache_state="expired",
+        drift="0.82:topic_pivot",
+        handoff_pak_path="/tmp/h.pak.json",
+    ).to_headers()
+    summary = parse_reroute_headers(hdrs)
+    assert isinstance(summary, RerouteHeaderSummary)
+    assert summary.action == "warn_reroute"
+    assert summary.savings_usd == pytest.approx(0.25)
+    assert summary.savings_pct == pytest.approx(62.5)
+    assert summary.drift_label == "0.82:topic_pivot"
+    assert summary.handoff_pak_path == "/tmp/h.pak.json"
+
+
+def test_tip_directive_formatting_and_reroute_registration():
+    assert "reroute" in DIRECTIVE_REGISTRY
+    assert TIP_DIRECTIVE_KEYS == frozenset(DIRECTIVE_REGISTRY.keys())
+    assert CONTROL_PLANE_CAPABILITIES == frozenset(
+        {TIP_SPEND_GUARD_V1, TIP_SESSION_REROUTE_V1, TIP_CACHE_AUDIT_V1}
+    )
+    assert CONTROL_PLANE_CAPABILITIES.issubset(ALL_OPTIMIZATION_CAPABILITIES)
+    assert CacheInvalidationReason.TTL_EXPIRY.value == "ttl_expiry"
+
+    prefix = tip_directive(allow="once", reroute="skip", max_cost=2.5, reason="planned refactor")
+    assert prefix == '[TIP: allow=once max=$2.50 reroute=skip reason="planned refactor"]'
+
+    msgs = prepend_tip_directive(
+        [{"role": "user", "content": "Proceed with migration"}],
+        tip_directive(reroute="skip", allow="once"),
+    )
+    parsed, remainder = parse_tip_header(msgs[0]["content"])
+    assert parsed is not None
+    assert parsed.reroute_skip is True
+    assert parsed.allow_scope == "once"
+    assert parsed.unknown_keys == []
+    assert remainder == "Proceed with migration"
+
+
+# ---------------------------------------------------------------------------
+# Drop-in wrappers: wrap_anthropic & wrap_openai (sync + async)
+# ---------------------------------------------------------------------------
+
+
+class _FakeProviderError(Exception):
+    def __init__(self, status_code: int, body: dict[str, Any]) -> None:
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+        self.body = body
+
+
+class _FakeAnthropicClient:
+    def __init__(self, *, async_mode: bool = False) -> None:
+        self.base_url = "https://api.anthropic.com"
+        self._custom_headers: dict[str, str] = {}
+        self._client = MagicMock()
+        self._client.headers = {}
+        self._client.event_hooks = {"response": []}
+        if not async_mode:
+            del self._client.aclose
+
+        class _Messages:
+            def __init__(self, outer: "_FakeAnthropicClient") -> None:
+                self._outer = outer
+
+            def create(self, **kwargs: Any) -> dict[str, Any]:
+                if kwargs.get("trigger_402") == "reroute":
+                    raise _FakeProviderError(
+                        402,
+                        SessionReroutePayload(savings_usd=0.41, savings_pct=80.0).to_dict(),
+                    )
+                if kwargs.get("trigger_402") == "spend":
+                    raise _FakeProviderError(
+                        402,
+                        SpendGuardBlockPayload(
+                            reason="max_cost_usd", projected_cost_usd=3.2
+                        ).to_dict(),
+                    )
+                resp = MagicMock()
+                resp.headers = {
+                    "X-TokenPak-Reroute": "warn_reroute",
+                    "X-TokenPak-Reroute-Savings-USD": "0.19",
+                }
+                for hook in self._outer._client.event_hooks["response"]:
+                    hook(resp)
+                return {"id": "msg_1", "content": [{"type": "text", "text": "ok"}]}
+
+        class _AsyncMessages:
+            def __init__(self, outer: "_FakeAnthropicClient") -> None:
+                self._outer = outer
+
+            async def create(self, **kwargs: Any) -> dict[str, Any]:
+                if kwargs.get("trigger_402") == "reroute":
+                    raise _FakeProviderError(
+                        402,
+                        SessionReroutePayload(savings_usd=0.55).to_dict(),
+                    )
+                return {"id": "msg_async", "content": []}
+
+        self.messages = _AsyncMessages(self) if async_mode else _Messages(self)
+
+
+class _FakeOpenAIClient:
+    def __init__(self) -> None:
+        self.base_url = "https://api.openai.com/v1"
+        self._custom_headers: dict[str, str] = {}
+        self._client = MagicMock()
+        self._client.headers = {}
+        self._client.event_hooks = {"response": []}
+        del self._client.aclose
+
+        class _Completions:
+            def create(self, **kwargs: Any) -> dict[str, Any]:
+                if kwargs.get("trigger_402"):
+                    raise _FakeProviderError(
+                        402,
+                        SpendGuardBlockPayload(
+                            error_type=ERR_SPEND_GUARD_HARD_BLOCKED,
+                            reason="daily_cap",
+                            retryable=False,
+                        ).to_dict(),
+                    )
+                return {"id": "chatcmpl_1", "choices": []}
+
+        class _Chat:
+            completions = _Completions()
+
+        class _Responses:
+            def create(self, **kwargs: Any) -> dict[str, Any]:
+                if kwargs.get("trigger_402"):
+                    raise _FakeProviderError(
+                        402,
+                        SessionReroutePayload(savings_usd=0.22).to_dict(),
+                    )
+                return {"id": "resp_1", "output": []}
+
+        self.chat = _Chat()
+        self.responses = _Responses()
+
+
+def test_wrap_anthropic_sync_and_async():
+    fake = _FakeAnthropicClient()
+    wrapped = wrap_anthropic(fake, session_id="sess-a", agent_id="reviewer")
+    assert wrapped is fake
+    assert str(wrapped.base_url) == DEFAULT_PROXY_URL
+    assert wrapped._custom_headers["X-TokenPak-Session"] == "sess-a"
+    assert wrapped._custom_headers["X-TokenPak-Agent"] == "reviewer"
+    assert isinstance(wrapped.tokenpak, TokenPakClient)
+
+    res = wrapped.messages.create(model="claude-sonnet-4-6", messages=[])
+    assert res["id"] == "msg_1"
+    assert wrapped.tokenpak_last_reroute is not None
+    assert wrapped.tokenpak_last_reroute.action == "warn_reroute"
+    assert wrapped.tokenpak_last_reroute.savings_usd == pytest.approx(0.19)
+
+    with pytest.raises(SessionRerouteError) as rr_exc:
+        wrapped.messages.create(trigger_402="reroute")
+    assert rr_exc.value.savings_usd == pytest.approx(0.41)
+
+    with pytest.raises(SpendGuardBlockedError) as sg_exc:
+        wrapped.messages.create(trigger_402="spend")
+    assert sg_exc.value.projected_cost_usd == pytest.approx(3.2)
+
+    async_fake = _FakeAnthropicClient(async_mode=True)
+    async_wrapped = wrap_anthropic(async_fake, session_id="sess-async")
+
+    async def _call():
+        with pytest.raises(SessionRerouteError):
+            await async_wrapped.messages.create(trigger_402="reroute")
+
+    asyncio.run(_call())
+
+
+def test_wrap_openai_chat_and_responses():
+    fake = _FakeOpenAIClient()
+    wrapped = wrap_openai(fake, session_id="sess-oai")
+    assert str(wrapped.base_url) == f"{DEFAULT_PROXY_URL}/v1"
+    assert wrapped._custom_headers["X-TokenPak-Session"] == "sess-oai"
+
+    with pytest.raises(SpendGuardBlockedError) as sg:
+        wrapped.chat.completions.create(trigger_402=True)
+    assert sg.value.is_hard_stop
+
+    with pytest.raises(SessionRerouteError) as rr:
+        wrapped.responses.create(trigger_402=True)
+    assert rr.value.savings_usd == pytest.approx(0.22)
+
+
+# ---------------------------------------------------------------------------
+# Adapter upgrades (AnthropicAdapter & OpenAIAdapter)
+# ---------------------------------------------------------------------------
+
+
+def test_adapters_decode_402_capture_headers_and_support_responses():
+    mock_resp_402 = MagicMock()
+    mock_resp_402.status_code = 402
+    mock_resp_402.ok = False
+    mock_resp_402.headers = {
+        "X-TokenPak-Reroute": "reroute",
+        "X-TokenPak-Reroute-Savings-USD": "0.31",
+        "X-TokenPak-Request-ID": "req-123",
+    }
+    mock_resp_402.json.return_value = SessionReroutePayload(savings_usd=0.31).to_dict()
+
+    ant = AnthropicAdapter(
+        base_url="http://127.0.0.1:8766",
+        api_key="sk-ant-test",
+        session_id="sess-ant",
+    )
+    with patch("tokenpak.sdk.anthropic._requests.post", return_value=mock_resp_402) as mock_post:
+        with pytest.raises(SessionRerouteError):
+            ant.call(
+                {
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+            )
+        sent_headers = mock_post.call_args.kwargs["headers"]
+        assert sent_headers["X-TokenPak-Session"] == "sess-ant"
+    assert ant.last_reroute is not None and ant.last_reroute.action == "reroute"
+    assert ant.last_request_id == "req-123"
+
+    mock_resp_ok = MagicMock()
+    mock_resp_ok.status_code = 200
+    mock_resp_ok.ok = True
+    mock_resp_ok.headers = {"X-TokenPak-Reroute": "continue"}
+    mock_resp_ok.json.return_value = {
+        "id": "resp_ok",
+        "output": [],
+        "usage": {
+            "input_tokens": 500,
+            "output_tokens": 100,
+            "input_tokens_details": {"cached_tokens": 300},
+        },
+    }
+    oai = OpenAIAdapter(base_url="http://127.0.0.1:8766", api_key="sk-oai-test", agent_id="bot")
+    with patch("tokenpak.sdk.openai._requests.post", return_value=mock_resp_ok) as mock_post:
+        res = oai.call_responses({"model": "gpt-4.1", "input": "hello"})
+        assert mock_post.call_args.args[0] == "http://127.0.0.1:8766/v1/responses"
+        assert mock_post.call_args.kwargs["headers"]["X-TokenPak-Agent"] == "bot"
+    tokens = oai.extract_tokens(res)
+    assert tokens == {
+        "input_tokens": 500,
+        "output_tokens": 100,
+        "cache_read": 300,
+        "cache_write": 0,
+        "total": 600,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Hygiene: HandoffManager accepts arbitrary agents by default & lazy exports
+# ---------------------------------------------------------------------------
+
+
+def test_handoff_manager_open_by_default_and_optional_allowlist(tmp_path: Path):
+    mgr = HandoffManager(handoff_dir=tmp_path / "h1")
+    h = mgr.create_handoff(from_agent="planner", to_agent="reviewer", what_was_done="spec")
+    assert h.from_agent == "planner"
+    assert h.to_agent == "reviewer"
+
+    strict = HandoffManager(handoff_dir=tmp_path / "h2", allowed_agents={"planner", "reviewer"})
+    strict.create_handoff(from_agent="planner", to_agent="reviewer")
+    with pytest.raises(ValueError, match="Unknown to_agent"):
+        strict.create_handoff(from_agent="planner", to_agent="stranger")
+
+
+def test_top_level_lazy_exports():
+    import tokenpak
+
+    assert tokenpak.TokenPakClient is TokenPakClient
+    assert tokenpak.AsyncTokenPakClient is AsyncTokenPakClient
+    assert tokenpak.SpendGuardBlockedError is SpendGuardBlockedError
+    assert tokenpak.SessionRerouteError is SessionRerouteError
+    assert tokenpak.wrap_anthropic is wrap_anthropic
+    assert tokenpak.wrap_openai is wrap_openai
+    assert tokenpak.tip_directive is tip_directive
+    assert tokenpak.Pak.__name__ == "Pak"
+    assert tokenpak.PakSubtype.__name__ == "PakSubtype"
+    assert callable(tokenpak.evaluate_reroute)
