@@ -395,6 +395,20 @@ def test_signed_store_recovery_cli(tmp_path, capsys):
     assert cli(capsys, *args, "--fact-store", db, code=2)["status"] == "blocked"
 
 
+def test_pointer_preserves_number_tokens_in_scalars_and_subtrees(tmp_path):
+    db = tmp_path / "storage"
+    nested = '{"n":[9007199254740993.0,1e-400,-0,2.5000E+07,"1e-400",true,null]}'
+    ref = remember(db, SCOPE, '{"hidden":0,"visible":' + nested + "}")
+    assert recall(db, SCOPE, ref, pointer="/visible")["body"] == nested
+    for idx, token in enumerate(("9007199254740993.0", "1e-400", "-0", "2.5000E+07", '"1e-400"')):
+        assert recall(db, SCOPE, ref, pointer=f"/visible/n/{idx}")["body"] == token
+    with pytest.raises(ValueError, match="limit"):
+        recall(db, SCOPE, ref, pointer="/visible/n/0", limit=5)
+    for invalid in ('{"n":1,"n":2}', '{"n":NaN}', '{"n":Infinity}'):
+        with pytest.raises(ValueError):
+            recall(db, SCOPE, remember(db, SCOPE, invalid), pointer="/n")
+
+
 def test_pointer_reads_one_nested_value(tmp_path):
     db = tmp_path / "storage"
     ref = remember(db, SCOPE, '[{"a/b":{"~key":"value"},"private":"other"}]')

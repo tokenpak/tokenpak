@@ -6,8 +6,7 @@ import math
 import statistics
 from typing import Any
 
-from tokenpak.proxy.context_advice import _count, _task, compare_paths
-from tokenpak.services.optimization.verified_context import digest
+from tokenpak.proxy.context_advice import _count, _same_session, _task, compare_paths
 
 
 def _signals(row: dict[str, Any], k: int) -> dict[str, Any]:
@@ -92,11 +91,11 @@ def outlook(current: dict[str, Any], history: list[dict[str, Any]]) -> dict[str,
         }
     examples = []
     seen = set()
-    own_hash = digest(current["session"])
+    own = _same_session(current["session"])
     for prior in history:
         if (
             prior["end"] >= current["start"]
-            or prior["session"] in (current["session"], own_hash)
+            or own(prior["session"])
             or any(prior[key] != current[key] for key in ("model", "effort"))
         ):
             continue

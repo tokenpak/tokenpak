@@ -39,6 +39,46 @@ def _wire(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def _pointer_body(source: str, pointer: str) -> str:
+    """Render only the selected subtree, preserving original JSON number tokens."""
+    if not pointer.startswith("/") or re.search("~(?![01])", pointer):
+        raise ValueError("invalid pointer")
+
+    class Number(str):
+        """A number token validated by the JSON decoder, never a quoted string."""
+
+    value = json.loads(
+        source,
+        object_pairs_hook=_unique,
+        parse_constant=_finite,
+        parse_float=Number,
+        parse_int=Number,
+    )
+    for segment in pointer[1:].split("/"):
+        key = segment.replace("~1", "/").replace("~0", "~")
+        if isinstance(value, dict) and key in value:
+            value = value[key]
+        elif (
+            isinstance(value, list)
+            and re.fullmatch(r"0|[1-9][0-9]*", key)
+            and int(key) < len(value)
+        ):
+            value = value[int(key)]
+        else:
+            raise ValueError("missing value")
+
+    def emit(item: Any) -> str:
+        if isinstance(item, Number):
+            return str(item)
+        if isinstance(item, dict):
+            return "{" + ",".join(_wire(k) + ":" + emit(v) for k, v in item.items()) + "}"
+        if isinstance(item, list):
+            return "[" + ",".join(emit(v) for v in item) + "]"
+        return _wire(item)
+
+    return emit(value)
+
+
 def recover(source: str, sha256: str) -> str:
     if digest(source) != sha256:
         raise ValueError("source changed")

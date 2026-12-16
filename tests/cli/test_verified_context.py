@@ -227,12 +227,12 @@ SCOPE = dict(workspace="alpha", session="sess", revision="42")
 FACT = "REV-1 use version 42"
 
 
-def fixture(answer=FACT):
+def fixture(answer=FACT, request="continue"):
     pak, _ = build_reroute_handoff_pak(
         {
             "messages": [
                 {"role": "assistant", "content": answer},
-                {"role": "user", "content": "continue"},
+                {"role": "user", "content": request},
             ]
         },
         session_id="sess",
@@ -249,6 +249,24 @@ def fixture(answer=FACT):
         expires=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
     )
     return wire, manifest
+
+
+@pytest.mark.parametrize("state", [FACT, "missing"])
+def test_metadata_request_tail_blocks_conflicts_before_recovery(state):
+    request = "x" * 1001 + "\n- REV-1 use version 43"
+    wire, m = fixture(state, request)
+    pak = json.loads(wire)
+    assert "version 43" not in pak["summary"]
+    assert pak["reroute_metadata"]["next_task"] == request
+    with pytest.raises(ValueError, match="conflicting evidence"):
+        verify_handoff(wire, m, **SCOPE, lookup=lambda key: pytest.fail("premature lookup"))
+
+    wire, m = fixture(state, "x" * 1001 + "\n" + FACT)
+    if state == FACT:
+        assert verify_handoff(wire, m, **SCOPE)["recovered"] == []
+    else:
+        with pytest.raises(ValueError, match="missing evidence"):
+            verify_handoff(wire, m, **SCOPE)
 
 
 def test_recover_omissions_only():
@@ -390,6 +408,18 @@ def test_advice_requires_actual_evidence(tmp_path, capsys):
     settings.write_text(json.dumps(dict(ASSUMPTIONS, verified=True)))
     assert invoke("advise", settings) == 2
     assert "blocked" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("active,prior", [("x", digest("x")), (digest("x"), "x")])
+def test_forecast_excludes_exported_same_session(active, prior):
+    current = dict(role="test", session=active, model="m", effort="e", start=100, calls=[20])
+    history = [
+        dict(current, session=prior, start=i, end=i + 1, calls=[10, 1000]) for i in range(20)
+    ]
+    assert forecast(current, history) == forecast(current, [])
+    other = [dict(row, session=digest(str(i))) for i, row in enumerate(history)]
+    assert forecast(current, history + other) == forecast(current, other)
+    assert forecast(current, other)["neighbors"] == 20
 
 
 def test_forecast_history_is_point_in_time():

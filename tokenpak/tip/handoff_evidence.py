@@ -75,8 +75,19 @@ def verify_handoff(
         or records["facts"].keys() - required.keys()
     ):
         raise ValueError("invalid record set")
-    # Only complete, standalone labelled lines are evidence. Scan the
-    # entire summary for competing claims, including the next request.
+    # The builder can keep more request text in metadata than in the
+    # summary. A repeated request is neither independent proof nor a
+    # duplicate state claim. Any contradiction still blocks recovery.
+    request = meta["next_task"]
+    if not isinstance(request, str):
+        raise ValueError("invalid next task")
+    for line in request.splitlines():
+        line = line.strip().removeprefix("- ").strip()
+        label = re.match(r"[A-Za-z0-9_-]+", line)
+        if label and label[0] in required and digest(line) != required[label[0]]:
+            raise ValueError("conflicting evidence")
+
+    # Only complete, standalone labelled lines are evidence.
     hits: dict[str, list[str]] = {}
     # A request can quote a decision. It cannot establish that decision.
     # Continue scanning requests for contradictions, including after the
