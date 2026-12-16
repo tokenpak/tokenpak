@@ -73,6 +73,12 @@ async function main() {
     fs.copyFileSync(path.join(distDir, 'index.js'), path.join(distDir, 'browser.js'));
     fs.copyFileSync(path.join(distDir, 'index.mjs'), path.join(distDir, 'browser.mjs'));
 
+    // TypeScript looks for .d.mts beside a direct .mjs import. Point both
+    // entry points at the original declarations to preserve class identity.
+    for (const name of ['index.d.mts', 'browser.d.mts', 'browser.d.ts']) {
+      fs.writeFileSync(path.join(distDir, name), "export * from './index.js';\n");
+    }
+
     const commonJs = require(path.join(distDir, 'index.js'));
     const browserCommonJs = require(path.join(distDir, 'browser.js'));
     const esm = await import(pathToFileURL(path.join(distDir, 'index.mjs')).href);
