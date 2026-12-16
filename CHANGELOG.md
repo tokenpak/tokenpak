@@ -22,6 +22,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - Reroute estimates and copied commands keep distinct session IDs separate. The dashboard explains when it cannot offer an exact command. ([#741](https://github.com/tokenpak/tokenpak/pull/741))
 - Compile latency checks now measure both commits on the same runner for every pull request. ([#694](https://github.com/tokenpak/tokenpak/pull/694))
+- Dashboard totals stay on the selected time window when responses arrive out of order, and missing summaries are marked unavailable. ([#748](https://github.com/tokenpak/tokenpak/pull/748))
 
 ## [1.34.0] — 2026-12-11
 
