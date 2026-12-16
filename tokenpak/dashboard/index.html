@@ -1180,16 +1180,21 @@
                     let copyReason = '';
                     if (sid === null) {
                         copyReason = 'Non-text ID';
+                    } else if (sid === '--') {
+                        copyReason = 'Reserved ID';
                     } else if (/\p{Cc}/u.test(sid)) {
                         copyReason = 'Control char';
                     } else if (/\p{Cf}/u.test(sid)) {
                         copyReason = 'Format char';
+                    } else if (/\p{Cs}/u.test(sid)) {
+                        copyReason = 'Invalid text';
                     } else if (/\p{Zl}/u.test(sid)) {
                         copyReason = 'Line break';
                     } else if (/\p{Zp}/u.test(sid)) {
                         copyReason = 'Para. break';
                     }
-                    cachedRerouteCmds[idx] = copyReason ? null : `tokenpak reroute check --session ${quotePosixArg(sid)}`;
+                    const separator = sid?.startsWith('-') ? '=' : ' ';
+                    cachedRerouteCmds[idx] = copyReason ? null : `tokenpak reroute check --session${separator}${quotePosixArg(sid)}`;
                     const copyButton = copyReason
                         ? `<button class="copy-btn" type="button" disabled aria-describedby="rr-copy-reason-${idx}">Copy CLI</button>
                            <small class="reroute-copy-reason" id="rr-copy-reason-${idx}">${copyReason}</small>`
