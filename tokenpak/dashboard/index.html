@@ -205,7 +205,11 @@
             .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         }
         @media (max-width: 640px) {
-            .kpi-grid { grid-template-columns: 1fr; }
+            body { padding: 1rem 0.875rem 2rem; }
+            .kpi-grid { grid-template-columns: minmax(0, 1fr); }
+            .kpi-header { flex-wrap: wrap; }
+            .kpi-value { overflow-wrap: anywhere; }
+            .card-head > * { min-width: 0; }
         }
 
         .kpi-card {
@@ -287,6 +291,7 @@
         }
 
         .card {
+            min-width: 0;
             background: var(--bg-card);
             border: 1px solid var(--border-subtle);
             border-radius: 0.65rem;
@@ -375,7 +380,7 @@
 
         .kv-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
             gap: 0.75rem;
             margin-bottom: 1rem;
         }
@@ -467,6 +472,7 @@
         .danger-txt { color: var(--tp-danger); }
 
         .copy-btn {
+            min-height: 36px;
             background: var(--bg-elevated);
             border: 1px solid var(--border-hover);
             color: var(--text-primary);
@@ -476,7 +482,27 @@
             font-weight: 500;
             cursor: pointer;
         }
-        .copy-btn:hover { border-color: var(--tp-accent); color: var(--tp-accent); }
+        .copy-btn:focus-visible {
+            outline: 2px solid var(--tp-accent);
+            outline-offset: 2px;
+        }
+        .copy-feedback {
+            position: fixed;
+            bottom: 18px;
+            right: 18px;
+            z-index: 20;
+            pointer-events: none;
+            color: var(--text-primary);
+            background: var(--bg-elevated);
+            border-radius: 8px;
+            font-size: 14px;
+        }
+        .copy-feedback:not(:empty) {
+            padding: 12px 16px;
+            border: 1px solid var(--border-hover);
+            box-shadow: 0 4px 16px #0006;
+        }
+        .copy-btn:not(:disabled):hover { border-color: var(--tp-accent); color: var(--tp-accent); }
         #reroute-radar-wrap .copy-btn:disabled {
             cursor: not-allowed;
             color: var(--text-secondary);
@@ -498,7 +524,7 @@
             border-radius: 0.4rem;
             padding: 0.32rem 0.65rem;
             font-size: 0.8rem;
-            min-width: 210px;
+            width: min(210px, 100%);
         }
         .filter-input:focus { outline: none; border-color: var(--tp-accent); }
 
@@ -510,6 +536,7 @@
         }
 
         .directive-chip {
+            overflow-wrap: anywhere;
             font-family: var(--font-mono);
             font-size: 0.76rem;
             background: var(--bg-elevated);
@@ -557,6 +584,7 @@
     </style>
 </head>
 <body>
+    <div id="copy-feedback" class="copy-feedback" role="status" aria-live="polite" aria-atomic="true"></div>
     <div class="container">
         <!-- ── Top Command Bar ────────────────────────────────────────── -->
         <header class="topbar" id="topbar">
@@ -601,7 +629,7 @@
                     <span class="kpi-label" id="kpi-spend-label">API Spend (24h)</span>
                     <span class="pill" id="kpi-errors-pill">0 errors</span>
                 </div>
-                <div class="kpi-value" id="kpi-spend-value">$0.00</div>
+                <div class="kpi-value" id="kpi-spend-value">Loading…</div>
                 <div class="kpi-sub" id="kpi-spend-sub">Waiting for telemetry…</div>
             </div>
 
@@ -610,7 +638,7 @@
                     <span class="kpi-label" id="kpi-cache-label">Prompt-Cache Value (24h)</span>
                     <span class="pill ok" id="kpi-cache-hit-pill">0% hit</span>
                 </div>
-                <div class="kpi-value signal-gold" id="kpi-cache-value">$0.00</div>
+                <div class="kpi-value signal-gold" id="kpi-cache-value">Loading…</div>
                 <div class="kpi-sub" id="kpi-cache-sub">Waiting for cache audit…</div>
             </div>
 
@@ -619,7 +647,7 @@
                     <span class="kpi-label">Spend Guard</span>
                     <span class="pill" id="kpi-guard-pill">Checking</span>
                 </div>
-                <div class="kpi-value signal-teal" id="kpi-guard-value">Active</div>
+                <div class="kpi-value signal-teal" id="kpi-guard-value">Loading…</div>
                 <div class="kpi-sub" id="kpi-guard-sub">Loading guard policy…</div>
             </div>
 
@@ -628,7 +656,7 @@
                     <span class="kpi-label">Reroute Saveable</span>
                     <span class="pill" id="kpi-reroute-pill">Scanning</span>
                 </div>
-                <div class="kpi-value signal-warn" id="kpi-reroute-value">$0.00</div>
+                <div class="kpi-value signal-warn" id="kpi-reroute-value">Loading…</div>
                 <div class="kpi-sub" id="kpi-reroute-sub">Scanning sessions…</div>
             </div>
         </section>
@@ -683,13 +711,13 @@
                 </div>
 
                 <div id="rr-tab-radar">
-                    <div class="table-wrap" id="reroute-radar-wrap">
+                    <div class="table-wrap" id="reroute-radar-wrap" tabindex="-1" role="region" aria-label="Session reroute opportunities">
                         <p class="empty-state">Scanning sessions for cold-start savings…</p>
                     </div>
                 </div>
 
                 <div id="rr-tab-paks" hidden>
-                    <div class="table-wrap" id="handoff-paks-wrap">
+                    <div class="table-wrap" id="handoff-paks-wrap" tabindex="-1" role="region" aria-label="Saved handoff paks">
                         <p class="empty-state">No saved TIP Handoff Paks yet.</p>
                     </div>
                 </div>
@@ -880,32 +908,67 @@
             return 'All time';
         }
 
-        async function fetchJSON(url) {
-            const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+        async function fetchJSON(url, signal) {
             try {
-                const resp = await fetch(url, { signal: ctrl.signal });
+                const resp = await fetch(url, { signal });
                 if (!resp.ok) return null;
                 return await resp.json();
             } catch (_) {
                 return null;
-            } finally {
-                clearTimeout(timer);
             }
         }
 
-        async function copyText(text, btn) {
+        let copySequence = 0;
+        let copyTimer;
+        async function copyText(text) {
             if (!text) return;
+            // Feedback belongs outside the table. A refresh can replace the
+            // initiating row while the clipboard operation is still pending.
+            const feedback = document.getElementById('copy-feedback');
+            const request = ++copySequence;
+            clearTimeout(copyTimer);
+            feedback.textContent = '';
+            let message;
             try {
                 await navigator.clipboard.writeText(text);
-                if (btn) {
-                    const prev = btn.textContent;
-                    btn.textContent = 'Copied!';
-                    setTimeout(() => { btn.textContent = prev; }, 1400);
-                }
+                message = 'Copied!';
             } catch (_) {
-                if (btn) btn.textContent = 'Copy failed';
+                message = 'Copy failed';
             }
+            if (request !== copySequence) return;
+            feedback.textContent = message;
+            copyTimer = setTimeout(() => { feedback.textContent = ''; }, 2100);
+        }
+
+        function sessionPrefix(id) {
+            // Stop at the first extra code point without splitting a surrogate pair.
+            let prefix = '';
+            let count = 0;
+            for (const point of id) {
+                if (count++ === 14) return prefix + '…';
+                prefix += point;
+            }
+            return prefix;
+        }
+
+        function copyFocus() {
+            const button = document.activeElement;
+            const index = button?.dataset?.copyIndex;
+            if (index === undefined) return null;
+            const wrap = button.closest('.table-wrap');
+            const values = wrap.id === 'reroute-radar-wrap' ? cachedRerouteCmds : cachedHandoffSeeds;
+            return { wrap, index: Number(index), value: values[index] };
+        }
+
+        function restoreCopyFocus(previous) {
+            if (!previous) return;
+            const { wrap, index, value } = previous;
+            const values = wrap.id === 'reroute-radar-wrap' ? cachedRerouteCmds : cachedHandoffSeeds;
+            // Follow the same action when rows reorder. If the entry vanished,
+            // the next keypress must not target a different session.
+            const next = values[index] === value ? index : values.indexOf(value);
+            const button = wrap.querySelector('[data-copy-index="' + next + '"]');
+            (button || wrap).focus({ preventScroll: true });
         }
 
         // ── Status Strip (OAuth-aware: no false red errors when traffic flows) ──
@@ -977,29 +1040,42 @@
         }
 
         // ── KPI 1 + KPI 3 + Spend Guard Tab ──────────────────────────────
-        function renderSpendGuard(sg, stats, health) {
+        function renderSpendGuard(sg, health) {
             const winLbl = windowLabel();
             document.getElementById('kpi-spend-label').textContent = `API Spend (${winLbl})`;
 
+            // A session total and a selected time window are different measurements.
             const w = sg?.window;
-            const spendUsd = w ? Number(w.spend_usd || 0) : Number(stats?.total_cost || 0);
-            const reqs = w ? Number(w.requests || 0) : Number(stats?.session_requests || 0);
-            const errs = w ? Number(w.errors || 0) : Number(stats?.errors || 0);
-            const burn = w ? Number(w.burn_usd_per_hr || 0) : 0;
-
-            document.getElementById('kpi-spend-value').textContent = fmtUsd(spendUsd);
-            document.getElementById('kpi-spend-sub').textContent =
-                `${reqs.toLocaleString()} reqs · ${fmtUsd(burn)}/hr burn`;
-
+            const spend = document.getElementById('kpi-spend-value');
+            const sub = document.getElementById('kpi-spend-sub');
             const errPill = document.getElementById('kpi-errors-pill');
-            errPill.textContent = `${errs} error${errs === 1 ? '' : 's'}`;
-            errPill.className = `pill ${errs > 0 ? 'danger' : 'ok'}`;
+            if (w?.available !== false && Number.isFinite(w?.spend_usd)) {
+                const errs = Number(w.errors || 0);
+                spend.textContent = fmtUsd(w.spend_usd);
+                sub.textContent = `${fmtNum(w.requests)} reqs · ${fmtUsd(w.burn_usd_per_hr)}/hr burn`;
+                errPill.textContent = `${errs} error${errs === 1 ? '' : 's'}`;
+                errPill.className = `pill ${errs > 0 ? 'danger' : 'ok'}`;
+            } else {
+                spend.textContent = 'Unavailable';
+                sub.textContent = 'No spend summary for this window.';
+                errPill.textContent = 'No data';
+                errPill.className = 'pill';
+            }
 
             // Spend Guard KPI
-            const cfg = sg?.config || {};
-            const counts = sg?.counts || {};
-            const enabled = cfg.enabled !== false;
             const guardPill = document.getElementById('kpi-guard-pill');
+            if (!sg?.config) {
+                guardPill.textContent = 'Unknown';
+                guardPill.className = 'pill';
+                document.getElementById('kpi-guard-value').textContent = 'Unavailable';
+                document.getElementById('kpi-guard-sub').textContent = 'Could not read guard settings.';
+                document.getElementById('guard-policy-grid').textContent = 'Policy unavailable.';
+                document.getElementById('guard-events-wrap').textContent = 'Guard events unavailable.';
+                return;
+            }
+            const cfg = sg.config;
+            const counts = sg.counts || {};
+            const enabled = cfg.enabled !== false;
             guardPill.textContent = enabled ? 'ACTIVE' : 'OFF';
             guardPill.className = `pill ${enabled ? 'ok' : 'warn'}`;
 
@@ -1024,6 +1100,11 @@
             ].join('');
 
             const eventsWrap = document.getElementById('guard-events-wrap');
+            if (sg.audit_available === false) {
+                document.getElementById('kpi-guard-sub').textContent = 'Guard events unavailable.';
+                eventsWrap.textContent = 'Guard events unavailable.';
+                return;
+            }
             const evs = Array.isArray(sg?.recent_events) ? sg.recent_events : [];
             if (evs.length === 0) {
                 eventsWrap.innerHTML = `<p class="empty-state">Zero Spend Guard blocks or warnings in the last ${esc(winLbl)}. Run <code>tokenpak setup --budget-daily 25 --yes</code> to add an optional daily dollar cap.</p>`;
@@ -1054,14 +1135,24 @@
             const valEl = document.getElementById('kpi-cache-value');
             const subEl = document.getElementById('kpi-cache-sub');
 
-            if (!s || !s.requests) {
-                hitPill.textContent = '0% hit';
+            const origPill = document.getElementById('cache-origin-pill');
+            if (!s?.requests) {
+                const empty = s?.requests === 0;
+                hitPill.textContent = empty ? '0% hit' : 'No data';
                 hitPill.className = 'pill';
-                valEl.textContent = '$0.00';
-                subEl.textContent = `No cached requests in ${winLbl}`;
-                document.getElementById('cache-models-wrap').innerHTML = '<p class="empty-state">No requests recorded in this window yet.</p>';
-                document.getElementById('cache-invalidations-wrap').innerHTML = '<p class="empty-state">No cache invalidations recorded.</p>';
-                document.getElementById('cache-findings-wrap').innerHTML = '';
+                valEl.textContent = empty ? '$0.00' : 'Unavailable';
+                subEl.textContent = empty ? `No cached requests in ${winLbl}` : 'Cache summary unavailable.';
+                origPill.textContent = empty ? '0 hits' : 'No data';
+                origPill.className = 'pill';
+                for (const id of ['mix-read', 'mix-write', 'mix-uncached']) {
+                    document.getElementById(id).style.width = '0%';
+                }
+                document.getElementById('mix-legend').textContent = '';
+                document.getElementById('cache-models-wrap').textContent =
+                    empty ? 'No requests recorded in this window yet.' : 'Model data unavailable.';
+                document.getElementById('cache-invalidations-wrap').textContent =
+                    empty ? 'No cache invalidations recorded.' : 'Cache invalidations unavailable.';
+                document.getElementById('cache-findings-wrap').textContent = '';
                 return;
             }
 
@@ -1072,9 +1163,8 @@
             valEl.textContent = fmtUsd(s.net_cache_savings_usd || 0);
             subEl.textContent = `${fmtNum(s.cache_read_tokens)} read · -${fmtUsd(s.cache_write_overhead_usd || 0)} write overhead`;
 
-            // Origin pill from /cache-stats
-            const orig = cacheStats?.window_24h?.cache_read_by_origin || {};
-            const origPill = document.getElementById('cache-origin-pill');
+            // The origin endpoint only reports 24 hours.
+            const orig = (activeHours === '24' && cacheStats?.window_24h?.cache_read_by_origin) || {};
             if ((orig.client || 0) + (orig.proxy || 0) > 0) {
                 origPill.textContent = `client ${fmtNum(orig.client || 0)} · proxy ${fmtNum(orig.proxy || 0)}`;
                 origPill.className = 'pill ok';
@@ -1152,6 +1242,7 @@
 
         // ── KPI 4 + Session Reroute Radar & Handoff Paks ─────────────────
         function renderReroute(rrData, handoffs) {
+            const previousFocus = copyFocus();
             const cfg = rrData?.config || {};
             const scan = rrData?.scan || {};
             const mode = String(cfg.mode || 'advise').toUpperCase();
@@ -1169,14 +1260,20 @@
             const sessions = Array.isArray(scan.sessions) ? scan.sessions.slice(0, 10) : [];
             cachedRerouteCmds = [];
             const radarWrap = document.getElementById('reroute-radar-wrap');
-            if (sessions.length === 0) {
+            if (!rrData?.scan || rrData.scan.error || rrData.scan.available === false) {
+                rrPill.textContent = 'No data';
+                rrPill.className = 'pill';
+                document.getElementById('kpi-reroute-value').textContent = 'Unavailable';
+                document.getElementById('kpi-reroute-sub').textContent = 'Scan unavailable for this window.';
+                radarWrap.innerHTML = '<p class="empty-state">Could not read reroute estimates.</p>';
+            } else if (sessions.length === 0) {
                 radarWrap.innerHTML =
                     `<p class="empty-state">No reroute opportunities in this window. Test break-even math anytime with <code>tokenpak reroute simulate --history-tokens 80000 --cache expired</code>.</p>`;
             } else {
                 const rows = sessions.map((session, idx) => {
                     const s = session ?? {};
                     const sid = typeof s.session_id === 'string' ? s.session_id : null;
-                    const sidShort = sid?.length > 14 ? sid.slice(0, 14) + '…' : sid;
+                    const sidShort = sid === null ? '' : sessionPrefix(sid);
                     let copyReason = '';
                     if (sid === null) {
                         copyReason = 'Non-text ID';
@@ -1198,7 +1295,7 @@
                     const copyButton = copyReason
                         ? `<button class="copy-btn" type="button" disabled aria-describedby="rr-copy-reason-${idx}">Copy CLI</button>
                            <small class="reroute-copy-reason" id="rr-copy-reason-${idx}">${copyReason}</small>`
-                        : `<button class="copy-btn" type="button" onclick="window.__copyRrCmd(${idx}, this)">Copy CLI</button>`;
+                        : `<button class="copy-btn" type="button" data-copy-index="${idx}" aria-label="Copy CLI for ${esc(sidShort)}, row ${idx + 1}" onclick="window.__copyRrCmd(${idx}, this)">Copy CLI</button>`;
                     const cState = String(s.cache_state || 'unknown');
                     const cCls = cState === 'warm' ? 'ok' : (cState === 'expired' ? 'warn' : '');
                     const act = String(s.action || 'continue');
@@ -1230,7 +1327,7 @@
                     const title = String(h.title || h.pak_id || 'Handoff Pak');
                     const sid = String(h.source_session_id || '—');
                     const btn = cachedHandoffSeeds[i]
-                        ? `<button class="copy-btn" type="button" onclick="window.__copySeed(${i}, this)">Copy Seed</button>`
+                        ? `<button class="copy-btn" type="button" data-copy-index="${i}" aria-label="Copy Seed for ${esc(title)}" onclick="window.__copySeed(${i}, this)">Copy Seed</button>`
                         : '—';
                     return `<tr>
                         <td title="${esc(title)}">${esc(title.slice(0, 28))}</td>
@@ -1242,6 +1339,7 @@
                 paksWrap.innerHTML =
                     `<table class="data-table"><thead><tr><th>Handoff Pak</th><th>Source Session</th><th>Created</th><th class="num">Resume</th></tr></thead><tbody>${pRows}</tbody></table>`;
             }
+            restoreCopyFocus(previousFocus);
         }
 
         window.__copySeed = (idx, btn) => copyText(cachedHandoffSeeds[idx], btn);
@@ -1323,37 +1421,82 @@
         }
 
         // ── Independent Non-Blocking Refresh Loop ────────────────────────
+        function showWindowLoading() {
+            const label = windowLabel();
+            document.getElementById('last-update').textContent = `Loading ${label}…`;
+            document.getElementById('kpi-spend-label').textContent = `API Spend (${label})`;
+            document.getElementById('kpi-cache-label').textContent = `Prompt-Cache Value (${label})`;
+            for (const key of ['spend', 'cache', 'guard', 'reroute']) {
+                document.getElementById(`kpi-${key}-value`).textContent = 'Loading…';
+                document.getElementById(`kpi-${key}-sub`).textContent = '';
+            }
+            for (const id of ['kpi-errors-pill', 'kpi-cache-hit-pill', 'cache-origin-pill',
+                              'kpi-guard-pill', 'kpi-reroute-pill']) {
+                const pill = document.getElementById(id);
+                pill.className = 'pill';
+                pill.textContent = '…';
+            }
+            for (const id of ['mix-read', 'mix-write', 'mix-uncached']) {
+                document.getElementById(id).style.width = '0%';
+            }
+            document.getElementById('mix-legend').textContent = '';
+            document.getElementById('cache-findings-wrap').textContent = '';
+            cachedRerouteCmds = [];
+            for (const id of ['cache-models-wrap', 'cache-invalidations-wrap',
+                              'guard-events-wrap', 'reroute-radar-wrap']) {
+                document.getElementById(id).textContent = 'Loading…';
+            }
+        }
+
+        let activeRefresh;
+        let requestedHours = activeHours;
         async function refreshAll() {
+            // Cancel obsolete work. Ignore callbacks already queued when the window changed.
+            activeRefresh?.abort();
+            // Keep current data visible on a periodic refresh of the same window.
+            if (requestedHours !== activeHours) {
+                requestedHours = activeHours;
+                showWindowLoading();
+            }
+            const refresh = new AbortController();
+            activeRefresh = refresh;
+            const timeout = setTimeout(() => refresh.abort(), FETCH_TIMEOUT_MS);
+            const load = (url) => fetchJSON(url, refresh.signal);
+            const current = (render) => (value) => {
+                if (refresh === activeRefresh) render(value);
+            };
             const hParam = encodeURIComponent(activeHours);
 
-            const pHealth = fetchJSON('/health');
-            const pStatus = fetchJSON('/status');
-            const pStats = fetchJSON('/stats/session');
-            const pSavings = fetchJSON('/savings');
-            const pCacheStats = fetchJSON('/cache-stats');
-            const pAudit = fetchJSON(`/v1/cache-audit?hours=${hParam}`);
-            const pReroute = fetchJSON(`/v1/reroute/scan?hours=${hParam}`);
-            const pHandoffs = fetchJSON('/v1/paks/handoffs?limit=12');
-            const pGuard = fetchJSON(`/v1/spend-guard/summary?hours=${hParam}`);
-            const pRecent = fetchJSON('/recent?limit=20');
-            const pDash = fetchJSON('/metrics/dashboard');
+            const pHealth = load('/health');
+            const pStatus = load('/status');
+            const pStats = load('/stats/session');
+            const pSavings = load('/savings');
+            const pCacheStats = load('/cache-stats');
+            const pAudit = load(`/v1/cache-audit?hours=${hParam}`);
+            const pReroute = load(`/v1/reroute/scan?hours=${hParam}`);
+            const pHandoffs = load('/v1/paks/handoffs?limit=12');
+            const pGuard = load(`/v1/spend-guard/summary?hours=${hParam}`);
+            const pRecent = load('/recent?limit=20');
+            const pDash = load('/metrics/dashboard');
 
-            Promise.all([pHealth, pStatus]).then(([h, st]) => renderStatus(h, st));
-            Promise.all([pGuard, pStats, pHealth]).then(([sg, s, h]) => renderSpendGuard(sg, s, h));
-            Promise.all([pAudit, pCacheStats]).then(([au, cs]) => renderCacheForensics(au, cs));
-            Promise.all([pReroute, pHandoffs]).then(([rr, hf]) => renderReroute(rr, hf));
-            pRecent.then((rec) => {
-                cachedRecentRows = Array.isArray(rec?.requests) ? rec.requests : [];
-                renderRecentTable();
-            });
-            pDash.then((d) => renderTopSessions(d));
-            Promise.all([pStats, pSavings]).then(([s, sv]) => renderCompaction(s, sv));
-
-            await Promise.allSettled([
-                pHealth, pStatus, pStats, pSavings, pCacheStats,
-                pAudit, pReroute, pHandoffs, pGuard, pRecent, pDash,
+            const results = await Promise.allSettled([
+                Promise.all([pHealth, pStatus]).then(current(([h, st]) => renderStatus(h, st))),
+                Promise.all([pGuard, pHealth]).then(current(([sg, h]) => renderSpendGuard(sg, h))),
+                Promise.all([pAudit, pCacheStats]).then(current(([au, cs]) => renderCacheForensics(au, cs))),
+                Promise.all([pReroute, pHandoffs]).then(current(([rr, hf]) => renderReroute(rr, hf))),
+                pRecent.then(current((rec) => {
+                    cachedRecentRows = Array.isArray(rec?.requests) ? rec.requests : [];
+                    renderRecentTable();
+                })),
+                pDash.then(current(renderTopSessions)),
+                Promise.all([pStats, pSavings]).then(current(([s, sv]) => renderCompaction(s, sv))),
             ]);
-            document.getElementById('last-update').textContent = `Updated ${new Date().toLocaleTimeString()}`;
+            clearTimeout(timeout);
+            if (activeRefresh !== refresh) return;
+            activeRefresh = null;
+            document.getElementById('last-update').textContent = results.some(r => r.status === 'rejected')
+                ? 'Some panels could not refresh'
+                : `Updated ${new Date().toLocaleTimeString()}`;
         }
 
         // ── Wire Interactive Controls ────────────────────────────────────
