@@ -174,6 +174,30 @@ def test_history_only_admits_eligible_peers():
         outlook(t, earlier + earlier)
 
 
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_raw_and_exported_peer_cannot_inflate_handoff_support(duplicate):
+    from tokenpak.proxy.context_advice import forecast
+    from tokenpak.proxy.context_evaluation import evaluate
+    from tokenpak.proxy.forecast_selection import Selector
+
+    t = current()
+    peer = [dict(row, session="peer", start=i + 1) for i, row in enumerate(cohort(t, 20))]
+    mixed = peer[:10] + [
+        dict(row, session=digest("peer")) for row in (peer[:10] if duplicate else peer[10:])
+    ]
+    expected = outlook(t, peer)
+    assert expected["peer_sessions"] == 1
+    for attempt in (
+        lambda: outlook(t, mixed),
+        lambda: forecast(t, mixed),
+        lambda: session_advice(t, mixed, {}, verified=True),
+        lambda: evaluate(mixed, at_call=1, minimum_calls=2),
+        lambda: Selector(mixed).select(t, expected),
+    ):
+        with pytest.raises(ValueError, match="mixed raw and exported"):
+            attempt()
+
+
 def test_session_handoff_holds():
     t = current()
     hist = cohort(t)
@@ -407,6 +431,14 @@ def test_pointer_preserves_number_tokens_in_scalars_and_subtrees(tmp_path):
     for invalid in ('{"n":1,"n":2}', '{"n":NaN}', '{"n":Infinity}'):
         with pytest.raises(ValueError):
             recall(db, SCOPE, remember(db, SCOPE, invalid), pointer="/n")
+
+
+def test_pointer_preserves_deep_containers_and_empty_siblings(tmp_path):
+    db = tmp_path / "storage"
+    for nested in ("[" * 450 + "1" + "]" * 450, '{"k":' * 450 + "1e-400" + "}" * 450):
+        subtree = "[{},[]," + nested + ',{"a":[false,{},null]}]'
+        ref = remember(db, SCOPE, '{"result":' + subtree + "}")
+        assert recall(db, SCOPE, ref, pointer="/result")["body"] == subtree
 
 
 def test_pointer_reads_one_nested_value(tmp_path):

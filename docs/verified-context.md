@@ -52,6 +52,8 @@ For session advice, use the assumptions below **without** `turns`. Omitting `res
 
 ## Check forecast quality on your own history
 
+Keep the same session ID format across all files. The history exporter hashes session IDs. Combining a raw ID with its exported hash could make a single peer appear to be two independent sessions, so TokenPak rejects that combination in peer evidence. Use either the original history or the exported copy for each session.
+
 Use one model and effort setting per evaluation. Export related logs in batches by role. Each history file must fit the 2,000,000-byte input limit. Repeat `--history` up to eight times in `evaluate`, `progress` or `advise`. Duplicate tasks are rejected.
 
 ```sh

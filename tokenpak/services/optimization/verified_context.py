@@ -67,16 +67,33 @@ def _pointer_body(source: str, pointer: str) -> str:
         else:
             raise ValueError("missing value")
 
-    def emit(item: Any) -> str:
-        if isinstance(item, Number):
-            return str(item)
-        if isinstance(item, dict):
-            return "{" + ",".join(_wire(k) + ":" + emit(v) for k, v in item.items()) + "}"
-        if isinstance(item, list):
-            return "[" + ",".join(emit(v) for v in item) + "]"
-        return _wire(item)
-
-    return emit(value)
+    # Iterators avoid spending extra Python call frames per level on
+    # documents the JSON decoder was able to read.
+    parts = []
+    stack = []
+    while True:
+        if isinstance(value, (dict, list)):
+            obj = isinstance(value, dict)
+            parts.append("{" if obj else "[")
+            entries = value.items() if obj else enumerate(value)
+            stack.append((obj, enumerate(entries)))
+        else:
+            parts.append(str(value) if isinstance(value, Number) else _wire(value))
+        while stack:
+            obj, entries = stack[-1]
+            entry = next(entries, None)
+            if entry is None:
+                parts.append("}" if obj else "]")
+                stack.pop()
+                continue
+            index, (key, value) = entry
+            if index:
+                parts.append(",")
+            if obj:
+                parts.append(_wire(key) + ":")
+            break
+        else:
+            return "".join(parts)
 
 
 def recover(source: str, sha256: str) -> str:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from statistics import mean
 from typing import Any
 
-from tokenpak.proxy.context_advice import _same_session
+from tokenpak.proxy.context_advice import _check_session_aliases, _same_session
 from tokenpak.proxy.work_outlook import outlook
 
 _METHODS = ("activity", "historical", "blended")
@@ -90,6 +90,10 @@ class Selector:
                 excluded.add(row["session"])
             else:
                 prior.append(row)
+        identities = {(p["session"], p["start"]) for p in prior}
+        if len(identities) != len(prior):
+            raise ValueError("duplicate task")
+        _check_session_aliases(identities)
         anchors = [
             p for p in prior if len(p["calls"]) > k and p["activity"][k - 1]["phase"] != "final"
         ]
