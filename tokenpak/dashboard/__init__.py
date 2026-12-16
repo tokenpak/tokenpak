@@ -44,7 +44,7 @@ async def serve_dashboard_file(path: str) -> tuple[str, str] | None:
     if not filepath.exists():
         return None
 
-    content = filepath.read_text()
+    content = filepath.read_text(encoding="utf-8")
 
     mime_types = {
         ".html": "text/html",
