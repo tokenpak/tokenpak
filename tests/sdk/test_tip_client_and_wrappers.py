@@ -368,6 +368,38 @@ class _FakeOpenAIClient:
         self.responses = _Responses()
 
 
+@pytest.fixture
+def default_sdk_endpoint(monkeypatch):
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
+    monkeypatch.delenv("TOKENPAK_PORT", raising=False)
+
+
+@pytest.mark.parametrize(
+    ("build", "wrap", "suffix"),
+    [(_FakeAnthropicClient, wrap_anthropic, ""), (_FakeOpenAIClient, wrap_openai, "/v1")],
+)
+def test_wrapper_endpoint_resolves_at_wrap_time(
+    monkeypatch, default_sdk_endpoint, build, wrap, suffix
+):
+    def check(expected, **kwargs):
+        client = wrap(build(), **kwargs)
+        try:
+            assert str(client.base_url) == expected + suffix
+            assert client.tokenpak.base_url == expected
+        finally:
+            client.tokenpak.close()
+
+    check(DEFAULT_PROXY_URL)
+    monkeypatch.setenv("TOKENPAK_PORT", "9123")
+    check("http://127.0.0.1:9123")
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", "http://127.0.0.1:54321/")
+    check("http://127.0.0.1:54321")
+    check("http://127.0.0.1:8999", base_url="http://127.0.0.1:8999/")
+    monkeypatch.delenv("TOKENPAK_PROXY_URL")
+    monkeypatch.delenv("TOKENPAK_PORT")
+    check(DEFAULT_PROXY_URL)
+
+
 def test_wrap_anthropic_sync_and_async():
     fake = _FakeAnthropicClient()
     wrapped = wrap_anthropic(fake, session_id="sess-a", agent_id="reviewer")
