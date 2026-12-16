@@ -6,9 +6,10 @@ import math
 import statistics
 from datetime import datetime, timezone
 from fractions import Fraction
+from functools import lru_cache
 from typing import Any
 
-from tokenpak.services.optimization.verified_context import parse_json, recover, view
+from tokenpak.services.optimization.verified_context import digest, parse_json, recover, view
 from tokenpak.tip.handoff_evidence import verify_handoff
 
 # Offline context entry point shared by CLI and embedding callers. No
@@ -134,6 +135,17 @@ def _task(row: dict[str, Any], *, completed: bool) -> list[int]:
     return [_count(x, positive=True) for x in calls]
 
 
+def _same_session(session: str):
+    """Compare raw IDs and the SHA-256 IDs emitted by context history."""
+    exported = digest(session)
+
+    @lru_cache(maxsize=128)
+    def matches(other: str) -> bool:
+        return other in (session, exported) or (len(session) == 64 and digest(other) == session)
+
+    return matches
+
+
 def forecast(current: dict[str, Any], history: list[dict[str, Any]]) -> dict[str, Any]:
     """Predict total raw tokens conditional on another call being needed.
 
@@ -153,11 +165,12 @@ def forecast(current: dict[str, Any], history: list[dict[str, Any]]) -> dict[str
     remaining_history = []
     seen = set()
     cohort = []
+    own = _same_session(current["session"])
     for row in history:
         prior = _task(row, completed=True)
         if (
             row["end"] >= current["start"]
-            or row["session"] == current["session"]
+            or own(row["session"])
             or any(row[f] != current[f] for f in ("model", "effort"))
         ):
             continue

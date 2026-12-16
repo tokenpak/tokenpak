@@ -5,8 +5,8 @@ from __future__ import annotations
 from statistics import mean
 from typing import Any
 
+from tokenpak.proxy.context_advice import _same_session
 from tokenpak.proxy.work_outlook import outlook
-from tokenpak.services.optimization.verified_context import digest
 
 _METHODS = ("activity", "historical", "blended")
 _MIN_SESSIONS = 12
@@ -76,7 +76,7 @@ class Selector:
 
     def select(self, current: dict[str, Any], forecast: dict[str, Any]) -> dict[str, Any]:
         k = len(current["calls"])
-        own = {current["session"], digest(current["session"])}
+        own = _same_session(current["session"])
         prior = []
         excluded = set()
         for row in self.history:
@@ -86,7 +86,7 @@ class Selector:
                 or row["effort"] != current["effort"]
             ):
                 continue
-            if row["session"] in own:
+            if own(row["session"]):
                 excluded.add(row["session"])
             else:
                 prior.append(row)

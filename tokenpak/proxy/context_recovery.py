@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from tokenpak.ica.ctx import ContextStore
-from tokenpak.services.optimization.verified_context import digest, parse_json, view
+from tokenpak.services.optimization.verified_context import _pointer_body, digest, parse_json, view
 
 _LIMIT = 6_100_000
 
@@ -77,22 +77,7 @@ def recall(
         raise ValueError("invalid snapshot")
     source = entry["body"]
     if pointer is not None:
-        if not pointer.startswith("/") or re.search("~(?![01])", pointer):
-            raise ValueError("invalid pointer")
-        value = parse_json(source)
-        for segment in pointer[1:].split("/"):
-            key = segment.replace("~1", "/").replace("~0", "~")
-            if isinstance(value, dict) and key in value:
-                value = value[key]
-            elif (
-                isinstance(value, list)
-                and re.fullmatch(r"0|[1-9][0-9]*", key)
-                and int(key) < len(value)
-            ):
-                value = value[int(key)]
-            else:
-                raise ValueError("missing value")
-        body = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        body = _pointer_body(source, pointer)
     elif contract is not None:
         body = view(source, mode="select", contract=contract)["body"]
     else:
