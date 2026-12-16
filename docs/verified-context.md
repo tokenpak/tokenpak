@@ -29,11 +29,32 @@ Run `progress` once to read the local session ID, start in Unix milliseconds and
 
 Only output matched to a tool call in the current task can change milestone status. A later reopening line removes the earlier credit. Use distinctive results from controlled tools. An echoed string in arbitrary tool output can match, so this is an observation, never authorization or proof of acceptance. A changed request invalidates a pinned plan. Without markers the command makes no claim about percentage complete.
 
+Reopened checks keep handoff advice on hold until a later clean output passes the same check. Unrelated successes cannot clear a failure. A tool result containing both pass and reopen lines leaves the check open.
+
 Weights represent expected effort. At three of four points, the linear scenario projects one third of the tokens and calls already used as remaining. This assumption is separate from the historical forecast. A milestone can be much more expensive than planned.
 
 The history-based estimate requires 20 earlier completed tasks and at least 12 still active at this call number. It excludes the same session, other models and efforts, overlapping tasks and future results. It compares up to 15 similar tasks using the request size, tool activity, errors, usage, role and phase observed at that call. The percentiles are empirical scenarios. No estimate is issued on sparse history. Corrections reflected in the counters are included.
 
 For session advice, use the assumptions below **without** `turns`. Omitting `resume_hit` and `later_hit` uses the measured cache-read share as an initial scenario. The command checks short through long empirical horizons plus the plan scenario when available. It holds on pending tools, a repair signal, changed scope, satisfied checks, absent evidence or unfavorable scenarios. Pass the same evidence flags as in `verify` to evaluate an actual handoff. The trusted manifest must also pin the active task's `request_sha256` and `start`. No switch occurs.
+
+## Check forecast quality on your own history
+
+Use one model and effort setting per evaluation. Export related logs in batches by role. Each history file must fit the 2,000,000-byte input limit. Repeat `--history` up to eight times in `evaluate`, `progress` or `advise`. Duplicate tasks are rejected.
+
+```sh
+tokenpak context evaluate --history earlier.json --history later.json \
+  --since-ms 1767225600000 --at-call 5 --minimum-calls 4
+```
+
+Replace the example cutoff with the start of your test period in Unix milliseconds. Only tasks completed before that instant supply examples. Tasks starting at or after the cutoff are scored. Tasks spanning it are counted separately. Omit `--since-ms` for walk-forward evaluation, which allows newly completed tasks into later histories. Both modes exclude the current session, tasks that overlap the target and later completions. Use a later time period for the final test after selecting a method.
+
+Each ongoing task contributes at most one prediction per invocation. `--at-call 5` uses the first five model calls and requires at least one more. Review the numbers of ended, finishing and sparse cases before interpreting the score. The same task can appear in multiple runs at different call numbers. Tasks from a shared session can be correlated.
+
+- `historical` uses the median remaining tokens across eligible peers. `activity` uses the middle estimate from the closest activity matches. `blended_remaining` is an experimental second estimate, the integer square root of their product. It does not change the call horizons or control routing.
+- `median_remaining_error_pct` uses actual remaining tokens as the denominator. `median_total_error_pct` divides the same absolute errors by actual task totals, including work already done. `within_25_pct_of_total` measures how frequently the total prediction was within 25% of actual usage. Lower error and higher hit rates are better. Check absolute token errors for expensive misses.
+- Check how often actual remaining calls or tokens were at or below the activity P90 estimate in `p90_coverage_pct`. A result below 90% means the estimate ran short more often than the nominal percentile suggests.
+- For a timing test, copy `timing.minimum_calls` from session advice. It is the first call count that makes a handoff strictly cheaper across modeled cache scenarios, up to 10,000 calls. A null value means no such threshold in range. The peer count that reached it describes historical observations. A single peer session cannot justify a handoff recommendation.
+- `--minimum-calls 4` tests a hypothetical four-call threshold against actual calls remaining. Compare the lower quartile and median with always flagging and always staying. Precision measures how often flags had enough calls left. Recall measures how many qualifying opportunities received flags. Undefined rates are null. This isolates timing. No switch is executed, and a timing hit cannot prove savings or preserved accuracy.
 
 ## Select only what the task permits
 
@@ -145,6 +166,18 @@ tokenpak context verify --pak handoff.json --manifest trusted.json \
   --trust local-issuers.json --signature manifest.sig --fact-store local.sqlite
 ```
 
+A receiver can limit an issuer to specific workspace and recipient pairs. In the local registry, replace the issuer's public key string with the object below. Use the raw public key encoded as base64. The receiver checks the complete pair and the signed lifetime from issue to expiry. An empty list grants nothing. Wildcards and unknown policy fields are rejected. The original string form grants that key all pairs, subject to the other manifest checks.
+
+```json
+{
+  "key": "<base64 raw public key>",
+  "grants": [{"workspace": "repo", "recipient": "desk-b"}],
+  "max_lifetime_seconds": 3600
+}
+```
+
+The optional Node interoperability test in `tests/tip/test_signed_manifest_profile.py` checks detached signatures in both directions, including non-ASCII text and line endings. It uses fresh test keys in local processes. This covers the signature envelope only.
+
 Always supply the trust, signature and recipient flags at a boundary requiring authentication. The unsigned mode assumes the operator independently pinned the manifest. To enable local recovery, the signed manifest may include `"references":{"DEC-5":"ctx://<digest>"}`. The receiver resolves just missing IDs from the explicitly named store, checks exact labels and compares each line with its independently declared digest. The store must already contain the snapshot with the same scope and recipient. This command does not transfer files or change the Pak's local-only privacy policy.
 
 ## Compare a warm resume with a handoff
@@ -196,3 +229,14 @@ tokenpak context pilot --csv pairs.csv
 Use a blank destination for the header. Record two rows per pseudonymous team and task. Match cohort (`fixture`, `internal` or `external`), use case, model, effort, client, cache condition, comparator and randomized first arm. The two arm values are `control` and `candidate`. Use 0 or 1 for consent, source verification, acceptance, first pass and incident. External rows require consent. Avoid customer names, paths and content.
 
 Count all input including reads, recovery and retries once in `input_inclusive`. Record the cached subset separately. Include all output. The retry field is a subset for diagnosis. Only setup tokens outside the receipts belong in `setup_extra_raw`. Charge failed tasks to the numerator and divide by accepted tasks. Use separate files for distinct comparisons. The exploratory screen checks paired correctness, order balance, at least three teams and 30 paired tasks, at least 10% raw savings and a positive lower resampling bound. With zero losses it takes at least 59 independent control successes to bound the loss risk below 5% at one-sided 95% confidence. Clustered tasks can require more. Even a passing screen requires independent review and cannot activate a route.
+
+### Compare actual charges as well as tokens
+
+```sh
+tokenpak context pilot --header --billed > charges.csv
+tokenpak context pilot --csv charges.csv --billed
+```
+
+The extended CSV adds `currency` and `charge_micros`. Use the same three-letter uppercase currency code throughout. Supply the actual measured total charge in millionths of a currency unit for each arm. For example, 125000 means 0.125 units. Include all attempts, cache reads and writes, preparation, output and recovery once. Use the ordinary header when you lack matched charges. Zero means a verified zero charge. The command cannot verify an invoice or allocate a subscription for you.
+
+The optional `billing` object reports measured savings per accepted task and a separate resampling interval. The existing top-level savings field always counts raw tokens. Both include failed work in the numerator. The report also shows aggregate elapsed seconds per accepted task. Any missing denominator or zero control charge makes the corresponding savings rate undefined. Higher or uncertain billed cost holds the billed screen even when token counts fall. The ordinary screen provides no price evidence.

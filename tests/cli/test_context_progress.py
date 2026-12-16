@@ -189,6 +189,18 @@ def test_session_handoff_holds():
     assert r["recommendation"] == "continue"
     expensive = dict(settings, history=10000)
     assert session_advice(t, hist, expensive, verified=True)["recommendation"] == "consider_handoff"
+    for failure in ("A failed", "A failed\nA passed", "A passed\nA failed"):
+        still_open = current(*output(failure), *output("30 passed"))
+        assert still_open["progress"]["reopened"] == ["a"]
+        assert still_open["progress"]["completed_weight"] == 0
+        blocked = session_advice(still_open, hist, expensive, verified=True)
+        assert blocked["reason"] == "milestone_reopened" and blocked["recommendation"] == "continue"
+        repaired = current(*output(failure), *output("A passed"))
+        assert repaired["progress"]["reopened"] == []
+        assert (
+            session_advice(repaired, hist, expensive, verified=True)["recommendation"]
+            == "consider_handoff"
+        )
     for other, reason in [
         (current(*output("B passed")), "checks_satisfied"),
         (current(*output("2 failed")), "repair_in_progress"),

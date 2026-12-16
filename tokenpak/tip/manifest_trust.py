@@ -10,6 +10,32 @@ from tokenpak.services.optimization.verified_context import parse_json
 from tokenpak.tip.handoff_evidence import _utc
 
 
+def _issuer_key(entry: Any, data: dict[str, Any]) -> str:
+    """Accept a legacy public key or a receiver's exact workspace and recipient grants."""
+    if isinstance(entry, str):
+        return entry
+    if not isinstance(entry, dict) or set(entry) != {"key", "grants", "max_lifetime_seconds"}:
+        raise ValueError("invalid issuer policy")
+    lifetime = entry["max_lifetime_seconds"]
+    if (
+        type(lifetime) is not int
+        or lifetime <= 0
+        or (_utc(data["expires"]) - _utc(data["issued"])).total_seconds() > lifetime
+    ):
+        raise ValueError("invalid lifetime")
+    grants = entry["grants"]
+    if not isinstance(grants, list) or not all(
+        isinstance(g, dict)
+        and set(g) == {"workspace", "recipient"}
+        and all(isinstance(s, str) and s and s == s.strip() and s != "*" for s in g.values())
+        for g in grants
+    ):
+        raise ValueError("invalid grants")
+    if {"workspace": data["workspace"], "recipient": data["recipient"]} not in grants:
+        raise ValueError("issuer outside scope")
+    return entry["key"]
+
+
 def authenticated_manifest(
     wire: str, *, signature: str, trust: dict[str, Any], recipient: str
 ) -> dict[str, Any]:
@@ -29,7 +55,7 @@ def authenticated_manifest(
         or not _utc(data["issued"]) <= datetime.now(timezone.utc) < _utc(data["expires"])
     ):
         raise ValueError("invalid receipt")
-    key = trust["issuers"][data["issuer"]]
+    key = _issuer_key(trust["issuers"][data["issuer"]], data)
     verifier = Ed25519PublicKey.from_public_bytes(base64.b64decode(key, validate=True))
     try:
         verifier.verify(base64.b64decode(signature.strip(), validate=True), wire.encode())
