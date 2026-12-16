@@ -1026,6 +1026,8 @@ def test_only_immutable_ascii_commit_ids(value):
 
 @pytest.fixture
 def simulated_run(tmp_path, monkeypatch):
+    # Exercise optional offline history independently of the host CI event.
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     calls = []
     repo = tmp_path / "repo"
     harness = repo / "tests/benchmarks"
@@ -1160,11 +1162,16 @@ def test_supported_reference_generation(simulated_run, monkeypatch, event):
     assert len(saved["runs"]) == 4
 
 
-def test_supported_pull_request_pair(simulated_run, monkeypatch):
+@pytest.mark.parametrize("valid_history", [False, True])
+def test_supported_pull_request_pair(simulated_run, monkeypatch, valid_history):
     repo, history, output, calls = simulated_run
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    if valid_history:
+        install_history(history, archived(saved_reference())[0])
     assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
     report = gate.read_json(output / "comparison.json")
+    assert report["history"].startswith("disabled:")
+    assert not (output / "accepted-reference.json").exists()
     assert report["mode"] == "paired"
     assert report["outcome"] == "passed"
     assert ("prepare", BASE) in calls and ("prepare", HEAD) in calls
@@ -1243,6 +1250,63 @@ def test_workflow_propagates_real_helper_exit(tmp_path, status):
         ["bash", "-e", "-c", final["run"]], cwd=tmp_path, env=env, capture_output=True
     )
     assert result.returncode == (0 if status == 0 else 1)
+
+
+@pytest.mark.parametrize("level", ["reference", "invocation", "row", "stats"])
+@pytest.mark.parametrize("depth", [100, 950, 1500])
+def test_deep_finite_metadata_uses_complete_pair(simulated_run, level, depth):
+    repo, history, output, calls = simulated_run
+    payload = metadata_payload(level, '{"x":[' * depth + "0" + "]}" * depth)
+    install_history(history, reference_zip(payload))
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 0
+    report = gate.read_json(output / "comparison.json")
+    assert report["mode"] == "paired"
+    assert report["history"].startswith("ineligible:")
+    assert len([call for call in calls if call[0] == "measure"]) == 10
+    assert not (output / "accepted-reference.json").exists()
+
+
+@pytest.mark.parametrize("depth", [1, 100, 950, 1500])
+def test_non_string_discovery_digest_is_ineligible(tmp_path, monkeypatch, depth):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    listing = (
+        '{"artifacts":[{"id":12,"name":"benchmark-baseline","expired":false,'
+        f'"workflow_run":{{"id":34,"head_sha":"{BASE}"}},"digest":'
+        + "[" * depth
+        + "0"
+        + "]" * depth
+        + "}]}"
+    )
+    calls = []
+
+    def api(args, **kwargs):
+        calls.append(args)
+        return listing.encode()
+
+    monkeypatch.setattr(gate, "command", api)
+    gate.fetch_history(tmp_path, tmp_path / "history", BASE)
+    assert len(calls) == 1
+    assert "reason" in gate.read_json(tmp_path / "history/receipt.json")
+    assert not (tmp_path / "history/reference.zip").exists()
+
+
+def test_pr_single_case_regression_with_valid_history(simulated_run, monkeypatch):
+    repo, history, output, _ = simulated_run
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    install_history(history, archived(saved_reference())[0])
+
+    def measure(subject, label, output):
+        data = run_data()
+        if subject["sha"] == HEAD:
+            data["benchmarks"][0] = run_data(0.0106)["benchmarks"][0]
+        return data
+
+    monkeypatch.setattr(gate, "measure", measure)
+    assert gate.run_comparison(repo, BASE, HEAD, history, output) == 1
+    report = gate.read_json(output / "comparison.json")
+    assert report["mode"] == "paired"
+    assert report["regressions"] == [next(iter(gate.CASES))]
+    assert not (output / "reference.json").exists()
 
 
 def test_fetch_only_trusted_exact_branch_run(tmp_path, monkeypatch):

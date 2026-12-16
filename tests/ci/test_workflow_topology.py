@@ -1300,7 +1300,7 @@ EXPECTED_BENCHMARK_WORKFLOW = {
         "schedule": [{"cron": "37 7 * * *"}],
     },
     "concurrency": {"group": "benchmarks-${{ github.ref }}", "cancel-in-progress": "true"},
-    "permissions": {"contents": "read", "actions": "read", "pull-requests": "write"},
+    "permissions": {"contents": "read", "pull-requests": "write"},
     "jobs": {
         "benchmark": {
             "name": "Compile Latency (Python 3.12)",
@@ -1322,16 +1322,6 @@ EXPECTED_BENCHMARK_WORKFLOW = {
                     "name": "Install dependencies",
                     "id": "setup",
                     "run": 'pip install -e ".[dev]"\npip install pytest-benchmark\n',
-                },
-                {
-                    "name": "Download baseline benchmarks",
-                    "if": "github.event_name == 'pull_request'",
-                    "env": {
-                        "GH_TOKEN": "${{ github.token }}",
-                        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
-                    },
-                    "run": "python scripts/compare_compile_benchmarks.py fetch "
-                    '--base "$BASE_SHA" --output comparison-history',
                 },
                 {
                     "name": "Run compile benchmarks",
@@ -1397,8 +1387,7 @@ EXPECTED_BENCHMARK_WORKFLOW = {
                         "benchmark_output.txt\n"
                         "artifacts/benchmark-summary.json\n"
                         "docs/BENCHMARKS.md\n"
-                        "comparison/\n"
-                        "comparison-history/\n",
+                        "comparison/\n",
                     },
                 },
                 {
@@ -1616,7 +1605,7 @@ def _gate_target(workflow: dict, gate: str, level: str) -> dict:
         "install": lambda: steps[2],
         "checkout-inputs": lambda: steps[0].setdefault("with", {}),
         "setup-inputs": lambda: steps[1]["with"],
-        "download-inputs": lambda: named["Download baseline benchmarks"]["env"],
+        "comparison-inputs": lambda: named[REGRESSION_STEP]["env"],
     }
     return targets[level]()
 
@@ -1683,7 +1672,8 @@ GATE_CONTEXT_OVERRIDES = [
     ("benchmark", "install", "run", 'echo "/tmp/bin" >> "$GITHUB_PATH"'),
     ("benchmark", "checkout-inputs", "ref", "main"),
     ("benchmark", "setup-inputs", "python-version", "3.10"),
-    ("benchmark", "download-inputs", "path", "elsewhere/"),
+    ("benchmark", "comparison-inputs", "BASE_SHA", "${{ github.event.pull_request.head.sha }}"),
+    ("benchmark", "comparison-inputs", "HEAD_SHA", "${{ github.event.pull_request.base.sha }}"),
     ("trust", "install", "run", 'echo "PYTHONPATH=/tmp/stub" >> "$GITHUB_ENV"'),
     ("trust", "install", "run", 'echo "/tmp/bin" >> "$GITHUB_PATH"'),
     ("trust", "checkout-inputs", "ref", "main"),
