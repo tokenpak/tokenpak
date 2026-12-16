@@ -24,7 +24,6 @@ concurrency:
 # only checks out the repo.
 permissions:
   contents: read
-  actions: read
   pull-requests: write
 
 jobs:
@@ -85,14 +84,6 @@ jobs:
           pip install -e ".[dev]"
           pip install pytest-benchmark
 
-      # ── Download baseline from previous run (main branch only) ────────
-      - name: Download baseline benchmarks
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python scripts/compare_compile_benchmarks.py fetch --base "$BASE_SHA" --output comparison-history
-
       # ── Run benchmark suite ───────────────────────────────────────────
       # The compile and comparison steps record the exit status of their
       # pytest run as an output and keep running the later steps as before.
@@ -124,7 +115,7 @@ jobs:
           test -f docs/BENCHMARKS.md
           test -f artifacts/benchmark-summary.json
 
-      # ── Regression detection (compare to baseline) ───────────────────
+      # On pull requests measure the exact base and head on this runner.
       - name: Regression detection vs baseline
         id: comparison
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -162,7 +153,6 @@ jobs:
             artifacts/benchmark-summary.json
             docs/BENCHMARKS.md
             comparison/
-            comparison-history/
 
       # Save as new baseline when merging to main
       - name: Save baseline (main branch only)

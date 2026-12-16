@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Governed compile comparison: verified history or an exact same-host pair.
+"""Governed compile comparison with an exact same-host pair on every PR.
 
 Protocol compile-comparison-v1: one discarded warm-up invocation per subject,
 four measured invocations per subject in AB/BA/AB/BA order, arithmetic mean of
@@ -26,6 +26,7 @@ import zipfile
 from pathlib import Path
 
 VERSION = "compile-comparison-v1"
+MAX_JSON_DEPTH = 64
 HARNESS_FILES = ("test_compile_performance.py", "conftest.py")
 CASES = {
     f"Test{size.title()}PackBenchmark::test_{size}_pack_{percentile}_under_{limit}ms": (
@@ -80,9 +81,21 @@ def decode(data: bytes) -> object:
     try:
         # Check tokens before object construction: a later duplicate key must
         # not hide a non-finite value, including in otherwise unused metadata.
-        return json.loads(data, parse_constant=reject_constant, parse_float=finite_float)
+        result = json.loads(data, parse_constant=reject_constant, parse_float=finite_float)
     except (ValueError, RecursionError) as exc:
         raise Invalid(f"unreadable JSON: {type(exc).__name__}") from exc
+    # A document near the decoder's recursion limit may still fail when
+    # compared or pretty-printed. Bound even unused metadata before accepting it.
+    pending = [(result, 0)]
+    while pending:
+        node, depth = pending.pop()
+        if not isinstance(node, (dict, list)):
+            continue
+        if depth >= MAX_JSON_DEPTH:
+            raise Invalid("excessive JSON nesting")
+        children = node.values() if isinstance(node, dict) else node
+        pending.extend((item, depth + 1) for item in children if isinstance(item, (list, dict)))
+    return result
 
 
 def read_json(path: Path) -> object:
@@ -309,6 +322,7 @@ def fetch_history(repo: Path, output: Path, base: str) -> None:
                 or run.get("head_sha") != base
                 or artifact.get("expired") is not False
                 or artifact.get("name") != "benchmark-baseline"
+                or not isinstance(artifact.get("digest"), str)
                 or type(run.get("id")) is not int
                 or type(artifact.get("id")) is not int
             ):
@@ -473,7 +487,8 @@ def run_comparison(repo: Path, base: str, head: str, history: Path, output: Path
         "mode": "unresolved",
     }
     try:
-        if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and not full_sha(base):
+        is_pr = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+        if is_pr and not full_sha(base):
             raise Invalid("pull request comparison requires its exact base SHA")
         with tempfile.TemporaryDirectory(prefix="compile-comparison-") as temporary:
             root = Path(temporary)
@@ -495,7 +510,9 @@ def run_comparison(repo: Path, base: str, head: str, history: Path, output: Path
             report["candidate_source_harness"] = candidate["source_harness"]
             report["candidate_dependencies"] = candidate["dependencies"]
             saved = None
-            if base:
+            if is_pr:
+                report["history"] = "disabled: pull requests always measure both commits locally"
+            elif base:
                 try:
                     saved = reference(
                         (history / "reference.zip").read_bytes(),
