@@ -10,6 +10,7 @@ import io
 import math
 import random
 import re
+from fractions import Fraction
 from typing import Any
 
 COLUMNS = "cohort,team,task,use_case,model,effort,client,cache,comparator,first,arm,consented,source_verified,accepted,first_pass,incident,input_inclusive,cached,output,retry_part_raw,setup_extra_raw,seconds".split(
@@ -18,6 +19,57 @@ COLUMNS = "cohort,team,task,use_case,model,effort,client,cache,comparator,first,
 
 
 BILLED_COLUMNS = COLUMNS + ["currency", "charge_micros"]
+
+
+def example_csv(*, billed: bool) -> str:
+    """A small fixture in which fewer tokens can cost more."""
+    columns = BILLED_COLUMNS if billed else COLUMNS
+    prefix = "fixture,example,job1,lookup,m,high,c,warm,raw,control,"
+    return "\n".join(
+        [
+            ",".join(columns),
+            prefix + "control,0,1,1,1,0,100,90,10,0,0,3" + (",USD,100" if billed else ""),
+            prefix + "candidate,0,1,1,1,0,50,0,10,0,0,6" + (",USD,125" if billed else ""),
+        ]
+    )
+
+
+def price_scenario(
+    report: dict[str, Any], *, read_weight: float, output_weight: float
+) -> dict[str, Any]:
+    """Keep modeled prices separate from observed charges and the pilot decision."""
+    if (
+        type(read_weight) not in (int, float)
+        or not 0 <= read_weight <= 1
+        or type(output_weight) not in (int, float)
+        or not 0 <= output_weight <= 10**6
+    ):
+        raise ValueError("invalid relative prices")
+    rows = [report["control"], report["candidate"]]
+    if any(not row["accepted"] for row in rows):
+        return {"status": "no_accepted_tasks_in_arm"}
+    read, output = Fraction(str(read_weight)), Fraction(str(output_weight))
+    fixed = [
+        (row["fresh"] + row["setup_extra_raw"] + row["output"] * output) / row["accepted"]
+        for row in rows
+    ]
+    cached = [Fraction(row["cached"], row["accepted"]) for row in rows]
+    control, candidate = [a + b * read for a, b in zip(fixed, cached)]
+    gap = cached[0] - cached[1]
+    crossing = (fixed[1] - fixed[0]) / gap if gap else None
+    return dict(
+        status="modeled",
+        read_weight=read_weight,
+        output_weight=output_weight,
+        unit="fresh_input_equivalents_per_accepted_task",
+        control=float(control),
+        candidate=float(candidate),
+        saving_pct=float(100 * (control - candidate) / control) if control else None,
+        break_even_read_weight=float(crossing)
+        if crossing is not None and 0 <= crossing <= 1
+        else None,
+        cheaper="candidate" if candidate < control else "control" if control < candidate else "tie",
+    )
 
 
 def assess_csv(text: str) -> dict[str, Any]:

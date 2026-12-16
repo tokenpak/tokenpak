@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import statistics
+from collections import Counter
 from typing import Any
 
 from tokenpak.proxy.context_advice import _count, _task
+from tokenpak.proxy.forecast_selection import Selector, prefix
 from tokenpak.proxy.work_outlook import _signals, outlook
 
 
@@ -44,7 +46,12 @@ def _accuracy(rows: list[dict[str, int]], method: str) -> dict[str, Any]:
 
 
 def evaluate(
-    history: list[dict[str, Any]], *, at_call: int, minimum_calls: int, since_ms: int | None = None
+    history: list[dict[str, Any]],
+    *,
+    at_call: int,
+    minimum_calls: int,
+    since_ms: int | None = None,
+    adaptive: bool = False,
 ) -> dict[str, Any]:
     """Use each eligible task once. Frozen evaluation never learns from the test window."""
     if not isinstance(history, list) or not history:
@@ -78,6 +85,10 @@ def evaluate(
 
     rows = []
     sessions = set()
+    selector = Selector(training) if adaptive else None
+    methods: Counter[str] = Counter()
+    reasons: Counter[str] = Counter()
+    scopes: Counter[str] = Counter()
     ended = finishing = sparse = 0
     for target in targets:
         if len(target["calls"]) <= at_call:
@@ -85,14 +96,7 @@ def evaluate(
             continue
         # Only the observed prefix crosses into the forecaster. Do not use
         # final markers, amended scope, outcomes or task duration as inputs.
-        current = {k: target[k] for k in ("session", "start", "model", "effort", "role")}
-        current.update(
-            calls=target["calls"][:at_call],
-            activity=target["activity"][:at_call],
-            phase=target["activity"][at_call - 1]["phase"],
-            request_sha256=None,
-            pending_tools=0,
-        )
+        current = prefix(target, at_call)
         forecast = outlook(current, training)
         if forecast["status"] == "finishing":
             finishing += 1
@@ -101,6 +105,13 @@ def evaluate(
             sparse += 1
             continue
         sessions.add(target["session"])
+        choice = {}
+        if selector is not None:
+            selected = selector.select(current, forecast)
+            methods[selected["method"]] += 1
+            reasons[selected["reason"]] += 1
+            scopes[selected["scope"]] += 1
+            choice["adaptive"] = selected["remaining_tokens"]
         rows.append(
             dict(
                 actual=sum(target["calls"][at_call:]),
@@ -113,6 +124,7 @@ def evaluate(
                 p50=forecast["remaining_calls"]["p50"],
                 p90=forecast["remaining_calls"]["p90"],
                 token_p90=forecast["remaining_tokens"]["p90"],
+                **choice,
             )
         )
 
@@ -138,6 +150,11 @@ def evaluate(
     result["forecasts"] = {
         name: _accuracy(rows, name) for name in ("historical", "activity", "blended")
     }
+    if adaptive:
+        result["forecasts"]["adaptive"] = _accuracy(rows, "adaptive")
+        result["selection"] = dict(
+            methods=dict(methods), reasons=dict(reasons), scopes=dict(scopes)
+        )
     result["timing"] = {
         "always_flag": _timing([True] * len(rows), hits),
         "always_stay": _timing([False] * len(rows), hits),

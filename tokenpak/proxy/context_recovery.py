@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +124,11 @@ def cache_guard(
     cached_tokens: int,
     read_weight: float,
     overhead_tokens: int = 0,
+    downstream_cached_tokens: int = 0,
+    recovery_tokens: int = 0,
+    recovery_probability: float | None = None,
+    minimum_savings: int = 0,
+    require_recovery_margin: bool = False,
 ) -> dict[str, Any]:
     """Compare keeping a cached prefix against a cold transformed body."""
     if (
@@ -131,19 +137,61 @@ def cache_guard(
         or result["sha256"] != digest(source)
         or type(cached_tokens) is not int
         or not 0 <= cached_tokens <= result["before"]
-        or type(overhead_tokens) is not int
-        or not 0 <= overhead_tokens <= 10**9
+        or any(
+            type(n) is not int or not 0 <= n <= 10**9
+            for n in (overhead_tokens, downstream_cached_tokens, recovery_tokens, minimum_savings)
+        )
+        or type(require_recovery_margin) is not bool
+        or (recovery_probability is None and recovery_tokens > 0)
+        or (
+            recovery_probability is not None
+            and (
+                type(recovery_probability) not in (float, int)
+                or not 0 <= recovery_probability <= 1
+                or (recovery_probability > 0 and not recovery_tokens)
+            )
+        )
         or type(read_weight) not in (float, int)
         or not 0 <= read_weight <= 1
     ):
         raise ValueError("invalid cache assumptions")
-    keep = result["before"] - cached_tokens * (1 - read_weight)
-    change = result["after"] + overhead_tokens
+    discount = 1 - Fraction(str(read_weight))
+    keep = result["before"] - cached_tokens * discount
+    downstream = downstream_cached_tokens * discount
+    base = result["after"] + overhead_tokens + downstream
+    expected = base + recovery_tokens * Fraction(str(recovery_probability or 0))
+    worst = base + recovery_tokens
+    change = worst if require_recovery_margin else expected
+    saving = keep - change
+    if result["method"] == "original":
+        reason = "no_smaller_encoding"
+    elif result["after"] + overhead_tokens >= keep:
+        reason = "prefix_cheaper_or_equal"
+    elif base >= keep:
+        reason = "downstream_cache_loss"
+    elif saving <= 0:
+        reason = "recovery_cost"
+    elif saving < minimum_savings:
+        reason = "below_minimum_savings"
+    else:
+        reason = "rewrite_saves"
+    preserve = reason != "rewrite_saves"
     decision = {
         **result,
-        "preserve_prefix": keep <= change,
-        "projected_fresh_equivalents": {"original": keep, "rewrite": change},
+        "preserve_prefix": preserve,
+        "cache_decision": {
+            "reason": reason,
+            "candidate": result["method"],
+            "candidate_tokens": result["after"],
+            "lost_cache_discount": float(downstream),
+            "expected_recovery": float(expected - base),
+            "full_recovery_savings": float(keep - worst),
+            "expected_savings": float(keep - expected),
+            "selected_savings": 0 if preserve else float(saving),
+            "basis": "full_recovery" if require_recovery_margin else "expected",
+        },
+        "projected_fresh_equivalents": {"original": float(keep), "rewrite": float(change)},
     }
-    if keep <= change:
+    if preserve:
         decision.update(method="original", body=source, after=result["before"], smaller=False)
     return decision

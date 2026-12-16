@@ -24,6 +24,15 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     choice = pilot.add_mutually_exclusive_group(required=True)
     choice.add_argument("--csv", help="One comparison, anonymized numeric receipts")
     choice.add_argument("--header", action="store_true", help="Print a blank CSV header")
+    choice.add_argument(
+        "--example", action="store_true", help="Print a complete synthetic CSV example"
+    )
+    pilot.add_argument(
+        "--read-weight", type=float, help="Model a cached input price relative to fresh input"
+    )
+    pilot.add_argument(
+        "--output-weight", type=float, help="Model an output price relative to fresh input"
+    )
     pilot.add_argument(
         "--billed",
         action="store_true",
@@ -36,6 +45,11 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         "--mode", choices=("auto", "select", "errors", "build", "changes"), default="auto"
     )
     view.add_argument("--contract", help="JSON file with id, field and keys for select")
+    view.add_argument(
+        "--patterns",
+        action="store_true",
+        help="Consider byte-verified templates for recurring text in auto mode",
+    )
     view.add_argument("--cache", help="Cache cost assumptions for auto mode with --cl100k")
     view.add_argument(
         "--store", help="Opt in to keeping the full source locally for bounded lookup"
@@ -105,6 +119,10 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         command.add_argument("--plan", help="Request-bound output criteria")
 
     session_options(progress, True)
+    for cmd in (progress, evaluate):
+        cmd.add_argument(
+            "--adaptive", action="store_true", help="Compare forecast methods on earlier sessions"
+        )
     for name, help_text in (
         ("verify", "Check required TIP facts against a trusted manifest"),
         ("advise", "Compare cache-weighted inputs without switching"),
@@ -113,6 +131,11 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         if name == "advise":
             command.add_argument("input", help="JSON assumptions file")
             session_options(command, False)
+            command.add_argument(
+                "--adaptive",
+                action="store_true",
+                help="Include an adaptive token estimate without changing routing",
+            )
         for key in ("pak", "manifest", "workspace", "revision", "session"):
             command.add_argument("--" + key, required=name == "verify")
         command.add_argument("--records", help="Optional scoped recovery file")
@@ -122,6 +145,12 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         command.add_argument("--signature", help="Base64 detached Ed25519 signature file")
         command.add_argument("--trust", help="Receiver-controlled issuer registry file")
         command.add_argument("--recipient", help="Expected receiving client")
+        if name == "verify":
+            command.add_argument(
+                "--receipt-only",
+                action="store_true",
+                help="Return a local verification summary without fact text or labels",
+            )
 
 
 def _read(path: str) -> str:
@@ -174,6 +203,7 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
             at_call=args.at_call,
             minimum_calls=args.minimum_calls,
             since_ms=args.since_ms,
+            adaptive=args.adaptive,
         )
 
     def tasks(path: str, plan: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -188,13 +218,28 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
             )
 
     if args.operation == "pilot":
-        from tokenpak.proxy.context_pilot import BILLED_COLUMNS, COLUMNS, assess_csv
+        from tokenpak.proxy.context_pilot import (
+            BILLED_COLUMNS,
+            COLUMNS,
+            assess_csv,
+            example_csv,
+            price_scenario,
+        )
 
+        priced = args.read_weight is not None or args.output_weight is not None
+        if priced and (not args.csv or args.read_weight is None or args.output_weight is None):
+            raise ValueError("supply a CSV and both prices")
+        if args.example:
+            return {"header": example_csv(billed=args.billed)}
         if args.header:
             return {"header": ",".join(BILLED_COLUMNS if args.billed else COLUMNS)}
         result = assess_csv(_read(args.csv))
         if args.billed and not result.get("billing") and result["pairs"]:
             raise ValueError("expected measured charges")
+        if priced:
+            result["scenario"] = price_scenario(
+                result, read_weight=args.read_weight, output_weight=args.output_weight
+            )
         return result
     if args.operation == "history":
         rows = []
@@ -234,6 +279,7 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
             mode=args.mode,
             contract=obj(args.contract) if args.contract is not None else None,
             count=count,
+            patterns=args.patterns,
         )
         if args.cache is not None:
             result = cache_guard(source, result, **obj(args.cache))
@@ -252,6 +298,13 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
     if args.operation == "forecast":
         return forecast(**obj(args.input))
 
+    def with_selection(current, history, result):
+        if args.adaptive and result.get("status") == "experimental":
+            from tokenpak.proxy.forecast_selection import Selector
+
+            result["adaptive"] = Selector(history).select(current, result)
+        return result
+
     current = None
     history = []
     if args.operation in ("progress", "advise"):
@@ -263,8 +316,8 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
             if args.history:
                 history = histories(args.history)
             if args.operation == "progress":
-                return outlook(current, history)
-        elif any(x is not None for x in (args.history, args.role, args.plan)):
+                return with_selection(current, history, outlook(current, history))
+        elif args.adaptive or any(x is not None for x in (args.history, args.role, args.plan)):
             raise ValueError("session options require a log")
     evidence = None
     if any(
@@ -328,12 +381,23 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
     if args.operation == "verify":
         if evidence is None:
             raise ValueError("missing evidence")
+        if args.receipt_only:
+            return dict(
+                status=evidence["status"],
+                trust=evidence["trust"],
+                pak_sha256=manifest["sha256"],
+                manifest_sha256=hashlib.sha256(wire.encode()).hexdigest(),
+                fact_count=len(evidence["facts"]),
+                recovered_count=len(evidence["recovered"]),
+            )
         return evidence
     assumptions = obj(args.input)
     if evidence and evidence["recovered"] and not assumptions.get("recovery"):
         raise ValueError("include recovered tokens")
     if current is not None:
-        return session_advice(current, history, assumptions, verified=evidence is not None)
+        advice = session_advice(current, history, assumptions, verified=evidence is not None)
+        with_selection(current, history, advice["outlook"])
+        return advice
     return compare_paths(verified=evidence is not None, **assumptions)
 
 
@@ -361,7 +425,7 @@ def _run(args: argparse.Namespace) -> int:
     if getattr(args, "body_only", False):
         sys.stdout.buffer.write(result["body"].encode("utf-8"))
         return 0
-    if args.operation == "pilot" and args.header:
+    if args.operation == "pilot" and (args.header or args.example):
         print(result["header"])
         return 0
     print(json.dumps(result, allow_nan=False))

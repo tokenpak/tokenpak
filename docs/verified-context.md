@@ -2,6 +2,19 @@
 
 Use `tokenpak context` when you have a source file and a specific question, or when you want to compare session plans before making a change. This experimental command is available by name through `tokenpak context --help` outside the default beta menu. It never switches sessions, sends prompts to a provider or enables a recipe. Inputs are UTF-8 regular files up to 2,000,000 bytes each, except explicitly supplied native logs, which are read by event. Local snapshot storage is opt-in.
 
+## Try a paired comparison
+
+Run the following in an empty directory. The sample is synthetic and contains one pair. No account or provider access is required.
+
+```sh
+tokenpak context pilot --example --billed > sample.csv
+tokenpak context pilot --csv sample.csv --billed --read-weight 0.1 --output-weight 5
+```
+
+The example uses 45.45% fewer raw tokens and has 25% higher example charges. The status stays held. The optional `scenario` prices each read at one tenth of a fresh input token and each output token at five times that price. Both weights must be supplied together. It charges extra setup as fresh input and includes failed attempts. `break_even_read_weight` tells you where the two paths tie at that output price, or is null when there is no unique crossing between zero and one. Fees and separate write charges are outside this model. The scenario cannot change the screen or overwrite measured charges.
+
+For a real pilot, start with the blank header at the end of this guide.
+
 ## Estimate work remaining from a session
 
 Supply local Codex JSONL logs explicitly. Keep generated files private. Run these commands from a shell that writes UTF-8 output.
@@ -55,6 +68,20 @@ Each ongoing task contributes at most one prediction per invocation. `--at-call 
 - Check how often actual remaining calls or tokens were at or below the activity P90 estimate in `p90_coverage_pct`. A result below 90% means the estimate ran short more often than the nominal percentile suggests.
 - For a timing test, copy `timing.minimum_calls` from session advice. It is the first call count that makes a handoff strictly cheaper across modeled cache scenarios, up to 10,000 calls. A null value means no such threshold in range. The peer count that reached it describes historical observations. A single peer session cannot justify a handoff recommendation.
 - `--minimum-calls 4` tests a hypothetical four-call threshold against actual calls remaining. Compare the lower quartile and median with always flagging and always staying. Precision measures how often flags had enough calls left. Recall measures how many qualifying opportunities received flags. Undefined rates are null. This isolates timing. No switch is executed, and a timing hit cannot prove savings or preserved accuracy.
+
+### Compare forecast methods automatically
+
+```sh
+tokenpak context evaluate --history earlier.json --history later.json \
+  --since-ms 1767225600000 --at-call 5 --minimum-calls 4 --adaptive
+tokenpak context progress --log active.jsonl --history earlier.json --role build --adaptive
+```
+
+`--adaptive` adds a separate remaining-token estimate to `progress` and the outlook inside session `advise`. The default estimate and routing decision remain unchanged. Compare all four methods under `forecasts` in `evaluate`. Its `selection` section counts methods, scopes and fallback reasons.
+
+For the same model, effort and call number, replay up to 24 recent tasks from distinct earlier sessions, preferring the same role if it has at least 12 candidate sessions. Each replay excludes both the live and replay sessions and sees only tasks completed before the replay task started. Fewer than 12 scoreable sessions gives `insufficient_validation` and preserves the activity estimate.
+
+The selector measures each absolute miss divided by the larger of predicted and actual remaining tokens. An alternative must lower the mean relative miss by more than 5% relative to activity, improve both chronological halves and avoid increasing total absolute token error. It chooses the qualifying method with the smallest relative miss. These are conservative experimental thresholds. Compare performance on a later time window before relying on a selection.
 
 ## Select only what the task permits
 
@@ -112,6 +139,29 @@ tokenpak context recover builds.csv --sha256 "$EXPECTED_SHA256" --body-only
 ```
 
 On invalid input, a failed check, or an unsupported selection, the command exits 2 with a blocked result. With `--body-only`, failures write to stderr and stdout stays empty.
+
+### Evaluate repeated text and irregular tables
+
+```sh
+tokenpak context view records.txt --patterns --cl100k --cache cache.json
+```
+
+In auto mode, `--patterns` tries a template for repeated text blocks and encodings for JSON tables with different record layouts or runs of shared string values. Each candidate must reconstruct the original UTF-8 exactly and beat the smallest existing encoding. A schema index preserves missing fields separately from explicit nulls. Grouped records retain source order. Expect the largest benefits on recurring records. Complete code files and free-form prose can see little benefit. Exact reconstruction alone cannot establish downstream task accuracy.
+
+A more conservative example for `cache.json` follows.
+
+```json
+{
+  "cached_tokens": 0, "read_weight": 0.1, "overhead_tokens": 24,
+  "downstream_cached_tokens": 500, "recovery_probability": 0.2,
+  "recovery_tokens": 200, "minimum_savings": 25,
+  "require_recovery_margin": true
+}
+```
+
+Use `cached_tokens` for the source itself. Include only later cached input that rewriting would invalidate in `downstream_cached_tokens`. The extra cost of those later reads is their lost cache discount. Supply unconditional overhead and the additional cost of one recovery separately in fresh-input equivalents. Set both recovery fields together. Defaults assume no extra recovery or downstream cost.
+
+By default the rewrite must beat the original after expected recovery cost and meet `minimum_savings`. Enabling `require_recovery_margin` charges one full recovery instead. Ties retain the original. Read `cache_decision.reason` for the deciding factor and compare the expected and full-recovery savings before choosing a setting. The estimates use your assumptions. They cannot detect real cache hits or predict whether a later question will need the original.
 
 ### Keep cached input and recover selected values
 
@@ -177,6 +227,10 @@ A receiver can limit an issuer to specific workspace and recipient pairs. In the
 ```
 
 The optional Node interoperability test in `tests/tip/test_signed_manifest_profile.py` checks detached signatures in both directions, including non-ASCII text and line endings. It uses fresh test keys in local processes. This covers the signature envelope only.
+
+Add `--receipt-only` to `verify` to return only status, trust mode, exact Pak and manifest digests, and counts of checked and recovered facts. All ordinary checks still run. The receipt omits fact text and labels. It is a local diagnostic and does not replace a signature, grant permission to share a Pak, or authorize a switch. Treat digests as potentially linkable metadata.
+
+To compare two installations, run `python -m pytest -q tests/tip/test_portable_receipt.py` on each checkout. This replays the same public synthetic Node-generated vector against a historical time in the test only. It checks the exact receipt, changed bytes and expiry. The example is expired outside the test and its public key is for testing only. No private content or keys should travel between installations.
 
 Always supply the trust, signature and recipient flags at a boundary requiring authentication. The unsigned mode assumes the operator independently pinned the manifest. To enable local recovery, the signed manifest may include `"references":{"DEC-5":"ctx://<digest>"}`. The receiver resolves just missing IDs from the explicitly named store, checks exact labels and compares each line with its independently declared digest. The store must already contain the snapshot with the same scope and recipient. This command does not transfer files or change the Pak's local-only privacy policy.
 
