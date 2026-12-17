@@ -6,6 +6,18 @@
  */
 
 import { Block } from './block';
+import { estimateTokens } from './utils';
+
+/** Content budget receipt from TokenPak.compile(). Wire payloads omit it. */
+export interface BudgetReport {
+  inputLimit?: number;
+  originalTokens: number;
+  retainedTokens: number;
+  tokensRemoved: number;
+  blocksDropped: number;
+  overBudgetBy: number;
+  violations: string[];
+}
 
 /** Raw wire format object */
 export interface WireObject {
@@ -27,6 +39,9 @@ export interface WireObject {
   [key: string]: unknown;
 }
 
+/** Receipts live outside the instance so its own properties stay `_wire` only. */
+const reports = new WeakMap<CompiledPack, BudgetReport>();
+
 /**
  * A compiled, ready-to-transmit TokenPak.
  *
@@ -35,8 +50,17 @@ export interface WireObject {
 export class CompiledPack {
   private readonly _wire: WireObject;
 
-  constructor(wire: WireObject) {
+  constructor(wire: WireObject, report?: BudgetReport) {
     this._wire = wire;
+    if (report !== undefined) reports.set(this, report);
+  }
+
+  /**
+   * Content budget receipt from `TokenPak.compile()`. It is not part of the
+   * wire, so a pack read with `fromWire()` has none.
+   */
+  get report(): BudgetReport | undefined {
+    return reports.get(this);
   }
 
   /**
@@ -102,6 +126,11 @@ export class CompiledPack {
     }
 
     return parts.join('\n').trimEnd();
+  }
+
+  /** Estimate of toPrompt(), including task, source, headings and separators. */
+  get promptTokens(): number {
+    return estimateTokens(this.toPrompt());
   }
 
   /** Total token count across all blocks */

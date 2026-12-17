@@ -5280,6 +5280,26 @@ def benchmark(self, recipe_file: str | Path, *, samples: list[str] | None = None
 - **Returns:** `dict[str, Any]`
 - **Description:** Benchmark a recipe's compression ratio and speed.
 
+#### `apply_builtin`
+
+```python
+def apply_builtin(self, name: str, *, input_text: str, filename_hint: str = '', require_match: bool = True) -> dict[str, Any]
+```
+
+- **Returns:** `dict[str, Any]`
+- **Raises:** `RecipeValidationError`
+- **Description:** Apply one packaged recipe by name, such as `cp-log-output-compression`, and return `output` with a receipt (`pattern_match`, `ops_applied`, `ops_changed`, `ops_skipped`, `input_tokens`, `output_tokens`, `tokenizer`). Unmatched input is returned unchanged unless `require_match=False`. Also importable as `from tokenpak import RecipeSDK`.
+
+#### `apply`
+
+```python
+def apply(self, recipe: str | Path | CompressionRecipe, *, input_text: str, filename_hint: str = '') -> dict[str, Any]
+```
+
+- **Returns:** `dict[str, Any]`
+- **Raises:** `RecipeValidationError`
+- **Description:** Apply a YAML recipe file or a catalog record with the same receipt as `apply_builtin`.
+
 ### `tokenpak.agent.routing.fallback.FallbackExhaustedError`
 
 **Bases:** Exception
@@ -10052,11 +10072,11 @@ def to_messages_with_system(self, system: Optional[str] = None) -> List[Dict[str
 #### `to_anthropic`
 
 ```python
-def to_anthropic(self) -> Tuple[str, List[Dict[str, Any]]]
+def to_anthropic(self, user: Optional[str] = None) -> Tuple[str, List[Dict[str, Any]]]
 ```
 
 - **Returns:** `Tuple[str, List[Dict[str, Any]]]`
-- **Description:** Return ``(system_prompt, messages)`` in Anthropic SDK format.
+- **Description:** Return ``(system_prompt, messages)`` in Anthropic SDK format. Without `user` the message list is empty; pass the current, nonempty user turn for a sendable request.
 
 #### `to_json`
 
@@ -10107,11 +10127,12 @@ def clear(self) -> 'ContextPack'
 #### `compile`
 
 ```python
-def compile(self) -> CompiledResult
+def compile(self, *, strict: bool = False) -> CompiledResult
 ```
 
 - **Returns:** `CompiledResult`
-- **Description:** Compile all blocks into a budgeted output with a full report.
+- **Raises:** `ValueError` (only with `strict=True`)
+- **Description:** Compile all blocks into a budgeted output with a full report. `strict=True` opts in to a whole rendered prompt limit: the text, separators included, fits `budget`; critical blocks are never cut or dropped by the total limit, and `ValueError` is raised when they cannot fit. The default keeps the per-block accounting. `pack_prompt(..., strict=True)` uses the same path.
 
 ### `tokenpak.processors.code.CodeProcessor`
 

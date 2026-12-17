@@ -7,6 +7,7 @@
 
 import { Block, BlockOptions, BlockType, RawBlock } from './block';
 import { CompiledPack, WireObject } from './compiled';
+import { budgetReport, fitPrompt, readCompileOptions } from './prompt-limit';
 import { Policy, PolicyOptions } from './policy';
 import { generateId, nowISO } from './utils';
 
@@ -141,8 +142,16 @@ export class TokenPak {
   /**
    * Compile this pack to a serializable CompiledPack.
    * Applies simple budget enforcement if a budget is set.
+   *
+   * The result carries a content budget receipt in `report`. Opt in with
+   * `strict: true` to throw a RangeError when protected blocks exceed the
+   * budget, and with `maxPromptTokens` (a safe integer >= 1) to drop
+   * non-critical blocks until the whole rendered prompt fits. Other values
+   * are ignored, as compile() ignored any argument before. Without options
+   * the output is unchanged.
    */
-  compile(): CompiledPack {
+  compile(options: {strict?: boolean; maxPromptTokens?: number} = {}): CompiledPack {
+    const {strict, maxPromptTokens} = readCompileOptions(options);
     let blocks = [...this._blocks];
 
     // Apply budget: drop lowest priority blocks if over budget
@@ -172,7 +181,17 @@ export class TokenPak {
       wire.policies = this.policy.toJSON();
     }
 
-    return new CompiledPack(wire);
+    let report = budgetReport(this._blocks, blocks, maxTokens);
+    if (strict && report.violations.length) {
+      throw new RangeError('Protected blocks exceed the budget: ' + report.violations.join(', '));
+    }
+    if (maxPromptTokens !== undefined) {
+      blocks = fitPrompt(wire, blocks, maxPromptTokens);
+      wire.blocks = blocks.map(b => b.toJSON());
+      report = budgetReport(this._blocks, blocks, maxTokens);
+    }
+
+    return new CompiledPack(wire, report);
   }
 
   /**
