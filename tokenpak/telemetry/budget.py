@@ -165,18 +165,30 @@ def _window_rows(
         # Match the writer's newest-row migration without modifying old stores.
         query += " AND rowid IN (SELECT MAX(rowid) FROM tp_spend GROUP BY request_id)"
     for timestamp, model, cost, agent in conn.execute(query, (start.isoformat(), end.isoformat())):
-        yield {"timestamp": timestamp, "model": model, "cost_usd": float(cost), "agent": agent}
+        yield {
+            "timestamp": timestamp,
+            "model": _label(model),
+            "cost_usd": float(cost),
+            "agent": _label(agent),
+        }
+
+
+def _label(value: object) -> str:
+    """Return a legacy BLOB or numeric label as text. A missing label is empty."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return "" if value is None else str(value)
 
 
 def read_spend_window(start: date, end: date) -> Iterator[_WindowSpend]:
     """Read a forecast without initializing a tracker, creating a home or migrating rows."""
     from tokenpak.core.paths import get_db_path
+    from tokenpak.telemetry._sqlite_uri import readonly_uri
 
     path = get_db_path("budget.db")
     if not path.exists():
         return
-    uri = path.absolute().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
+    with closing(sqlite3.connect(readonly_uri(path), uri=True, timeout=1)) as conn:
         indexes = conn.execute("PRAGMA index_list(tp_spend)")
         legacy = not any(row[1] == "idx_spend_request_id" and row[2] for row in indexes)
         yield from _window_rows(conn, start, end, legacy=legacy)

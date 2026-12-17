@@ -16,6 +16,15 @@ from tokenpak import _paths
 
 REQUESTS_PATH = _paths.resolve_existing("requests.jsonl") or _paths.write_home() / "requests.jsonl"
 
+# Journal entries name the same fields in more than one way. The first key
+# with a recorded (non-null) value wins, as in the request receipt.
+_ID_KEYS = ("id", "request_id")
+_INPUT_KEYS = ("input_tokens", "tokens_in")
+_OUTPUT_KEYS = ("output_tokens", "tokens_out")
+_CACHE_READ_KEYS = ("cache_read", "cache_read_tokens")
+# The widest count a TokenPak store records (a signed 64-bit SQLite integer).
+_MAX_COUNT = 2**63 - 1
+
 
 @dataclass
 class RequestView:
@@ -40,18 +49,32 @@ def _parse_iso(ts: str) -> Optional[datetime]:
 
 
 def _safe_int(value: Any) -> int:
+    """Read a count. Booleans, negatives and counts beyond 64 bits read as 0."""
+    if isinstance(value, bool):
+        return 0
     try:
-        return int(value)
+        count = int(value)
     except Exception:
         return 0
+    return count if 0 <= count <= _MAX_COUNT else 0
 
 
 def _safe_float(value: Any) -> float:
+    if isinstance(value, bool):
+        return 0.0
     try:
         amount = float(value)
         return amount if math.isfinite(amount) else 0.0
     except Exception:
         return 0.0
+
+
+def _recorded(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        value = row.get(key)
+        if value is not None:
+            return value
+    return None
 
 
 def _request_rows(path: Path) -> Iterator[dict[str, Any]]:
@@ -78,23 +101,35 @@ def load_requests(path: Optional[Path] = None, limit: Optional[int] = None) -> l
 
 
 def get_request_by_id(request_id: str, path: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    """Find the first entry whose displayed ID equals ``request_id``."""
+    wanted = str(request_id)
+    if not wanted:
+        return None
     for row in _request_rows(path or REQUESTS_PATH):
-        if row.get("id") == request_id:
+        if _label(_recorded(row, _ID_KEYS)) == wanted:
             return row
     return None
 
 
 def _label(value: object) -> str:
-    return str(value) if isinstance(value, (str, int)) else ""
+    """Show text or a whole number. Other types, and digits past Python's limit, are blank."""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, int) or isinstance(value, bool):
+        return ""
+    try:
+        return str(value)
+    except ValueError:
+        return ""
 
 
 def to_view(row: dict[str, Any]) -> RequestView:
     return RequestView(
-        request_id=_label(row.get("id", "")),
+        request_id=_label(_recorded(row, _ID_KEYS)),
         model=_label(row.get("model", "")),
-        input_tokens=_safe_int(row.get("input_tokens")),
-        output_tokens=_safe_int(row.get("output_tokens")),
-        cache_read=_safe_int(row.get("cache_read")),
+        input_tokens=_safe_int(_recorded(row, _INPUT_KEYS)),
+        output_tokens=_safe_int(_recorded(row, _OUTPUT_KEYS)),
+        cache_read=_safe_int(_recorded(row, _CACHE_READ_KEYS)),
         saved_cost=_safe_float(row.get("saved_cost")),
         status=_label(row.get("status", "")),
         timestamp=_label(row.get("timestamp", "")),

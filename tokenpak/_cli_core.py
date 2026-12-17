@@ -290,15 +290,16 @@ def _monitor_db_cost(period: str = "daily") -> Optional[float]:
 
 
 def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
-    """Return savings summary from monitor.db."""
+    """Return savings from monitor.db for the same local dates as the telemetry reports."""
     import sqlite3
-    from datetime import date, timedelta
+
+    from .telemetry.query_dsl import _date_window
 
     db = _get_monitor_db_path()
     if db is None:
         return None
 
-    since = (date.today() - timedelta(days=days)).isoformat()
+    window = _date_window(days)
     try:
         conn = sqlite3.connect(str(db), timeout=2)
         conn.row_factory = sqlite3.Row
@@ -312,8 +313,8 @@ def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
                 COALESCE(SUM(cache_creation_tokens), 0) AS cache_created,
                 COALESCE(SUM(compressed_tokens), 0)    AS compressed,
                 COALESCE(SUM(protected_tokens), 0)     AS protected
-            FROM requests WHERE timestamp >= ? AND status_code < 400""",
-            (since,),
+            FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400""",
+            window,
         )
         row = cast(JsonObject, dict(cur.fetchone()))
         conn.close()
@@ -5019,6 +5020,8 @@ def cmd_status(args: CommandArgs) -> None:
 def cmd_usage(args: CommandArgs) -> int | None:
     """Show model token usage summary."""
     import sqlite3
+    from datetime import date
+    from math import isfinite
 
     from .cli.exit_codes import EXIT_USAGE
     from .telemetry.query_dsl import TelemetryUnavailable, get_model_usage
@@ -5027,13 +5030,23 @@ def cmd_usage(args: CommandArgs) -> int | None:
     fmt = OutputFormatter("Usage", mode=mode, minimal=getattr(args, "minimal", False))
     days = getattr(args, "days", 30)
     as_json = getattr(args, "as_json", False)
-    if days < 1:
-        return _report_error("usage", "Use a positive number of days.", as_json, EXIT_USAGE)
+    # The window may reach back to the first calendar date and no further.
+    longest = date.today().toordinal()
+    if not 1 <= days <= longest:
+        message = f"Use a number of days from 1 to {longest}."
+        return _report_error("usage", message, as_json, EXIT_USAGE)
+    too_large = "Recorded usage totals are too large to report."
     try:
         db = _paths.monitor_db(mode="read")
         if db is None and any(item["exists"] for item in _paths.monitor_db_candidates()):
             return _report_error("usage", "Cannot read the local usage history.", as_json)
         rows = get_model_usage(db, days=days, strict=True) if db is not None else []
+        total_in = sum(r.total_input_tokens for r in rows)
+        total_out = sum(r.total_output_tokens for r in rows)
+        # A non-finite row value also makes its total non-finite.
+        figures = [total_in, total_out, total_in + total_out, *(r.avg_latency_ms for r in rows)]
+        if not all(not isinstance(value, float) or isfinite(value) for value in figures):
+            return _report_error("usage", too_large, as_json)
         if as_json:
             payload = {
                 "section": "usage",
@@ -5041,12 +5054,17 @@ def cmd_usage(args: CommandArgs) -> int | None:
                 "available": db is not None,
                 "days": days,
                 "request_count": sum(r.request_count for r in rows),
-                "total_input_tokens": sum(r.total_input_tokens for r in rows),
-                "total_output_tokens": sum(r.total_output_tokens for r in rows),
+                "total_input_tokens": total_in,
+                "total_output_tokens": total_out,
                 "rows": [r.__dict__ for r in rows],
             }
             print(json.dumps(payload, allow_nan=False))
             return None
+    except sqlite3.OperationalError as exc:
+        # SQLite refuses an integer SUM beyond 64 bits instead of wrapping it.
+        overflow = "integer overflow" in str(exc)
+        message = too_large if overflow else "Cannot read the local usage history."
+        return _report_error("usage", message, as_json)
     except (sqlite3.Error, ValueError, TypeError, OverflowError, OSError, TelemetryUnavailable):
         return _report_error("usage", "Cannot read the local usage history.", as_json)
 
@@ -8274,7 +8292,7 @@ def cmd_forecast(args: CommandArgs) -> int | None:
     from math import isfinite
 
     from .cli.exit_codes import EXIT_USAGE
-    from .cli.forecast import format_burn_rate_display, get_burn_rate
+    from .cli.forecast import _UnreportableSpend, format_burn_rate_display, get_burn_rate
 
     as_json = getattr(args, "as_json", False)
     window_days = {"7d": 7, "30d": 30, "90d": 90}.get(getattr(args, "period", "7d"), 7)
@@ -8308,11 +8326,18 @@ def cmd_forecast(args: CommandArgs) -> int | None:
                     "week_over_week_trend",
                 ):
                     payload[key] = None
-            print(json.dumps(payload, default=str, allow_nan=False))
-            return None
+            output = json.dumps(payload, default=str, allow_nan=False)
+        else:
+            # Render inside the guard so an unexpected legacy value is reported.
+            output = format_burn_rate_display(analysis, threshold=threshold)
+    except _UnreportableSpend as exc:
+        return _report_error("forecast", str(exc), as_json)
     except (sqlite3.Error, OSError, ValueError, OverflowError, TypeError):
         return _report_error("forecast", "Cannot read the local spend history.", as_json)
-    _report_text(format_burn_rate_display(analysis, threshold=threshold))
+    if as_json:
+        print(output)
+    else:
+        _report_text(output)
     return None
 
 

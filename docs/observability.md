@@ -20,6 +20,18 @@ tokenpak requests show REQUEST_ID --json
 | `forecast` | `budget.db` | Recorded USD spend, model and activity breakdowns, and a 30-day projection based on the daily average over 7, 30 or 90 local calendar days. |
 | `requests` | `requests.jsonl` | One snapshot of the latest journal entries, oldest first, or one entry by ID. JSON omits request and response bodies and session IDs. Use `requests tail` without `--json` to follow new entries. |
 
+`usage --days N` counts N local calendar dates, including today, and ignores
+later dates. `savings --days N`, `leaderboard --days N` and the telemetry
+API's `days` parameter count the same dates, so `--days 1` means today.
+`usage` accepts at most the number of days back to 1 January of year 1.
+
+A journal entry's ID is its `id`, or `request_id` when `id` is absent or
+null. Token counts are read the same way from `input_tokens` or `tokens_in`,
+`output_tokens` or `tokens_out`, and `cache_read` or `cache_read_tokens`. An
+ID is text or a whole number, and a lookup matches it as text, so
+`requests show 42` finds `"id": 42`. A count that is negative, true or false,
+or larger than a signed 64-bit integer reads as 0.
+
 These stores can have different coverage. A proxy receipt can exist without a
 corresponding budget entry or JSONL record. Check `available` before using a
 report. For usage and requests it indicates the source exists and is readable.
@@ -32,8 +44,10 @@ of equal length. It is a percentage and is null without a nonzero baseline.
 threshold. It is null without a threshold or projection. Alerts leave the
 exit status at zero so scripts can choose their own policy.
 
-A read error exits with code 1. Invalid options exit with code 2. A missing
-request ID in a lookup exits with code 5. An empty snapshot succeeds.
+A read error exits with code 1. Spend or token totals too large to show as
+numbers also exit with code 1, and the message says so. Invalid options exit
+with code 2. A missing request ID in a lookup exits with code 5. An empty
+snapshot succeeds.
 
 ## OpenTelemetry Exporter
 

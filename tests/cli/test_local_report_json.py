@@ -18,7 +18,11 @@ from tokenpak.cli.forecast import get_burn_rate
 from tokenpak.telemetry.budget import BudgetTracker
 
 
-def run_cli(home: Path, *args: str, code: int = 0) -> str:
+def run_cli(home: Path, *args: str, code: int = 0, **extra: str) -> str:
+    return run(home, *args, code=code, **extra).stdout
+
+
+def run(home: Path, *args: str, code: int = 0, **extra: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     for key in ("TOKENPAK_BUDGET_DB", "TOKENPAK_DB", "TOKENPAK_MONITOR_DB", "TOKENPAK_CONFIG"):
         env.pop(key, None)
@@ -30,6 +34,7 @@ def run_cli(home: Path, *args: str, code: int = 0) -> str:
         TOKENPAK_NONINTERACTIVE="1",
         PYTHONIOENCODING="cp1252",
         NO_COLOR="1",
+        **extra,
     )
     result = subprocess.run(
         [sys.executable, "-m", "tokenpak", *args],
@@ -42,11 +47,11 @@ def run_cli(home: Path, *args: str, code: int = 0) -> str:
     )
     assert result.returncode == code, (result.stdout, result.stderr)
     assert "Traceback" not in result.stderr
-    return result.stdout
+    return result
 
 
-def report(home: Path, *args: str, code: int = 0) -> dict:
-    output = run_cli(home, *args, "--json", code=code)
+def report(home: Path, *args: str, code: int = 0, **extra: str) -> dict:
+    output = run_cli(home, *args, "--json", code=code, **extra)
     result = json.loads(output, parse_constant=lambda value: pytest.fail(value))
     assert result["section"] == args[0]
     return result
@@ -247,3 +252,176 @@ def test_read_failures_are_distinct_from_empty_history(tmp_path, command, filena
     else:
         path.write_bytes(b"not a database")
     assert report(tmp_path, command, code=1)["error"]
+
+
+ALIAS_JOURNAL = [
+    # The shape tokenpak/tests/test_request_ledger.py round-trips.
+    {
+        "request_id": "req-full",
+        "model": "claude-opus",
+        "tokens_in": 1500,
+        "tokens_out": 800,
+        "cache_read_tokens": 300,
+        "cost": 0.045,
+        "status": "success",
+        "metadata": {"region": "us-west"},
+        "timestamp": "2026-03-27T10:00:00+00:00",
+    },
+    {"id": 42, "input_tokens": 5, "output_tokens": 2},
+    {"id": None, "request_id": "fallback", "input_tokens": None, "tokens_in": 9},
+    {"id": "both", "request_id": "shadowed", "input_tokens": 7, "tokens_in": 99},
+    {"id": True, "input_tokens": True, "tokens_out": False, "saved_cost": True},
+    {"id": 1.5, "input_tokens": -5, "output_tokens": 2.9, "cache_read": 10**400},
+    {"id": "\ud800", "input_tokens": "12"},
+]
+
+
+def test_request_ids_and_token_aliases_match_lookup_and_export(tmp_path):
+    lines = (json.dumps(entry) for entry in ALIAS_JOURNAL)
+    (tmp_path / "requests.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rows = report(tmp_path, "requests", "--limit", "10")["rows"]
+    assert [
+        (r["request_id"], r["input_tokens"], r["output_tokens"], r["cache_read"]) for r in rows
+    ] == [
+        ("req-full", 1500, 800, 300),
+        ("42", 5, 2, 0),
+        ("fallback", 9, 0, 0),
+        ("both", 7, 0, 0),
+        ("", 0, 0, 0),
+        ("", 0, 2, 0),
+        ("\ud800", 12, 0, 0),
+    ]
+    assert rows[4]["saved_cost"] == 0.0
+    for request_id, index in (("req-full", 0), ("42", 1), ("fallback", 2), ("both", 3)):
+        assert report(tmp_path, "requests", "show", request_id)["rows"] == [rows[index]]
+        assert report(tmp_path, "requests", request_id)["rows"] == [rows[index]]
+    for missing in ("shadowed", "True", "1.5", "1"):
+        assert report(tmp_path, "requests", "show", missing, code=5)["error"]
+
+    shown = run_cli(tmp_path, "requests", "show", "req-full")
+    assert "Input:   1,500" in shown and "Output:  800" in shown and "Cache:   300" in shown
+    listing = run_cli(tmp_path, "requests", "--once", "--limit", "10")
+    assert "req-full" in listing and "42 " in listing
+
+    receipt = json.loads(run_cli(tmp_path, "debug", "receipt", "42"))
+    assert receipt["receipt_id"] == "rcpt_42"
+    assert json.loads(run_cli(tmp_path, "debug", "receipt", "req-full"))["receipt_id"] == (
+        "rcpt_req-full"
+    )
+
+
+def seed_spend(path: Path, *rows: tuple[str, str, object, object, object]) -> None:
+    tracker = BudgetTracker(db_path=str(path))
+    conn = tracker._conn()
+    with conn:
+        conn.executemany(
+            "INSERT INTO tp_spend (request_id, timestamp, model, cost_usd, agent) "
+            "VALUES (?,?,?,?,?)",
+            rows,
+        )
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "costs,message",
+    [
+        ((1.5e308, 1.5e308), "too large"),
+        ((float("inf"),), "not a finite number"),
+    ],
+)
+def test_unreportable_spend_is_named_in_both_modes(tmp_path, costs, message):
+    rows = [(str(i), day(0), "m", cost, "a") for i, cost in enumerate(costs)]
+    seed_spend(tmp_path / "budget.db", *rows)
+    assert message in report(tmp_path, "forecast", code=1)["error"]
+    assert message in report(tmp_path, "forecast", "--period", "90d", code=1)["error"]
+    text = run(tmp_path, "forecast", code=1)
+    assert message in text.stderr and "Burn Rate" not in text.stdout
+
+
+def test_sub_cent_overage_is_not_shown_as_zero(tmp_path):
+    seed_spend(tmp_path / "budget.db", ("one", day(0), "m", 0.07, "a"))
+    assert report(tmp_path, "forecast", "--alert", "0.299")["monthly_projection"] == 0.3
+    assert "Over budget: +<$0.01" in run_cli(tmp_path, "forecast", "--alert", "0.299")
+    assert "Over budget: +$0.01" in run_cli(tmp_path, "forecast", "--alert", "0.29")
+    assert "Over budget" not in run_cli(tmp_path, "forecast", "--alert", "0.3")
+
+
+def test_legacy_blob_and_numeric_labels_render(tmp_path):
+    path = tmp_path / "budget.db"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE tp_spend (request_id, timestamp, model, cost_usd, agent)")
+        conn.executemany(
+            "INSERT INTO tp_spend VALUES (?,?,?,?,?)",
+            [
+                ("a", day(0), sqlite3.Binary("模型".encode()), 2, sqlite3.Binary(b"\xff")),
+                ("b", day(0), 5, 1, 7.5),
+                ("c", day(0), None, 1, None),
+            ],
+        )
+    data = report(tmp_path, "forecast")
+    assert data["by_model"] == {"模型": 2, "5": 1, "unknown": 1}
+    assert data["by_activity"] == {"\ufffd": 2, "7.5": 1, "other": 1}
+    text = run_cli(tmp_path, "forecast")
+    assert "Recorded spend:" in text and "(3 records)" in text
+
+
+def test_usage_days_beyond_the_calendar_is_a_usage_error(tmp_path):
+    longest = date.today().toordinal()
+    for days in ("800000", str(longest + 1), str(10**400)):
+        assert str(longest) in report(tmp_path, "usage", "--days", days, code=2)["error"]
+        assert str(longest) in run(tmp_path, "usage", "--days", days, code=2).stderr
+    with closing(sqlite3.connect(tmp_path / "monitor.db")) as conn, conn:
+        conn.execute(
+            "CREATE TABLE requests (timestamp, model, status_code, input_tokens, output_tokens)"
+        )
+        conn.execute(
+            "INSERT INTO requests VALUES (?,?,?,?,?)", ("0001-01-01T00:00", "m", 200, 1, 1)
+        )
+        conn.execute("INSERT INTO requests VALUES (?,?,?,?,?)", (day(0), "m", 200, 2, 2))
+    assert report(tmp_path, "usage", "--days", str(longest))["request_count"] == 2
+    assert report(tmp_path, "usage", "--days", "1")["request_count"] == 1
+
+
+@pytest.mark.parametrize("tokens", [(2**63 - 1, 1), (1e308, 1e308), (float("inf"), 1)])
+def test_usage_totals_beyond_a_number_are_named(tmp_path, tokens):
+    with closing(sqlite3.connect(tmp_path / "monitor.db")) as conn, conn:
+        conn.execute(
+            "CREATE TABLE requests (timestamp, model, status_code, input_tokens, output_tokens)"
+        )
+        conn.executemany(
+            "INSERT INTO requests VALUES (?,?,?,?,?)",
+            [(day(0), "m", 200, count, 0) for count in tokens],
+        )
+    assert "too large" in report(tmp_path, "usage", code=1)["error"]
+    assert "too large" in run(tmp_path, "usage", code=1).stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path forms")
+@pytest.mark.parametrize("form", ["extended", "unc", "extended-unc"])
+def test_windows_path_forms_read_like_native_paths(tmp_path, form):
+    folder = tmp_path / "data #1 100% é"
+    folder.mkdir()
+    seed_spend(folder / "budget.db", ("one", day(0), "m", 2.5, "a"))
+    with closing(sqlite3.connect(folder / "monitor.db")) as conn, conn:
+        conn.execute(
+            "CREATE TABLE requests (timestamp, model, status_code, input_tokens, output_tokens)"
+        )
+        conn.execute("INSERT INTO requests VALUES (?,?,?,?,?)", (day(0), "m", 200, 3, 4))
+
+    def native(path: Path) -> str:
+        text = str(path)
+        share = f"localhost\\{text[0]}${text[2:]}"
+        spelled = {
+            "extended": "\\\\?\\" + text,
+            "unc": "\\\\" + share,
+            "extended-unc": "\\\\?\\UNC\\" + share,
+        }[form]
+        if not os.path.exists(spelled):
+            pytest.skip("the administrative share is not reachable")
+        return spelled
+
+    home = tmp_path / "home"
+    spend = report(home, "forecast", TOKENPAK_BUDGET_DB=native(folder / "budget.db"))
+    assert spend["total_cost"] == 2.5 and spend["data_points"] == 1
+    usage = report(home, "usage", TOKENPAK_DB=native(folder / "monitor.db"))
+    assert usage["request_count"] == 1 and usage["total_output_tokens"] == 4
