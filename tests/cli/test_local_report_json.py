@@ -127,6 +127,19 @@ def test_legacy_forecast_deduplicates_without_migrating(tmp_path):
     assert path.read_bytes() == before
 
 
+def test_fractional_projection_equal_to_alert_is_not_over_budget(tmp_path):
+    tracker = BudgetTracker(db_path=str(tmp_path / "budget.db"))
+    tracker.record_spend(0.91, request_id="fraction")
+    args = ("forecast", "--period", "7d", "--alert", "3.90")
+    data = report(tmp_path, *args)
+    assert data["monthly_projection"] == 3.90
+    assert data["alert_exceeded"] is False
+    assert "Over budget" not in run_cli(tmp_path, *args)
+    assert (
+        report(tmp_path, "forecast", "--period", "7d", "--alert", "3.89")["alert_exceeded"] is True
+    )
+
+
 def test_measured_zero_is_distinct_from_no_history(tmp_path):
     path = tmp_path / "budget.db"
     tracker = BudgetTracker(db_path=str(path))
