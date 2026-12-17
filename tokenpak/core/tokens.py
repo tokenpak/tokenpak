@@ -11,7 +11,7 @@ __all__ = (
 )
 
 from functools import lru_cache
-from typing import Optional, Protocol, Sequence, Tuple
+from typing import Optional, Protocol, Sequence, Tuple, cast
 
 
 class _Encoder(Protocol):
@@ -49,7 +49,7 @@ def _get_encoder() -> Optional[_Encoder]:
             import tiktoken
 
             _ENC = tiktoken.get_encoding("cl100k_base")
-        except ImportError:
+        except (ImportError, OSError):
             _FALLBACK_MODE = True
     return _ENC
 
@@ -69,23 +69,30 @@ def count_tokens(text: str) -> int:
     Cache key is the text itself. Python interns short strings,
     and for longer texts the hash collision rate is negligible.
     """
-    if not text:
-        return 0
-    enc = _get_encoder()
-    if enc is not None:
-        return len(enc.encode(text))
-    # Fallback: ~4 chars per token
-    return max(1, len(text) // 4)
+    return count_tokens_uncached(text)
+
+
+def _count_chars(length: int) -> int:
+    """Estimate nonempty text at roughly four characters per token."""
+    return max(1, length // 4) if length else 0
 
 
 def count_tokens_uncached(text: str) -> int:
-    """Count tokens without caching (for benchmarking)."""
+    """Count ordinary user text without retaining a copy in the LRU."""
     if not text:
         return 0
     enc = _get_encoder()
-    if enc is not None:
-        return len(enc.encode(text))
-    return max(1, len(text) // 4)
+    if enc is None:
+        return _count_chars(len(text))
+    return len(_encode_text(enc, text))
+
+
+def _encode_text(enc: _Encoder, text: str) -> Sequence[int]:
+    # Source files and documentation can contain literal tokenizer markers.
+    ordinary = getattr(enc, "encode_ordinary", None)
+    if ordinary is not None:
+        return cast(Sequence[int], ordinary(text))
+    return enc.encode(text)
 
 
 def truncate_to_tokens(text: str, max_tokens: int) -> Tuple[str, int]:
