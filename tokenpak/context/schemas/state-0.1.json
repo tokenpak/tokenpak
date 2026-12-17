@@ -1,8 +1,8 @@
 {
   "id": "state-0.1",
   "version": "0.1",
-  "ctp": "0.1",
-  "title": "CTP state schema 0.1: structured handoff state emitted by a sender agent",
+  "codec": "0.1",
+  "title": "Handoff state schema 0.1: structured handoff state emitted by a sender agent",
   "unknown_category": "unknown",
   "limits": {"strings_max_count": 2, "string_max_bytes": 240},
   "ref_kinds": {

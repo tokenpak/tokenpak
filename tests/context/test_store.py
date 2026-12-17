@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for tokenpak.ica.ctx (SQLite WAL lazy ContextStore + cache-stable prompt builder)."""
+"""Unit tests for tokenpak.context.store (SQLite WAL lazy ContextStore + cache-stable prompt builder)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from tokenpak.ica.ctp import CTPError
-from tokenpak.ica.ctx import ContextStore, build_cache_stable_prompt
+from tokenpak.context.codec import HandoffCodecError
+from tokenpak.context.store import ContextStore, build_cache_stable_prompt
 
 
 def test_context_store_put_manifest_resolve_and_acl(tmp_path: Path) -> None:
@@ -40,26 +40,26 @@ def test_context_store_put_manifest_resolve_and_acl(tmp_path: Path) -> None:
 
     # Unauthorized recipient gets uniform not_resolvable
     assert store.manifest([entry.sha256], recipient="intruder", now=now + 5) == []
-    with pytest.raises(CTPError) as exc_acl:
+    with pytest.raises(HandoffCodecError) as exc_acl:
         store.resolve_chunk(entry.sha256, recipient="intruder", now=now + 5)
     assert exc_acl.value.code == "not_resolvable"
 
     # Byte cap enforcement
-    with pytest.raises(CTPError) as exc_cap:
+    with pytest.raises(HandoffCodecError) as exc_cap:
         store.resolve_chunk(entry.sha256, recipient="reviewer_agent", max_bytes=10, now=now + 5)
     assert exc_cap.value.code == "exceeds_max_bytes"
 
     # Expired object returns not_resolvable
-    with pytest.raises(CTPError) as exc_exp:
+    with pytest.raises(HandoffCodecError) as exc_exp:
         store.resolve_chunk(entry.sha256, recipient="reviewer_agent", now=now + 700)
     assert exc_exp.value.code == "not_resolvable"
 
     # Writer-only revocation tombstone
-    with pytest.raises(CTPError) as exc_rev_other:
+    with pytest.raises(HandoffCodecError) as exc_rev_other:
         store.revoke(entry.sha256, writer="reviewer_agent", now=now + 10)
     assert exc_rev_other.value.code == "revoke_not_writer"
     store.revoke(entry.sha256, writer="builder_agent", now=now + 10)
-    with pytest.raises(CTPError) as exc_rev:
+    with pytest.raises(HandoffCodecError) as exc_rev:
         store.resolve_chunk(entry.sha256, recipient="reviewer_agent", now=now + 11)
     assert exc_rev.value.code == "not_resolvable"
     assert store.verify_audit_chain() is True
@@ -73,7 +73,7 @@ def test_context_store_detects_corrupted_bytes(tmp_path: Path) -> None:
         conn.execute(
             "UPDATE ctx_objects SET body=? WHERE sha256=?", (b"tampered-bytes", entry.sha256)
         )
-    with pytest.raises(CTPError) as exc:
+    with pytest.raises(HandoffCodecError) as exc:
         store.resolve_chunk(entry.sha256, recipient="r1", now=105.0)
     assert exc.value.code == "hash_mismatch"
 

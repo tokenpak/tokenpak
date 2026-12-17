@@ -309,7 +309,7 @@ cost estimation and budget enforcement out-of-band in all profiles.
 | `vault_retrieve` | Fetch full vault block content and metadata by exact `block_id` or by path substring. |
 | `check_reroute` | Evaluate continue-vs-cold-start session economics (cache warmth, TTL cliff, topic drift) via `/v1/messages/reroute` and optionally emit a TIP Handoff Pak. |
 | `cache_audit` | Run read-only prompt-cache forensics over recent proxy traffic (`/v1/cache-audit`): hit rate, net savings, and top invalidation causes. |
-| `resolve_ctx` | Tier-1 selective pull for a content-addressed `ctx://<sha256>` artifact from the local ICA `ContextStore` with recipient ACL and SHA-256 verification. |
+| `resolve_ctx` | Tier-1 selective pull for a content-addressed `ctx://<sha256>` artifact from the local TokenPak `ContextStore` with recipient ACL and SHA-256 verification. |
 
 `vault_search` and `vault_retrieve` are relevance-ranked BM25 search/retrieval
 over indexed vault blocks. They are not structured Pak or MultiPak recall.
