@@ -6,6 +6,36 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.36.0] — 2026-12-17
+
+### Added
+
+- Unified `tokenpak gemini` companion launcher supporting Google Antigravity CLI (`agy`) and Google Gemini CLI (`gemini`), including MCP registration, cross-platform lifecycle hooks, `GEMINI.md`, bundled skills, `doctor`, `uninstall`, and `tokenpak integrate antigravity|gemini`. ([#736](https://github.com/tokenpak/tokenpak/pull/736))
+
+### Fixed
+
+- File Paks created on Windows use portable paths and restore the original line endings and file bytes. ([#752](https://github.com/tokenpak/tokenpak/pull/752))
+- Saving two decisions for the same question at the same instant preserves both records. ([#760](https://github.com/tokenpak/tokenpak/pull/760))
+- Source installs and Windows builds use the bundled pricing catalog even when Git stores a symbolic link as text. ([#747](https://github.com/tokenpak/tokenpak/pull/747))
+- Embedding routing and dashboard settings work on systems without SIGHUP, including Windows. ([#753](https://github.com/tokenpak/tokenpak/pull/753))
+- Swap monitoring works on Windows, respects configured host labels and reports failed notification delivery accurately. ([#758](https://github.com/tokenpak/tokenpak/pull/758))
+- Python prompt builders include separators and truncation markers in the returned text budget, keep Unicode intact and report a single outcome per input block. ([#765](https://github.com/tokenpak/tokenpak/pull/765))
+- The server extra installs the Memory Guard probe on Windows and macOS. Minimal installs explain how to enable missing measurements. ([#778](https://github.com/tokenpak/tokenpak/pull/778))
+- Provider router detection for Gemini CLI streaming (`:streamGenerateContent`), token-counting (`:countTokens`), embedding (`:embedContent`), and `x-goog-api-key` requests. ([#736](https://github.com/tokenpak/tokenpak/pull/736))
+- `tokenpak claude` reads `--budget` only before `--`, forwards every other argument to Claude Code unchanged, and refuses a budget that is not a finite number of 0 or more. ([#736](https://github.com/tokenpak/tokenpak/pull/736))
+- `tokenpak -h <command>` and `tokenpak --help <command>` print help for that command instead of running it. ([#736](https://github.com/tokenpak/tokenpak/pull/736))
+- Vault indexing now handles short Windows file locks, reads multilingual blocks consistently and preserves the existing index when transcript import cannot read it. ([#779](https://github.com/tokenpak/tokenpak/pull/779))
+- The proxy retires idle session clients at their configured deadline even when consecutive requests share one clock tick. Active streams remain open. ([#764](https://github.com/tokenpak/tokenpak/pull/764))
+
+### Changed
+
+- A blank TOKENPAK_OLLAMA_URL disables Ollama embedding discovery. Leave it unset to discover a server on the default local port. ([#753](https://github.com/tokenpak/tokenpak/pull/753))
+
+### Compatibility
+
+- New decision IDs use the dec_ prefix and 32 hexadecimal characters. Existing shorter IDs remain valid. ([#760](https://github.com/tokenpak/tokenpak/pull/760))
+- Blocks with equal priority now keep insertion order. Compile report totals count the joined prompt, so they can differ from the sum of isolated block counts. ([#765](https://github.com/tokenpak/tokenpak/pull/765))
+
 ## [1.35.0] — 2026-12-16
 
 ### Added
