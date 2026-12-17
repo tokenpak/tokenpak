@@ -271,6 +271,10 @@ def get(
 
     # Check config file
     file_val = _deep_get(cfg, key)
+    if key == "port" and file_val is None:
+        # setup stores the proxy settings together. Existing top-level
+        # port overrides continue to win when both formats are present.
+        file_val = _deep_get(cfg, "proxy.port")
     if file_val is not None:
         if cast is bool and isinstance(file_val, str):
             return _bool_env(file_val)

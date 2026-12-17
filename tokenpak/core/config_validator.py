@@ -104,9 +104,8 @@ class ConfigValidator:
           - one of the canonical env vars set
             (``ANTHROPIC_API_KEY``, ``OPENAI_API_KEY``, ``GOOGLE_API_KEY``,
             ``GEMINI_API_KEY``)
-          - byte-passthrough mode is in use (the proxy never injects its own
-            keys — caller-supplied auth is forwarded verbatim, so the field
-            is not actually required for runtime operation).
+
+        Client-authenticated setups use an empty mapping for this field.
 
         The previous implementation defined ``_has_env_api_key`` but never
         called it, leaving the env-var bypass advertised in the suggestion
@@ -125,10 +124,8 @@ class ConfigValidator:
                             actual="missing (and no env var set)",
                             message="Required field 'api_keys' is missing",
                             suggestion=(
-                                'Add api_keys to config (e.g., {"anthropic": "sk-..."}), '
-                                "set ANTHROPIC_API_KEY / OPENAI_API_KEY / GOOGLE_API_KEY "
-                                "env var, or — if using byte-passthrough — use a placeholder "
-                                "value (the proxy forwards caller-supplied auth verbatim)."
+                                "For client authentication, set api_keys: {} in config.yaml. "
+                                "Direct API users can set their provider's environment variable."
                             ),
                         )
                     )
