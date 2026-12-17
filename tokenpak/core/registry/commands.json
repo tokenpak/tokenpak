@@ -257,10 +257,10 @@
       "command": "stats",
       "tier": "oss",
       "category": "Visibility",
-      "description": "Show registry stats",
+      "description": "Show recent compression and proxy statistics",
       "aliases": [],
-      "usage": "/tokenpak stats",
-      "detail": "Shows token compression registry statistics: hit rates, model counts, cache size.",
+      "usage": "/tokenpak stats [--raw]",
+      "detail": "Show request and error counts, average compression, latency and uptime. Use --raw for JSON.",
       "related": [
         "cost",
         "metrics"
@@ -325,12 +325,12 @@
       "command": "optimize",
       "tier": "pro",
       "category": "Optimization",
-      "description": "Analyze cost and compression efficiency",
+      "description": "Suggest prompt edits or review session efficiency",
       "aliases": [
         "auto-optimize"
       ],
-      "usage": "/tokenpak optimize [--verbose]",
-      "detail": "Profiles your recent request history and suggests routing and compression improvements to reduce cost.",
+      "usage": "/tokenpak optimize [--file PATH] [--strategy conservative|balanced|aggressive] [--show-diff] [--json]",
+      "detail": "Read a prompt from a file or pipe for local suggestions and estimated token counts. Without prompt input in an interactive terminal, review the current session.",
       "related": [
         "route",
         "benchmark",
@@ -472,13 +472,13 @@
       "command": "last",
       "tier": "pro",
       "category": "Visibility",
-      "description": "Show the last request summary",
+      "description": "Inspect recent request receipts offline",
       "aliases": [],
-      "usage": "/tokenpak last",
-      "detail": "Quick summary of the most recent proxied request: model, tokens, cost, latency.",
+      "usage": "/tokenpak last [--limit N] [--model M] [--session S] [--db PATH] [--json | --line] [-v]",
+      "detail": "Read local request metadata, newest first. Show token counts, cache reads and writes, explicit compression, latency and estimated cost. Add -v for session IDs and provider details.",
       "related": [
-        "replay",
-        "metrics"
+        "cache-audit",
+        "status"
       ]
     },
     {
@@ -594,7 +594,7 @@
       "description": "Show model usage and token stats from the monitor DB",
       "aliases": [],
       "usage": "/tokenpak models [MODEL] [--raw]",
-      "detail": "Per-model breakdown of request count, token usage, cache hit rate, compression savings, cost, and average latency. Optionally filter by model name (partial match).",
+      "detail": "Compare token usage, input reuse, explicit compression, estimated cost and latency by model. Filter by a partial model name. Use --raw for JSON.",
       "related": [
         "cost",
         "savings",
@@ -757,9 +757,9 @@
       "category": "Optimization",
       "description": "Compress text/JSON/code content",
       "aliases": [],
-      "usage": "/tokenpak compress [--file PATH]",
-      "detail": "Compress text, JSON or code content and report the measured result.",
-      "related": []
+      "usage": "/tokenpak compress [--file PATH] [--json | --raw] [--verbose]",
+      "detail": "Compact text, JSON or code locally. Show estimated token counts, emit a JSON report, or pipe only the UTF-8 result with --raw.",
+      "related": ["preview"]
     },
     {
       "command": "features",

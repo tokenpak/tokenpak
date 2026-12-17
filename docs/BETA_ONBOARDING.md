@@ -467,8 +467,6 @@ re-triaging:
   and `TOKENPAK_HOME` does not yet redirect every one of them.
 - `tokenpak status` and `tokenpak doctor` can disagree about how many problems exist. Trust
   `doctor`.
-- `tokenpak last` is listed under `tokenpak help --all` as excluded; it has no implementation
-  behind it yet.
 
 Anything **not** on that list is worth sending, including things you are unsure about.
 

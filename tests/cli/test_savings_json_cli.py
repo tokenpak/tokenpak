@@ -19,7 +19,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -319,12 +319,14 @@ def monitor_query(monkeypatch):
 
     reader = Mock(wraps=_cli_core._monitor_db_savings)
     connection = Mock()
+    connection.execute.return_value.fetchone.return_value = None  # pre-attribution schema
     cursor = connection.cursor.return_value
     monkeypatch.setattr(_cli_core, "_get_monitor_db_path", lambda: Path("fixture.db"))
     monkeypatch.setattr(sqlite3, "connect", Mock(return_value=connection))
     cursor.fetchone.return_value = {
         "actual_cost": "2",
         "cache_read": "0",
+        "cache_hit_rate": "0",
         "total_input": "1",
         "compressed": "1",
         "total_output": "0",
@@ -347,6 +349,7 @@ def test_monitor_reader_retains_defaults_and_truncation(
 ):
     reader, cursor = monitor_query
     cursor.fetchone.return_value[field] = value
+    cursor.fetchone.return_value["cache_hit_rate"] = 0.25
     payload, fallback = dispatch_savings(None, "--json", reader=reader)
     fallback.assert_not_called()
     inputs = {
@@ -359,12 +362,11 @@ def test_monitor_reader_retains_defaults_and_truncation(
     }
     total = inputs["total_input"] + inputs["total_output"]
     saved = (inputs["cache_read"] + inputs["compressed"]) * (2.0 / total if total > 0 else 0)
-    cache_total = inputs["cache_read"] + inputs["total_input"]
     assert payload == _live_payload(
         savings_amount=saved,
         savings_pct=saved / (2.0 + saved) * 100,
         estimated_without_compression=2.0 + saved,
-        cache_hit_rate=inputs["cache_read"] / cache_total if cache_total else 0,
+        cache_hit_rate=0.25,  # request frequency is independent of summed token volumes
     )
 
 
@@ -495,6 +497,7 @@ def test_json_with_data_emits_wellformed_document(tmp_path):
     assert payload["section"] == "savings"
     assert payload["days"] == 30
     assert payload["actual_cost"] > 0
+    assert payload["cache_hit_rate"] == 1.0  # both successful requests hit the cache
     for key in (
         "savings_amount",
         "savings_pct",
@@ -502,6 +505,56 @@ def test_json_with_data_emits_wellformed_document(tmp_path):
         "estimated_without_compression",
     ):
         assert key in payload, f"missing key: {key}"
+
+
+def test_hit_rate_counts_requests_even_when_their_sizes_differ(tmp_path):
+    home = _fresh_home(tmp_path)
+    _seed_monitor_db(home)
+    database = home / ".tpk" / "monitor.db"
+    with sqlite3.connect(database) as conn:
+        conn.execute("UPDATE requests SET cache_read_tokens=0 WHERE input_tokens=400")
+    payload = _strict_json(_run_savings(home, "--json").stdout)
+    assert payload["cache_hit_rate"] == 0.5
+
+
+def test_savings_agrees_with_telemetry_on_ownership_and_hit_frequency(tmp_path):
+    from tokenpak.telemetry.pricing_rates import get_rates
+    from tokenpak.telemetry.query_dsl import get_savings_report
+
+    home = _fresh_home(tmp_path)
+    _seed_monitor_db(home)
+    database = home / ".tpk" / "monitor.db"
+    with sqlite3.connect(database) as conn:
+        conn.execute("ALTER TABLE requests ADD COLUMN cache_origin TEXT DEFAULT 'client'")
+        conn.execute(
+            "UPDATE requests SET cache_origin='unknown', cache_read_tokens=0 WHERE input_tokens=400"
+        )
+    # Neither a client's own cache nor an unknown origin can be claimed.
+    client_only = _strict_json(_run_savings(home, "--json").stdout)
+    assert client_only["cache_hit_rate"] == 0.5 and client_only["savings_amount"] == 0.0
+    now = datetime.now()
+    with sqlite3.connect(database) as conn:
+        conn.executemany(
+            "INSERT INTO requests VALUES (?, ?, ?, 0.005, 1000, 20, 500, 0, 100, 0, 'proxy')",
+            [
+                (now.isoformat(), "gpt-4o", 200),
+                (now.isoformat(), "claude-sonnet-4-6", 201),
+                (now.isoformat(), "gpt-4o", 302),
+                (now.isoformat(), "gpt-4o", 503),
+                ((now - timedelta(days=7)).isoformat(), "gpt-4o", 200),
+            ],
+        )
+    data = _strict_json(_run_savings(home, "--json", "--days", "7").stdout)
+    report = get_savings_report(database, days=7)
+    assert report.observations == 4
+    assert data["actual_cost"] == report.total_cost == pytest.approx(0.36)
+    assert data["cache_hit_rate"] == report.cache_hit_rate == 0.75
+    expected = 0.0
+    for model in ("gpt-4o", "claude-sonnet-4-6"):
+        rates = get_rates(model)
+        expected += (100 * rates["input"] + 500 * (rates["input"] - rates["cached"])) / 1_000_000
+    assert data["savings_amount"] == report.savings_amount == pytest.approx(expected)
+    assert data["savings_pct"] == report.savings_pct
 
 
 def test_json_with_infinite_monitor_cost_from_sqlite(tmp_path):

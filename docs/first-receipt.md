@@ -74,12 +74,57 @@ turn regardless of its age, length, or selected profile. With no other request
 transform configured, the ledger records equal raw and sent token counts, with
 zero actual and would-have-saved tokens.
 
+## Read the receipt again
+
+Run `tokenpak last` in another terminal or after the proxy exits. It reads
+metadata from the local `monitor.db` in reverse recording order. It omits
+prompt and response bodies. Add `--verbose` to include the provider, cost
+basis and session ID. Leave that flag off when sharing a report.
+
+```bash
+tokenpak last --limit 5 --line
+tokenpak last --model my-model --json
+tokenpak cache-audit --hours 24
+tokenpak models
+```
+
+Replace `my-model` with the exact model from your receipt. Use `--session` to
+isolate one conversation. The default limit is one request and the maximum is
+100. Both `last` and `cache-audit` accept `--db PATH` for a particular
+monitor database.
+
+`tokenpak models` compares input reuse, latency and estimated cost across
+models over the past 30 days. For scripts, `tokenpak models --raw` returns a
+JSON list. Use `tokenpak stats --raw` for proxy and compression statistics.
+
+- **Input and output** show provider counts when available. A `monitor`
+  label means the local record supplied the count, which may be an estimate.
+- **Cache** shows how much input the provider reused or wrote. A request can
+  reuse 900 of 1,000 input tokens while TokenPak removes zero. The audit counts
+  that as one hit and 90% input reuse. It reports how many requests had enough
+  data to calculate the share.
+- **Savings** distinguishes activity from attribution. A cache read arranged
+  by your client counts as a hit in `tokenpak cache-audit`. On monitors that
+  record cache origin, `tokenpak savings` estimates reductions only for
+  proxy-managed requests. Older databases use an average-rate estimate.
+- **Cost** is an estimate. Unknown amounts, including subscription charges
+  without a recorded per-request price, appear as `n/a` in text and `null` in
+  JSON.
+
+For scripts, `tokenpak last --json` returns `state`, `requests` and `message`.
+Exit code 0 means receipts were found, 5 means no matching data and 1 means
+TokenPak could not read the selected database. Check each receipt's
+`status_code` for the outcome of the upstream request.
+
 ## What this proves and where compression lives
 
 - This is a real request receipt proving local routing, upstream completion,
   ledger persistence, and truthful zero-savings attribution.
-- `tokenpak compress <file>` is the supported explicit local compression path;
-  it reports before/after counts without sending the content to a provider.
+- `tokenpak compress --file prompt.txt` reports before/after counts offline.
+  Use `tokenpak compress --file request.json --raw > compact.json` for just
+  the UTF-8 result. Provider request objects retain fields, tool arguments
+  and string contents. A standalone array of plain role/content messages can
+  also have duplicate turns removed. Review the result before using it.
 - Companion `prune_context` and `POST /tpk/v1/compress` explicitly reduce
   caller-selected verbose text and report their measured token reduction. They
   are separate from provider-request savings receipts.

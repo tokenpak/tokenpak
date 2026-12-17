@@ -10,18 +10,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
 
-def _default_monitor_db() -> Path:
+def _default_monitor_db() -> Path | None:
     from tokenpak import _paths
 
-    return Path(_paths.monitor_db())
+    return _paths.monitor_db()
 
 
 def run_cache_audit(
-    db_path: Path | str,
+    db_path: Path | str | None,
     *,
     hours: int | None = 24,
     model: str = "",
@@ -33,21 +35,30 @@ def run_cache_audit(
     return _run_cache_audit(db_path, hours=hours, model=model, session_id=session_id)
 
 
-def cmd_cache_audit(args: Any) -> None:
+def cmd_cache_audit(args: Any) -> int | None:
     """CLI handler for ``tokenpak cache-audit``."""
-    db_path = Path(args.db) if getattr(args, "db", None) else _default_monitor_db()
-    hours = None if getattr(args, "all_time", False) else int(getattr(args, "hours", 24))
-    report = run_cache_audit(
-        db_path,
-        hours=hours,
-        model=getattr(args, "model", "") or "",
-        session_id=getattr(args, "session", "") or "",
-    )
+    try:
+        db_path = Path(args.db).expanduser() if getattr(args, "db", None) else _default_monitor_db()
+        hours = None if getattr(args, "all_time", False) else getattr(args, "hours", 24)
+        report = run_cache_audit(
+            db_path,
+            hours=hours,
+            model=getattr(args, "model", "") or "",
+            session_id=getattr(args, "session", "") or "",
+        )
+    except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
+        message = f"Cannot audit request history: {exc}"
+        if getattr(args, "json_out", False):
+            print(json.dumps({"state": "error", "message": message}))
+        else:
+            print(message, file=sys.stderr)
+        return 1
     if getattr(args, "json_out", False):
         print(json.dumps(report, indent=2))
-        return
+        return None
 
     from tokenpak.cli._ui import (
+        console_text,
         fmt_usd,
         next_steps,
         render_table,
@@ -56,17 +67,29 @@ def cmd_cache_audit(args: Any) -> None:
     )
 
     s = report["summary"]
-    win = "all time" if hours is None else f"last {hours}h"
+    win = "all time" if not hours else f"last {hours}h"
     hit_pct = s["cache_hit_rate"] * 100.0
     hit_role = "bold_ok" if hit_pct >= 75.0 else ("bold_warn" if hit_pct >= 40.0 else "bold_danger")
 
     for line in section_header("TokenPak Prompt-Cache Audit", f"({win})"):
         print(line)
+    if not s["requests"]:
+        for rec in report["recommendations"]:
+            print(console_text(f"  {rec}"))
+        if db_path is None:
+            print(
+                "  Try tokenpak demo for an offline example, or tokenpak status to check routing."
+            )
+        return None
     print(
         f"  Requests:             {s['requests']:,} "
         f"({s['cache_hit_requests']:,} cache hits · {style(f'{hit_pct:.1f}%', hit_role)})"
     )
     print(f"  Cache read tokens:    {s['cache_read_tokens']:,}")
+    if s["cache_read_share"] is not None:
+        print(
+            f"  Input reused:         {s['cache_read_share']:.1%} across {s['share_samples']:,} requests"
+        )
     print(f"  Cache create tokens:  {s['cache_creation_tokens']:,}")
     print(
         f"  Est. cache savings:   {fmt_usd(s['cache_saved_usd'])} gross  "
@@ -83,16 +106,18 @@ def cmd_cache_audit(args: Any) -> None:
             ttfb_s = f"{m['ttfb_p50_ms']:,}ms" if m["ttfb_p50_ms"] is not None else "n/a"
             model_rows.append(
                 [
-                    str(m["model"])[:28],
+                    console_text(str(m["model"])[:28]),
                     f"{m['requests']:,}",
                     style(f"{m_hit:.1f}%", m_role),
-                    f"{m['median_cache_read_share'] * 100:.1f}%",
+                    f"{m['cache_read_share']:.1%}"
+                    if m.get("cache_read_share") is not None
+                    else "n/a",
                     fmt_usd(m["net_cache_savings_usd"]),
                     ttfb_s,
                 ]
             )
         for line in render_table(
-            ["Model", "Reqs", "Hit %", "Read Share", "Net Saved", "TTFB p50"],
+            ["Model", "Reqs", "Hit %", "Reused", "Net Saved", "TTFB p50"],
             model_rows,
             alignments=["l", "r", "r", "r", "r", "r"],
         ):
@@ -112,7 +137,9 @@ def cmd_cache_audit(args: Any) -> None:
                 if lost_v > 0
                 else "—"
             )
-            inv_rows.append([str(inv["event_type"]), f"{int(inv['count']):,}", lost_s])
+            inv_rows.append(
+                [console_text(str(inv["event_type"])), f"{int(inv['count']):,}", lost_s]
+            )
         for line in render_table(
             ["Cause", "Events", "Est. Rewrite Impact"],
             inv_rows,
@@ -123,10 +150,11 @@ def cmd_cache_audit(args: Any) -> None:
     if report["recommendations"]:
         print("\nFindings:")
         for rec in report["recommendations"]:
-            print(f"  - {rec}")
+            print(console_text(f"  - {rec}"))
 
     for line in next_steps(
         [
+            ("tokenpak last --limit 5 --line", "inspect recent requests side by side"),
             (
                 "tokenpak reroute status",
                 "find sessions where cold-starting beats cached continuation",
@@ -136,10 +164,11 @@ def cmd_cache_audit(args: Any) -> None:
         ]
     ):
         print(line)
+    return None
 
 
 def build_cache_audit_parser(subparsers: Any) -> argparse.ArgumentParser:
-    p = subparsers.add_parser(
+    p: argparse.ArgumentParser = subparsers.add_parser(
         "cache-audit",
         help="Prompt-cache forensics: hit rate, net cache savings, and invalidation root causes",
     )

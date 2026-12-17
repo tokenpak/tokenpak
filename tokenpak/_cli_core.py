@@ -37,6 +37,7 @@ from tokenpak import _interactive, _paths
 from tokenpak._formatting import OutputFormatter, OutputMode, resolve_mode
 from tokenpak._formatting import symbols as FS
 from tokenpak._interactive import _interactive_menu_allowed, _no_tui
+from tokenpak._proxy_url import proxy_base_url as _proxy_base_url
 from tokenpak._update_cache import (
     _read_update_cache,
     _read_update_cache_state,
@@ -78,18 +79,11 @@ class PreviewResult(TypedDict):
     duration_ms: float
 
 
-class MonitorModelRow(TypedDict):
-    model: str
-    requests: int
-    input_tokens: int
-    output_tokens: int
-    cache_read: int
-    cost: float
-    compressed: int
-    avg_latency: float
+class _AttributedSavings(TypedDict, total=False):
+    savings_amount: float
 
 
-class MonitorSavingsData(TypedDict):
+class MonitorSavingsData(_AttributedSavings):
     actual_cost: float
     cache_read: int
     cache_hit_rate: float
@@ -191,7 +185,7 @@ def _as_int(value: object, default: int = 0) -> int:
     return default
 
 
-def _emit_bare_json() -> None:
+def _emit_bare_json(parser: argparse.ArgumentParser | None = None) -> None:
     """Emit deterministic, schema-versioned bare-invocation JSON (spec F3).
 
     Cheap and stable: cached/unknown status only (no slow probe), a sorted
@@ -219,7 +213,7 @@ def _emit_bare_json() -> None:
     except Exception:
         _ver = None
     try:
-        commands = sorted(_core_command_names())
+        commands = sorted(_core_command_names(parser))
     except Exception:
         commands = []
     payload = {
@@ -292,44 +286,62 @@ def _monitor_db_cost(period: str = "daily") -> Optional[float]:
 def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
     """Return savings summary from monitor.db."""
     import sqlite3
-    from datetime import date, timedelta
+    from contextlib import closing
+
+    from .telemetry.query_dsl import _savings_cutoff, _savings_totals
 
     db = _get_monitor_db_path()
     if db is None:
         return None
 
-    since = (date.today() - timedelta(days=days)).isoformat()
+    since = _savings_cutoff(days)
     try:
-        conn = sqlite3.connect(str(db), timeout=2)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        cur.execute(
-            """SELECT
-                COALESCE(SUM(estimated_cost), 0)      AS actual_cost,
-                COALESCE(SUM(input_tokens), 0)         AS total_input,
-                COALESCE(SUM(output_tokens), 0)        AS total_output,
-                COALESCE(SUM(cache_read_tokens), 0)    AS cache_read,
-                COALESCE(SUM(cache_creation_tokens), 0) AS cache_created,
-                COALESCE(SUM(compressed_tokens), 0)    AS compressed,
-                COALESCE(SUM(protected_tokens), 0)     AS protected
-            FROM requests WHERE timestamp >= ? AND status_code < 400""",
-            (since,),
-        )
-        row = cast(JsonObject, dict(cur.fetchone()))
-        conn.close()
+        with closing(
+            sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            if conn.execute(
+                "SELECT 1 FROM pragma_table_info('requests') WHERE name = 'cache_origin'"
+            ).fetchone():
+                totals = _savings_totals(conn, since)
+                return MonitorSavingsData(
+                    actual_cost=totals.actual_cost,
+                    cache_read=totals.cache_read,
+                    cache_hit_rate=totals.cache_hit_rate,
+                    compressed_tokens=totals.compressed,
+                    raw_input_tokens=totals.total_input + totals.compressed,
+                    total_input=totals.total_input,
+                    total_output=totals.total_output,
+                    savings_amount=totals.savings_amount,
+                )
+            # A legacy monitor has no attribution metadata. Preserve its
+            # historical average-rate estimate, including stores without a model.
+            cur = conn.cursor()
+            cur.execute(
+                """SELECT
+                    COALESCE(SUM(estimated_cost), 0)      AS actual_cost,
+                    COALESCE(SUM(input_tokens), 0)         AS total_input,
+                    COALESCE(SUM(output_tokens), 0)        AS total_output,
+                    COALESCE(SUM(cache_read_tokens), 0)    AS cache_read,
+                    COALESCE(AVG(CASE WHEN typeof(cache_read_tokens) = 'integer'
+                        AND cache_read_tokens >= 0 THEN cache_read_tokens > 0 END), 0) AS cache_hit_rate,
+                    COALESCE(SUM(compressed_tokens), 0)    AS compressed
+                FROM requests WHERE timestamp >= ? AND status_code BETWEEN 200 AND 299""",
+                (since,),
+            )
+            row = cast(JsonObject, dict(cur.fetchone()))
 
         actual = _as_float(row["actual_cost"])
         cache_read = _as_int(row["cache_read"])
         total_input = _as_int(row["total_input"])
         compressed = _as_int(row["compressed"])
-        total_in = total_input + cache_read
 
         # Rough baseline: what it would cost without cache/compression
         raw_input = total_input + compressed
         return MonitorSavingsData(
             actual_cost=actual,
             cache_read=cache_read,
-            cache_hit_rate=cache_read / total_in if total_in else 0,
+            cache_hit_rate=_as_float(row["cache_hit_rate"]),
             compressed_tokens=compressed,
             raw_input_tokens=raw_input,
             total_input=total_input,
@@ -339,79 +351,17 @@ def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
         return None
 
 
-def _monitor_db_models(days: int = 30) -> list[MonitorModelRow]:
-    """Return per-model usage from monitor.db."""
-    import sqlite3
-    from datetime import date, timedelta
-
-    db = _get_monitor_db_path()
-    if db is None:
-        return []
-
-    since = (date.today() - timedelta(days=days)).isoformat()
-    try:
-        conn = sqlite3.connect(str(db), timeout=2)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        cur.execute(
-            """SELECT
-                model,
-                COUNT(*) AS requests,
-                COALESCE(SUM(input_tokens), 0)          AS input_tokens,
-                COALESCE(SUM(output_tokens), 0)         AS output_tokens,
-                COALESCE(SUM(cache_read_tokens), 0)     AS cache_read,
-                COALESCE(SUM(estimated_cost), 0)        AS cost,
-                COALESCE(SUM(compressed_tokens), 0)     AS compressed,
-                COALESCE(AVG(latency_ms), 0)            AS avg_latency
-            FROM requests WHERE timestamp >= ? AND status_code < 400
-            GROUP BY model ORDER BY requests DESC""",
-            (since,),
-        )
-        return [
-            MonitorModelRow(
-                model=str(r["model"] or "unknown"),
-                requests=_as_int(r["requests"]),
-                input_tokens=_as_int(r["input_tokens"]),
-                output_tokens=_as_int(r["output_tokens"]),
-                cache_read=_as_int(r["cache_read"]),
-                cost=_as_float(r["cost"]),
-                compressed=_as_int(r["compressed"]),
-                avg_latency=_as_float(r["avg_latency"]),
-            )
-            for r in cur.fetchall()
-        ]
-    except Exception:
-        return []
-
-
 # ── Live Proxy Access ─────────────────────────────────────────────────────────
-
-
-def _proxy_base_url() -> str:
-    """Base URL of this install's proxy.
-
-    Honours TOKENPAK_PROXY_URL, then TOKENPAK_PORT, then the default port.
-    Two callers hardcoded ``http://127.0.0.1:8766`` and consulted only
-    TOKENPAK_PROXY_URL, so on a host running a proxy on the default port,
-    `tokenpak stats` under TOKENPAK_PORT=<other> reported *that* proxy's
-    request count and uptime as the user's own — measured numbers, from
-    somebody else's traffic.
-    """
-    explicit = os.environ.get("TOKENPAK_PROXY_URL", "").strip()
-    if explicit:
-        return explicit.rstrip("/")
-    port = os.environ.get("TOKENPAK_PORT", "8766").strip() or "8766"
-    return f"http://127.0.0.1:{port}"
 
 
 def _proxy_get(path: str, port: Optional[int] = None) -> JsonObject | None:
     """Fetch JSON from running proxy. Returns None if unreachable."""
     import urllib.request as _urlreq
 
-    port = port or int(os.environ.get("TOKENPAK_PORT", "8766"))
+    base = f"http://127.0.0.1:{port}" if port else _proxy_base_url()
     try:
-        resp = _urlreq.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2)
-        payload = json.loads(resp.read())
+        with _urlreq.urlopen(f"{base}{path}", timeout=2) as resp:
+            payload = json.loads(resp.read())
         return cast(JsonObject, payload) if isinstance(payload, dict) else None
     except Exception:
         return None
@@ -516,7 +466,7 @@ _COMMAND_GROUPS = {
         ("validate", "Validate JSON files"),
         ("config-check", "Validate config"),
         ("diff", "Show context changes"),
-        ("stats", "Registry stats"),
+        ("stats", "Recent compression, request counts, errors, latency and proxy uptime"),
         ("serve", "Start proxy server"),
         ("retrieval", "Test search retrieval"),
     ],
@@ -578,7 +528,7 @@ _EXTRA_KNOWN_COMMANDS = {
 }
 
 
-def _core_command_names() -> set[str]:
+def _core_command_names(parser: argparse.ArgumentParser | None = None) -> set[str]:
     """Return the authoritative set of all built-in CLI verb names.
 
     Derived from the **live parser**, unioned with the hand-maintained lists.
@@ -598,7 +548,7 @@ def _core_command_names() -> set[str]:
     """
     names = set(_ALL_COMMANDS) | set(_EXTRA_KNOWN_COMMANDS)
     try:
-        names |= registered_command_names()
+        names |= registered_command_names(parser)
     except Exception:
         # Never let verb dispatch depend on parser construction succeeding.
         pass
@@ -780,6 +730,7 @@ def _print_quick_help() -> None:
         "  stop         Stop the running proxy\n"
         "  restart      Restart the proxy\n"
         "  status       Check proxy health, Spend Guard & savings\n"
+        "  last         Inspect recent local request receipts, even offline\n"
         "  reroute      Continue-vs-cold-start session forecasting & Handoff Paks\n"
         "  cache-audit  Prompt-cache hit rate & invalidation forensics\n"
         "  cost         View API spend & token telemetry\n"
@@ -796,7 +747,7 @@ def _print_quick_help() -> None:
         "  vault        Vault index health diagnostic and repair\n"
         "  version      Show current version\n"
         "\n"
-        "Run `tokenpak help` for all commands.\n"
+        "Run `tokenpak help --all` for all commands.\n"
         "Run `tokenpak <command> --help` for command details."
     )
 
@@ -2135,11 +2086,11 @@ def cmd_stats(args: CommandArgs) -> None:
             return value
         if isinstance(value, float) and math.isfinite(value):
             return value
-        return file_stats[key]
+        return _as_int(file_stats.get(key))
 
     requests_total = health_count("requests_total")
     requests_errors = health_count("requests_errors")
-    avg_ratio = file_stats["avg_ratio"]
+    avg_ratio = _as_float(file_stats.get("avg_ratio"))
     health_ratio = health.get("compression_ratio_avg")
     if isinstance(health_ratio, (int, float)) and not isinstance(health_ratio, bool):
         try:
@@ -2215,78 +2166,11 @@ def cmd_stats(args: CommandArgs) -> None:
     print(f"{'Uptime:':<17}{uptime_str}")
 
 
-def cmd_models(args: CommandArgs) -> None:
-    """Show per-model breakdown of usage and efficiency."""
-    days = getattr(args, "days", 30)
-    target_model = getattr(args, "model", None)
+def cmd_models(args: CommandArgs) -> int:
+    """Show per-model usage and efficiency on the same basis as local receipts."""
+    from tokenpak.cli.commands.models import run_models
 
-    # Try monitor.db first (proxy's live data source)
-    db_rows = _monitor_db_models(days=days)
-
-    if db_rows:
-        if target_model:
-            db_rows = [r for r in db_rows if target_model.lower() in r["model"].lower()]
-            if not db_rows:
-                print(f"No data found for model matching '{target_model}'")
-                return
-            for r in db_rows:
-                cache_total = r["input_tokens"] + r["cache_read"]
-                cache_pct = r["cache_read"] / cache_total * 100 if cache_total else 0
-                print(f"Model: {r['model']}")
-                print("─" * 60)
-                print(
-                    f"Requests: {r['requests']:,} | Tokens: {r['input_tokens'] + r['output_tokens']:,}"
-                )
-                print(f"  Input:  {r['input_tokens']:,} | Output: {r['output_tokens']:,}")
-                print(f"  Cache Read: {r['cache_read']:,} ({cache_pct:.1f}% hit rate)")
-                print(f"  Compressed: {r['compressed']:,} tokens saved")
-                print(f"Cost: ${r['cost']:.4f} | Avg latency: {r['avg_latency']:.0f}ms")
-                print()
-            return
-
-        if getattr(args, "raw", False):
-            print(json.dumps(db_rows, indent=2))
-            return
-
-        total_requests = sum(r["requests"] for r in db_rows)
-        total_input = sum(r["input_tokens"] for r in db_rows)
-        total_output = sum(r["output_tokens"] for r in db_rows)
-        total_cache = sum(r["cache_read"] for r in db_rows)
-        total_cost = sum(r["cost"] for r in db_rows)
-        total_compressed = sum(r["compressed"] for r in db_rows)
-        overall_cache_pct = (
-            total_cache / (total_input + total_cache) * 100 if (total_input + total_cache) else 0
-        )
-
-        print("TokenPak Models Dashboard")
-        print("=" * 100)
-        print(
-            f"{'Model':<32} {'Requests':>10} {'Input':>10} {'Output':>10} {'Cache%':>8} {'Cost':>10}"
-        )
-        print("─" * 100)
-
-        for r in db_rows:
-            if r["requests"] == 0:
-                continue
-            cache_total = r["input_tokens"] + r["cache_read"]
-            cache_pct = r["cache_read"] / cache_total * 100 if cache_total else 0
-            model_short = r["model"][:30]
-            print(
-                f"{model_short:<32} {r['requests']:>10,} {r['input_tokens']:>10,} "
-                f"{r['output_tokens']:>10,} {cache_pct:>7.1f}% ${r['cost']:>9.4f}"
-            )
-
-        print("─" * 100)
-        print(
-            f"{'TOTAL':<32} {total_requests:>10,} {total_input:>10,} "
-            f"{total_output:>10,} {overall_cache_pct:>7.1f}% ${total_cost:>9.4f}"
-        )
-        print()
-        print(f"💰 Total Cost: ${total_cost:.4f} | Compressed: {total_compressed:,} tokens saved")
-        return
-
-    # No monitor DB data — emit a clear user-facing message instead of crashing
-    print("No model data available — monitor DB is empty or not yet populated.")
+    return run_models(args, _get_monitor_db_path())
 
 
 def _apply_safe_mode_defaults() -> None:
@@ -2688,8 +2572,10 @@ def cmd_explain(args: CommandArgs) -> None:
 
 
 def _display_text(text: str) -> str:
-    """Escape lone surrogates only at the human-readable output boundary."""
-    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+    """Adapt human-readable output to the current terminal."""
+    from tokenpak.cli._ui import console_text
+
+    return console_text(text)
 
 
 def cmd_preview(args: CommandArgs) -> int | None:
@@ -2728,6 +2614,8 @@ def cmd_preview(args: CommandArgs) -> int | None:
                 print(_display_text(line))
         return EXIT_FAILURE
 
+    from tokenpak.cli._prompt_input import read_prompt
+
     # Get input text
     if args.file:
         src = Path(args.file)
@@ -2737,8 +2625,8 @@ def cmd_preview(args: CommandArgs) -> int | None:
                 '  Check the path, or pass text directly: tokenpak preview "<text>"',
             )
         try:
-            text = src.read_text()
-        except OSError as exc:
+            text = read_prompt(src)
+        except (OSError, UnicodeError) as exc:
             return _bail(f"✗ Could not read {args.file}: {exc}")
         # A .json/.jsonl file that does not parse would otherwise be compressed
         # as raw prose and reported as a confident, meaningless number. Refuse
@@ -2751,10 +2639,10 @@ def cmd_preview(args: CommandArgs) -> int | None:
                 if suffix == ".json":
                     _json.loads(text)
                 else:
-                    for lineno, line in enumerate(text.splitlines(), 1):
+                    for lineno, line in enumerate(text.split("\n"), 1):
                         if line.strip():
                             _json.loads(line)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 return _bail(
                     f"✗ {args.file} is not valid {suffix.lstrip('.').upper()}: {exc}",
                     f"  Fix the file, or pipe it as plain text: cat {args.file} | tokenpak preview",
@@ -2778,7 +2666,10 @@ def cmd_preview(args: CommandArgs) -> int | None:
                 )
     else:
         # Read from stdin
-        text = sys.stdin.read()
+        try:
+            text = read_prompt()
+        except (OSError, UnicodeError) as exc:
+            return _bail(f"Could not read stdin: {exc}")
 
     # Measured, not simulated. Every number below comes from running the real
     # compression pipeline and is contract-checked before display; see
@@ -2818,7 +2709,7 @@ def cmd_preview(args: CommandArgs) -> int | None:
             PreviewState.UNAVAILABLE: "Preview unavailable",
             PreviewState.ERROR: "Preview failed",
         }[result.state]
-        print(f"{label}: {result.reason}")
+        print(_display_text(f"{label}: {result.reason}"))
         if result.state is PreviewState.NO_DATA:
             print("Usage: tokenpak preview <text> [--file FILE] [--json|--raw|--verbose]")
         sys.exit(_state_exit[result.state])
@@ -2847,10 +2738,10 @@ def cmd_preview(args: CommandArgs) -> int | None:
         print()
 
         print(f"  Input:          {inp:,} tokens")
-        print(f"  → Compressed:   {out:,} tokens")
+        print(_display_text(f"  → Compressed:   {out:,} tokens"))
         print(f"  Savings:        {saved:,} tokens ({ratio * 100:.1f}% reduction)")
         if not result.applied:
-            print("  Applied:        no — the original is retained unchanged.")
+            print(_display_text("  Applied:        no — the original is retained unchanged."))
             if prov and prov.input_kind == "single_turn":
                 # Do not let a 0% single-turn preview read as "TokenPak does
                 # not work". State honestly where the savings actually come from.
@@ -2859,7 +2750,7 @@ def cmd_preview(args: CommandArgs) -> int | None:
                 print("  redundancy repeated across conversation turns, so there is")
                 print("  little for it to remove here. To measure your own savings,")
                 print("  preview a conversation export (a JSON array of messages,")
-                print("  a provider request body, or JSONL — one message per line),")
+                print(_display_text("  a provider request body, or JSONL — one message per line),"))
                 print("  or run `tokenpak serve` and measure live traffic.")
         print()
 
@@ -2868,12 +2759,12 @@ def cmd_preview(args: CommandArgs) -> int | None:
         if retained:
             print(f"  Retained blocks ({len(retained)}):")
             for block in retained:
-                print(f"    • {block.segment_type:<20} {block.raw_chars:>6,} chars")
+                print(_display_text(f"    • {block.segment_type:<20} {block.raw_chars:>6,} chars"))
             print()
         if removed:
             print(f"  Removed blocks ({len(removed)}):")
             for block in removed:
-                print(f"    • {block.segment_type:<20} {block.raw_chars:>6,} chars")
+                print(_display_text(f"    • {block.segment_type:<20} {block.raw_chars:>6,} chars"))
             print()
         if not result.blocks:
             print("  Blocks:         pipeline identified no separable segments")
@@ -4214,7 +4105,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_search.set_defaults(func=cmd_search)
 
-    p_stats = sub.add_parser("stats", help="Show registry stats")
+    p_stats = sub.add_parser("stats", help="Show recent compression and proxy statistics")
+    p_stats.add_argument("--raw", action="store_true", help="Output as JSON")
     p_stats.set_defaults(func=cmd_stats)
 
     p_models = sub.add_parser("models", help="Show per-model usage and efficiency breakdown")
@@ -4224,7 +4116,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Show details for a specific model (partial match, e.g. 'sonnet', 'gpt-4')",
     )
-    p_models.add_argument("--raw", action="store_true", help="Output as JSON")
+    p_models.add_argument(
+        "--raw", action="store_true", help="Output a JSON list, empty if no models match"
+    )
     p_models.set_defaults(func=cmd_models)
 
     p_serve = sub.add_parser("serve", help="Start monitoring proxy or telemetry server")
@@ -4623,7 +4517,9 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
     if mode == OutputMode.RAW:
         # The health decoder accepts non-finite constants. Render them as
         # unavailable throughout the decoded object, including unknown fields.
-        pending = [health] if health is not None else []
+        pending: list[dict[Any, object] | list[object]] = (
+            [_json_object(health)] if health is not None else []
+        )
         while pending:
             container = pending.pop()
             keys = range(len(container)) if isinstance(container, list) else container
@@ -4919,7 +4815,6 @@ def cmd_status(args: CommandArgs) -> None:
     try:
         from tokenpak.cli.commands.status import run as savings_status_run
 
-        proxy_url = f"http://127.0.0.1:{os.environ.get('TOKENPAK_PORT', '8766')}"
         savings_status_run(
             proxy_base=proxy_url,
             minimal=is_minimal,
@@ -5075,9 +4970,12 @@ def cmd_savings(args: CommandArgs) -> None:
             compressed = monitor_data["compressed_tokens"]
             cache_read = monitor_data["cache_read"]
 
-            total_input = monitor_data["total_input"] + monitor_data["total_output"]
-            avg_rate = actual / total_input if total_input > 0 else 0
-            savings_amount = (cache_read + compressed) * avg_rate
+            if "savings_amount" in monitor_data:
+                savings_amount = monitor_data["savings_amount"]
+            else:
+                total_input = monitor_data["total_input"] + monitor_data["total_output"]
+                avg_rate = actual / total_input if total_input > 0 else 0
+                savings_amount = (cache_read + compressed) * avg_rate
             estimated_without = actual + savings_amount
             savings_pct = (savings_amount / estimated_without * 100) if estimated_without > 0 else 0
         else:
@@ -5112,7 +5010,7 @@ def cmd_savings(args: CommandArgs) -> None:
         print(
             fmt.kv(
                 [
-                    ("Actual Cost", f"${actual:.2f}"),
+                    ("Actual Cost (est.)", f"${actual:.2f}"),
                     ("Est. Baseline", f"${estimated_without:.2f}"),
                     ("Est. Savings", f"${savings_amount:.2f} ({savings_pct:.1f}%)"),
                     ("Cache Hit Rate", f"{cache_hit_rate * 100:.1f}%"),
@@ -5799,7 +5697,6 @@ except ImportError:  # pragma: no cover - circular import during package init
         PROXY_VERSION = "unknown"
 _LOCK_FILE = Path.home() / "vault" / "System" / "tokenpak.lock.json"
 _TOKENPAK_CFG = _paths.write_home() / "config.json"
-_PROXY_URL = "http://localhost:8766"
 
 
 def _compute_config_hash(cfg: JsonObject) -> str:
@@ -5815,7 +5712,7 @@ def _get_proxy_version() -> ProxyVersionPayload:
     import urllib.request as _ur
 
     try:
-        with _ur.urlopen(f"{_PROXY_URL}/health", timeout=3) as resp:
+        with _ur.urlopen(f"{_proxy_base_url()}/health", timeout=3) as resp:
             return cast(ProxyVersionPayload, _json_object(json.loads(resp.read())))
     except Exception as e:
         return {"error": str(e)}
@@ -5946,12 +5843,12 @@ def cmd_version(args: CommandArgs) -> None:
             cfg = _json_object(json.loads(_TOKENPAK_CFG.read_text()))
             current_hash = _compute_config_hash(cfg)
             if lock.get("configHash") and lock["configHash"] != current_hash:
-                print("\n  ⚠️  Config drift detected!")
+                print(_display_text("\n  ⚠️  Config drift detected!"))
                 print(_display_text(f"  Lock hash    : {lock['configHash']}"))
                 print(_display_text(f"  Current hash : {current_hash}"))
                 print("  Run `tokenpak config sync` to reconcile.")
             else:
-                print("  ✓ Config matches lock file")
+                print(_display_text("  ✓ Config matches lock file"))
         except Exception:
             pass
     else:
@@ -7149,8 +7046,6 @@ def main() -> None:
         _interactive._set_no_tui()
         sys.argv = [a for a in sys.argv if a != "--no-tui"]
 
-    parser = build_parser()
-
     # ── Intercept --version / -V ──────────────────────────────────────────────
     if len(sys.argv) >= 2 and sys.argv[1] in ("--version", "-V"):
         from tokenpak import __version__ as _ver
@@ -7161,7 +7056,7 @@ def main() -> None:
     # ── Intercept bare `tokenpak --json`: deterministic machine-readable output ─
     # Cheap, schema-versioned status + command catalog; no slow probe (spec F3).
     if len(sys.argv) == 2 and sys.argv[1] == "--json":
-        _emit_bare_json()
+        _emit_bare_json(build_parser())
         sys.exit(0)
 
     # ── Intercept bare invocation: launch interactive menu on TTY ──────────────
@@ -7188,11 +7083,12 @@ def main() -> None:
         sys.exit(0)
 
     # ── Intercept unknown commands for typo suggestions ───────────────────────
+    parser = build_parser()
     raw_cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     # Authoritative built-in verb set (grouped + argparse/stub commands). Plugin
     # verbs are dispatched only when raw_cmd is NOT in this set, so built-ins
     # always win on a name collision.
-    known_cmds = _core_command_names()
+    known_cmds = _core_command_names(parser)
     # ── Plugin verbs (tokenpak.commands entry-point group) ────────────────────
     # A verb that is not a built-in but is registered by an installed plugin is
     # routed straight to the plugin's own (already gated) callable. Built-ins win
@@ -7286,7 +7182,7 @@ def main() -> None:
             try:
                 import urllib.request as _urlreq
 
-                _proxy_base = os.environ.get("TOKENPAK_PROXY_URL", "http://127.0.0.1:8766")
+                _proxy_base = _proxy_base_url()
                 with _urlreq.urlopen(f"{_proxy_base}/health", timeout=3) as _r:
                     _hdata = json.loads(_r.read())
                 _uptime_s = _hdata.get("uptime_seconds")
@@ -7371,8 +7267,11 @@ def main() -> None:
     # 1 on error but the dispatcher dropped the value, so callers in
     # `set -e` scripts saw exit 0 even after a printed error. Handlers
     # that return None or 0 keep the prior fall-through behavior.
+    from tokenpak.cli._ui import console_output
+
     try:
-        _rc = args.func(args)
+        with console_output(machine=machine_output):
+            _rc = args.func(args)
     except SystemExit as exc:
         if exc.code is None or exc.code == 0:
             _maybe_prompt_for_update(args.command, machine_output=suppress_update_nudge)
@@ -9695,46 +9594,50 @@ def _run_compression_demo() -> None:
 
     W = 64
 
+    def emit(line: str = "") -> None:
+        print(_display_text(line))
+
     def _row(label: str, value: str) -> None:
         # W chars total: │(1) + 2 spaces + label + pad + value + 2 spaces + │(1) = W
         pad = W - 6 - len(label) - len(value)
         pad = max(pad, 1)
-        print(f"│  {label}{' ' * pad}{value}  │")
+        emit(f"│  {label}{' ' * pad}{value}  │")
 
-    print()
-    print("┌" + "─" * (W - 2) + "┐")
+    emit()
+    emit("┌" + "─" * (W - 2) + "┐")
     _row("TokenPak — TIP Control Plane (Offline Fixture Demo)", "")
-    print("├" + "─" * (W - 2) + "┤")
+    emit("├" + "─" * (W - 2) + "┤")
     _row("Data source", "built-in sample fixture")
     _row("Receipt status", "not a savings receipt")
-    print("├" + "─" * (W - 2) + "┤")
+    emit("├" + "─" * (W - 2) + "┤")
     _row("Session Reroute", "80k stale history, 5m cache expired")
     _row("  Verdict", rr_verdict)
     _row("  6-turn cost", rr_costs)
     _row(
         "  Handoff Pak", f"~{rr_dec.effective_handoff_tokens:,} tok (sheds {rr_dec.tokens_shed:,})"
     )
-    print("├" + "─" * (W - 2) + "┤")
+    emit("├" + "─" * (W - 2) + "┤")
     _row("Spend Guard", "HTTP 402 pre-send pause + [TIP: allow=once]")
     _row("Cache Audit", "tracks hit rate & tools/system busts")
-    print("├" + "─" * (W - 2) + "┤")
+    emit("├" + "─" * (W - 2) + "┤")
     _row("Optional compaction", f"{raw:,} -> {after:,} tokens")
     _row("Fixture delta", f"{saved:,} tokens  ({pct:.1f}%)")
     _row("Fixture cost delta", f"${cost_saved:.5f} per fixture")
-    print("└" + "─" * (W - 2) + "┘")
-    print()
+    emit("└" + "─" * (W - 2) + "┘")
+    emit()
     # These used to open with `tokenpak serve` described as "zero-config",
     # which contradicted both setup's own instructions and doctor's
     # "no config → Run: tokenpak setup". The real first step is setup.
-    print("  Measure this on your own traffic:")
-    print("    tokenpak setup          → configure proxy, Spend Guard & Reroute")
-    print("    tokenpak start          → start the local proxy (localhost:8766)")
-    print("    tokenpak integrate      → connect Claude Code, Codex, or SDK")
-    print("    tokenpak cache-audit    → audit prompt-cache hit rate & busts")
-    print("    tokenpak reroute status → scan sessions for cold-start savings")
-    print("    tokenpak savings        → your measured numbers, once traffic flows")
-    print("    tokenpak status --watch → live split-pane Spend Guard & cache HUD")
-    print()
+    emit("  Measure this on your own traffic:")
+    emit("    tokenpak setup          → configure proxy, Spend Guard & Reroute")
+    emit("    tokenpak start          → start the local proxy (localhost:8766)")
+    emit("    tokenpak integrate      → connect Claude Code, Codex, or SDK")
+    emit("    tokenpak last           → inspect your first request receipt")
+    emit("    tokenpak cache-audit    → audit prompt-cache hit rate & busts")
+    emit("    tokenpak reroute status → scan sessions for cold-start savings")
+    emit("    tokenpak savings        → your measured numbers, once traffic flows")
+    emit("    tokenpak status --watch → live split-pane Spend Guard & cache HUD")
+    emit()
 
 
 def _print_oss_recipe_catalog(
@@ -10925,7 +10828,8 @@ def _build_compress_parser(sub: Subparsers) -> argparse.ArgumentParser:
         help="Compress text/JSON/code content",
         description=(
             "Compress a piece of text, JSON, or code using TokenPak's compression.\n"
-            "Shows token savings and compressed output.\n\n"
+            "Shows estimated token savings. Use --raw to pipe just the UTF-8 result.\n"
+            "JSON requests retain all fields. Simple message arrays can lose exact duplicates.\n\n"
             "The default HTTP proxy does not invoke this body-compaction path.\n"
             "Use this command explicitly to compress arbitrary content.\n\n"
             "Example:\n"
@@ -10934,8 +10838,14 @@ def _build_compress_parser(sub: Subparsers) -> argparse.ArgumentParser:
         ),
     )
     p_compress.add_argument("--file", "-f", help="Input file path (reads from stdin if omitted)")
-    p_compress.add_argument("--verbose", "-v", action="store_true", help="Show compression blocks")
-    p_compress.add_argument("--json", action="store_true", help="Output as machine-readable JSON")
+    p_compress.add_argument(
+        "--verbose", "-v", action="store_true", help="Preview compressed content"
+    )
+    output = p_compress.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="Output as machine-readable JSON")
+    output.add_argument(
+        "--raw", action="store_true", help="Write only compressed UTF-8 content to stdout"
+    )
 
     def _compress_dispatch(args: CommandArgs) -> object:
         from tokenpak.cli.commands.compress_cmd import run_compress
@@ -10950,13 +10860,13 @@ def _build_optimize_parser(sub: Subparsers) -> argparse.ArgumentParser:
     """Build the optimize command parser."""
     p_optimize = sub.add_parser(
         "optimize",
-        help="Optimize prompts for better Prompt Packing efficiency",
+        help="Suggest edits to a prompt or review the current session",
         description=(
-            "Analyze and optimize a prompt for better Prompt Packing efficiency.\n"
-            "Suggests rewording and restructuring to reduce compressed token count.\n\n"
+            "Read a UTF-8 prompt from a file or pipe and suggest edits without changing it.\n"
+            "In an interactive terminal, omit the file to review session efficiency.\n\n"
             "Example:\n"
             "  tokenpak optimize < myprompt.txt\n"
-            "  tokenpak optimize --strategy aggressive myfile.txt"
+            "  tokenpak optimize --file myfile.txt"
         ),
     )
     p_optimize.add_argument("--file", "-f", help="Input file path (reads from stdin if omitted)")
@@ -10964,10 +10874,10 @@ def _build_optimize_parser(sub: Subparsers) -> argparse.ArgumentParser:
         "--strategy",
         choices=["conservative", "balanced", "aggressive"],
         default="balanced",
-        help="Optimization aggressiveness (default: balanced)",
+        help="Conservative checks whitespace, balanced adds wording and 3+ repeats, aggressive checks 2+ repeats",
     )
     p_optimize.add_argument(
-        "--show-diff", action="store_true", help="Show before/after token counts"
+        "--show-diff", action="store_true", help="Show estimated before/after token counts"
     )
     p_optimize.add_argument(
         "--json",
@@ -11009,29 +10919,41 @@ def _build_optimize_parser(sub: Subparsers) -> argparse.ArgumentParser:
 
 def _build_last_parser(sub: Subparsers) -> argparse.ArgumentParser:
     """Build the last command parser."""
+
+    def limit(value: str) -> int:
+        n = int(value)
+        if not 1 <= n <= 100:
+            raise argparse.ArgumentTypeError("expected 1 to 100 requests")
+        return n
+
+    def dispatch(args: CommandArgs) -> int:
+        from tokenpak.cli.commands.last import run_last
+
+        return run_last(args)
+
     p_last = sub.add_parser(
         "last",
-        help="Show details of last compressed request",
+        help="Inspect recent local request receipts",
         description=(
-            "Display details about the most recent request processed by the proxy.\n"
-            "Includes compression ratio, token savings, latency, and provider info.\n\n"
-            "Example:\n"
-            "  tokenpak last                    # Show last request\n"
-            "  tokenpak last --json             # Export as JSON\n"
-            "  tokenpak last --limit 5          # Show last 5 requests"
+            "Read request metadata from monitor.db, newest first. Works offline. "
+            "Provider cache reuse and explicit compression are reported separately."
         ),
     )
-    p_last.add_argument("--limit", type=int, default=1, help="Show last N requests (default: 1)")
-    p_last.add_argument("--json", action="store_true", help="Output as JSON")
     p_last.add_argument(
-        "--verbose", "-v", action="store_true", help="Show full request/response bodies"
+        "--limit", type=limit, default=1, help="Show 1 to 100 requests (default: 1)"
     )
-    p_last.set_defaults(
-        func=lambda args: print(
-            "Use: tokenpak status to check proxy health and recent requests.\n"
-            "Or: tokenpak dashboard for interactive monitoring."
-        )
+    p_last.add_argument("--db", dest="monitor_db", help="Read a specific monitor.db file")
+    p_last.add_argument("--session", help="Filter by exact session ID")
+    p_last.add_argument("--model", help="Filter by exact model ID")
+    output = p_last.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="Output as JSON")
+    output.add_argument(
+        "--line", "--oneline", dest="one_line", action="store_true", help="One line per request"
     )
+    p_last.add_argument(
+        "--verbose", "-v", action="store_true", help="Include session ID, provider and cost basis"
+    )
+    p_last.set_defaults(func=dispatch)
     return p_last
 
 
