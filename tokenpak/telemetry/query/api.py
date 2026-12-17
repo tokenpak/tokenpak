@@ -1,4 +1,4 @@
-"""tokenpak/agent/query/api.py
+"""tokenpak.telemetry.query.api
 
 Phase 5B: Query API
 ===================
@@ -6,7 +6,7 @@ Provides HTTP endpoints for retrieving and analyzing ingested usage entries
 stored as JSONL files in the vault index.
 
 Storage location:
-  ~/vault/.tokenpak/entries/YYYY-MM-DD.jsonl
+  <active home>/entries/YYYY-MM-DD.jsonl
 
 Endpoints:
   GET  /query/entries          — entries for a date range
@@ -25,11 +25,11 @@ import csv
 import io
 import json
 import logging
-import os
 from collections import defaultdict
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Callable, Coroutine, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -38,7 +38,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
-from tokenpak import _paths
+from tokenpak.vault import _entries
 
 logger = logging.getLogger(__name__)
 
@@ -46,13 +46,19 @@ logger = logging.getLogger(__name__)
 # Storage helpers
 # ---------------------------------------------------------------------------
 
-VAULT_ENTRIES_DIR = Path(
-    os.path.expanduser(os.environ.get("TOKENPAK_ENTRIES_DIR", str(_paths.write_home() / "entries")))
-)
+# Preserve explicit path injection while following runtime profile changes.
+_DEFAULT_DIRECTORY = _entries.directory()
+VAULT_ENTRIES_DIR = _DEFAULT_DIRECTORY
 
 
-def _date_range(start_date: str, end_date: str) -> list[str]:
-    """Return list of YYYY-MM-DD strings from start_date to end_date inclusive."""
+def _directory() -> Path:
+    if VAULT_ENTRIES_DIR is not _DEFAULT_DIRECTORY:
+        return VAULT_ENTRIES_DIR
+    return _entries.directory()
+
+
+def _date_range(start_date: str, end_date: str) -> Iterator[str]:
+    """Yield each date lazily so a limited query can finish early."""
     try:
         start = datetime.strptime(start_date, "%Y-%m-%d").date()
         end = datetime.strptime(end_date, "%Y-%m-%d").date()
@@ -60,12 +66,8 @@ def _date_range(start_date: str, end_date: str) -> list[str]:
         raise HTTPException(status_code=400, detail=f"Invalid date format: {exc}") from exc
     if start > end:
         raise HTTPException(status_code=400, detail="start_date must be <= end_date")
-    dates = []
-    cur = start
-    while cur <= end:
-        dates.append(cur.strftime("%Y-%m-%d"))
-        cur += timedelta(days=1)
-    return dates
+    for offset in range((end - start).days + 1):
+        yield (start + timedelta(days=offset)).isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +79,15 @@ class EntryStore:
     """Load and aggregate entries from JSONL date-partitioned files."""
 
     def __init__(self, entries_dir: Optional[Path] = None) -> None:
-        self.entries_dir = entries_dir or VAULT_ENTRIES_DIR
+        self._entries_dir = entries_dir
+
+    @property
+    def entries_dir(self) -> Path:
+        return self._entries_dir if self._entries_dir is not None else _directory()
+
+    @entries_dir.setter
+    def entries_dir(self, folder: Path) -> None:
+        self._entries_dir = folder
 
     def read_entries(
         self,
@@ -87,26 +97,29 @@ class EntryStore:
     ) -> list[dict[str, Any]]:
         """Load entries from JSONL files in the given date range."""
         entries: list[dict[str, Any]] = []
+        folder = self.entries_dir
         for date_str in _date_range(start_date, end_date):
-            path = self.entries_dir / f"{date_str}.jsonl"
-            if not path.exists():
-                continue
+            path = folder / f"{date_str}.jsonl"
             try:
-                with open(path, encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
+                with path.open("rb") as stream:
+                    for line in stream:
+                        if not line.strip():
                             continue
                         try:
-                            entries.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            logger.warning("Skipping malformed line in %s", path)
+                            # An interrupted UTF-8 write must not hide later receipts.
+                            entry = json.loads(line.decode("utf-8"))
+                            if not isinstance(entry, dict):
+                                raise ValueError
+                        except (ValueError, RecursionError, OverflowError):
+                            logger.warning("Skipping malformed usage entry for %s", date_str)
+                            continue
+                        entries.append(entry)
+                        if limit and len(entries) >= limit:
+                            return entries
+            except FileNotFoundError:
+                continue
             except OSError as exc:
-                logger.warning("Cannot read %s: %s", path, exc)
-            if limit and len(entries) >= limit:
-                break
-        if limit:
-            entries = entries[:limit]
+                raise HTTPException(status_code=500, detail="Cannot read usage entries") from exc
         return entries
 
     def compute_stats(self, date: str) -> dict[str, Any]:
@@ -209,9 +222,6 @@ class EntryStore:
         """Cache hit rate over time (one point per day)."""
         trends = []
         for date_str in _date_range(start_date, end_date):
-            path = self.entries_dir / f"{date_str}.jsonl"
-            if not path.exists():
-                continue
             entries = self.read_entries(date_str, date_str)
             if not entries:
                 continue
@@ -295,7 +305,7 @@ class ExportRequest(BaseModel):
 
 
 class _QueryRoute(APIRoute):
-    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         route_handler = super().get_route_handler()
 
         async def handle(request: Request) -> Response:

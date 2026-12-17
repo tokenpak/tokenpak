@@ -25,11 +25,9 @@ __all__ = (
 
 import hashlib
 import json
-import os
 import threading
 import time
-import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Protocol, cast, runtime_checkable
 
@@ -267,35 +265,11 @@ def _vault_index_reload_timer() -> None:
 
 
 def _ingest_write_entry(entry: Dict[str, Any]) -> str:
-    """Append a single entry to the JSONL file, return its id."""
-    entry_id = str(entry.setdefault("id", str(uuid.uuid4())))
-    date_str = None
+    """Compatibility writer using the same destination as ingest and query."""
+    from tokenpak.vault import _entries
 
-    # Use timestamp date if provided, else today
-    ts = entry.get("timestamp")
-    if ts:
-        try:
-            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-            date_str = dt.strftime("%Y-%m-%d")
-        except Exception:
-            pass
-
-    if date_str is None:
-        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-    # Create entries directory
-    INGEST_ENTRIES_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Append to JSONL file. Append-mode (O_APPEND) + fsync is the correct
-    # durability strategy for a grow-only log; an atomic tmp+replace rewrite
-    # would truncate history and does NOT apply here.
-    entries_file = INGEST_ENTRIES_DIR / f"{date_str}.jsonl"
-    with open(entries_file, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-
-    return entry_id
+    _entries.validate(entry)
+    return _entries.append(entry, _entries.directory())
 
 
 # ---------------------------------------------------------------------------

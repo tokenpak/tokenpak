@@ -1,349 +1,79 @@
-# TokenPak Ingest API Integration into tokenpak.proxy.py
+# Record usage and check the receipts
 
-## Overview
+Use the ingest API to save usage your application already measured. A successful
+response gives you the IDs of entries written to the active profile. Ingest
+makes no model request. These files are separate from the proxy's request
+ledger and spend guard.
 
-The ingest API has been successfully migrated from the legacy standalone modules into `tokenpak.proxy.py`. This provides a unified proxy server that handles:
+| Endpoint | Threaded proxy | Standalone ingest and query app |
+| --- | --- | --- |
+| `POST /ingest` | One entry | One entry |
+| `POST /ingest/batch` | Array or an `events` envelope | Array |
+| `GET /query/entries` and `GET /query/stats` | Use the standalone app with the same profile | Available |
 
-- LLM request forwarding and optimization (v3/v1beta endpoints)
-- Ollama proxy (ollama-proxy routes)
-- Agent usage data ingestion (/ingest, /ingest/batch)
+The standalone app is included in the `serve` extra. Use the same base URL
+and authentication settings as the service you are calling. Send UTF-8 JSON
+with `Content-Type: application/json`.
 
-## Endpoints
+## Start with one event
 
-### POST /ingest
+Send this JSON to `POST /ingest`.
 
-Ingest a single usage entry.
-
-**Request:**
 ```json
-{
- "model": "claude-3-opus-20240229",
- "tokens": 5000,
- "cost": 0.15,
- "timestamp": "2026-03-10T15:37:00Z",
- "agent": "my-agent",
- "provider": "anthropic",
- "session_id": "sess-abc123",
- "extra": {
- "custom_field": "value"
- }
-}
+{"id":"demo-1","model":"demo-東京","agent":"Ada","tokens":25,"cost":0.125,"timestamp":"2026-03-04T18:11:09Z","extra":{"cache_tokens":10}}
 ```
 
-**Fields:**
-- `model` (required, string): Model name
-- `tokens` (required, int ≥ 0): Total tokens used
-- `cost` (required, float ≥ 0): Cost in USD
-- `timestamp` (optional, ISO 8601): Event timestamp (defaults to current UTC time)
-- `agent` (optional, string): Agent name
-- `provider` (optional, string): LLM provider
-- `session_id` (optional, string): Session identifier
-- `extra` (optional, object): Additional metadata
-- Any additional fields are accepted via model_config
+The server confirms the ID after it syncs the entry.
 
-**Response (200 OK):**
 ```json
-{
- "status": "ok",
- "ids": ["550e8400-e29b-41d4-a716-446655440000"]
-}
+{"status":"ok","ids":["demo-1"]}
 ```
 
-**Error Responses:**
-- `400 Bad Request` — malformed JSON, missing/invalid fields
-- `413 Payload Too Large` — request body > 1MB
-- `422 Unprocessable Entity` — validation failure (non-integer tokens, negative cost, etc.)
-- `500 Internal Server Error` — storage write failure
+The required fields are a nonempty model name, a nonnegative integer token
+count and a finite nonnegative cost in USD. Send numbers as JSON numbers.
+Zero is valid. You can include `agent`, `provider`, `session_id` and an
+`extra` object. Omit the ISO 8601 timestamp to use the current UTC time.
 
----
+Omit `id` to get a generated UUID, or provide your own nonempty string.
+Repeated IDs are allowed. Use a unique ID per event if you need to reconcile
+a retry. The log appends every accepted event and performs no deduplication.
 
-### POST /ingest/batch
+## Send a batch
 
-Ingest multiple entries atomically.
+Send a JSON array to `POST /ingest/batch`.
 
-**Request:**
 ```json
-{
- "events": [
- {
- "model": "claude-3-opus-20240229",
- "tokens": 5000,
- "cost": 0.15
- },
- {
- "model": "gpt-4-turbo",
- "tokens": 3000,
- "cost": 0.12
- }
- ]
-}
+[{"id":"demo-2","model":"demo-東京","tokens":25,"cost":0.125,"timestamp":"2026-03-04T18:12:00Z"},{"id":"demo-3","model":"demo-東京","tokens":0,"cost":0,"timestamp":"2026-03-04T18:13:00Z"}]
 ```
 
-**Fields:**
-- `events` (required, array): List of entry objects (same schema as /ingest)
- - Max 1000 entries per batch
- - Min 1 entry required
+A batch accepts 1 to 1,000 entries. The threaded proxy limits each body to
+1 MiB. For compatibility, that proxy also accepts `{"events":[...]}` on
+either route. An empty `{"events":[]}` sent to `/ingest` is a no-op
+that returns an empty list of IDs.
 
-**Response (200 OK):**
-```json
-{
- "status": "ok",
- "ids": ["id1", "id2"],
- "errors": null
-}
-```
+## Check what was saved
 
-If some entries fail but others succeed, successful entries are written and errors are reported:
-```json
-{
- "status": "ok",
- "ids": ["id1"],
- "errors": [
- "event[1]: tokens must be non-negative int"
- ]
-}
-```
+On the standalone app,
+`GET /query/entries?start_date=2026-03-04&end_date=2026-03-04` returns
+the saved rows. Check the IDs against the response. On a fresh profile,
+`GET /query/stats?date=2026-03-04` shows three requests, 50 tokens and
+$0.25 for the two examples above.
 
-**Error Responses:**
-- `400 Bad Request` — missing events field, empty list, invalid format
-- `413 Payload Too Large` — request body > 1MB
-- `422 Unprocessable Entity` — all entries failed validation
-- `500 Internal Server Error` — storage write failure
+Each entry is one JSON line in `<active TokenPak home>/entries/YYYY-MM-DD.jsonl`.
+The file uses the calendar date in the supplied timestamp. Set
+`TOKENPAK_ENTRIES_DIR` to choose an explicit directory for both ingest
+and query. Include only the metadata you want stored in plaintext.
 
----
+## Handle failures without duplicating a batch
 
-## Storage
-
-Ingest entries are stored in append-only JSONL files:
-
-```
-~/vault/.tokenpak/entries/YYYY-MM-DD.jsonl
-```
-
-Each line is a valid JSON object with all submitted fields plus:
-- `id` — UUID assigned at write time (or provided in request)
-
-Example file content:
-```jsonl
-{"id":"550e8400-e29b-41d4-a716-446655440000","model":"claude-3-opus","tokens":5000,"cost":0.15,"timestamp":"2026-03-10T15:37:00+00:00"}
-{"id":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","model":"gpt-4","tokens":3000,"cost":0.12,"timestamp":"2026-03-10T15:37:01+00:00"}
-```
-
----
-
-## Request Validation
-
-### Single Entry (/ingest)
-
-1. **Structure:** Must be a JSON object
-2. **Required fields:** model, tokens, cost
-3. **Type checks:**
- - `model` — non-empty string
- - `tokens` — non-negative integer
- - `cost` — non-negative number (int or float)
- - `timestamp` — ISO 8601 string (if provided)
-4. **Timestamp format:** Must be valid ISO 8601 (e.g., `2026-03-10T15:37:00Z` or `2026-03-10T15:37:00+00:00`)
-
-### Batch Entry (/ingest/batch)
-
-1. **Structure:** Must be a JSON object with `events` key
-2. **Events array:**
- - Required, non-empty list
- - Max 1000 entries
- - Each entry validated as above
-3. **Partial failure handling:**
- - Individual entry errors don't stop the batch
- - All valid entries are written to JSONL
- - Errors are returned alongside successful IDs
-
----
-
-## Error Shapes
-
-All errors follow a consistent JSON structure:
-
-**Single entry error:**
-```json
-{
- "error": "human-readable error message"
-}
-```
-
-**Batch error (all failed):**
-```json
-{
- "error": "all events failed: event[0]: ...; event[1]: ..."
-}
-```
-
----
-
-## Integration with tokenpak.proxy.py
-
-### Routing
-
-The proxy detects and routes ingest requests early in `do_POST()`:
-
-```python
-if self.path == "/ingest" or self.path == "/ingest/batch":
- self._ingest(self.path)
-```
-
-### Session Tracking
-
-Ingest entries are tracked in the global SESSION dict:
-```python
-SESSION["ingest_entries"] # Count of successfully written entries
-```
-
-This is included in health/stats responses for monitoring.
-
----
-
-## Testing
-
-Run the full test suite:
-
-```bash
-cd /path/to/tokenpak
-python3 -m pytest tests/test_ingest_tokenpak.proxy.py -v
-```
-
-Tests cover:
-- ✅ Single entry write and persistence
-- ✅ Batch writes with multiple entries
-- ✅ Timestamp-based JSONL file routing
-- ✅ Input validation (required fields, types, ranges)
-- ✅ JSONL format correctness
-- ✅ Error handling and reporting
-- ✅ Optional field acceptance
-- ✅ Entry ID generation and preservation
-
----
-
-## Usage Examples
-
-### Using curl
-
-**Single entry:**
-```bash
-curl -X POST http://localhost:8766/ingest \
- -H "Content-Type: application/json" \
- -d '{
- "model": "claude-3-opus",
- "tokens": 1000,
- "cost": 0.03,
- "agent": "my-agent"
- }'
-```
-
-**Batch entries:**
-```bash
-curl -X POST http://localhost:8766/ingest/batch \
- -H "Content-Type: application/json" \
- -d '{
- "events": [
- {"model": "claude-3-opus", "tokens": 1000, "cost": 0.03},
- {"model": "gpt-4", "tokens": 500, "cost": 0.02}
- ]
- }'
-```
-
-### Using Python
-
-```python
-import requests
-
-# Single entry
-resp = requests.post(
- "http://localhost:8766/ingest",
- json={
- "model": "claude-3-opus",
- "tokens": 1000,
- "cost": 0.03,
- "agent": "my-agent"
- }
-)
-print(resp.json()) # {"status": "ok", "ids": [...]}
-
-# Batch
-resp = requests.post(
- "http://localhost:8766/ingest/batch",
- json={
- "events": [
- {"model": "claude-3-opus", "tokens": 1000, "cost": 0.03},
- {"model": "gpt-4", "tokens": 500, "cost": 0.02}
- ]
- }
-)
-print(resp.json()) # {"status": "ok", "ids": [...]}
-```
-
----
-
-## Implementation Details
-
-### File Structure in tokenpak.proxy.py
-
-1. **Handler methods** (class ForwardProxyHandler):
- - `_ingest(path)` — Router for /ingest endpoints
- - `_ingest_single(payload)` — Handle single entry requests
- - `_ingest_batch(payload)` — Handle batch requests
-
-2. **Storage function** (module-level):
- - `_ingest_write_entry(entry)` — Write entry to JSONL, return ID
-
-3. **Configuration**:
- - `INGEST_ENTRIES_DIR` — ~/vault/.tokenpak/entries
- - Entries grouped by date (timestamp.split('T')[0])
-
----
-
-## Migration Notes
-
-### From Legacy API
-
-The legacy API used FastAPI and ran as a standalone service. The tokenpak.proxy integration:
-
-- ✅ Preserves all endpoint behavior
-- ✅ Reuses the same storage format (JSONL)
-- ✅ Maintains validation logic
-- ✅ Simplifies deployment (one process instead of two)
-- ✅ Adds session tracking/metrics
-
-### Compatibility
-
-- Existing clients using `/ingest` endpoints continue to work unchanged
-- Storage location and format are identical
-- No breaking changes to request/response schemas
-
----
-
-## Monitoring
-
-Check ingest activity via `/health` or `/stats`:
-
-```bash
-curl http://localhost:8766/health
-```
-
-Look for:
-```json
-{
- "stats": {
- "ingest_entries": 42,
- ...
- }
-}
-```
-
----
-
-## Future Enhancements
-
-Potential improvements:
-- [ ] Rate limiting per agent/provider
-- [ ] Cost aggregation/reporting endpoints
-- [ ] Data export/backup tools
-- [ ] Real-time ingest stream (Server-Sent Events)
-- [ ] Batch acknowledgment with retry tokens
+- A malformed request or a validation error returns a 4xx response before
+  the first write. Correct the input before retrying.
+- Consecutive entries for the same date in a batch are
+  flushed and synced together. A storage failure returns HTTP 500. The
+  response includes `ids` for the confirmed prefix, `failed_index` for the
+  first unconfirmed position (zero-based), and `unconfirmed` for the number
+  of attempted writes without confirmation. The standalone app nests these
+  fields under `detail`.
+- A failed sync or a lost connection can leave rows on disk. Compare your
+  event IDs with the saved rows before resending anything. After an error
+  the writer stops, so later groups have not been submitted.
