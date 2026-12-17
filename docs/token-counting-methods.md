@@ -42,6 +42,9 @@ System, developer and instruction text stay in the fixed portion of the
 reroute estimate. Only the most recent message counts as the current turn.
 The forecast honors `max_tokens`, `max_output_tokens` and `max_completion_tokens`.
 It leaves out binary media, opaque signatures and provider message framing.
+Other block types, such as server tool results and types added later, count
+their `text` or `content` field as text, as earlier releases did. This
+includes the encrypted content of web search results.
 Use the provider's final usage for billing.
 
 `GET /cache-stats` includes `token_cache_hits` and `token_cache_misses`.
