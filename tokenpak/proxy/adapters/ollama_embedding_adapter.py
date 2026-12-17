@@ -23,8 +23,9 @@ class OllamaEmbeddingAdapter(EmbeddingAdapter):
     Schema:   OpenAI-compatible on both request and response sides
 
     is_available() returns True when:
-      - TOKENPAK_OLLAMA_URL is set in the environment, OR
-      - the default Ollama URL responds to a HEAD/GET request
+      - TOKENPAK_OLLAMA_URL names a server, OR
+      - the setting is absent and the default server responds.
+    An explicitly blank setting disables Ollama discovery.
     """
 
     source_format = "ollama-embeddings"
@@ -93,20 +94,21 @@ class OllamaEmbeddingAdapter(EmbeddingAdapter):
         return "nomic-embed-text"
 
     def get_default_upstream(self) -> str:
-        return os.environ.get("TOKENPAK_OLLAMA_URL", _DEFAULT_OLLAMA_URL)
+        return os.environ.get("TOKENPAK_OLLAMA_URL", _DEFAULT_OLLAMA_URL).strip()
 
     def is_available(self) -> bool:
         """Return True if Ollama is reachable.
 
         Checks in order:
-          1. TOKENPAK_OLLAMA_URL env var is set — explicit config means available.
-          2. Try a lightweight HTTP request to the default Ollama URL.
+          1. Honor an explicit URL, including an empty value that disables the provider.
+          2. When unset, probe the default Ollama URL.
         Returns False on any connection error (Ollama may not be running).
         """
-        if os.environ.get("TOKENPAK_OLLAMA_URL"):
-            return True
+        configured = os.environ.get("TOKENPAK_OLLAMA_URL")
+        if configured is not None:
+            return bool(configured.strip())
         try:
-            urlopen(f"{_DEFAULT_OLLAMA_URL}/v1/models", timeout=2)
-            return True
+            with urlopen(f"{_DEFAULT_OLLAMA_URL}/v1/models", timeout=2):
+                return True
         except (URLError, OSError):
             return False
