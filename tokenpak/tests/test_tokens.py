@@ -169,3 +169,31 @@ class TestCacheManagement:
         tok.count_tokens(text)
         after = tok.cache_info().hits
         assert after == before + 1
+
+
+# ---------------------------------------------------------------------------
+# Special-token markup is text
+# ---------------------------------------------------------------------------
+
+
+class _RefusingEncoder:
+    """Refuse special-token text in encode() as tiktoken does."""
+
+    def encode(self, text, **kwargs):
+        if "<|endoftext|>" in text:
+            raise ValueError("Encountered text corresponding to disallowed special token")
+        return self.encode_ordinary(text)
+
+    def encode_ordinary(self, text):
+        return text.split()
+
+
+def test_special_token_markup_is_counted_as_text():
+    text = "a note that quotes <|endoftext|> in a sentence"
+    tok.clear_cache()
+    try:
+        with patch.object(tok, "_get_encoder", lambda: _RefusingEncoder()):
+            assert tok.count_tokens(text) == tok.count_tokens_uncached(text) == 8
+            assert tok.truncate_to_tokens(text, 4)[1] <= 4
+    finally:
+        tok.clear_cache()

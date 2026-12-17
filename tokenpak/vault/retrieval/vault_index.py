@@ -44,9 +44,10 @@ def _fallback_count_tokens(text: str) -> int:
 
 _count_tokens_impl: Callable[[str], int]
 try:
-    from tokenpak.core.tokens import count_tokens as _cached_count_tokens
+    from tokenpak.core.tokens import count_tokens_uncached
 
-    _count_tokens_impl = _cached_count_tokens
+    # Full documents and overlapping budget probes must not outlive a request.
+    _count_tokens_impl = count_tokens_uncached
 except ImportError:
     _count_tokens_impl = _fallback_count_tokens
 
@@ -600,42 +601,21 @@ class VaultIndex:
         Search vault and compile injection text within budget.
         Returns (injection_text, tokens_used, source_refs).
         """
+        from tokenpak.vault.search import _render_injection
+
+        if budget <= 0 or top_k <= 0:
+            return "", 0, []
         results = self.search(query, top_k=top_k, min_score=min_score)
-        if not results:
-            return "", 0, []
-
-        injection_parts: List[str] = []
-        tokens_used = 0
-        source_refs: List[str] = []
-
-        for block, score in results:
-            # Fetch content from LRU cache (Tier 2) or disk (Tier 3) — never from block dict
-            content = self._get_content(block["block_id"])
-            block_tokens = block["raw_tokens"]
-
-            # Budget check
-            remaining = budget - tokens_used
-            if remaining <= 100:
-                break
-
-            # Truncate if needed
-            if block_tokens > remaining:
-                # Rough char-to-token truncation
-                char_limit = remaining * 4
-                content = content[:char_limit].rsplit("\n", 1)[0]
-                block_tokens = count_tokens(content)
-
-            source_path = block["source_path"]
-            injection_parts.append(f"--- [{source_path}] (relevance: {score:.1f}) ---\n{content}")
-            tokens_used += block_tokens
-            source_refs.append(source_path)
-
-        if not injection_parts:
-            return "", 0, []
-
-        header = "\n\n## Retrieved Context\n"  # fixed header for cache stability
-        injection_text = header + "\n\n".join(injection_parts)
-        # Recount with header
-        tokens_used = count_tokens(injection_text)
-
-        return injection_text, tokens_used, source_refs
+        # Index rows only hold metadata. Hydrate each ranked block lazily and
+        # never add plaintext to the persistent block dictionaries.
+        rows = (
+            (
+                {
+                    "source_path": block["source_path"],
+                    "content": self._get_content(block["block_id"]),
+                },
+                score,
+            )
+            for block, score in results
+        )
+        return _render_injection(rows, budget, count_tokens)
