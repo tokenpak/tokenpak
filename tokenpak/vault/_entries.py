@@ -102,15 +102,20 @@ def validate(entry: dict[str, Any]) -> None:
             cached = extra["cache_tokens"]
             if not isinstance(cached, int) or cached < 0 or not _number(cached):
                 raise ValueError("extra.cache_tokens must be a nonnegative integer")
-        for key in ("compression_pct", "compression_ratio"):
-            if key in extra and not _number(extra[key]):
-                raise ValueError(f"extra.{key} must be a finite number")
+        if "compression_pct" in extra and not _number(extra["compression_pct"]):
+            raise ValueError("extra.compression_pct must be a finite number")
+        # Null means not measured; the compression aggregates leave it out.
+        ratio = extra.get("compression_ratio")
+        if ratio is not None and not _number(ratio):
+            raise ValueError("extra.compression_ratio must be a finite number or null")
     _encode(entry)
 
 
-# Directories whose new entries this process has not yet synced, in order.
-# Only accessed under _writer. A failed sync stays here for the next writer.
-_UNSYNCED: dict[Path, None] = {}
+# Day files whose directories this process has synced, with the file identity.
+# Only accessed under _writer. Another worker may have created a file or its
+# folders and failed to sync them, so each process syncs before its first
+# receipt in a file. A failed sync is not recorded, so the next write repeats it.
+_SYNCED: dict[Path, tuple[int, int]] = {}
 
 
 def _sync_directory(folder: Path) -> None:
@@ -126,25 +131,25 @@ def _sync_directory(folder: Path) -> None:
         os.close(descriptor)
 
 
-def _sync_new_entries() -> None:
-    for folder in list(_UNSYNCED):
-        _sync_directory(folder)
-        del _UNSYNCED[folder]
+def _sync_parents(path: Path) -> None:
+    """Sync each directory that holds the day file, outermost first."""
+    for parent in reversed(path.parent.parents):
+        try:
+            _sync_directory(parent)
+        except PermissionError:
+            # A directory this process may not open cannot be synced by it.
+            continue
+    _sync_directory(path.parent)
+    if path.is_symlink():
+        # A link to a missing file creates its target beside the target's path.
+        _sync_directory(Path(os.path.realpath(path)).parent)
 
 
 @contextmanager
 def _writer(folder: Path) -> Iterator[None]:
     """Serialize whole records across threads and cooperating worker processes."""
     with _APPEND_LOCK:
-        missing = []
-        for candidate in (folder, *folder.parents):
-            if candidate.exists():
-                break
-            missing.append(candidate)
         folder.mkdir(parents=True, exist_ok=True)
-        # Each new directory is an entry in its parent, outermost first.
-        for created in reversed(missing):
-            _UNSYNCED[created.parent] = None
         # Keep this file in place so every writer locks the same inode.
         # Closing the descriptor releases either OS lock, including on errors.
         with (folder / ".ingest.lock").open("a+b") as lock:
@@ -162,14 +167,12 @@ def _writer(folder: Path) -> Iterator[None]:
 
 @contextmanager
 def _day_file(path: Path) -> Iterator[BinaryIO]:
-    """Append whole lines and sync them, with any new directory entry, before receipts."""
-    if not path.exists():
-        # A link to a missing file creates its target beside the target's path.
-        _UNSYNCED[Path(os.path.realpath(path)).parent if path.is_symlink() else path.parent] = None
+    """Append whole lines and sync them, with the file's directories, before receipts."""
     with path.open("ab") as stream:
         # Another program can rewrite the log and keep its size and times, so
         # always check the final byte rather than trusting file metadata.
-        if os.fstat(stream.fileno()).st_size:
+        info = os.fstat(stream.fileno())
+        if info.st_size:
             with path.open("rb") as prior:
                 prior.seek(-1, os.SEEK_END)
                 if prior.read(1) != b"\n":
@@ -178,7 +181,10 @@ def _day_file(path: Path) -> Iterator[BinaryIO]:
         yield stream
         stream.flush()
         os.fsync(stream.fileno())
-    _sync_new_entries()
+    identity = (info.st_dev, info.st_ino)
+    if _SYNCED.get(path) != identity:
+        _sync_parents(path)
+        _SYNCED[path] = identity
 
 
 def _with_time(entry: dict[str, Any]) -> dict[str, Any]:
