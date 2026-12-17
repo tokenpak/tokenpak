@@ -5434,7 +5434,7 @@ def cmd_leaderboard(args: CommandArgs) -> None:
     model_stats.sort(key=lambda x: cast(float, x["cost"]), reverse=True)
 
     print(f"TokenPak model usage — last {days} day(s)")
-    print("─" * 62)
+    _report_text("─" * 62)
     print("Cost is billed tokens priced at published rates. Savings are")
     print("measured from recorded baselines; blank means not measured.")
     print()
@@ -5444,7 +5444,7 @@ def cmd_leaderboard(args: CommandArgs) -> None:
     for stat in model_stats:
         saved = stat["saved"]
         saved_col = f"${saved:>10.4f}" if isinstance(saved, (int, float)) else f"{'—':>11}"
-        print(
+        _report_text(
             f"{cast(str, stat['model']):<26} {cast(int, stat['requests']):>9} "
             f"${cast(float, stat['cost']):>10.4f} {saved_col}"
         )

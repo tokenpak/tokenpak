@@ -298,7 +298,8 @@ def get_model_usage(
         window = _date_window(days)
         cur = conn.cursor()
         try:
-            columns = {row[1] for row in cur.execute("PRAGMA table_info(requests)")}
+            # SQLite matches column names without regard to case.
+            columns = {row[1].lower() for row in cur.execute("PRAGMA table_info(requests)")}
             latency = "AVG(latency_ms)" if "latency_ms" in columns else "NULL"
             cur.execute(
                 "SELECT model, COUNT(*) as cnt, "
@@ -512,7 +513,8 @@ def get_model_compression_breakdown(
         window = _date_window(days)
         cur = conn.cursor()
         try:
-            columns = {row[1] for row in cur.execute("PRAGMA table_info(requests)")}
+            # SQLite matches column names without regard to case.
+            columns = {row[1].lower() for row in cur.execute("PRAGMA table_info(requests)")}
             if "compressed_tokens" not in columns:
                 # A legacy requests table (or none at all) recorded no
                 # compression, so there is nothing to break down per model.
