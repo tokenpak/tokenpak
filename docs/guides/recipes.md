@@ -74,9 +74,9 @@ Operations run in the order you list them. Some useful starting points are below
 | `strip_comments` | Lines starting with optional whitespace and `#` disappear. This also removes shebangs and Markdown headings. |
 | `deduplicate_lines` | Only the first copy of a line survives, comparing trimmed text. |
 | `truncate_lines` | Set a positive integer `max_length` for each line. |
-| `keyword_filter` | Set `keep_keywords` to a nonempty list of strings worth retaining. |
+| `keyword_filter` | Set `keep_keywords` to a non-empty list of strings worth retaining. Without keywords the operation does nothing. |
 | `json_compact` | Valid JSON is serialized without formatting whitespace. |
-| `regex_replace` | Check both the changed lines and lines you expect to stay intact. A pattern of only whitespace, such as `"\t"`, is valid; an empty pattern is not. |
+| `regex_replace` | Check both the changed lines and lines you expect to stay intact. A pattern of only whitespace, such as `"\t"`, is valid. An empty pattern matches at every position, so validation warns about it. |
 
 For example, replace the operations in `spaces.yaml` with the following to remove a log prefix while keeping each message.
 
@@ -89,7 +89,9 @@ For example, replace the operations in `spaces.yaml` with the following to remov
     - type: collapse_whitespace
 ```
 
-Single-quoted YAML keeps the backslash in the regular expression. Validate after editing. The SDK checks regex syntax, flag names and group references. A custom operation can require a separate engine. The local preview warns when it skips one.
+Single-quoted YAML keeps the backslash in the regular expression. Write `flags` as a list of names: `IGNORECASE`, `MULTILINE`, `DOTALL`, `ASCII`, `UNICODE`, `VERBOSE`, or their letters `I`, `M`, `S`, `A`, `U`, `X`. Text such as `IM` is read one letter at a time, so it sets IGNORECASE and MULTILINE. `MULTILINE` and `DOTALL` as text name that flag. Names are case sensitive. Other names, such as `ignorecase` or `re.MULTILINE`, have no effect, as in TokenPak 1.35, and validation warns about them.
+
+Validate after editing. Validation warns about a regular expression or group reference that cannot run, and the local preview skips that operation. A custom operation can require a separate engine. The local preview warns when it skips one.
 
 ## Testing & Benchmarking
 
@@ -116,7 +118,9 @@ tokenpak recipe list --json
 
 The list includes the bundled catalog and any local YAML files in the `recipes` directory under your active TokenPak home. A local recipe with a matching name shadows the packaged one. Local files load in file name order, and a later valid file replaces an earlier one with the same name. To try a project recipe, validate it first, copy its YAML into that directory, and run `list` in a new process. Move the local copy out to restore the packaged definition. Listing a recipe does not turn on proxy compression.
 
-An invalid local file never brings back the packaged recipe. Its name becomes unavailable: `list` names the file and the error (under `unavailable` with `--json`), `validate`, `test` and `benchmark` fail for that name, and a route policy that names it skips it. Fix or remove the file to use the name again. When TokenPak cannot read the `name` field, it uses the file name without its extension.
+An invalid local file never brings back the packaged recipe. Its name becomes unavailable: `list` names the file and the error (under `unavailable` with `--json`), `validate`, `test` and `benchmark` fail for that name, and a route policy that names it skips it. Fix or remove the file to use the name again. The name is the file's `name` field. When YAML cannot read the file, or `name` is not text, TokenPak uses the last top-level `name:` line as written, such as `2024`. It uses the file name without its extension only when no name can be read.
+
+A local file is invalid when TokenPak 1.35 also refused or failed on it: the file is not UTF-8 YAML or not a mapping; a field is missing; `name` or `category` is empty; `name` is not text; `pattern.match` is missing or unknown; the entries of that mode (`extensions`, `filenames`, `keywords` or `path_patterns`) are missing, `null` or a number, hold an entry that is not text (except in `filenames`) or hold a path pattern that does not compile; `action.operations` is not a list or an operation has no `type`; or `compression_hint` is empty or is not a number from 0.0 to 1.0. Text that UTF-8 cannot encode in `name`, `category` or `description` is also invalid. Other shapes that 1.35 accepted still load and work as they did in 1.35, with a warning that names the file and the field. `validate` reports it, and each command that loads recipes, including the proxy, logs it. Examples are an empty `description`, `extensions: .py` (read one character at a time), an empty list of entries, `max_length: "120"`, `flags: [re.MULTILINE]` (no effect) and a `keyword_filter` without `keep_keywords` (does nothing). When an operation setting could not run in 1.35, such as `replacement: null`, the local preview skips that operation and warns.
 
 Share the YAML with an example input, expected output, and one test where the pattern should miss. This makes changes reviewable without using production traffic.
 

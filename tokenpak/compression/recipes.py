@@ -6,6 +6,7 @@ Adapted from TokenPak recipe_engine.py. No external package references.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, cast
@@ -216,12 +217,64 @@ def user_recipes_dir() -> Path:
     return _paths.home() / _USER_RECIPES_SUBDIR
 
 
+_NAME_LINE = re.compile(r"""^(?:name|"name"|'name')[ \t]*:(?:[ \t]+(.*))?$""")
+
+
+def _scanned_name(path: Path) -> str:
+    """Return the value of the last top-level ``name:`` line, as written.
+
+    Used when YAML cannot read the file or its name is not text. Returns ""
+    when no such line has a value.
+    """
+    try:
+        text = path.read_bytes().decode("utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+    found = ""
+    for line in text.splitlines():
+        match = _NAME_LINE.match(line)
+        if match is None:
+            continue
+        value = (match.group(1) or "").strip()
+        written = re.sub(r"[ \t]+#.*$", "", value).strip()
+        try:
+            parsed = yaml.safe_load(value) if value else None
+        except (yaml.YAMLError, RecursionError, ValueError, OverflowError):
+            # A quoted name with a bad escape is still a name; a broken list,
+            # mapping, tag or alias is not.
+            if len(written) > 1 and written[0] == written[-1] and written[0] in "'\"":
+                parsed = written[1:-1]
+            elif written[:1] in tuple("[]{}|>&*!%@`,#'\""):
+                parsed = None
+            else:
+                parsed = written
+        if parsed is None:
+            found = ""
+        elif isinstance(parsed, str):
+            found = parsed.strip()
+        else:
+            found = written
+    return found
+
+
 def _declared_name(raw: object, path: Path) -> str:
-    """Return the recipe name an overlay file declares, or its file stem."""
+    """Return the recipe name an overlay file declares, or its file stem.
+
+    A name that YAML reads as text is used as it is. Otherwise the last
+    top-level ``name:`` line of the file gives the name as written, for
+    example ``2024`` or a name before a YAML error. The file stem is used only
+    when no name can be read. A name that UTF-8 cannot encode, or that has
+    bytes UTF-8 cannot read, cannot match a valid recipe, so the stem is used.
+    """
     name = raw.get("name") if isinstance(raw, dict) else None
-    if isinstance(name, str) and name.strip():
-        return name.strip()
-    return path.stem
+    if not isinstance(name, str) or not name.strip():
+        name = _scanned_name(path)
+    name = name.strip()
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return path.stem
+    return name if name and "\ufffd" not in name else path.stem
 
 
 @dataclass(frozen=True)
@@ -301,6 +354,7 @@ class CompressionRecipeEngine:
     def __init__(self) -> None:
         self._recipes: dict[str, CompressionRecipe] = {}
         self._invalid: dict[str, str] = {}
+        self._warnings: dict[str, list[str]] = {}
         self._loaded = False
         self._overlay_dir: Path | None = None
 
@@ -316,8 +370,12 @@ class CompressionRecipeEngine:
         a valid file replaces an earlier recipe of the same name, and an
         invalid file makes its recipe name unavailable instead of leaving an
         earlier definition in place. The name is the file's ``name`` field, or
-        the file name without its extension when that field cannot be read.
-        ``invalid_recipes`` reports each unavailable name with its error.
+        the file name without its extension when no name can be read.
+        ``invalid_recipes`` reports each unavailable name with its error. A
+        valid file accepted later clears that report, except when another file
+        in the same load made the name unavailable. A file that v1.35.0 also
+        accepted loads with the warnings that ``recipe_warnings`` returns; for
+        a user file, they are logged with the file name.
         """
         root = Path(path) if path is not None else _OSS_RECIPES_DIR
         if not root.exists() or not root.is_dir():
@@ -333,7 +391,7 @@ class CompressionRecipeEngine:
             raw: object = None
             try:
                 raw = RecipeSDK._parse_file(recipe_file)
-                data, _ = RecipeSDK._check_document(raw)
+                data, warnings = RecipeSDK._check_document(raw)
                 recipe = CompressionRecipe.from_dict(data, source=str(recipe_file))
             except (TypeError, ValueError) as exc:
                 if not override_existing:
@@ -351,6 +409,18 @@ class CompressionRecipeEngine:
             if recipe.name in self._recipes and not override_existing:
                 logger.warning("Duplicate recipe name %r — skipping %s", recipe.name, recipe_file)
                 continue
+            if recipe.name in self._invalid and not override_existing:
+                logger.warning(
+                    "Recipe %r stays unavailable because a user recipe file is invalid; "
+                    "skipping %s",
+                    recipe.name,
+                    recipe_file,
+                )
+                continue
+            if override_existing:
+                warnings = [f"{recipe_file}: {warning}" for warning in warnings]
+                for warning in warnings:
+                    logger.warning("User recipe %s", warning)
             if recipe.name in sources:
                 logger.warning(
                     "User recipe %s replaces %s with the same name %r",
@@ -361,10 +431,13 @@ class CompressionRecipeEngine:
             if override_existing:
                 sources[recipe.name] = recipe_file
             self._recipes[recipe.name] = recipe
+            self._warnings[recipe.name] = warnings
+            self._invalid.pop(recipe.name, None)
             loaded += 1
 
         for name, problem in rejected.items():
             self._recipes.pop(name, None)
+            self._warnings.pop(name, None)
             self._invalid[name] = problem
 
         self._loaded = True
@@ -374,6 +447,14 @@ class CompressionRecipeEngine:
         """Return each recipe name that an invalid user file made unavailable."""
         self._ensure_loaded()
         return dict(self._invalid)
+
+    def recipe_warnings(self, name: str) -> list[str]:
+        """Return the warnings of the loaded recipe *name*.
+
+        A warning of a user file starts with the file name.
+        """
+        self._ensure_loaded()
+        return list(self._warnings.get(name, []))
 
     def load_defaults(self) -> None:
         """Load packaged OSS recipes plus the optional user overlay directory."""
