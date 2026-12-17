@@ -1,24 +1,39 @@
 # Token-counting method reconciliation
 
-TokenPak counts tokens three different ways in different places, chosen for
-different tradeoffs (accuracy vs. speed vs. no-network-dependency vs.
-provider-agnosticism). This note names where each method is load-bearing so
-the tradeoffs are visible in one place, rather than only inside each call
-site's local comment. **This is a reference note, not a consolidation** — the
-three methods stay independent; nothing here changes behavior.
+Choose an estimator based on which text or bytes you have and how the result
+will be used. A local estimate can guide prompt sizing. The provider's usage
+record tells you what was actually billed.
 
 ## The three methods
 
 | Method | What it measures | Typical error vs. real provider tokenization |
 |---|---|---|
-| `tiktoken` | Real BPE tokenization via the `tiktoken` library | Exact for OpenAI-family models; a close approximation for other providers (no official Anthropic/Google tokenizer is vendored) |
-| chars ÷ 4 | `len(text) // 4` over a Python string | Commonly cited as within a few percent for English prose; degrades for code, non-English text, and dense JSON/markup |
-| bytes ÷ 4 | `len(text.encode("utf-8")) // 4` (or a raw byte length already on hand) | Similar to chars/4 for ASCII text; more correct than chars/4 for multibyte (non-ASCII) text, since it counts encoded bytes rather than code points |
+| `tiktoken` | Real BPE tokenization via the `tiktoken` library | Exact for the chosen encoding and text. Model vocabularies and request framing differ |
+| chars ÷ 4 | `len(text) // 4` over a Python string | Rough approximation, especially sensitive to code and non-English text |
+| bytes ÷ 4 | `len(text.encode("utf-8")) // 4` (or a raw byte length already on hand) | Same as chars/4 on ASCII. Multibyte characters contribute more bytes, which may still overestimate or underestimate token counts |
 
-None of these is "the" token count — each caller picked the one that fits its
-constraint (speed, no `tiktoken` dependency, no network, byte-length already
-in hand, etc.). A caller that surfaces a count to a user should disclose
-which method produced it (several already do — see below).
+## Estimating a Messages request locally
+
+Send the same Messages JSON to `POST /v1/messages/count_tokens` and
+`POST /v1/messages/forecast`. Compare the `input_tokens` field and the
+`X-TokenPak-Token-Counter` response header. Both paths use the same local
+text estimate. Neither sends the prompt to a model provider.
+
+- `cl100k_base` means the optional tiktoken vocabulary loaded. Text that
+  looks like a special token in a code sample counts as ordinary text.
+- `chars/4` means each nonempty text component contributes its character
+  count divided by four, rounded down with a minimum of one. This can
+  underestimate multilingual text, code and dense JSON substantially.
+
+The estimate includes system and message text, tool names and descriptions,
+JSON schemas and arguments, nested tool results and text document sources.
+It leaves out binary media, opaque signatures and provider message framing.
+Use the provider's final usage for billing.
+
+`GET /cache-stats` includes `token_cache_hits` and `token_cache_misses`.
+These count reuse of local text counts across requests in this process.
+A hit saves local work. It says nothing about a provider's cached input or
+the cost of a request.
 
 ## Where `tiktoken` is load-bearing
 
@@ -38,8 +53,8 @@ or kept, and the dependency cost is acceptable:
   chunks/spans/blocks survive into the final packed prompt) is built on
   `tiktoken` counts, since these decisions directly shape the text sent
   onward to the provider.
-- **`tokenpak/proxy/token_cache.py`** — an LRU-cached counter consumed by the
-  request-forecast/spend-guard projection path.
+- **`tokenpak/proxy/token_cache.py`** — a bounded cache of numeric estimates
+  for local message counts and forecasts. It retains no prompt text.
 - **`tokenpak/proxy/intelligence/server.py`** — backs the `/v1/compress` and
   `/v1/budget` endpoints' trim-to-budget loop.
 - **`tokenpak/compression/evidence_pack.py`** — reporting/stats only (total

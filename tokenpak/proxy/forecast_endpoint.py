@@ -28,7 +28,9 @@ import json
 import sqlite3
 import threading
 from collections import deque
+from collections.abc import Iterator
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any, Union
 
@@ -45,52 +47,82 @@ _forecast_latencies: deque[float] = deque(maxlen=100)
 _forecast_latency_lock = threading.Lock()
 
 
-def count_request_tokens(body: dict[str, Any]) -> int:
-    """Count input tokens for a /v1/messages-shaped request body.
+def _content_parts(value: object) -> Iterator[tuple[str, bool]]:
+    """Yield text and cache markers. Never price binary media as base64 text."""
+    pending = [(value, False)]
+    while pending:
+        block, marked = pending.pop()
+        if isinstance(block, str):
+            if block:
+                yield block, marked
+        elif isinstance(block, list):
+            pending.extend((item, marked) for item in reversed(block))
+        elif isinstance(block, dict):
+            marked = marked or bool(block.get("cache_control"))
+            kind = block.get("type")
+            if kind in ("tool_use", "server_tool_use"):
+                name = block.get("name")
+                if isinstance(name, str) and name:
+                    yield name, marked
+                arguments = block.get("input")
+                if isinstance(arguments, (dict, list)):
+                    yield json.dumps(arguments, ensure_ascii=False, separators=(",", ":")), marked
+                elif isinstance(arguments, str) and arguments:
+                    yield arguments, marked
+            elif kind in ("image", "audio", "video", "redacted_thinking"):
+                continue
+            elif kind == "document":
+                source = block.get("source")
+                if isinstance(source, dict) and source.get("type") == "text":
+                    data = source.get("data")
+                    if isinstance(data, str) and data:
+                        yield data, marked
+            else:
+                text = block.get("text")
+                if isinstance(text, str) and text:
+                    yield text, marked
+                elif "content" in block:
+                    pending.append((block["content"], marked))
 
-    Handles both string content and list-of-content-block shapes.
-    Uses tokenpak.proxy.token_cache.count_tokens (tiktoken-backed, LRU-cached).
+
+def _request_parts(body: dict[str, Any]) -> Iterator[tuple[str, bool]]:
+    yield from _content_parts(body.get("system"))
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if isinstance(message, dict):
+                yield from _content_parts(message.get("content"))
+
+    tools = body.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            marked = bool(tool.get("cache_control"))
+            for field in ("name", "description"):
+                value = tool.get(field)
+                if isinstance(value, str) and value:
+                    yield value, marked
+            schema = tool.get("input_schema")
+            if isinstance(schema, dict):
+                yield json.dumps(schema, ensure_ascii=False, separators=(",", ":")), marked
+
+
+def _marked_tokens(body: dict[str, Any]) -> int:
+    from tokenpak.proxy.token_cache import count_tokens
+
+    return sum(count_tokens(text) for text, marked in _request_parts(body) if marked)
+
+
+def count_request_tokens(body: dict[str, Any]) -> int:
+    """Estimate Messages text, including tool arguments, results and schemas.
+
+    Provider-specific message framing, media and opaque signatures are excluded.
+    The count and forecast endpoints share this traversal.
     """
     from tokenpak.proxy.token_cache import count_tokens
 
-    total = 0
-
-    system = body.get("system", "")
-    if isinstance(system, str):
-        total += count_tokens(system)
-    elif isinstance(system, list):
-        for block in system:
-            if isinstance(block, dict):
-                text = block.get("text", "")
-                if isinstance(text, str):
-                    total += count_tokens(text)
-            elif isinstance(block, str):
-                total += count_tokens(block)
-
-    for msg in body.get("messages", []):
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content", "")
-        if isinstance(content, str):
-            total += count_tokens(content)
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict):
-                    text = block.get("text") or block.get("content") or ""
-                    total += count_tokens(str(text))
-                elif isinstance(block, str):
-                    total += count_tokens(block)
-
-    for tool in body.get("tools", []):
-        if not isinstance(tool, dict):
-            continue
-        total += count_tokens(tool.get("name", ""))
-        total += count_tokens(tool.get("description", ""))
-        schema = tool.get("input_schema", {})
-        if isinstance(schema, dict):
-            total += count_tokens(json.dumps(schema, separators=(",", ":")))
-
-    return total
+    return sum(count_tokens(text) for text, _ in _request_parts(body))
 
 
 def _quantile(sorted_vals: list[float], q: float) -> float:
@@ -109,7 +141,10 @@ def _quantile(sorted_vals: list[float], q: float) -> float:
 def _open_history_ro(db_path: Union[str, object]) -> tuple[sqlite3.Connection, set[str]] | None:
     """Open monitor.db read-only and return (conn, available_columns) or None."""
     try:
-        conn = sqlite3.connect(str(db_path), timeout=2)
+        path = Path(str(db_path)).absolute()
+        if not path.is_file():
+            return None
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
         try:
             conn.execute("PRAGMA query_only = ON")
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
@@ -587,29 +622,7 @@ def build_calibrated_request_forecast(
         model, max_tokens, db_path, session_id=session_id
     )
 
-    cache_creates_estimate = 0
-    system = body.get("system", "")
-    if isinstance(system, list):
-        for block in system:
-            if isinstance(block, dict) and block.get("cache_control"):
-                text = block.get("text", "")
-                if isinstance(text, str):
-                    from tokenpak.proxy.token_cache import count_tokens
-
-                    cache_creates_estimate += count_tokens(text)
-    for msg in body.get("messages", []):
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content", "")
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("cache_control"):
-                    block_text = block.get("text", "")
-                    if isinstance(block_text, str):
-                        from tokenpak.proxy.token_cache import count_tokens
-
-                        cache_creates_estimate += count_tokens(block_text)
-
+    cache_creates_estimate = _marked_tokens(body)
     cache_hit_likelihood = estimate_cache_hit_likelihood(model, db_path, session_id=session_id)
     cache_read_share = estimate_cache_read_share(model, db_path, session_id=session_id)
     cached_tokens = min(
@@ -700,29 +713,7 @@ def build_forecast_response(
         model, max_tokens, db_path, session_id=session_id
     )
 
-    cache_creates_estimate = 0
-    system = body.get("system", "")
-    if isinstance(system, list):
-        for block in system:
-            if isinstance(block, dict) and block.get("cache_control"):
-                text = block.get("text", "")
-                if isinstance(text, str):
-                    from tokenpak.proxy.token_cache import count_tokens
-
-                    cache_creates_estimate += count_tokens(text)
-    for msg in body.get("messages", []):
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content", "")
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("cache_control"):
-                    block_text = block.get("text", "")
-                    if isinstance(block_text, str):
-                        from tokenpak.proxy.token_cache import count_tokens
-
-                        cache_creates_estimate += count_tokens(block_text)
-
+    cache_creates_estimate = _marked_tokens(body)
     cache_hit_likelihood = estimate_cache_hit_likelihood(model, db_path, session_id=session_id)
     cache_read_share = estimate_cache_read_share(model, db_path, session_id=session_id)
     cached_tokens = min(
@@ -772,9 +763,11 @@ def resolve_default_session_id(db_path: Union[str, object, None]) -> tuple[str, 
     """
     if db_path is None:
         return "", "monitor ledger is not configured"
-    path = str(db_path)
+    path = Path(str(db_path)).absolute()
     try:
-        conn = sqlite3.connect(path, timeout=5.0)
+        if not path.is_file():
+            return "", "monitor ledger is unavailable"
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5.0)
         try:
             table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests'"
@@ -789,7 +782,7 @@ def resolve_default_session_id(db_path: Union[str, object, None]) -> tuple[str, 
             ).fetchone()
         finally:
             conn.close()
-    except sqlite3.Error as exc:
+    except (OSError, sqlite3.Error) as exc:
         return "", f"monitor ledger read failed: {type(exc).__name__}"
     if row is None or not str(row[0]).strip():
         return "", "no completed session rows exist yet"
