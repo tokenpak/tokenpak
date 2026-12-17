@@ -2,6 +2,7 @@
 """Exercise the local and Obsidian connectors on an actual directory tree."""
 
 import os
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,9 @@ import pytest
 from tokenpak.sources.base import ConnectorConfig
 from tokenpak.sources.local import LocalConnector
 from tokenpak.sources.obsidian import ObsidianConnector
+
+# Windows refuses os.symlink without Developer Mode or the symlink privilege.
+ERROR_PRIVILEGE_NOT_HELD = 1314
 
 
 def write(root, *paths):
@@ -20,6 +24,23 @@ def write(root, *paths):
 
 def connector(root, **settings):
     return LocalConnector(ConnectorConfig("local", str(root), **settings))
+
+
+def link(target, path, *, directory=False):
+    """Create a symbolic link. Skip only where Windows does not let this account make one."""
+    try:
+        os.symlink(target, path, target_is_directory=directory)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == ERROR_PRIVILEGE_NOT_HELD:
+            pytest.skip(
+                "os.symlink needs Developer Mode or SeCreateSymbolicLinkPrivilege on Windows; "
+                "CI on Linux runs this test"
+            )
+        raise
+
+
+def listing(source):
+    return [(file.path, file.source_id) for file in source.list_files()]
 
 
 def test_default_glob_visits_root_and_descendants_in_repeatable_order(tmp_path):
@@ -73,16 +94,111 @@ def test_delta_sync_handles_utc_and_explicit_offsets(tmp_path):
 
 def test_epoch_is_a_real_cutoff(tmp_path, monkeypatch):
     write(tmp_path, "before.md")
-    original = Path.lstat
+    original = os.stat
 
-    def lstat(path):
-        info = original(path)
-        if path.name == "before.md":
+    def stat(path, *args, **kwargs):
+        info = original(path, *args, **kwargs)
+        # Only a stat that follows links sees the old time, as for a linked file
+        # whose target is older than the link itself.
+        if (
+            kwargs.get("follow_symlinks", True)
+            and isinstance(path, (str, os.PathLike))
+            and Path(path).name == "before.md"
+        ):
             return os.stat_result((*info[:8], -1, info.st_ctime))
         return info
 
-    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(os, "stat", stat)
     assert list(connector(tmp_path).list_files("1970-01-01T00:00:00Z")) == []
+
+
+@pytest.mark.parametrize("make", [LocalConnector, ObsidianConnector])
+def test_links_to_regular_files_are_listed_under_the_link_path(tmp_path, make):
+    vault, outside = tmp_path / "vault", tmp_path / "outside"
+    write(vault, "notes/real.md")
+    outside.mkdir()
+    target = outside / "target.md"
+    target.write_bytes(b"linked note body")
+    os.utime(target, (1704067200, 1704067200))
+    link(target, vault / "linked.md")  # absolute target outside the root
+    link(Path("notes", "real.md"), vault / "alias.md")  # relative target inside the root
+    source = make(ConnectorConfig(make.name, str(vault)))
+    root = vault.resolve()
+
+    files = {file.path: file for file in source.list_files()}
+    assert list(files) == ["alias.md", "linked.md", "notes/real.md"]
+    linked = files["linked.md"]
+    # The key and the source ID name the link, as on main; size, time and
+    # content come from the target.
+    assert linked.source_id == str(root / "linked.md")
+    assert linked.size_bytes == len(b"linked note body")
+    assert linked.modified_at == datetime.fromtimestamp(1704067200).isoformat()
+    assert source.get_content(linked) == b"linked note body"
+    assert files["alias.md"].source_id == str(root / "alias.md")
+    assert source.get_content(files["alias.md"]) == "Résumé 💡".encode()
+    # The cutoff reads the target's time, not the time of the link itself.
+    assert [file.path for file in source.list_files("2024-01-01T00:00:01Z")] == [
+        "alias.md",
+        "notes/real.md",
+    ]
+
+
+@pytest.mark.parametrize("make", [LocalConnector, ObsidianConnector])
+def test_dangling_and_looping_file_links_are_skipped(tmp_path, make):
+    write(tmp_path, "note.md")
+    link(tmp_path / "missing.md", tmp_path / "dangling.md")
+    link(tmp_path / "self.md", tmp_path / "self.md")
+    link(tmp_path / "a.md", tmp_path / "b.md")
+    link(tmp_path / "b.md", tmp_path / "a.md")
+    source = make(ConnectorConfig(make.name, str(tmp_path)))
+    assert [file.path for file in source.list_files()] == ["note.md"]
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("make", [LocalConnector, ObsidianConnector])
+def test_directory_links_are_not_traversed(tmp_path, make):
+    vault, outside = tmp_path / "vault", tmp_path / "outside"
+    write(vault, "note.md", "sub/inner.md")
+    write(outside, "other.md")
+    link(outside, vault / "linked", directory=True)
+    link(vault, vault / "sub" / "loop", directory=True)
+    link(tmp_path / "gone", vault / "gone", directory=True)
+    source = make(ConnectorConfig(make.name, str(vault)))
+    assert [file.path for file in source.list_files()] == ["note.md", "sub/inner.md"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="drive letters and backslashes are Windows paths")
+def test_windows_spellings_of_the_root_give_the_same_keys(tmp_path):
+    write(tmp_path, "root.md", "notes/day/today.md")
+    native = str(tmp_path.resolve())
+    expected = listing(connector(native))
+    assert [path for path, _ in expected] == ["root.md", "notes/day/today.md"]
+    spellings = {
+        native.replace("\\", "/"),
+        native.replace("/", "\\"),
+        native[0].lower() + native[1:],
+        native[0].upper() + native[1:],
+        native + "\\",
+        native.replace("\\", "/", 1),
+    }
+    for spelling in spellings:
+        assert listing(connector(spelling)) == expected, spelling
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_root_reached_through_a_directory_link_gives_the_same_keys(tmp_path, kind):
+    real = tmp_path / "vault"
+    write(real, "root.md", "notes/today.md")
+    alias = tmp_path / "alias"
+    if kind == "junction":
+        if os.name != "nt":
+            pytest.skip("directory junctions exist only on Windows")
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(alias))
+    else:
+        link(real, alias, directory=True)
+    assert listing(connector(alias)) == listing(connector(real))
 
 
 def test_obsidian_note_types_and_embeds(tmp_path):
