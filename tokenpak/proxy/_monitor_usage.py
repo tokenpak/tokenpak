@@ -49,6 +49,7 @@ def metadata_rows(
                 "ttfb_ms",
                 "stream_duration_ms",
                 "compressed_tokens",
+                "guard_reservation_id",
                 "estimated_cost",
                 "cost_basis",
                 *USAGE_COLUMNS,

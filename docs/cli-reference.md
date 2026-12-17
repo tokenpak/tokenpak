@@ -490,11 +490,13 @@ Show context changes
 
 ### `tokenpak stats`
 
-Recent compression, request counts, errors, latency and proxy uptime
+Show live proxy statistics. If the proxy is offline, read up to 100 local receipts.
 
 **Flags:**
 
-- `--raw` — Output as JSON
+- `--local` — Read saved receipts without contacting the proxy
+- `--db` — Read a specific monitor database (implies --local)
+- `--raw`, `--json` — Output as JSON
 
 ### `tokenpak serve`
 
