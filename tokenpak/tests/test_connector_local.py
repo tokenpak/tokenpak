@@ -9,8 +9,6 @@ from tokenpak.sources.local import LocalConnector
 
 
 def _make_config(tmp_path, **kwargs):
-    # Include both root-level and nested files (fnmatch "**/*" only matches paths with /)
-    kwargs.setdefault("include_patterns", ["*", "**/*"])
     return ConnectorConfig(name="local", source_path=str(tmp_path), **kwargs)
 
 
