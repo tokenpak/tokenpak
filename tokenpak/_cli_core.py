@@ -31,6 +31,7 @@ from typing import (
     Sequence,
     Tuple,
     TypedDict,
+    TypeVar,
     cast,
 )
 
@@ -9427,6 +9428,22 @@ def cmd_agent_locks(args: CommandArgs) -> None:
         print(f"{path:<50} {lock.get('agent', '?'):<15} {remaining:>10.0f}s")
 
 
+_AgentReadResult = TypeVar("_AgentReadResult")
+
+
+def _read_agent_registry(read: Callable[..., _AgentReadResult]) -> _AgentReadResult:
+    """Read the agent registry strictly, so a damaged file is not shown as empty."""
+    try:
+        return read(strict=True)
+    except ValueError as exc:
+        print(
+            f"Error: {_display_text(str(exc))}. No agents were read and the file was left "
+            "unchanged; repair or move it, then try again.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
+
+
 def cmd_agent_list(args: CommandArgs) -> None:
     """List registered agents."""
     import json as json_mod
@@ -9435,9 +9452,9 @@ def cmd_agent_list(args: CommandArgs) -> None:
 
     registry = AgentRegistry()
     if args.all:
-        agents = registry.list_all()
+        agents = _read_agent_registry(registry.list_all)
     else:
-        agents = registry.list_active()
+        agents = _read_agent_registry(registry.list_active)
 
     if args.json:
         print(json_mod.dumps([a.to_dict() for a in agents], indent=2))
@@ -9523,7 +9540,11 @@ def cmd_agent_match(args: CommandArgs) -> None:
         required_providers=args.provider or [],
     )
 
-    matcher = CapabilityMatcher()
+    from tokenpak.orchestration.registry import get_registry
+
+    registry = get_registry()
+    _read_agent_registry(registry.list_all)
+    matcher = CapabilityMatcher(registry=registry)
     matches = matcher.match(requirements)
 
     if args.json:
