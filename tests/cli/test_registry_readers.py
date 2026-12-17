@@ -471,3 +471,38 @@ def test_reindex_counts_the_index_it_wrote(profile):
         project.add_block(block("project.md"))
     assert _cli_core._registry_file_count(LEGACY_CWD_DB_PATH) == 1
     assert not profile.exists()
+
+
+def test_watch_batches_of_index_files_do_not_reopen_the_index(profile, tmp_path, monkeypatch):
+    # The project index can sit inside the watched directory. Opening it touches
+    # its -wal and -shm files; a batch of only those must not open it again, or
+    # the watcher retriggers itself.
+    from tokenpak.core import registry as registry_module
+    from tokenpak.vault.watcher import VaultWatcher, WatcherConfig
+
+    index = tmp_path / ".tokenpak"
+    index.mkdir()
+    for name in ("registry.db", "registry.db-wal", "registry.db-shm"):
+        (index / name).write_bytes(b"")
+    opened = []
+    monkeypatch.setattr(
+        registry_module, "BlockRegistry", lambda *args, **kwargs: opened.append(args)
+    )
+    watcher = VaultWatcher(
+        WatcherConfig(watch_paths=[str(tmp_path)], db_path=str(index / "registry.db"))
+    )
+    watcher._reindex([str(index / name) for name in ("registry.db-wal", "registry.db-shm")])
+    assert opened == []
+
+
+def test_watch_batch_with_a_note_updates_the_chosen_index(profile, tmp_path):
+    from tokenpak.vault.watcher import VaultWatcher, WatcherConfig
+
+    db = tmp_path / "project.db"
+    note = tmp_path / "intro.md"
+    note.write_text("Use a violet checkerboard.", encoding="utf-8")
+    watcher = VaultWatcher(WatcherConfig(watch_paths=[str(tmp_path)], db_path=str(db)))
+    watcher._reindex([str(db) + "-wal", str(note)])
+    with BlockRegistry(str(db)) as store:
+        assert store.get_stats()["total_files"] == 1
+    assert not profile.exists()
