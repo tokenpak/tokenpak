@@ -29,6 +29,32 @@ def log(tmp_path, monkeypatch):
     return tmp_path / "compression_events.jsonl"
 
 
+@pytest.mark.parametrize("dirname", [".tpk", ".tokenpak"])
+def test_explicit_home_never_uses_another_installations_log(monkeypatch, tmp_path, dirname):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    elsewhere = tmp_path / dirname / "compression_events.jsonl"
+    elsewhere.parent.mkdir()
+    original = b'{"model":"customer"}\n{"model":"example","is_demo":true}\n'
+    elsewhere.write_bytes(original)
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    assert _proxy_stats.default_log_path() == elsewhere
+
+    scoped = tmp_path / "isolated"
+    monkeypatch.setenv("TOKENPAK_HOME", str(scoped))
+    assert _proxy_stats.default_log_path() == scoped / elsewhere.name
+    assert not ModelAnalyzer().load_from_file()
+    assert demo.demo_report()["events"] == 0
+    assert demo.clear_demo_data() == {"deleted_events": 0, "remaining_events": 0}
+    assert not scoped.exists()
+    assert demo.seed_demo_data(count=2, hours=1)["total_events"] == 2
+    assert _proxy_stats.CompressionStats().flush_shutdown_record({"event": "shutdown"})
+    assert demo.clear_demo_data() == {"deleted_events": 2, "remaining_events": 1}
+    assert json.loads((scoped / elsewhere.name).read_bytes()) == {"event": "shutdown"}
+    assert elsewhere.read_bytes() == original
+    assert list(elsewhere.parent.iterdir()) == [elsewhere]
+
+
 def _command(home, *flags, code=0):
     env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}
     env.update(

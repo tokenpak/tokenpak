@@ -476,6 +476,10 @@ def default_log_path() -> "_pathlib.Path":
     """
     from tokenpak import _paths
 
+    # A scoped profile can start empty even when the user's usual profile
+    # has a log. Keep reads, demo cleanup and shutdown appends together.
+    if _os.environ.get(_paths.ENV_VAR, "").strip():
+        return _paths.write_home() / "compression_events.jsonl"
     found = _paths.resolve_existing("compression_events.jsonl")
     return found if found is not None else _paths.write_home() / "compression_events.jsonl"
 
