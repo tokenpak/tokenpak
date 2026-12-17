@@ -615,7 +615,6 @@ MALFORMED = {
     "record=number": b'{"a1": 1}',
     "root=text": b'"agents"',
     "root=null": b"null",
-    "empty file": b"",
     "duplicate agent": b'{"a1": '
     + _record_text().encode()
     + b', "a1": '
@@ -736,6 +735,61 @@ class TestStoredRecordValidation:
             call(AgentRegistry(path=registry_path))
         assert registry_path.read_bytes() == before
         assert _staging_files(registry_path.parent) == []
+
+    @pytest.mark.parametrize("field", ["capabilities", "metadata"])
+    @pytest.mark.parametrize(
+        "value, key",
+        [
+            ({1: "new", "1": "old"}, "1"),
+            ({1.5: "new", "1.5": "old"}, "1.5"),
+            ({True: "new", "true": "old"}, "true"),
+            ({None: "new", "null": "old"}, "null"),
+            ({"nested": {2: "new", "2": "old"}}, "2"),
+        ],
+        ids=["int", "float", "bool", "none", "nested"],
+    )
+    def test_register_refuses_keys_that_serialize_to_the_same_text(
+        self, registry_path, field, value, key
+    ):
+        # origin/main stored the merged keys and stayed readable; here the
+        # update is refused and the previous snapshot stays readable.
+        registry_path.write_bytes(_snapshot())
+        before = registry_path.read_bytes()
+        registry = AgentRegistry(path=registry_path)
+        with pytest.raises(ValueError, match=f"duplicate key {key!r}"):
+            registry.register("carol", "machine", **{field: value})
+        assert registry_path.read_bytes() == before
+        assert _staging_files(registry_path.parent) == []
+        assert [a.agent_id for a in registry.list_all()] == ["a1"]
+
+
+BLANK = {"empty": b"", "space": b" ", "newline": b"\n", "mixed": b" \r\n\t\x0b\x0c "}
+BLANK_RESULTS = {"heartbeat": False, "deregister": False, "prune_stale": 0, "clear": 0}
+
+
+class TestBlankRegistryFile:
+    """A crash after main's unflushed save could leave a blank file; main read it as empty."""
+
+    @pytest.mark.parametrize("blank", sorted(BLANK))
+    @pytest.mark.parametrize("operation", sorted(MUTATIONS))
+    def test_updates_treat_a_blank_file_as_empty(self, registry_path, blank, operation):
+        registry_path.write_bytes(BLANK[blank])
+        registry = AgentRegistry(path=registry_path)
+        result = getattr(registry, operation)(*MUTATIONS[operation])
+        if operation == "register":
+            assert [(a.agent_id, a.name) for a in registry.list_all()] == [(result, "bob")]
+        else:
+            assert result == BLANK_RESULTS[operation]
+            assert registry.list_all() == []
+
+    @pytest.mark.parametrize("blank", sorted(BLANK))
+    def test_reads_treat_a_blank_file_as_empty(self, registry_path, blank):
+        registry_path.write_bytes(BLANK[blank])
+        registry = AgentRegistry(path=registry_path)
+        assert registry.get("a1") is None
+        assert registry.list_all(strict=True) == []
+        assert registry.list_active(strict=True) == []
+        assert registry_path.read_bytes() == BLANK[blank]
 
 
 class TestDamagedRegistryCli:
