@@ -116,9 +116,13 @@ def test_spend_guard_shim_emits_deprecation_and_preserves_patch_identity(monkeyp
     assert tg_ctx.get_model_max_context("any-model") == 4242
 
     # unittest.mock.patch via legacy package attribute patches live canonical evaluate
+    # AND restores it cleanly on exit without deleting canonical module attributes.
+    original_evaluate = tg.evaluate
     sentinel = object()
     with patch("tokenpak.proxy.spend_guard.evaluate", return_value=sentinel):
         assert tg.evaluate(b"{}", "m", "s") is sentinel
+    assert tg.evaluate is original_evaluate
+    assert sg.evaluate is original_evaluate
 
 
 def test_control_plane_contract_aliases():

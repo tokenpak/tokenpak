@@ -32,11 +32,16 @@ _OWN_ATTRS = frozenset(
         "__file__",
         "__path__",
         "__cached__",
-        "__dict__",
         "__class__",
         "_target_module",
+        "_target",
+        "_sync_dict",
     }
 )
+
+_OBJ_GETATTR = object.__getattribute__
+_OBJ_SETATTR = object.__setattr__
+_OBJ_DELATTR = object.__delattr__
 
 
 class _SpendGuardProxyModule(_types.ModuleType):
@@ -45,23 +50,42 @@ class _SpendGuardProxyModule(_types.ModuleType):
     def _target(self) -> _types.ModuleType:
         return _importlib.import_module("tokenpak.proxy.tokenpak_guard")
 
-    def __getattr__(self, name: str):
-        return getattr(self._target(), name)
+    def _sync_dict(self) -> dict:
+        own = _OBJ_GETATTR(self, "__dict__")
+        target_dict = _OBJ_GETATTR(self._target(), "__dict__")
+        for key in list(own.keys()):
+            if key not in _OWN_ATTRS and key not in target_dict:
+                own.pop(key, None)
+        for key, value in target_dict.items():
+            if key not in _OWN_ATTRS:
+                own[key] = value
+        return own
+
+    def __getattribute__(self, name: str):
+        if name == "__dict__":
+            return _OBJ_GETATTR(self, "_sync_dict")()
+        if name in _OWN_ATTRS:
+            return _OBJ_GETATTR(self, name)
+        return getattr(_OBJ_GETATTR(self, "_target")(), name)
 
     def __setattr__(self, name: str, value) -> None:
         if name in _OWN_ATTRS:
-            super().__setattr__(name, value)
+            _OBJ_SETATTR(self, name, value)
             return
-        setattr(self._target(), name, value)
+        setattr(_OBJ_GETATTR(self, "_target")(), name, value)
+        _OBJ_GETATTR(self, "__dict__")[name] = value
 
     def __delattr__(self, name: str) -> None:
         if name in _OWN_ATTRS:
-            super().__delattr__(name)
+            _OBJ_DELATTR(self, name)
             return
-        delattr(self._target(), name)
+        target = _OBJ_GETATTR(self, "_target")()
+        if hasattr(target, name):
+            delattr(target, name)
+        _OBJ_GETATTR(self, "__dict__").pop(name, None)
 
     def __dir__(self) -> list[str]:
-        return sorted(set(super().__dir__()) | set(dir(self._target())))
+        return sorted(set(_OBJ_GETATTR(self, "_sync_dict")().keys()) | set(dir(self._target())))
 
 
 _current = _sys.modules[__name__]
