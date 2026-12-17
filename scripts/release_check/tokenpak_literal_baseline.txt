@@ -178,7 +178,7 @@ tokenpak/telemetry/reporter.py
 tokenpak/telemetry/request_ledger.py
 tokenpak/telemetry/timeline.py
 tokenpak/telemetry/token_manager.py
-tokenpak/tip/pak.py
+tokenpak/protocol/pak.py
 tokenpak/vault/blocks.py
 tokenpak/vault/config.py
 tokenpak/vault/doctor_check.py

@@ -102,6 +102,7 @@ TOKENPAK_SUBCOMMANDS: frozenset[str] = frozenset(
         "permissions",
         "plan",
         "preview",
+        "protocol",
         "prove",
         "prune",
         "recipe",

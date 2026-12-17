@@ -503,6 +503,7 @@ _EXTRA_KNOWN_COMMANDS = {
     "deactivate",
     "init",
     "monitor",
+    "protocol",
     "tip",
     "reroute",
     "context",
@@ -4829,7 +4830,7 @@ def build_parser() -> argparse.ArgumentParser:
     from tokenpak.cli.commands.context import build_context_parser
 
     build_context_parser(sub)
-    _build_tip_parser(sub)
+    _build_protocol_parser(sub)
     _build_features_parser(sub)
     _build_dispatch_parser(sub)
     _build_home_parser(sub)
@@ -9019,15 +9020,14 @@ def _build_reroute_parser(sub: Subparsers) -> None:
     build_reroute_parser(sub)
 
 
-def _build_tip_parser(sub: Subparsers) -> None:
-    """Register the ``tokenpak tip`` subcommand (Beta 1 regression recovery).
+def _build_protocol_parser(sub: Subparsers) -> None:
+    """Register the ``tokenpak protocol`` subcommand (with deprecated ``tip`` alias).
 
-    Restores the v1.3.7 doctor-conformance surface as a dedicated verb
-    family. Implementation lives in :mod:`tokenpak.cli.commands.tip`.
+    Implementation lives in :mod:`tokenpak.cli.commands.protocol`.
     """
-    from tokenpak.cli.commands.tip import build_tip_parser
+    from tokenpak.cli.commands.protocol import build_protocol_parser
 
-    build_tip_parser(sub)
+    build_protocol_parser(sub)
 
 
 def _build_features_parser(sub: Subparsers) -> None:

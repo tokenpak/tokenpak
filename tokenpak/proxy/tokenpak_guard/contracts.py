@@ -148,3 +148,7 @@ class GuardOutcome:
     def passthrough(cls, body: bytes) -> "GuardOutcome":
         """Default no-op outcome — guard disabled or estimator allowed."""
         return cls(kind="forward", body=body)
+
+
+# Canonical TokenPak Protocol alias for TIPDirective.
+ProtocolDirective = TIPDirective
