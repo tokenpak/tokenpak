@@ -475,3 +475,147 @@ def test_mcp_tool_blocks_count_like_tool_use_and_tool_result(result, tmp_path, m
         assert total == _main_message_count(mcp) + arguments
     else:
         assert 64_000 + arguments < total < _main_message_count(mcp) + arguments
+
+
+BIG = "invoice 4471 reconciled; " * 2560  # 64,000 characters
+
+
+def _result(kind, content):
+    return {"type": kind, "tool_use_id": "t", "content": content}
+
+
+def _executed(kind, result):
+    return _result(kind, {"stderr": "", "return_code": 0, "content": [], **result})
+
+
+# Each content block type with a large payload, and how this branch's count
+# compares with origin/main's: "same"; "more", where it also reads tool input,
+# thinking or a text document that main left out; or "text", nested text
+# without the JSON framing main counted with it.
+BLOCK_TYPES = {
+    "text": ({"type": "text", "text": BIG}, "same"),
+    "image": ({"type": "image", "source": {"type": "base64", "data": BIG}}, "same"),
+    "pdf": ({"type": "document", "source": {"type": "base64", "data": BIG}}, "same"),
+    "text document": ({"type": "document", "source": {"type": "text", "data": BIG}}, "more"),
+    "search result": (
+        {
+            "type": "search_result",
+            "source": "s",
+            "title": "t",
+            "content": [{"type": "text", "text": BIG}],
+        },
+        "text",
+    ),
+    "tool use": ({"type": "tool_use", "id": "t", "name": "get", "input": {"q": BIG}}, "more"),
+    "server tool use": (
+        {"type": "server_tool_use", "id": "s", "name": "web_search", "input": {"query": BIG}},
+        "more",
+    ),
+    "mcp tool use": (
+        {
+            "type": "mcp_tool_use",
+            "id": "m",
+            "name": "fetch",
+            "server_name": "d",
+            "input": {"q": BIG},
+        },
+        "more",
+    ),
+    "tool result": (_result("tool_result", BIG), "same"),
+    "tool result blocks": (_result("tool_result", [{"type": "text", "text": BIG}]), "text"),
+    "mcp tool result": (_result("mcp_tool_result", BIG), "same"),
+    "mcp tool result blocks": (_result("mcp_tool_result", [{"type": "text", "text": BIG}]), "text"),
+    "web search result": (
+        _result(
+            "web_search_tool_result",
+            [{"type": "web_search_result", "url": "u", "title": "t", "encrypted_content": BIG}],
+        ),
+        "same",
+    ),
+    "web fetch result": (
+        _result(
+            "web_fetch_tool_result",
+            {
+                "type": "web_fetch_result",
+                "url": "u",
+                "content": {"type": "document", "source": {"type": "text", "data": BIG}},
+            },
+        ),
+        "same",
+    ),
+    "code execution result": (
+        _executed("code_execution_tool_result", {"type": "code_execution_result", "stdout": BIG}),
+        "same",
+    ),
+    "bash code execution result": (
+        _executed(
+            "bash_code_execution_tool_result", {"type": "bash_code_execution_result", "stdout": BIG}
+        ),
+        "same",
+    ),
+    "text editor code execution result": (
+        _result(
+            "text_editor_code_execution_tool_result",
+            {"type": "text_editor_code_execution_view_result", "file_type": "text", "content": BIG},
+        ),
+        "same",
+    ),
+    "tool search result": (
+        _result(
+            "tool_search_tool_result",
+            {
+                "type": "tool_search_tool_search_result",
+                "tool_references": [
+                    {"type": "tool_reference", "tool_name": f"tool_{i}"} for i in range(1600)
+                ],
+            },
+        ),
+        "same",
+    ),
+    "container upload": ({"type": "container_upload", "file_id": "f"}, "same"),
+    "thinking": ({"type": "thinking", "thinking": BIG, "signature": "s"}, "more"),
+    "redacted thinking": ({"type": "redacted_thinking", "data": BIG}, "same"),
+    "Chat image": (
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + BIG}},
+        "same",
+    ),
+    "Chat audio": ({"type": "input_audio", "input_audio": {"data": BIG, "format": "wav"}}, "same"),
+    "unknown with content": ({"type": "future_block", "content": BIG}, "same"),
+    "unknown with text": ({"type": "future_block", "text": BIG}, "same"),
+    "unknown with blocks": (
+        {"type": "future_block", "content": [{"type": "text", "text": BIG}]},
+        "same",
+    ),
+}
+
+
+def block_conversation(block):
+    return {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "user", "content": "Read it."},
+            {"role": "assistant", "content": [block, {"type": "text", "text": "Done."}]},
+            {"role": "user", "content": "next"},
+        ],
+    }
+
+
+@pytest.mark.parametrize("name", list(BLOCK_TYPES))
+def test_every_block_type_counts_as_on_main_or_more(name, monkeypatch):
+    monkeypatch.setattr(token_cache, "count_tokens", len)
+    block, relation = BLOCK_TYPES[name]
+    body = block_conversation(block)
+    main = _main_message_count(body)
+    total = forecast.count_request_tokens(body)
+    assert decompose_request_tokens(body) == (0, total - len("next"), len("next"), False)
+    count, _ = invoke(ForwardProxyHandler._handle_count_tokens, body)
+    report, _ = invoke(ForwardProxyHandler._handle_cost_forecast, body)
+    assert count["input_tokens"] == report["input_tokens"] == total
+    if relation == "same":
+        assert total == main
+    elif relation == "more":
+        assert total >= main + len(BIG)
+    else:
+        # Only the JSON framing of the nested blocks is left out.
+        assert total == main - (len(str(block["content"])) - len(BIG))

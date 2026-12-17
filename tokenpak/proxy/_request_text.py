@@ -92,6 +92,11 @@ def _content_parts(value: object) -> Iterator[tuple[str, bool]]:
                     yield thought, marked
             elif kind in ("message", "tool_result", "mcp_tool_result", "search_result"):
                 pending.append((block.get("content"), marked))
+            else:
+                # Count any other block as origin/main did: its text or content.
+                fallback = block.get("text") or block.get("content")
+                if fallback:
+                    yield str(fallback), marked
 
 
 def _tool_parts(tools: object) -> Iterator[tuple[str, bool]]:
