@@ -33,7 +33,19 @@ __all__ = [
 # themselves, so the bare command does not export the port into the commands
 # that the menu starts (doctor would report it as a user setting).
 _READERS = frozenset(
-    {"status", "stats", "dashboard", "watch", "version", "integrate", "claude", "codex"}
+    {
+        "status",
+        "stats",
+        "dashboard",
+        "watch",
+        "version",
+        "integrate",
+        "claude",
+        "codex",
+        "diagnose",
+        "report",
+        "check-alerts",
+    }
 )
 
 

@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
+import socket
 import sys
 from types import SimpleNamespace
 
@@ -21,6 +23,17 @@ from tokenpak.core import config_loader
 from tokenpak.core.runtime import lifecycle
 
 _PROXY_GET = cli._proxy_get
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    """No case may reach a real proxy, such as one on this machine's 8766."""
+
+    def refuse(self, address, *args):
+        raise ConnectionRefusedError(f"no network in this test: {address!r}")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket.socket, "connect_ex", lambda self, *a: errno.ECONNREFUSED)
 
 
 @pytest.fixture
@@ -265,7 +278,7 @@ def test_doctor_and_integration_instructions_follow_selection(profile, monkeypat
     monkeypatch.setattr(cli, "_maybe_prompt_for_update", lambda *a, **kw: None)
     monkeypatch.setattr(sys, "argv", ["tokenpak", "integrate"])
     cli.main()
-    assert seen == ["http://127.0.0.1:19566"]
+    assert seen == ["http://localhost:19566"]
     monkeypatch.setattr(
         sys, "argv", ["tokenpak", "integrate", "--proxy-url", "http://127.0.0.1:18000"]
     )
@@ -401,7 +414,12 @@ def test_doctor_probes_the_port_start_selects(saved, monkeypatch, capsys):
     checks = {check["check"]: check for check in report["checks"]}
     assert f"port {saved}" in checks["proxy_health"]["message"]
     assert f"http://127.0.0.1:{saved}/health" in asked
-    assert not any(":8766/" in url for url in asked) or saved == 8766
+    # Only update detection may ask 8766, where the service unit listens,
+    # and only after the saved port did not answer.
+    others = [url for url in asked if ":8766/" in url]
+    assert others in ([], ["http://127.0.0.1:8766/health"])
+    if others:
+        assert asked.index(others[0]) == asked.index(f"http://127.0.0.1:{saved}/health") + 1
     # `doctor --claude-code` checks the same proxy when the client has no
     # base URL of its own.
     from tokenpak.cli.commands import doctor_claude_code
@@ -428,7 +446,9 @@ def test_idle_gate_samples_the_port_start_selects(saved, monkeypatch):
     from tokenpak.core.runtime import update_pending
 
     assert update_pending._health_version(0.1) is None
-    assert probed and set(probed) == {saved}
+    # Each probe asks the saved port first, then 8766, where the service unit
+    # that `tokenpak install` writes listens.
+    assert probed and set(probed[::2]) == {saved} and set(probed[1::2]) == {8766}
 
 
 def test_version_update_and_menu_ask_the_port_start_selects(saved, monkeypatch, capsys):
@@ -514,7 +534,9 @@ def test_explicit_proxy_url_overrides_the_saved_port(saved, monkeypatch, capsys,
     _run_cli(monkeypatch, reader, *(["--json"] if reader == "cost" else []))
     capsys.readouterr()
     if reader == "status":
-        assert probed == ["http://127.0.0.1:19583"]
+        # Status pairs the proxy's numbers with the local PID and listener,
+        # so it keeps reading the local proxy, as it did before.
+        assert probed == [f"http://127.0.0.1:{saved}"]
     else:
         assert [u for u in asked if u.endswith("/stats")] == ["http://127.0.0.1:19583/stats"]
 
@@ -556,12 +578,31 @@ def _readers_port(monkeypatch):
         lifecycle, "probe_health", lambda port, timeout: probed.append(port) or (False, {})
     )
     update_pending._health_version(0.1)
-    (update_port,) = probed
+    update_port = probed[0]
     from tokenpak.cli.commands import menu_status
 
     asked.clear()
     cli._get_proxy_version()
     (version_url,) = asked
+    # `tokenpak test` detection, `tokenpak optimize` and the companion tools.
+    import httpx
+
+    from tokenpak.cli.commands import optimize
+    from tokenpak.cli.commands import test as test_cmd
+    from tokenpak.companion.mcp import tools
+
+    detected = []
+
+    def get(url, *args, **kwargs):
+        detected.append(url)
+        raise httpx.ConnectError("no proxy in this test")
+
+    monkeypatch.setattr(test_cmd, "_proxy_detection_cache", None)
+    monkeypatch.setattr(test_cmd.httpx, "get", get)
+    test_cmd._detect_proxy()
+    asked.clear()
+    optimize._proxy_get("/stats")
+    (optimize_url,) = asked
     return {
         "status": int(status_port),
         "menu": menu_status._port(),
@@ -570,6 +611,9 @@ def _readers_port(monkeypatch):
         "idle": update_apply._port(),
         "update": update_port,
         "cost": int(cost_url.rsplit(":", 1)[1].split("/")[0]),
+        "test": int(detected[0].rsplit(":", 1)[1].split("/")[0]),
+        "optimize": int(optimize_url.rsplit(":", 1)[1].split("/")[0]),
+        "companion": int(tools._proxy_base_url().rsplit(":", 1)[1]),
     }
 
 
@@ -588,8 +632,12 @@ def test_malformed_saved_port_stops_launches_and_readers_keep_the_default(
     assert "Configured proxy port" in capsys.readouterr().err
     with pytest.raises(ValueError, match="Configured proxy port"):
         cli._resolve_serve_port(None)
+    # Stop without a PID only reports on the port, so it keeps the default.
     monkeypatch.setattr(lifecycle, "read_pid", lambda: (None, None))
-    assert cli.cmd_stop(argparse.Namespace()) == EXIT_NOT_CONFIGURED
+    stopped = []
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port, *a: stopped.append(port) or False)
+    assert cli.cmd_stop(argparse.Namespace()) == 0
+    assert stopped == [8766]
     # Explicit overrides still win over the bad saved value.
     assert cli._resolve_serve_port(19584) == 19584
     monkeypatch.setenv("TOKENPAK_PORT", "19585")
@@ -637,7 +685,10 @@ def test_unparseable_saved_config_stops_launches_and_readers_keep_the_default(
     with pytest.raises(ValueError, match="cannot be read"):
         cli._resolve_serve_port(None)
     monkeypatch.setattr(lifecycle, "read_pid", lambda: (None, None))
-    assert cli.cmd_stop(argparse.Namespace()) == EXIT_NOT_CONFIGURED
+    stopped = []
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port, *a: stopped.append(port) or False)
+    assert cli.cmd_stop(argparse.Namespace()) == 0
+    assert stopped == [8766]
     capsys.readouterr()
     assert set(_readers_port(monkeypatch).values()) == {8766}
 
@@ -655,3 +706,183 @@ def test_non_integer_port_setting_keeps_readers_running(saved, monkeypatch, caps
     assert json.loads(capsys.readouterr().out)["live_session"] is None
     assert [u for u in asked if u.endswith("/stats")] == ["http://127.0.0.1:8766/stats"]
     assert set(_readers_port(monkeypatch).values()) == {8766}
+
+
+# ── Round two: the rest of the readers, the service port, routing ───────────
+#
+# test_proxy_port_main_parity.py holds the cases where these readers must
+# answer as they did before the saved-port lookup.
+
+
+@pytest.mark.parametrize("command", ["diagnose", "report", "check-alerts"])
+def test_diagnose_report_and_alerts_probe_the_port_start_selects(
+    saved, monkeypatch, capsys, command
+):
+    from urllib.parse import urlsplit
+
+    from tokenpak.alerts import channels
+
+    sent = []
+    monkeypatch.setattr(channels, "dispatch", lambda *a, **kw: sent.append(a))
+    asked = _refuse_urls(monkeypatch)
+    monkeypatch.setattr(cli, "_maybe_prompt_for_update", lambda *a, **kw: None)
+    monkeypatch.setattr(sys, "argv", ["tokenpak", command])
+    try:
+        cli.main()
+    except SystemExit as exc:
+        # diagnose exits 1 when unhealthy, check-alerts when an alert fired.
+        assert command != "report" and exc.code in (0, 1), exc.code
+    capsys.readouterr()
+    ports = {urlsplit(u).port for u in asked if urlsplit(u).hostname == "127.0.0.1"}
+    assert ports == {saved}
+    assert "TOKENPAK_PORT" not in os.environ
+
+
+def test_explicit_proxy_url_skips_the_saved_port_for_the_new_readers(saved, monkeypatch):
+    from tokenpak.cli._proxy_port import saved_proxy_port
+
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", "http://127.0.0.1:19583")
+    for command in ("diagnose", "report", "check-alerts"):
+        with saved_proxy_port([command]):
+            assert "TOKENPAK_PORT" not in os.environ
+
+
+def _service(monkeypatch, busy_ports, versions=None):
+    """Answer /health on each port in *versions*; *busy_ports* have a request in flight."""
+    from tokenpak.cli.commands import update_apply
+
+    versions = versions or {}
+    probed = []
+
+    def probe(port, timeout):
+        probed.append(port)
+        up = port in busy_ports or port in versions
+        body = {"in_flight_requests": 1} if port in busy_ports else {}
+        if port in versions:
+            body["version"] = versions[port]
+        return (up, body if up else {})
+
+    monkeypatch.setattr(lifecycle, "probe_health", probe)
+    monkeypatch.setattr(update_apply, "_watched_ports", lambda port: [port])
+    monkeypatch.setattr(update_apply, "established_connections", lambda port: 0)
+    return probed
+
+
+@pytest.mark.parametrize("busy", ["saved", "service"])
+def test_idle_gate_checks_the_saved_port_and_the_service_port(saved, monkeypatch, busy):
+    from tokenpak.cli.commands import update_apply
+
+    _service(monkeypatch, {saved if busy == "saved" else 8766})
+    assert update_apply._sample_busy(update_apply.sample()) == "1 request in flight"
+    reason, _last = update_apply.idle_gate(interval=0, sleeper=lambda _s: None)
+    assert reason == "1 request in flight"
+
+
+def test_idle_gate_counts_a_shared_daemon_once(profile, monkeypatch):
+    from tokenpak.cli.commands import update_apply
+
+    _setup()
+    monkeypatch.setattr(
+        lifecycle, "probe_health", lambda port, timeout: (True, {"requests_total": 1})
+    )
+    monkeypatch.setattr(update_apply, "_watched_ports", lambda port: [port, 19999])
+    monkeypatch.setattr(update_apply, "established_connections", lambda port: int(port == 19999))
+    obs = update_apply.sample()
+    assert obs["inbound"] == {19566: 0, 19999: 1}
+    assert obs["also"][0]["inbound"] == {8766: 0}
+    assert update_apply._sample_busy(obs) == "1 client is connected to TokenPak"
+
+
+def test_idle_gate_reports_a_restart_on_the_service_port(profile, monkeypatch):
+    from tokenpak.cli.commands import update_apply
+
+    _setup()
+    pids = iter([1, 2])
+    monkeypatch.setattr(
+        lifecycle,
+        "probe_health",
+        lambda port, timeout: (port == 8766, {"pid": next(pids)} if port == 8766 else {}),
+    )
+    monkeypatch.setattr(update_apply, "_watched_ports", lambda port: [port])
+    monkeypatch.setattr(update_apply, "established_connections", lambda port: 0)
+    reason, _last = update_apply.idle_gate(interval=0, sleeper=lambda _s: None)
+    assert reason == "the proxy process changed during the check"
+
+
+def test_update_detection_prefers_the_saved_port(saved, monkeypatch):
+    from tokenpak.core.runtime import update_pending
+
+    probed = _service(monkeypatch, set(), {saved: "1.2.4", 8766: "1.2.3"})
+    assert update_pending._health_version(0.1) == "1.2.4"
+    assert probed == [saved]
+
+
+@pytest.mark.parametrize("spelling", ["localhost", "127.0.0.1"])
+def test_routing_accepts_both_loopback_spellings(profile, monkeypatch, tmp_path, spelling):
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    env = {"ANTHROPIC_BASE_URL": f"http://{spelling}:19566"}
+    settings.write_text(json.dumps({"env": env}), encoding="utf-8")
+    for var in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_API_URL"):
+        monkeypatch.delenv(var, raising=False)
+    assert lifecycle._client_routed(19566) is True
+    assert lifecycle._client_routed(8766) is False
+
+
+def test_integration_on_the_saved_port_counts_as_routed(saved, monkeypatch, tmp_path, capsys):
+    _refuse_urls(monkeypatch)
+    _run_cli(monkeypatch, "integrate", "claude-code", "--apply")
+    capsys.readouterr()
+    settings = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    assert settings["env"]["ANTHROPIC_BASE_URL"] == f"http://localhost:{saved}"
+    assert lifecycle.snapshot(saved, probe=False).routed is True
+
+
+def test_nested_port_is_read_and_a_malformed_one_warned_once(profile, capsys):
+    profile.parent.mkdir()
+    profile.write_text("api_keys: {}\nproxy:\n  port: '19566'\n", encoding="utf-8")
+    assert config_loader.get("port", 8766, "TOKENPAK_PORT", int) == 19566
+    profile.write_text("api_keys: {}\nproxy:\n  port: abc\n", encoding="utf-8")
+    config_loader._config = None
+    config_loader._warned_nested_ports.discard("'abc'")
+    assert config_loader.get("port", 8766, "TOKENPAK_PORT", int) == 8766
+    assert config_loader.get_all()["port"] == 8766
+    err = capsys.readouterr().err
+    assert err.count("ignoring proxy.port 'abc'") == 1
+
+
+def test_version_and_update_ask_the_local_proxy_despite_a_proxy_url(
+    saved, monkeypatch, capsys, tmp_path
+):
+    import subprocess
+
+    from tokenpak.core.runtime import update_pending
+
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", "http://192.0.2.10:9999")
+    asked = _refuse_urls(monkeypatch)
+    assert "error" in cli._get_proxy_version()
+    assert asked == [f"http://127.0.0.1:{saved}/health"]
+
+    # The local proxy is up: update restarts it.
+    monkeypatch.setattr(cli, "_get_proxy_version", lambda: {"version": "1.0.0"})
+    monkeypatch.setattr(update_pending, "detect", lambda **kw: update_pending.PendingUpdate())
+    monkeypatch.setattr(cli, "_fetch_latest_pypi_version", lambda timeout=5: "999.0.0")
+    monkeypatch.setattr(cli, "_pip_upgrade_tokenpak", lambda *a, **kw: (True, "pip", ""))
+    monkeypatch.setattr(cli, "_write_update_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "_TOKENPAK_CFG", tmp_path / "absent.json")
+    monkeypatch.setattr(cli, "_LOCK_FILE", tmp_path / "lock.json")
+    started = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: started.append(a[0]))
+    args = argparse.Namespace(check=False, force=False, core_only=False, dry_run=False)
+    cli.cmd_update(args)
+    capsys.readouterr()
+    assert started and started[0][-1] == "restart"
+
+
+def test_stop_without_pid_reports_on_the_saved_port(saved, monkeypatch, capsys):
+    monkeypatch.setattr(lifecycle, "read_pid", lambda: (None, None))
+    asked = []
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port, *a: asked.append(port) or True)
+    assert cli.cmd_stop(argparse.Namespace()) == 0
+    assert asked == [saved]
+    assert f"listening on port {saved}" in capsys.readouterr().out
