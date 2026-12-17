@@ -14,6 +14,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - Export model usage, cost forecasts and request journal snapshots with --json. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
 - Use Messages, Chat Completions and Responses payloads with the local count, forecast and reroute endpoints and with tokenpak reroute check. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
 - `tokenpak budget clear` removes a limit without deleting spend history, `tokenpak budget alert` reads or changes the alert percentage, and `--json` reports are available on `budget status`, `budget show`, `budget history` and `cost show-budget`. `tokenpak cost --local` skips the live proxy session lookup. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- Inspect recent request receipts offline with tokenpak last and pipe compressed UTF-8 content with tokenpak compress --raw. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
 
 ### Fixed
 
@@ -44,6 +45,11 @@ This project follows [Semantic Versioning](https://semver.org/).
 - With reroute enforce mode, a leading [TIP: reroute=skip] or [TIP: allow=once] continues a Responses request, as it does for Messages and Chat Completions. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
 - Cost totals, breakdowns, budgets and CSV exports reconcile recorded requests, flag incomplete prices and protect existing limits during updates. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
 - Budget alerts include spend exactly at the alert percentage, such as $4.52 of a $5.65 limit at 80% or records of $0.70 and $0.10 against a $1.00 limit. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- Cache reports account for provider input semantics and read a row whose total is the recorded input (rows from before 1.19.0, and rows whose provider usage source is unavailable or whose provider declares no cache semantics) as full input when its cache counts fit inside it, else as separate counts, and savings reports use provider cache-read counts, exclude client-managed cache hits where origin is recorded and leave requests without an estimated price out of dollar totals. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- Local prompt tools preserve provider request fields, respect optimization strategies and avoid counting overlapping savings twice. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- tokenpak stats reads recent local receipts when the proxy is offline and reports how many requests contributed to each average. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- tokenpak savings shows dollar figures as n/a in text and null in JSON when no request in the window has an estimated price, such as subscription traffic, and no longer reports a history with requests as empty. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- Request forecasts use provider cache totals, reject a model or session ID that UTF-8 cannot encode, and reroute reports show context utilization without reading stored prompt bodies. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
 
 ### Changed
 
@@ -52,6 +58,9 @@ This project follows [Semantic Versioning](https://semver.org/).
 - Reroute and local counts read the text inside tool, MCP and search results that hold block lists, and no longer count image or file data inside them as text. In enforce mode, a session with screenshots in tool results can continue where 1.35.0 paused with HTTP 402. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
 - Reroute also finds cache markers in nested positions, such as blocks inside tool results. In enforce mode, such a session counts as warm and can continue where 1.35.0 paused with HTTP 402. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
 - The budget burn rate averages spend over the last seven days, including days with no spend, so the projection and the depletion date can be lower than in 1.35.0. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- tokenpak savings prices cache savings at each model's cache-read rate instead of the average request rate, so reported cache savings can be lower than in 1.35.0. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- tokenpak models counts today and the 29 earlier local dates, 30 instead of 31, and leaves out records dated after today, like the other local reports. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- Reroute reads each model's context window through the model registry, so context use of 70% or more now counts toward the decision, and in enforce mode it can turn a warn_reroute into a reroute that pauses the request with HTTP 402. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
 
 ### Compatibility
 
@@ -63,6 +72,9 @@ This project follows [Semantic Versioning](https://semver.org/).
 - `tokenpak ica` is now `tokenpak context`: `tokenpak ica status`, `packcheck`, `eval`, `route-eval` and `hook` moved under `tokenpak context`, and `tokenpak ica ctx put` and `ctx resolve` became `tokenpak context store put` and `store resolve`. The `tokenpak.ica` package is now `tokenpak.context` (`ctp` became `codec`, `ctx` became `store`, `router` became `deferral_router`, `fidelity` kept its name). The old command and package names are removed. ([#785](https://github.com/tokenpak/tokenpak/pull/785))
 - `BudgetTracker.get_status` raises `BudgetSettingsError` for a limit or alert percentage that `budget_config.yaml` would refuse, such as zero, NaN or infinity. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
 - `BudgetTracker.record_spend` raises `ValueError` for a negative, non-finite or boolean amount, which 1.35.0 stored. `BudgetConfig.from_dict` and `load_budget_config` raise `BudgetSettingsError` for invalid settings. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- The savings cache_hit_rate field now counts successful requests with a cache read. Use cache-audit for token-weighted input reuse. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- tokenpak models --raw reports cost as null when no request for a model has an estimated price, and tokenpak stats --raw reports requests_errors as null when the proxy does not report an error count, where 1.35.0 reported 0. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- stats, models and cache-audit exit 1 with a read error when monitor.db exists but cannot be read, and cache-audit does the same when --db names a missing file, instead of reporting no data. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
 
 ## [1.35.0] — 2026-12-16
 
