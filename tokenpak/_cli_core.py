@@ -481,7 +481,7 @@ _COMMAND_GROUPS = {
         ("codex", "Launch with Codex"),
         ("gemini", "Launch with Antigravity / Gemini CLI"),
         ("creds", "Discover credentials + doctor"),
-        ("pak", "Inspect/export/import Paks (MultiPak Pro Phase 1)"),
+        ("pak", "Inspect/export/import/plan Paks (PakRecall)"),
         ("test", "Interactive A/B test"),
         ("prove", "A/B value proof"),
     ],
@@ -554,7 +554,6 @@ _EXTRA_KNOWN_COMMANDS = {
     "context",
     "cache-audit",
     "features",
-    "pakplan",
     "home",
 }
 
@@ -5026,7 +5025,6 @@ def build_parser() -> argparse.ArgumentParser:
     build_context_parser(sub)
     _build_tip_parser(sub)
     _build_features_parser(sub)
-    _build_pakplan_parser(sub)
     _build_dispatch_parser(sub)
     _build_home_parser(sub)
     _build_prove_parser(sub)
@@ -9165,12 +9163,12 @@ def cmd_lock_renew(args: CommandArgs) -> None:
 
 
 def _build_pak_parser(sub: Subparsers) -> None:
-    """Register the ``tokenpak pak`` subcommand (MultiPak Pro Phase 1).
+    """Register the ``tokenpak pak`` subcommand (PakRecall Phase 1).
 
     Implementation lives in :mod:`tokenpak.cli.commands.pak` to keep the
     handler module isolated and grow naturally as Phase 2+ adds
-    ``recall|hydrate|promote|prune`` actions. Lazy import keeps
-    ``tokenpak --help`` fast.
+    ``recall|hydrate|promote|prune`` actions alongside ``plan``. Lazy import
+    keeps ``tokenpak --help`` fast.
     """
     from tokenpak.cli.commands.pak import build_pak_parser
 
@@ -9207,19 +9205,6 @@ def _build_features_parser(sub: Subparsers) -> None:
     from tokenpak.cli.commands.features import build_features_parser
 
     build_features_parser(sub)
-
-
-def _build_pakplan_parser(sub: Subparsers) -> None:
-    """Register the ``tokenpak pakplan`` subcommand (Beta 1 consumer surface).
-
-    The PAKPlan foundation (recall schema + reason/risk registries +
-    ordering hints) shipped at PR #184 / ``43bfb58e2c``. Beta 1 OSS
-    surface is preview/explain/report only — scoring + capture pipeline
-    remain Pro.
-    """
-    from tokenpak.cli.commands.pakplan import build_pakplan_parser
-
-    build_pakplan_parser(sub)
 
 
 def _build_dispatch_parser(sub: Subparsers) -> None:

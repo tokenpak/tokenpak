@@ -340,15 +340,15 @@ confirm requests are landing where you expect.
 
 ---
 
-## 9. PAKPlan preview
+## 9. PakRecall plan preview
 
 Once the recall foundation is populated (Pro daemon adds the
 capture pipeline; OSS Beta 1 ships the foundation tables), preview
-what a PAKPlan would surface:
+what PakRecall would surface:
 
 ```bash
-tokenpak pakplan preview
-tokenpak pakplan report
+tokenpak pak plan preview
+tokenpak pak plan report
 ```
 
 On a fresh install with no captured Paks, expect a friendly "no
@@ -360,7 +360,7 @@ and ranking pipeline are Pro.
 ## 10. Status & report
 
 ```bash
-tokenpak pak status      # MultiPak readiness summary
+tokenpak pak status      # PakRecall readiness summary
 tokenpak report          # Savings + usage summary (today)
 tokenpak status          # Proxy health
 ```
@@ -414,7 +414,7 @@ The following features exist in the codebase but are deliberately
 not part of the Beta 1 tester surface:
 
 - The Pro daemon (`tokenpak-paid`) with capture pipeline, ranked
-  recall, encryption-at-rest, and PAKPlan automation. The OSS-side
+  recall, encryption-at-rest, and PakRecall automation. The OSS-side
   preview / explain / report commands work without it; the Pro
   daemon ships separately.
 - Hard-stop Spend Guard enforcement (Beta 1 ships warning-level

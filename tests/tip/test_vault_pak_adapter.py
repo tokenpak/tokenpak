@@ -7,7 +7,7 @@ Per Std 32 §10:
   has — daemon-present is Pro-side, tested in tokenpak-paid).
 - Privacy contract: assert Pak fields are disjoint from license-payload
   field prefixes (already covered structurally in
-  ``test_multipak_contracts.py``; this suite adds adapter-specific checks).
+  ``test_pak_recall_contracts.py``; this suite adds adapter-specific checks).
 """
 
 from __future__ import annotations

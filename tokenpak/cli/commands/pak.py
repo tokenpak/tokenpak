@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``tokenpak pak`` CLI subcommand (MultiPak Pro Phase 1, Beta 1).
+"""``tokenpak pak`` CLI subcommand (PakRecall Phase 1, Beta 1).
 
 Subcommands:
     create  <dir> --output       Package a directory into a Pak file (OSS)
@@ -7,13 +7,16 @@ Subcommands:
     export  <pak-id-or-file> -o  Extract Pak content + anchors to a directory
     import  <pak-file>           Install a Pak into the local store (OSS)
     migrate <pak-file> [-o]      Upgrade a legacy Pak file to the canonical schema
+    plan    [preview|explain|report]
+                                 Inspect the PakRecall recall foundation (OSS)
     status                       Diagnostic summary (always works)
 
 Beta 1 OSS scope: ``create`` / ``import`` / ``export`` (file form) /
 ``inspect`` (file + ``pak:`` + ``vault:`` forms) round-trip in plain
-JSON. Vault Paks are served by the OSS adapter. Encrypted Pak archives,
-the capture pipeline, scoring, recall and PAKPlan-driven preview are
-Pro features and route through the ``tokenpak-paid`` daemon.
+JSON, and ``plan`` inspects the local recall store read-only. Vault Paks
+are served by the OSS adapter. Encrypted Pak archives, the capture
+pipeline, scoring, and ranked PakRecall automation are Pro features and
+route through the ``tokenpak-paid`` daemon.
 
 File-form schema: ``pak create`` writes ``schema_version: 2`` — the
 canonical Pak wire contract (``tokenpak.tip.pak.Pak``) extended with
@@ -39,9 +42,10 @@ fleet automation and dashboards see one canonical shape.
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional, TypedDict, cast
 
 if TYPE_CHECKING:
     from tokenpak.tip.pak import Pak
@@ -63,11 +67,11 @@ def build_pak_parser(sub: Any) -> None:
     """
     p_pak = sub.add_parser(
         "pak",
-        help="Inspect, export, import Pak files (MultiPak Pro Phase 1)",
+        help="Inspect, export, import, and plan Pak files (PakRecall)",
         description=(
-            "MultiPak Pro Phase 1 OSS surface. Read-only Vault Pak "
-            "operations work without Pro; other Pak subtypes require the "
-            "tokenpak-paid daemon."
+            "PakRecall OSS surface. Create/inspect/import/export Vault Paks "
+            "and inspect the local recall foundation without Pro; other Pak "
+            "subtypes and ranked recall require the tokenpak-paid daemon."
         ),
     )
     paksub = p_pak.add_subparsers(dest="pak_action", required=False)
@@ -165,7 +169,57 @@ def build_pak_parser(sub: Any) -> None:
     )
     p_migrate.set_defaults(func=cmd_pak_migrate)
 
-    p_status = paksub.add_parser("status", help="Show MultiPak Pro readiness diagnostics")
+    p_plan = paksub.add_parser(
+        "plan",
+        help="Inspect the PakRecall foundation; preview, explain, report (OSS)",
+        description=(
+            "Read-only consumer surface over the PakRecall foundation. "
+            "Scoring and the capture pipeline remain Pro."
+        ),
+    )
+    plan_sub = p_plan.add_subparsers(dest="pak_plan_action", required=False)
+
+    p_plan_preview = plan_sub.add_parser(
+        "preview", help="Dry-run preview of what PakRecall would surface"
+    )
+    p_plan_preview.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        help="Max Paks to surface (default: 10)",
+    )
+    p_plan_preview.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit JSON",
+    )
+    p_plan_preview.set_defaults(func=cmd_pak_plan_preview)
+
+    p_plan_explain = plan_sub.add_parser("explain", help="Explain a single Pak's recall metadata")
+    p_plan_explain.add_argument("pak_id", help="Pak id (e.g. pak:abcd1234…)")
+    p_plan_explain.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit JSON",
+    )
+    p_plan_explain.set_defaults(func=cmd_pak_plan_explain)
+
+    p_plan_report = plan_sub.add_parser(
+        "report", help="Rollup of recall db + advisory vocab status"
+    )
+    p_plan_report.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit JSON",
+    )
+    p_plan_report.set_defaults(func=cmd_pak_plan_report)
+
+    p_plan.set_defaults(func=lambda a: p_plan.print_help())
+
+    p_status = paksub.add_parser("status", help="Show PakRecall readiness diagnostics")
     p_status.add_argument("--json", action="store_true", help="Emit JSON instead of text")
     p_status.set_defaults(func=cmd_pak_status)
 
@@ -188,16 +242,19 @@ def cmd_pak_status(args: Any) -> int:
     from tokenpak.licensing.daemon_probe import probe_daemon
 
     state, state_reason = probe_daemon()
-    multipak_enabled = _read_multipak_enabled()
-    pak_store_dir = _paths.under("pro", "state", "multipak")
-    pak_store_present = pak_store_dir.is_dir()
+    pak_recall_enabled = _read_pak_recall_enabled()
+    pak_store_present = (
+        _paths.under("pro", "state", "pak_recall").is_dir()
+        or _paths.under("pro", "state", "multipak").is_dir()
+    )
     vault_paks_indexed = _vault_block_count()
     promotion_candidates = _promotion_candidate_count()
 
     payload = {
         "daemon_state": state,
         "daemon_state_reason": state_reason,
-        "multipak_enabled": multipak_enabled,
+        "pak_recall_enabled": pak_recall_enabled,
+        "multipak_enabled": pak_recall_enabled,
         "pak_store_present": pak_store_present,
         "vault_paks_indexed": vault_paks_indexed,
         "promotion_candidates": promotion_candidates,
@@ -209,13 +266,13 @@ def cmd_pak_status(args: Any) -> int:
 
     # Text rendering — uses the same emoji conventions as `tokenpak doctor`
     # (✅ ready, ⚠️ partial, ❌ unavailable).
-    print("MultiPak Pro Phase 1 status")
-    print("───────────────────────────")
+    print("PakRecall status")
+    print("────────────────")
     daemon_icon = "✅" if state == "active" else "❌"
     print(f"{daemon_icon} Daemon state           : {state}")
     print(f"   Daemon state reason    : {state_reason}")
-    enabled_icon = "✅" if multipak_enabled else "⚠️"
-    print(f"{enabled_icon} multipak.enabled       : {multipak_enabled}")
+    enabled_icon = "✅" if pak_recall_enabled else "⚠️"
+    print(f"{enabled_icon} pak_recall.enabled     : {pak_recall_enabled}")
     store_icon = "✅" if pak_store_present else "⚠️"
     print(f"{store_icon} Pak store present      : {pak_store_present}")
     print(f"📦 Vault Paks indexed     : {vault_paks_indexed}")
@@ -265,7 +322,7 @@ def cmd_pak_inspect(args: Any) -> int:
     # Daemon-required subtypes (interaction:, decision:, recall:, handoff:)
     return _emit_pro_required(
         f"Pak {pak_ref!r} requires the Pro daemon — non-Vault subtypes are "
-        "encrypted at rest in <TOKENPAK_HOME>/pro/state/multipak/.",
+        "encrypted at rest in <TOKENPAK_HOME>/pro/state/pak_recall/.",
         as_json=as_json,
     )
 
@@ -888,11 +945,13 @@ def _estimate_tokens(anchors: list[dict[str, Any]]) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _read_multipak_enabled() -> bool:
-    """Mirrors :func:`tokenpak.proxy.app_endpoints._read_multipak_enabled`.
+def _read_pak_recall_enabled() -> bool:
+    """Mirrors :func:`tokenpak.proxy.app_endpoints._read_pak_recall_enabled`.
 
     Inlined here (small surface, low risk of drift) rather than imported
     to avoid pulling the proxy module graph for `tokenpak pak status`.
+    Lookup order: ``pro.pak_recall.enabled`` -> ``pak_recall.enabled`` ->
+    legacy ``pro.multipak.enabled`` -> legacy ``multipak.enabled``.
     """
     try:
         from tokenpak.core.config_loader import load_config
@@ -906,17 +965,22 @@ def _read_multipak_enabled() -> bool:
         return False
     pro = cfg.get("pro")
     if isinstance(pro, dict):
-        mp = pro.get("multipak")
-        if isinstance(mp, dict):
-            v = mp.get("enabled")
+        for key in ("pak_recall", "multipak"):
+            section = pro.get(key)
+            if isinstance(section, dict):
+                v = section.get("enabled")
+                if isinstance(v, bool):
+                    return v
+    for key in ("pak_recall", "multipak"):
+        section = cfg.get(key)
+        if isinstance(section, dict):
+            v = section.get("enabled")
             if isinstance(v, bool):
                 return v
-    mp = cfg.get("multipak")
-    if isinstance(mp, dict):
-        v = mp.get("enabled")
-        if isinstance(v, bool):
-            return v
     return False
+
+
+_read_multipak_enabled = _read_pak_recall_enabled
 
 
 def _vault_block_count() -> int:
@@ -1113,13 +1177,279 @@ def _emit_pro_required(detail: str, *, as_json: bool) -> int:
     return 1
 
 
+# ---------------------------------------------------------------------------
+# PakRecall plan handlers (`tokenpak pak plan [preview|explain|report]`)
+# ---------------------------------------------------------------------------
+
+
+class PakSummary(TypedDict, total=False):
+    """Normalized Pak fields rendered by ``tokenpak pak plan``."""
+
+    pak_id: str
+    title: str
+    created_at: str
+    reason_codes: list[str]
+    risk_flags: list[str]
+    scoring: str
+
+
+DEFAULT_ADVISORY_FORBIDDEN_VOCAB: tuple[str, ...] = (
+    "TODO-WIP",
+    "DRAFT-DRAFT",
+    "PLACEHOLDER",
+)
+
+
+def cmd_pak_plan_preview(args: Any) -> int:
+    db = _recall_db()
+    rows = _query_paks(db, limit=int(getattr(args, "limit", 10))) if db else []
+    paks = [_pak_summary(r) for r in rows]
+
+    report_payload: dict[str, object] = {
+        "scope": "preview",
+        "scoring": "not-shipped-in-OSS",
+        "note": ("Beta 1 OSS preview is unscored. Pro Local adds the scorer + ranking pipeline."),
+        "recall_db": str(db) if db else None,
+        "pak_count": len(paks),
+        "paks": paks,
+    }
+    if getattr(args, "as_json", False):
+        print(json.dumps(report_payload, indent=2, sort_keys=True))
+        return 0
+
+    print("PakRecall plan preview (OSS, unscored)")
+    print("──────────────────────────────────────")
+    if not db or not db.exists():
+        print(f"ℹ️  No recall db found at {db}")
+        print(
+            "   The foundation tables ship in Beta 1 OSS; the capture "
+            "pipeline that populates them is Pro."
+        )
+        return 0
+    if not paks:
+        print(f"ℹ️  Recall db exists at {db} but contains no Paks yet.")
+        return 0
+    for p in paks:
+        print(f"  • {p['pak_id']}  {p.get('title', '')[:40]}")
+        if p.get("reason_codes"):
+            print(f"      reasons: {', '.join(p['reason_codes'])}")
+        if p.get("risk_flags"):
+            print(f"      risks  : {', '.join(p['risk_flags'])}")
+    print()
+    print("Scoring is Pro — install tokenpak-paid for ranked previews.")
+    return 0
+
+
+def cmd_pak_plan_explain(args: Any) -> int:
+    db = _recall_db()
+    if not db or not db.exists():
+        msg = "no recall db on disk"
+        if getattr(args, "as_json", False):
+            print(json.dumps({"error": "no_recall_db", "detail": msg}))
+        else:
+            print(f"✗ tokenpak pak plan explain — {msg}", file=sys.stderr)
+        return 1
+    row = _query_pak_by_id(db, args.pak_id)
+    if not row:
+        msg = f"pak not in recall db: {args.pak_id}"
+        if getattr(args, "as_json", False):
+            print(json.dumps({"error": "pak_not_found", "detail": msg}))
+        else:
+            print(f"✗ tokenpak pak plan explain — {msg}", file=sys.stderr)
+        return 1
+    summary = _pak_summary(row)
+    summary["scoring"] = "not-shipped-in-OSS"
+    if getattr(args, "as_json", False):
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    print(f"Pak {summary['pak_id']}")
+    print("─" * 50)
+    for k, v in summary.items():
+        if k == "pak_id":
+            continue
+        print(f"  {k:20s}: {v}")
+    return 0
+
+
+def cmd_pak_plan_report(args: Any) -> int:
+    db = _recall_db()
+    if not db or not db.exists():
+        empty_payload: dict[str, object] = {
+            "recall_db": str(db) if db else None,
+            "present": False,
+            "pak_count": 0,
+            "reason_code_counts": {},
+            "risk_flag_counts": {},
+            "advisory_vocab": {"checked": False, "note": "no Paks to lint"},
+        }
+        if getattr(args, "as_json", False):
+            print(json.dumps(empty_payload, indent=2, sort_keys=True))
+        else:
+            print("PakRecall plan report")
+            print("─────────────────────")
+            print(f"ℹ️  No recall db at {db}")
+            print("   Foundation tables ship in OSS; population is Pro.")
+        return 0
+
+    rows = _query_paks(db, limit=10_000)
+    summaries = [_pak_summary(r) for r in rows]
+    reason_counts: dict[str, int] = {}
+    risk_counts: dict[str, int] = {}
+    for s in summaries:
+        for r in s.get("reason_codes", []) or []:
+            reason_counts[r] = reason_counts.get(r, 0) + 1
+        for r in s.get("risk_flags", []) or []:
+            risk_counts[r] = risk_counts.get(r, 0) + 1
+
+    matches = _advisory_vocab_matches(summaries)
+    payload: dict[str, object] = {
+        "recall_db": str(db),
+        "present": True,
+        "pak_count": len(summaries),
+        "reason_code_counts": reason_counts,
+        "risk_flag_counts": risk_counts,
+        "advisory_vocab": {
+            "checked": True,
+            "matches": matches,
+        },
+    }
+    if getattr(args, "as_json", False):
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+
+    print("PakRecall plan report")
+    print("─────────────────────")
+    print(f"  recall db   : {db}")
+    print(f"  pak count   : {len(summaries)}")
+    if reason_counts:
+        print("  reason codes:")
+        for k, v in sorted(reason_counts.items(), key=lambda kv: -kv[1]):
+            print(f"    {k:30s} {v}")
+    if risk_counts:
+        print("  risk flags  :")
+        for k, v in sorted(risk_counts.items(), key=lambda kv: -kv[1]):
+            print(f"    {k:30s} {v}")
+    print(f"  advisory vocab matches: {len(matches)}")
+    return 0
+
+
+def _recall_db() -> Optional[Path]:
+    """Resolve the recall db path under the canonical TokenPak home."""
+    from tokenpak import _paths
+
+    return _paths.under("companion", "recall.db")
+
+
+def _query_paks(db: Path, *, limit: int) -> list[dict[str, object]]:
+    """Return up to ``limit`` Pak rows joined with their reasons + risks.
+
+    Reason/risk metadata lives in the recall store's ``pak_reason_codes``
+    and ``pak_risk_flags`` tables.
+    """
+    if not db.exists():
+        return []
+    try:
+        conn = sqlite3.connect(str(db))
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return []
+    try:
+        tables = {
+            r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        pak_table = "paks" if "paks" in tables else "pak" if "pak" in tables else None
+        if pak_table is None:
+            return []
+        rows = list(
+            conn.execute(f"SELECT * FROM {pak_table} ORDER BY rowid DESC LIMIT ?", (limit,))
+        )
+        out: list[dict[str, object]] = []
+        for r in rows:
+            d = cast(dict[str, object], dict(r))
+            pak_id_value = d.get("pak_id")
+            pak_id = str(pak_id_value) if pak_id_value is not None else None
+            d["_reason_codes"] = _join_codes(conn, "pak_reason_codes", pak_id)
+            d["_risk_flags"] = _join_codes(conn, "pak_risk_flags", pak_id)
+            out.append(d)
+        return out
+    finally:
+        conn.close()
+
+
+def _query_pak_by_id(db: Path, pak_id: str) -> Optional[dict[str, object]]:
+    rows = _query_paks(db, limit=10_000)
+    for r in rows:
+        if r.get("pak_id") == pak_id:
+            return r
+    return None
+
+
+def _join_codes(conn: sqlite3.Connection, table: str, pak_id: Optional[str]) -> list[str]:
+    if not pak_id:
+        return []
+    try:
+        rows = list(conn.execute(f"SELECT * FROM {table} WHERE pak_id = ?", (pak_id,)))
+    except sqlite3.Error:
+        return []
+    out: list[str] = []
+    for r in rows:
+        d = dict(r)
+        for k in ("code", "reason_code", "flag", "risk_flag"):
+            if k in d and d[k]:
+                out.append(str(d[k]))
+                break
+    return out
+
+
+def _text_field(row: dict[str, object], *keys: str, default: str = "") -> str:
+    for key in keys:
+        value = row.get(key)
+        if value is not None:
+            return str(value)
+    return default
+
+
+def _string_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value]
+
+
+def _pak_summary(row: dict[str, object]) -> PakSummary:
+    return PakSummary(
+        pak_id=_text_field(row, "pak_id", "id", default="?"),
+        title=_text_field(row, "title", "name"),
+        created_at=_text_field(row, "created_at", "ts"),
+        reason_codes=_string_list(row.get("_reason_codes", [])),
+        risk_flags=_string_list(row.get("_risk_flags", [])),
+    )
+
+
+def _advisory_vocab_matches(summaries: list[PakSummary]) -> list[dict[str, str]]:
+    """Apply the advisory-vocab lint to Pak titles/identifiers."""
+    forbidden = list(DEFAULT_ADVISORY_FORBIDDEN_VOCAB)
+    if not forbidden:
+        return []
+    out: list[dict[str, str]] = []
+    for s in summaries:
+        text = " ".join(str(s.get(k, "")) for k in ("title", "pak_id"))
+        for term in forbidden:
+            if term in text:
+                out.append({"pak_id": s["pak_id"], "term": term})
+    return out
+
+
 __all__ = [
+    "PakSummary",
     "build_pak_parser",
     "cmd_pak_create",
     "cmd_pak_export",
     "cmd_pak_import",
     "cmd_pak_inspect",
     "cmd_pak_migrate",
+    "cmd_pak_plan_explain",
+    "cmd_pak_plan_preview",
+    "cmd_pak_plan_report",
     "cmd_pak_status",
     "upgrade_pak_payload",
 ]

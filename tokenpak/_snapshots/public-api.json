@@ -1429,6 +1429,10 @@
     },
     {
       "module": "tokenpak.cli.commands.pak",
+      "name": "PakSummary"
+    },
+    {
+      "module": "tokenpak.cli.commands.pak",
       "name": "build_pak_parser"
     },
     {
@@ -1453,27 +1457,23 @@
     },
     {
       "module": "tokenpak.cli.commands.pak",
+      "name": "cmd_pak_plan_explain"
+    },
+    {
+      "module": "tokenpak.cli.commands.pak",
+      "name": "cmd_pak_plan_preview"
+    },
+    {
+      "module": "tokenpak.cli.commands.pak",
+      "name": "cmd_pak_plan_report"
+    },
+    {
+      "module": "tokenpak.cli.commands.pak",
       "name": "cmd_pak_status"
     },
     {
       "module": "tokenpak.cli.commands.pak",
       "name": "upgrade_pak_payload"
-    },
-    {
-      "module": "tokenpak.cli.commands.pakplan",
-      "name": "build_pakplan_parser"
-    },
-    {
-      "module": "tokenpak.cli.commands.pakplan",
-      "name": "cmd_pakplan_explain"
-    },
-    {
-      "module": "tokenpak.cli.commands.pakplan",
-      "name": "cmd_pakplan_preview"
-    },
-    {
-      "module": "tokenpak.cli.commands.pakplan",
-      "name": "cmd_pakplan_report"
     },
     {
       "module": "tokenpak.cli.commands.permissions",
@@ -18821,6 +18821,10 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "PAK_RECALL_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "Pak"
     },
     {
@@ -19070,6 +19074,10 @@
     {
       "module": "tokenpak.tip.capabilities",
       "name": "MULTIPAK_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "PAK_RECALL_CAPABILITIES"
     },
     {
       "module": "tokenpak.tip.capabilities",

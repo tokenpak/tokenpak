@@ -189,7 +189,6 @@ primitive. Sequence this work with Group 3. Closing tracker:
 | ID | Edge | Class | Release waiver | Tracker | Src |
 |---|---|---|---|---|---|
 | IMP-061 | `tokenpak.cli.commands.pak -> tokenpak.companion.journal.pak_aware` | sibling-cross-import | ⬜ pending | BURN-A4-G8 | 26fa650 |
-| IMP-062 | `tokenpak.cli.commands.pakplan -> tokenpak.companion.recall` | sibling-cross-import | ⬜ pending | BURN-A4-G8 | 26fa650 |
 | IMP-063 | `tokenpak.cli.commands.uninstall -> tokenpak.companion.codex.uninstall` | sibling-cross-import | ⬜ pending | BURN-A4-G8 | 26fa650 |
 | IMP-064 | `tokenpak.cli.commands.doctor -> tokenpak.companion.stream` | sibling-cross-import | ⬜ pending | BURN-A4-G8 | 26fa650 |
 | IMP-065 | `tokenpak.cli.commands.install -> tokenpak.sdk.openclaw` | sibling-cross-import | ⬜ pending | BURN-A4-G8 | 26fa650 |

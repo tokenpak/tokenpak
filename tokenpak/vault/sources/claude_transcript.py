@@ -10,7 +10,7 @@ OFF BY DEFAULT.  Enable with::
     TOKENPAK_INDEX_CLAUDE_TRANSCRIPTS=1
 
 The adapter is **read-only**: transcripts are never modified.  Output blocks
-land in the same ``~/vault/.tokenpak/{index.json,blocks/}`` store consumed
+land in the same ``<vault-root>/.tokenpak/{index.json,blocks/}`` store consumed
 by :class:`tokenpak.proxy.vault_bridge.VaultIndex`.  Blocks from other
 ``source_type`` values (notably ``filesystem``) are left untouched on merge,
 and ``vault_health.VaultHealth._do_rebuild`` preserves transcript blocks
@@ -19,9 +19,9 @@ across filesystem-vault rebuilds.
 Phase 1 / Pro note
 ------------------
 A downstream miner that extracts decisions, incidents, standards-touches,
-and handoff-worthy facts into PAKPlan-shaped records belongs in
+and handoff-worthy facts into PakRecall-shaped records belongs in
 ``tokenpak-paid``, after the scorer ships.
-**This module emits no PAKPlan records.**
+**This module emits no PakRecall records.**
 """
 
 from __future__ import annotations
