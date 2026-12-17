@@ -633,28 +633,13 @@
       "command": "pak",
       "tier": "oss",
       "category": "Optimization",
-      "description": "Inspect, export, and import Pak context files",
+      "description": "Inspect, export, import, and plan Pak context files",
       "aliases": [],
-      "usage": "/tokenpak pak [create|inspect|export|import|status]",
-      "detail": "Manage portable Pak context files: create, inspect, export, import, and check status (MultiPak Phase 1).",
+      "usage": "/tokenpak pak [create|inspect|export|import|migrate|plan|status]",
+      "detail": "Manage Pak context files and inspect the PakRecall foundation: create, inspect, export, import, migrate, plan (preview/explain/report), and check status.",
       "related": [
-        "pakplan",
         "optimize",
         "index"
-      ]
-    },
-    {
-      "command": "pakplan",
-      "tier": "oss",
-      "category": "Optimization",
-      "description": "Inspect the recall foundation; preview, explain, report",
-      "aliases": [],
-      "usage": "/tokenpak pakplan [preview|explain|report]",
-      "detail": "Preview, explain, and report on the recall foundation that drives Pak context selection.",
-      "related": [
-        "pak",
-        "index",
-        "optimize"
       ]
     },
     {

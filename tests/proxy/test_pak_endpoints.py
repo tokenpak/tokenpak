@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline contract tests for /pak/v1/* + daemon-probe (Std 32 §10).
+"""Offline contract tests for /pak/v1/* + daemon-probe .
 
-Per Std 32 §10 every OSS-side hook gets daemon-present (mocked) and
+every OSS-side hook gets daemon-present (mocked) and
 daemon-absent path coverage. The daemon-absent path is what real users
 hit (Pro daemon is opt-in install); daemon-present is exercised here via
 sock-info file fixtures + a loopback HTTP health responder.
@@ -187,10 +187,11 @@ def test_status_returns_200_with_required_fields():
     h = _get("/pak/v1/status")
     assert h.response_status() == 200
     body = h.response_json()
-    # Required schema per Std 25 §3.4 + Std 32 §13.1 Decision #6
+    # Required /pak/v1/status schema keys
     for key in (
         "daemon_state",
         "daemon_state_reason",
+        "pak_recall_enabled",
         "multipak_enabled",
         "pak_store_present",
         "vault_paks_indexed",
@@ -208,28 +209,39 @@ def test_status_daemon_state_is_unavailable_by_default():
     assert body["daemon_state_reason"] == "sock_info_absent"
 
 
-def test_status_multipak_enabled_defaults_false(monkeypatch):
-    """Std 32 §13.1 Decision #6 — opt-in until 1-week soak.
-
-    Mocks load_config to {} (no multipak section) so this test isn't
-    dependent on the developer's user config.
-    """
+def test_status_pak_recall_enabled_defaults_false(monkeypatch):
+    """PakRecall config flag defaults to False when unset."""
     from tokenpak.core import config_loader
 
     monkeypatch.setattr(config_loader, "load_config", lambda *a, **k: {})
     h = _get("/pak/v1/status")
     body = h.response_json()
+    assert body["pak_recall_enabled"] is False
     assert body["multipak_enabled"] is False
 
 
+def test_status_pak_recall_enabled_reads_pro_section(monkeypatch):
+    """Canonical config path: pro.pak_recall.enabled = true."""
+    from tokenpak.core import config_loader
+
+    cfg = {"pro": {"pak_recall": {"enabled": True}}}
+    monkeypatch.setattr(config_loader, "load_config", lambda *a, **k: cfg)
+    h = _get("/pak/v1/status")
+    body = h.response_json()
+    assert body["pak_recall_enabled"] is True
+    assert body["multipak_enabled"] is True
+
+
 def test_status_multipak_enabled_reads_pro_section(monkeypatch):
-    """Canonical config path: pro.multipak.enabled = true."""
+    """Legacy Pro config path: pro.multipak.enabled = true remains honored."""
     from tokenpak.core import config_loader
 
     cfg = {"pro": {"multipak": {"enabled": True}}}
     monkeypatch.setattr(config_loader, "load_config", lambda *a, **k: cfg)
     h = _get("/pak/v1/status")
-    assert h.response_json()["multipak_enabled"] is True
+    body = h.response_json()
+    assert body["pak_recall_enabled"] is True
+    assert body["multipak_enabled"] is True
 
 
 def test_status_multipak_enabled_legacy_path(monkeypatch):
@@ -239,21 +251,25 @@ def test_status_multipak_enabled_legacy_path(monkeypatch):
     cfg = {"multipak": {"enabled": True}}
     monkeypatch.setattr(config_loader, "load_config", lambda *a, **k: cfg)
     h = _get("/pak/v1/status")
-    assert h.response_json()["multipak_enabled"] is True
+    body = h.response_json()
+    assert body["pak_recall_enabled"] is True
+    assert body["multipak_enabled"] is True
 
 
 def test_status_multipak_enabled_pro_wins_over_legacy(monkeypatch):
-    """When both pro.multipak.enabled and multipak.enabled are set,
+    """When both pro.pak_recall/multipak.enabled and top-level legacy keys are set,
     the canonical pro section wins."""
     from tokenpak.core import config_loader
 
     cfg = {
-        "pro": {"multipak": {"enabled": False}},
+        "pro": {"pak_recall": {"enabled": False}},
         "multipak": {"enabled": True},
     }
     monkeypatch.setattr(config_loader, "load_config", lambda *a, **k: cfg)
     h = _get("/pak/v1/status")
-    assert h.response_json()["multipak_enabled"] is False
+    body = h.response_json()
+    assert body["pak_recall_enabled"] is False
+    assert body["multipak_enabled"] is False
 
 
 def test_status_rejects_non_localhost():
@@ -307,7 +323,7 @@ def test_inspect_non_vault_unknown_returns_404_oss_safe(tmp_path, monkeypatch):
 
 def test_inspect_vault_returns_404_when_block_not_indexed():
     """Vault subtype reaches the adapter but the block id isn't in the index
-    fixture — adapter returns 404 (correct UX per Std 32 §5.3 no-result path)."""
+    fixture — adapter returns 404 (expected 404 on unknown block)."""
 
     class _EmptyVaultIndex:
         blocks = {}
@@ -653,7 +669,7 @@ def test_unknown_pak_post_returns_404():
 
 
 # ---------------------------------------------------------------------------
-# POST /pak/v1/promote — Pro daemon forward (Std 32 §4)
+# POST /pak/v1/promote — Pro daemon forward
 # ---------------------------------------------------------------------------
 #
 # When the daemon is absent → 501 ``pro_daemon_required``.
