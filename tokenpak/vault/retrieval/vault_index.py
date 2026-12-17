@@ -44,9 +44,10 @@ def _fallback_count_tokens(text: str) -> int:
 
 _count_tokens_impl: Callable[[str], int]
 try:
-    from tokenpak.core.tokens import count_tokens as _cached_count_tokens
+    from tokenpak.core.tokens import count_tokens_uncached
 
-    _count_tokens_impl = _cached_count_tokens
+    # Full documents and overlapping budget probes must not outlive a request.
+    _count_tokens_impl = count_tokens_uncached
 except ImportError:
     _count_tokens_impl = _fallback_count_tokens
 

@@ -83,6 +83,25 @@ def test_never_send_a_json_fragment():
         assert inject_retrieved_context([entry], 1000, len)[0].endswith("raw backup")
 
 
+def test_index_excerpts_leave_no_trial_strings_in_the_global_token_cache(monkeypatch):
+    from tokenpak.core import tokens
+
+    # Keep the probe independent of optional encoder packages and the network.
+    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
+    index = SimpleNamespace(
+        search=lambda *args, **kwargs: [({"block_id": "a", "source_path": "a"}, 1.0)],
+        _get_content=lambda key: "x" * 250_000,
+    )
+    tokens.clear_cache()
+    try:
+        text, used, refs = vault_index.VaultIndex.compile_injection(index, "q", budget=98)
+        assert refs == ["a"] and text.endswith("…")
+        assert used == tokens.count_tokens_uncached(text) <= 98
+        assert tokens.cache_info().currsize == 0
+    finally:
+        tokens.clear_cache()
+
+
 def test_index_hydrates_only_while_there_is_room(monkeypatch):
     metadata = [({"block_id": key, "source_path": key, "raw_tokens": 1}, 1.0) for key in ("a", "b")]
     calls = []
