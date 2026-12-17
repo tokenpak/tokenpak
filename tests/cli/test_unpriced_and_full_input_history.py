@@ -200,6 +200,30 @@ def test_same_as_main_shares_when_cache_exceeds_the_recorded_input(tmp_path, mig
     assert forecast.estimate_cache_read_share(MODEL, db, session_id="s") == round(8 / 14, 4)
 
 
+@pytest.mark.parametrize(
+    ("source", "provider"),
+    [("provider_usage_object", "example-gateway"), ("unavailable", "anthropic")],
+    ids=["undeclared-provider", "usage-unavailable"],
+)
+def test_same_as_main_shares_for_provenance_rows_on_the_recorded_input(tmp_path, source, provider):
+    """Rows with provenance but no provider total use the recorded input, as main does."""
+    db = _history_1_18_2(tmp_path / "monitor.db", [_INCONSISTENT, _MISS], migrate=True)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            """UPDATE requests SET provider_usage_source = ?, provider_usage_provider = ?,
+               provider_input_tokens = input_tokens,
+               provider_cache_read_tokens = cache_read_tokens,
+               provider_cache_creation_tokens = cache_creation_tokens""",
+            (source, provider),
+        )
+        conn.commit()
+    report = run_cache_audit(db, hours=24)
+    assert report["summary"]["uncached_input_tokens"] == 9_000
+    assert report["models"][0]["median_cache_read_share"] == round(8 / 14, 4)
+    assert forecast.estimate_cache_read_share(MODEL, db) == round(8 / 14, 4)
+    assert forecast.estimate_cache_read_share(MODEL, db, session_id="s") == round(8 / 14, 4)
+
+
 def test_same_as_main_cache_audit_counts_on_a_1_18_2_history(tmp_path):
     db = _history_1_18_2(tmp_path / "monitor.db", [_FULL, _INCONSISTENT, _MISS])
     summary = run_cache_audit(db, hours=24)["summary"]

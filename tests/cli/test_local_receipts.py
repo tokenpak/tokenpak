@@ -423,7 +423,8 @@ def test_live_monitor_estimates_already_include_cache():
     )
     usage = recorded_usage(row)
     assert usage.input_source == "monitor" and usage.uncached_input == 30
-    assert recorded_usage(dict(row, input_tokens=50)).uncached_input is None
+    # Cache counts above the recorded input keep the separate-count reading.
+    assert recorded_usage(dict(row, input_tokens=50)).uncached_input == 50
     assert recorded_usage(dict(row, cache_creation_tokens=None)).uncached_input is None
 
 
