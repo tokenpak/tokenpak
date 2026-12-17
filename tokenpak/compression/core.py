@@ -8,13 +8,16 @@ Compatible with proxy.py VaultIndex reader.
 
 from __future__ import annotations
 
+import codecs
 import fnmatch
 import hashlib
 import importlib
 import json
+import locale
 import os
 import re
 import stat
+from collections.abc import Collection
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -136,12 +139,39 @@ def _make_block_id(rel_path: str) -> str:
     return rel_path.lower().replace("/", ".").replace("\\", ".")
 
 
-def _load_ignore_patterns(vault_dir: Path) -> list[str]:
-    """Load .tokenpakignore patterns."""
+def _decode_ignore_file(data: bytes) -> str:
+    """Decode marked Unicode, then UTF-8, then the locale encoding that earlier releases used."""
+    if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return data.decode("utf-32")
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # For example CP1252 on Windows, as a plain read_text() decoded it.
+        return data.decode(locale.getpreferredencoding(False))
+
+
+def _load_ignore_patterns(vault_dir: Path, *, strict: bool = False) -> list[str]:
+    """Load .tokenpakignore patterns.
+
+    With ``strict``, an ignore file that cannot be decoded stops the build so
+    that no excluded file is indexed. Otherwise, as before, characters that
+    cannot be decoded are replaced.
+    """
     ignore_file = vault_dir / ".tokenpakignore"
     patterns = []
     if ignore_file.exists():
-        for line in ignore_file.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        data = ignore_file.read_bytes()
+        try:
+            text = _decode_ignore_file(data)
+        except UnicodeDecodeError as exc:
+            if strict:
+                raise ValueError(
+                    "Cannot read .tokenpakignore. Save it as UTF-8 and run the command again."
+                ) from exc
+            text = data.decode(locale.getpreferredencoding(False), errors="replace")
+        for line in text.splitlines():
             line = line.strip()
             if line and not line.startswith("#"):
                 patterns.append(line)
@@ -187,6 +217,8 @@ class IndexRegistry:
         self.vault_dir = vault_dir
         self.tokenpak_dir = tokenpak_dir or vault_dir / ".tokenpak"
         self.blocks = blocks  # block_id -> block metadata dict
+        # Problems that did not stop the build, such as an old copy still in use.
+        self.warnings: list[str] = []
 
 
 # ---------------------------------------------------------------------------
@@ -220,11 +252,13 @@ def _mcp_writer(directory: Path) -> Iterator[None]:
         yield
 
 
-def _old_blocks(index_file: Path, for_mcp: bool) -> dict[str, _BlockMetadata]:
+def _old_blocks(index_file: Path, for_mcp: bool) -> tuple[dict[str, _BlockMetadata], str]:
+    """Return the published blocks and the manifest text they came from."""
     if not index_file.exists():
-        return {}
+        return {}, ""
     try:
-        data = json.loads(index_file.read_text(encoding="utf-8-sig"))
+        text = index_file.read_text(encoding="utf-8-sig")
+        data = json.loads(text)
         if not isinstance(data, dict) or not isinstance(data.get("blocks"), dict):
             raise ValueError("Missing blocks")
         blocks = cast(dict[str, _BlockMetadata], data["blocks"])
@@ -239,14 +273,72 @@ def _old_blocks(index_file: Path, for_mcp: bool) -> dict[str, _BlockMetadata]:
                     or _mcp_block_id(path, digest) != bid
                 ):
                     raise ValueError("Invalid block ID")
-        return blocks
+        return blocks, text
     except (ValueError, OSError, RecursionError) as exc:
         if for_mcp:
             raise ValueError(
                 "Cannot read the existing MCP index. Check permissions or move "
                 ".tokenpak/mcp aside before rebuilding."
             ) from exc
-        return {}
+        return {}, ""
+
+
+# Only names that _mcp_block_id generates. Every other file in blocks/ stays.
+_MCP_BLOCK_FILE = re.compile(r"mcp-[0-9a-f]{32}\.txt")
+
+
+def _manifest_digest(text: str) -> str:
+    """Identify one published manifest. VaultIndex tags its search cache with this value."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _cache_is_for(cache: Path, manifest_text: str) -> bool:
+    """Return True when the search cache is missing or was built from this manifest."""
+    tag = b'{"manifest":"' + _manifest_digest(manifest_text).encode("ascii") + b'"'
+    try:
+        with cache.open("rb") as stream:
+            return stream.read(len(tag)) == tag
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def _retire_unlisted(tokenpak_dir: Path, listed: Collection[str], manifest_text: str) -> list[str]:
+    """Remove generated copies and the search cache that the published manifest does not use.
+
+    The manifest is already published, so failures are reported and the next
+    build retries them. This also clears files left by a build that stopped
+    after publishing.
+    """
+    stale: list[Path] = []
+    cache = tokenpak_dir / ".bm25_cache.json"
+    if not _cache_is_for(cache, manifest_text):
+        stale.append(cache)
+    blocks_dir = tokenpak_dir / "blocks"
+    problems: list[str] = []
+    try:
+        names = sorted(os.listdir(blocks_dir))
+    except OSError as exc:
+        names = []
+        problems.append(f"blocks/: {exc}")
+    stale.extend(
+        blocks_dir / name
+        for name in names
+        if _MCP_BLOCK_FILE.fullmatch(name) and name[: -len(".txt")] not in listed
+    )
+    for path in stale:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            problems.append(f"{path.relative_to(tokenpak_dir).as_posix()}: {exc}")
+    if not problems:
+        return []
+    return [
+        "The MCP index was published, but old files in .tokenpak/mcp could not be "
+        "removed yet. Close programs that use them and run the command again. "
+        "Details: " + "; ".join(problems)
+    ]
 
 
 def _raise_walk_error(error: OSError) -> None:
@@ -305,7 +397,7 @@ def _build_index(
     blocks_dir = tokenpak_dir / "blocks"
     blocks_dir.mkdir(parents=True, exist_ok=True)
 
-    ignore_patterns = _load_ignore_patterns(vault)
+    ignore_patterns = _load_ignore_patterns(vault, strict=for_mcp)
     if for_mcp:
         # Local text copies should stay out of version control.
         try:
@@ -320,7 +412,7 @@ def _build_index(
 
     # Load existing index for incremental update
     index_file = tokenpak_dir / "index.json"
-    old_blocks = _old_blocks(index_file, for_mcp)
+    old_blocks, published = _old_blocks(index_file, for_mcp)
 
     for dirpath, dirnames, filenames in os.walk(
         vault, onerror=_raise_walk_error if for_mcp else None
@@ -459,7 +551,10 @@ def _build_index(
     # MCP block retirement happens only after the new manifest is visible.
     if for_mcp:
         if index_file.exists() and old_blocks == new_blocks and not stats["updated"]:
-            return IndexRegistry(vault, new_blocks, tokenpak_dir=tokenpak_dir)
+            registry = IndexRegistry(vault, new_blocks, tokenpak_dir=tokenpak_dir)
+            # Retry removals that failed or never ran after an earlier publish.
+            registry.warnings = _retire_unlisted(tokenpak_dir, new_blocks.keys(), published)
+            return registry
     else:
         # Prune blocks for files that no longer exist
         for bid in list(new_blocks.keys()):
@@ -481,18 +576,18 @@ def _build_index(
         "blocks": new_blocks,
     }
     # Atomic publish: concurrent readers must never observe a torn index.json.
-    _atomic_write(index_file, json.dumps(index_data, indent=2))
+    manifest = json.dumps(index_data, indent=2)
+    _atomic_write(index_file, manifest)
+    registry = IndexRegistry(vault, new_blocks, tokenpak_dir=tokenpak_dir)
     if rollback is not None:
         rollback.pop_all()
-        # The cache also contains terms from removed files. Invalidate it
-        # immediately, even on filesystems with coarse timestamp resolution.
-        (tokenpak_dir / ".bm25_cache.json").unlink(missing_ok=True)
-        # Only retire validated, generated IDs from the previous snapshot.
-        for retired in old_blocks.keys() - new_blocks.keys():
-            (blocks_dir / f"{retired}.txt").unlink(missing_ok=True)
+        # The old cache and copies contain text from changed or removed files.
+        # Readers ignore a cache built from another manifest, and on Windows
+        # an open file cannot be deleted, so a failure is a warning.
+        registry.warnings = _retire_unlisted(tokenpak_dir, new_blocks.keys(), manifest)
 
     if verbose:
         print(f"\n✅ Index written: {index_file}")
         print(f"   Blocks: {len(new_blocks)}")
 
-    return IndexRegistry(vault, new_blocks, tokenpak_dir=tokenpak_dir)
+    return registry

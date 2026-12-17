@@ -82,7 +82,10 @@ Python, JavaScript, TypeScript, Markdown and text. It skips dotfiles, linked
 entries, common build directories, configuration formats such as JSON and YAML,
 and directories named `private`, `secrets` or `credentials`. To exclude more,
 put one glob per line in `notes/.tokenpakignore`. Use forward slashes for nested
-paths. Patterns can match a relative path, filename or directory name.
+paths. Patterns can match a relative path, filename or directory name. Save the
+file as UTF-8. UTF-16 with a byte order mark and files that earlier releases
+read in your system's encoding also work. If the command cannot read the file,
+it stops and indexes nothing.
 
 ```text
 drafts/
@@ -94,6 +97,15 @@ Run `tokenpak index ./notes --mcp` again after edits, deletions or changes to
 the ignore file. The next tool call picks up the new index. There is no file
 watcher for this mode. A failed build can leave the previous snapshot available.
 Keep the client disconnected while removing sensitive material.
+
+To remove a file from the index, delete it or add it to the ignore file, then
+run the command again. The command publishes the new index first and then
+deletes the old copies and the search cache. On Windows, a program that has one
+of these files open can stop the deletion. The command then prints a warning
+that the index was published and exits with status 0. Close that program and run
+the command again until it prints no warning. Each run also deletes old copies
+that an interrupted run left behind. It deletes only the `mcp-*.txt` copies it
+generated and the search cache, so other files in `.tokenpak/mcp` stay.
 
 ## Troubleshoot
 

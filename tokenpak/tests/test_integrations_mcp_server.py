@@ -34,7 +34,7 @@ def _make_index_mock(available: bool = True, search_results=None):
     m.available = available
     m.maybe_reload.return_value = None
     m.search.return_value = search_results or []
-    m._get_content.return_value = "mock snippet content"
+    m._ranked_content.return_value = "mock snippet content"
     return m
 
 
@@ -406,7 +406,7 @@ class TestHandleSummarizeRelatedIssues:
         monkeypatch.setenv("TOKENPAK_VAULT_ROOT", str(tmp_path))
         block = _make_block(block_id="b1", source_path="issues/TICKET-1.md")
         mock_index = _make_index_mock(search_results=[(block, 0.8)])
-        mock_index._get_content.return_value = "BM25 retrieval decision"
+        mock_index._ranked_content.return_value = "BM25 retrieval decision"
 
         with patch("tokenpak.vault.retrieval.vault_index.VaultIndex", return_value=mock_index):
             with patch(
@@ -499,7 +499,7 @@ class TestHandleBuildContextPack:
         monkeypatch.setenv("TOKENPAK_VAULT_ROOT", str(tmp_path))
         block = _make_block()
         mock_index = _make_index_mock(search_results=[(block, 0.7)])
-        mock_index._get_content.return_value = "Some relevant snippet"
+        mock_index._ranked_content.return_value = "Some relevant snippet"
 
         with patch("tokenpak.vault.retrieval.vault_index.VaultIndex", return_value=mock_index):
             with patch(
@@ -540,7 +540,7 @@ class TestHandlePrepareReviewPacket:
         monkeypatch.setenv("TOKENPAK_VAULT_ROOT", str(tmp_path))
         block = _make_block()
         mock_index = _make_index_mock(search_results=[(block, 0.6)])
-        mock_index._get_content.return_value = "Corpus block snippet"
+        mock_index._ranked_content.return_value = "Corpus block snippet"
 
         mock_policy = MagicMock()
         mock_policy.compact_block.return_value = "compacted text"

@@ -110,6 +110,11 @@ def _shared_index_lock(tokenpak_dir: str) -> Generator[None, None, None]:
 
     Falls back gracefully (no error) if the tokenpak_dir does not yet exist
     or if fcntl is unavailable (non-POSIX environments).
+
+    Windows has no shared lock here. There, _retrieve checks the manifest
+    instead: a hit whose text changed or disappeared is searched again in the
+    current index or left out, and VaultIndex saves no cache from a manifest
+    that a rebuild replaced.
     """
     sentinel = os.path.join(tokenpak_dir, ".index.lock")
     # Only acquisition is best-effort. A reader's OSError must reach the
@@ -291,6 +296,10 @@ def _index_directory(vault_root: str) -> str:
     return str(local if (local / "index.json").is_file() else legacy)
 
 
+# Searches against an index that rebuilds keep replacing stop after this many.
+_RETRIEVE_ATTEMPTS = 3
+
+
 @lru_cache(maxsize=1)
 def _snapshot(tokenpak_dir: str, revision: tuple[int, int, int]) -> VaultIndex:
     """Keep one reader while the same manifest is current in this stdio process."""
@@ -347,36 +356,48 @@ def _retrieve(vault_root: str, query: str, top_k: int, *, include_related: bool)
         terms = extract_must_hit_terms(query)
 
     with _shared_index_lock(tokenpak_dir):
-        index = _reader(tokenpak_dir)
-        index.maybe_reload()
-        if not index.available:
-            return {
-                "status": "no-index",
-                "hint": "No indexed documents. Run 'tokenpak index DIRECTORY --mcp' on your vault root.",
-                "query": query,
-                "results": [],
-                "related": [],
-            }
+        for _attempt in range(_RETRIEVE_ATTEMPTS):
+            index = _reader(tokenpak_dir)
+            index.maybe_reload()
+            if not index.available:
+                return {
+                    "status": "no-index",
+                    "hint": "No indexed documents. Run 'tokenpak index DIRECTORY --mcp' on your vault root.",
+                    "query": query,
+                    "results": [],
+                    "related": [],
+                }
 
-        # Explicit searches should find matches even in a one-document vault.
-        # Automatic context injection retains its existing score threshold.
-        results = []
-        related = []
-        for block, score in index.search(query, top_k=top_k, min_score=0.0):
-            content = index._get_content(block["block_id"]) or ""
-            frequencies = getattr(index, "_block_tfs", {}).get(block["block_id"])
-            snippet, line = _excerpt(content, query, frequencies)
-            hit = {
-                "source_path": block.get("source_path", block["block_id"]),
-                "score": round(score, 3),
-                "snippet": snippet,
-                "start_line": line,
-            }
-            results.append({"block_id": block["block_id"], **hit})
-            if include_related:
-                lowered = content.lower() if terms else ""
-                symbols = [t for t in terms if t.lower() in lowered]
-                related.append({**hit, "symbols": symbols})
+            # Explicit searches should find matches even in a one-document vault.
+            # Automatic context injection retains its existing score threshold.
+            results = []
+            related = []
+            dropped = False
+            for block, score in index.search(query, top_k=top_k, min_score=0.0):
+                # Only show the text that was ranked. A rebuild can retire or
+                # replace a block after search() and before this read.
+                content = index._ranked_content(block["block_id"])
+                if content is None:
+                    dropped = True
+                    continue
+                frequencies = getattr(index, "_block_tfs", {}).get(block["block_id"])
+                snippet, line = _excerpt(content, query, frequencies)
+                hit = {
+                    "source_path": block.get("source_path", block["block_id"]),
+                    "score": round(score, 3),
+                    "snippet": snippet,
+                    "start_line": line,
+                }
+                results.append({"block_id": block["block_id"], **hit})
+                if include_related:
+                    lowered = content.lower() if terms else ""
+                    symbols = [t for t in terms if t.lower() in lowered]
+                    related.append({**hit, "symbols": symbols})
+            if not dropped or index._is_current():
+                # Leave out a hit whose text is gone while the index is unchanged.
+                break
+            # A newer manifest was published. Search it instead.
+            _snapshot.cache_clear()
 
     return {
         "status": "ok",
