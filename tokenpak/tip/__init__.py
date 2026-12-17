@@ -59,7 +59,6 @@ from tokenpak.tip.capabilities import (
     TIP_SESSION_REROUTE_V1,
     TIP_SPEND_GUARD_V1,
     TIP_TELEMETRY_ATTRIBUTION_V1,
-    TIP_TOKENPAK_GUARD_V1,
     TIP_TOOL_SCHEMA_STABILITY_V1,
 )
 from tokenpak.tip.compression_contract import CompressionPolicy, ProtectedSpanType
@@ -80,8 +79,6 @@ from tokenpak.tip.control_plane_contract import (
     ERR_SESSION_REROUTE_RECOMMENDED,
     ERR_SPEND_GUARD_BLOCKED,
     ERR_SPEND_GUARD_HARD_BLOCKED,
-    ERR_TOKENPAK_GUARD_BLOCKED,
-    ERR_TOKENPAK_GUARD_HARD_BLOCKED,
     REROUTE_HEADER_NAMES,
     TIP_CONTROL_PLANE_VERSION,
     TIP_DIRECTIVE_KEYS,
@@ -89,7 +86,6 @@ from tokenpak.tip.control_plane_contract import (
     RerouteHeaderContract,
     SessionReroutePayload,
     SpendGuardBlockPayload,
-    TokenPakGuardBlockPayload,
 )
 from tokenpak.tip.fidelity_contract import FidelityPolicy
 from tokenpak.tip.optimization_contract import OptimizationContract
@@ -152,21 +148,17 @@ __all__ = [
     "PAK_RECALL_CAPABILITIES",
     "MULTIPAK_CAPABILITIES",
     # Control Plane:
-    "TIP_TOKENPAK_GUARD_V1",
     "TIP_SPEND_GUARD_V1",
     "TIP_SESSION_REROUTE_V1",
     "TIP_CACHE_AUDIT_V1",
     "CONTROL_PLANE_CAPABILITIES",
     "TIP_CONTROL_PLANE_VERSION",
-    "ERR_TOKENPAK_GUARD_BLOCKED",
-    "ERR_TOKENPAK_GUARD_HARD_BLOCKED",
     "ERR_SPEND_GUARD_BLOCKED",
     "ERR_SPEND_GUARD_HARD_BLOCKED",
     "ERR_SESSION_REROUTE_RECOMMENDED",
     "TIP_DIRECTIVE_KEYS",
     "REROUTE_HEADER_NAMES",
     "CacheInvalidationReason",
-    "TokenPakGuardBlockPayload",
     "SpendGuardBlockPayload",
     "SessionReroutePayload",
     "RerouteHeaderContract",

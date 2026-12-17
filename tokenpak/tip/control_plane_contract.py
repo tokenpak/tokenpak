@@ -2,7 +2,7 @@
 """TIP-1.x Control-Plane Wire Contracts.
 
 Defines the formal, transport-agnostic TIP-1.x protocol schemas for:
-  - Pre-send TokenPakGuard HTTP 402 envelopes (``TokenPakGuardBlockPayload``)
+  - Pre-send Spend Guard HTTP 402 envelopes (``SpendGuardBlockPayload``)
   - Automatic Session Reroute HTTP 402 envelopes (``SessionReroutePayload``)
   - ``X-TokenPak-Reroute*`` advisory response headers (``RerouteHeaderContract``)
   - Canonical ``[TIP: ...]`` inline directive vocabulary (``TIP_DIRECTIVE_KEYS``)
@@ -22,10 +22,8 @@ from typing import Any, Mapping, Optional
 TIP_CONTROL_PLANE_VERSION: str = "1.1"
 
 # Canonical HTTP 402 error.type identifiers emitted by the local TIP proxy.
-ERR_TOKENPAK_GUARD_BLOCKED: str = "tokenpak_spend_guard_blocked"
-ERR_TOKENPAK_GUARD_HARD_BLOCKED: str = "tokenpak_spend_guard_hard_blocked"
-ERR_SPEND_GUARD_BLOCKED: str = ERR_TOKENPAK_GUARD_BLOCKED
-ERR_SPEND_GUARD_HARD_BLOCKED: str = ERR_TOKENPAK_GUARD_HARD_BLOCKED
+ERR_SPEND_GUARD_BLOCKED: str = "tokenpak_spend_guard_blocked"
+ERR_SPEND_GUARD_HARD_BLOCKED: str = "tokenpak_spend_guard_hard_blocked"
 ERR_SESSION_REROUTE_RECOMMENDED: str = "tokenpak_reroute_recommended"
 
 # Canonical [TIP: ...] directive keys ratified in TIP-1.x.
@@ -67,10 +65,10 @@ class CacheInvalidationReason(str, Enum):
 
 
 @dataclass(frozen=True)
-class TokenPakGuardBlockPayload:
-    """Formal wire contract for a TokenPakGuard HTTP 402 response body."""
+class SpendGuardBlockPayload:
+    """Formal wire contract for a TIP Spend Guard HTTP 402 response body."""
 
-    error_type: str = ERR_TOKENPAK_GUARD_BLOCKED
+    error_type: str = ERR_SPEND_GUARD_BLOCKED
     message: str = ""
     reason: str = ""
     threshold_hit: Optional[str] = None
@@ -99,9 +97,9 @@ class TokenPakGuardBlockPayload:
         }
 
     @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> "TokenPakGuardBlockPayload":
+    def from_dict(cls, payload: Mapping[str, Any]) -> "SpendGuardBlockPayload":
         err = payload.get("error") if isinstance(payload.get("error"), Mapping) else payload
-        err_type = str(err.get("type") or ERR_TOKENPAK_GUARD_BLOCKED)
+        err_type = str(err.get("type") or ERR_SPEND_GUARD_BLOCKED)
         return cls(
             error_type=err_type,
             message=str(err.get("message") or ""),
@@ -112,12 +110,8 @@ class TokenPakGuardBlockPayload:
             projected_cost_usd=err.get("projected_cost_usd"),
             pending_id=err.get("pending_id"),
             approval_prompt=err.get("approval_prompt"),
-            retryable=bool(err.get("retryable", err_type != ERR_TOKENPAK_GUARD_HARD_BLOCKED)),
+            retryable=bool(err.get("retryable", err_type != ERR_SPEND_GUARD_HARD_BLOCKED)),
         )
-
-
-# Backwards-compatible alias for TokenPakGuardBlockPayload.
-SpendGuardBlockPayload = TokenPakGuardBlockPayload
 
 
 @dataclass(frozen=True)
@@ -220,15 +214,12 @@ class RerouteHeaderContract:
 
 __all__ = [
     "TIP_CONTROL_PLANE_VERSION",
-    "ERR_TOKENPAK_GUARD_BLOCKED",
-    "ERR_TOKENPAK_GUARD_HARD_BLOCKED",
     "ERR_SPEND_GUARD_BLOCKED",
     "ERR_SPEND_GUARD_HARD_BLOCKED",
     "ERR_SESSION_REROUTE_RECOMMENDED",
     "TIP_DIRECTIVE_KEYS",
     "REROUTE_HEADER_NAMES",
     "CacheInvalidationReason",
-    "TokenPakGuardBlockPayload",
     "SpendGuardBlockPayload",
     "SessionReroutePayload",
     "RerouteHeaderContract",

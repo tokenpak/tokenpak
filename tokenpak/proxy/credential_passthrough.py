@@ -52,7 +52,7 @@ from __future__ import annotations
 import re
 from typing import Dict, Optional, Tuple
 
-from tokenpak.proxy.tokenpak_guard.classifier import is_internal_header
+from tokenpak.proxy.spend_guard.classifier import is_internal_header
 
 # ---------------------------------------------------------------------------
 # Constants
