@@ -1764,23 +1764,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/ingest":
-            import json as _json
-            import uuid as _uuid
+        elif self.path.split("?")[0] in ("/ingest", "/ingest/batch"):
+            from tokenpak.proxy._usage_ingest import _read_usage
 
-            content_length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(content_length) if content_length > 0 else b"{}"
-            try:
-                _payload = _json.loads(raw_body)
-            except Exception:
-                _payload = {}
-            _record_id = str(_uuid.uuid4())
-            _resp = _json.dumps({"status": "ok", "ids": [_record_id]}).encode()
-            self.send_response(200)
+            status, result = _read_usage(ps, self.path.split("?")[0], self.headers, self.rfile)
+            body = json.dumps(result).encode("utf-8")
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(_resp)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(_resp)
+            self.wfile.write(body)
         elif self.path.split("?")[0] == "/v1/messages/count_tokens":
             self._handle_count_tokens()
         elif self.path.split("?")[0] == "/v1/messages/session-economics":
