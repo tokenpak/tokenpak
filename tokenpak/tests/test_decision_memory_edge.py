@@ -12,7 +12,8 @@ Tests cover:
 import sqlite3
 import tempfile
 import threading
-from datetime import datetime, timedelta
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -136,7 +137,7 @@ class TestEdgeCaseEviction:
             inserted_ids.append(record_id)
 
         # Manually evict oldest records (simulating capacity limit)
-        with sqlite3.connect(temp_db.db_path) as conn:
+        with closing(sqlite3.connect(temp_db.db_path)) as conn, conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
@@ -197,9 +198,11 @@ class TestEdgeCaseTTL:
         record_id = temp_db.record(query="old_query", decision="old_decision", confidence=0.9)
 
         # Manually update timestamp to be 30 days old
-        with sqlite3.connect(temp_db.db_path) as conn:
+        with closing(sqlite3.connect(temp_db.db_path)) as conn, conn:
             cursor = conn.cursor()
-            old_timestamp = (datetime.utcnow() - timedelta(days=30)).isoformat() + "Z"
+            old_timestamp = (
+                (datetime.now(timezone.utc) - timedelta(days=30)).isoformat().replace("+00:00", "Z")
+            )
             cursor.execute(
                 "UPDATE decisions SET timestamp = ? WHERE id = ?", (old_timestamp, record_id)
             )
@@ -209,9 +212,11 @@ class TestEdgeCaseTTL:
         ttl_days = 7
         all_records = temp_db.all()
 
-        cutoff = datetime.utcnow() - timedelta(days=ttl_days)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=ttl_days)
         valid_records = [
-            r for r in all_records if datetime.fromisoformat(r.timestamp.rstrip("Z")) >= cutoff
+            r
+            for r in all_records
+            if datetime.fromisoformat(r.timestamp.replace("Z", "+00:00")) >= cutoff
         ]
 
         # Expired record should be filtered out
@@ -227,9 +232,11 @@ class TestEdgeCaseTTL:
         ttl_days = 7
         all_records = temp_db.all()
 
-        cutoff = datetime.utcnow() - timedelta(days=ttl_days)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=ttl_days)
         valid_records = [
-            r for r in all_records if datetime.fromisoformat(r.timestamp.rstrip("Z")) >= cutoff
+            r
+            for r in all_records
+            if datetime.fromisoformat(r.timestamp.replace("Z", "+00:00")) >= cutoff
         ]
 
         # Recent record should be present
