@@ -8,11 +8,6 @@ pattern:
 action:
   operations:
   - type: sql_uppercase_keywords
-  - type: regex_replace
-    pattern: --[^\n]*
-    replacement: ''
-  - type: regex_replace
-    pattern: \s+
-    replacement: ' '
-    scope: inline
+    strip_comments: true
+    collapse_whitespace: true
   compression_hint: 0.15

@@ -8,6 +8,6 @@ pattern:
 action:
   operations:
   - type: regex_replace
-    pattern: f"([^"{}]*)\{(\w+)\}([^"{}]*)"
-    replacement: '"\1{\2}\3" # f-str'
+    pattern: (?<!\w)f"([^"{}]*)\{(\w+)\}([^"{}]*)"
+    replacement: '"\1{\2}\3"'
   compression_hint: 0.03

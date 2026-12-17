@@ -13,8 +13,8 @@ action:
     pattern: \*{3,}
     replacement: '**'
   - type: regex_replace
-    pattern: '#{1,6}(?!\s)'
-    replacement_fn: add_space_after_hash
+    pattern: '(?m)^(#{1,6})(?=[^#\s])'
+    replacement: '\1 '
   - type: regex_replace
     pattern: \n(#{1,6} .+)\n(?!\n)
     replacement: '
