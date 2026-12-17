@@ -44,7 +44,7 @@ import tempfile
 import time
 import uuid
 from codecs import BOM_UTF8
-from contextlib import suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass, field
 from os import fstat
 from pathlib import Path
@@ -1092,9 +1092,26 @@ def _process_link(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     return Item(rel, LINK, f"-> {target}{note}")
 
 
+def _entry_lock(rel: str, ctx: _Ctx) -> AbstractContextManager[object]:
+    """Hold the compression event log's lock while apply copies or merges it.
+
+    Demo samples and shutdown records resolve the log under the same lock, so
+    none of them lands in the legacy log after it was carried over.
+    """
+    if not ctx.apply:
+        return nullcontext()
+    from tokenpak.telemetry import _event_log
+
+    if rel != _event_log.LOG_NAME:
+        return nullcontext()
+    _mkdirs(ctx.canonical)
+    return _event_log.migration_lock(ctx.canonical, ctx.legacy)
+
+
 def _process(src: Path, dest: Path, rel: str, ctx: _Ctx) -> None:
     try:
-        _process_entry(src, dest, rel, ctx)
+        with _entry_lock(rel, ctx):
+            _process_entry(src, dest, rel, ctx)
     except (OSError, sqlite3.Error) as error:
         if not ctx.apply:
             raise

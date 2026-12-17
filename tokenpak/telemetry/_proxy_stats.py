@@ -498,6 +498,9 @@ class CompressionStats:
         # Default resolved here, not in the signature: a default argument is
         # evaluated once at import, which is how this got pinned to the
         # legacy home for the life of the process.
+        # The default log is resolved again under the lock at each shutdown
+        # append, so a home migration during the session is followed.
+        self._follow_home = log_path is None
         if log_path is None:
             log_path = default_log_path()
         self.log_path = _pathlib.Path(log_path)
@@ -541,27 +544,42 @@ class CompressionStats:
 
         Called by the proxy's graceful-shutdown path so session totals
         survive across restarts. Before appending, rotate an active file
-        at or above MAX_LOG_BYTES into a single .jsonl.1 backup.
+        at or above MAX_LOG_BYTES into a single .jsonl.1 backup. A linked
+        log or backup keeps its link: the records move between the files the
+        links name. If rotation fails, the record is still appended.
+        The log is chosen while its lock is held. If the lock file cannot be
+        created, the record is appended without it, with a warning.
         Synchronous and durable before return
         (flush + fsync). Write failures are tolerated: they are counted
         as a dropped write on stderr and ``False`` is returned instead of
         raising, so a bad telemetry path can never break shutdown.
         """
         line = _json.dumps(record, default=str)
-        from tokenpak.telemetry._event_log import event_writer
+        from tokenpak.telemetry._event_log import (
+            EventLogLockError,
+            active_event_log,
+            event_writer,
+        )
 
         try:
-            with self._lock, event_writer(self.log_path):
+            with self._lock:
                 try:
-                    size = self.log_path.stat().st_size
-                except FileNotFoundError:
-                    size = 0
-                if size >= MAX_LOG_BYTES:
-                    self.log_path.replace(self.log_path.with_suffix(".jsonl.1"))
-                with self.log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(line + "\n")
-                    fh.flush()
-                    _os.fsync(fh.fileno())
+                    locked = (
+                        active_event_log() if self._follow_home else event_writer(self.log_path)
+                    )
+                    with locked as path:
+                        if path is None:  # pragma: no cover - active_event_log creates the home
+                            raise OSError("no compression event log")
+                        self.log_path = path
+                        _append_record(path, line)
+                except EventLogLockError as exc:
+                    print(
+                        f"[TokenPak] telemetry lock unavailable, appending without it: {exc}",
+                        file=_sys.stderr,
+                    )
+                    if self._follow_home:
+                        self.log_path = default_log_path()
+                    _append_record(self.log_path, line)
             return True
         except OSError as exc:
             print(
@@ -579,6 +597,25 @@ class CompressionStats:
                 "avg_ratio": sum(self._ratios) / n if n else 0.0,
                 "avg_latency_ms": sum(self._latencies) // n if n else 0,
             }
+
+
+def _append_record(path: "_pathlib.Path", line: str) -> None:
+    """Rotate a full log, then append *line* durably."""
+    from tokenpak.telemetry._event_log import rotate_event_log
+
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        size = 0
+    if size >= MAX_LOG_BYTES:
+        try:
+            rotate_event_log(path)
+        except OSError as exc:
+            print(f"[TokenPak] telemetry rotation skipped: {exc}", file=_sys.stderr)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+        fh.flush()
+        _os.fsync(fh.fileno())
 
 
 def get_compression_stats() -> CompressionStats:
