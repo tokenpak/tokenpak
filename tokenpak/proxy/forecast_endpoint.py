@@ -24,15 +24,15 @@ with existing callers that use the pre-AC2 nested structure.
 
 from __future__ import annotations
 
-import json
 import sqlite3
 import threading
 from collections import deque
-from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any, Union
+
+from tokenpak.proxy._request_text import output_limit, request_parts
 
 if _TYPE_CHECKING:
     from tokenpak.core.contracts.session_economics import RateProvenance, SessionEconomics
@@ -47,82 +47,21 @@ _forecast_latencies: deque[float] = deque(maxlen=100)
 _forecast_latency_lock = threading.Lock()
 
 
-def _content_parts(value: object) -> Iterator[tuple[str, bool]]:
-    """Yield text and cache markers. Never price binary media as base64 text."""
-    pending = [(value, False)]
-    while pending:
-        block, marked = pending.pop()
-        if isinstance(block, str):
-            if block:
-                yield block, marked
-        elif isinstance(block, list):
-            pending.extend((item, marked) for item in reversed(block))
-        elif isinstance(block, dict):
-            marked = marked or bool(block.get("cache_control"))
-            kind = block.get("type")
-            if kind in ("tool_use", "server_tool_use"):
-                name = block.get("name")
-                if isinstance(name, str) and name:
-                    yield name, marked
-                arguments = block.get("input")
-                if isinstance(arguments, (dict, list)):
-                    yield json.dumps(arguments, ensure_ascii=False, separators=(",", ":")), marked
-                elif isinstance(arguments, str) and arguments:
-                    yield arguments, marked
-            elif kind in ("image", "audio", "video", "redacted_thinking"):
-                continue
-            elif kind == "document":
-                source = block.get("source")
-                if isinstance(source, dict) and source.get("type") == "text":
-                    data = source.get("data")
-                    if isinstance(data, str) and data:
-                        yield data, marked
-            else:
-                text = block.get("text")
-                if isinstance(text, str) and text:
-                    yield text, marked
-                elif "content" in block:
-                    pending.append((block["content"], marked))
-
-
-def _request_parts(body: dict[str, Any]) -> Iterator[tuple[str, bool]]:
-    yield from _content_parts(body.get("system"))
-    messages = body.get("messages")
-    if isinstance(messages, list):
-        for message in messages:
-            if isinstance(message, dict):
-                yield from _content_parts(message.get("content"))
-
-    tools = body.get("tools")
-    if isinstance(tools, list):
-        for tool in tools:
-            if not isinstance(tool, dict):
-                continue
-            marked = bool(tool.get("cache_control"))
-            for field in ("name", "description"):
-                value = tool.get(field)
-                if isinstance(value, str) and value:
-                    yield value, marked
-            schema = tool.get("input_schema")
-            if isinstance(schema, dict):
-                yield json.dumps(schema, ensure_ascii=False, separators=(",", ":")), marked
-
-
 def _marked_tokens(body: dict[str, Any]) -> int:
     from tokenpak.proxy.token_cache import count_tokens
 
-    return sum(count_tokens(text) for text, marked in _request_parts(body) if marked)
+    return sum(count_tokens(text) for _, text, marked in request_parts(body) if marked)
 
 
 def count_request_tokens(body: dict[str, Any]) -> int:
-    """Estimate Messages text, including tool arguments, results and schemas.
+    """Estimate request text, including tool arguments, results and schemas.
 
     Provider-specific message framing, media and opaque signatures are excluded.
-    The count and forecast endpoints share this traversal.
+    The count, forecast and reroute endpoints share this traversal.
     """
     from tokenpak.proxy.token_cache import count_tokens
 
-    return sum(count_tokens(text) for text, _ in _request_parts(body))
+    return sum(count_tokens(text) for _, text, _ in request_parts(body))
 
 
 def _quantile(sorted_vals: list[float], q: float) -> float:
@@ -630,7 +569,7 @@ def build_calibrated_request_forecast(
 
     input_tokens = count_request_tokens(body)
 
-    max_tokens = body.get("max_tokens")
+    max_tokens = output_limit(body)
     output_p50, output_p90, output_samples, output_source = estimate_output_tokens(
         model, max_tokens, db_path, session_id=session_id
     )
@@ -721,7 +660,7 @@ def build_forecast_response(
         model = ""
 
     input_tokens = count_request_tokens(body)
-    max_tokens = body.get("max_tokens")
+    max_tokens = output_limit(body)
     output_estimate, _out_p90, _out_n, _out_src = estimate_output_tokens(
         model, max_tokens, db_path, session_id=session_id
     )
