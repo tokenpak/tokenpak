@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from datetime import timezone as _timezone
 from itertools import islice
@@ -15,8 +15,12 @@ UTC = _timezone.utc
 
 FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
 TAG_LINE_RE = re.compile(r"^tags:\s*\[(.*?)\]\s*$", re.MULTILINE)
-MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+# A destination may hold one level of balanced parentheses: ``(Notes (draft).md)``.
+MD_LINK_RE = re.compile(r"\[[^\]]+\]\(((?:[^()]|\([^()]*\))+)\)")
+MD_TITLE_RE = re.compile(r"""\s+(?:"[^"]*"|'[^']*'|\([^()]*\))$""")
 WIKI_LINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 @dataclass
@@ -27,6 +31,9 @@ class TeacherPackResult:
     output_dir: Path
     recipes_path: Path
     validation_path: Path
+    # The summary this build wrote. Another build into the same output
+    # directory can replace the report file before a caller reads it.
+    validation_summary: dict[str, int] = field(default_factory=dict)
 
 
 class TeacherPackBuilder:
@@ -105,6 +112,7 @@ class TeacherPackBuilder:
             output_dir=output_dir,
             recipes_path=recipes_path,
             validation_path=validation_path,
+            validation_summary=dict(validation["summary"]),
         )
 
     def _discover_markdown_files(self) -> list[dict[str, Any]]:
@@ -114,7 +122,12 @@ class TeacherPackBuilder:
             if not root.exists():
                 continue
             for path in sorted(root.rglob("*.md")):
-                identity = path.absolute()
+                # Roots such as ``vault`` and ``vault/../vault`` name the same
+                # files. Keep the path from the first root that supplied it.
+                try:
+                    identity = path.resolve()
+                except (OSError, RuntimeError):
+                    identity = path.absolute()
                 if identity in seen:
                     continue
                 try:
@@ -170,23 +183,24 @@ class TeacherPackBuilder:
                     tags.append(token[1:])
         return tags
 
-    def _extract_links(self, text: str) -> list[str]:
+    def _extract_links(self, text: str) -> list[tuple[str, bool]]:
+        """Local link targets as ``(path, is_wiki_link)`` pairs."""
         links = []
         for pattern in (MD_LINK_RE, WIKI_LINK_RE):
+            wiki = pattern is WIKI_LINK_RE
             for match in pattern.finditer(text):
                 raw = match.group(1).strip()
-                if pattern is WIKI_LINK_RE:
+                if wiki:
                     raw = raw.partition("|")[0]
                 else:
-                    raw = re.sub(r"""\s+["'][^"']*["']$""", "", raw).strip("<>")
+                    raw = MD_TITLE_RE.sub("", raw).strip("<>")
                 local = unquote(raw.partition("#")[0].partition("?")[0].strip())
-                if not local or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", local):
+                if not local or local.startswith(("//", "\\\\")):
                     continue
-                if local.startswith(("//", "\\\\")):
+                # ``C:/notes/a.md`` is a local file, not a URI with scheme ``C``.
+                if not DRIVE_PATH_RE.match(local) and URI_SCHEME_RE.match(local):
                     continue
-                if pattern is WIKI_LINK_RE and not Path(local).suffix:
-                    local += ".md"
-                links.append(local)
+                links.append((local, wiki))
         return links
 
     def _validate(
@@ -215,16 +229,18 @@ class TeacherPackBuilder:
 
         # Also detect markdown links that point to missing local files
         for source in markdown_files:
-            for link in source["links"]:
-                target = Path(source["path"]).parent / link
-                try:
-                    exists = target.exists()
-                except (OSError, ValueError):
-                    exists = False
-                if not exists:
-                    stale_refs.append(
-                        {"intent": "source-link", "ref": f"{source['path']} -> {link}"}
-                    )
+            base = Path(source["path"]).parent
+            for link, wiki in source["links"]:
+                shown = link
+                if wiki and not link.lower().endswith(".md"):
+                    # ``[[Release 1.2]]`` and ``[[LICENSE]]`` may name the
+                    # exact file. Otherwise the target is the note of that name.
+                    shown = link + ".md"
+                    if _resolves(base / link, file_only=True):
+                        continue
+                if _resolves(base / shown, file_only=False):
+                    continue
+                stale_refs.append({"intent": "source-link", "ref": f"{source['path']} -> {shown}"})
 
         return {
             "summary": {
@@ -236,6 +252,13 @@ class TeacherPackBuilder:
             "stale_refs": stale_refs,
             "token_budget_warnings": token_budget_warnings,
         }
+
+
+def _resolves(target: Path, *, file_only: bool) -> bool:
+    try:
+        return target.is_file() if file_only else target.exists()
+    except (OSError, ValueError):
+        return False
 
 
 def build_teacher_pack(

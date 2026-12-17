@@ -4,10 +4,23 @@
 from __future__ import annotations
 
 import argparse
-import json
+import os
 
 from tokenpak import _paths
 from tokenpak.compression.teacher.builder import build_teacher_pack
+
+
+def _default_dir(name: str) -> str:
+    """``name`` in the active home, else the first default home that has it.
+
+    The 1.x script used ``~/.tokenpak``. An empty ``~/.tpk`` can be the active
+    home while the notes and commands stay there. A ``TOKENPAK_HOME`` is a
+    closed world, so it never falls back to the default homes.
+    """
+    active = _paths.home() / name
+    if os.environ.get(_paths.ENV_VAR, "").strip() or active.exists():
+        return str(active)
+    return str(_paths.resolve_existing(name) or active)
 
 
 def main() -> int:
@@ -25,13 +38,14 @@ def main() -> int:
         help="Exit 1 after generation on empty output, missing sources or unresolved links.",
     )
     args = parser.parse_args()
-    root = _paths.home()
     result = build_teacher_pack(
-        source_roots=args.source_root or [str(root / "vault")],
-        command_roots=args.command_root or [str(root / "commands")],
-        output_root=args.output_root or str(root / "teacher-output"),
+        source_roots=args.source_root or [_default_dir("vault")],
+        command_roots=args.command_root or [_default_dir("commands")],
+        output_root=args.output_root or _default_dir("teacher-output"),
     )
-    summary = json.loads(result.validation_path.read_text(encoding="utf-8"))["summary"]
+    # Use this build's own summary. A concurrent build into the same output
+    # directory can replace the report file before it is read back.
+    summary = result.validation_summary
     print(f"Generated {result.recipe_count} recipes -> {result.output_dir}")
     print(
         f"Missing sources {summary['missing_source_count']}, "
