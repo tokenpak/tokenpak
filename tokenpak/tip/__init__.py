@@ -1,97 +1,212 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Deprecated compatibility shim for ``tokenpak.protocol``.
+"""TIP Optimization Contracts — protocol-level vocabulary for the optimization layer.
 
-The TokenPak Protocol (TPK-1.0) contract modules now live in
-:mod:`tokenpak.protocol`. This package forwards attribute access and
-submodule imports transparently to :mod:`tokenpak.protocol` so existing
-imports, ``isinstance`` checks, ``monkeypatch``, and ``unittest.mock.patch``
-calls continue working without modification.
+This package defines the shared types, constants, and contracts that
+sit at the TIP/Protocol layer of the optimization architecture:
+
+    TIP/Protocol layer  (this package)
+         ↓
+    Proxy layer         (tokenpak/proxy/optimization/)
+         ↓
+    Adapter layer       (tokenpak/proxy/adapters/, tokenpak/agent/adapters/)
+
+Nothing in this package should import from proxy or adapter modules.
+Downstream consumers import from here; this package imports only from
+tokenpak.core (for version/header contracts) and the standard library.
+
+Exported surface:
+
+    capabilities        - TIP optimization capability label constants
+    route_contract      - OptimizationRouteClass enum (request semantic type)
+    fidelity_contract   - FidelityPolicy enum (content preservation policy)
+    cache_contract      - CachePolicy dataclass + CacheMissReason constants
+    compression_contract- CompressionPolicy dataclass + ProtectedSpanType
+    telemetry_contract  - TelemetryPolicy dataclass + SavingsSource constants
+    trace_contract      - OptimizationTrace + constituent dataclasses
+    optimization_contract - OptimizationContract (top-level per-request contract)
 """
 
 from __future__ import annotations
 
-import importlib as _importlib
-import sys as _sys
-import types as _types
-import warnings as _warnings
-from pathlib import Path as _Path
-
-_warnings.warn(
-    "tokenpak.tip is deprecated; import from tokenpak.protocol instead.",
-    DeprecationWarning,
-    stacklevel=2,
+from tokenpak.tip.cache_contract import CacheMissReason, CachePolicy
+from tokenpak.tip.capabilities import (
+    ALL_OPTIMIZATION_CAPABILITIES,
+    CONTROL_PLANE_CAPABILITIES,
+    MULTIPAK_CAPABILITIES,
+    PAK_RECALL_CAPABILITIES,
+    TIP_CACHE_AUDIT_V1,
+    TIP_CACHE_PROMPT_KEY_PRESERVED,
+    TIP_CACHE_PROVIDER_AWARE,
+    TIP_CACHE_PROXY_MANAGED,
+    TIP_CACHE_SEMANTIC_V1,
+    TIP_CACHE_TTL_ORDERING,
+    TIP_CAPSULES_V1,
+    TIP_COMPRESSION_V1,
+    TIP_CONTEXT_COVERAGE,
+    TIP_CONTEXT_HANDOFF,
+    TIP_CONTEXT_PACKAGE,
+    TIP_CONTEXT_POLICY,
+    TIP_CONTEXT_RESUME,
+    TIP_FIDELITY_POLICY_V1,
+    TIP_INTENT_CLASSIFICATION_V1,
+    TIP_INTENT_SUGGESTION_V1,
+    TIP_PAK_CAPTURE,
+    TIP_PAK_HYDRATE,
+    TIP_PAK_INDEX,
+    TIP_PAK_PROMOTE,
+    TIP_PAK_RECALL,
+    TIP_ROUTE_CLASS_V1,
+    TIP_SESSION_REROUTE_V1,
+    TIP_SPEND_GUARD_V1,
+    TIP_TELEMETRY_ATTRIBUTION_V1,
+    TIP_TOOL_SCHEMA_STABILITY_V1,
+)
+from tokenpak.tip.compression_contract import CompressionPolicy, ProtectedSpanType
+from tokenpak.tip.context_package import (
+    AnchorBlockPosition,
+    ContextLevel,
+    ContextPackage,
+    ContextScope,
+    CoverageConfidence,
+    CoverageReport,
+    CoverageState,
+    OrderingHints,
+    PolicyDecision,
+    context_level_label,
+    parse_context_level,
+)
+from tokenpak.tip.control_plane_contract import (
+    ERR_SESSION_REROUTE_RECOMMENDED,
+    ERR_SPEND_GUARD_BLOCKED,
+    ERR_SPEND_GUARD_HARD_BLOCKED,
+    REROUTE_HEADER_NAMES,
+    TIP_CONTROL_PLANE_VERSION,
+    TIP_DIRECTIVE_KEYS,
+    CacheInvalidationReason,
+    RerouteHeaderContract,
+    SessionReroutePayload,
+    SpendGuardBlockPayload,
+)
+from tokenpak.tip.fidelity_contract import FidelityPolicy
+from tokenpak.tip.optimization_contract import OptimizationContract
+from tokenpak.tip.pak import (
+    Pak,
+    PakAnchor,
+    PakAuthority,
+    PakConfidence,
+    PakPrivacy,
+    PakPrivacyClass,
+    PakRelationships,
+    PakRetention,
+    PakRetentionPolicy,
+    PakScope,
+    PakSource,
+    PakSourceType,
+    PakStatus,
+    PakSubtype,
+    all_subtypes,
+    default_retention_for,
+)
+from tokenpak.tip.route_contract import OptimizationRouteClass
+from tokenpak.tip.telemetry_contract import SavingsSource, TelemetryPolicy
+from tokenpak.tip.trace_contract import (
+    CacheTrace,
+    CompressionTrace,
+    OptimizationTrace,
+    Recommendation,
+    SavingsAttribution,
+    StageTrace,
 )
 
-_OWN_ATTRS = frozenset(
-    {
-        "__name__",
-        "__doc__",
-        "__package__",
-        "__loader__",
-        "__spec__",
-        "__file__",
-        "__path__",
-        "__cached__",
-        "__class__",
-        "_target",
-        "_sync_dict",
-    }
-)
-
-_OBJ_GETATTR = object.__getattribute__
-_OBJ_SETATTR = object.__setattr__
-_OBJ_DELATTR = object.__delattr__
-
-
-class _TipProxyModule(_types.ModuleType):
-    """Module proxy forwarding attribute access to ``tokenpak.protocol``."""
-
-    def _target(self) -> _types.ModuleType:
-        return _importlib.import_module("tokenpak.protocol")
-
-    def _sync_dict(self) -> dict:
-        own = _OBJ_GETATTR(self, "__dict__")
-        target_dict = _OBJ_GETATTR(self._target(), "__dict__")
-        for key in list(own.keys()):
-            if key not in _OWN_ATTRS and key not in target_dict:
-                own.pop(key, None)
-        for key, value in target_dict.items():
-            if key not in _OWN_ATTRS:
-                own[key] = value
-        return own
-
-    def __getattribute__(self, name: str):
-        if name == "__dict__":
-            return _OBJ_GETATTR(self, "_sync_dict")()
-        if name in _OWN_ATTRS:
-            return _OBJ_GETATTR(self, name)
-        return getattr(_OBJ_GETATTR(self, "_target")(), name)
-
-    def __setattr__(self, name: str, value) -> None:
-        if name in _OWN_ATTRS:
-            _OBJ_SETATTR(self, name, value)
-            return
-        setattr(_OBJ_GETATTR(self, "_target")(), name, value)
-        _OBJ_GETATTR(self, "__dict__")[name] = value
-
-    def __delattr__(self, name: str) -> None:
-        if name in _OWN_ATTRS:
-            _OBJ_DELATTR(self, name)
-            return
-        target = _OBJ_GETATTR(self, "_target")()
-        if hasattr(target, name):
-            delattr(target, name)
-        _OBJ_GETATTR(self, "__dict__").pop(name, None)
-
-    def __dir__(self) -> list[str]:
-        return sorted(set(_OBJ_GETATTR(self, "_sync_dict")().keys()) | set(dir(self._target())))
-
-
-_current = _sys.modules[__name__]
-_proxy = _TipProxyModule(__name__, __doc__)
-_proxy.__file__ = __file__
-_proxy.__package__ = __package__
-_proxy.__path__ = [str(_Path(__file__).resolve().parent)]
-_proxy.__spec__ = getattr(_current, "__spec__", None)
-_proxy.__loader__ = getattr(_current, "__loader__", None)
-_sys.modules[__name__] = _proxy
+__all__ = [
+    # Capability constants
+    "TIP_COMPRESSION_V1",
+    "TIP_CACHE_PROXY_MANAGED",
+    "TIP_CACHE_PROVIDER_AWARE",
+    "TIP_CACHE_PROMPT_KEY_PRESERVED",
+    "TIP_CACHE_TTL_ORDERING",
+    "TIP_CACHE_SEMANTIC_V1",
+    "TIP_ROUTE_CLASS_V1",
+    "TIP_FIDELITY_POLICY_V1",
+    "TIP_TELEMETRY_ATTRIBUTION_V1",
+    "TIP_INTENT_CLASSIFICATION_V1",
+    "TIP_INTENT_SUGGESTION_V1",
+    "TIP_TOOL_SCHEMA_STABILITY_V1",
+    "TIP_CAPSULES_V1",
+    "ALL_OPTIMIZATION_CAPABILITIES",
+    # PakRecall:
+    "TIP_PAK_CAPTURE",
+    "TIP_PAK_INDEX",
+    "TIP_PAK_RECALL",
+    "TIP_PAK_HYDRATE",
+    "TIP_PAK_PROMOTE",
+    "TIP_CONTEXT_PACKAGE",
+    "TIP_CONTEXT_HANDOFF",
+    "TIP_CONTEXT_RESUME",
+    "TIP_CONTEXT_COVERAGE",
+    "TIP_CONTEXT_POLICY",
+    "PAK_RECALL_CAPABILITIES",
+    "MULTIPAK_CAPABILITIES",
+    # Control Plane:
+    "TIP_SPEND_GUARD_V1",
+    "TIP_SESSION_REROUTE_V1",
+    "TIP_CACHE_AUDIT_V1",
+    "CONTROL_PLANE_CAPABILITIES",
+    "TIP_CONTROL_PLANE_VERSION",
+    "ERR_SPEND_GUARD_BLOCKED",
+    "ERR_SPEND_GUARD_HARD_BLOCKED",
+    "ERR_SESSION_REROUTE_RECOMMENDED",
+    "TIP_DIRECTIVE_KEYS",
+    "REROUTE_HEADER_NAMES",
+    "CacheInvalidationReason",
+    "SpendGuardBlockPayload",
+    "SessionReroutePayload",
+    "RerouteHeaderContract",
+    # Enums
+    "OptimizationRouteClass",
+    "FidelityPolicy",
+    "CacheMissReason",
+    "ProtectedSpanType",
+    "SavingsSource",
+    # PakRecall enums:
+    "PakSubtype",
+    "PakAuthority",
+    "PakStatus",
+    "PakConfidence",
+    "PakRetention",
+    "PakSourceType",
+    "PakPrivacyClass",
+    "ContextLevel",
+    "CoverageState",
+    "CoverageConfidence",
+    "AnchorBlockPosition",
+    # Dataclasses
+    "CachePolicy",
+    "CompressionPolicy",
+    "TelemetryPolicy",
+    "OptimizationContract",
+    "StageTrace",
+    "SavingsAttribution",
+    "CacheTrace",
+    "CompressionTrace",
+    "Recommendation",
+    "OptimizationTrace",
+    # PakRecall dataclasses:
+    "Pak",
+    "PakAnchor",
+    "PakPrivacy",
+    "PakRelationships",
+    "PakRetentionPolicy",
+    "PakScope",
+    "PakSource",
+    "ContextPackage",
+    "ContextScope",
+    "CoverageReport",
+    "OrderingHints",
+    "PolicyDecision",
+    # PakRecall helpers:
+    "all_subtypes",
+    "default_retention_for",
+    "context_level_label",
+    "parse_context_level",
+]

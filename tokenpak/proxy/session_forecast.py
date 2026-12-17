@@ -65,9 +65,9 @@ from tokenpak.core.contracts.session_economics import (
     TimeForecastStreamMode,
     ValueState,
 )
-from tokenpak.proxy.tokenpak_guard._context_window import get_model_max_context
-from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig, load_config
-from tokenpak.proxy.tokenpak_guard.session_state import (
+from tokenpak.proxy.spend_guard._context_window import get_model_max_context
+from tokenpak.proxy.spend_guard.policy import SpendGuardConfig, load_config
+from tokenpak.proxy.spend_guard.session_state import (
     _read_completed_session_rows,
     _reasoning_effort_cell,
     _SessionLedgerRead,
@@ -823,7 +823,7 @@ def _resolve_runway(
         needs_usage = fleet_rolling or (per_agent_rolling and bool(agent_id))
         resolved_usage = rolling_usage
         if needs_usage and rolling_usage is _AUTO_ROLLING_USAGE:
-            from tokenpak.proxy.tokenpak_guard.rolling_caps import compute_rolling_usage
+            from tokenpak.proxy.spend_guard.rolling_caps import compute_rolling_usage
 
             try:
                 resolved_usage = compute_rolling_usage(
