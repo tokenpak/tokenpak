@@ -1,49 +1,29 @@
-# Getting Started (Day 1 Quick Start)
+# Getting started
 
-Get TokenPak running in under 5 minutes.
-
-> **Want the full journey?** This page covers Day 1 only. For Day 3 through Day 30 — savings reports, recipe customization, budgets, and production deployment — see the [full Onboarding Guide](onboarding.md).
-
----
-
-## Requirements
-
-- Python 3.10+
-- An existing authenticated LLM client (Codex, Claude Code, an SDK, etc.)
-
-Provider API keys and explicit model overrides are optional client-specific
-choices, not TokenPak installation requirements. The first-receipt reference
-path reuses an existing Codex OAuth login and its normal model selection.
-
----
+You can try the CLI, search local notes or build a prompt in Python without
+a provider account. To measure a real request, you'll also need an authenticated
+client and access to your provider.
 
 ## Install
 
-=== "pip"
- ```bash
- pip install tokenpak
- ```
+Use Python 3.10 or newer in your project environment. Run these commands in
+the same terminal.
 
-=== "From source"
- ```bash
- git clone https://github.com/tokenpak/tokenpak
- cd tokenpak
- pip install -e .
- ```
+```console
+python -m pip install tokenpak
+tokenpak --version
+tokenpak demo
+```
 
-=== "With optional extras"
- ```bash
- # Semantic/vector search
- pip install tokenpak[retrieval]
+The demo runs an offline fixture. Its counts describe the sample input.
+If the shell cannot find `tokenpak`, try `python -m tokenpak --version`
+with the same interpreter you used for installation.
 
- # LLMLingua compression engine
- pip install tokenpak[compression]
+Choose a next step based on what you want to measure.
 
- # Exact OpenAI-compatible token counts
- pip install tokenpak tiktoken
- ```
-
----
+- [Search a local folder](#index-a-folder) to find relevant context.
+- [Use the Python SDK](quickstart.md#sdk-path-protocol-first) to control a prompt's size.
+- [Record one measured request](#record-one-measured-request) to see your own traffic.
 
 ## Record One Measured Request
 
@@ -101,127 +81,84 @@ immediately. Skip this command if `tokenpak setup` already started the proxy.
 
 ## Connect Your LLM Client
 
-Review detected integrations and client-specific instructions first:
+With a single proxy running, check its status and review integration options.
 
-```bash
+```console
+tokenpak status
 tokenpak integrate
 ```
 
-You can also configure a client manually:
+The following addresses assume the default port. Substitute the port shown
+by your running proxy if you selected another one.
 
-=== "Claude Code"
- Configure in `~/.claude/settings.json`:
- ```json
- {
- "env": {
- "ANTHROPIC_BASE_URL": "http://localhost:8766"
- }
- }
- ```
- Or set in your shell config:
- ```bash
- export ANTHROPIC_BASE_URL=http://localhost:8766
- ```
+| Client | How to connect |
+| --- | --- |
+| Codex | Run `tokenpak codex` from the project. Check the launch message to confirm the local proxy passed its health check. |
+| Claude Code | Review `tokenpak integrate claude-code`. Its native API base is `http://127.0.0.1:8766`. |
+| OpenAI Python | In the environment where the SDK already works, construct `OpenAI(base_url="http://127.0.0.1:8766/v1")`. Keep your existing authentication method. |
 
-=== "OpenAI Python"
- ```python
- from openai import OpenAI
+Use one route at a time. A healthy proxy can still have no traffic if the
+client is pointed at its usual upstream. After one normal provider request,
+check the proxy terminal and inspect the reports.
 
- client = OpenAI(
- base_url="http://localhost:8766/v1",
- api_key="your-key-here"
- )
- ```
-
-=== "OpenAI CLI"
- ```bash
- export OPENAI_BASE_URL=http://localhost:8766/v1
- ```
-
-=== "Codex OAuth"
- ```bash
- tokenpak codex
- ```
- When the local proxy is healthy, the TokenPak launcher supplies the base-URL
- override for this invocation. Codex retains ownership of its OAuth login and
- selected/default model.
-
-=== "Any HTTP client"
- Replace your provider base URL with `http://localhost:8766`, keeping any path
- suffix your client expects: OpenAI-compatible clients append `/chat/completions`
- to the base URL, so they need `http://localhost:8766/v1`; Anthropic-native
- clients append `/v1/messages` themselves, so they use `http://localhost:8766`
- with no `/v1`.
- TokenPak auto-detects the provider from the `Authorization` header and routes accordingly.
-
-Client-supplied credentials pass through unchanged. TokenPak never stores them.
-
----
-
-## Verify Ongoing Traffic
-
-```bash
-tokenpak status
-```
-
-Expected output:
-```
-✓ Proxy: running on :8766
-✓ Compression: enabled (balanced mode)
-✓ Cost tracking: active
-✓ Session: 0 requests
-```
-
-Make a normal request through your client, then:
-
-```bash
+```console
 tokenpak cost
-# Requests today: 1 | Cost today: <your measured total>
-# Run tokenpak savings after real traffic for receipt-backed savings.
+tokenpak savings
 ```
 
----
+Cost is an estimate for the selected period. Look for receipt-backed savings
+after an explicit transformation. Preserved conversation turns can legitimately
+show zero reduction. [Read the reports](guides/telemetry.md) for interpretation.
 
-## Index Your Vault (Optional, Zero Tokens)
+## Index a folder
 
-If you work with a large codebase or notes vault, index it for instant semantic search:
+Create a directory named `notes`. Save this sentence in `notes/intro.md`.
 
-```bash
-tokenpak index ~/notes
-tokenpak vault repair # Check index health and rebuild stale entries
+> The thumbnail generator uses a violet checkerboard for unavailable images.
+
+From the directory containing `notes`, run the following commands.
+
+```console
+tokenpak index notes
+tokenpak index --status
+tokenpak search checkerboard --top-k 1 --budget 128
 ```
 
-This uses a local SQLite registry — no LLM calls, no cost.
+A fresh index shows one file. The result includes `intro.md` and the sentence
+above. Edit the note and repeat `tokenpak index notes` to refresh the stored
+text. Repeating the command with the same content should count it as unchanged.
 
----
+**Choose the folder carefully.** The SQLite index contains local paths and
+compressed text, which may include the entire note. For an isolated trial,
+choose a new database and pass the same `--db` before each command.
 
-## Auto-Calibration (Recommended)
-
-Let TokenPak calibrate optimal parallelism for your hardware:
-
-```bash
-tokenpak calibrate ~/notes --max-workers 8 --rounds 2
+```console
+tokenpak --db trial.db index notes
+tokenpak --db trial.db index --status
+tokenpak --db trial.db search checkerboard
 ```
 
-This runs once and saves a profile to `~/.tokenpak/calibration.json`. Future indexing runs use it automatically.
+Keep the database out of version control. See [local indexing](cache.md)
+for ranking, calibration and storage details.
 
----
+## Track a monthly budget
 
-## Set a Budget (Optional)
+Check existing limits before changing them. The following example sets a
+monthly target of $50 and a threshold of 80 percent. Omit the percent sign
+in the command.
 
-Protect yourself from runaway costs:
-
-```bash
-tokenpak budget set --monthly 50 # $50/month limit
-tokenpak budget alert --at 80% # warn at 80%
+```console
+tokenpak budget status
+tokenpak budget set --monthly 50 --alert-at 80
+tokenpak budget status
 ```
 
----
+At $40 of recorded spend the threshold is reached. A saved target alone cannot guarantee
+request blocking or delivery of an external notification. Check [Spend Guard](spend-guard.md) for pre-send policies.
 
 ## Next Steps
 
-- [Onboarding Guide](onboarding.md) — Day 3 through Day 30: savings reports, custom recipes, budgets, production deployment
-- [Companion & MCP Setup](companion-mcp.md) — run Claude Code / Codex with the companion (budget, journal, vault tools) and the first-run MCP cold-start fix
-- [Proxy Setup](guides/proxy-setup.md) — advanced proxy configuration, SSL, multi-provider
-- [CLI Reference](cli-reference.md) — full command reference
-- [Recipe Development](guides/recipes.md) — custom compression recipes
+- [Follow a project from first receipt to routine checks](onboarding.md)
+- [Review the available CLI commands](cli-reference.md)
+- [Connect a companion client](companion-mcp.md)
+- [Troubleshoot a missing request or cost estimate](faq.md)

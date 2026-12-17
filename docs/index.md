@@ -1,224 +1,66 @@
 # TokenPak
 
-> **The TIP control plane for coding agents — Spend Guard, Automatic Session Reroute, Prompt-Cache Forensics, Calibrated Forecasting, and Portable Knowledge Paks.**
+Find out how much context your coding agent sends, what the provider reuses,
+and which parts of a prompt fit your budget. TokenPak can run as a local
+proxy for an authenticated client or as a Python library inside your app.
 
-TokenPak is a local proxy for Claude Code, Codex, and SDK-driven coding agents. It preserves conversation turns byte-for-byte by default so provider prompt caches stay intact, while giving you real-time session forecasting, automatic continue-vs-cold-start rerouting (`tokenpak reroute`), pre-send Spend Guard circuit breakers, and prompt-cache forensics (`tokenpak cache-audit`).
+## Choose a first task
 
-**Know how far your agent can go — and exactly when to start fresh.** Forecasts are empirical ranges derived from your own local history, not guarantees, and models without enough local history report `learning`. Provider-bound requests travel directly to your configured provider with no TokenPak cloud relay.
-
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://python.org)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-
----
-
-## Is TokenPak a good fit?
-
-| If you often… | Start with… | Check whether it helps |
+| I want to… | Start here | What to look for |
 | --- | --- | --- |
-| Return to a repository after a break | A handoff Pak with the current revision and open questions | Can you pick up the next step without reopening the same files? |
-| Keep a coding session open for hours | Cache audit and session reroute advice | Does a fresh session cost less once you include rebuilding context? |
-| Leave agents working while you focus elsewhere | Spend Guard and usage forecasts | Do spending alerts arrive early enough to change course? |
-| Hand a task to a teammate or a different client | A portable Pak with links to the source material | Can the next person verify the decisions and run the remaining checks? |
+| Try TokenPak without an account | [Run the offline demo](getting-started.md#install) | A before-and-after example on sample text |
+| Check one real request | [Record a receipt](first-receipt.md) | A receipt in the proxy terminal, even when savings are zero |
+| Fit project context into a prompt | [Compile a pack](quickstart.md#sdk-path-protocol-first) | Which blocks were kept, shortened or dropped |
+| Find a design decision | [Index a folder](getting-started.md#index-a-folder) | A source path and the matching passage |
+| Understand a long session | [Read the reports](guides/telemetry.md) | Request counts, cost estimates and cache reads |
+| Decide when to start fresh | [Session reroute](reroute.md) | The trade-off between continuing and rebuilding context |
+| Review a request before sending | [Spend Guard](spend-guard.md) | Which policy applies and what would trigger a warning or block |
 
-For a short, self-contained task, a pinned note or the current conversation may cover everything you need.
+## Try the CLI
 
-## Why TokenPak?
+Use a Python 3.10 or newer environment.
 
-LLM APIs charge per token. Install TokenPak, launch your agent through it, and get a measured receipt on the first request, then see your session's usage and runway as you work, without changing your code.
-
-| Metric | Value |
-|--------|-------|
-| Average token reduction | **measure on your workload with `tokenpak savings`** |
-| Local operations | **status, search, cost, and route checks read local state** |
-| Cold start overhead | **< 100ms** |
-| Indexing throughput | **2,700+ files/sec** |
-
----
-
-## Core Principles
-
-=== "Local Data"
- Prompts are handled by your local proxy, then forwarded only to your configured provider.
-
-=== "Zero Credentials"
- Pure passthrough proxy — your API keys go directly to providers and are not stored by TokenPak.
-
-=== "Zero Lock-in"
- Downgrade anytime. Keep all your data. No vendor dependencies.
-
-=== "Zero Tokens for Ops"
- Status, search, and cost reports read local state instead of calling the LLM.
-
----
-
-## Quick Start
-
-```bash
-pip install tokenpak
-tokenpak serve --port 8766
+```console
+python -m pip install tokenpak
+tokenpak demo
 ```
 
-Then point your LLM client at `http://localhost:8766` (OpenAI-compatible clients: `http://localhost:8766/v1`). That's it. See [Getting Started](getting-started.md) for the full walkthrough.
+The demo uses a built-in example. It makes no provider request and adds
+no evidence of savings to your own usage history.
 
----
+For a real measurement, follow [First Measured Request Receipt](first-receipt.md).
+Your client keeps its existing sign-in. The proxy sends the request to the
+configured provider, where normal usage limits and charges can apply. The
+default path preserves conversation turns. A receipt showing **0 tokens saved**
+is expected when the request goes through unchanged.
 
-## What's Inside
+## Try the library
 
-<div class="grid cards" markdown>
-
-- :material-fast-forward: **[Getting Started](getting-started.md)**
-
- Install TokenPak and record your first measured request in 5 minutes.
-
-- :material-console: **[CLI Reference](cli-reference.md)**
-
- Every command, every flag, with examples.
-
-- :material-lan: **[Proxy Setup](guides/proxy-setup.md)**
-
- Connect Claude Code, Codex, or the OpenAI SDK, Anthropic SDK and LiteLLM adapters. Cursor, Cline, Continue.dev and Aider are compatibility targets, not yet independently verified.
-
-- :material-chef-hat: **[Recipe Development](guides/recipes.md)**
-
- Build custom compression recipes for your domain.
-
-- :material-chart-bar: **[Telemetry & Dashboard](guides/telemetry.md)**
-
- Track costs, view savings, export reports.
-
-- :material-server: **[Team Server](guides/team-server.md)**
-
- Planned architecture for a shared proxy, not a shipped feature.
-
-</div>
-
----
-
-## Documentation Reference
-
-### Quick Links
-
-| Document | Description |
-|----------|-------------|
-| [Getting Started](getting-started.md) | 5-minute setup guide |
-| [TIP Session Reroute](reroute.md) | Continue-vs-cold-start forecasting & TIP Handoff Paks |
-| [TIP Spend Guard](spend-guard.md) | Pre-send circuit breaker & rolling session caps |
-| [CLI Reference](cli-reference.md) | All commands and flags |
-| [REST API Reference](REST_API.md) | REST endpoints |
-| [Embedding API Reference](embedding-api-reference.md) | Embedding proxy: providers, failover, env vars |
-| [Python SDK Reference](API_REFERENCE.md) | Python API for programmatic use |
-| [Runnable Examples](https://github.com/tokenpak/tokenpak/blob/main/examples/README.md) | Clone/download path for examples used with a package install |
-| [FAQ](faq.md) | Common questions and troubleshooting |
-
----
-
-### Architecture & Design
-
-| Document | What It Covers |
-|----------|----------------|
-| [ARCHITECTURE.md](architecture.md) | System design, compression pipeline, block registry |
-| [Compression Deep Dive](compression.md) | How compression works, modes, recipes |
-| [Cache System](cache.md) | LRU cache, vault registry, change detection |
-
-### Operations & Deployment
-
-| Document | What It Covers |
-|----------|----------------|
-| [DEPLOYMENT.md](DEPLOYMENT.md) | Production deployment, systemd, Docker, scaling |
-| [Troubleshooting](troubleshooting.md) | Symptom-first problem solving with copy-paste commands |
-| [Error Codes](errors.md) | Full error code reference (TP-Exxx) |
-| [Telemetry](telemetry.md) | Cost tracking, privacy model, data retention |
-| [FAQ](faq.md) | Common questions, budget, log reading, vault |
-
-### Guides
-
-| Guide | What You'll Learn |
-|-------|-------------------|
-| [Proxy Setup](guides/proxy-setup.md) | Multi-provider routing, SSL, authentication |
-| [Recipe Development](guides/recipes.md) | Custom compression recipes |
-| [Telemetry Dashboard](guides/telemetry.md) | Cost reports, export, alerts |
-| [Team Server](guides/team-server.md) | Planned shared-proxy architecture (not shipped) |
-
----
-
-### CLI Reference
-
-```bash
-# Core
-tokenpak serve # Start proxy
-tokenpak status # Health check
-tokenpak cost # Cost report
-tokenpak savings # Token savings
-
-# Compression
-tokenpak compress # Dry-run compression
-tokenpak demo # Offline fixture demo
-tokenpak debug list # View recent request traces
-
-# Vault
-tokenpak index # Index directory
-tokenpak vault search # Semantic search
-tokenpak calibrate # Auto-tune performance
-
-# Routing
-tokenpak route add # Add routing rule
-tokenpak route list # List rules
-```
-
-See [CLI Reference](cli-reference.md) for complete documentation.
-
-### Python SDK
+Build a prompt in a local Python process. You can inspect the result before
+choosing whether to send it to a model.
 
 ```python
-from tokenpak import (
- TelemetryCollector, # Usage tracking
- CacheManager, # Token cache
- CompressionEngine, # Compression base class
- HeuristicEngine, # Rule-based compression
- Budgeter, # Token budget allocation
- BlockRegistry, # Content-addressed storage
+from tokenpak import count_tokens, pack_prompt
+
+prompt = pack_prompt(
+    system="Explain the migration in one sentence.",
+    docs="The new schema stores timestamps in UTC.",
+    budget=128,
 )
+print(prompt)
+print(count_tokens(prompt))
 ```
 
-See [Python SDK Reference](API_REFERENCE.md) for full class documentation.
+Use [ContextPack](quickstart.md#sdk-path-protocol-first) when you need a
+per-block limit or a report. Counts depend on the installed tokenizer.
 
----
+## Reference
 
-### Contributing
+- [CLI reference](cli-reference.md) and `tokenpak <command> --help` for the installed version
+- [Python SDK](API_REFERENCE.md) and [Runnable Examples](https://github.com/tokenpak/tokenpak/blob/main/examples/README.md)
+- [Proxy setup](guides/proxy-setup.md), [HTTP endpoints](REST_API.md) and [embedding requests](embedding-api-reference.md)
+- [Token counting and local search](cache.md), [compression](compression.md) and [recipes](guides/recipes.md)
+- [FAQ](faq.md), [troubleshooting](troubleshooting.md) and [error codes](errors.md)
+- [Architecture](architecture.md), [deployment](DEPLOYMENT.md) and [edition boundaries](multipak.md)
 
-| Document | What It Covers |
-|----------|----------------|
-| [CONTRIBUTING.md](https://github.com/tokenpak/tokenpak/blob/main/CONTRIBUTING.md) | Development setup, testing, PR process |
-| [Recipe SDK](guides/recipes.md) | Building custom compression recipes |
-
-Quick dev setup:
-
-```bash
-git clone https://github.com/tokenpak/tokenpak
-cd tokenpak
-pip install -e ".[dev]"
-pytest
-```
-
----
-
-### Performance
-
-| Metric | Value |
-|--------|-------|
-| Average token reduction | **measure on your workload with `tokenpak savings`** |
-| Local operations | **status, search, cost, and route checks read local state** |
-| Indexing throughput | **2,700+ files/sec** |
-| Search latency | **~23ms** |
-| Cold start overhead | **< 100ms** |
-
-See [ARCHITECTURE.md](architecture.md) for benchmarks.
-
----
-
-### External Links
-
-- **GitHub:** [github.com/tokenpak/tokenpak](https://github.com/tokenpak/tokenpak)
-- **PyPI:** [pypi.org/project/tokenpak](https://pypi.org/project/tokenpak/)
-- **Issues:** [GitHub Issues](https://github.com/tokenpak/tokenpak/issues)
-- **Discussions:** [GitHub Discussions](https://github.com/tokenpak/tokenpak/discussions)
+[Source](https://github.com/tokenpak/tokenpak) · [PyPI](https://pypi.org/project/tokenpak/) · [License](https://github.com/tokenpak/tokenpak/blob/main/LICENSE) · [Contributing](https://github.com/tokenpak/tokenpak/blob/main/CONTRIBUTING.md) · [Report an issue](https://github.com/tokenpak/tokenpak/issues)

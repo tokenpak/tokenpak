@@ -1,240 +1,91 @@
-# Telemetry & Dashboard Guide
+# Reading your usage reports
 
-Track costs, view savings, and understand your LLM usage — all locally.
+Start with one [measured request](../first-receipt.md). Leave the proxy
+running while you check its status. Run the reporting commands from the same
+TokenPak home as the proxy.
 
----
+## Which report answers my question?
 
-## Overview
+| Question | Command | Interpretation |
+| --- | --- | --- |
+| Can my client reach the proxy? | `tokenpak status` | Check the port and service health, then confirm a receipt for the request. |
+| How much was recorded today? | `tokenpak cost` | The amount is an estimate. A missing record cannot prove usage was free. |
+| Did a transformation save tokens? | `tokenpak savings` | Compare the recorded input and sent counts. Preserved turns can show zero. |
+| Did the provider reuse input? | `tokenpak cache-audit --hours 24` | A hit on a small request can have little effect on total token cost. |
+| How close am I to a configured target? | `tokenpak budget status` | Check the period, recorded spend and alert threshold. |
 
-TokenPak records request telemetry locally in a SQLite database by default. The telemetry system provides:
+## Read a period total
 
-- **Cost tracking** — per-model, per-session, per-agent breakdowns
-- **Token savings** — what compression saved you (tokens and $)
-- **Session history** — replay any past request
-- **Export** — CSV/JSON for your own analysis
-
----
-
-## Cost Tracking
-
-### Quick View
-
-```bash
-tokenpak cost --today
-# Today: $0.042 | 23 requests | 18,341 tokens | saved 37%
-
+```console
+tokenpak cost
 tokenpak cost --week
 tokenpak cost --month
+tokenpak cost --month --json
 ```
 
-### Breakdowns
+The weekly report covers the last seven calendar days, including today.
+The monthly report starts at the beginning of this month. A live session can
+overlap the period. Adding the two together would count some requests twice.
 
-```bash
-# By model
-tokenpak cost --by-model
-# anthropic/claude-3-5-sonnet   $0.031   12 requests
-# openai/gpt-4o-mini             $0.011   11 requests
+In JSON, check `available` before using `spent_usd`. An unavailable total
+can be `null`. If an empty store reports zero, check whether requests actually
+arrived before drawing conclusions. Compare the same dates, account, model and
+pricing assumptions when reconciling a report against a provider invoice.
 
-# By agent (if agents are registered)
-tokenpak cost --by-agent
-# agent-alpha $0.024   14 requests
-# agent-beta  $0.018    9 requests
+## Inspect an apparent discrepancy
+
+```console
+tokenpak cost --month --by-model --json
+tokenpak budget history --month --limit 10
+tokenpak savings --json
+tokenpak cache-audit --hours 24
 ```
 
-### Export
+1. Check the selected home and port. A second shell can point at a different
+   profile or a different database.
+2. Compare matching periods. A one-day cache report and a monthly cost report
+   can include different traffic.
+3. Check where the records came from. Proxy request metadata lives in
+   `monitor.db`. The budget tracker has its own `budget.db` ledger. Their
+   coverage can differ, especially after importing records or changing profiles.
+4. Separate the number of requests with cache hits from the number of reused
+   input tokens. If one of two requests reused 900 tokens out of 2,500 input
+   tokens in total, half the requests hit the cache and 36% of input was reused.
+5. Check whether the model and its pricing are known. A local estimate can
+   differ from a provider's billed amount. See [workload pricing](../workload-pricing.md).
 
-```bash
-tokenpak cost --month --export csv > costs-march.csv
-tokenpak cost --month --export json > costs-march.json
-```
+## Set a budget threshold
 
----
+Use this example only if you intend to change the active monthly target.
 
-## Savings Reports
-
-```bash
-tokenpak savings
-# This month: saved 142,000 tokens (~$0.71) via compression
-
-tokenpak savings
-# Saved 2.1M tokens (~$10.50) across 847 requests
-```
-
----
-
-## Budget Management
-
-### Set Limits
-
-```bash
-tokenpak budget set --monthly 50   # $50/month hard limit
-tokenpak budget alert --at 80%     # warn at $40 spent
-```
-
-When you hit 80%, TokenPak logs a warning. At 100%, it can either block requests or switch to a cheaper model (configurable):
-
-```json
-{
-  "budget": {
-    "monthly_usd": 50,
-    "alert_at_pct": 80,
-    "on_exceeded": "warn"   // "warn" | "block" | "route-cheap"
-  }
-}
-```
-
-### Check Status
-
-```bash
+```console
+tokenpak budget set --monthly 50 --alert-at 80
 tokenpak budget status
-# Monthly: $50.00 limit | $23.40 spent (46.8%) | $26.60 remaining
-# Alert at: $40.00 | On exceeded: warn
 ```
 
----
+The threshold is a percentage. This example reaches it at $40 of recorded
+spend. Check the reported status before relying on a budget. A saved threshold
+does not configure a Slack webhook, an automatic model switch or a provider
+account limit. Review [Spend Guard](../spend-guard.md) separately for
+pre-send decisions.
 
-## Dashboard (Web UI)
+## Export a report
 
-Start the local dashboard:
-
-```bash
-tokenpak serve --dashboard
-# Dashboard at: http://localhost:8766/dashboard
+```console
+tokenpak cost --month --json
+tokenpak cost --month --export-csv
 ```
 
-Or access it while the proxy is running:
+The first command emits one JSON summary. The second prints rows in CSV
+format. Choose one output format per invocation. Inspect the headers and
+remove identifying details before sharing an export.
 
-```
-http://localhost:8766/dashboard
-```
+## Troubleshoot missing data
 
-### Dashboard Views
-
-**Overview** — Realtime request stream, current session cost, compression rate
-
-**Cost Breakdown** — Charts by model, agent, day; table with totals
-
-**Session Explorer** — Browse past sessions, filter by model/agent/date/cost
-
-**Compression Stats** — Token savings histogram, recipe hit rates, pipeline timing
-
-**Export** — Download any view as CSV or JSON
-
-**SDK Mode** — API usage, structured errors, and OTLP endpoint configuration. See [OpenTelemetry Exporter](../observability.md#opentelemetry-exporter) for what the setting enables and which requests it covers.
-
----
-
-## Session Filtering
-
-The dashboard and export API support rich filtering:
-
-```bash
-# Via CLI
-tokenpak cost --since 2026-01-01 --model claude-3-5-sonnet --agent agent-alpha
-
-# Via dashboard URL
-http://localhost:8766/dashboard?model=gpt-4o&agent=agent-beta&since=2026-03-01
-```
-
-Filter parameters:
-
-| Parameter | Example | Description |
-|-----------|---------|-------------|
-| `since` | `2026-01-01` | Start date |
-| `until` | `2026-03-31` | End date |
-| `model` | `gpt-4o-mini` | Filter by model |
-| `agent` | `agent-alpha` | Filter by agent name |
-| `min_cost` | `0.01` | Minimum request cost |
-| `compressed_only` | `true` | Only show compressed requests |
-
----
-
-## Export API
-
-The proxy exposes a REST API for programmatic access:
-
-```bash
-# All requests this week
-curl http://localhost:8766/v1/telemetry/sessions?since=2026-02-28
-
-# Export as CSV
-curl http://localhost:8766/v1/telemetry/export?format=csv > sessions.csv
-
-# Summary stats
-curl http://localhost:8766/v1/telemetry/summary
-```
-
-See [REST API Reference](../REST_API.md) for full endpoint docs.
-
----
-
-## Replay
-
-Replay any past request — useful for testing recipe changes:
-
-```bash
-# List recent requests
-tokenpak replay list --last 20
-
-# Replay without compression (get baseline)
-tokenpak replay abc123 --no-compress
-
-# Replay with a different model
-tokenpak replay abc123 --model gpt-4o-mini
-
-# Compare compressed vs uncompressed
-tokenpak replay abc123 --diff
-```
-
----
-
-## Debug Mode
-
-Capture detailed traces for a set of requests:
-
-```bash
-tokenpak debug on --requests 5
-# Make 5 requests through your LLM client...
-tokenpak debug off
-
-# Inspect a trace
-tokenpak trace --last
-```
-
-A trace shows:
-- Original prompt (token count)
-- Compressed prompt (token count, reduction %)
-- Which recipe(s) fired
-- Which pipeline stages ran
-- Routing decision
-- Response tokens and cost
-
----
-
-## Database
-
-All telemetry is stored in a local SQLite database (default: `~/.tokenpak/monitor.db`).
-
-```bash
-# Custom location
-tokenpak serve --db ~/my-stats.db
-
-# Or in config
-tokenpak config set db.path ~/.tokenpak/stats.db
-```
-
-### Pruning Old Data
-
-```bash
-tokenpak prune --older-than 30d    # remove data older than 30 days
-tokenpak prune --older-than 3m     # 3 months
-tokenpak prune --dry-run           # preview without deleting
-```
-
----
-
-## Zero-Token Principle
-
-All telemetry operations — viewing costs, searching sessions, generating reports — are free. They query the local SQLite database directly without making any LLM API calls.
-
-This is intentional. Understanding your spending should never cost you money.
+- If `status` reports an unreachable proxy, check the port and the process
+  that started it. If it is reachable, confirm the client used that port.
+- If you only ran `tokenpak demo`, there is no real provider receipt yet.
+- If you enabled capture or replay, review [local data and telemetry](../telemetry.md)
+  before sharing logs, archives or screenshots.
+- To investigate an error, inspect `tokenpak logs --lines 25` locally.
+  See [the FAQ](../faq.md) for connection and configuration checks.
