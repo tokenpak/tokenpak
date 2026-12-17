@@ -263,9 +263,17 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
     elif "model" not in payload:
         payload["model"] = "claude-sonnet-4-6"
 
-    if getattr(args, "prompt", None):
+    prompt = getattr(args, "prompt", None)
+    inputs = payload.get("input")
+    if "messages" not in payload and isinstance(inputs, (str, list)):
+        # A Responses request keeps its turns in ``input``; adding ``messages``
+        # would hide them, including a leading [TIP: reroute=skip].
+        if prompt:
+            turns = [{"role": "user", "content": inputs}] if isinstance(inputs, str) else inputs
+            payload["input"] = [*turns, {"role": "user", "content": prompt}]
+    elif prompt:
         msgs = list(payload.get("messages") or [])
-        msgs.append({"role": "user", "content": args.prompt})
+        msgs.append({"role": "user", "content": prompt})
         payload["messages"] = msgs
     elif "messages" not in payload:
         payload["messages"] = []

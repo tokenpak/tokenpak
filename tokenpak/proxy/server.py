@@ -1310,7 +1310,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._send_json(ps.session_stats())
             return
         if path == "/cache-stats":
+            from tokenpak.proxy.token_cache import cache_stats as local_counts
+
             payload = _get_cache_collector().summary()
+            payload.update(local_counts())
             # Additive: merge the DB-backed, cache_origin-attributed 24h window
             # alongside the existing in-memory session summary. The in-memory
             # collector above tracks provider cache hits only (no origin
@@ -4145,18 +4148,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _handle_count_tokens(self) -> None:
         """Handle POST /v1/messages/count_tokens — compute token count locally.
 
-        Parses the Anthropic Messages body, sums token counts across system/messages/tools
+        Accepts Messages, Chat Completions and Responses JSON. Estimates text tokens
         via the local count_tokens() helper, and returns {"input_tokens": N}.
         No upstream round-trip. Honors anthropic-version and anthropic-beta headers
         (they do not affect local computation).
         """
-        from tokenpak.proxy.token_cache import count_tokens as _count_tokens
+        from tokenpak.proxy._request_text import has_request_content
+        from tokenpak.proxy.forecast_endpoint import count_request_tokens
+        from tokenpak.proxy.token_cache import counter_name
 
-        content_length = int(self.headers.get("Content-Length", 0))
         try:
+            content_length = int(self.headers.get("Content-Length", 0))
             body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
             payload = json.loads(body_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        except (ValueError, OverflowError, RecursionError) as exc:
             err = json.dumps(
                 {
                     "error": {
@@ -4172,12 +4177,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(err)
             return
 
-        if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+        if not isinstance(payload, dict) or not has_request_content(payload):
             err = json.dumps(
                 {
                     "error": {
                         "type": "invalid_request_error",
-                        "message": "Request body must include a 'messages' array",
+                        "message": "Request body must include a 'messages' array or an 'input' string or array",
                     }
                 }
             ).encode()
@@ -4188,51 +4193,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(err)
             return
 
-        total = 0
-
-        # system — string or list of content blocks
-        system = payload.get("system", "")
-        if isinstance(system, str):
-            total += _count_tokens(system)
-        elif isinstance(system, list):
-            for block in system:
-                if isinstance(block, dict):
-                    text = block.get("text", "")
-                    if isinstance(text, str):
-                        total += _count_tokens(text)
-                elif isinstance(block, str):
-                    total += _count_tokens(block)
-
-        # messages[].content — string or list of content blocks
-        for msg in payload["messages"]:
-            if not isinstance(msg, dict):
-                continue
-            content = msg.get("content", "")
-            if isinstance(content, str):
-                total += _count_tokens(content)
-            elif isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict):
-                        text = block.get("text", "")
-                        if isinstance(text, str):
-                            total += _count_tokens(text)
-                    elif isinstance(block, str):
-                        total += _count_tokens(block)
-
-        # tools[] — name, description, and input_schema
-        for tool in payload.get("tools", []):
-            if not isinstance(tool, dict):
-                continue
-            total += _count_tokens(tool.get("name", ""))
-            total += _count_tokens(tool.get("description", ""))
-            schema = tool.get("input_schema", {})
-            if isinstance(schema, dict):
-                total += _count_tokens(json.dumps(schema, separators=(",", ":")))
-
+        total = count_request_tokens(payload)
         resp = json.dumps({"input_tokens": total}, separators=(",", ":")).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
+        self.send_header("X-TokenPak-Token-Counter", counter_name())
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(resp)
@@ -4240,7 +4206,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _handle_cost_forecast(self) -> None:
         """Handle POST /v1/messages/forecast — local cost forecast, no upstream call.
 
-        Accepts the same body shape as /v1/messages, runs count_tokens locally,
+        Accepts Messages, Chat Completions and Responses JSON, estimates tokens locally,
         applies the model pricing config, and returns an estimated cost breakdown.
         No API key required; no upstream round-trip.
 
@@ -4255,8 +4221,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             breakdown: { ... }   # backward-compat nested form
           }
         """
+        from tokenpak.proxy._request_text import has_request_content
         from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.forecast_endpoint import build_forecast_response
+        from tokenpak.proxy.token_cache import counter_name
 
         def _send_err(msg: str) -> None:
             body = json.dumps({"error": {"type": "invalid_request_error", "message": msg}}).encode()
@@ -4266,16 +4234,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
 
-        content_length = int(self.headers.get("Content-Length", 0))
         try:
+            content_length = int(self.headers.get("Content-Length", 0))
             body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
             payload = json.loads(body_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        except (ValueError, OverflowError, RecursionError) as exc:
             _send_err(f"Request body is not valid JSON: {exc}")
             return
 
-        if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
-            _send_err("Request body must include a 'messages' array")
+        if not isinstance(payload, dict) or not has_request_content(payload):
+            _send_err("Request body must include a 'messages' array or an 'input' string or array")
             return
 
         try:
@@ -4289,6 +4257,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp_body)))
+        self.send_header("X-TokenPak-Token-Counter", counter_name())
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(resp_body)
@@ -4296,13 +4265,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _handle_session_reroute(self) -> None:
         """Handle POST /v1/messages/reroute — local continue-vs-cold-start evaluation.
 
-        Accepts the same body shape as /v1/messages (plus optional override fields:
+        Accepts Messages, Chat Completions and Responses JSON (plus optional override fields:
         ``horizon_turns``, ``cache_state``, ``drift``, ``history_tokens``,
-        ``system_tokens``, ``include_handoff``). Zero upstream calls; no API key required.
+        ``system_tokens``, ``include_handoff``). No upstream calls or API key required.
         """
+        from tokenpak.proxy._request_text import has_request_content
         from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.request_pipeline import _resolve_session_id
         from tokenpak.proxy.reroute import evaluate_reroute
+        from tokenpak.proxy.token_cache import counter_name
 
         def _send_err(msg: str) -> None:
             body = json.dumps({"error": {"type": "invalid_request_error", "message": msg}}).encode()
@@ -4312,18 +4283,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
 
-        content_length = int(self.headers.get("Content-Length", 0))
         try:
+            content_length = int(self.headers.get("Content-Length", 0))
             body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
             payload = json.loads(body_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        except (ValueError, OverflowError, RecursionError) as exc:
             _send_err(f"Request body is not valid JSON: {exc}")
             return
 
         if not isinstance(payload, dict) or (
-            not isinstance(payload.get("messages"), list) and payload.get("history_tokens") is None
+            not has_request_content(payload) and payload.get("history_tokens") is None
         ):
-            _send_err("Request body must include a 'messages' array (or 'history_tokens')")
+            _send_err(
+                "Request body must include a 'messages' array or an 'input' string or array (or 'history_tokens')"
+            )
             return
 
         try:
@@ -4362,6 +4335,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp_body)))
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-TokenPak-Token-Counter", counter_name())
         for rk, rv in decision.response_headers().items():
             self.send_header(rk, rv)
         self.end_headers()
