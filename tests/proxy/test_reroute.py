@@ -242,6 +242,193 @@ def test_bypass_directive_detection():
     assert has_reroute_skip_directive(body_normal) is False
 
 
+# Long enough to pass the short follow-up protection of the topic drift check.
+_TASK = "write a haiku about autumn leaves with poetry rhythm, syllable counts and maple forests"
+_SKIP = "[TIP: reroute=skip] " + _TASK
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"input": _SKIP}, True),
+        ({"input": "[TIP: allow=once] continue"}, True),
+        ({"input": "Mention [TIP: reroute=skip] mid-text."}, False),
+        ({"input": [{"role": "user", "content": _SKIP}]}, True),
+        ({"input": [{"role": "user", "content": [{"type": "input_text", "text": _SKIP}]}]}, True),
+        (
+            {
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_image", "image_url": "x"}, {"text": _SKIP}],
+                    }
+                ]
+            },
+            True,
+        ),
+        # Tool items after the current user turn do not hide its directive.
+        (
+            {
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": _SKIP}]},
+                    {"type": "function_call", "name": "f", "arguments": "{}", "call_id": "c"},
+                    {"type": "function_call_output", "call_id": "c", "output": "ok"},
+                ]
+            },
+            True,
+        ),
+        # Only the latest user turn counts, as in Messages.
+        (
+            {
+                "input": [
+                    {"role": "user", "content": _SKIP},
+                    {"role": "assistant", "content": "done"},
+                    {"role": "user", "content": "next step"},
+                ]
+            },
+            False,
+        ),
+        ({"input": [{"role": "developer", "content": _SKIP}]}, False),
+        ({"input": []}, False),
+        ({"input": ""}, False),
+        ({"input": None}, False),
+        ({"input": {"role": "user", "content": _SKIP}}, False),
+        ({"input": [_SKIP, None, 3]}, False),
+        # A messages field wins over input, as in every other local reader.
+        ({"messages": [], "input": _SKIP}, False),
+        ({"messages": "x", "input": _SKIP}, False),
+        ({"messages": [{"role": "user", "content": _SKIP}], "input": "plain"}, True),
+        ({}, False),
+    ],
+)
+def test_bypass_directive_detection_reads_responses_input(body: dict[str, Any], expected: bool):
+    assert has_reroute_skip_directive(body) is expected
+
+
+def _same_conversation_in_three_shapes(last: str) -> dict[str, dict[str, Any]]:
+    old = " ".join(f"database migration schema column index table{i} postgres" for i in range(2000))
+    return {
+        "messages": {
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                {"role": "user", "content": old},
+                {"role": "assistant", "content": old},
+                {"role": "user", "content": last},
+            ],
+        },
+        "chat": {
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": old},
+                {"role": "assistant", "content": old},
+                {"role": "user", "content": last},
+            ],
+        },
+        "responses": {
+            "model": "gpt-4o",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": old}]},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": old}],
+                },
+                {"role": "user", "content": [{"type": "input_text", "text": last}]},
+            ],
+        },
+    }
+
+
+@pytest.mark.parametrize("shape", ["messages", "chat", "responses"])
+def test_enforce_skip_directive_bypasses_every_request_shape(shape: str):
+    cfg = RerouteConfig(mode="enforce", write_handoff_pak=False)
+    plain = _same_conversation_in_three_shapes(_TASK)[shape]
+    skip = _same_conversation_in_three_shapes(_SKIP)[shape]
+
+    paused = evaluate_reroute(plain, db_path=None, config=cfg, include_handoff=False)
+    assert paused.history_tokens >= cfg.min_history_tokens
+    assert paused.topic_drift.label == "topic_pivot"
+    assert (paused.action, paused.bypassed) == ("reroute", False)
+
+    allowed = evaluate_reroute(skip, db_path=None, config=cfg, include_handoff=True)
+    assert (allowed.action, allowed.bypassed) == ("reroute", True)
+    # The handoff seed carries the task without the directive in each shape.
+    assert allowed.seed_prompt is not None
+    assert "write a haiku" in allowed.seed_prompt
+    assert "[TIP:" not in allowed.seed_prompt
+
+
+def _expired_session_db(path: Path, session_id: str, input_tokens: int) -> Path:
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        """CREATE TABLE requests (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, model TEXT,
+               session_id TEXT, input_tokens INTEGER, output_tokens INTEGER,
+               cache_read_tokens INTEGER, cache_creation_tokens INTEGER, status_code INTEGER)"""
+    )
+    conn.execute(
+        """INSERT INTO requests (timestamp, model, session_id, input_tokens, output_tokens,
+               cache_read_tokens, cache_creation_tokens, status_code)
+           VALUES (datetime('now', '-10 minutes'), 'gpt-4o', ?, ?, 600, ?, 0, 200)""",
+        (session_id, input_tokens, input_tokens - 1000),
+    )
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_enforce_skip_directive_bypasses_responses_string_input(tmp_path: Path):
+    db = _expired_session_db(tmp_path / "monitor.db", "sess-resp", 85_000)
+    cfg = RerouteConfig(mode="enforce", write_handoff_pak=False, cache_ttl_seconds=300)
+
+    def decide(text: str) -> Any:
+        return evaluate_reroute(
+            {"model": "gpt-4o", "input": text},
+            db_path=db,
+            session_id="sess-resp",
+            config=cfg,
+            include_handoff=False,
+        )
+
+    paused = decide("Next step")
+    assert (paused.cache_state, paused.action, paused.bypassed) == ("expired", "reroute", False)
+    allowed = decide("[TIP: reroute=skip] Next step")
+    assert (allowed.cache_state, allowed.action, allowed.bypassed) == ("expired", "reroute", True)
+
+
+def test_cli_reroute_check_reads_responses_input(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    parser = build_parser()
+    responses = _same_conversation_in_three_shapes(_SKIP)["responses"]
+    req_file = tmp_path / "responses.json"
+    req_file.write_text(json.dumps(responses), encoding="utf-8")
+
+    def check(*extra: str) -> dict[str, Any]:
+        args = parser.parse_args(
+            ["reroute", "check", "--request-json", str(req_file), "--json", *extra]
+        )
+        assert args.func(args) == 0
+        out: dict[str, Any] = json.loads(capsys.readouterr().out)
+        return out
+
+    skipped = check()
+    assert skipped["bypassed"] is True
+    assert skipped["tokens"]["history"] >= 12_000
+    assert skipped["topic_drift"]["label"] == "topic_pivot"
+
+    # --prompt becomes the newest Responses user turn, for list and string input;
+    # the earlier haiku turn moves into history, so the new turn is on topic.
+    prompted = check("--prompt", _TASK)
+    assert prompted["bypassed"] is False
+    assert prompted["tokens"]["history"] > skipped["tokens"]["history"]
+    assert prompted["topic_drift"]["label"] == "on_topic"
+
+    req_file.write_text(json.dumps({"model": "gpt-4o", "input": "earlier turn"}), encoding="utf-8")
+    assert check("--prompt", "[TIP: reroute=skip] next")["bypassed"] is True
+
+
 def test_scan_preserves_session_keys_used_by_cache_lookup(tmp_path: Path):
     from tokenpak.proxy.reroute import _read_session_cache_context
 
@@ -621,3 +808,114 @@ def test_proxy_reroute_endpoint_and_enforce_advise_modes(
     finally:
         server.stop()
         upstream.shutdown()
+
+
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("spend_guard", ["0", "1"], ids=["guard-off", "guard-strips-first"])
+def test_proxy_enforce_skip_directive_bypasses_responses_and_chat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, spend_guard: str
+):
+    """The live pre-send check honors the directive for /v1/responses and Chat.
+
+    With Spend Guard on, the guard strips the directive before Session Reroute
+    sees the body, so the check reads the body from before the guard.
+    """
+    received: list[tuple[str, dict[str, Any]]] = []
+
+    class _StubUpstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            received.append((self.path, json.loads(raw.decode("utf-8"))))
+            resp = b'{"id":"resp_test","object":"response","output":[],"usage":{"input_tokens":100,"output_tokens":10}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    up_port = _free_port()
+    upstream = HTTPServer(("127.0.0.1", up_port), _StubUpstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    db = _expired_session_db(tmp_path / "monitor.db", "sess-resp-live", 85_000)
+    monkeypatch.setattr("tokenpak.proxy.config.MONITOR_DB", str(db))
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", spend_guard)
+    monkeypatch.setenv("TOKENPAK_VAULT_INDEX", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+
+    proxy_port = _free_port()
+    server = ProxyServer(host="127.0.0.1", port=proxy_port, intercept_hosts={"127.0.0.1"})
+    server.start(blocking=False)
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", proxy_port), timeout=0.5).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+
+    def send(path: str, body: dict[str, Any], session: str = "") -> tuple[int, Any, bytes]:
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer sk-test"}
+        if session:
+            headers["X-TokenPak-Session"] = session
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=30)
+        try:
+            conn.request(
+                "POST",
+                f"http://127.0.0.1:{up_port}{path}",
+                body=json.dumps(body).encode("utf-8"),
+                headers=headers,
+            )
+            resp = conn.getresponse()
+            return resp.status, resp, resp.read()
+        finally:
+            conn.close()
+
+    plain = _same_conversation_in_three_shapes(_TASK)
+    skip = _same_conversation_in_three_shapes(_SKIP)
+    try:
+        # Without the directive the large Responses request pauses before send.
+        status, resp, raw = send("/v1/responses", plain["responses"])
+        assert status == HTTP_REROUTE, raw[:300]
+        assert json.loads(raw)["error"]["type"] == ERR_REROUTE_RECOMMENDED
+        assert received == []
+
+        # With it, Responses list input and Chat are forwarded without the prefix.
+        for path, body in (
+            ("/v1/responses", skip["responses"]),
+            ("/v1/chat/completions", skip["chat"]),
+        ):
+            status, resp, raw = send(path, body)
+            assert status == 200, raw[:300]
+            assert resp.getheader("X-TokenPak-Reroute") == "reroute"
+            assert resp.getheader("X-TokenPak-Reroute-Bypassed") == "true"
+            sent_path, sent = received[-1]
+            assert sent_path == path
+            assert "[TIP:" not in json.dumps(sent)
+            assert "write a haiku" in json.dumps(sent)
+
+        # Responses string input: the history comes from the expired session row.
+        status, resp, raw = send(
+            "/v1/responses", {"model": "gpt-4o", "input": "Next step"}, "sess-resp-live"
+        )
+        assert status == HTTP_REROUTE, raw[:300]
+        assert resp.getheader("X-TokenPak-Reroute-Cache-State") == "expired"
+        assert len(received) == 2
+        status, resp, raw = send(
+            "/v1/responses",
+            {"model": "gpt-4o", "input": "[TIP: reroute=skip] Next step"},
+            "sess-resp-live",
+        )
+        assert status == 200, raw[:300]
+        assert resp.getheader("X-TokenPak-Reroute") == "reroute"
+        assert resp.getheader("X-TokenPak-Reroute-Bypassed") == "true"
+        assert received[-1] == ("/v1/responses", {"model": "gpt-4o", "input": "Next step"})
+    finally:
+        server.stop()
+        upstream.shutdown()
+        upstream.server_close()
