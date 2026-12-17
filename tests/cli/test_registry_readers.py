@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The CLI and SDK should see the same registry, including on a fresh install."""
 
+import os
 import sqlite3
+import sys
 from argparse import Namespace
 from contextlib import closing
 from pathlib import Path
@@ -224,3 +226,138 @@ def test_reader_keeps_the_requested_location_after_chdir(profile, monkeypatch):
         monkeypatch.chdir(profile)
         assert reader.search("violet")[0].path == "first"
         assert not Path("relative.db").exists()
+
+
+@pytest.mark.parametrize(
+    "path, uri",
+    [
+        (
+            "C:\\Users\\a b\\#1 100%&=?.db",
+            "file:C:\\Users\\a%20b\\%231%20100%25%26%3D%3F.db?mode=ro",
+        ),
+        ("\\\\host\\share\\dir\\reg.db", "file:\\\\host\\share\\dir\\reg.db?mode=ro"),
+        ("\\\\localhost\\C$\\reg.db", "file:\\\\localhost\\C%24\\reg.db?mode=ro"),
+        ("\\\\?\\C:\\dir\\reg.db", "file:\\\\%3F\\C:\\dir\\reg.db?mode=ro"),
+        ("\\\\?\\UNC\\host\\share\\reg.db", "file:\\\\%3F\\UNC\\host\\share\\reg.db?mode=ro"),
+        ("\\\\.\\C:\\dir\\reg.db", "file:\\\\.\\C:\\dir\\reg.db?mode=ro"),
+        ("/srv/a b/#1 100%?.db", "file:///srv/a%20b/%231%20100%25%3F.db?mode=ro"),
+        ("//host/share/reg.db", "file:////host/share/reg.db?mode=ro"),
+        ("/srv/café.db", "file:///srv/caf%C3%A9.db?mode=ro"),
+    ],
+)
+def test_read_only_uri_keeps_every_path_form(path, uri):
+    # SQLite reads "//" after "file:" as an authority, "?" as the query, "#" as
+    # the end of the path and "%" as an escape; the builder avoids each one.
+    assert registry._read_only_uri(path) == uri
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["a b.db", "#1.db", "100%.db", "%41.db", "café &=.db"]
+    + (["what?.db", "back\\slash.db"] if os.name == "posix" else []),
+)
+def test_reader_opens_reserved_names_read_only(profile, name):
+    db = profile / name
+    with BlockRegistry(str(db)) as writer:
+        writer.add_block(block("first"))
+    assert _cli_core._registry_file_count(str(db)) == 1
+    with BlockRegistry(str(db), read_only=True) as reader:
+        assert [b.path for b in reader.search("violet")] == ["first"]
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            reader.clear()
+    # SQLite may leave -wal and -shm beside the file; nothing else appears.
+    assert all(p.name.startswith(name) for p in profile.iterdir())
+
+
+def _windows_forms(directory: Path) -> dict[str, Path]:
+    text = str(directory)
+    forms = {"extended": Path("\\\\?\\" + text)}
+    drive = directory.drive
+    if len(drive) == 2 and drive[1] == ":":
+        share = f"\\\\localhost\\{drive[0]}$" + text[2:]
+        if os.path.isdir(share):
+            forms["unc"] = Path(share)
+            forms["extended unc"] = Path(f"\\\\?\\UNC\\localhost\\{drive[0]}$" + text[2:])
+    return forms
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="UNC and extended-length paths are Windows")
+@pytest.mark.parametrize("form", ["extended", "unc", "extended unc"])
+def test_cli_reads_index_through_windows_share_and_long_paths(
+    profile, tmp_path, monkeypatch, form, capsys
+):
+    data = tmp_path / "share #1 100%"
+    data.mkdir()
+    with BlockRegistry(str(data / "registry.db")) as writer:
+        writer.add_block(block("notes.md"))
+    forms = _windows_forms(data)
+    if form not in forms:
+        pytest.skip("the administrative share \\\\localhost\\<drive>$ is not reachable")
+    db = forms[form] / "registry.db"
+    assert _cli_core._registry_file_count(str(db)) == 1
+    inspect_index("status", str(db))
+    status = capsys.readouterr()
+    assert "Total indexed files: 1" in status.out and not status.err
+    inspect_index("search", str(db))
+    assert "notes.md" in capsys.readouterr().out
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(forms[form]))
+    inspect_index("status")
+    status = capsys.readouterr()
+    assert str(db) in status.out
+    assert "Total indexed files: 1" in status.out and not status.err
+    inspect_index("search")
+    assert "notes.md" in capsys.readouterr().out
+    assert all(p.name.startswith("registry.db") for p in data.iterdir())
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [OSError(5, "miss history unreadable"), TypeError("bug outside the registry")],
+)
+def test_miss_history_errors_are_not_reported_as_index_errors(
+    profile, monkeypatch, capsys, failure
+):
+    with BlockRegistry() as store:
+        store.add_block(block("notes.md"))
+    before = registry._REGISTRIES.copy()
+
+    def broken(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(_cli_core, "should_expand_retrieval", broken)
+    with pytest.raises(type(failure)) as error:
+        inspect_index("search")
+    assert error.value is failure
+    assert "Cannot read index" not in capsys.readouterr().err
+    assert registry._REGISTRIES == before
+
+
+def test_undecodable_miss_history_keeps_its_own_error(profile, tmp_path, capsys):
+    with BlockRegistry() as store:
+        store.add_block(block("notes.md"))
+    gaps = tmp_path / "gaps.json"
+    # Neither UTF-8 nor the Windows ANSI code page can decode these bytes.
+    gaps.write_bytes(b'[{"query": "\x81\xff"}]')
+    with pytest.raises(UnicodeDecodeError):
+        _cli_core.cmd_search(
+            Namespace(db=LEGACY_CWD_DB_PATH, query="checkerboard", top_k=5, budget=200, gaps=gaps)
+        )
+    assert "Cannot read index" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("action", ["search", "status"])
+def test_registry_read_failures_still_name_the_index(profile, monkeypatch, action, capsys):
+    with BlockRegistry() as store:
+        store.add_block(block("notes.md"))
+
+    def broken(self, *args, **kwargs):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(BlockRegistry, "search" if action == "search" else "get_stats", broken)
+    with pytest.raises(SystemExit) as error:
+        inspect_index(action)
+    assert error.value.code == 1
+    message = capsys.readouterr().err
+    assert "Cannot read index at" in message and "malformed" in message
+    assert str(profile / "registry.db") in message

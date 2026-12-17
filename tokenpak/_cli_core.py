@@ -31,6 +31,7 @@ from typing import (
     Sequence,
     Tuple,
     TypedDict,
+    TypeVar,
     cast,
 )
 
@@ -1850,8 +1851,6 @@ def _registry_file_count(db_path: str) -> int:
 @contextmanager
 def _index_reader(db_path: str | None) -> Iterator[BlockRegistry | None]:
     """Inspect the same index as the writer without creating or upgrading it."""
-    import sqlite3
-
     try:
         reader = BlockRegistry(db_path, read_only=True)
     except FileNotFoundError as exc:
@@ -1866,6 +1865,24 @@ def _index_reader(db_path: str | None) -> Iterator[BlockRegistry | None]:
         raise SystemExit(1) from exc
     try:
         yield reader
+    finally:
+        reader.close()
+
+
+_IndexResult = TypeVar("_IndexResult")
+
+
+def _read_index(reader: BlockRegistry, read: Callable[[], _IndexResult]) -> _IndexResult:
+    """Run one registry read and report a damaged, busy or unreachable index.
+
+    Only the registry call is guarded, so errors from other inputs, such as the
+    miss history, keep their own messages instead of blaming ``--db``. A row of
+    the wrong type or shape surfaces as TypeError, LookupError or AttributeError.
+    """
+    import sqlite3
+
+    try:
+        return read()
     except (sqlite3.Error, OSError, ValueError, TypeError, LookupError, AttributeError) as exc:
         print(
             f"Cannot read index at {_display_text(str(reader.db_path))}: "
@@ -1873,8 +1890,6 @@ def _index_reader(db_path: str | None) -> Iterator[BlockRegistry | None]:
             file=sys.stderr,
         )
         raise SystemExit(1) from exc
-    finally:
-        reader.close()
 
 
 def cmd_index(args: CommandArgs) -> None:
@@ -1890,7 +1905,7 @@ def cmd_index(args: CommandArgs) -> None:
             if reader is None:
                 return
             db_path = reader.db_path
-            stats = reader.get_stats()
+            stats = _read_index(reader, reader.get_stats)
         total = stats.get("total_files", 0)
         sep = "-" * 40
         print("Vault Index Status")
@@ -2090,7 +2105,7 @@ def cmd_search(args: CommandArgs) -> None:
             top_k = top_k * 2
             print(f"[miss-detector] expanded due to prior miss: top_k={top_k}", flush=True)
 
-        matches = reader.search(args.query, top_k=top_k)
+        matches = _read_index(reader, lambda: reader.search(args.query, top_k=top_k))
     if not matches:
         print("No matches found.")
         return

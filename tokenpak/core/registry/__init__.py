@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING as TYPE_CHECKING  # Retain the v1.35 registry export.
 from typing import Any, Dict, Generator, List, Optional
+from urllib.parse import quote_from_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,21 @@ def _default_registry_db_path(*, create_home: bool = True) -> str:
     if create_home:
         return str(_paths.ensure_home() / "registry.db")
     return str(canonical)
+
+
+def _read_only_uri(path: "str | os.PathLike[str]") -> str:
+    """Return a SQLite URI that opens ``path`` read-only, whatever its form.
+
+    ``Path.as_uri()`` writes a UNC path as ``file://host/share``, which SQLite
+    rejects as a URI authority, and an extended-length path (``\\\\?\\``) as
+    ``file://%3F/...``. Keep the separators and drive colon as the operating
+    system spells them and percent-encode every other byte that is not
+    unreserved, so ``%``, ``?``, ``#``, spaces and non-ASCII names reach SQLite
+    unchanged. A path that starts with ``/`` gets an empty authority, so a
+    leading ``//`` stays part of the path.
+    """
+    text = quote_from_bytes(os.fsencode(path), safe="/\\:")
+    return f"file:{'//' if text.startswith('/') else ''}{text}?mode=ro"
 
 
 def _cleanup_all_registries() -> None:
@@ -163,8 +179,12 @@ class BlockRegistry:
 
         if not hasattr(self._local, "conn") or self._local.conn is None:
             if self._reader_path is not None:
-                uri = self._reader_path.as_uri() + "?mode=ro"
-                reader = sqlite3.connect(uri, uri=True, timeout=0.5, check_same_thread=False)
+                reader = sqlite3.connect(
+                    _read_only_uri(self._reader_path),
+                    uri=True,
+                    timeout=0.5,
+                    check_same_thread=False,
+                )
                 self._local.conn = reader
                 return reader
             conn = sqlite3.connect(
