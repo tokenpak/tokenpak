@@ -29,6 +29,11 @@ If you usually finish a task in one conversation, resuming that thread or keepin
 
 ## Up and running in three commands
 
+Want to try it offline first? After installing, run `tokenpak demo`. It uses a
+built-in example and needs no provider credentials. To check a prompt of your
+own, run `tokenpak optimize --file prompt.txt --show-diff` for suggested edits
+and estimated token counts. The file stays on your machine and is left intact.
+
 Prerequisites: Python 3.10+ and an already authenticated coding-agent client (Claude Code, Codex, or an Anthropic/OpenAI SDK workflow).
 
 ```bash
@@ -37,9 +42,13 @@ tokenpak serve --profile balanced --stats-footer # terminal 1; leave running
 tokenpak codex                                   # terminal 2 (or: tokenpak claude)
 ```
 
-After a few turns, inspect your prompt-cache health and check whether any active session should cold-start with a TIP Handoff Pak:
+After the first turn, run `tokenpak last` to see the model, HTTP status, token
+counts, latency and estimated cost. The [local receipt](docs/first-receipt.md)
+works even after you stop the proxy. After a few turns, compare requests and
+check how much of your input came from the provider cache.
 
 ```bash
+tokenpak last --limit 5 --line
 tokenpak cache-audit --hours 24
 tokenpak reroute status --hours 24
 ```

@@ -69,7 +69,12 @@ def test_render_watch_frame_offline_and_live():
             return {"spent": {"cost_usd": 1.25, "turns": 7}, "guard": {"state": "ok"}}
         if "/cache-audit" in url:
             return {
-                "summary": {"requests": 40, "cache_hit_rate": 0.925, "net_cache_savings_usd": 14.5},
+                "summary": {
+                    "requests": 40,
+                    "cache_hit_rate": 0.925,
+                    "cache_read_share": 0.64,
+                    "net_cache_savings_usd": 14.5,
+                },
                 "invalidations": [{"event_type": "tools_changed", "count": 2}],
             }
         if "/paks/handoffs" in url:
@@ -81,6 +86,7 @@ def test_render_watch_frame_offline_and_live():
     assert "[OK]" in live
     assert "$1.25" in live
     assert "92.5% hit" in live
+    assert "64.0% input reused" in live
     assert "$14.50 net saved" in live
     assert "tools_changed" in live
     assert "saved Handoff Paks: 2" in live

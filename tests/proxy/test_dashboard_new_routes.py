@@ -332,3 +332,34 @@ class TestSpendGuardSummaryRoute:
         assert body["window_hours"] is None
         assert "config" in body
         assert isinstance(body["recent_events"], list)
+
+
+def test_cache_audit_uses_provider_totals_with_missing_observations(tmp_path):
+    ps = _make_server(tmp_path)
+    try:
+        for provider_input, cached in [(100, 80), (5, 8)]:
+            ps.monitor.log(
+                model="example",
+                input_tokens=999,
+                output_tokens=42,
+                cost=0,
+                latency_ms=80,
+                status_code=200,
+                endpoint="local",
+                provider_usage_provider="openai",
+                provider_usage_source="provider_usage_object",
+                provider_input_tokens=provider_input,
+                provider_cache_read_tokens=cached,
+            )
+        assert ps.monitor.flush()
+        summary = _get(ps, "/v1/cache-audit?hours=24&model=example")["summary"]
+        assert summary["cache_hit_rate"] == 1
+        assert summary["cache_read_share"] == 0.8
+        assert summary["share_samples"] == 1
+        assert summary["input_mix"] == {
+            "cache_read_tokens": 80,
+            "cache_creation_tokens": 0,
+            "uncached_input_tokens": 20,
+        }
+    finally:
+        ps.monitor.stop()

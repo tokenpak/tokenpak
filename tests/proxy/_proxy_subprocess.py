@@ -74,6 +74,8 @@ class ProxyProc:
         env = {
             "PATH": os.environ.get("PATH", ""),
             "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
+            "PYTHONIOENCODING": "utf-8",
             "PYTHONPATH": str(REPO_ROOT),
             "TOKENPAK_TEST_STUB_UPSTREAM": stub_url,
             "TOKENPAK_PORT": str(self.port),
@@ -81,6 +83,8 @@ class ProxyProc:
             # Keep the data path focused: no spend-guard veto, no capture.
             "TOKENPAK_SPEND_GUARD_ENABLED": "0",
         }
+        if "SYSTEMROOT" in os.environ:
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
         if extra_env:
             env.update(extra_env)
         self._env = env
@@ -152,7 +156,7 @@ class ProxyProc:
 
     def stderr(self) -> str:
         self._stderr_f.flush()
-        return self.stderr_path.read_text(errors="replace")
+        return self.stderr_path.read_text(encoding="utf-8", errors="replace")
 
     def post_message(
         self,

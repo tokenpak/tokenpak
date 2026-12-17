@@ -425,7 +425,7 @@ def test_successful_system_exit_still_reaches_update_hook(monkeypatch):
     )
     parser = type("Parser", (), {"parse_args": lambda self: args})()
     monkeypatch.setattr(_cli_core, "build_parser", lambda: parser)
-    monkeypatch.setattr(_cli_core, "_core_command_names", lambda: {"status"})
+    monkeypatch.setattr(_cli_core, "_core_command_names", lambda parser: {"status"})
     monkeypatch.setattr(_cli_core, "_is_first_run", lambda: False)
     monkeypatch.setattr(
         _cli_core, "_maybe_prompt_for_update", lambda *a, **k: prompted.append((a, k))
@@ -443,7 +443,7 @@ def test_optional_probe_failure_preserves_command_output_and_success(monkeypatch
     args = SimpleNamespace(command="status", func=lambda unused: print("command-output"))
     parser = type("Parser", (), {"parse_args": lambda self: args})()
     monkeypatch.setattr(_cli_core, "build_parser", lambda: parser)
-    monkeypatch.setattr(_cli_core, "_core_command_names", lambda: {"status"})
+    monkeypatch.setattr(_cli_core, "_core_command_names", lambda parser: {"status"})
     monkeypatch.setattr(_cli_core, "_is_first_run", lambda: False)
     monkeypatch.setattr(_cli_core, "_update_nudge_allowed", lambda *a, **k: True)
     monkeypatch.setattr(_cli_core, "_automatic_update_checks_enabled", lambda: True)

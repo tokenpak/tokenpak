@@ -416,7 +416,7 @@ Per-model breakdown
 **Flags:**
 
 - `MODEL` — Show details for a specific model (partial match, e.g. 'sonnet', 'gpt-4')
-- `--raw` — Output as JSON
+- `--raw` — Output a JSON list, empty if no models match
 
 ---
 
@@ -490,7 +490,11 @@ Show context changes
 
 ### `tokenpak stats`
 
-Registry stats
+Recent compression, request counts, errors, latency and proxy uptime
+
+**Flags:**
+
+- `--raw` — Output as JSON
 
 ### `tokenpak serve`
 
@@ -521,7 +525,8 @@ Start proxy server
 ### `tokenpak compress`
 
 Compress a piece of text, JSON, or code using TokenPak's compression.
-Shows token savings and compressed output.
+Shows estimated token savings. Use --raw to pipe just the UTF-8 result.
+JSON requests retain all fields. Simple message arrays can lose exact duplicates.
 
 The default HTTP proxy does not invoke this body-compaction path.
 Use this command explicitly to compress arbitrary content.
@@ -533,8 +538,9 @@ Example:
 **Flags:**
 
 - `--file`, `-f` — Input file path (reads from stdin if omitted)
-- `--verbose`, `-v` — Show compression blocks
+- `--verbose`, `-v` — Preview compressed content
 - `--json` — Output as machine-readable JSON
+- `--raw` — Write only compressed UTF-8 content to stdout
 
 ### `tokenpak deactivate`
 
@@ -636,6 +642,20 @@ Examples:
 - `--revert` — Restore the most recent backup for the given client (undoes --apply)
 - `--tier` — Permission tier to apply with --apply (claude-code / codex only; default: standard). 'fleet' is the legacy full-bypass alias for both TokenPak launchers and never persists into client config. — choices: `strict`, `standard`, `auto`, `fleet`
 - `--yes` — Confirm dangerous choices non-interactively (required for legacy --tier fleet)
+
+### `tokenpak last`
+
+Read request metadata from monitor.db, newest first. Works offline. Provider cache reuse and explicit compression are reported separately.
+
+**Flags:**
+
+- `--limit` — Show 1 to 100 requests (default: 1)
+- `--db` — Read a specific monitor.db file
+- `--session` — Filter by exact session ID
+- `--model` — Filter by exact model ID
+- `--json` — Output as JSON
+- `--line`, `--oneline` — One line per request
+- `--verbose`, `-v` — Include session ID, provider and cost basis
 
 ### `tokenpak license`
 

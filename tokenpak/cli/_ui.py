@@ -11,6 +11,8 @@ Design invariants:
 
 from __future__ import annotations
 
+import codecs
+import io
 import json
 import os
 import re
@@ -18,7 +20,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Mapping, Sequence
+from contextlib import contextmanager
+from typing import Any, Iterator, Mapping, Sequence
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -55,6 +58,81 @@ def unicode_safe(stream: Any = None) -> bool:
     out = stream if stream is not None else sys.stdout
     enc = (getattr(out, "encoding", None) or "").lower().replace("_", "-")
     return "utf" in enc
+
+
+_PLAIN_GLYPHS = str.maketrans(
+    {
+        "─": "-",
+        "│": "|",
+        "┌": "+",
+        "┐": "+",
+        "└": "+",
+        "┘": "+",
+        "├": "+",
+        "┤": "+",
+        "→": "->",
+        "⚡": "*",
+        "ℹ": "i",
+        "✖": "x",
+        "💰": "$",
+        "✓": "OK",
+        "✗": "x",
+        "⚠": "!",
+        "✅": "OK",
+        "❌": "x",
+        "⬜": "-",
+        "🔁": "-",
+        "✂": "-",
+        "\ufe0f": "",
+        "•": "*",
+        "·": "-",
+        "—": "-",
+        "…": "...",
+    }
+)
+
+
+def console_text(text: str) -> str:
+    """Keep readable Unicode intact, substituting glyphs only when needed."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        return text.translate(_PLAIN_GLYPHS).encode(encoding, "backslashreplace").decode(encoding)
+    return text
+
+
+def _plain_text_error(error: UnicodeError) -> tuple[str, int]:
+    if not isinstance(error, UnicodeEncodeError):
+        raise error
+    missing = error.object[error.start : error.end]
+    plain = missing.translate(_PLAIN_GLYPHS).encode("ascii", "backslashreplace")
+    return plain.decode("ascii"), error.end
+
+
+@contextmanager
+def console_output(*, machine: bool) -> Iterator[None]:
+    """Keep human-readable CLI output usable on legacy pipes and consoles.
+
+    Only change a strict, non-Unicode standard stream for the lifetime of the
+    command. Never re-encode structured data, redirected buffers or raw bytes.
+    """
+    out = sys.stdout
+    if (
+        machine
+        or not isinstance(out, io.TextIOWrapper)
+        or unicode_safe(out)
+        or out.errors != "strict"
+    ):
+        yield
+        return
+    codecs.register_error("tokenpak_console", _plain_text_error)
+    out.reconfigure(errors="tokenpak_console")
+    try:
+        yield
+    finally:
+        if not out.closed:
+            out.reconfigure(errors="strict")
 
 
 def visible_len(text: str) -> int:
@@ -251,6 +329,20 @@ def render_watch_frame(
     in_flight = int(health.get("in_flight_requests") or 0)
     inv_list = audit.get("invalidations") or []
     top_inv = inv_list[0]["event_type"] if inv_list else "none"
+    reuse = summary.get("cache_read_share")
+    reuse_label = (
+        f" · {reuse:.1%} input reused"
+        if isinstance(reuse, (int, float)) and not isinstance(reuse, bool) and 0 <= reuse <= 1
+        else ""
+    )
+    cache_status = (
+        f"{style(f'{hit_rate * 100:.1f}% hit', f'bold_{hit_role}', use_color=col)}{reuse_label}  "
+        f"({reqs_24h:,} reqs/24h · {fmt_usd(net_cache)} net saved)"
+        if reqs_24h
+        else "No requests in 24h"
+        if summary.get("requests") == 0
+        else "Unavailable"
+    )
 
     lines = [
         f"{style('TokenPak TIP HUD', 'bold', use_color=col)}  {badge(status_label, status_role, use_color=col)}  "
@@ -258,8 +350,7 @@ def render_watch_frame(
         style(rule_ch * 64, "dim", use_color=col),
         f"  Spend Guard    {badge(guard_state, guard_role, use_color=col)}  "
         f"session {fmt_usd(sess_usd)} ({sess_turns} turns) · in-flight {in_flight}",
-        f"  Prompt Cache   {style(f'{hit_rate * 100:.1f}% hit', f'bold_{hit_role}', use_color=col)}  "
-        f"({reqs_24h:,} reqs/24h · {fmt_usd(net_cache)} net saved)",
+        f"  Prompt Cache   {cache_status}",
         f"  Invalidations  top cause: {style(top_inv, 'warn' if inv_list else 'dim', use_color=col)}  "
         f"· saved Handoff Paks: {handoff_cnt}",
         style(rule_ch * 64, "dim", use_color=col),
@@ -269,7 +360,7 @@ def render_watch_frame(
             use_color=col,
         ),
     ]
-    return "\n".join(lines)
+    return console_text("\n".join(lines))
 
 
 def run_status_watch(
