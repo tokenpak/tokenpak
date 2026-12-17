@@ -291,15 +291,16 @@ def _monitor_db_cost(period: str = "daily") -> Optional[float]:
 
 
 def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
-    """Return savings summary from monitor.db."""
+    """Return savings from monitor.db for the same local dates as the telemetry reports."""
     import sqlite3
-    from datetime import date, timedelta
+
+    from .telemetry.query_dsl import _date_window
 
     db = _get_monitor_db_path()
     if db is None:
         return None
 
-    since = (date.today() - timedelta(days=days)).isoformat()
+    window = _date_window(days)
     try:
         conn = sqlite3.connect(str(db), timeout=2)
         conn.row_factory = sqlite3.Row
@@ -313,8 +314,8 @@ def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
                 COALESCE(SUM(cache_creation_tokens), 0) AS cache_created,
                 COALESCE(SUM(compressed_tokens), 0)    AS compressed,
                 COALESCE(SUM(protected_tokens), 0)     AS protected
-            FROM requests WHERE timestamp >= ? AND status_code < 400""",
-            (since,),
+            FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400""",
+            window,
         )
         row = cast(JsonObject, dict(cur.fetchone()))
         conn.close()
@@ -2485,23 +2486,56 @@ class Colors:
         return f"{Colors.RED}❌{Colors.RESET}  {text}"
 
 
-def cmd_requests(args: CommandArgs) -> None:
+def _report_error(section: str, message: str, as_json: bool, code: int | None = None) -> int:
+    from tokenpak.cli.exit_codes import EXIT_FAILURE
+
+    if as_json:
+        print(json.dumps({"section": section, "error": message}))
+    else:
+        print(message, file=sys.stderr)
+    return code if code is not None else EXIT_FAILURE
+
+
+def _report_text(text: str) -> None:
+    """Keep local reports legible on legacy Windows terminals."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        text = text.translate(
+            str.maketrans({"─": "-", "↑": "+", "↓": "-", "→": "=", "⚠": "!", "️": ""})
+        )
+        codec = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(codec, errors="backslashreplace").decode(codec))
+
+
+def cmd_requests(args: CommandArgs) -> int | None:
     """Live request explorer: tail or show a request by id."""
+    try:
+        return _request_report(args)
+    except OSError:
+        return _report_error(
+            "requests", "Cannot read the local request ledger.", getattr(args, "as_json", False)
+        )
+
+
+def _request_report(args: CommandArgs) -> int | None:
     import json as _json
     import time as _time
 
+    from tokenpak.cli.exit_codes import EXIT_NO_DATA, EXIT_USAGE
     from tokenpak.cli.request_explorer import (
         REQUESTS_PATH,
         age_label,
         cache_pct,
         get_request_by_id,
         load_requests,
+        request_metadata,
         status_label,
         to_view,
     )
 
     action = getattr(args, "requests_cmd", None) or getattr(args, "action", None)
-    request_id = getattr(args, "request_id", None)
+    request_id = str(getattr(args, "request_id", None) or "")
 
     if action and action not in ("tail", "show"):
         # Allow `tokenpak requests <id>`
@@ -2511,13 +2545,45 @@ def cmd_requests(args: CommandArgs) -> None:
     if action is None:
         action = "show" if request_id else "tail"
 
+    as_json = getattr(args, "as_json", False)
+    limit = getattr(args, "limit", 10)
+    if limit < 1:
+        return _report_error("requests", "Use a positive request limit.", as_json, EXIT_USAGE)
+    if action == "show" and not request_id:
+        return _report_error(
+            "requests", "Provide a request id (e.g. tokenpak requests <id>).", as_json, EXIT_USAGE
+        )
+
+    if as_json:
+        if action == "show":
+            found = get_request_by_id(request_id)
+            if found is None:
+                return _report_error(
+                    "requests", "Request not found in the local ledger.", True, EXIT_NO_DATA
+                )
+            selected = [found]
+        else:
+            selected = load_requests(limit=limit)
+        print(
+            _json.dumps(
+                {
+                    "section": "requests",
+                    "source": "requests.jsonl",
+                    "available": REQUESTS_PATH.exists(),
+                    "count": len(selected),
+                    "rows": [request_metadata(row) for row in selected],
+                },
+                allow_nan=False,
+            )
+        )
+        return None
+
     if action == "tail":
-        limit = getattr(args, "limit", 10)
         follow = not getattr(args, "once", False)
 
         if not REQUESTS_PATH.exists():
-            print("No request ledger found yet. Run requests through the proxy first.")
-            return
+            _report_text("No requests.jsonl ledger found. Try 'tokenpak last' for a proxy receipt.")
+            return None
 
         def _print_rows(rows: Sequence[dict[str, Any]], with_header: bool = False) -> None:
             header = (
@@ -2525,7 +2591,7 @@ def cmd_requests(args: CommandArgs) -> None:
             )
             if with_header:
                 print(header)
-                print("─" * len(header))
+                _report_text("─" * len(header))
             for row in rows:
                 view = to_view(row)
                 cache = f"{cache_pct(view):>5.0f}%"
@@ -2534,7 +2600,7 @@ def cmd_requests(args: CommandArgs) -> None:
                     if view.saved_cost >= 0.01
                     else f"${view.saved_cost:.4f}"
                 )
-                print(
+                _report_text(
                     f"{view.request_id[:8]:<10} {view.model:<17} {view.input_tokens:>6}  {view.output_tokens:>6}  {cache:>6}  {saved:>7}  {status_label(view):<8} {age_label(view.timestamp):>4}"
                 )
 
@@ -2545,43 +2611,45 @@ def cmd_requests(args: CommandArgs) -> None:
             return None
 
         # Follow new entries
-        with REQUESTS_PATH.open("r") as f:
+        with REQUESTS_PATH.open("r", encoding="utf-8-sig", errors="replace") as f:
             f.seek(0, 2)
             try:
+                partial = ""
                 while True:
                     line = f.readline()
                     if not line:
                         _time.sleep(0.5)
                         continue
-                    line = line.strip()
+                    if not line.endswith("\n"):
+                        partial += line
+                        continue
+                    line = (partial + line).strip()
+                    partial = ""
                     if not line:
                         continue
                     try:
                         row = _json.loads(line)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         continue
-                    _print_rows([row], with_header=False)
+                    if isinstance(row, dict):
+                        _print_rows([row], with_header=False)
             except KeyboardInterrupt:
-                return
+                return None
 
     # default: show single request
-    if not request_id:
-        print("Provide a request id (e.g. tokenpak requests <id>).")
-        return None
-
     row = get_request_by_id(request_id)
     if not row:
-        print(f"Request '{request_id}' not found.")
+        _report_text(f"Request '{request_id}' not found.")
         return None
 
     view = to_view(row)
-    print(f"Request ID: {view.request_id}")
-    print("─" * 45)
-    print(f"Model:     {view.model}")
+    _report_text(f"Request ID: {view.request_id}")
+    _report_text("─" * 45)
+    _report_text(f"Model:     {view.model}")
     print(f"Status:    {status_label(view)}")
     print(f"Age:       {age_label(view.timestamp)}")
     if view.session_id:
-        print(f"Session:   {view.session_id}")
+        _report_text(f"Session:   {view.session_id}")
 
     print("\nTokens:")
     print(f"  Input:   {view.input_tokens:,}")
@@ -2589,6 +2657,7 @@ def cmd_requests(args: CommandArgs) -> None:
     if view.cache_read:
         print(f"  Cache:   {view.cache_read:,} (read)")
     print(f"  Saved:   ${view.saved_cost:.4f}")
+    return None
 
 
 def cmd_aggregate(args: CommandArgs) -> None:
@@ -4836,6 +4905,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_req.add_argument("request_id", nargs="?", help="Request id (for show)")
     p_req.add_argument("--limit", "-n", type=int, default=10, help="Number of rows to show")
     p_req.add_argument("--once", action="store_true", help="Print once and exit")
+    p_req.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print one snapshot of request metadata from requests.jsonl and exit",
+    )
     p_req.set_defaults(func=cmd_requests)
 
     p_attr = sub.add_parser("attribution", help="View savings by agent/skill/model")
@@ -5295,25 +5370,67 @@ def cmd_status(args: CommandArgs) -> None:
         status_surface._SELECTED_SESSION.reset(token)
 
 
-def cmd_usage(args: CommandArgs) -> None:
+def cmd_usage(args: CommandArgs) -> int | None:
     """Show model token usage summary."""
-    from .telemetry.query_dsl import get_model_usage
+    import sqlite3
+    from datetime import date
+    from math import isfinite
+
+    from .cli.exit_codes import EXIT_USAGE
+    from .telemetry.query_dsl import TelemetryUnavailable, get_model_usage
 
     mode = resolve_mode(args)
     fmt = OutputFormatter("Usage", mode=mode, minimal=getattr(args, "minimal", False))
     days = getattr(args, "days", 30)
-    rows = get_model_usage(days=days)
+    as_json = getattr(args, "as_json", False)
+    # The window may reach back to the first calendar date and no further.
+    longest = date.today().toordinal()
+    if not 1 <= days <= longest:
+        message = f"Use a number of days from 1 to {longest}."
+        return _report_error("usage", message, as_json, EXIT_USAGE)
+    too_large = "Recorded usage totals are too large to report."
+    try:
+        db = _paths.monitor_db(mode="read")
+        if db is None and any(item["exists"] for item in _paths.monitor_db_candidates()):
+            return _report_error("usage", "Cannot read the local usage history.", as_json)
+        rows = get_model_usage(db, days=days, strict=True) if db is not None else []
+        total_in = sum(r.total_input_tokens for r in rows)
+        total_out = sum(r.total_output_tokens for r in rows)
+        # A non-finite row value also makes its total non-finite.
+        figures = [total_in, total_out, total_in + total_out, *(r.avg_latency_ms for r in rows)]
+        if not all(not isinstance(value, float) or isfinite(value) for value in figures):
+            return _report_error("usage", too_large, as_json)
+        if as_json:
+            payload = {
+                "section": "usage",
+                "source": "monitor.db",
+                "available": db is not None,
+                "days": days,
+                "request_count": sum(r.request_count for r in rows),
+                "total_input_tokens": total_in,
+                "total_output_tokens": total_out,
+                "rows": [r.__dict__ for r in rows],
+            }
+            print(json.dumps(payload, allow_nan=False))
+            return None
+    except sqlite3.OperationalError as exc:
+        # SQLite refuses an integer SUM beyond 64 bits instead of wrapping it.
+        overflow = "integer overflow" in str(exc)
+        message = too_large if overflow else "Cannot read the local usage history."
+        return _report_error("usage", message, as_json)
+    except (sqlite3.Error, ValueError, TypeError, OverflowError, OSError, TelemetryUnavailable):
+        return _report_error("usage", "Cannot read the local usage history.", as_json)
 
     if mode == OutputMode.RAW:
         print(fmt.raw({"section": "usage", "days": days, "rows": [r.__dict__ for r in rows]}))
-        return
+        return None
 
     total_requests = sum(r.request_count for r in rows)
     total_tokens = sum(r.total_input_tokens + r.total_output_tokens for r in rows)
 
     if fmt.minimal:
         print(fmt.minimal_line([f"{total_requests} req", f"{total_tokens:,} tok", f"{days}d"]))
-        return
+        return None
 
     print(fmt.header())
     print()
@@ -5330,9 +5447,10 @@ def cmd_usage(args: CommandArgs) -> None:
     if mode == OutputMode.VERBOSE:
         print()
         for r in rows[:10]:
-            print(
+            _report_text(
                 f"{FS.ENABLED} {r.model} ({r.provider})  req={r.request_count} in={r.total_input_tokens} out={r.total_output_tokens}"
             )
+    return None
 
 
 def _savings_verification_payload() -> dict[str, object]:
@@ -5669,7 +5787,7 @@ def cmd_leaderboard(args: CommandArgs) -> None:
     model_stats.sort(key=lambda x: cast(float, x["cost"]), reverse=True)
 
     print(f"TokenPak model usage — last {days} day(s)")
-    print("─" * 62)
+    _report_text("─" * 62)
     print("Cost is billed tokens priced at published rates. Savings are")
     print("measured from recorded baselines; blank means not measured.")
     print()
@@ -5679,7 +5797,7 @@ def cmd_leaderboard(args: CommandArgs) -> None:
     for stat in model_stats:
         saved = stat["saved"]
         saved_col = f"${saved:>10.4f}" if isinstance(saved, (int, float)) else f"{'—':>11}"
-        print(
+        _report_text(
             f"{cast(str, stat['model']):<26} {cast(int, stat['requests']):>9} "
             f"${cast(float, stat['cost']):>10.4f} {saved_col}"
         )
@@ -5800,7 +5918,15 @@ def _build_status_parser(sub: Subparsers) -> None:
 
 def _build_usage_parser(sub: Subparsers) -> None:
     p_usage = sub.add_parser("usage", help="Show model usage summary")
-    p_usage.add_argument("--days", type=int, default=30, help="Rolling window in days")
+    p_usage.add_argument(
+        "--days", type=int, default=30, help="Local calendar days including today (default 30)"
+    )
+    p_usage.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output usage totals and per-model rows as JSON",
+    )
     p_usage.set_defaults(func=cmd_usage)
 
 
@@ -8532,45 +8658,60 @@ def cmd_budget_history(args: CommandArgs) -> None:
 # ── Forecast (Burn Rate & Cost Projections) ──────────────────────────────────
 
 
-def cmd_forecast(args: CommandArgs) -> None:
-    """Show cost burn rate analysis and projections."""
-    from .cli.forecast import format_burn_rate_display, get_burn_rate
+def cmd_forecast(args: CommandArgs) -> int | None:
+    """Report spend and compare two consecutive periods in the local budget ledger."""
+    import sqlite3
+    from dataclasses import asdict
+    from math import isfinite
 
-    tracker = _budget_tracker()
+    from .cli.exit_codes import EXIT_USAGE
+    from .cli.forecast import _UnreportableSpend, format_burn_rate_display, get_burn_rate
 
-    # Get window size from args
-    period = getattr(args, "period", "7d")
-    if period == "7d":
-        window_days = 7
-    elif period == "30d":
-        window_days = 30
-    elif period == "90d":
-        window_days = 90
-    else:
-        window_days = 7
-
-    # Get threshold if set
+    as_json = getattr(args, "as_json", False)
+    window_days = {"7d": 7, "30d": 30, "90d": 90}.get(getattr(args, "period", "7d"), 7)
     threshold = getattr(args, "alert", None)
-    if threshold is not None:
-        try:
-            threshold = float(threshold)
-        except (ValueError, TypeError):
-            print(f"Invalid threshold: {threshold}")
-            return
-
-    # Calculate burn rate
-    analysis = get_burn_rate(tracker, window_days=window_days)
-
-    # Display
-    output = format_burn_rate_display(analysis, threshold=threshold)
-    print(output)
-
-    # Check threshold and alert if needed
-    if threshold and analysis.monthly_projection > threshold:
-        print()
-        print(
-            f"⚠️  Alert: Projected monthly spend ${analysis.monthly_projection:.2f} exceeds threshold ${threshold:.2f}"
+    if threshold is not None and (not isfinite(threshold) or threshold < 0):
+        return _report_error(
+            "forecast", "Use a finite, non-negative USD threshold.", as_json, EXIT_USAGE
         )
+    try:
+        analysis = get_burn_rate(window_days=window_days)
+        if as_json:
+            available = analysis.data_points > 0
+            alert = (
+                analysis.monthly_projection > threshold
+                if available and threshold is not None
+                else None
+            )
+            payload = {
+                "section": "forecast",
+                "source": "budget.db",
+                "available": available,
+                **asdict(analysis),
+                "alert_threshold_usd": threshold,
+                "alert_exceeded": alert,
+            }
+            if not available:
+                for key in (
+                    "daily_avg",
+                    "weekly_avg",
+                    "monthly_projection",
+                    "week_over_week_trend",
+                ):
+                    payload[key] = None
+            output = json.dumps(payload, default=str, allow_nan=False)
+        else:
+            # Render inside the guard so an unexpected legacy value is reported.
+            output = format_burn_rate_display(analysis, threshold=threshold)
+    except _UnreportableSpend as exc:
+        return _report_error("forecast", str(exc), as_json)
+    except (sqlite3.Error, OSError, ValueError, OverflowError, TypeError):
+        return _report_error("forecast", "Cannot read the local spend history.", as_json)
+    if as_json:
+        print(output)
+    else:
+        _report_text(output)
+    return None
 
 
 # ── Goals (Savings Targets & Progress Tracking) ────────────────────────────────
@@ -8985,6 +9126,12 @@ def _build_forecast_parser(sub: Subparsers) -> None:
         type=float,
         metavar="USD",
         help="Alert if monthly projection exceeds this USD amount",
+    )
+    p_forecast.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output spend, trend and alert status as JSON",
     )
     p_forecast.set_defaults(func=cmd_forecast)
 
