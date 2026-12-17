@@ -38,6 +38,9 @@ current turn. Explicit simulation overrides also affect its estimate.
 
 The estimate includes system and message text, tool names and descriptions,
 JSON schemas and arguments, nested tool results and text document sources.
+A search result counts its source and title with its text. Citation
+settings and `cited_text` do not count, because the provider does not bill
+them as input.
 System, developer and instruction text stay in the fixed portion of the
 reroute estimate. Only the most recent message counts as the current turn.
 The forecast honors `max_tokens`, `max_output_tokens` and `max_completion_tokens`.

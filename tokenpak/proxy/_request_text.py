@@ -90,7 +90,12 @@ def _content_parts(value: object) -> Iterator[tuple[str, bool]]:
                 thought = block.get("thinking")
                 if isinstance(thought, str) and thought:
                     yield thought, marked
-            elif kind in ("message", "tool_result", "mcp_tool_result", "search_result"):
+            elif kind == "search_result":
+                # The provider bills the source and title beside the content.
+                # Citation settings and cited_text are not billed input.
+                pending.append((block.get("content"), marked))
+                pending.extend((block.get(field), marked) for field in ("title", "source"))
+            elif kind in ("message", "tool_result", "mcp_tool_result"):
                 pending.append((block.get("content"), marked))
             else:
                 # Count any other block as origin/main did: its text or content.
@@ -105,12 +110,14 @@ def _tool_parts(tools: object) -> Iterator[tuple[str, bool]]:
     for tool in tools:
         if not isinstance(tool, Mapping):
             continue
+        marked = bool(tool.get("cache_control"))
         function = tool.get("function", tool)
-        if not isinstance(function, Mapping):
-            continue
-        marked = bool(tool.get("cache_control") or function.get("cache_control"))
+        if isinstance(function, Mapping):
+            marked = marked or bool(function.get("cache_control"))
         if marked:
             yield "", marked
+        if not isinstance(function, Mapping):
+            continue
         for field in ("name", "description"):
             value = function.get(field)
             if isinstance(value, str) and value:
