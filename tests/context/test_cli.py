@@ -168,3 +168,13 @@ def test_cli_context_hook(tmp_path: Path, capsys) -> None:
     assert out["bytes_saved"] > 3000
     assert "You are a coding assistant." in out["prompt"]
     assert "ctx://" in out["prompt"]
+
+
+def test_cli_context_store_without_an_action_shows_status(capsys) -> None:
+    # `tokenpak ica ctx` with no action showed the toolkit status and exited 0.
+    parser = build_parser()
+    args = parser.parse_args(["context", "store"])
+    assert args.func(args) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("TokenPak Context Toolkit (codec v0.1)")
+    assert "blocked" not in out
