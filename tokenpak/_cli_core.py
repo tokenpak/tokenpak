@@ -9474,12 +9474,12 @@ def _build_demo_parser(sub: Subparsers) -> None:
 
     # recipe validate
     p_rvalidate = rsub2.add_parser("validate", help="Validate a recipe YAML against the schema")
-    p_rvalidate.add_argument("file", help="Path to recipe YAML file")
+    p_rvalidate.add_argument("file", help="Recipe name from 'recipe list' or path to YAML")
     p_rvalidate.set_defaults(func=cmd_recipe_validate)
 
     # recipe test
     p_rtest = rsub2.add_parser("test", help="Test a recipe against sample input")
-    p_rtest.add_argument("file", help="Path to recipe YAML file")
+    p_rtest.add_argument("file", help="Recipe name from 'recipe list' or path to YAML")
     p_rtest.add_argument("--input-text", default=None, help="Raw text to test against")
     p_rtest.add_argument(
         "--input-file", default=None, metavar="FILE", help="Path to a file to use as test input"
@@ -9496,7 +9496,7 @@ def _build_demo_parser(sub: Subparsers) -> None:
     p_rbench = rsub2.add_parser(
         "benchmark", help="Benchmark compression ratio and speed for a recipe"
     )
-    p_rbench.add_argument("file", help="Path to recipe YAML file")
+    p_rbench.add_argument("file", help="Recipe name from 'recipe list' or path to YAML")
     p_rbench.add_argument(
         "--samples-file",
         default=None,

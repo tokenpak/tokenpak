@@ -293,6 +293,7 @@ class CompressionRecipeEngine:
     def __init__(self) -> None:
         self._recipes: dict[str, CompressionRecipe] = {}
         self._loaded = False
+        self._overlay_dir: Path | None = None
 
     def load_from_dir(
         self,
@@ -306,17 +307,15 @@ class CompressionRecipeEngine:
             raise ValueError(f"CompressionRecipe path not found: {root}")
 
         recipe_files = sorted(list(root.glob("*.yaml")) + list(root.glob("*.yml")))
+        from tokenpak.compression.recipe_sdk import RecipeSDK
+
         loaded = 0
         for recipe_file in recipe_files:
-            with recipe_file.open("r", encoding="utf-8") as fh:
-                data = yaml.safe_load(fh)
-            if data is None:
-                logger.warning("Empty recipe file: %s", recipe_file)
-                continue
             try:
+                data, _ = RecipeSDK._validated_file(recipe_file)
                 recipe = CompressionRecipe.from_dict(data, source=str(recipe_file))
-            except (ValueError, TypeError) as exc:
-                logger.error("Failed to load recipe %s: %s", recipe_file, exc)
+            except (TypeError, ValueError) as exc:
+                logger.warning("Skipping invalid recipe %s: %s", recipe_file, exc)
                 continue
             if recipe.name in self._recipes and not override_existing:
                 logger.warning("Duplicate recipe name %r — skipping %s", recipe.name, recipe_file)
@@ -331,8 +330,11 @@ class CompressionRecipeEngine:
         """Load packaged OSS recipes plus the optional user overlay directory."""
         self.load_from_dir(_OSS_RECIPES_DIR)
         user_dir = user_recipes_dir()
-        if user_dir.exists():
+        self._overlay_dir = user_dir
+        if user_dir.is_dir():
             self.load_from_dir(user_dir, override_existing=True)
+        elif user_dir.exists():
+            logger.warning("Ignoring recipe path that is not a directory: %s", user_dir)
 
     def _ensure_loaded(self) -> None:
         if not self._loaded:
@@ -384,10 +386,12 @@ _oss_engine: CompressionRecipeEngine | None = None
 def get_oss_engine() -> CompressionRecipeEngine:
     """Return the module-level CompressionRecipeEngine, loading recipes on first call."""
     global _oss_engine
-    if _oss_engine is None:
-        _oss_engine = CompressionRecipeEngine()
-        _oss_engine.load_defaults()
-    return _oss_engine
+    engine = _oss_engine
+    if engine is None or engine._overlay_dir != user_recipes_dir():
+        engine = CompressionRecipeEngine()
+        engine.load_defaults()
+        _oss_engine = engine
+    return engine
 
 
 # ─────────────────────────────────────────────────────────────────────────────

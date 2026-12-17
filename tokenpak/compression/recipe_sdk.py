@@ -357,7 +357,7 @@ class RecipeSDK:
     # ── Validate ──────────────────────────────────────────────────────────────
 
     def validate(self, recipe_file: str | Path) -> list[str]:
-        """Validate a recipe file against the schema.
+        """Validate a recipe file or catalog name against the schema.
 
         Returns:
             List of warning strings (empty == fully valid).
@@ -369,6 +369,29 @@ class RecipeSDK:
         return warnings
 
     def _validated(self, path: Path) -> tuple[dict[str, Any], list[str]]:
+        # An explicit file always wins. For a bare catalog name reuse the
+        # loaded document, including the active home's overlay and warnings.
+        if path.parent == Path(".") and re.fullmatch(r"[\w-]+", path.name) and not path.exists():
+            from tokenpak.compression.recipes import get_oss_engine
+
+            entry = get_oss_engine().get_recipe(path.name)
+            if entry is None:
+                raise RecipeValidationError(
+                    f"Unknown recipe '{path.name}'. Run tokenpak recipe list or pass a YAML file."
+                )
+            return self._check_document(
+                {
+                    "name": entry.name,
+                    "category": entry.category,
+                    "description": entry.description,
+                    "pattern": entry.pattern.copy(),
+                    "action": entry.action.copy(),
+                }
+            )
+        return self._validated_file(path)
+
+    @staticmethod
+    def _validated_file(path: Path) -> tuple[dict[str, Any], list[str]]:
         text = _read_utf8(path)
         try:
             raw = yaml.safe_load(text)
@@ -376,6 +399,10 @@ class RecipeSDK:
             mark = getattr(exc, "problem_mark", None)
             location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
             raise RecipeValidationError(f"Invalid YAML in {path}{location}.") from exc
+        return RecipeSDK._check_document(raw)
+
+    @staticmethod
+    def _check_document(raw: object) -> tuple[dict[str, Any], list[str]]:
         if not isinstance(raw, dict):
             raise RecipeValidationError("Recipe must be a YAML mapping at the top level.")
 
@@ -483,7 +510,7 @@ class RecipeSDK:
         operation application where possible.
 
         Args:
-            recipe_file: Path to recipe YAML.
+            recipe_file: Path to recipe YAML or a name from recipe list.
             input_text: Raw text to test against.
             input_file: Path to a file to read as input.
             filename_hint: Filename to check pattern matching against.
@@ -550,7 +577,7 @@ class RecipeSDK:
         """Benchmark a recipe's compression ratio and speed.
 
         Args:
-            recipe_file: Path to recipe YAML.
+            recipe_file: Path to recipe YAML or a name from recipe list.
             samples: List of text strings to benchmark against.
                      Defaults to 3 category-appropriate samples.
             runs: Number of repetitions per sample for timing.

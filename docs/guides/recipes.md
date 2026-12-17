@@ -4,7 +4,15 @@ A recipe selects text by filename, path, or content and applies an ordered list 
 
 ## Quick Start
 
-In a new working directory, try one small edit with a known result. These commands require the TokenPak CLI with recipe support and run without a provider or API key.
+Try a bundled recipe before creating a file. These commands run locally with the TokenPak CLI. They need no provider or API key.
+
+```bash
+tokenpak recipe test gen-whitespace-normalization --input-text "hello   world" --json
+```
+
+The preview should say `hello world`. You can pass a name from `tokenpak recipe list` to `validate`, `test`, or `benchmark`. An existing local file with the same name takes priority. Pass the YAML path explicitly when testing unlisted edits.
+
+To create your own recipe, start in a new working directory.
 
 ```bash
 tokenpak recipe create tidy-log --ext log
