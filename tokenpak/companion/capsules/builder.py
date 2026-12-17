@@ -367,6 +367,9 @@ class CapsuleBuilder:
             # conversation as ``input``. Keep non-message content items in
             # place; only message-shaped entries are considered below.
             messages_value = data.get("input")
+        if not isinstance(messages_value, list):
+            # Google Gemini generateContent carries turns under ``contents``.
+            messages_value = data.get("contents")
         messages: List[Dict[str, Any]] = messages_value if isinstance(messages_value, list) else []
         if not messages:
             stats = {**_empty_stats, "skip_reason": "no_messages", "duration_ms": 0.0}
@@ -404,6 +407,8 @@ class CapsuleBuilder:
                 continue
 
             content = msg.get("content")
+            if content is None and isinstance(msg.get("parts"), list):
+                content = msg.get("parts")
 
             if isinstance(content, str):
                 new_content, delta_in, delta_out, capsulized = self._maybe_capsulise(content)

@@ -45,11 +45,27 @@ _GOOGLE_UNSUPPORTED_SCHEMA_KEYS: FrozenSet[str] = frozenset(
 )
 
 
+_GEMINI_PATH_OPERATIONS: FrozenSet[str] = frozenset(
+    {
+        "generateContent",
+        "streamGenerateContent",
+        "countTokens",
+        "embedContent",
+        "batchEmbedContents",
+    }
+)
+
+
 class GoogleGenerativeAIAdapter(FormatAdapter):
     source_format = "google-generative-ai"
 
     def detect(self, path: str, headers: Mapping[str, str], body: Optional[bytes]) -> bool:
         lower_headers = {k.lower(): v for k, v in headers.items()}
+        route_path = path.split("?", 1)[0]
+        if "/models/" in route_path:
+            segment = route_path.rsplit("/", 1)[-1]
+            if ":" in segment and segment.rsplit(":", 1)[1] in _GEMINI_PATH_OPERATIONS:
+                return True
         return "/v1beta/" in path or "x-goog-api-key" in lower_headers or "key=" in path
 
     def normalize(self, body: bytes) -> CanonicalRequest:
@@ -113,6 +129,45 @@ class GoogleGenerativeAIAdapter(FormatAdapter):
 
         payload.update(copy.deepcopy(canonical.raw_extra))
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def inject_system_context(self, body: bytes, injection_text: str) -> bytes:
+        """Append *injection_text* to ``systemInstruction.parts`` in place.
+
+        Preserves every other field in the Gemini request verbatim — unlike
+        ``normalize`` + ``denormalize``, this never adds ``stream`` or
+        ``model`` keys that ``generativelanguage.googleapis.com`` rejects.
+        """
+        if not injection_text:
+            return body
+        try:
+            data = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            return body
+        if not isinstance(data, dict):
+            return body
+
+        injected_part: Dict[str, Any] = {"text": injection_text}
+        existing = data.get("systemInstruction")
+        if existing is None:
+            data["systemInstruction"] = {"parts": [injected_part]}
+        elif isinstance(existing, str):
+            parts = [{"text": existing}] if existing else []
+            parts.append(injected_part)
+            data["systemInstruction"] = {"parts": parts}
+        elif isinstance(existing, dict):
+            updated = copy.deepcopy(existing)
+            raw_parts = updated.get("parts")
+            if isinstance(raw_parts, list):
+                raw_parts.append(injected_part)
+            elif isinstance(raw_parts, dict):
+                updated["parts"] = [raw_parts, injected_part]
+            else:
+                updated["parts"] = [injected_part]
+            data["systemInstruction"] = updated
+        else:
+            return body
+
+        return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
     def extract_response_tokens(self, body: bytes, is_sse: bool = False) -> int:
         if is_sse:

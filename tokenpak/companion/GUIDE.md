@@ -30,10 +30,11 @@ What `tokenpak gemini` configures per client:
 | Surface | Antigravity (`agy` / Desktop / IDE) | Gemini CLI (`gemini`) |
 |---|---|---|
 | MCP server | `~/.gemini/config/mcp_config.json` (`tokenpak-companion`) | `~/.gemini/settings.json` (`mcpServers.tokenpak-companion`) |
-| Lifecycle hooks | `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) | `~/.gemini/settings.json` (`SessionStart`, `BeforeAgent`, `AfterAgent`) |
+| Lifecycle hooks | `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation` budget gate + prior-work recall hints, `Stop`) | `~/.gemini/settings.json` (`SessionStart`, `BeforeAgent` budget gate + prior-work recall hints, `AfterAgent`) |
+| Status footer | Per-session `--settings` overlay (`statusLine`, `stack_with_default: true`) on interactive TTY launches; disable via `TOKENPAK_COMPANION_STATUSLINE=0` or `TOKENPAK_STATUS_SURFACE=off` | N/A |
 | Global rules | `~/.gemini/GEMINI.md` (TokenPak block between `tokenpak-companion:begin`/`end` markers) | `~/.gemini/GEMINI.md` (same shared block) |
 | Bundled skills | `~/.gemini/config/skills/` | `~/.gemini/skills/` |
-| Proxy routing | `TOKENPAK_PROXY_URL` passed to MCP tools (`check_reroute`, `cache_audit`, etc.) | `GOOGLE_GEMINI_BASE_URL` routed to healthy local proxy (preserves inherited overrides) |
+| Proxy routing | `TOKENPAK_PROXY_URL` for MCP tools; also routes `GOOGLE_GEMINI_BASE_URL` when `modelProvider: "gemini"` + `GEMINI_API_KEY` are configured | `GOOGLE_GEMINI_BASE_URL` routed to healthy local proxy (preserves inherited overrides) |
 
 Set `TOKENPAK_GEMINI_CLIENT=antigravity|gemini|auto` to pin a default client, or
 `TOKENPAK_ANTIGRAVITY_BINARY` / `TOKENPAK_GEMINI_BINARY` for non-PATH executables.
@@ -75,8 +76,9 @@ with them (exit code 2) and sets nothing up.
 
 Checked on Windows 11 with Python 3.13.9 and stand-in `agy` and `gemini`
 executables; CI runs the tests on Ubuntu with Python 3.10 to 3.13. It was also
-run against Antigravity CLI 1.5.28. It has not been run against a real
-Gemini CLI.
+verified against live Antigravity CLI 1.6.0 (`agy.exe` MCP discovery,
+`PreInvocation` journaling/budget hooks, and `tokenpak gemini doctor`). It has
+not been run against a real Gemini CLI.
 
 The companion starts, prints a startup banner to stderr, then execs into the
 `claude` binary with MCP tools, a settings overlay, and a system prompt

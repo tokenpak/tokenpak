@@ -593,6 +593,14 @@ def is_protected_content(text: str) -> bool:
 def classify_message_risk(msg: Mapping[str, object]) -> str:
     role = msg.get("role", "")
     content = msg.get("content", "")
+    if content == "" and "content" not in msg and isinstance(msg.get("parts"), list):
+        parts = msg.get("parts")
+        assert isinstance(parts, list)
+        if any(
+            isinstance(p, dict) and ("functionCall" in p or "functionResponse" in p) for p in parts
+        ):
+            return "config"
+        content = parts
 
     if isinstance(content, list):
         text_parts = [
