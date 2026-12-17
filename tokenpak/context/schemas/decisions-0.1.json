@@ -1,8 +1,8 @@
 {
   "id": "decisions-0.1",
   "version": "0.1",
-  "ctp": "0.1",
-  "title": "CTP decision schema 0.1: typed multi-category receiver decisions with probability distributions",
+  "codec": "0.1",
+  "title": "Handoff decision schema 0.1: typed multi-category receiver decisions with probability distributions",
   "tolerance": 1e-6,
   "top_must_be_mode": true,
   "types": {

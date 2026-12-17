@@ -573,7 +573,6 @@ _EXTRA_KNOWN_COMMANDS = {
     "reroute",
     "context",
     "cache-audit",
-    "ica",
     "features",
     "pakplan",
     "home",
@@ -792,7 +791,7 @@ def _print_quick_help() -> None:
         "  dashboard    Real-time telemetry & Spend Guard dashboard\n"
         "  doctor       Run diagnostics & auto-fix issues\n"
         "  config       Config management (sync, validate, migrate)\n"
-        "  ica          TIP handoff (CTP), lazy ctx:// store & calibrated router\n"
+        "  context      Handoff codec, lazy ctx:// store, calibrated router & verification\n"
         "  index        Index a directory into your local context vault\n"
         "  compress     Optional cache-safe text/JSON/code compaction\n"
         "  vault        Vault index health diagnostic and repair\n"
@@ -4901,7 +4900,6 @@ def build_parser() -> argparse.ArgumentParser:
     _build_gemini_parser(sub)
     _build_creds_parser(sub)
     _build_pak_parser(sub)
-    _build_ica_parser(sub)
     _build_cache_audit_parser(sub)
     _build_reroute_parser(sub)
     from tokenpak.cli.commands.context import build_context_parser
@@ -9090,13 +9088,6 @@ def _build_pak_parser(sub: Subparsers) -> None:
     from tokenpak.cli.commands.pak import build_pak_parser
 
     build_pak_parser(sub)
-
-
-def _build_ica_parser(sub: Subparsers) -> None:
-    """Register the ``tokenpak ica`` subcommand (CTP, lazy ctx, router, fidelity gate)."""
-    from tokenpak.cli.commands.ica import build_ica_parser
-
-    build_ica_parser(sub)
 
 
 def _build_cache_audit_parser(sub: Subparsers) -> None:
