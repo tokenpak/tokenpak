@@ -141,9 +141,9 @@ def _disk_version() -> Optional[str]:
 def _health_version(timeout: float) -> Optional[str]:
     try:
         from tokenpak.core.runtime import lifecycle
+        from tokenpak.core.runtime._proxy_port import selected_port
 
-        port = int(os.environ.get("TOKENPAK_PORT", "8766"))
-        ok, payload = lifecycle.probe_health(port, timeout=timeout)
+        ok, payload = lifecycle.probe_health(selected_port(strict=False), timeout=timeout)
         value = payload.get("version") if ok else None
         return value if _parse(value) is not None else None
     except Exception:

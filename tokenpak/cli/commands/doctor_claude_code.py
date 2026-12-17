@@ -34,6 +34,15 @@ from typing import Any, TypedDict, cast
 # Constants
 # ---------------------------------------------------------------------------
 DEFAULT_PROXY_URL = "http://127.0.0.1:8766"
+
+
+def _default_proxy_url() -> str:
+    """The proxy that `tokenpak start` selects, for clients with no base URL."""
+    from tokenpak.core.runtime._proxy_port import selected_port
+
+    return f"http://127.0.0.1:{selected_port(strict=False)}"
+
+
 SYSTEMD_UNIT_NAME = "tokenpak-proxy.service"
 REMEDIATION = "Run `tokenpak install --claude-code` to fix this"
 NUM_CHECKS = 11
@@ -293,7 +302,7 @@ def _check_proxy_reachable() -> CheckResult:
     url, _source = _get_configured_proxy_url()
     if not url:
         # Fall back to default
-        url = DEFAULT_PROXY_URL
+        url = _default_proxy_url()
     health_url = _normalise_url(url) + "/health"
     status_code, body = _http_get(health_url, timeout=4)
     if status_code == 200:
@@ -330,7 +339,7 @@ def _check_auth_flow() -> CheckResult:
     """Check 3: Auth flow works — POST /v1/messages/count_tokens, expect 200."""
     url, _source = _get_configured_proxy_url()
     if not url:
-        url = DEFAULT_PROXY_URL
+        url = _default_proxy_url()
     endpoint = _normalise_url(url) + "/v1/messages/count_tokens"
     payload = {
         "model": "claude-3-haiku-20240307",
@@ -375,7 +384,7 @@ def _check_active_profile() -> CheckResult:
     # Also check the stats endpoint for active_profile
     url, _source = _get_configured_proxy_url()
     if not url:
-        url = DEFAULT_PROXY_URL
+        url = _default_proxy_url()
     stats_code, stats_body = _http_get(_normalise_url(url) + "/stats", timeout=3)
     proxy_profile = ""
     if stats_code == 200:
@@ -419,7 +428,7 @@ def _check_sample_roundtrip() -> CheckResult:
     """Check 5: Sample request round-trips through the proxy."""
     url, _source = _get_configured_proxy_url()
     if not url:
-        url = DEFAULT_PROXY_URL
+        url = _default_proxy_url()
     # Use count_tokens as the round-trip probe — it's lightweight and stateless
     endpoint = _normalise_url(url) + "/v1/messages/count_tokens"
     payload = {
@@ -454,7 +463,7 @@ def _check_telemetry_visible() -> CheckResult:
     # Primary: query via proxy /v1/sessions endpoint
     url, _source = _get_configured_proxy_url()
     if not url:
-        url = DEFAULT_PROXY_URL
+        url = _default_proxy_url()
     sessions_url = _normalise_url(url) + "/v1/sessions?limit=1"
     status_code, body = _http_get(sessions_url, timeout=4)
     if status_code == 200:

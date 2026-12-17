@@ -33,7 +33,6 @@ Zero external dependencies — stdlib only.
 from __future__ import annotations
 
 import json
-import os
 import time
 import urllib.error
 import urllib.request
@@ -51,11 +50,10 @@ _TIMEOUT = 0.3  # D3 (300ms; hard ceiling < 500ms)
 
 
 def _port() -> int:
-    """Canonical proxy port — config / ``TOKENPAK_PORT``, never hardcoded (D6)."""
-    try:
-        return int(os.environ.get("TOKENPAK_PORT", "8766"))
-    except (TypeError, ValueError):
-        return 8766
+    """Canonical proxy port — ``TOKENPAK_PORT`` / saved config, never hardcoded (D6)."""
+    from tokenpak.core.runtime._proxy_port import selected_port
+
+    return selected_port(strict=False)
 
 
 def _monotonic() -> float:
