@@ -66,8 +66,9 @@ View API spend
 
 **Flags:**
 
-- `--week` — Show weekly totals
-- `--month` — Show monthly totals
+- `--week` — Show the last seven calendar days
+- `--month` — Show this month through today
+- `--local` — Skip the live proxy session lookup
 - `--by-model` — Break down by model
 - `--export-csv` — Export as CSV
 - `--json` — Emit machine-readable JSON output
@@ -75,7 +76,8 @@ View API spend
 **Subcommands:**
 
 - `show-budget`
-  - `--config` — Path to tokenpak config file
+  - `--config` — Inspect legacy cost_budget limits in a JSON file
+  - `--json` — Emit one JSON report
 
 ### `tokenpak status`
 
