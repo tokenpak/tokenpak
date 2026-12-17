@@ -26,6 +26,7 @@ from typing import (
     Callable,
     Literal,
     Mapping,
+    NoReturn,
     Optional,
     Sequence,
     Tuple,
@@ -498,6 +499,7 @@ _COMMAND_GROUPS = {
     "Companion": [
         ("claude", "Launch with Claude Code"),
         ("codex", "Launch with Codex"),
+        ("gemini", "Launch with Antigravity / Gemini CLI"),
         ("creds", "Discover credentials + doctor"),
         ("pak", "Inspect/export/import Paks (MultiPak Pro Phase 1)"),
         ("test", "Interactive A/B test"),
@@ -1852,6 +1854,7 @@ def cmd_index(args: CommandArgs) -> None:
     if getattr(args, "mcp", False):
         from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_USAGE
         from tokenpak.compression.core import index_directory
+        from tokenpak.vault._atomic import _read_published_text
 
         if not args.directory or any(
             getattr(args, name, False)
@@ -1866,7 +1869,7 @@ def cmd_index(args: CommandArgs) -> None:
                 if not manifest.is_file():
                     print("No MCP index found. Run 'tokenpak index DIRECTORY --mcp' first.")
                     return
-                entries = json.loads(manifest.read_text(encoding="utf-8-sig"))
+                entries = json.loads(_read_published_text(manifest, encoding="utf-8-sig"))
                 if not isinstance(entries, dict) or not isinstance(entries.get("blocks"), dict):
                     raise ValueError("Invalid MCP index.")
                 print(f"MCP index contains {len(entries['blocks'])} files.")
@@ -3088,6 +3091,7 @@ def cmd_diagnose(args: CommandArgs) -> None:
 _COMPANION_CLIENTS = {
     "claude": ("Claude Code", "claude"),
     "codex": ("Codex", "codex"),
+    "gemini": ("Antigravity / Gemini CLI", "agy | gemini"),
 }
 
 #: TokenPak-owned flags per wrapper. Everything else is passed through
@@ -3100,6 +3104,14 @@ _COMPANION_WRAPPER_FLAGS = {
         ("--receipt-out PATH", "Write an accounting receipt to PATH"),
         ("--run-id ID", "Correlation id recorded on the receipt"),
         ("--receipt-only", "Emit the receipt without launching"),
+    ],
+    "gemini": [
+        (
+            "--client NAME",
+            "Target client: auto (default: agy then gemini), antigravity/agy, gemini/gemini-cli",
+        ),
+        ("--budget USD", "Daily companion spend ceiling"),
+        ("--install-only", "Provision companion state and exit without launching"),
     ],
 }
 
@@ -3126,14 +3138,40 @@ def _print_companion_wrapper_help(name: str) -> None:
     print("TokenPak flags:")
     for flag, desc in _COMPANION_WRAPPER_FLAGS[name]:
         print(f"  {flag:<22} {desc}")
-    print(f"  -h, --help             Show this message ({binary}'s own help: `{binary} --help`)")
+    if name == "gemini":
+        print(
+            "  -h, --help             Show this message (client help: `agy --help` / `gemini --help`)"
+        )
+    else:
+        print(
+            f"  -h, --help             Show this message ({binary}'s own help: `{binary} --help`)"
+        )
     if name == "codex":
         print()
         print("Subcommands:")
         print("  doctor                 Diagnose the Codex companion installation")
         print("  uninstall              Remove companion state Codex provisioning created")
+    elif name == "gemini":
+        print()
+        print("Subcommands:")
+        print("  doctor                 Diagnose Antigravity / Gemini CLI companion installation")
+        print(
+            "  uninstall              Remove companion state Gemini/Antigravity provisioning created"
+        )
+        print()
+        print("Arguments after `--` always go to the client, including `doctor` and `uninstall`.")
     print()
-    if _which(binary) is None:
+    if name == "gemini":
+        from .companion.gemini.clients import find_antigravity_binary, find_gemini_cli_binary
+
+        agy_bin = find_antigravity_binary()
+        gemini_bin = find_gemini_cli_binary()
+        if not agy_bin and not gemini_bin:
+            print(
+                "Note: neither `agy` (Antigravity CLI) nor `gemini` (Gemini CLI) was found — "
+                "install Antigravity CLI or `@google/gemini-cli` before launching."
+            )
+    elif _which(binary) is None:
         print(f"Note: `{binary}` was not found on PATH — install {label} before launching.")
 
 
@@ -3164,20 +3202,119 @@ def _require_companion_client(name: str) -> None:
 
 
 def cmd_claude(args: CommandArgs) -> None:
-    """Launch Claude Code with tokenpak companion active."""
+    """Launch Claude Code with tokenpak companion active.
+
+    ``--budget`` is TokenPak's only flag here. It is read only before the
+    first ``--`` and must be a finite number of 0 or more; everything else
+    reaches Claude Code unchanged.
+    """
     import os
 
+    budget = getattr(args, "budget", None)
+    forwarded = list(args.args)
+    if not getattr(args, "wrapper_flags_read", False):
+        # Reached through the argparse parser (a global flag came before
+        # ``claude``). Apply the direct route's budget rule, and read a
+        # ``--budget`` that argparse left among the arguments before ``--``.
+        if budget is not None:
+            budget = _parse_companion_budget(str(budget), "claude")
+        rest = _claude_namespace_from_tail(forwarded)
+        if rest.budget is not None:
+            budget = rest.budget
+        forwarded = rest.args
     _require_companion_client("claude")
-    if getattr(args, "budget", None) is not None:
-        os.environ["TOKENPAK_COMPANION_BUDGET"] = str(args.budget)
+    if budget is not None:
+        os.environ["TOKENPAK_COMPANION_BUDGET"] = str(budget)
     from .companion import launch
 
-    forwarded = list(args.args)
     if forwarded[:1] == ["--"]:
         forwarded = forwarded[1:]
     # Exec replaces this process on success; a returned status is a refusal
     # (for example, no reachable proxy) and must reach the shell.
     sys.exit(launch(args=forwarded))
+
+
+def _claude_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
+    """Read TokenPak's ``--budget`` from the ``claude`` arguments.
+
+    Only tokens before the first ``--`` are read. The separator and every
+    token after it stay in ``args`` unchanged; ``cmd_claude`` drops a leading
+    separator before launching, as it always has.
+    """
+    budget: float | None = None
+    passthrough: list[str] = []
+    index = 0
+    while index < len(tail):
+        token = tail[index]
+        if token == "--":
+            passthrough.extend(tail[index:])
+            break
+        if token == "--budget":
+            if index + 1 >= len(tail):
+                print("tokenpak claude: --budget requires USD", file=sys.stderr)
+                sys.exit(2)
+            budget = _parse_companion_budget(tail[index + 1], "claude")
+            index += 2
+            continue
+        if token.startswith("--budget="):
+            budget = _parse_companion_budget(token.split("=", 1)[1], "claude")
+            index += 1
+            continue
+        passthrough.append(token)
+        index += 1
+    return argparse.Namespace(
+        command="claude",
+        func=cmd_claude,
+        budget=budget,
+        args=passthrough,
+        wrapper_flags_read=True,
+        db=".tokenpak/registry.db",
+    )
+
+
+class _NotGlobalOptions(Exception):
+    """Raised by :class:`_GlobalOptionsParser` instead of printing an error."""
+
+
+class _GlobalOptionsParser(argparse.ArgumentParser):
+    """The top-level options alone, read exactly as ``build_parser`` reads them.
+
+    It raises instead of exiting, so a caller can ask whether some words are
+    nothing but global options without printing anything.
+    """
+
+    def error(self, message: str) -> NoReturn:  # type: ignore[override]
+        raise _NotGlobalOptions(message)
+
+
+def _wrapper_after_global_flags(argv: list[str]) -> tuple[str, int, str | None, bool] | None:
+    """``(command, index, db, help)`` when only global options precede a wrapper.
+
+    Covers ``tokenpak --db X claude ...``, ``tokenpak --db=X gemini ...`` and a
+    help request such as ``tokenpak -h codex``. The words before the command
+    are read with the same options and the same rules as ``build_parser``
+    (including a ``--db`` value such as ``-1`` or ``-``), except that an
+    abbreviated option is not accepted here and goes to argparse. ``None``
+    when anything else comes first.
+    """
+    reader = _GlobalOptionsParser(prog="tokenpak", add_help=False, allow_abbrev=False)
+    reader.add_argument("--help", "-h", action="store_true", default=False)
+    reader.add_argument("--db", default=None)
+    for idx in range(2, len(argv)):
+        if argv[idx] not in ("claude", "gemini", "codex"):
+            continue
+        prefix = argv[1:idx]
+        if "--" in prefix:
+            return None
+        try:
+            options = reader.parse_args(prefix)
+        except _NotGlobalOptions:
+            # The word may be the value of ``--db``; a later one may be the command.
+            continue
+        if options.help or (options.db is not None and argv[idx] != "codex"):
+            return argv[idx], idx, options.db, bool(options.help)
+        return None
+    return None
 
 
 def cmd_codex(args: CommandArgs) -> None:
@@ -3342,6 +3479,164 @@ def _codex_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
         receipt_out=receipt_out,
         run_id=run_id,
         args=passthrough,
+        db=".tokenpak/registry.db",
+    )
+
+
+def _parse_companion_budget(raw: str, command_name: str) -> float:
+    """Parse a finite non-negative USD budget flag or exit with usage error 2."""
+    import math
+
+    try:
+        value = float(raw)
+    except ValueError:
+        print(f"tokenpak {command_name}: --budget must be numeric", file=sys.stderr)
+        sys.exit(2)
+    if not math.isfinite(value) or value < 0:
+        print(
+            f"tokenpak {command_name}: --budget must be a finite non-negative number",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return value
+
+
+def cmd_gemini(args: CommandArgs) -> None:
+    """Launch Antigravity (`agy`) or Gemini CLI (`gemini`) with TokenPak companion active.
+
+    Also routes the ``doctor`` and ``uninstall`` subcommands when they appear
+    as the first argument before ``--``. ``args.args`` holds the arguments
+    before the separator and ``args.native_args`` everything after it; words
+    after ``--`` always go to the client verbatim and are never read as a
+    TokenPak subcommand or flag.
+    """
+    import os
+
+    client = getattr(args, "client", None)
+    budget = getattr(args, "budget", None)
+    native_args = getattr(args, "native_args", None)
+    if native_args is None:
+        # Reached through the argparse parser (a global flag came before
+        # ``gemini``). Apply the direct route's budget rule and ``--``
+        # boundary, and read the TokenPak flags that argparse left among the
+        # arguments before ``--``, as the direct route does.
+        if budget is not None:
+            budget = _parse_companion_budget(str(budget), "gemini")
+        rest = _gemini_namespace_from_tail(list(args.args))
+        if rest.budget is not None:
+            budget = rest.budget
+        if rest.client is not None:
+            client = rest.client
+        if rest.install_only:
+            args.install_only = True
+        before, native = list(rest.args), list(rest.native_args)
+    else:
+        before, native = list(args.args), list(native_args)
+    if before and before[0] in ("doctor", "uninstall"):
+        # These verbs launch nothing, so a launch flag given with them is a
+        # mistake to report, not a setting to drop or to leave in the
+        # environment.
+        given = [
+            flag
+            for flag, value in (
+                ("--budget", budget),
+                ("--install-only", getattr(args, "install_only", False)),
+            )
+            if value not in (None, False)
+        ]
+        if given:
+            print(
+                f"tokenpak gemini {before[0]}: {' and '.join(given)} only applies "
+                "when launching a client",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+    if budget is not None:
+        os.environ["TOKENPAK_COMPANION_BUDGET"] = str(budget)
+
+    # ``doctor`` and ``uninstall`` take no client arguments: anything after a
+    # separator reaches them too, and they refuse it instead of ignoring it.
+    sub_args = [*before[1:], *(["--", *native] if native else [])]
+    if before and before[0] == "doctor":
+        from .companion.gemini.doctor import main as doctor_main
+
+        sys.exit(doctor_main(sub_args, client=client))
+    if before and before[0] == "uninstall":
+        from .companion.gemini.uninstall import main as uninstall_main
+
+        sys.exit(uninstall_main(sub_args, client=client))
+
+    install_only = bool(getattr(args, "install_only", False))
+    if install_only and (before or native):
+        # ``--install-only`` starts no client, so client arguments would be
+        # dropped without a word; report them instead.
+        print(
+            "tokenpak gemini: --install-only sets the client up and starts nothing; "
+            "it takes no client arguments",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    from .companion.gemini.launcher import main as gemini_launch
+
+    sys.exit(gemini_launch(args=[*before, *native], client=client, install_only=install_only))
+
+
+def _gemini_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
+    """Parse TokenPak-owned ``gemini`` flags while preserving client-native flags.
+
+    TokenPak flags are read only before the first ``--``. Everything after it
+    is kept apart in ``native_args`` so that no later step can read a native
+    argument as a TokenPak subcommand or flag.
+    """
+    budget: float | None = None
+    client: str | None = None
+    install_only = False
+    passthrough: list[str] = []
+    native: list[str] = []
+
+    index = 0
+    while index < len(tail):
+        token = tail[index]
+        if token == "--":
+            native = list(tail[index + 1 :])
+            break
+        if token == "--budget":
+            if index + 1 >= len(tail):
+                print("tokenpak gemini: --budget requires USD", file=sys.stderr)
+                sys.exit(2)
+            budget = _parse_companion_budget(tail[index + 1], "gemini")
+            index += 2
+            continue
+        if token.startswith("--budget="):
+            budget = _parse_companion_budget(token.split("=", 1)[1], "gemini")
+            index += 1
+            continue
+        if token == "--client":
+            if index + 1 >= len(tail):
+                print("tokenpak gemini: --client requires a client name", file=sys.stderr)
+                sys.exit(2)
+            client = tail[index + 1]
+            index += 2
+            continue
+        if token.startswith("--client="):
+            client = token.split("=", 1)[1]
+            index += 1
+            continue
+        if token == "--install-only":
+            install_only = True
+            index += 1
+            continue
+        passthrough.append(token)
+        index += 1
+
+    return argparse.Namespace(
+        command="gemini",
+        func=cmd_gemini,
+        budget=budget,
+        client=client,
+        install_only=install_only,
+        args=passthrough,
+        native_args=native,
         db=".tokenpak/registry.db",
     )
 
@@ -3584,6 +3879,64 @@ def _build_codex_parser(sub: Subparsers) -> None:
     p.set_defaults(func=cmd_codex)
 
 
+def _build_gemini_parser(sub: Subparsers) -> None:
+    p = sub.add_parser(
+        "gemini",
+        allow_abbrev=False,
+        help="Launch Antigravity or Gemini CLI with companion active",
+        description=(
+            "Launch Google Antigravity CLI (`agy`) or Google Gemini CLI (`gemini`)\n"
+            "with the TokenPak companion active.\n\n"
+            "Auto-detects installed clients (preferring Antigravity `agy` over\n"
+            "Gemini CLI `gemini` when both are installed), registers the companion\n"
+            "MCP server, installs lifecycle hooks, updates GEMINI.md, installs\n"
+            "companion skills, routes Gemini CLI traffic through the local proxy\n"
+            "when healthy, and forwards all other arguments verbatim. Arguments\n"
+            "after `--` always go to the client, never to TokenPak.\n\n"
+            "Examples:\n"
+            "  tokenpak gemini                              # auto-detect (agy -> gemini)\n"
+            "  tokenpak gemini --client antigravity         # launch Antigravity CLI\n"
+            "  tokenpak gemini --client gemini              # launch Gemini CLI\n"
+            "  tokenpak gemini --install-only               # provision without launching\n"
+            "  tokenpak gemini doctor                       # verify installation\n"
+            "  tokenpak gemini uninstall                    # remove TokenPak config\n"
+            '  tokenpak gemini --budget 5.00 -p "Review PR"\n'
+            "  tokenpak gemini -- doctor                    # pass `doctor` to the client"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        "--client",
+        default=None,
+        metavar="CLIENT",
+        help=(
+            "Target client: auto (default: antigravity then gemini), "
+            "antigravity|agy, gemini|gemini-cli, or all (for --install-only/doctor/uninstall)"
+        ),
+    )
+    p.add_argument(
+        "--budget",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="Daily spend cap in USD; sets TOKENPAK_COMPANION_BUDGET env var",
+    )
+    p.add_argument(
+        "--install-only",
+        action="store_true",
+        help="Provision MCP, hooks, GEMINI.md, and skills without launching a client",
+    )
+    p.add_argument(
+        "args",
+        nargs=argparse.REMAINDER,
+        help=(
+            "Arguments forwarded verbatim to `agy` or `gemini` (or `doctor` / `uninstall` "
+            "as the first argument before `--`)"
+        ),
+    )
+    p.set_defaults(func=cmd_gemini)
+
+
 def cmd_creds(args: CommandArgs) -> None:
     """Discover and inspect credentials across platforms."""
     import sys
@@ -3786,7 +4139,7 @@ def _build_stub_parsers(sub: Subparsers) -> None:
         "client",
         nargs="?",
         default=None,
-        help="Client key: claude-code | cursor | cline | continue | aider | codex | openai-sdk | anthropic-sdk | litellm",
+        help="Client key: claude-code | cursor | cline | continue | aider | codex | antigravity | gemini | openai-sdk | anthropic-sdk | litellm",
     )
     p_integrate.add_argument(
         "--all",
@@ -4586,6 +4939,7 @@ def build_parser() -> argparse.ArgumentParser:
     _build_retrieval_parser(sub)
     _build_claude_parser(sub)
     _build_codex_parser(sub)
+    _build_gemini_parser(sub)
     _build_creds_parser(sub)
     _build_pak_parser(sub)
     _build_ica_parser(sub)
@@ -7184,10 +7538,12 @@ def _bare_help(
 
 def main() -> None:
     # Strip --no-tui from argv before any other parsing so per-subcommand
-    # parsers don't need to know about it.
-    if "--no-tui" in sys.argv:
+    # parsers don't need to know about it. Words after ``--`` are arguments,
+    # not options: they are left as they are.
+    _cut = sys.argv.index("--") if "--" in sys.argv else len(sys.argv)
+    if "--no-tui" in sys.argv[:_cut]:
         _interactive._set_no_tui()
-        sys.argv = [a for a in sys.argv if a != "--no-tui"]
+        sys.argv = [a for a in sys.argv[:_cut] if a != "--no-tui"] + sys.argv[_cut:]
 
     parser = build_parser()
 
@@ -7278,8 +7634,8 @@ def main() -> None:
     # parse_args()/parse_known_args() would mishandle flags like
     # permission-bypass flags or split --model <value> pairs.
     if raw_cmd == "claude":
-        claude_idx = sys.argv.index("claude")
-        claude_tail = sys.argv[claude_idx + 1 :]
+        # raw_cmd is sys.argv[1]; slice by position, not by searching for the word.
+        claude_tail = sys.argv[2:]
         # `tokenpak claude --help` asks about *this* wrapper. Verbatim
         # passthrough sent it to the client instead, so the user got the
         # client's help — or, when the client was absent, provisioning ran
@@ -7288,24 +7644,7 @@ def main() -> None:
         if _wants_wrapper_help(claude_tail):
             _print_companion_wrapper_help("claude")
             sys.exit(0)
-        # Extract --budget (the only tokenpak-owned flag) if present
-        budget = None
-        passthrough = []
-        i = 0
-        while i < len(claude_tail):
-            if claude_tail[i] == "--budget" and i + 1 < len(claude_tail):
-                budget = float(claude_tail[i + 1])
-                i += 2
-            else:
-                passthrough.append(claude_tail[i])
-                i += 1
-        args = argparse.Namespace(
-            command="claude",
-            func=cmd_claude,
-            budget=budget,
-            args=passthrough,
-            db=".tokenpak/registry.db",
-        )
+        args = _claude_namespace_from_tail(claude_tail)
     elif raw_cmd == "codex":
         codex_idx = sys.argv.index("codex")
         codex_tail = sys.argv[codex_idx + 1 :]
@@ -7313,8 +7652,43 @@ def main() -> None:
             _print_companion_wrapper_help("codex")
             sys.exit(0)
         args = _codex_namespace_from_tail(codex_tail)
+    elif raw_cmd == "gemini":
+        # raw_cmd is sys.argv[1]; slice by position, not by searching for the word.
+        gemini_tail = sys.argv[2:]
+        if _wants_wrapper_help(gemini_tail):
+            _print_companion_wrapper_help("gemini")
+            sys.exit(0)
+        args = _gemini_namespace_from_tail(gemini_tail)
+    elif (_routed := _wrapper_after_global_flags(sys.argv)) is not None:
+        # Only global options come before ``claude``, ``gemini`` or ``codex``.
+        # A help request among them asks about the wrapper and launches
+        # nothing. Otherwise read the rest exactly as the direct route does,
+        # so argparse never abbreviates TokenPak flags or refuses the
+        # client's own flags.
+        _wrapper, _wrapper_idx, _db, _help_first = _routed
+        _wrapper_tail = sys.argv[_wrapper_idx + 1 :]
+        if _help_first or _wants_wrapper_help(_wrapper_tail):
+            _print_companion_wrapper_help(_wrapper)
+            sys.exit(0)
+        if _wrapper == "claude":
+            args = _claude_namespace_from_tail(_wrapper_tail)
+        else:
+            args = _gemini_namespace_from_tail(_wrapper_tail)
+        args.db = _db
     else:
         args = parser.parse_args()
+        if getattr(args, "help", False):
+            # ``-h``/``--help`` before a command asks about that command; it
+            # never runs it.
+            if args.command in _COMPANION_CLIENTS:
+                _print_companion_wrapper_help(args.command)
+            elif args.command:
+                cmd_help(
+                    argparse.Namespace(more=False, all=False, minimal=False, cmd_name=args.command)
+                )
+            else:
+                _print_quick_help()
+            sys.exit(0)
 
     # No subcommand given → show smart default (savings summary)
     if not args.command:

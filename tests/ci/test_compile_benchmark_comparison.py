@@ -6,6 +6,7 @@ import copy
 import io
 import json
 import os
+import shlex
 import struct
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import pytest
 import yaml
 
 from scripts import compare_compile_benchmarks as gate
+from tests.ci._bash import workflow_bash
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE_COLLECTOR = gate.profile_for
@@ -509,6 +511,16 @@ def cpu_run(simulated_run, monkeypatch):
     }.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(gate, "profile_for", PROFILE_COLLECTOR)
+    # The simulated Linux runner must not depend on the host's scheduler or
+    # procfs. Still collect the profile and validate each lscpu response.
+    monkeypatch.setattr(gate.os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3}, raising=False)
+    meminfo = repo / "meminfo"
+    meminfo.write_text("MemTotal:       16777216 kB\n", encoding="ascii")
+
+    def fixture_path(path):
+        return meminfo if path == "/proc/meminfo" else Path(path)
+
+    monkeypatch.setattr(gate, "Path", fixture_path)
 
     def set_cpu(cpu, *, raw=None):
         data = (
@@ -1240,14 +1252,19 @@ def test_workflow_propagates_real_helper_exit(tmp_path, status):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     (scripts / "compare_compile_benchmarks.py").write_text(f"raise SystemExit({status})\n")
-    env = dict(os.environ, BASE_SHA=BASE, HEAD_SHA=HEAD, GITHUB_OUTPUT=str(tmp_path / "outputs"))
-    shell = comparison["run"].replace("python scripts/", f"{sys.executable} scripts/")
-    result = subprocess.run(["bash", "-e", "-c", shell], cwd=tmp_path, env=env, capture_output=True)
+    bash = workflow_bash()
+    assert bash, "bash is required to run workflow steps"
+    env = dict(
+        os.environ, BASE_SHA=BASE, HEAD_SHA=HEAD, GITHUB_OUTPUT=(tmp_path / "outputs").as_posix()
+    )
+    python = shlex.quote(Path(sys.executable).as_posix())
+    shell = comparison["run"].replace("python scripts/", f"{python} scripts/")
+    result = subprocess.run([bash, "-e", "-c", shell], cwd=tmp_path, env=env, capture_output=True)
     assert result.returncode == 0
     assert (tmp_path / "outputs").read_text() == f"status={status}\n"
     env.update(COMPILE_STATUS="0", COMPARISON_STATUS=str(status))
     result = subprocess.run(
-        ["bash", "-e", "-c", final["run"]], cwd=tmp_path, env=env, capture_output=True
+        [bash, "-e", "-c", final["run"]], cwd=tmp_path, env=env, capture_output=True
     )
     assert result.returncode == (0 if status == 0 else 1)
 

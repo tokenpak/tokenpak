@@ -98,6 +98,151 @@ def _detect_aider() -> Optional[str]:
     return _detect_binary("aider")
 
 
+# The lookups of the ``tokenpak gemini`` companion
+# (``tokenpak/companion/gemini/clients.py``), repeated here because
+# ``tokenpak.cli`` may not import ``tokenpak.companion``. Both copies are run
+# with the same inputs in
+# ``tests/companion/test_gemini_companion_ownership.py::TestIntegrateFindsWhatTheCompanionFinds``.
+
+#: What TokenPak's own setup leaves in a client config folder after uninstall:
+#: the companion's state folder and the skills installer's lock, named
+#: ``.skills`` + ``codex.skills_installer._LOCK_SUFFIX``. The lock name is put
+#: together here because this module may not import the installer;
+#: ``test_leftover_names_match_what_tokenpak_writes`` pins it to the
+#: installer's own value.
+_SKILLS_INSTALL_LOCK = ".skills." + "tokenpak-install.lock"
+_TOKENPAK_LEFTOVERS = frozenset({".tpk-companion", _SKILLS_INSTALL_LOCK})
+
+
+def _client_home() -> Path:
+    names = ("USERPROFILE", "HOME") if os.name == "nt" else ("HOME", "USERPROFILE")
+    for name in names:
+        override = (os.environ.get(name) or "").strip()
+        if override:
+            return Path(override).expanduser()
+    return Path.home()
+
+
+def _gemini_dirs() -> tuple[Path, Path]:
+    """``(Gemini CLI folder, Antigravity config folder)``, as the companion reads them."""
+    explicit = (os.environ.get("TOKENPAK_GEMINI_CONFIG_DIR") or "").strip()
+    if explicit:
+        gemini_dir = Path(explicit).expanduser()
+    else:
+        cli_home = (os.environ.get("GEMINI_CLI_HOME") or "").strip()
+        if cli_home:
+            base = Path(cli_home).expanduser()
+            gemini_dir = base if base.name == ".gemini" else base / ".gemini"
+        else:
+            gemini_dir = _client_home() / ".gemini"
+    explicit_agy = (os.environ.get("TOKENPAK_ANTIGRAVITY_CONFIG_DIR") or "").strip()
+    agy_dir = Path(explicit_agy).expanduser() if explicit_agy else gemini_dir / "config"
+    return gemini_dir, agy_dir
+
+
+def _config_dir_in_use(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    try:
+        saw_leftover = False
+        for entry in directory.iterdir():
+            if entry.name in _TOKENPAK_LEFTOVERS:
+                saw_leftover = True
+                continue
+            if entry.name == "skills" and entry.is_dir() and not any(entry.iterdir()):
+                continue
+            return True
+    except OSError:
+        return True
+    return not saw_leftover
+
+
+def _which_on_path(name: str) -> Optional[str]:
+    found = shutil.which(name, path=os.environ.get("PATH"))
+    return found if found else None
+
+
+def _antigravity_binary() -> Optional[str]:
+    explicit = (os.environ.get("TOKENPAK_ANTIGRAVITY_BINARY") or "").strip()
+    if explicit:
+        candidate = Path(explicit).expanduser()
+        return str(candidate) if candidate.is_file() else None
+    exe_names = ("agy.exe", "agy") if os.name == "nt" else ("agy",)
+    for exe_name in exe_names:
+        found = _which_on_path(exe_name)
+        if found:
+            return found
+    home = _client_home()
+    for directory in (
+        home / ".gemini" / "bin",
+        home / ".antigravity" / "bin",
+        home / ".local" / "bin",
+    ):
+        for exe_name in exe_names:
+            candidate = directory / exe_name
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def _antigravity_app() -> Optional[str]:
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local_appdata = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_appdata:
+            candidates.append(Path(local_appdata) / "Programs" / "antigravity" / "Antigravity.exe")
+            candidates.append(
+                Path(local_appdata) / "Programs" / "Antigravity IDE" / "Antigravity IDE.exe"
+            )
+    else:
+        candidates.append(Path("/Applications/Antigravity.app"))
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    agy_dir = _gemini_dirs()[1]
+    return str(agy_dir) if _config_dir_in_use(agy_dir) else None
+
+
+def _gemini_cli_binary() -> Optional[str]:
+    explicit = (os.environ.get("TOKENPAK_GEMINI_BINARY") or "").strip()
+    if explicit:
+        candidate = Path(explicit).expanduser()
+        return str(candidate) if candidate.is_file() else None
+    names = ("gemini.cmd", "gemini.exe", "gemini") if os.name == "nt" else ("gemini",)
+    for name in names:
+        found = _which_on_path(name)
+        if found:
+            return found
+    if os.name == "nt":
+        appdata = (os.environ.get("APPDATA") or "").strip()
+        if appdata:
+            for name in ("gemini.cmd", "gemini.exe"):
+                candidate = Path(appdata) / "npm" / name
+                if candidate.is_file():
+                    return str(candidate)
+    else:
+        home = _client_home()
+        for candidate in (
+            home / ".local" / "bin" / "gemini",
+            home / ".npm-global" / "bin" / "gemini",
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def _detect_antigravity_cli() -> Optional[str]:
+    return _antigravity_binary() or _antigravity_app()
+
+
+def _detect_gemini_cli() -> Optional[str]:
+    found = _gemini_cli_binary()
+    if found:
+        return found
+    settings = _gemini_dirs()[0] / "settings.json"
+    return str(settings) if settings.is_file() else None
+
+
 # ---------------------------------------------------------------------------
 # Integration record
 # ---------------------------------------------------------------------------
@@ -233,6 +378,76 @@ def _instr_codex(proxy_url: str) -> str:
         f"    {_env('OPENAI_BASE_URL', proxy_url + '/v1')}\n"
         f'    codex exec "your prompt"\n\n'
         f"TokenPak does not edit your Codex config or print credentials for this target."
+    )
+
+
+# The CLI may not import ``tokenpak.companion`` (see ``.importlinter``), so
+# these two helpers repeat ``tokenpak.companion.gemini._redact``;
+# ``tests/companion/test_gemini_companion_ownership.py`` runs every redaction
+# case through both copies.
+_REDACTED = "<redacted>"
+_UNPARSEABLE_URL = "<redacted URL>"
+_PROXY_URL_PLACEHOLDER = "<your TokenPak proxy URL>"
+
+
+def _redact_url(url: object) -> str:
+    """Return *url* with user info, path, query and fragment redacted."""
+    from urllib.parse import urlsplit
+
+    if not isinstance(url, str):
+        return _UNPARSEABLE_URL
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return _UNPARSEABLE_URL
+    host = parts.hostname
+    if not parts.scheme or not host:
+        return _UNPARSEABLE_URL
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    if parts.username is not None or parts.password is not None:
+        netloc = f"{_REDACTED}@{netloc}"
+    path = parts.path if parts.path in ("", "/") else f"/{_REDACTED}"
+    query = f"?{_REDACTED}" if parts.query else ""
+    fragment = f"#{_REDACTED}" if parts.fragment else ""
+    shown = f"{parts.scheme}://{netloc}{path}{query}{fragment}"
+    return "".join(
+        ch if " " < ch < "\x7f" else ch.encode("unicode_escape").decode() for ch in shown
+    )
+
+
+def _url_or_placeholder(url: object) -> str:
+    """Return *url* when it has nothing to redact, else a placeholder."""
+    if isinstance(url, str) and _redact_url(url) == url.strip():
+        return url.strip()
+    return _PROXY_URL_PLACEHOLDER
+
+
+def _instr_antigravity(proxy_url: str) -> str:
+    return (
+        f"Launch Antigravity CLI (`agy`) with the TokenPak companion:\n\n"
+        f"    tokenpak gemini --client antigravity\n\n"
+        f"Or provision MCP, lifecycle hooks, GEMINI.md, and skills for Antigravity\n"
+        f"(CLI, Desktop, and IDE) without launching:\n\n"
+        f"    tokenpak gemini --client antigravity --install-only\n"
+        f"    tokenpak gemini doctor --client antigravity\n\n"
+        f"Companion MCP tools connect to the local TokenPak proxy at {_redact_url(proxy_url)}."
+    )
+
+
+def _instr_gemini_cli(proxy_url: str) -> str:
+    # A configured URL can carry a gateway credential; never print it in a
+    # copyable setup line (the launcher still passes the real value).
+    return (
+        f"Launch Gemini CLI (`gemini`) with TokenPak companion + proxy routing:\n\n"
+        f"    tokenpak gemini --client gemini\n\n"
+        f"Or point Gemini CLI directly at the TokenPak proxy with:\n\n"
+        f"    {_env('GOOGLE_GEMINI_BASE_URL', _url_or_placeholder(proxy_url))}\n"
+        f'    gemini -p "your prompt"\n\n'
+        f"Provision MCP, lifecycle hooks, GEMINI.md, and skills without launching:\n"
+        f"    tokenpak gemini --client gemini --install-only"
     )
 
 
@@ -908,7 +1123,7 @@ def _revert_integration(integration: Integration) -> ApplyResult:
 
 # Keys whose applier is None or whose config is not directly writable.
 _PRINT_ONLY_KEYS: frozenset[str] = frozenset(
-    {"cline", "codex", "openai-sdk", "anthropic-sdk", "litellm"}
+    {"cline", "codex", "antigravity", "gemini", "openai-sdk", "anthropic-sdk", "litellm"}
 )
 
 
@@ -1199,6 +1414,20 @@ INTEGRATIONS: list[Integration] = [
         kind="client",
         detector=_detect_codex_cli,
         instructions=_instr_codex,
+    ),
+    Integration(
+        key="antigravity",
+        label="Antigravity (agy / Desktop / IDE)",
+        kind="client",
+        detector=_detect_antigravity_cli,
+        instructions=_instr_antigravity,
+    ),
+    Integration(
+        key="gemini",
+        label="Gemini CLI",
+        kind="client",
+        detector=_detect_gemini_cli,
+        instructions=_instr_gemini_cli,
     ),
     Integration(
         key="openai-sdk",
