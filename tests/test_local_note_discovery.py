@@ -4,6 +4,7 @@
 import ntpath
 import os
 import posixpath
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -325,3 +326,87 @@ def test_obsidian_note_types_and_embeds(tmp_path):
     ]
     text = "See [[First|link]] ![[map.png|200]] [[First]] ![[end]]"
     assert source.extract_links(text) == ["First", "map.png", "First", "end"]
+
+
+def obsidian():
+    return ObsidianConnector(ConnectorConfig("obsidian", "."))
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A literal [[ (here in inline code) does not swallow a later link or embed.
+        ("Type `[[` to open the picker. ![[picker.png|300]]", ["picker.png"]),
+        ("Type `[[` then pick [[Target]].", ["Target"]),
+        ("`[[` [[A]] ![[b.png|9]] `[[`", ["A", "b.png"]),
+        ("[[a|b [[c]]", ["c"]),
+        ("[[Draft [[Final|v2]] ![[x.png]]", ["Final", "x.png"]),
+        # Two links on one line and an embed after a plain link.
+        ("[[A]] and [[B|b]]", ["A", "B"]),
+        ("See [[A]] then ![[b.png|9]]", ["A", "b.png"]),
+        ("[[A|x]][[B]]![[c.pdf#page=2]]", ["A", "B", "c.pdf#page=2"]),
+        # A target or alias does not continue on the next line, as in Obsidian.
+        ("[[Plan|our quarterly\nplan]]", []),
+        ("[[Plan|our quarterly\r\nplan]]", []),
+        ("[[Two\nlines]] [[Next]]", ["Next"]),
+    ],
+)
+def test_obsidian_links_stop_at_a_new_link_opener(text, expected):
+    assert obsidian().extract_links(text) == expected
+
+
+def main_extract_links(content):
+    """origin/main's extractor: the reference for links in ordinary notes."""
+    wiki_links = re.findall(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]", content)
+    embeds = re.findall(r"!\[\[([^\]|]+)(?:\|[^\]]+)?\]\]", content)
+    return wiki_links + embeds
+
+
+LINKS = [
+    "[[Project Plan]]",
+    "[[Project Plan|the plan]]",
+    "[[Project Plan#Goals]]",
+    "[[Project Plan#^block-1|that block]]",
+    "[[folder/Sub Note]]",
+    "[[東京 メモ|Tokyo]]",
+    "[[2026-10-02]]",
+    "[[Note\\|in a table]]",
+    "![[diagram.png]]",
+    "![[diagram.png|300]]",
+    "![[report.pdf#page=3]]",
+    "![[Meeting Notes#Actions]]",
+]
+PROSE = [
+    "Plain text with [brackets] and (parens).",
+    "A [markdown link](https://example.com/a?b=1).",
+    "- [ ] open task",
+    "`inline code` and **bold**",
+    "> quoted line",
+    "",
+]
+
+
+def ordinary_notes():
+    for i, first in enumerate(LINKS):
+        for j, second in enumerate(LINKS):
+            lines = [
+                "---",
+                "tags: [notes]",
+                "---",
+                f"# Heading {i}",
+                f"{PROSE[i % len(PROSE)]} {first} and {second}.",
+                f"- item {second} {PROSE[j % len(PROSE)]}",
+                f"| {first} | {second} |",
+            ]
+            yield ("\r\n" if (i + j) % 2 else "\n").join(lines)
+
+
+def test_obsidian_keeps_every_link_main_found_in_ordinary_notes():
+    source = obsidian()
+    notes = list(ordinary_notes())
+    assert len(notes) == len(LINKS) ** 2
+    for note in notes:
+        found = source.extract_links(note)
+        assert set(main_extract_links(note)) <= set(found), note
+        # main listed embeds a second time; each occurrence now appears once, in order.
+        assert found == re.findall(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]", note), note
