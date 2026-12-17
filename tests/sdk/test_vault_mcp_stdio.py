@@ -194,6 +194,21 @@ def test_real_self_test_keeps_stdio_clean(tmp_path, configured):
     assert _run(vault, [MODULE, "--self-test"], legacy=True) == b""
 
 
+def test_short_only_hit_after_eight_absent_terms_is_in_all_excerpts(tmp_path, monkeypatch):
+    from tokenpak.compression.core import index_directory
+    from tokenpak.sdk.integrations.claude_code import mcp_server as server
+
+    monkeypatch.setenv("TOKENPAK_VAULT_ROOT", str(tmp_path))
+    (tmp_path / "choice.md").write_text("intro\n" * 100 + "Decision: use API.", encoding="utf-8")
+    index_directory(tmp_path, for_mcp=True)
+    query = "architecture planning retention customer tracking incident workflow deployment API"
+    search = server._handle_search_corpus({"query": query})
+    pack = server._handle_build_context_pack({"query": query})
+    for hit in (search["results"][0], pack["corpus_hits"][0]):
+        assert "Decision: use API." in hit["snippet"]
+        assert hit["start_line"] + hit["snippet"].count("\n") == 101
+
+
 def test_context_reader_refreshes_and_shows_matching_source_lines(tmp_path, monkeypatch):
     from tokenpak.compression.core import index_directory
     from tokenpak.sdk.integrations.claude_code import mcp_server as server
