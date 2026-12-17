@@ -9,6 +9,16 @@ from tokenpak.core.validation.frontmatter import FrontmatterDiagnostics, parse_f
 from .base import ConnectorConfig, RemoteFile
 from .local import LocalConnector
 
+# A target or alias stays on one line and stops at "]" or at a new "[[", so a
+# literal "[[" earlier on the line, such as one in inline code, does not
+# swallow a later link or embed.
+_WIKI_LINK = re.compile(
+    r"\[\["
+    r"((?:(?!\[\[)[^\]|\r\n])+)"  # target
+    r"(?:\|(?:(?!\[\[)[^\]\r\n])*)?"  # optional alias
+    r"\]\]"
+)
+
 
 class ObsidianConnector(LocalConnector):
     """
@@ -33,9 +43,9 @@ class ObsidianConnector(LocalConnector):
 
     def __init__(self, config: ConnectorConfig):
         # Add Obsidian-specific excludes
-        if not config.exclude_patterns:
-            config.exclude_patterns = []
-        config.exclude_patterns.extend(self.DEFAULT_EXCLUDES)
+        config.exclude_patterns = list(
+            dict.fromkeys([*(config.exclude_patterns or []), *self.DEFAULT_EXCLUDES])
+        )
 
         # Focus on markdown by default
         if config.include_patterns == ["**/*"]:
@@ -79,13 +89,9 @@ class ObsidianConnector(LocalConnector):
 
     def extract_links(self, content: str) -> list[str]:
         """Extract wiki-links from content."""
-        # [[link]] and [[link|alias]] patterns
-        wiki_links = re.findall(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]", content)
-
-        # ![[embed]] patterns
-        embeds = re.findall(r"!\[\[([^\]|]+)(?:\|[^\]]+)?\]\]", content)
-
-        return wiki_links + embeds
+        # Embeds use the same brackets as notes. A single pass keeps each
+        # occurrence exactly once, including intentional repeated references.
+        return _WIKI_LINK.findall(content)
 
     def extract_frontmatter(self, content: str, strict: bool = False) -> dict[str, Any]:
         """Extract YAML frontmatter from content.
