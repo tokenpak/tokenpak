@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the local and Obsidian connectors on an actual directory tree."""
 
+import ntpath
 import os
+import posixpath
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
+from tokenpak.sources import local
 from tokenpak.sources.base import ConnectorConfig
 from tokenpak.sources.local import LocalConnector
 from tokenpak.sources.obsidian import ObsidianConnector
@@ -54,10 +57,21 @@ def test_default_glob_visits_root_and_descendants_in_repeatable_order(tmp_path):
         assert source.get_content(file) == "Résumé 💡".encode()
 
 
+NOTES = (
+    "root.md",
+    "notes/today.md",
+    "notes/year/july.md",
+    "other.txt",
+    "private.md",
+    "notes/year/private.md",
+    "notes/skip/july.md",
+)
+
+
 @pytest.mark.parametrize(
     ("include", "expected"),
     [
-        (r"notes\**\*.md", {"notes/today.md", "notes/year/july.md"}),
+        ("notes/**/*.md", {"notes/today.md", "notes/year/july.md"}),
         ("**/*.md", {"root.md", "notes/today.md", "notes/year/july.md"}),
         ("*.md", {"root.md", "notes/today.md", "notes/year/july.md"}),
         ("**/year/**/*.md", {"notes/year/july.md"}),
@@ -65,20 +79,109 @@ def test_default_glob_visits_root_and_descendants_in_repeatable_order(tmp_path):
     ],
 )
 def test_patterns_handle_zero_directory_segments_and_exclusions(tmp_path, include, expected):
-    write(
-        tmp_path,
-        "root.md",
-        "notes/today.md",
-        "notes/year/july.md",
-        "other.txt",
-        "private.md",
-        "notes/year/private.md",
-        "notes/skip/july.md",
-    )
+    write(tmp_path, *NOTES)
     source = connector(
-        tmp_path, include_patterns=[include], exclude_patterns=["**/private.md", r"notes\skip\*"]
+        tmp_path, include_patterns=[include], exclude_patterns=["**/private.md", "notes/skip/*"]
     )
     assert {file.path for file in source.list_files()} == expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows paths use a backslash as a separator")
+def test_windows_filters_accept_either_separator(tmp_path):
+    write(tmp_path, *NOTES)
+    source = connector(
+        tmp_path,
+        include_patterns=[r"notes\**\*.md"],
+        exclude_patterns=[r"**\private.md", r"notes\skip\*"],
+    )
+    assert {file.path for file in source.list_files()} == {"notes/today.md", "notes/year/july.md"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not allow a backslash in a file name")
+def test_posix_filters_keep_a_backslash_literal(tmp_path):
+    write(tmp_path, "notes/Budget\\private.md", "notes/Budget/private.md", "notes/keep.md")
+    pattern = r"notes/Budget\private.md"
+    excluded = connector(tmp_path, exclude_patterns=[pattern])
+    assert {file.path for file in excluded.list_files()} == {
+        "notes/Budget/private.md",
+        "notes/keep.md",
+    }
+    included = connector(tmp_path, include_patterns=[pattern])
+    assert [file.path for file in included.list_files()] == ["notes/Budget\\private.md"]
+
+
+@pytest.mark.parametrize(
+    ("windows", "path", "pattern", "expected"),
+    [
+        # POSIX: a backslash is part of the file name, as on main.
+        (False, "notes/Budget\\private.md", r"notes/Budget\private.md", True),
+        (False, "notes/Budget/private.md", r"notes/Budget\private.md", False),
+        (False, "notes/Budget\\private.md", r"**/Budget\private.md", True),
+        (False, "notes/Budget/private.md", r"**/Budget\private.md", False),
+        (False, "notes/today.md", r"notes\**\*.md", False),
+        (False, "notes/today.md", r"notes\*", False),
+        (False, "Notes/Today.md", "notes/*.md", False),
+        # Windows: either separator and any case, as fnmatch's normcase gave main.
+        (True, "notes/today.md", r"notes\**\*.md", True),
+        (True, "notes/year/july.md", r"notes\**\*.md", True),
+        (True, "notes/skip/july.md", r"notes\skip\*", True),
+        (True, "root.md", r"**\*.md", True),
+        (True, "Notes/Today.md", "notes/*.md", True),
+    ],
+)
+def test_backslash_separates_only_where_the_platform_does(
+    monkeypatch, windows, path, pattern, expected
+):
+    monkeypatch.setattr(local, "_BACKSLASH_SEPARATES", windows)
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase if windows else posixpath.normcase)
+    assert local._matches(path, pattern) is expected
+
+
+@pytest.mark.parametrize(
+    ("path", "pattern", "expected"),
+    [
+        # A final ** needs at least one component below what precedes it.
+        ("build", "**/build/**", False),
+        ("scripts/build", "**/build/**", False),
+        ("build/out.md", "**/build/**", True),
+        ("scripts/build/out.md", "**/build/**", True),
+        ("scripts/build/a/b.md", "**/build/**", True),
+        (".trash", "**/.trash/**", False),
+        ("notes/.trash", "**/.trash/**", False),
+        (".trash/old.md", "**/.trash/**", True),
+        ("a", "**/**", True),
+        # A leading or inner ** may match no directory.
+        ("root.md", "**/*.md", True),
+        ("notes/b.md", "notes/**/b.md", True),
+        ("notes/x/y/b.md", "notes/**/b.md", True),
+        ("build/out.md", "**/build/*", True),
+        # Patterns without **/ keep main's fnmatch result.
+        ("notes", "notes/**", False),
+        ("notes/a/b.md", "notes/**", True),
+        ("notes/a/b.md", "notes/*", True),
+    ],
+)
+def test_double_star_segments(path, pattern, expected):
+    assert local._matches(path, pattern) is expected
+
+
+@pytest.mark.parametrize("name", ["build", ".trash"])
+def test_final_double_star_matches_inside_a_directory_not_a_file_of_that_name(tmp_path, name):
+    pattern = f"**/{name}/**"
+    files, dirs = tmp_path / "files", tmp_path / "dirs"
+    write(files, name, f"scripts/{name}", "keep.md")
+    write(dirs, f"{name}/out.md", f"scripts/{name}/out.md", "keep.md")
+
+    def paths(root, **settings):
+        return {file.path for file in connector(root, **settings).list_files()}
+
+    # Regular files named like the directory stay out of the pattern, at the root
+    # and nested, as on main.
+    assert paths(files, exclude_patterns=[pattern]) == {name, f"scripts/{name}", "keep.md"}
+    assert paths(files, include_patterns=[pattern]) == set()
+    # Files inside a directory of that name match, at the root and nested.
+    assert paths(dirs, exclude_patterns=[pattern]) == {"keep.md"}
+    assert paths(dirs, include_patterns=[pattern]) == {f"{name}/out.md", f"scripts/{name}/out.md"}
 
 
 def test_delta_sync_handles_utc_and_explicit_offsets(tmp_path):

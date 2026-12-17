@@ -9,10 +9,16 @@ from typing import Iterator, Optional
 
 from .base import Connector, RemoteFile
 
+# fnmatch compares names through os.path.normcase, which on Windows treats "\"
+# and "/" alike. Elsewhere a backslash is an ordinary file name character, so a
+# filter keeps it literal there.
+_BACKSLASH_SEPARATES = os.sep == "\\"
+
 
 def _matches(path: str, pattern: str) -> bool:
-    """Keep shell-style filters and let ** match zero or more directories."""
-    pattern = pattern.replace("\\", "/")
+    """Keep shell-style filters and let a leading or inner **/ match no directory."""
+    if _BACKSLASH_SEPARATES:
+        pattern = pattern.replace("\\", "/")
     if fnmatch.fnmatch(path, pattern):
         return True
     if "**/" not in pattern:
@@ -20,10 +26,14 @@ def _matches(path: str, pattern: str) -> bool:
     # fnmatch("file.md", "**/*.md") misses files in the root. Walk pattern
     # segments without enumerating every combination of optional directories.
     parts = path.split("/")
+    segments = pattern.split("/")
     offsets = {0}
-    for segment in pattern.split("/"):
+    for index, segment in enumerate(segments):
         if segment == "**":
-            offsets = set(range(min(offsets), len(parts) + 1))
+            # A final ** needs at least one more component, as with fnmatch:
+            # "**/build/**" matches files inside build/, not a file named build.
+            final = index == len(segments) - 1
+            offsets = set(range(min(offsets) + int(final), len(parts) + 1))
         else:
             offsets = {
                 i + 1 for i in offsets if i < len(parts) and fnmatch.fnmatch(parts[i], segment)
