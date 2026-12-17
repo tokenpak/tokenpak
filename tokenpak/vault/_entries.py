@@ -124,7 +124,8 @@ def _day_file(path: Path) -> Iterator[BinaryIO]:
             with path.open("rb") as prior:
                 prior.seek(-1, os.SEEK_END)
                 if prior.read(1) != b"\n":
-                    stream.write(b"\n")
+                    if stream.write(b"\n") != 1:
+                        raise OSError("short usage entry separator write")
         _last_synced = None
         yield stream
         stream.flush()
@@ -161,6 +162,7 @@ def save(
     write: Callable[[dict[str, Any], BinaryIO], str] = write_line,
 ) -> tuple[int, dict[str, Any]]:
     """Serialize one request. Sync consecutive entries for the same day together."""
+    global _last_synced
     ids: list[str] = []
     attempted = 0
     try:
@@ -177,6 +179,9 @@ def save(
                             break
                 ids.extend(pending)
                 if attempted != len(ids):
+                    # A failed write can leave a partial line after the confirmed
+                    # prefix. Recheck the tail before the next writer appends.
+                    _last_synced = None
                     break
             else:
                 return 200, {"status": "ok", "ids": ids}
