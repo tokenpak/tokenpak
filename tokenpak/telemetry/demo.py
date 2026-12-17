@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import random
-from datetime import datetime, timedelta
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Optional
+
+from tokenpak.telemetry._event_log import decode_event, event_writer
 
 from .proxy_collector import TelemetryCollector as ProxyCollector
 
@@ -43,191 +48,141 @@ def print_demo(request_id: Optional[str] = None) -> None:
     print(run_demo(request_id=request_id))
 
 
-def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
-    """Generate realistic demo telemetry events for dashboard population.
-
-    Writes `count` compression events spread across `hours` time window to
-    ~/.tokenpak/compression_events.jsonl with:
-    - Time distribution favoring business hours (9-17)
-    - Multiple models (haiku, sonnet, gpt-4, gpt-3.5, opus)
-    - ~70% cache hit rate
-    - Realistic token counts and latencies
-    - Demo marker in payload
-
-    Uses the real telemetry storage backend (CompressionStats JSONL format).
-
-    Args:
-        count: Number of demo events to generate (default 500)
-        hours: Time window in hours (default 24)
-
-    Returns:
-        Dict with:
-        - events: number of events written
-        - cache_hit_rate: calculated hit rate (float 0-1)
-        - total_events: total now in the file (including demo)
-        - cache_read_total: total cache-read tokens across demo set
-    """
-    from datetime import timezone
-
-    from tokenpak.telemetry._proxy_stats import get_compression_stats
-
-    models = ["claude-haiku-3-5", "claude-sonnet-4", "gpt-4", "gpt-3.5-turbo", "claude-opus-4"]
-
-    stats = get_compression_stats()
-    cache_hits = 0
-    total_cache_read = 0
-
-    now = datetime.now(tz=timezone.utc)
-    start_time = now - timedelta(hours=hours)
-
-    for i in range(count):
-        # Spread requests across the time window, favoring business hours (9-17)
-        # Total seconds in the window
-        total_seconds = hours * 3600
-
-        # Pick a random timestamp within the window
-        random_seconds = random.randint(0, int(total_seconds))
-        base_ts_dt = start_time + timedelta(seconds=random_seconds)
-
-        # If this hour is off-hours and we're in the 70% business hour bucket,
-        # or it's business hours and we're in the 30% off-hours bucket,
-        # adjust the hour
-        current_hour = base_ts_dt.hour
-        is_business_hour = 9 <= current_hour <= 17
-        prefer_business = random.random() < 0.7
-
-        if prefer_business and not is_business_hour:
-            # Move to a business hour while preserving the day
-            target_hour = random.randint(9, 17)
-            ts_dt = base_ts_dt.replace(hour=target_hour)
-        elif not prefer_business and is_business_hour:
-            # Move to an off-hour while preserving the day
-            target_hour = random.choice(list(range(0, 9)) + list(range(18, 24)))
-            ts_dt = base_ts_dt.replace(hour=target_hour)
-        else:
-            ts_dt = base_ts_dt
-
-        # Select model
-        model = random.choice(models)
-
-        # Token counts with realistic ranges
-        input_tokens_raw = random.randint(500, 4000)
-        is_cache_hit = random.random() < 0.70
-
-        if is_cache_hit:
-            cache_hits += 1
-            cache_read = random.randint(100, input_tokens_raw // 2)
-            total_cache_read += cache_read
-            compression_ratio = random.uniform(0.65, 0.85)
-        else:
-            cache_read = 0
-            compression_ratio = random.uniform(0.80, 0.95)
-
-        input_tokens_sent = int(input_tokens_raw * compression_ratio)
-        output_tokens = random.randint(100, 2000)
-        latency_ms = random.randint(500, 5000)
-
-        # Write using the real stats backend
-        # This appends to ~/.tokenpak/compression_events.jsonl
-        event_dict = {
-            "ts": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model": model,
-            "input_tokens": input_tokens_raw,
-            "output_tokens": output_tokens,
-            "ratio": round(compression_ratio, 4),
-            "latency_ms": int(latency_ms),
-            "status": "ok",
-            "is_demo": True,  # Mark as demo data
-            "cache_read": cache_read,
-            "input_tokens_sent": input_tokens_sent,
-        }
-
-        # Write directly to JSONL file
-
-        from tokenpak.telemetry._proxy_stats import default_log_path
-
-        # The same sink the proxy writes and the dashboard reads. Hardcoding
-        # the legacy home here meant demo data landed where nothing looked.
-        log_path = default_log_path()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event_dict) + "\n")
-
-    cache_hit_rate = cache_hits / count if count > 0 else 0
-
-    # Count total events in file
-    total_events = 0
-    from tokenpak.telemetry._proxy_stats import default_log_path
-
-    log_path = default_log_path()
-    if log_path.exists():
-        with log_path.open("r", encoding="utf-8") as fh:
-            total_events = sum(1 for _ in fh if _.strip())
-
+def _sample(now: datetime, hours: int) -> dict[str, Any]:
+    """Choose a timestamp in the requested UTC window, favoring business hours."""
+    ts = now - timedelta(seconds=random.randrange(hours * 3600))
+    if not 9 <= ts.hour <= 17 and random.random() < 0.7:
+        candidate = ts.replace(hour=random.randint(9, 17))
+        if now - timedelta(hours=hours) < candidate <= now:
+            ts = candidate
+    tokens = random.randint(500, 4000)
+    cached = random.randint(100, tokens // 2) if random.random() < 0.70 else 0
+    ratio = random.uniform(0.65, 0.85) if cached else random.uniform(0.80, 0.95)
     return {
-        "events": count,
-        "cache_hit_rate": cache_hit_rate,
-        "total_events": total_events,
-        "cache_read_total": total_cache_read,
+        "ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "model": random.choice(
+            ("claude-haiku-4-5", "claude-sonnet-4-5", "gpt-4o", "gpt-4o-mini", "claude-opus-4-5")
+        ),
+        "input_tokens": tokens,
+        "output_tokens": random.randint(100, 2000),
+        "ratio": round(ratio, 4),
+        "latency_ms": random.randint(500, 5000),
+        "status": "ok",
+        "is_demo": True,
+        "cache_read": cached,
+        "cache_read_tokens": cached,
+        "cache_hits": int(cached > 0),
+        "input_tokens_sent": int(tokens * ratio),
     }
 
 
-def clear_demo_data() -> dict[str, Any]:
-    """Remove all demo data from telemetry storage.
-
-    Reads ~/.tokenpak/compression_events.jsonl, filters out records with
-    is_demo=true, and rewrites the file with only non-demo records.
-
-    Returns:
-        Dict with deletion counts:
-        - deleted_events: number of demo events deleted
-        - remaining_events: number of non-demo events kept
-    """
-    from tokenpak.telemetry._proxy_stats import default_log_path
-
-    log_path = default_log_path()
-
-    if not log_path.exists():
-        return {
-            "deleted_events": 0,
-            "remaining_events": 0,
-        }
-
-    # Read all events
-    all_events = []
-    deleted_count = 0
-
+def _revision(path: Path) -> tuple[int, int, int, int] | None:
     try:
-        with log_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                    if event.get("is_demo"):
-                        deleted_count += 1
-                    else:
-                        all_events.append(event)
-                except json.JSONDecodeError:
-                    # Keep malformed lines as-is
-                    all_events.append(line)
-    except Exception:
-        pass  # File may not exist or be readable yet
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
-    # Write back only non-demo events
-    try:
-        with log_path.open("w", encoding="utf-8") as fh:
-            for event in all_events:
-                if isinstance(event, dict):
-                    fh.write(json.dumps(event) + "\n")
-                else:
-                    fh.write(event + "\n")
-    except Exception:
-        pass
 
+def _update_events(count: int, hours: int, *, clear: bool) -> dict[str, Any]:
+    from tokenpak.telemetry._proxy_stats import MAX_LOG_BYTES, default_log_path
+
+    path = default_log_path()
+    if path.is_symlink():
+        raise ValueError("Cannot replace a linked compression event log.")
+    if clear and _revision(path) is None:
+        return {"deleted_events": 0, "remaining_events": 0}
+
+    with event_writer(path):
+        original = _revision(path)
+        kept = deleted = hits = reads = 0
+        needs_separator = False
+        now = datetime.now(timezone.utc)
+        # Stage bytes beside the live log. An unreadable record or a failed
+        # publish must never truncate the user's telemetry.
+        temporary = tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        )
+        staged = Path(temporary.name)
+        try:
+            with temporary as output:
+                if original is not None:
+                    with path.open("rb") as source:
+                        for line in source:
+                            if clear:
+                                record = decode_event(line)
+                                if record is not None and record.get("is_demo") is True:
+                                    deleted += 1
+                                    continue
+                            output.write(line)
+                            kept += int(bool(line.strip()))
+                            needs_separator = not line.endswith(b"\n")
+                if clear and not deleted:
+                    return {"deleted_events": 0, "remaining_events": kept}
+                if count and needs_separator:
+                    output.write(b"\n")
+                for _ in range(count):
+                    event = _sample(now, hours)
+                    hits += event["cache_hits"]
+                    reads += event["cache_read_tokens"]
+                    output.write(json.dumps(event).encode("utf-8") + b"\n")
+                    if output.tell() >= MAX_LOG_BYTES:
+                        raise ValueError(
+                            "The demo would fill the active event log. Try fewer events or clear existing samples."
+                        )
+                output.flush()
+                os.fsync(output.fileno())
+            if _revision(path) != original:
+                raise OSError("The event log changed during the update. Retry the command.")
+            os.replace(staged, path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+    if clear:
+        return {"deleted_events": deleted, "remaining_events": kept}
     return {
-        "deleted_events": deleted_count,
-        "remaining_events": len(all_events),
+        "events": count,
+        "cache_hit_rate": hits / count,
+        "total_events": kept + count,
+        "cache_read_total": reads,
+    }
+
+
+def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
+    """Append marked sample events within the past ``hours`` to the active log."""
+    if count <= 0 or hours <= 0:
+        raise ValueError("Use a positive event count and time window.")
+    try:
+        datetime.now(timezone.utc) - timedelta(hours=hours)
+    except OverflowError as exc:
+        raise ValueError("The requested time window is too large.") from exc
+    return _update_events(count, hours, clear=False)
+
+
+def clear_demo_data() -> dict[str, Any]:
+    """Remove only records explicitly marked with the JSON boolean is_demo=true."""
+    return _update_events(0, 0, clear=True)
+
+
+def demo_report() -> dict[str, Any]:
+    """Summarize just the saved samples. No billing or measured usage claims."""
+    from tokenpak.telemetry.model_analytics import ModelAnalyzer
+
+    models = ModelAnalyzer().load_from_file(limit=None, demo_only=True)
+    rows = [
+        {
+            "model": name,
+            "requests": row.requests,
+            "cache_hit_requests": row.cache_hit_requests or 0,
+            "cache_read_tokens": row.cache_read_tokens,
+        }
+        for name, row in sorted(models.items())
+    ]
+    requests = sum(row.requests for row in models.values())
+    hits = sum(row.cache_hit_requests or 0 for row in models.values())
+    return {
+        "events": requests,
+        "cache_hit_rate": hits / requests if requests else 0.0,
+        "cache_read_total": sum(row.cache_read_tokens for row in models.values()),
+        "models": rows,
     }
