@@ -395,7 +395,9 @@ def _export_file_pak(path: str, out_dir: Path) -> int:
 
                 target.write_bytes(base64.b64decode(content))
             else:
-                target.write_text(content, encoding="utf-8")
+                # Anchor hashes cover the original bytes. Translating LF to
+                # the local line ending would also double CR in a CRLF pair.
+                target.write_bytes(content.encode("utf-8"))
             written += 1
         except OSError as exc:
             print(
@@ -463,7 +465,8 @@ def cmd_pak_create(args: Any) -> int:
             continue
         if any(part.startswith(".") for part in path.relative_to(src).parts):
             continue
-        rel = str(path.relative_to(src))
+        # A Pak may be created on Windows and restored on a POSIX host.
+        rel = path.relative_to(src).as_posix()
         try:
             data = path.read_bytes()
         except OSError as exc:
