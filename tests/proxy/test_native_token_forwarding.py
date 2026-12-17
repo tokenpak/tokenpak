@@ -21,13 +21,16 @@ from tokenpak.proxy import monitor as monitor_module
 from tokenpak.proxy import server as server_module
 from tokenpak.proxy.spend_guard._context_window import get_model_max_context
 
-pytestmark = pytest.mark.needs_proxy
+pytestmark = [
+    pytest.mark.needs_proxy,
+    pytest.mark.filterwarnings("error::pytest.PytestUnhandledThreadExceptionWarning"),
+]
 MODEL = "claude-sonnet-4-6"
 URL = "https://api.anthropic.com/v1/messages"
 
 
 @pytest.fixture
-def domain(tmp_path, monkeypatch, request):
+def domain(tmp_path, monkeypatch, request, forwarding_proxy):
     # Each synthetic server owns its provider health; one refusal fixture must
     # not pre-open the next server's circuit. Multi-request behavior is tested
     # explicitly within a single domain below.
@@ -121,7 +124,7 @@ def domain(tmp_path, monkeypatch, request):
             )
         return httpx.Response(200, json=envelope)
 
-    proxy = server_module.ProxyServer(host="127.0.0.1", port=0)
+    proxy = forwarding_proxy()
     proxy._connection_pool._make_client = lambda: httpx.Client(
         transport=httpx.MockTransport(transport)
     )
