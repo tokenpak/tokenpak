@@ -216,6 +216,14 @@ def user_recipes_dir() -> Path:
     return _paths.home() / _USER_RECIPES_SUBDIR
 
 
+def _declared_name(raw: object, path: Path) -> str:
+    """Return the recipe name an overlay file declares, or its file stem."""
+    name = raw.get("name") if isinstance(raw, dict) else None
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    return path.stem
+
+
 @dataclass(frozen=True)
 class CompressionRecipe:
     """A declarative compression recipe loaded from YAML."""
@@ -292,6 +300,7 @@ class CompressionRecipeEngine:
 
     def __init__(self) -> None:
         self._recipes: dict[str, CompressionRecipe] = {}
+        self._invalid: dict[str, str] = {}
         self._loaded = False
         self._overlay_dir: Path | None = None
 
@@ -301,7 +310,15 @@ class CompressionRecipeEngine:
         *,
         override_existing: bool = False,
     ) -> None:
-        """Load all YAML recipe files from *path* (defaults to bundled OSS dir)."""
+        """Load all YAML recipe files from *path* (defaults to bundled OSS dir).
+
+        Files load in name order. With *override_existing* (the user overlay),
+        a valid file replaces an earlier recipe of the same name, and an
+        invalid file makes its recipe name unavailable instead of leaving an
+        earlier definition in place. The name is the file's ``name`` field, or
+        the file name without its extension when that field cannot be read.
+        ``invalid_recipes`` reports each unavailable name with its error.
+        """
         root = Path(path) if path is not None else _OSS_RECIPES_DIR
         if not root.exists() or not root.is_dir():
             raise ValueError(f"CompressionRecipe path not found: {root}")
@@ -310,21 +327,53 @@ class CompressionRecipeEngine:
         from tokenpak.compression.recipe_sdk import RecipeSDK
 
         loaded = 0
+        sources: dict[str, Path] = {}
+        rejected: dict[str, str] = {}
         for recipe_file in recipe_files:
+            raw: object = None
             try:
-                data, _ = RecipeSDK._validated_file(recipe_file)
+                raw = RecipeSDK._parse_file(recipe_file)
+                data, _ = RecipeSDK._check_document(raw)
                 recipe = CompressionRecipe.from_dict(data, source=str(recipe_file))
             except (TypeError, ValueError) as exc:
-                logger.warning("Skipping invalid recipe %s: %s", recipe_file, exc)
+                if not override_existing:
+                    logger.warning("Skipping invalid recipe %s: %s", recipe_file, exc)
+                    continue
+                name = _declared_name(raw, recipe_file)
+                logger.warning(
+                    "Recipe %r is unavailable because user recipe %s is invalid: %s",
+                    name,
+                    recipe_file,
+                    exc,
+                )
+                rejected.setdefault(name, f"{recipe_file}: {exc}")
                 continue
             if recipe.name in self._recipes and not override_existing:
                 logger.warning("Duplicate recipe name %r — skipping %s", recipe.name, recipe_file)
                 continue
+            if recipe.name in sources:
+                logger.warning(
+                    "User recipe %s replaces %s with the same name %r",
+                    recipe_file,
+                    sources[recipe.name],
+                    recipe.name,
+                )
+            if override_existing:
+                sources[recipe.name] = recipe_file
             self._recipes[recipe.name] = recipe
             loaded += 1
 
+        for name, problem in rejected.items():
+            self._recipes.pop(name, None)
+            self._invalid[name] = problem
+
         self._loaded = True
         logger.info("Loaded %d compression recipes from %s", loaded, root)
+
+    def invalid_recipes(self) -> dict[str, str]:
+        """Return each recipe name that an invalid user file made unavailable."""
+        self._ensure_loaded()
+        return dict(self._invalid)
 
     def load_defaults(self) -> None:
         """Load packaged OSS recipes plus the optional user overlay directory."""

@@ -182,6 +182,10 @@ _REGEX_FLAGS = {
 
 
 def _text(value: object, *, allow_empty: bool = False) -> bool:
+    """Return whether *value* is UTF-8 text with a visible character.
+
+    Use this for labels such as a name or category, which the catalog strips.
+    """
     if not isinstance(value, str) or (not allow_empty and not value.strip()):
         return False
     try:
@@ -191,14 +195,23 @@ def _text(value: object, *, allow_empty: bool = False) -> bool:
     return True
 
 
+def _literal(value: object) -> _TypeGuard[str]:
+    """Return whether *value* is non-empty UTF-8 text, counting whitespace as text.
+
+    Regexes, keywords and other matchers are used as written, so a tab or a
+    space is a real pattern. Only the empty string is missing.
+    """
+    return isinstance(value, str) and value != "" and _text(value, allow_empty=True)
+
+
 def _strings(value: object) -> _TypeGuard[list[str]]:
-    return isinstance(value, list) and bool(value) and all(_text(v) for v in value)
+    return isinstance(value, list) and bool(value) and all(_literal(v) for v in value)
 
 
 def _regex_parts(op: dict[str, Any]) -> tuple[re.Pattern[str], str]:
     pattern = op.get("pattern")
     replacement = op.get("replacement", "")
-    if not isinstance(pattern, str) or not _text(pattern):
+    if not _literal(pattern):
         raise ValueError("pattern must be a non-empty string")
     if "replacement_fn" in op:
         if op["replacement_fn"] != "add_space_after_hash" or "replacement" in op:
@@ -248,6 +261,11 @@ def _read_utf8(path: Path) -> str:
         raise RecipeValidationError(f"File not found: {path}") from exc
     except (OSError, ValueError) as exc:
         raise RecipeValidationError(f"Cannot read {path}: {exc}") from exc
+
+
+def _looks_like_path(text: str) -> bool:
+    """Return whether *text* names a file rather than a catalog recipe."""
+    return "/" in text or "\\" in text or Path(text).suffix.lower() in (".yaml", ".yml")
 
 
 def _load_samples(path: Path) -> list[str]:
@@ -365,20 +383,28 @@ class RecipeSDK:
         Raises:
             RecipeValidationError: On hard schema violations.
         """
-        _, warnings = self._validated(Path(recipe_file))
+        _, warnings = self._validated(recipe_file)
         return warnings
 
-    def _validated(self, path: Path) -> tuple[dict[str, Any], list[str]]:
-        # An explicit file always wins. For a bare catalog name reuse the
-        # loaded document, including the active home's overlay and warnings.
-        if path.parent == Path(".") and re.fullmatch(r"[\w-]+", path.name) and not path.exists():
-            from tokenpak.compression.recipes import get_oss_engine
+    def _validated(self, recipe: str | Path) -> tuple[dict[str, Any], list[str]]:
+        """Resolve *recipe* to one checked document.
 
-            entry = get_oss_engine().get_recipe(path.name)
-            if entry is None:
-                raise RecipeValidationError(
-                    f"Unknown recipe '{path.name}'. Run tokenpak recipe list or pass a YAML file."
-                )
+        An existing file at that path wins. Otherwise the exact text is looked
+        up in the catalog, which includes the active home's overlay, so a name
+        from ``recipe list`` works even with dots or spaces. A name whose user
+        file is invalid fails with that file's error; it never falls back to
+        the packaged recipe. Text that looks like a path (a separator or a
+        .yaml or .yml suffix) reports a missing file, other text an unknown name.
+        """
+        path = Path(recipe)
+        if path.is_file():
+            return self._validated_file(path)
+        name = recipe if isinstance(recipe, str) else str(recipe)
+        from tokenpak.compression.recipes import get_oss_engine
+
+        engine = get_oss_engine()
+        entry = engine.get_recipe(name)
+        if entry is not None:
             return self._check_document(
                 {
                     "name": entry.name,
@@ -388,18 +414,32 @@ class RecipeSDK:
                     "action": entry.action.copy(),
                 }
             )
-        return self._validated_file(path)
+        problem = engine.invalid_recipes().get(name)
+        if problem is not None:
+            raise RecipeValidationError(
+                f"Recipe '{name}' is unavailable because a user recipe file is invalid: "
+                f"{problem}. Fix or remove that file."
+            )
+        if path.exists() or _looks_like_path(name):
+            return self._validated_file(path)
+        raise RecipeValidationError(
+            f"Unknown recipe '{name}'. No file has that path and the catalog has no recipe "
+            "with that name. Run tokenpak recipe list or pass a YAML file."
+        )
 
     @staticmethod
-    def _validated_file(path: Path) -> tuple[dict[str, Any], list[str]]:
+    def _parse_file(path: Path) -> object:
         text = _read_utf8(path)
         try:
-            raw = yaml.safe_load(text)
+            return yaml.safe_load(text)
         except (yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
             mark = getattr(exc, "problem_mark", None)
             location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
             raise RecipeValidationError(f"Invalid YAML in {path}{location}.") from exc
-        return RecipeSDK._check_document(raw)
+
+    @staticmethod
+    def _validated_file(path: Path) -> tuple[dict[str, Any], list[str]]:
+        return RecipeSDK._check_document(RecipeSDK._parse_file(path))
 
     @staticmethod
     def _check_document(raw: object) -> tuple[dict[str, Any], list[str]]:
@@ -520,7 +560,7 @@ class RecipeSDK:
             input_chars, output_chars, compression_ratio, output_preview.
         """
         path = Path(recipe_file)
-        raw, warnings = self._validated(path)
+        raw, warnings = self._validated(recipe_file)
         if input_text is not None and input_file is not None:
             raise RecipeValidationError("Choose one of --input-file and --input-text.")
         if not _text(filename_hint, allow_empty=True):
@@ -587,7 +627,7 @@ class RecipeSDK:
             total_chars_processed (all timed repetitions).
         """
         path = Path(recipe_file)
-        raw, warnings = self._validated(path)
+        raw, warnings = self._validated(recipe_file)
         operations = raw["action"]["operations"]
         category = raw["category"]
         if type(runs) is not int or not 1 <= runs <= sys.maxsize:

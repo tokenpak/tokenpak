@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 import yaml
 
 from tokenpak.compression import recipe_sdk as sdk_module
+from tokenpak.compression import recipes as recipes_module
 from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError
 from tokenpak.compression.recipes import CompressionRecipe
 
@@ -308,18 +310,9 @@ def test_named_recipes_use_the_valid_overlay_and_do_not_cross_homes(
     (recipes / "01-broken.yaml").write_bytes(b"broken: [")
     (recipes / "02-invalid-utf8.yaml").write_bytes(b"\xff")
     _recipe(recipes, name=name, action={"operations": [{"type": "strip_comments"}]})
-    invalid = {
-        "name": name,
-        "pattern": {"match": "any"},
-        "category": "general",
-        "description": "invalid local override",
-        "action": {"operations": [], "compression_hint": float("nan")},
-    }
-    (recipes / "zz-invalid.yaml").write_text(yaml.safe_dump(invalid), encoding="utf-8")
     assert sdk.test(name, input_text=source)["output_preview"] == "x   y"
     assert get_oss_engine().get_recipe(name).category == "logs"
     assert "01-broken.yaml" in caplog.text and "02-invalid-utf8.yaml" in caplog.text
-    assert "zz-invalid.yaml" in caplog.text
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "workspace b"))
     assert sdk.test(name, input_text=source)["output_preview"] == "# retained\nx y"
     assert get_oss_engine().get_recipe(name).category == "general"
@@ -331,3 +324,297 @@ def test_local_file_wins_over_same_catalog_name(sdk, tmp_path, monkeypatch):
     _recipe(tmp_path, name="project-specific").rename(tmp_path / name)
     result = sdk.benchmark(name, samples=["hello"], runs=1)
     assert result["recipe"] == "project-specific"
+
+
+def _isolated(tmp_path, monkeypatch):
+    """Use an empty home and working directory; return the home's overlay directory."""
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    (home / "recipes").mkdir(parents=True)
+    work.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.chdir(work)
+    return home / "recipes"
+
+
+def _cli(monkeypatch, capsys, *args, exit_code=0):
+    from tokenpak.cli import main
+
+    monkeypatch.setattr(sys, "argv", ["tokenpak", "recipe", *map(str, args)])
+    try:
+        main()
+    except SystemExit as exc:
+        assert exc.code == exit_code
+    else:
+        assert exit_code == 0
+    out, err = capsys.readouterr()
+    assert "Traceback" not in err
+    return out, err
+
+
+@pytest.mark.parametrize("name", ["company.logs", "my recipe", "Team Logs v2.1", "café.音"])
+def test_listed_names_with_dots_and_spaces_resolve(sdk, tmp_path, monkeypatch, capsys, name):
+    from tokenpak.compression.recipes import get_oss_engine
+
+    overlay = _isolated(tmp_path, monkeypatch)
+    _recipe(overlay, name=name)
+    assert name in get_oss_engine().list_recipes()
+    # The SDK resolves each listed name to the overlay entry.
+    assert sdk.validate(name) == []
+    assert sdk.test(name, input_text="a   b")["output_preview"] == "a b"
+    assert sdk.benchmark(name, samples=["a   b"], runs=1)["recipe"] == name
+    # The CLI passes the argument through unchanged.
+    out, _ = _cli(monkeypatch, capsys, "validate", name, "--json")
+    assert json.loads(out)["valid"] is True
+    out, _ = _cli(monkeypatch, capsys, "test", name, "--input-text", "a   b", "--json")
+    assert json.loads(out)["output_preview"] == "a b"
+    out, _ = _cli(monkeypatch, capsys, "benchmark", name, "--runs", 1, "--json")
+    assert json.loads(out)["recipe"] == name
+    # An existing file at the same path takes priority over the catalog entry.
+    local = _recipe(
+        Path.cwd(), name="local-file", action={"operations": [{"type": "strip_comments"}]}
+    )
+    local.rename(Path.cwd() / name)
+    assert sdk.validate(name) == []
+    assert sdk.test(name, input_text="# c\nx   y")["output_preview"] == "x   y"
+    assert sdk.benchmark(name, samples=["x"], runs=1)["recipe"] == "local-file"
+    out, _ = _cli(monkeypatch, capsys, "benchmark", name, "--runs", 1, "--json")
+    assert json.loads(out)["recipe"] == "local-file"
+
+
+@pytest.mark.parametrize(
+    ("target", "expected", "other"),
+    [
+        ("company.missing", "Unknown recipe", "File not found"),
+        ("no such recipe", "Unknown recipe", "File not found"),
+        ("gen-whitespace", "Unknown recipe", "File not found"),
+        ("missing.yaml", "File not found", "Unknown recipe"),
+        ("Missing.YML", "File not found", "Unknown recipe"),
+        ("sub/company.logs", "File not found", "Unknown recipe"),
+        ("sub\\company.logs", "File not found", "Unknown recipe"),
+        ("./gen-whitespace-normalization", "File not found", "Unknown recipe"),
+    ],
+)
+def test_unknown_names_and_missing_files_have_separate_errors(
+    sdk, tmp_path, monkeypatch, capsys, target, expected, other
+):
+    _isolated(tmp_path, monkeypatch)
+    calls = {
+        "validate": sdk.validate,
+        "test": lambda value: sdk.test(value, input_text="x"),
+        "benchmark": lambda value: sdk.benchmark(value, runs=1),
+    }
+    for command, call in calls.items():
+        with pytest.raises(RecipeValidationError) as caught:
+            call(target)
+        assert expected in str(caught.value) and other not in str(caught.value), command
+        out, _ = _cli(monkeypatch, capsys, command, target, "--json", exit_code=1)
+        error = json.loads(out)["error"]
+        assert expected in error and other not in error, command
+
+
+@pytest.mark.parametrize(
+    ("pattern", "replacement", "source", "expected"),
+    [
+        ("\t", " ", "a\tb", "a b"),
+        ("  ", " ", "a  b", "a b"),
+        ("\r\n", "\n", "a\r\nb", "a\nb"),
+        (" ", "", "a b", "ab"),
+    ],
+)
+def test_whitespace_only_regex_patterns_are_valid(
+    sdk, tmp_path, monkeypatch, pattern, replacement, source, expected
+):
+    from tokenpak.compression.recipes import get_oss_engine
+
+    overlay = _isolated(tmp_path, monkeypatch)
+    action = {
+        "operations": [{"type": "regex_replace", "pattern": pattern, "replacement": replacement}]
+    }
+    path = _recipe(tmp_path, action=action)
+    assert sdk.validate(path) == []
+    assert sdk.test(path, input_text=source)["output_preview"] == expected
+    ratio = (len(source) - len(expected)) / len(source)
+    assert sdk.benchmark(path, samples=[source], runs=1)["compression"]["mean"] == round(ratio, 4)
+    # A user override with this pattern wins over the bundled recipe of the same name.
+    name = "gen-whitespace-normalization"
+    _recipe(overlay, name=name, action=action)
+    assert get_oss_engine().get_recipe(name).category == "logs"
+    assert sdk.test(name, input_text=source)["output_preview"] == expected
+
+
+@pytest.mark.parametrize(
+    ("op", "valid"),
+    [
+        ({"type": "regex_replace", "pattern": ""}, False),
+        ({"type": "regex_replace", "pattern": "\ud800"}, False),
+        ({"type": "keyword_filter", "keep_keywords": [""]}, False),
+        ({"type": "keyword_filter", "keep_keywords": ["\t"]}, True),
+        ({"type": "keyword_filter", "keep_keywords": [" ", "x"]}, True),
+    ],
+)
+def test_only_empty_text_counts_as_missing(sdk, tmp_path, op, valid):
+    path = _recipe(tmp_path, action={"operations": [op]})
+    if valid:
+        assert sdk.validate(path) == []
+    else:
+        with pytest.raises(RecipeValidationError, match=r"action.operations\[0\]"):
+            sdk.validate(path)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "valid"),
+    [
+        ({"match": "content", "keywords": [" "]}, True),
+        ({"match": "content", "keywords": ["\t"]}, True),
+        ({"match": "path_pattern", "path_patterns": [" "]}, True),
+        ({"match": "content", "keywords": [""]}, False),
+        ({"match": "path_pattern", "path_patterns": [""]}, False),
+        ({"match": "extension", "extensions": [""]}, False),
+    ],
+)
+def test_whitespace_matchers_are_text(sdk, tmp_path, pattern, valid):
+    path = _recipe(tmp_path, pattern=pattern)
+    if valid:
+        assert sdk.validate(path) == []
+    else:
+        with pytest.raises(RecipeValidationError, match="pattern"):
+            sdk.validate(path)
+
+
+_NAME = "gen-whitespace-normalization"
+_INVALID_OVERRIDES = {
+    "invalid operation": (
+        "override.yaml",
+        yaml.safe_dump(
+            {
+                "name": _NAME,
+                "category": "logs",
+                "description": "x",
+                "pattern": {"match": "any"},
+                "action": {"operations": [{"type": "truncate_lines", "max_length": 0}]},
+            }
+        ).encode(),
+    ),
+    "invalid hint": (
+        "override.yaml",
+        yaml.safe_dump(
+            {
+                "name": f"  {_NAME}  ",
+                "category": "logs",
+                "description": "x",
+                "pattern": {"match": "any"},
+                "action": {"operations": [], "compression_hint": None},
+            }
+        ).encode(),
+    ),
+    "broken YAML": (f"{_NAME}.yaml", b"name: [\n"),
+    "invalid UTF-8": (f"{_NAME}.yml", b"\xff"),
+    "not a mapping": (f"{_NAME}.yaml", b"- a\n"),
+    "missing fields": (f"{_NAME}.yaml", b"description: x\n"),
+    "unreadable name": (f"{_NAME}.yaml", b"name: [1]\ncategory: logs\n"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_INVALID_OVERRIDES))
+def test_invalid_user_override_never_falls_back_to_the_packaged_recipe(
+    sdk, tmp_path, monkeypatch, capsys, caplog, case
+):
+    from tokenpak.compression.recipes import get_oss_engine
+
+    overlay = _isolated(tmp_path, monkeypatch)
+    filename, content = _INVALID_OVERRIDES[case]
+    (overlay / filename).write_bytes(content)
+    engine = get_oss_engine()
+    assert engine.get_recipe(_NAME) is None
+    assert _NAME not in engine.list_recipes()
+    assert filename in engine.invalid_recipes()[_NAME]
+    assert filename in caplog.text
+    calls = {
+        "validate": sdk.validate,
+        "test": lambda value: sdk.test(value, input_text="a   b"),
+        "benchmark": lambda value: sdk.benchmark(value, runs=1),
+    }
+    for command, call in calls.items():
+        with pytest.raises(RecipeValidationError, match=re.escape(filename)):
+            call(_NAME)
+        out, _ = _cli(monkeypatch, capsys, command, _NAME, "--json", exit_code=1)
+        assert filename in json.loads(out)["error"], command
+    out, _ = _cli(monkeypatch, capsys, "list", "--json")
+    listed = json.loads(out)
+    assert _NAME not in {row["name"] for row in listed["recipes"]}
+    assert [row["name"] for row in listed["unavailable"]] == [_NAME]
+    assert filename in listed["unavailable"][0]["error"]
+    out, err = _cli(monkeypatch, capsys, "list")
+    assert _NAME not in out and filename in err
+    # Removing the local file restores the packaged recipe in a new engine.
+    (overlay / filename).unlink()
+    monkeypatch.setattr(recipes_module, "_oss_engine", None)
+    assert get_oss_engine().get_recipe(_NAME).category == "general"
+
+
+@pytest.mark.parametrize("names", [("a.yaml", "b.yaml"), ("b.yaml", "a.yaml")])
+def test_a_valid_and_an_invalid_override_of_one_name_fail_loudly(sdk, tmp_path, monkeypatch, names):
+    from tokenpak.compression.recipes import get_oss_engine
+
+    overlay = _isolated(tmp_path, monkeypatch)
+    valid, invalid = names
+    _recipe(overlay, name=_NAME).rename(overlay / valid)
+    _recipe(overlay, name=_NAME, action={"operations": [], "compression_hint": 2}).rename(
+        overlay / invalid
+    )
+    assert get_oss_engine().get_recipe(_NAME) is None
+    with pytest.raises(RecipeValidationError, match=re.escape(invalid)):
+        sdk.test(_NAME, input_text="x")
+
+
+def test_valid_overrides_follow_file_name_order(sdk, tmp_path, monkeypatch, caplog):
+    from tokenpak.compression.recipes import get_oss_engine
+
+    overlay = _isolated(tmp_path, monkeypatch)
+    _recipe(overlay, name=_NAME, category="python").rename(overlay / "b.yaml")
+    _recipe(overlay, name=_NAME, category="markdown").rename(overlay / "a.yml")
+    _recipe(overlay, name="other.name", category="sql").rename(overlay / f"{_NAME}.yaml")
+    engine = get_oss_engine()
+    assert engine.get_recipe(_NAME).category == "python"
+    assert engine.get_recipe("other.name").category == "sql"
+    assert engine.invalid_recipes() == {}
+    assert "a.yml" in caplog.text and "b.yaml" in caplog.text
+    assert sdk.test(_NAME, input_text="x")["valid"]
+
+
+def test_create_without_options_uses_documented_defaults(monkeypatch, capsys, tmp_path):
+    _isolated(tmp_path, monkeypatch)
+    out, _ = _cli(monkeypatch, capsys, "create", "foo")
+    created = Path.cwd() / "foo.yaml"
+    assert "foo.yaml" in out
+    recipe = yaml.safe_load(created.read_text(encoding="utf-8"))
+    assert recipe["category"] == "general"
+    assert recipe["pattern"] == {"match": "extension", "extensions": [".txt"]}
+    _cli(monkeypatch, capsys, "validate", created)
+    out, _ = _cli(monkeypatch, capsys, "create", "bar", "--json")
+    assert json.loads(out) == {"file": str(Path("bar.yaml"))}
+    for option in ("--ext", "--category"):
+        out, _ = _cli(monkeypatch, capsys, "create", "baz", option, "", "--json", exit_code=1)
+        assert json.loads(out)["valid"] is False
+    assert not (Path.cwd() / "baz.yaml").exists()
+
+
+def test_runtime_callers_skip_an_unavailable_name(tmp_path, monkeypatch, capsys):
+    from tokenpak.compression.recipes import get_oss_engine
+    from tokenpak.services.optimization.route_recipe_policy import RoutePolicy, select_recipes
+
+    overlay = _isolated(tmp_path, monkeypatch)
+    policy = RoutePolicy(route_class="test", recipe_names=(_NAME,))
+    assert [r.name for r in select_recipes(policy)] == [_NAME]
+    assert _NAME in {r.name for r in get_oss_engine().recipes_for_file("notes.txt")}
+    (overlay / f"{_NAME}.yaml").write_bytes(b"name: [\n")
+    monkeypatch.setattr(recipes_module, "_oss_engine", None)
+    assert select_recipes(policy) == []
+    assert _NAME not in {r.name for r in get_oss_engine().recipes_for_file("notes.txt")}
+    from tokenpak.cli import main
+
+    monkeypatch.setattr(sys, "argv", ["tokenpak", "demo", "--recipe", _NAME])
+    main()
+    out = capsys.readouterr().out
+    assert "unavailable" in out and f"{_NAME}.yaml" in out
