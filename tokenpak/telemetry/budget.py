@@ -23,6 +23,8 @@ __all__ = (
 
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -142,6 +144,42 @@ CREATE INDEX IF NOT EXISTS idx_spend_ts ON tp_spend(timestamp);
 # migration; pre-existing duplicate rows are deduped (newest row wins) in
 # the same transaction before the unique index is created.
 _UNIQUE_INDEX_DDL = "CREATE UNIQUE INDEX IF NOT EXISTS idx_spend_request_id ON tp_spend(request_id)"
+
+
+class _WindowSpend(TypedDict):
+    timestamp: str
+    model: str
+    cost_usd: float
+    agent: str
+
+
+def _window_rows(
+    conn: sqlite3.Connection, start: date, end: date, *, legacy: bool = False
+) -> Iterator[_WindowSpend]:
+    """Stream only the forecast fields for [start, end) in stored local dates."""
+    query = (
+        "SELECT timestamp, model, cost_usd, agent FROM tp_spend "
+        "WHERE timestamp >= ? AND timestamp < ?"
+    )
+    if legacy:
+        # Match the writer's newest-row migration without modifying old stores.
+        query += " AND rowid IN (SELECT MAX(rowid) FROM tp_spend GROUP BY request_id)"
+    for timestamp, model, cost, agent in conn.execute(query, (start.isoformat(), end.isoformat())):
+        yield {"timestamp": timestamp, "model": model, "cost_usd": float(cost), "agent": agent}
+
+
+def read_spend_window(start: date, end: date) -> Iterator[_WindowSpend]:
+    """Read a forecast without initializing a tracker, creating a home or migrating rows."""
+    from tokenpak.core.paths import get_db_path
+
+    path = get_db_path("budget.db")
+    if not path.exists():
+        return
+    uri = path.absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
+        indexes = conn.execute("PRAGMA index_list(tp_spend)")
+        legacy = not any(row[1] == "idx_spend_request_id" and row[2] for row in indexes)
+        yield from _window_rows(conn, start, end, legacy=legacy)
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +357,10 @@ class BudgetTracker:
             if limit is not None and self.total_spent(period) >= limit:
                 return True
         return False
+
+    def iter_spend_window(self, start: date, end: date) -> Iterator[_WindowSpend]:
+        """Stream the forecast inputs for [start, end) without a row limit."""
+        return _window_rows(self._conn(), start, end)
 
     def list_spend(
         self,

@@ -159,8 +159,8 @@ def _get_conn(db_path: str | Path | None = None) -> sqlite3.Connection:
     if resolved is None or not resolved.exists():
         raise TelemetryUnavailable(f"no telemetry store at {resolved}")
     try:
-        conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
-    except sqlite3.Error as exc:  # unreadable, locked, not a database
+        conn = sqlite3.connect(resolved.resolve().as_uri() + "?mode=ro", uri=True)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
         raise TelemetryUnavailable(f"cannot read {resolved}: {exc}") from exc
     conn.row_factory = sqlite3.Row
     return conn
@@ -264,28 +264,39 @@ def get_cost_summary(db_path: str | Path | None = None, days: int = 30) -> CostS
         conn.close()
 
 
-def get_model_usage(db_path: str | Path | None = None, days: int = 30) -> list[ModelUsage]:
-    """Query per-model token usage from the monitor DB."""
+def get_model_usage(
+    db_path: str | Path | None = None, days: int = 30, *, strict: bool = False
+) -> list[ModelUsage]:
+    """Count successful requests across the last N local dates, including today.
+
+    Strict readers need to distinguish an unreadable store from a measured zero.
+    Existing callers still get an empty list for absent or legacy schemas.
+    """
     try:
         conn = _get_conn(db_path)
     except TelemetryUnavailable:
+        if strict:
+            raise
         return []
     try:
-        since = _date_cutoff(days)
+        stop = date.today() + timedelta(days=1)
+        start = stop - timedelta(days=days)
         cur = conn.cursor()
         try:
+            columns = {row[1] for row in cur.execute("PRAGMA table_info(requests)")}
+            latency = "AVG(latency_ms)" if "latency_ms" in columns else "NULL"
             cur.execute(
                 "SELECT model, COUNT(*) as cnt, "
                 "COALESCE(SUM(input_tokens),0) as inp, "
                 "COALESCE(SUM(output_tokens),0) as outp, "
-                "AVG(latency_ms) as avg_latency "
-                "FROM requests WHERE timestamp >= ? AND status_code < 400 "
-                "GROUP BY model ORDER BY cnt DESC",
-                (since,),
+                f"{latency} as avg_latency "
+                "FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 "
+                "GROUP BY model ORDER BY cnt DESC, model",
+                (start.isoformat(), stop.isoformat()),
             )
             rows = cur.fetchall()
         except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc) or "no such column" in str(exc):
+            if not strict and ("no such table" in str(exc) or "no such column" in str(exc)):
                 return []
             raise
         return [
