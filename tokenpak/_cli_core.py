@@ -9503,8 +9503,9 @@ def _build_demo_parser(sub: Subparsers) -> None:
         metavar="FILE",
         help="UTF-8 text file or JSON array of strings (default: generated samples)",
     )
+    # The handler reads --runs so that a bad value gets the documented recipe error.
     p_rbench.add_argument(
-        "--runs", type=int, default=5, help="Repetitions per sample for timing (default: 5)"
+        "--runs", default=5, help="Repetitions per sample for timing (default: 5)"
     )
     p_rbench.set_defaults(func=cmd_recipe_benchmark)
     for recipe_command in (p_rlist, p_rcreate, p_rvalidate, p_rtest, p_rbench):
@@ -9983,9 +9984,15 @@ def cmd_recipe_benchmark(args: CommandArgs) -> None:
     """Benchmark a recipe's compression ratio and elapsed time."""
     from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError, _load_samples
 
+    runs = args.runs
+    if isinstance(runs, str):
+        try:
+            runs = int(runs)
+        except ValueError:
+            pass  # RecipeSDK.benchmark reports a run count that is not an integer.
     try:
         samples = _load_samples(Path(args.samples_file)) if args.samples_file is not None else None
-        result = RecipeSDK().benchmark(args.file, samples=samples, runs=args.runs)
+        result = RecipeSDK().benchmark(args.file, samples=samples, runs=runs)
     except RecipeValidationError as exc:
         raise _recipe_error(args, exc) from exc
     if getattr(args, "json", False):

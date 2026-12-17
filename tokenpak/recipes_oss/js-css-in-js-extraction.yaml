@@ -17,9 +17,9 @@ action:
   - type: regex_replace
     pattern: (styled\.\w+|css)`[^`]{150,}`
     replacement: \1`/* styles */`
-    flags: dotall
+    flags: [DOTALL]
   - type: regex_replace
     pattern: makeStyles\(\s*\([^)]*\)\s*=>\s*\{[^}]{200,}\}\s*\)
     replacement: makeStyles(() => ({ /* styles */ }))
-    flags: dotall
+    flags: [DOTALL]
   compression_hint: 0.3

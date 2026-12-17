@@ -27,7 +27,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
-from typing import TypeGuard as _TypeGuard
 
 import yaml
 
@@ -195,63 +194,212 @@ def _text(value: object, *, allow_empty: bool = False) -> bool:
     return True
 
 
-def _literal(value: object) -> _TypeGuard[str]:
-    """Return whether *value* is non-empty UTF-8 text, counting whitespace as text.
+# Compatibility rule for recipe files: a shape that v1.35.0 loaded, accepted in
+# `recipe validate` and ran keeps the result it had there, with a warning that
+# names the field. Only shapes that v1.35.0 refused or failed on are errors.
+# Operation settings never make a recipe unavailable: v1.35.0 did not check
+# them, and routes run only operation types. When v1.35.0 failed on a setting,
+# local previews skip that operation.
 
-    Regexes, keywords and other matchers are used as written, so a tab or a
-    space is a real pattern. Only the empty string is missing.
+
+class _SkipOperation(ValueError):
+    """An operation setting that v1.35.0 could not run; previews skip the operation."""
+
+
+# As one text value, MULTILINE and DOTALL name that flag. v1.35.0 read text one
+# letter at a time and failed on both, because each contains L (LOCALE).
+_WHOLE_FLAG_NAMES = ("MULTILINE", "DOTALL")
+_FLAG_ORDER = ("IGNORECASE", "MULTILINE", "DOTALL", "ASCII", "UNICODE", "VERBOSE")
+
+
+def _regex_flags(value: object) -> tuple[int, list[str]]:
+    """Return the flags that *value* sets, read as v1.35.0 read them.
+
+    A list holds flag names. Text is read one letter at a time, so ``IM`` sets
+    IGNORECASE and MULTILINE, except MULTILINE and DOTALL, which name that
+    flag. A name that is not a flag of the ``re`` module has no effect, as in
+    v1.35.0. Other ``re`` names, such as LOCALE, make previews skip the
+    operation.
     """
-    return isinstance(value, str) and value != "" and _text(value, allow_empty=True)
-
-
-def _strings(value: object) -> _TypeGuard[list[str]]:
-    return isinstance(value, list) and bool(value) and all(_literal(v) for v in value)
-
-
-def _regex_parts(op: dict[str, Any]) -> tuple[re.Pattern[str], str]:
-    pattern = op.get("pattern")
-    replacement = op.get("replacement", "")
-    if not _literal(pattern):
-        raise ValueError("pattern must be a non-empty string")
-    if "replacement_fn" in op:
-        if op["replacement_fn"] != "add_space_after_hash" or "replacement" in op:
-            raise ValueError(
-                "expected a replacement string or replacement_fn: add_space_after_hash"
-            )
-        replacement = r"\g<0> "
-    if not isinstance(replacement, str) or not _text(replacement, allow_empty=True):
-        raise ValueError("replacement must be a string")
-    names = op.get("flags", [])
-    if isinstance(names, str):
-        names = [names]
-    if not isinstance(names, list):
-        raise ValueError("flags must be a name or list of names")
+    if isinstance(value, str):
+        names: list[object] = [value] if value in _WHOLE_FLAG_NAMES else list(value)
+    elif isinstance(value, list):
+        names = value
+    elif isinstance(value, dict):
+        names = list(value)
+    else:
+        raise _SkipOperation("flags must be a flag name or a list of flag names")
+    warnings: list[str] = []
+    if isinstance(value, dict):
+        warnings.append("flags is a mapping. Its keys are read as flag names, as in v1.35.0.")
     flags = 0
+    ignored: list[str] = []
     for name in names:
-        if not isinstance(name, str) or name.upper() not in _REGEX_FLAGS:
-            raise ValueError(f"unknown regex flag {name!r}")
-        flags |= _REGEX_FLAGS[name.upper()]
-    return re.compile(pattern, flags), replacement
+        if not isinstance(name, str):
+            raise _SkipOperation(f"flags entry {name!r} is not text")
+        if name in _REGEX_FLAGS:
+            flags |= _REGEX_FLAGS[name]
+        elif name == "DEBUG" or getattr(re, name, 0) == 0:
+            # DEBUG only printed the compiled pattern; the result is the same.
+            ignored.append(name)
+        else:
+            raise _SkipOperation(f"flags entry {name!r} is not supported")
+    if isinstance(value, str) and ignored:
+        named = ", ".join(n for n in _FLAG_ORDER if flags & _REGEX_FLAGS[n]) or "no flag"
+        warnings.append(
+            f"flags {value!r} is read one letter at a time, as in v1.35.0, so it sets "
+            f"{named}. Write a list, such as [IGNORECASE], to name each flag."
+        )
+    elif ignored:
+        warnings.extend(
+            f"flags entry {name!r} is not a flag name and has no effect, as in v1.35.0. "
+            f"Use one of {', '.join(_FLAG_ORDER)}."
+            for name in ignored
+        )
+    return flags, warnings
 
 
-def _check_operation(op: dict[str, Any]) -> None:
+def _regex_parts(op: dict[str, Any]) -> tuple[re.Pattern[str], str, list[str]]:
+    """Return the regex, replacement and warnings of a regex_replace operation."""
+    warnings: list[str] = []
+    pattern = op.get("pattern", "")
+    if not isinstance(pattern, str):
+        raise _SkipOperation("pattern must be text")
+    if not pattern:
+        warnings.append("pattern is empty, so it matches at every position, as in v1.35.0.")
+    replacement = op.get("replacement", "")
+    if "replacement_fn" in op:
+        warnings.append(
+            "replacement_fn is not built in and has no effect, as in v1.35.0, so each match "
+            "is replaced with replacement (empty when not set). To add a space after each "
+            r"match, write replacement: '\g<0> '."
+        )
+    if not isinstance(replacement, str) or not _text(replacement, allow_empty=True):
+        raise _SkipOperation("replacement must be UTF-8 text")
+    flags, flag_warnings = _regex_flags(op.get("flags", []))
+    warnings.extend(flag_warnings)
+    try:
+        regex = re.compile(pattern, flags)
+        # Read replacement escapes and group references even if no sample matches.
+        regex.sub(replacement, "")
+    except (re.error, ValueError, IndexError, OverflowError, RecursionError) as exc:
+        raise _SkipOperation(f"the regular expression cannot run: {exc}") from exc
+    return regex, replacement, warnings
+
+
+def _integer(op: dict[str, Any], key: str, default: int) -> tuple[int, list[str]]:
+    """Read an integer setting with ``int()``, as v1.35.0 did."""
+    value = op.get(key, default)
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise _SkipOperation(f"{key} must be an integer") from exc
+    if type(value) is int:
+        return number, []
+    return number, [f"{key} {value!r} is read as {number}, as in v1.35.0. Write an integer."]
+
+
+def _keywords(op: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return the keywords of a keyword_filter operation, read as v1.35.0 read them."""
+    value = op.get("keep_keywords", [])
+    if not value:
+        return [], ["keep_keywords has no keywords, so this operation does nothing, as in v1.35.0."]
+    warnings: list[str] = []
+    if isinstance(value, str):
+        items: list[object] = list(value)
+        warnings.append(
+            f"keep_keywords {value!r} is read one character at a time, as in v1.35.0. "
+            f"Write a list, such as [{value!r}]."
+        )
+    elif isinstance(value, list):
+        items = value
+    elif isinstance(value, dict):
+        items = list(value)
+        warnings.append("keep_keywords is a mapping. Its keys are the keywords, as in v1.35.0.")
+    else:
+        raise _SkipOperation("keep_keywords must be a list of strings")
+    keywords = [item for item in items if isinstance(item, str)]
+    if len(keywords) != len(items):
+        raise _SkipOperation("keep_keywords must hold only strings")
+    if "" in keywords:
+        warnings.append(
+            "keep_keywords has an empty keyword, which keeps every line, as in v1.35.0."
+        )
+    return keywords, warnings
+
+
+def _operation_warnings(op: dict[str, Any]) -> list[str]:
+    """Return warnings for a built-in operation, or raise _SkipOperation."""
     kind = op["type"]
     if kind == "regex_replace":
-        regex, replacement = _regex_parts(op)
-        # Compile replacement escapes and group references even if no sample matches.
-        regex.sub(replacement, "")
-    elif kind in ("remove_empty_lines", "truncate_lines"):
-        key, minimum = ("max_length", 1) if kind == "truncate_lines" else ("max_consecutive", 0)
-        value = op.get(key, minimum)
-        if type(value) is not int or value < minimum:
-            raise ValueError(f"{key} must be an integer >= {minimum}")
-    elif kind == "keyword_filter" and not _strings(op.get("keep_keywords")):
-        raise ValueError("keep_keywords must be a non-empty list of strings")
-    elif kind == "python_docstring_compress" and op.get("mode", "keep_summary") not in (
-        "keep_summary",
-        "remove",
-    ):
-        raise ValueError("mode must be keep_summary or remove")
+        return _regex_parts(op)[2]
+    if kind == "truncate_lines":
+        length, warnings = _integer(op, "max_length", 120)
+        if length < 1:
+            effect = "empties every line" if length == 0 else "cuts the end off every line"
+            warnings.append(f"max_length {length} {effect}, as in v1.35.0. Use 1 or more.")
+        return warnings
+    if kind == "remove_empty_lines":
+        limit, warnings = _integer(op, "max_consecutive", 1)
+        if limit < 0:
+            warnings.append(
+                f"max_consecutive {limit} is below 0. As in v1.35.0, -1 removes every line "
+                "break and lower values change nothing. Use 0 or more."
+            )
+        return warnings
+    if kind == "keyword_filter":
+        return _keywords(op)[1]
+    if kind == "python_docstring_compress":
+        mode = op.get("mode", "keep_summary")
+        if mode not in ("keep_summary", "remove"):
+            return [f"mode {mode!r} changes nothing, as in v1.35.0. Use keep_summary or remove."]
+    return []
+
+
+def _check_matchers(key: str, value: object, errors: list[str], warnings: list[str]) -> None:
+    """Check ``pattern.<key>`` against what v1.35.0 file matching could use.
+
+    A value that made v1.35.0 matching fail is an error. Other shapes match as
+    they did in v1.35.0, with a warning.
+    """
+    field = f"pattern.{key}"
+    if isinstance(value, str):
+        if key == "filenames":
+            warnings.append(
+                f"{field} is text, not a list. As in v1.35.0, it matches each file whose "
+                f"name appears inside this text. Write a list, such as [{value!r}]."
+            )
+            return
+        items: list[object] = list(value)
+        warnings.append(
+            f"{field} is text, not a list. As in v1.35.0, each character is a separate "
+            f"entry. Write a list, such as [{value!r}]."
+        )
+    elif isinstance(value, list):
+        items = value
+    elif isinstance(value, dict):
+        items = list(value)
+        warnings.append(f"{field} is a mapping. As in v1.35.0, its keys are the entries.")
+    else:
+        errors.append(f"{field} must be a list of strings.")
+        return
+    if not items:
+        warnings.append(f"{field} is empty, so this recipe matches nothing, as in v1.35.0.")
+    for i, item in enumerate(items):
+        if not isinstance(item, str):
+            if key == "filenames":
+                warnings.append(f"{field}[{i}] is not text, so it matches no file, as in v1.35.0.")
+            else:
+                errors.append(f"{field}[{i}] must be a string.")
+            continue
+        if key == "path_patterns":
+            try:
+                re.compile(item)
+            except (re.error, ValueError, OverflowError, RecursionError) as exc:
+                errors.append(f"{field}[{i}]: {exc}")
+                continue
+        if not item and key != "filenames":
+            warnings.append(f"{field}[{i}] is empty, so it matches everything, as in v1.35.0.")
 
 
 def _read_utf8(path: Path) -> str:
@@ -405,15 +553,14 @@ class RecipeSDK:
         engine = get_oss_engine()
         entry = engine.get_recipe(name)
         if entry is not None:
-            return self._check_document(
-                {
-                    "name": entry.name,
-                    "category": entry.category,
-                    "description": entry.description,
-                    "pattern": entry.pattern.copy(),
-                    "action": entry.action.copy(),
-                }
-            )
+            document = {
+                "name": entry.name,
+                "category": entry.category,
+                "description": entry.description,
+                "pattern": entry.pattern.copy(),
+                "action": entry.action.copy(),
+            }
+            return document, engine.recipe_warnings(name)
         problem = engine.invalid_recipes().get(name)
         if problem is not None:
             raise RecipeValidationError(
@@ -443,6 +590,14 @@ class RecipeSDK:
 
     @staticmethod
     def _check_document(raw: object) -> tuple[dict[str, Any], list[str]]:
+        """Check one recipe document and return it with its warnings.
+
+        Errors are the shapes that v1.35.0 refused or failed on, plus a name
+        that is not text. Any other shape that v1.35.0 accepted keeps its
+        v1.35.0 result, with a warning that names the field. Text values of
+        category and description and a numeric compression_hint are stored
+        as v1.35.0 read them.
+        """
         if not isinstance(raw, dict):
             raise RecipeValidationError("Recipe must be a YAML mapping at the top level.")
 
@@ -454,15 +609,32 @@ class RecipeSDK:
         if errors:
             raise RecipeValidationError("; ".join(errors))
 
-        for field in ("name", "category"):
-            if not _text(raw[field]):
-                errors.append(f"Field '{field}' must be a non-empty string.")
-        cat = raw["category"]
-        if _text(cat) and cat not in RECIPE_SCHEMA["known_categories"]:
-            warnings.append(f"Unknown category '{cat}'. This may reduce discoverability.")
-        if not _text(raw["description"], allow_empty=True):
-            errors.append("Field 'description' must be a string.")
-        elif not raw["description"].strip():
+        if not _text(raw["name"]):
+            errors.append("Field 'name' must be a non-empty string.")
+        category = raw["category"]
+        if not isinstance(category, str):
+            raw["category"] = str(category).strip()
+            warnings.append(
+                f"Field 'category' is {category!r}, not text. It is read as "
+                f"{raw['category']!r}, as in v1.35.0."
+            )
+        elif not _text(category):
+            errors.append("Field 'category' must be a non-empty string.")
+        if _text(raw["category"]) and raw["category"] not in RECIPE_SCHEMA["known_categories"]:
+            warnings.append(
+                f"Unknown category {raw['category']!r}. This may reduce discoverability."
+            )
+        description = raw["description"]
+        if description is not None and not isinstance(description, str):
+            raw["description"] = str(description)
+            warnings.append(
+                f"Field 'description' is {description!r}, not text. It is read as "
+                f"{raw['description']!r}, as in v1.35.0."
+            )
+        elif not _text(description or "", allow_empty=True):
+            errors.append("Field 'description' must be UTF-8 text.")
+        elif not (description or "").strip():
+            raw["description"] = ""
             warnings.append("Field 'description' is empty. Add a summary for discoverability.")
 
         pattern = raw["pattern"]
@@ -475,15 +647,10 @@ class RecipeSDK:
                 errors.append(f"Invalid pattern.match. Choose one of {keys['match_modes']}.")
             else:
                 for key in keys["match_mode_keys"].get(mode, []):
-                    values = pattern.get(key)
-                    if not _strings(values):
-                        errors.append(f"pattern.{key} must be a non-empty list of strings.")
-                    elif key == "path_patterns":
-                        for i, expr in enumerate(values):
-                            try:
-                                re.compile(expr)
-                            except (re.error, ValueError, OverflowError, RecursionError) as exc:
-                                errors.append(f"pattern.path_patterns[{i}]: {exc}")
+                    if key not in pattern:
+                        errors.append(f"pattern.{key} is required when pattern.match is {mode}.")
+                    else:
+                        _check_matchers(key, pattern[key], errors, warnings)
 
         action = raw["action"]
         if not isinstance(action, dict):
@@ -497,28 +664,24 @@ class RecipeSDK:
             else:
                 for i, op in enumerate(operations):
                     label = f"action.operations[{i}]"
-                    if not isinstance(op, dict) or not _text(op.get("type")):
-                        errors.append(f"{label} must be a mapping with a non-empty type string.")
+                    if not isinstance(op, dict) or "type" not in op:
+                        errors.append(f"{label} must be a mapping with a type.")
                     elif op["type"] not in RECIPE_SCHEMA["known_operation_types"]:
                         warnings.append(
-                            f"{label} '{op['type']}' is not built in. Local previews skip this operation."
+                            f"{label} {op['type']!r} is not built in. "
+                            "Local previews skip this operation."
                         )
                     else:
                         try:
-                            _check_operation(op)
-                        except (
-                            re.error,
-                            ValueError,
-                            IndexError,
-                            OverflowError,
-                            RecursionError,
-                        ) as exc:
-                            errors.append(f"{label}: {exc}")
+                            warnings.extend(f"{label}: {w}" for w in _operation_warnings(op))
+                        except _SkipOperation as exc:
+                            warnings.append(f"{label}: {exc}. Local previews skip this operation.")
 
             if "compression_hint" in action:
                 hint = action["compression_hint"]
                 try:
-                    if type(hint) not in (str, float, int):
+                    # v1.35.0 accepted an empty hint here but failed in list and routes.
+                    if hint is None:
                         raise ValueError
                     amount = float(hint)
                     if not 0.0 <= amount <= 1.0:
@@ -528,6 +691,11 @@ class RecipeSDK:
                         "action.compression_hint must be a number in the range [0.0, 1.0]."
                     )
                 else:
+                    if type(hint) not in (int, float):
+                        warnings.append(
+                            f"action.compression_hint {hint!r} is read as {amount}, "
+                            "as in v1.35.0. Write a number."
+                        )
                     action["compression_hint"] = amount
 
         if errors:
@@ -688,7 +856,11 @@ class RecipeSDK:
 
 
 def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str, list[str]]:
-    """Apply a list of recipe operations to text. Returns (result, applied_op_names)."""
+    """Apply a list of recipe operations to text. Returns (result, applied_op_names).
+
+    Settings that v1.35.0 accepted keep their v1.35.0 result. An operation
+    whose settings v1.35.0 could not run is skipped.
+    """
     applied: list[str] = []
     result = text
 
@@ -696,7 +868,10 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
         op_type = op.get("type", "")
 
         if op_type == "regex_replace":
-            regex, replacement = _regex_parts(op)
+            try:
+                regex, replacement, _ = _regex_parts(op)
+            except _SkipOperation:
+                continue
             result = regex.sub(replacement, result)
             applied.append(op_type)
 
@@ -717,13 +892,22 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
             applied.append(op_type)
 
         elif op_type == "truncate_lines":
-            max_len = int(op.get("max_length", 120))
+            try:
+                max_len, _ = _integer(op, "max_length", 120)
+            except _SkipOperation:
+                continue
             result = "\n".join(line[:max_len] for line in result.splitlines())
             applied.append(op_type)
 
         elif op_type == "remove_empty_lines":
-            limit = int(op.get("max_consecutive", 1))
-            if limit < len(result):
+            try:
+                limit, _ = _integer(op, "max_consecutive", 1)
+            except _SkipOperation:
+                continue
+            if limit < 0:
+                # v1.35.0 built its pattern from the number; keep its result.
+                result = re.sub(r"\n{" + str(limit + 1) + r",}", "\n" * limit, result)
+            elif limit < len(result):
                 result = re.sub(r"\n+", lambda match: match[0][:limit], result)
             applied.append(op_type)
 
@@ -771,7 +955,10 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
                 pass
 
         elif op_type == "keyword_filter":
-            keep_keywords = op.get("keep_keywords", [])
+            try:
+                keep_keywords, _ = _keywords(op)
+            except _SkipOperation:
+                continue
             if keep_keywords:
                 lines = [
                     line for line in result.splitlines() if any(kw in line for kw in keep_keywords)
