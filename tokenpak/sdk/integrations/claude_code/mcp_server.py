@@ -310,7 +310,9 @@ def _reader(tokenpak_dir: str) -> VaultIndex:
     return _snapshot(tokenpak_dir, (info.st_mtime_ns, info.st_size, info.st_ino))
 
 
-def _excerpt(content: str, query: str) -> tuple[str, int]:
+def _excerpt(
+    content: str, query: str, frequencies: dict[str, int] | None = None
+) -> tuple[str, int]:
     """Show the matching code or prose and its one-based line in the source."""
     limit = 400
     start = 0
@@ -318,7 +320,10 @@ def _excerpt(content: str, query: str) -> tuple[str, int]:
         # Prefer a specific identifier to an early match on "the" or "is".
         # Token boundaries mirror the ASCII word tokens in the BM25 index.
         terms = dict.fromkeys(re.findall(r"[a-z0-9_]+", query.lower()))
-        for term in sorted(terms, key=len, reverse=True)[:8]:
+        # A long query may have just one short hit in this document. Filter
+        # using the same block term frequencies that produced its BM25 rank.
+        candidates = (t for t in terms if frequencies is None or t in frequencies)
+        for term in sorted(candidates, key=len, reverse=True)[:8]:
             match = re.search(r"\b" + re.escape(term) + r"\b", content, re.I | re.ASCII)
             if match:
                 start = max(0, min(match.start() - limit // 3, len(content) - limit))
@@ -359,7 +364,8 @@ def _retrieve(vault_root: str, query: str, top_k: int, *, include_related: bool)
         related = []
         for block, score in index.search(query, top_k=top_k, min_score=0.0):
             content = index._get_content(block["block_id"]) or ""
-            snippet, line = _excerpt(content, query)
+            frequencies = getattr(index, "_block_tfs", {}).get(block["block_id"])
+            snippet, line = _excerpt(content, query, frequencies)
             hit = {
                 "source_path": block.get("source_path", block["block_id"]),
                 "score": round(score, 3),
