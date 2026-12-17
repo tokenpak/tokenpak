@@ -37,16 +37,16 @@ _READ_DELAYS = (0.0,) * 5 + (0.001, 0.002, 0.004, 0.008, 0.016)
 _FILE_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 
-def _read_once(path: Path, *, errors: str) -> str:
+def _read_once(path: Path, *, errors: str, encoding: str = "utf-8") -> str:
     if sys.platform != "win32":
-        return path.read_text(encoding="utf-8", errors=errors)
+        return path.read_text(encoding=encoding, errors=errors)
     with _FILE_LOCKS[hash(path) % len(_FILE_LOCKS)]:
         data = path.read_bytes()
     # Release the handle before decoding. Preserve read_text's universal newlines.
-    return data.decode("utf-8", errors=errors).replace("\r\n", "\n").replace("\r", "\n")
+    return data.decode(encoding, errors=errors).replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _read_published_text(path: Path, *, errors: str = "strict") -> str:
+def _read_published_text(path: Path, *, errors: str = "strict", encoding: str = "utf-8") -> str:
     """Read a UTF-8 vault file published by _atomic_write.
 
     On Windows the CRT may surface the brief rename window as EACCES
@@ -56,14 +56,14 @@ def _read_published_text(path: Path, *, errors: str = "strict") -> str:
     if sys.platform == "win32":
         for delay in _READ_DELAYS:
             try:
-                return _read_once(path, errors=errors)
+                return _read_once(path, errors=errors, encoding=encoding)
             except FileNotFoundError:
                 if delay:
                     raise
             except PermissionError:
                 pass
             time.sleep(delay)
-    return _read_once(path, errors=errors)
+    return _read_once(path, errors=errors, encoding=encoding)
 
 
 def _swap(tmp: Path, target: Path) -> None:

@@ -1851,6 +1851,42 @@ def _registry_file_count(db_path: str) -> int:
 
 def cmd_index(args: CommandArgs) -> None:
     """Index a directory with parallel processing and batch transactions."""
+    if getattr(args, "mcp", False):
+        from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_USAGE
+        from tokenpak.compression.core import index_directory
+        from tokenpak.vault._atomic import _read_published_text
+
+        if not args.directory or any(
+            getattr(args, name, False)
+            for name in ("watch", "reindex_all", "reindex_path", "auto_workers", "recalibrate")
+        ):
+            print("Usage: tokenpak index DIRECTORY --mcp [--status]", file=sys.stderr)
+            sys.exit(EXIT_USAGE)
+        try:
+            root = Path(args.directory).expanduser()
+            if getattr(args, "status", False):
+                manifest = root / ".tokenpak" / "mcp" / "index.json"
+                if not manifest.is_file():
+                    print("No MCP index found. Run 'tokenpak index DIRECTORY --mcp' first.")
+                    return
+                entries = json.loads(_read_published_text(manifest, encoding="utf-8-sig"))
+                if not isinstance(entries, dict) or not isinstance(entries.get("blocks"), dict):
+                    raise ValueError("Invalid MCP index.")
+                print(f"MCP index contains {len(entries['blocks'])} files.")
+                return
+            indexed = index_directory(root, for_mcp=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            error = str(exc).encode("ascii", "backslashreplace").decode("ascii")
+            print(f"Cannot open or build the MCP index. {error}", file=sys.stderr)
+            sys.exit(EXIT_FAILURE)
+        print(f"Indexed {len(indexed.blocks)} files for MCP in .tokenpak/mcp/")
+        print("Set TOKENPAK_VAULT_ROOT to the directory you indexed.")
+        for warning in indexed.warnings:
+            # The index is usable. Exit 0 and say what the next run retries.
+            text = warning.encode("ascii", "backslashreplace").decode("ascii")
+            print(f"Warning: {text}", file=sys.stderr)
+        return
+
     # --reindex-all / --reindex-path: OSS reindex flags driven by ~/.tokenpak/vault.yaml.
     if getattr(args, "reindex_all", False) or getattr(args, "reindex_path", None):
         _cmd_reindex(args)
@@ -4499,6 +4535,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_index = sub.add_parser("index", help="Index a directory")
     p_index.add_argument("directory", nargs="?", default=None, help="Directory to index")
+    p_index.add_argument(
+        "--mcp",
+        action="store_true",
+        help="Index local code and documents for MCP in .tokenpak/mcp/ (stores text copies)",
+    )
     p_index.add_argument("--status", action="store_true", help="Show indexed file count by type")
     p_index.add_argument("--budget", type=int, default=8000)
     p_index.add_argument(

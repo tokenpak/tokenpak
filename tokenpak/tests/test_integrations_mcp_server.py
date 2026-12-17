@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import sys
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from tokenpak.sdk.integrations.claude_code.mcp_server import (
     HANDLERS,
@@ -31,7 +34,7 @@ def _make_index_mock(available: bool = True, search_results=None):
     m.available = available
     m.maybe_reload.return_value = None
     m.search.return_value = search_results or []
-    m._get_content.return_value = "mock snippet content"
+    m._ranked_content.return_value = "mock snippet content"
     return m
 
 
@@ -118,6 +121,25 @@ class TestNoCorpusResponse:
 
 
 class TestSharedIndexLock:
+    def test_no_fcntl_is_a_read_only_fallback(self, tmp_path, monkeypatch):
+        monkeypatch.setitem(sys.modules, "fcntl", None)
+        with _shared_index_lock(str(tmp_path)):
+            assert not (tmp_path / ".index.lock").exists()
+
+    @pytest.mark.parametrize("acquired", [True, False])
+    def test_reader_errors_propagate_once_and_close_the_file(self, tmp_path, monkeypatch, acquired):
+        fcntl = MagicMock(LOCK_SH=1, LOCK_UN=8)
+        monkeypatch.setitem(sys.modules, "fcntl", fcntl)
+        if not acquired:
+            fcntl.flock.side_effect = OSError("unavailable")
+        with pytest.raises(OSError, match="reader failed"):
+            with _shared_index_lock(str(tmp_path)):
+                assert not fcntl.flock.call_args.args[0].closed
+                raise OSError("reader failed")
+        calls = fcntl.flock.call_args_list
+        assert [call.args[1] for call in calls] == ([1, 8] if acquired else [1])
+        assert calls[0].args[0].closed
+
     def test_yields_without_error(self, tmp_path):
         with _shared_index_lock(str(tmp_path)) as result:
             assert result is None
@@ -384,7 +406,7 @@ class TestHandleSummarizeRelatedIssues:
         monkeypatch.setenv("TOKENPAK_VAULT_ROOT", str(tmp_path))
         block = _make_block(block_id="b1", source_path="issues/TICKET-1.md")
         mock_index = _make_index_mock(search_results=[(block, 0.8)])
-        mock_index._get_content.return_value = "BM25 retrieval decision"
+        mock_index._ranked_content.return_value = "BM25 retrieval decision"
 
         with patch("tokenpak.vault.retrieval.vault_index.VaultIndex", return_value=mock_index):
             with patch(
@@ -477,7 +499,7 @@ class TestHandleBuildContextPack:
         monkeypatch.setenv("TOKENPAK_VAULT_ROOT", str(tmp_path))
         block = _make_block()
         mock_index = _make_index_mock(search_results=[(block, 0.7)])
-        mock_index._get_content.return_value = "Some relevant snippet"
+        mock_index._ranked_content.return_value = "Some relevant snippet"
 
         with patch("tokenpak.vault.retrieval.vault_index.VaultIndex", return_value=mock_index):
             with patch(
@@ -486,6 +508,7 @@ class TestHandleBuildContextPack:
             ):
                 result = _handle_build_context_pack({"query": "vault search"})
 
+        mock_index.search.assert_called_once()
         assert result["status"] == "ok"
         assert result["query"] == "vault search"
         assert "corpus_hits" in result
@@ -517,7 +540,7 @@ class TestHandlePrepareReviewPacket:
         monkeypatch.setenv("TOKENPAK_VAULT_ROOT", str(tmp_path))
         block = _make_block()
         mock_index = _make_index_mock(search_results=[(block, 0.6)])
-        mock_index._get_content.return_value = "Corpus block snippet"
+        mock_index._ranked_content.return_value = "Corpus block snippet"
 
         mock_policy = MagicMock()
         mock_policy.compact_block.return_value = "compacted text"
