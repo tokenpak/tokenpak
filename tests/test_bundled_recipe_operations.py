@@ -230,3 +230,80 @@ def test_bundled_operation_matches_and_changes_a_real_sample(name):
         "cp-notebook-output-stripping",
     }:
         json.loads(out)
+
+
+# The nine recipes whose YAML this change rewrote: flags became lists,
+# replacement_fn went away and cp-sql-normalization uses SQL options.
+CHANGED = (
+    "cp-base64-truncation",
+    "cp-html-to-text",
+    "cp-sql-normalization",
+    "gen-markdown-formatting-normalization",
+    "gen-whitespace-normalization",
+    "js-console-log-removal",
+    "js-css-in-js-extraction",
+    "js-react-prop-types-compression",
+    "py-fstring-simplification",
+)
+REPO_COPY = Path(__file__).resolve().parents[1] / "recipes" / "oss"
+
+
+@pytest.mark.parametrize("root", [ROOT, REPO_COPY], ids=["shipped", "repo-copy"])
+def test_every_runtime_reader_accepts_the_shipped_recipe_shape(root):
+    from tokenpak.compression.recipes import CompressionRecipeEngine
+    from tokenpak.services.optimization.route_recipe_policy import (
+        FidelityTier,
+        RoutePolicy,
+        _operations_safe_for_route,
+        apply_policy,
+        select_recipes,
+    )
+
+    engine = CompressionRecipeEngine()
+    engine.load_from_dir(root)
+    assert len(engine.list_recipes()) == len(CASES)
+    sample = "SELECT 1;  -- x\n\n\n\nconsole.log(1);\n#Head\n" + "Q" * 90 + "\n"
+    assert {r.name for r in engine.recipes_for_file("q.sql", sample)} >= {"cp-sql-normalization"}
+    for name in engine.list_recipes():
+        recipe = engine.get_recipe(name)
+        assert 0 <= recipe.compression_hint <= 1
+        for op in recipe.operations:
+            assert isinstance(op["type"], str) and "replacement_fn" not in op
+            assert isinstance(op.get("flags", []), list)
+        assert isinstance(recipe.matches("x.sql", sample), bool)
+        for lossless in (False, True):
+            policy = RoutePolicy(
+                route_class="probe",
+                fidelity=FidelityTier.LOSSLESS_REQUIRED if lossless else FidelityTier.SEMANTIC_SAFE,
+                recipe_names=(name,),
+                lossless_required=lossless,
+                max_lossless_hint=1.0,
+            )
+            assert [r.name for r in select_recipes(policy, engine=engine)] == [name]
+            assert isinstance(apply_policy(sample, policy, engine=engine).text, str)
+            if name in CHANGED:
+                # Live routes run only their whitelist; none of these steps is on it,
+                # before or after the rewrite, so the proxy output is unchanged.
+                assert _operations_safe_for_route(recipe, lossless) == []
+
+
+def test_changed_recipes_load_through_the_cli_and_the_proxy_preload(monkeypatch, capsys, tmp_path):
+    import sys
+
+    from tokenpak.cli import main
+    from tokenpak.compression import recipes as recipes_module
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(recipes_module, "_oss_engine", None)
+    engine = recipes_module.get_oss_engine()  # The proxy's startup preload.
+    assert set(CHANGED) <= set(engine.list_recipes())
+    assert "cp-sql-normalization" in {r.name for r in engine.recipes_for_file("q.sql")}
+    for name in CHANGED:
+        monkeypatch.setattr(sys, "argv", ["tokenpak", "demo", "--recipe", name])
+        main()
+        out = capsys.readouterr().out
+        assert f"Recipe: {name}" in out and "Operations" in out
+    sql = engine.get_recipe("cp-sql-normalization").operations
+    assert sql == [
+        {"type": "sql_uppercase_keywords", "strip_comments": True, "collapse_whitespace": True}
+    ]

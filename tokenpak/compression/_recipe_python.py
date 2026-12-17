@@ -52,11 +52,30 @@ def _dedup_all(node: ast.Assign | ast.AnnAssign) -> bool:
     return True
 
 
+# Python ends a source line only at \r\n, \r or \n. str.splitlines also
+# breaks at form feeds, U+2028 and other separators, which would shift AST
+# line numbers away from the text they describe.
+_NEWLINE = re.compile(r"\r\n|\r|\n")
+_NEWLINE_BYTES = re.compile(rb"\r\n|\r|\n")
+
+
+def _source_lines(text: str) -> list[str]:
+    """Split *text* into lines with their endings, as Python numbers them."""
+    lines = []
+    start = 0
+    for match in _NEWLINE.finditer(text):
+        lines.append(text[start : match.end()])
+        start = match.end()
+    if start < len(text):
+        lines.append(text[start:])
+    return lines
+
+
 def _imports(tree: ast.Module, text: str, op: dict[str, Any]) -> str:
     # Sort only adjacent module-level single-line imports. Comments, aliases,
     # conditional imports, future directives and unrelated statements retain
-    # their boundaries.
-    lines = text.splitlines(keepends=True)
+    # their boundaries. Each line keeps its position's original line ending.
+    lines = _source_lines(text)
     groups: list[list[tuple[int, str, str]]] = []
     last = -1
     for node in tree.body:
@@ -89,9 +108,12 @@ def _imports(tree: ast.Module, text: str, op: dict[str, Any]) -> str:
                 r[2] for r in sorted(rows, key=lambda row: (op["order"].index(row[1]), row[2]))
             ]
         if values != [r[2] for r in rows]:
-            trailing = "\n" if lines[end - 1].endswith("\n") else ""
-            lines[start:end] = ["\n".join(values) + trailing]
-    return "".join(lines)
+            endings = [line[len(line.rstrip("\r\n")) :] for line in lines[start:end]]
+            endings = endings[: len(values) - 1] + endings[-1:]
+            lines[start:end] = [value + ending for value, ending in zip(values, endings)]
+    result = "".join(lines)
+    ast.parse(result)
+    return result
 
 
 def python_preview(text: str, op: dict[str, Any]) -> str | None:
@@ -103,7 +125,9 @@ def python_preview(text: str, op: dict[str, Any]) -> str | None:
             return _imports(tree, text, op)
         data = text.encode("utf-8")
         starts = [0]
-        starts.extend(match.end() for match in re.finditer(b"\n", data))
+        starts.extend(match.end() for match in _NEWLINE_BYTES.finditer(data))
+        first_break = _NEWLINE_BYTES.search(data)
+        newline = first_break[0] if first_break else b"\n"
         edits: list[tuple[int, int, bytes]] = []
         for original in ast.walk(tree):
             replacement: ast.AST
@@ -150,7 +174,7 @@ def python_preview(text: str, op: dict[str, Any]) -> str | None:
             start = starts[first_line - 1] + original.col_offset
             end = starts[original.end_lineno - 1] + original.end_col_offset
             prefix = data[starts[first_line - 1] : start]
-            rendered = ast.unparse(replacement).encode("utf-8").replace(b"\n", b"\n" + prefix)
+            rendered = ast.unparse(replacement).encode("utf-8").replace(b"\n", newline + prefix)
             edits.append((start, end, rendered))
         if not edits:
             return text
@@ -166,5 +190,5 @@ def python_preview(text: str, op: dict[str, Any]) -> str | None:
         candidate = result.decode("utf-8")
         ast.parse(candidate)
         return candidate
-    except (SyntaxError, ValueError, RecursionError, OverflowError):
+    except (SyntaxError, ValueError, RecursionError, OverflowError, IndexError):
         return None
