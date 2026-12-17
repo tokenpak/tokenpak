@@ -18,6 +18,7 @@ Welcome to the TokenPak docs. Start here, then dive into specifics.
 | Guide | Description |
 |-------|-------------|
 | [Getting Started](getting-started.md) | Install and run in 5 minutes |
+| [MCP vault search](guides/mcp-vault.md) | Search local project notes and build review packets |
 | [CLI Reference](cli-reference.md) | All commands and flags |
 | [API Reference](API_REFERENCE.md) | Python API for programmatic use |
 

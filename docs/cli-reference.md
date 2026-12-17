@@ -120,6 +120,7 @@ Index a directory
 **Flags:**
 
 - `DIRECTORY` — Directory to index
+- `--mcp` — Index local code and documents for MCP in .tokenpak/mcp/ (stores text copies)
 - `--status` — Show indexed file count by type
 - `--budget` — default: 8000
 - `--workers`, `-w` — Parallel workers (default: 4) (default: 4)

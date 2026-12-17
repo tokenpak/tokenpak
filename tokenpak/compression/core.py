@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import importlib
 import json
 import os
 import re
+import stat
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Optional, cast
+from typing import Callable, Iterator, Optional, cast
 
 from tokenpak.vault._atomic import _atomic_write
 
@@ -138,7 +141,7 @@ def _load_ignore_patterns(vault_dir: Path) -> list[str]:
     ignore_file = vault_dir / ".tokenpakignore"
     patterns = []
     if ignore_file.exists():
-        for line in ignore_file.read_text(errors="replace").splitlines():
+        for line in ignore_file.read_text(encoding="utf-8-sig", errors="replace").splitlines():
             line = line.strip()
             if line and not line.startswith("#"):
                 patterns.append(line)
@@ -174,9 +177,15 @@ def _estimate_tokens(text: str) -> int:
 class IndexRegistry:
     """Return value of index_directory(). Has .blocks and .tokenpak_dir."""
 
-    def __init__(self, vault_dir: Path, blocks: dict[str, _BlockMetadata]):
+    def __init__(
+        self,
+        vault_dir: Path,
+        blocks: dict[str, _BlockMetadata],
+        *,
+        tokenpak_dir: Path | None = None,
+    ):
         self.vault_dir = vault_dir
-        self.tokenpak_dir = vault_dir / ".tokenpak"
+        self.tokenpak_dir = tokenpak_dir or vault_dir / ".tokenpak"
         self.blocks = blocks  # block_id -> block metadata dict
 
 
@@ -185,10 +194,71 @@ class IndexRegistry:
 # ---------------------------------------------------------------------------
 
 
+def _mcp_block_id(rel_path: str, content_hash: str) -> str:
+    # Dotted and nested paths must not collide. A changed file also needs a
+    # new ID so a failed rebuild cannot modify the last published snapshot.
+    key = (rel_path + "\0" + content_hash).encode("utf-8")
+    return "mcp-" + hashlib.sha256(key).hexdigest()[:32]
+
+
+@contextmanager
+def _mcp_writer(directory: Path) -> Iterator[None]:
+    """Allow one publisher per vault. Closing the file releases the OS lock."""
+    with (directory / ".index.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                windows = importlib.import_module("msvcrt")
+                lock.seek(0)
+                windows.locking(lock.fileno(), windows.LK_NBLCK, 1)
+            else:
+                posix = importlib.import_module("fcntl")
+                posix.flock(lock, posix.LOCK_EX | posix.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(
+                "Cannot lock the MCP index. Check for another build and retry."
+            ) from exc
+        yield
+
+
+def _old_blocks(index_file: Path, for_mcp: bool) -> dict[str, _BlockMetadata]:
+    if not index_file.exists():
+        return {}
+    try:
+        data = json.loads(index_file.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or not isinstance(data.get("blocks"), dict):
+            raise ValueError("Missing blocks")
+        blocks = cast(dict[str, _BlockMetadata], data["blocks"])
+        if for_mcp:
+            for bid, block in blocks.items():
+                if not isinstance(block, dict):
+                    raise ValueError("Invalid block")
+                path, digest = block.get("source_path"), block.get("content_hash")
+                if (
+                    not isinstance(path, str)
+                    or not isinstance(digest, str)
+                    or _mcp_block_id(path, digest) != bid
+                ):
+                    raise ValueError("Invalid block ID")
+        return blocks
+    except (ValueError, OSError, RecursionError) as exc:
+        if for_mcp:
+            raise ValueError(
+                "Cannot read the existing MCP index. Check permissions or move "
+                ".tokenpak/mcp aside before rebuilding."
+            ) from exc
+        return {}
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
 def index_directory(
     vault: Path | str,
     verbose: bool = False,
     on_progress: Optional[Callable[[str], None]] = None,
+    *,
+    for_mcp: bool = False,
 ) -> IndexRegistry:
     """Walk vault directory, build proxy-compatible index.json + blocks/*.txt.
 
@@ -196,31 +266,65 @@ def index_directory(
         vault: Path to vault root directory
         verbose: Print each indexed file
         on_progress: Optional callback(rel_path) for each file indexed
+        for_mcp: Build a separate, local code and document index for explicit MCP searches.
 
     Returns:
         IndexRegistry with .blocks and .tokenpak_dir
     """
     vault = Path(vault).expanduser().resolve()
     tokenpak_dir = vault / ".tokenpak"
+    if for_mcp:
+        if not vault.is_dir():
+            raise ValueError("Choose an existing vault directory.")
+        tokenpak_dir /= "mcp"
+        for path in (
+            tokenpak_dir,
+            tokenpak_dir / "blocks",
+            tokenpak_dir / "index.json",
+            tokenpak_dir / ".index.lock",
+            tokenpak_dir / ".bm25_cache.json",
+            vault / ".tokenpakignore",
+        ):
+            if path.resolve() != path:
+                raise ValueError("Use a local index directory and ignore file without links.")
+        tokenpak_dir.mkdir(parents=True, exist_ok=True)
+        with _mcp_writer(tokenpak_dir), ExitStack() as rollback:
+            return _build_index(vault, tokenpak_dir, verbose, on_progress, rollback=rollback)
+    return _build_index(vault, tokenpak_dir, verbose, on_progress)
+
+
+def _build_index(
+    vault: Path,
+    tokenpak_dir: Path,
+    verbose: bool,
+    on_progress: Optional[Callable[[str], None]],
+    *,
+    rollback: ExitStack | None = None,
+) -> IndexRegistry:
+    for_mcp = rollback is not None
     blocks_dir = tokenpak_dir / "blocks"
     blocks_dir.mkdir(parents=True, exist_ok=True)
 
     ignore_patterns = _load_ignore_patterns(vault)
+    if for_mcp:
+        # Local text copies should stay out of version control.
+        try:
+            with (tokenpak_dir / ".gitignore").open("x", encoding="utf-8") as ignore:
+                ignore.write("*\n")
+        except FileExistsError:
+            pass
+        ignore_patterns = [p.rstrip("/") for p in ignore_patterns]
 
     stats = {"scanned": 0, "indexed": 0, "updated": 0, "skipped": 0, "errors": 0}
     new_blocks: dict[str, _BlockMetadata] = {}
 
     # Load existing index for incremental update
     index_file = tokenpak_dir / "index.json"
-    old_blocks: dict[str, _BlockMetadata] = {}
-    if index_file.exists():
-        try:
-            old_data = cast(dict[str, object], json.loads(index_file.read_text()))
-            old_blocks = cast(dict[str, _BlockMetadata], old_data.get("blocks", {}))
-        except Exception:
-            pass
+    old_blocks = _old_blocks(index_file, for_mcp)
 
-    for dirpath, dirnames, filenames in os.walk(vault):
+    for dirpath, dirnames, filenames in os.walk(
+        vault, onerror=_raise_walk_error if for_mcp else None
+    ):
         # Prune skip dirs
         dirnames[:] = [
             d
@@ -229,6 +333,18 @@ def index_directory(
         ]
         # Skip .tokenpak itself
         dirnames[:] = [d for d in dirnames if d != ".tokenpak"]
+        if for_mcp:
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if not d.startswith(".")
+                and d.casefold() not in {"private", "secrets", "credentials"}
+                and not _is_ignored(
+                    (Path(dirpath) / d).relative_to(vault).as_posix(), ignore_patterns
+                )
+                and (Path(dirpath) / d).resolve() == Path(dirpath) / d
+            ]
+            filenames.sort()
 
         for filename in filenames:
             filepath = Path(dirpath) / filename
@@ -238,6 +354,15 @@ def index_directory(
                 continue
 
             stats["scanned"] += 1
+            if for_mcp:
+                rel_path = filepath.relative_to(vault).as_posix()
+                if (
+                    filename.startswith(".")
+                    or filepath.suffix.lower() not in _TEXT_EXTS | _CODE_EXTS
+                    or filepath.is_symlink()
+                ):
+                    stats["skipped"] += 1
+                    continue
 
             # Check ignored
             if _is_ignored(rel_path, ignore_patterns):
@@ -254,8 +379,13 @@ def index_directory(
 
             # Check size
             try:
-                size = filepath.stat().st_size
+                info = filepath.stat()
+                size = info.st_size
+                if for_mcp and not stat.S_ISREG(info.st_mode):
+                    continue
             except OSError:
+                if for_mcp:
+                    raise
                 stats["skipped"] += 1
                 continue
 
@@ -265,16 +395,24 @@ def index_directory(
 
             # Read content
             try:
-                content = filepath.read_text(encoding="utf-8", errors="ignore")
+                content = filepath.read_text(
+                    encoding="utf-8-sig" if for_mcp else "utf-8", errors="ignore"
+                )
             except OSError:
+                if for_mcp:
+                    raise
                 stats["errors"] += 1
                 continue
 
             content_hash = hashlib.sha256(content.encode()).hexdigest()
-            block_id = _make_block_id(rel_path)
+            block_id = (
+                _mcp_block_id(rel_path, content_hash) if for_mcp else _make_block_id(rel_path)
+            )
             risk_class, must_keep = _classify(rel_path)
             raw_tokens = _estimate_tokens(content)
             block_file = blocks_dir / f"{block_id}.txt"
+            if for_mcp and block_file.is_symlink():
+                raise ValueError("A linked block cannot be indexed.")
 
             # Incremental: check if content changed
             old = old_blocks.get(block_id)
@@ -285,9 +423,13 @@ def index_directory(
                 continue
 
             # Write block content file (atomic; see tokenpak/vault/_atomic.py)
+            if rollback is not None and old is None and not block_file.exists():
+                rollback.callback(block_file.unlink, missing_ok=True)
             try:
                 _atomic_write(block_file, content)
             except OSError:
+                if for_mcp:
+                    raise
                 stats["errors"] += 1
                 continue
 
@@ -314,14 +456,19 @@ def index_directory(
             if on_progress:
                 on_progress(rel_path)
 
-    # Prune blocks for files that no longer exist
-    for bid in list(new_blocks.keys()):
-        src = vault / cast(str, new_blocks[bid]["source_path"])
-        if not src.exists():
-            del new_blocks[bid]
-            block_file = blocks_dir / f"{bid}.txt"
-            if block_file.exists():
-                block_file.unlink()
+    # MCP block retirement happens only after the new manifest is visible.
+    if for_mcp:
+        if index_file.exists() and old_blocks == new_blocks and not stats["updated"]:
+            return IndexRegistry(vault, new_blocks, tokenpak_dir=tokenpak_dir)
+    else:
+        # Prune blocks for files that no longer exist
+        for bid in list(new_blocks.keys()):
+            src = vault / cast(str, new_blocks[bid]["source_path"])
+            if not src.exists():
+                del new_blocks[bid]
+                block_file = blocks_dir / f"{bid}.txt"
+                if block_file.exists():
+                    block_file.unlink()
 
     # Write index.json
     index_data = {
@@ -335,9 +482,17 @@ def index_directory(
     }
     # Atomic publish: concurrent readers must never observe a torn index.json.
     _atomic_write(index_file, json.dumps(index_data, indent=2))
+    if rollback is not None:
+        rollback.pop_all()
+        # The cache also contains terms from removed files. Invalidate it
+        # immediately, even on filesystems with coarse timestamp resolution.
+        (tokenpak_dir / ".bm25_cache.json").unlink(missing_ok=True)
+        # Only retire validated, generated IDs from the previous snapshot.
+        for retired in old_blocks.keys() - new_blocks.keys():
+            (blocks_dir / f"{retired}.txt").unlink(missing_ok=True)
 
     if verbose:
         print(f"\n✅ Index written: {index_file}")
         print(f"   Blocks: {len(new_blocks)}")
 
-    return IndexRegistry(vault, new_blocks)
+    return IndexRegistry(vault, new_blocks, tokenpak_dir=tokenpak_dir)

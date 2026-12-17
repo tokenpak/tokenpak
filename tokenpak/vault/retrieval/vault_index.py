@@ -29,9 +29,10 @@ import os
 import re
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Callable
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterator
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import Dict, List, Tuple, TypedDict, cast
 
@@ -68,10 +69,15 @@ VAULT_CACHE_MAX_BYTES: int = int(os.environ.get("TOKENPAK_VAULT_MEMORY_MAX", 256
 VAULT_CACHE_PRELOAD: int = int(os.environ.get("TOKENPAK_VAULT_CACHE_PRELOAD", 200))
 
 
-# BM25 tokenizer — lru_cache gives 50x speedup on repeated queries (search terms repeat often)
+# Cache queries only. Documents can be large and should respect the content cache budget.
 @lru_cache(maxsize=512)
 def _bm25_tokenize(text: str) -> List[str]:
     return re.findall(r"[a-z0-9_]+", text.lower())
+
+
+def _document_counts(text: str) -> tuple[dict[str, int], int]:
+    terms = re.findall(r"[a-z0-9_]+", text.lower())
+    return Counter(terms), len(terms)
 
 
 class VaultIndex:
@@ -151,7 +157,7 @@ class VaultIndex:
                     return False
             except OSError:
                 return False
-            cached = cast(dict[str, object], json.loads(cache_path.read_text()))
+            cached = cast(dict[str, object], json.loads(cache_path.read_text(encoding="utf-8-sig")))
             if cached.get("mtime") != mtime:
                 return False  # stale — index changed
             # Restore block metadata (no content stored)
@@ -181,7 +187,7 @@ class VaultIndex:
                 candidates.sort(key=lambda x: -x[2])
                 for bid, cf, _mt in candidates[:preload_n]:
                     try:
-                        content = cf.read_text(errors="replace")
+                        content = cf.read_text(encoding="utf-8", errors="replace")
                         sz = len(content.encode("utf-8"))
                         if new_cache_bytes + sz <= self._max_cache_bytes:
                             new_cache[bid] = content
@@ -262,15 +268,11 @@ class VaultIndex:
                 "_content_file": str(Path(self.tokenpak_dir) / "blocks" / f"{block_id}.txt"),
             }
             # BM25 stats
-            terms = _bm25_tokenize(content)
-            tf: Dict[str, int] = {}
-            for t in terms:
-                tf[t] = tf.get(t, 0) + 1
-            dl = len(terms)
+            tf, dl = _document_counts(content)
             block_tfs[block_id] = tf
             block_dl[block_id] = dl
             total_dl += dl
-            for t in set(terms):
+            for t in tf:
                 df[t] = df.get(t, 0) + 1
             # Fill LRU cache with all content (SQLite loads everything already)
             sz = len(content.encode("utf-8"))
@@ -324,8 +326,8 @@ class VaultIndex:
             return
 
         try:
-            data = json.loads(index_path.read_text())
-        except (json.JSONDecodeError, OSError) as e:
+            data = json.loads(index_path.read_text(encoding="utf-8-sig"))
+        except (json.JSONDecodeError, UnicodeError, OSError) as e:
             print(f"  ⚠️ Vault index load error: {e}")
             return
 
@@ -339,7 +341,7 @@ class VaultIndex:
             return  # unexpected format
 
         # Collect mtime for preload scoring
-        preload_candidates: list[tuple[str, str, float]] = []
+        preload_candidates: list[tuple[str, float]] = []
 
         # Parallel file reads — 16 workers dramatically reduce cold I/O time
         # (serial reads: ~70s cold; parallel: ~15-20s cold)
@@ -357,7 +359,7 @@ class VaultIndex:
             try:
                 if not cf.exists():
                     return None
-                content = cf.read_text(errors="replace")
+                content = cf.read_text(encoding="utf-8", errors="replace")
                 mtime = cf.stat().st_mtime
                 return (bid, bdata, content, mtime)
             except OSError:
@@ -365,12 +367,21 @@ class VaultIndex:
 
         from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 
-        with _ThreadPoolExecutor(max_workers=_PARALLEL_READ_WORKERS) as _pool:
-            _read_results = list(_pool.map(_read_one_block, list(items)))
+        def _read_batches() -> Iterator[tuple[str, dict[str, object], str, float]]:
+            # Executor.map on older Python eagerly queues every file. Limit
+            # outstanding reads to one worker batch, even with preload off.
+            pending = iter(items)
+            with _ThreadPoolExecutor(max_workers=_PARALLEL_READ_WORKERS) as pool:
+                while batch := list(islice(pending, _PARALLEL_READ_WORKERS)):
+                    for record in pool.map(_read_one_block, batch):
+                        if record is not None:
+                            yield record
 
-        for _result in _read_results:
-            if _result is None:
-                continue
+        df: Dict[str, int] = {}
+        block_tfs: Dict[str, Dict[str, int]] = {}
+        block_dl: Dict[str, int] = {}
+        total_dl = 0
+        for _result in _read_batches():
             bid, bdata, content, _mtime = _result
 
             source_value = bdata.get("source_path", bid)
@@ -390,25 +401,13 @@ class VaultIndex:
                 "_content_file": str(blocks_dir / f"{bid}.txt"),
             }
 
-            # Collect for BM25 (content used here then discarded)
-            preload_candidates.append((bid, content, _mtime))
-
-        # Precompute BM25 from content (content discarded after this pass)
-        df: Dict[str, int] = {}
-        block_tfs: Dict[str, Dict[str, int]] = {}
-        block_dl: Dict[str, int] = {}  # precomputed doc lengths
-        total_dl = 0
-
-        for bid, content, _mtime in preload_candidates:
-            terms = _bm25_tokenize(content)
-            tf: Dict[str, int] = {}
-            for t in terms:
-                tf[t] = tf.get(t, 0) + 1
-            dl = len(terms)
+            if VAULT_CACHE_PRELOAD > 0:
+                preload_candidates.append((bid, _mtime))
+            tf, dl = _document_counts(content)
             block_tfs[bid] = tf
             block_dl[bid] = dl  # store precomputed length
             total_dl += dl
-            for t in set(terms):
+            for t in tf:
                 df[t] = df.get(t, 0) + 1
 
         doc_count = len(new_blocks)
@@ -427,8 +426,16 @@ class VaultIndex:
         new_cache_bytes = 0
         preload_n = VAULT_CACHE_PRELOAD
         if preload_n > 0:
-            sorted_by_mtime = sorted(preload_candidates, key=lambda x: -x[2])[:preload_n]
-            for bid, content, _mtime in sorted_by_mtime:
+            sorted_by_mtime = sorted(preload_candidates, key=lambda x: -x[1])[:preload_n]
+            for bid, _mtime in sorted_by_mtime:
+                if new_cache_bytes >= self._max_cache_bytes:
+                    break
+                try:
+                    content = (blocks_dir / f"{bid}.txt").read_text(
+                        encoding="utf-8", errors="replace"
+                    )
+                except OSError:
+                    continue
                 content_size = len(content.encode("utf-8"))
                 if new_cache_bytes + content_size <= self._max_cache_bytes:
                     new_cache[bid] = content
@@ -487,7 +494,7 @@ class VaultIndex:
         if not content_file.exists():
             return ""
         try:
-            content = content_file.read_text(errors="replace")
+            content = content_file.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
 

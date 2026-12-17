@@ -75,6 +75,7 @@ nav:
     - Day 1 → Day 30 Journey: onboarding.md
   - Guides:
     - Proxy Setup: guides/proxy-setup.md
+    - Local MCP Vault: guides/mcp-vault.md
     - Recipe Development: guides/recipes.md
     - Telemetry & Dashboard: guides/telemetry.md
     - Dashboard — Per-Mode Views: guides/dashboard-per-mode.md
