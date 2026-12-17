@@ -85,7 +85,13 @@ def test_command_default_monitor_db_is_canonical(modname, tmp_path, monkeypatch)
 
 
 def test_command_monitor_db_respects_env_override(tmp_path, monkeypatch):
+    # Reports follow the proxy writer, which uses an override only when it names
+    # a usable monitor. Keep a profile monitor too, so the override must win.
+    profile = tmp_path / "profile"
+    _make_monitor_db(profile / "monitor.db")
+    monkeypatch.setenv("TOKENPAK_HOME", str(profile))
     custom = tmp_path / "custom.db"
+    _make_monitor_db(custom)
     monkeypatch.setenv("TOKENPAK_DB", str(custom))
 
     import tokenpak.cli.commands.budget as budget
@@ -100,6 +106,7 @@ def test_command_monitor_db_respects_env_override(tmp_path, monkeypatch):
     # And it must track a *change* to the environment, not just its value at
     # first call.
     second = tmp_path / "second.db"
+    _make_monitor_db(second)
     monkeypatch.setenv("TOKENPAK_DB", str(second))
     assert budget._monitor_db() == str(second)
 
