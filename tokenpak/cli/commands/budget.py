@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import json
-import os
+import math
 import sqlite3
+import sys
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Any, ContextManager, Optional
+
+from tokenpak.telemetry._budget_settings import (
+    BudgetSettingsError,
+    read_settings,
+    settings_path,
+    update_settings,
+    validate_settings,
+)
+from tokenpak.telemetry._spend_report import PeriodSpend, SpendView, spend_view
 
 SEP = "────────────────────────────────────────"
 
@@ -17,18 +28,10 @@ SEP = "────────────────────────�
 # every other reader. Kept as a module-level constant
 # (rather than inlined) so tests can patch ``budget._monitor_db``.
 def _default_monitor_db() -> str:
-    env = os.environ.get("TOKENPAK_DB", "").strip()
-    if env:
-        return env
-    try:
-        from tokenpak import _paths
+    from tokenpak import _paths
 
-        resolved = _paths.monitor_db(mode="read")
-        if resolved is not None:
-            return str(resolved)
-        return str(_paths.canonical_home() / "monitor.db")
-    except Exception:
-        return str(_paths.write_home() / "monitor.db")
+    resolved = _paths.monitor_db(mode="read")
+    return str(resolved) if resolved is not None else ""
 
 
 def _monitor_db() -> str:
@@ -42,55 +45,11 @@ def _monitor_db() -> str:
 
 
 def _budget_config() -> Path:
-    """Resolve the budget config at call time, across homes.
-
-    Was hardcoded to ``~/.tokenpak/budget_config.yaml``, which ignored both
-    TOKENPAK_HOME and the canonical home, and bound it at import besides.
-    """
-    try:
-        from tokenpak import _paths
-
-        found = _paths.resolve_existing("budget_config.yaml")
-        return found if found is not None else _paths.write_home() / "budget_config.yaml"
-    except Exception:
-        return _paths.write_home() / "budget_config.yaml"
+    return settings_path()
 
 
-# ---------------------------------------------------------------------------
-# Config I/O
-# ---------------------------------------------------------------------------
-
-
-def _load_config() -> dict:
-    if not _budget_config().exists():
-        return {}
-    try:
-        import yaml
-
-        with open(_budget_config()) as f:
-            return yaml.safe_load(f) or {}
-    except ImportError:
-        # Fallback: simple key: value parser
-        data = {}
-        for line in _budget_config().read_text().splitlines():
-            if ":" in line and not line.strip().startswith("#"):
-                k, _, v = line.partition(":")
-                data[k.strip()] = v.strip()
-        return data
-    except Exception:
-        return {}
-
-
-def _save_config(cfg: dict) -> None:
-    _budget_config().parent.mkdir(parents=True, exist_ok=True)
-    try:
-        import yaml
-
-        with open(_budget_config(), "w") as f:
-            yaml.dump(cfg, f, default_flow_style=False)
-    except ImportError:
-        lines = [f"{k}: {v}" for k, v in cfg.items()]
-        _budget_config().write_text("\n".join(lines) + "\n")
+def _load_config() -> dict[str, Any]:
+    return read_settings(_budget_config())
 
 
 # ---------------------------------------------------------------------------
@@ -100,29 +59,23 @@ def _save_config(cfg: dict) -> None:
 
 def _connect() -> Optional[sqlite3.Connection]:
     db = Path(_monitor_db())
-    if not db.exists():
+    if not db.is_file():
         return None
-    conn = sqlite3.connect(str(db))
+    conn = sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def _get_spent(period: str) -> float:
-    conn = _connect()
-    if not conn:
-        return 0.0
-    today = date.today()
-    if period == "daily":
-        where, params = "date(timestamp) = ?", [today.isoformat()]
-    elif period == "monthly":
-        where, params = "strftime('%Y-%m', timestamp) = ?", [today.strftime("%Y-%m")]
-    else:
-        return 0.0
-    row = conn.execute(
-        f"SELECT COALESCE(SUM(estimated_cost), 0.0) FROM requests WHERE {where}", params
-    ).fetchone()
-    conn.close()
-    return float(row[0])
+def _spend(period: str | int) -> ContextManager[SpendView]:
+    monitor = _monitor_db()
+    return spend_view(period, today=date.today(), monitor=Path(monitor) if monitor else None)
+
+
+def _get_spent(period: str, snapshot: PeriodSpend | None = None) -> float:
+    if snapshot is not None:
+        return snapshot.spent_usd or 0.0
+    with _spend(period) as view:
+        return view.summary.spent_usd or 0.0
 
 
 def _fmt_cost(c: float) -> str:
@@ -136,32 +89,13 @@ def _fmt_cost(c: float) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _budget_history(days: int = 30) -> list[dict]:
+def _budget_history(days: int = 30) -> list[dict[str, Any]]:
     """Return daily spend for the past N days."""
-    conn = _connect()
-    if not conn:
-        return []
-    since = (date.today() - timedelta(days=days - 1)).isoformat()
-    rows = conn.execute(
-        """
-        SELECT date(timestamp) AS day,
-               COUNT(*) AS requests,
-               COALESCE(SUM(estimated_cost), 0.0) AS cost_usd
-        FROM requests
-        WHERE date(timestamp) >= ?
-        GROUP BY day
-        ORDER BY day
-        """,
-        (since,),
-    ).fetchall()
-    conn.close()
-    return [
-        {"day": r["day"], "requests": r["requests"], "cost_usd": round(float(r["cost_usd"]), 6)}
-        for r in rows
-    ]
+    with _spend(days) as view:
+        return view.by_day()
 
 
-def _budget_forecast(period: str = "monthly") -> dict:
+def _budget_forecast(period: str = "monthly") -> dict[str, Any]:
     """Project remaining spend based on recent daily average."""
     history = _budget_history(days=7)
     if not history:
@@ -174,7 +108,7 @@ def _budget_forecast(period: str = "monthly") -> dict:
             "projected_additional_usd": 0.0,
             "projected_total_usd": 0.0,
         }
-    avg = sum(r["cost_usd"] for r in history) / len(history)
+    avg = sum(r["cost_usd"] for r in history) / 7
     today = date.today()
     if period == "monthly":
         # Days remaining in month (excluding today)
@@ -190,7 +124,7 @@ def _budget_forecast(period: str = "monthly") -> dict:
     return {
         "period": period,
         "daily_avg_usd": round(avg, 6),
-        "basis_days": len(history),
+        "basis_days": 7,
         "days_remaining": days_remaining,
         "already_spent_usd": round(already_spent, 6),
         "projected_additional_usd": round(projected_additional, 6),
@@ -244,7 +178,7 @@ def print_budget_status(raw: bool = False) -> None:
     print("TOKENPAK  |  Budget Status")
     print(SEP)
     if hard_stop:
-        print("  ⚠ Hard-stop ENABLED — requests will be blocked when limit exceeded")
+        print("  Hard-stop preference saved. Verify enforcement in your client.")
         print()
     for period_name, info in data.items():
         label = period_name.title()
@@ -257,7 +191,7 @@ def print_budget_status(raw: bool = False) -> None:
             limit_f = float(limit)
             pct = info["percent_used"]
             remaining = info["remaining_usd"]
-            bar_filled = int(pct / 5) if pct is not None else 0
+            bar_filled = int(min(100, pct) / 5) if pct is not None else 0
             bar = "█" * bar_filled + "░" * (20 - bar_filled)
             warn_pct = float(cfg.get("warn_at_percent", 95.0))
             alert = (
@@ -277,21 +211,21 @@ def print_budget_status(raw: bool = False) -> None:
         print()
 
 
-def _get_recent_budget_alerts(limit: int = 20) -> list[dict]:
+def _get_recent_budget_alerts(limit: int = 20) -> list[dict[str, Any]]:
     """Fetch recent budget alerts from budget_alerts table."""
     conn = _connect()
     if not conn:
         return []
-    rows = conn.execute(
-        """
+    with closing(conn):
+        rows = conn.execute(
+            """
         SELECT id, timestamp, alert_level, budget_usd, spent_usd, pct_used, message
         FROM budget_alerts
         ORDER BY id DESC
         LIMIT ?
         """,
-        (limit,),
-    ).fetchall()
-    conn.close()
+            (limit,),
+        ).fetchall()
     return [
         {
             "id": r[0],
@@ -402,78 +336,77 @@ def print_budget_forecast(raw: bool = False) -> None:
 # ---------------------------------------------------------------------------
 
 
-def run_budget_cmd(args) -> None:
-    """Dispatch handler for 'tokenpak budget' from main.py argparse."""
+def run_budget_cmd(args: object) -> None:
+    """Apply an edit or show the selected budget report."""
+    try:
+        _dispatch_budget(args)
+    except (BudgetSettingsError, OSError, sqlite3.Error, ValueError, OverflowError) as exc:
+        message = (
+            str(exc)
+            if isinstance(exc, BudgetSettingsError)
+            else "Check the budget configuration and database."
+        )
+        if getattr(args, "raw", False):
+            print(json.dumps({"available": False, "error": message}))
+        else:
+            print(f"Cannot use the budget. {message}", file=sys.stderr)
+        raise SystemExit(8) from exc
+
+
+def _dispatch_budget(args: object) -> None:
     raw = getattr(args, "raw", False)
     budget_cmd = getattr(args, "budget_cmd", None)
-
-    if budget_cmd == "set":
-        cfg = _load_config()
-        changed = []
-        daily = getattr(args, "daily", None)
-        monthly = getattr(args, "monthly", None)
-        hard_stop = getattr(args, "hard_stop", None)
-        if daily is not None:
-            cfg["daily_limit_usd"] = daily
-            changed.append(f"Daily limit: {_fmt_cost(daily)}")
-        if monthly is not None:
-            cfg["monthly_limit_usd"] = monthly
-            changed.append(f"Monthly limit: {_fmt_cost(monthly)}")
-        if hard_stop is not None:
-            cfg["hard_stop"] = hard_stop
-            changed.append(f"Hard-stop: {'enabled' if hard_stop else 'disabled'}")
-        if not changed:
-            print("Usage: tokenpak budget set --daily N --monthly N [--hard-stop]")
-            return
-        _save_config(cfg)
-        for c in changed:
-            print(f"✓ Set {c}")
-        return
-
     if budget_cmd == "clear":
-        cfg = _load_config()
         target = getattr(args, "target", None)
-        if target == "daily":
-            cfg.pop("daily_limit_usd", None)
-            _save_config(cfg)
-            print("✓ Cleared daily budget limit")
-        elif target == "monthly":
-            cfg.pop("monthly_limit_usd", None)
-            _save_config(cfg)
-            print("✓ Cleared monthly budget limit")
+        fields = {"daily": "daily_limit_usd", "monthly": "monthly_limit_usd"}
+        remove: tuple[str, ...]
+        if target in fields:
+            remove = (fields[target],)
+        elif target in ("all", None):
+            remove = (*fields.values(), "hard_stop")
         else:
-            # Clear all
-            cfg.pop("daily_limit_usd", None)
-            cfg.pop("monthly_limit_usd", None)
-            cfg.pop("hard_stop", None)
-            _save_config(cfg)
-            print("✓ Cleared all budget limits")
+            raise BudgetSettingsError("Choose daily, monthly or all.")
+        update_settings(_budget_config, {}, remove=remove)
+        print(f"Cleared {target or 'all'} budget limits. Spend history is unchanged.")
         return
 
-    if budget_cmd == "set-hard-stop":
-        enabled = getattr(args, "enabled", True)
-        cfg = _load_config()
-        cfg["hard_stop"] = enabled
-        _save_config(cfg)
-        print(f"✓ Hard-stop {'enabled' if enabled else 'disabled'}")
-        return
-
-    if budget_cmd == "alert":
-        threshold = getattr(args, "at", None)
-        warn_threshold = getattr(args, "warn_at", None)
-        if threshold is None and warn_threshold is None:
-            cfg = _load_config()
-            print(f"  Warning threshold (level 1): {cfg.get('alert_at_percent', 80.0):.0f}%")
-            print(f"  Alert threshold (level 2):   {cfg.get('warn_at_percent', 95.0):.0f}%")
+    if budget_cmd in {"set", "set-hard-stop", "alert"}:
+        updates = {}
+        if budget_cmd == "set-hard-stop":
+            updates["hard_stop"] = getattr(args, "enabled", True)
+        else:
+            for field, attr in (
+                ("daily_limit_usd", "daily"),
+                ("monthly_limit_usd", "monthly"),
+                ("alert_at_percent", "at" if budget_cmd == "alert" else "alert_at"),
+                ("warn_at_percent", "warn_at"),
+                ("hard_stop", "hard_stop"),
+            ):
+                value = getattr(args, attr, None)
+                if value is not None:
+                    updates[field] = value
+        if not updates and budget_cmd == "set":
+            print("Usage: tokenpak budget set --daily USD --monthly USD [--alert-at PCT]")
             return
-        cfg = _load_config()
-        if threshold is not None:
-            cfg["alert_at_percent"] = threshold
-            print(f"✓ Warning threshold set to {threshold}%")
-        if warn_threshold is not None:
-            cfg["warn_at_percent"] = warn_threshold
-            print(f"✓ Alert threshold set to {warn_threshold}%")
-        _save_config(cfg)
+        try:
+            validate_settings(updates)
+        except BudgetSettingsError as exc:
+            print(f"Invalid budget option. {exc}", file=sys.stderr)
+            raise SystemExit(3) from exc
+        if updates:
+            cfg = update_settings(_budget_config, updates)
+            print("Budget config saved.")
+        else:
+            cfg = _load_config()
+        for key, label in (("daily_limit_usd", "Daily"), ("monthly_limit_usd", "Monthly")):
+            limit = cfg.get(key)
+            print(f"  {label} limit: {_fmt_cost(limit) if limit is not None else 'not set'}")
+        print(f"  Alert at: {cfg.get('alert_at_percent', 80):g}%")
+        if "warn_at_percent" in cfg:
+            print(f"  Second threshold: {cfg['warn_at_percent']:g}%")
+        print(f"  Hard-stop: {'yes' if cfg.get('hard_stop') else 'no'}")
+        if cfg.get("hard_stop"):
+            print("  This preference requires an enforcing client. Check Spend Guard separately.")
         return
 
     if budget_cmd == "history":
@@ -505,49 +438,33 @@ def run_budget_cmd(args) -> None:
 from tokenpak.models import get_cheaper_alternative as _registry_get_cheaper
 
 
-def _get_model_daily_avg(days: int = 7) -> list[dict]:
-    """Return avg daily cost per model over the past N days."""
-    conn = _connect()
-    if not conn:
-        return []
-    since = (date.today() - timedelta(days=days - 1)).isoformat()
-    rows = conn.execute(
-        """
-        SELECT model,
-               COUNT(*) AS requests,
-               COALESCE(SUM(estimated_cost), 0.0) AS total_cost
-        FROM requests
-        WHERE date(timestamp) >= ?
-        GROUP BY model
-        ORDER BY total_cost DESC
-        """,
-        (since,),
-    ).fetchall()
-    conn.close()
-    return [
-        {
-            "model": r["model"] or "unknown",
-            "requests": r["requests"],
-            "total_cost": round(float(r["total_cost"]), 6),
-            "daily_avg": round(float(r["total_cost"]) / days, 6),
-        }
-        for r in rows
-    ]
+def _get_model_daily_avg(days: int = 7) -> list[dict[str, Any]]:
+    """Return average daily cost by model over the full selected window."""
+    with _spend(days) as view:
+        return [
+            {
+                "model": row["model"],
+                "requests": row["requests"],
+                "total_cost": round(row["cost_usd"], 6),
+                "daily_avg": round(row["cost_usd"] / days, 6),
+            }
+            for row in view.by_model()
+        ]
 
 
-def _calc_burn_rate() -> dict:
+def _calc_burn_rate() -> dict[str, Any]:
     """Calculate daily/weekly/monthly burn rate from history."""
     h7 = _budget_history(days=7)
     h30 = _budget_history(days=30)
     today_cost = next((r["cost_usd"] for r in h7 if r["day"] == date.today().isoformat()), 0.0)
-    daily_avg_7d = sum(r["cost_usd"] for r in h7) / max(len(h7), 1)
+    daily_avg_7d = sum(r["cost_usd"] for r in h7) / 7
     weekly_avg = daily_avg_7d * 7
     monthly_projection = daily_avg_7d * 30
     # 7-day trend: compare last 7 days vs prior 7 days
     last7 = sum(r["cost_usd"] for r in h7)
-    # Prior 7 days = days 8-14 ago (pull from h30)
-    prior7_start = (date.today() - timedelta(days=14)).isoformat()
-    prior7_end = (date.today() - timedelta(days=8)).isoformat()
+    # Compare adjacent seven-day windows, counting today as day zero.
+    prior7_start = (date.today() - timedelta(days=13)).isoformat()
+    prior7_end = (date.today() - timedelta(days=7)).isoformat()
     prior7 = sum(r["cost_usd"] for r in h30 if prior7_start <= r["day"] <= prior7_end)
     if prior7 > 0:
         trend_pct = (last7 - prior7) / prior7 * 100
@@ -564,17 +481,23 @@ def _calc_burn_rate() -> dict:
     }
 
 
-def _calc_depletion_eta(monthly_limit: float | None, burn: dict) -> dict | None:
+def _calc_depletion_eta(
+    monthly_limit: float | None, burn: dict[str, Any], *, spent: float | None = None
+) -> dict[str, Any] | None:
     """Calculate when budget will be depleted based on burn rate."""
     if not monthly_limit or monthly_limit <= 0:
         return None
-    spent = _get_spent("monthly")
-    remaining = monthly_limit - spent
+    if spent is None:
+        spent = _get_spent("monthly")
+    remaining = max(0.0, monthly_limit - spent)
     daily_avg = burn["daily_avg_7d"]
     if daily_avg <= 0:
         return {"days_remaining": None, "eta_date": None, "remaining_usd": round(remaining, 4)}
-    days_to_depletion = remaining / daily_avg
-    eta_date = date.today() + timedelta(days=days_to_depletion)
+    days_to_depletion = max(0.0, remaining / daily_avg)
+    today = date.today()
+    if not math.isfinite(days_to_depletion) or days_to_depletion > (today.max - today).days:
+        return {"days_remaining": None, "eta_date": None, "remaining_usd": round(remaining, 4)}
+    eta_date = today + timedelta(days=days_to_depletion)
     return {
         "days_remaining": round(days_to_depletion, 1),
         "eta_date": f"{eta_date:%b} {eta_date.day}",
@@ -583,7 +506,7 @@ def _calc_depletion_eta(monthly_limit: float | None, burn: dict) -> dict | None:
     }
 
 
-def _generate_suggestions(burn: dict, model_breakdown: list[dict]) -> list[str]:
+def _generate_suggestions(burn: dict[str, Any], model_breakdown: list[dict[str, Any]]) -> list[str]:
     """Generate actionable throttle suggestions based on usage patterns."""
     suggestions: list[str] = []
     daily_avg = burn["daily_avg_7d"]
@@ -599,11 +522,10 @@ def _generate_suggestions(burn: dict, model_breakdown: list[dict]) -> list[str]:
                 f"Switch {entry['model']} → {cheaper} on low-priority queries "
                 f"(-{_fmt_cost(savings)}/day)"
             )
-    # Suggestion 2: Enable compression if not already implied
+    # Avoid projecting savings without an applicable price comparison.
     if daily_avg > 0.05 and not suggestions:
         suggestions.append(
-            f"Enable aggressive compression on high-volume agents "
-            f"(est. -{_fmt_cost(daily_avg * 0.25)}/day)"
+            "Review high-volume requests with tokenpak cache-audit before changing your workload."
         )
     # Suggestion 3: Trend-based warning
     if burn["trend_7d_pct"] > 20:
@@ -616,13 +538,23 @@ def _generate_suggestions(burn: dict, model_breakdown: list[dict]) -> list[str]:
 
 def print_budget_intelligence(raw: bool = False) -> None:
     """Show budget intelligence: burn rate, ETA, trend, suggestions."""
+    from tokenpak.cli._spend import display_field
+    from tokenpak.cli._ui import unicode_safe
+
     cfg = _load_config()
     monthly_limit = cfg.get("monthly_limit_usd")
     monthly_limit_f = float(monthly_limit) if monthly_limit else None
-    monthly_spent = _get_spent("monthly")
-
+    with _spend("monthly") as view:
+        snapshot = view.summary
+        monthly_spent = _get_spent("monthly", snapshot)
+    # Preserve the legacy zero baseline for an empty profile. If observed
+    # requests lack prices, do not claim that the entire limit remains.
+    uncertain = snapshot.unpriced > 0 or bool(snapshot.rows and not snapshot.priced)
+    remaining = None
+    if monthly_limit_f and (not uncertain or monthly_spent >= monthly_limit_f):
+        remaining = max(0.0, monthly_limit_f - monthly_spent)
     burn = _calc_burn_rate()
-    eta = _calc_depletion_eta(monthly_limit_f, burn)
+    eta = None if uncertain else _calc_depletion_eta(monthly_limit_f, burn, spent=monthly_spent)
     model_breakdown = _get_model_daily_avg(days=7)
     suggestions = _generate_suggestions(burn, model_breakdown)
 
@@ -637,9 +569,10 @@ def print_budget_intelligence(raw: bool = False) -> None:
 
     if raw:
         output = {
+            **snapshot.coverage(),
             "monthly_budget_usd": monthly_limit_f,
-            "spent_mtd_usd": round(monthly_spent, 4),
-            "remaining_usd": round(monthly_limit_f - monthly_spent, 4) if monthly_limit_f else None,
+            "spent_mtd_usd": round(monthly_spent, 4) if not uncertain or snapshot.priced else None,
+            "remaining_usd": round(remaining, 4) if remaining is not None else None,
             "burn_rate": {
                 "daily_avg_7d": burn["daily_avg_7d"],
                 "weekly_avg": burn["weekly_avg"],
@@ -649,20 +582,29 @@ def print_budget_intelligence(raw: bool = False) -> None:
             "trend_7d_pct": trend_pct,
             "suggestions": suggestions,
         }
-        print(json.dumps(output, indent=2))
+        print(json.dumps(output, indent=2, allow_nan=False))
         return
 
     print("TOKENPAK  |  Budget Intelligence")
-    print(SEP)
+    print(SEP if unicode_safe() else "-" * 40)
     print()
-    # Budget overview
+    print(f"  Source: {snapshot.source} | {snapshot.priced} priced | {snapshot.failed} failed")
+    if not snapshot.priced and snapshot.spent_usd is None:
+        print("  No usable cost measurements.")
+    if snapshot.unpriced:
+        print(f"  Incomplete. {snapshot.unpriced} requests have no usable estimate.")
+    spent_label = _fmt_cost(monthly_spent) if snapshot.spent_usd is not None else "unavailable"
     if monthly_limit_f:
-        remaining = monthly_limit_f - monthly_spent
         print(f"  {'Monthly Budget:':<26}{_fmt_cost(monthly_limit_f)}")
-        print(f"  {'Spent (MTD):':<26}{_fmt_cost(monthly_spent)}")
-        print(f"  {'Remaining:':<26}{_fmt_cost(remaining)}")
+        print(f"  {'Spent (MTD):':<26}{spent_label}")
+        remaining_label = (
+            _fmt_cost(remaining)
+            if remaining is not None and snapshot.spent_usd is not None
+            else "unknown"
+        )
+        print(f"  {'Remaining:':<26}{remaining_label}")
     else:
-        print(f"  {'Spent (MTD):':<26}{_fmt_cost(monthly_spent)}")
+        print(f"  {'Spent (MTD):':<26}{spent_label}")
         print(f"  {'Monthly Budget:':<26}not set")
     print()
     # Burn rate + ETA
@@ -672,15 +614,17 @@ def print_budget_intelligence(raw: bool = False) -> None:
             f"  {'Budget Depletion ETA:':<26}{eta['days_remaining']:.1f} days ({eta['eta_date']})"
         )
     elif monthly_limit_f:
-        print(f"  {'Budget Depletion ETA:':<26}N/A (burn rate too low)")
+        print(f"  {'Budget Depletion ETA:':<26}N/A (insufficient spend data)")
     print()
+    if not unicode_safe():
+        trend_str = trend_str.replace("→", "-").replace("▲", "up").replace("▼", "down")
     print(f"  {'Trend (7d):':<26}{trend_str}")
     print()
     # Suggestions
     if suggestions:
         print("  Suggestions:")
         for i, s in enumerate(suggestions, 1):
-            print(f"  {i}. {s}")
+            print(f"  {i}. {display_field(s)}")
     else:
-        print("  No suggestions — usage looks optimal.")
+        print("  No suggestions for this period.")
     print()
