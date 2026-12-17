@@ -283,7 +283,7 @@ def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
         with closing(sqlite3.connect(readonly_uri(db), uri=True, timeout=2)) as conn:
             conn.row_factory = sqlite3.Row
             if conn.execute(
-                "SELECT 1 FROM pragma_table_info('requests') WHERE name = 'cache_origin'"
+                "SELECT 1 FROM pragma_table_info('requests') WHERE lower(name) = 'cache_origin'"
             ).fetchone():
                 totals = _savings_totals(conn, window)
                 return MonitorSavingsData(

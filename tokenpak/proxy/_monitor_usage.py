@@ -103,10 +103,14 @@ def metadata_rows(
         "cache_invalidations": ("FROM cache_invalidations", event_columns),
         "cache_invalidator_events": ("FROM cache_invalidator_events", event_columns),
     }[table]
-    available = {r[1] for r in conn.execute("SELECT * FROM pragma_table_info(?)", (table,))}
+    # SQLite matches column names without regard to case; so must this check.
+    available = {
+        str(r[1]).lower() for r in conn.execute("SELECT * FROM pragma_table_info(?)", (table,))
+    }
     if table == "requests" and not {"model", "timestamp"}.intersection(available):
         raise ValueError("Expected a TokenPak requests table")
-    selected = ", ".join(c for c in allowed if c in columns and c in available)
+    # Alias each column, so rows use the lower-case names whatever the schema declares.
+    selected = ", ".join(f"{c} AS {c}" for c in allowed if c in columns and c in available)
     if not selected:
         return ()
     filters = []

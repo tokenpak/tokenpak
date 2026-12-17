@@ -80,7 +80,9 @@ def cmd_cache_audit(args: Any) -> int | None:
 
     for line in section_header("TokenPak Prompt-Cache Audit", f"({win})"):
         print(line)
-    if not s["requests"]:
+    # Invalidations are recorded before a request completes, so show them even
+    # when no request in the window succeeded.
+    if not s["requests"] and not report["invalidations"]:
         for rec in report["recommendations"]:
             print(console_text(f"  {rec}"))
         if db_path is None:
