@@ -1878,6 +1878,10 @@ def cmd_index(args: CommandArgs) -> None:
             sys.exit(EXIT_FAILURE)
         print(f"Indexed {len(indexed.blocks)} files for MCP in .tokenpak/mcp/")
         print("Set TOKENPAK_VAULT_ROOT to the directory you indexed.")
+        for warning in indexed.warnings:
+            # The index is usable. Exit 0 and say what the next run retries.
+            text = warning.encode("ascii", "backslashreplace").decode("ascii")
+            print(f"Warning: {text}", file=sys.stderr)
         return
 
     # --reindex-all / --reindex-path: OSS reindex flags driven by ~/.tokenpak/vault.yaml.

@@ -23,6 +23,7 @@ __all__ = (
 )
 
 
+import hashlib
 import json
 import math
 import os
@@ -80,6 +81,21 @@ def _document_counts(text: str) -> tuple[dict[str, int], int]:
     return Counter(terms), len(terms)
 
 
+def _read_text(path: Path) -> str:
+    """Read index.json or the BM25 cache."""
+    return path.read_text(encoding="utf-8-sig")
+
+
+def _read_block(path: Path) -> str:
+    """Read one block. Every block read uses this decoding, so term counts compare."""
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _manifest_digest(text: str) -> str:
+    """Identify one published manifest. compression.core uses the same value."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 class VaultIndex:
     """
     Read-only BM25-searchable index loaded from .tokenpak/index.json + blocks/.
@@ -108,6 +124,10 @@ class VaultIndex:
         self._cache_evictions: int = 0
         # Background load state
         self._ready: bool = False
+        # The manifest behind the loaded snapshot, and whether a block could
+        # not be read or a newer manifest appeared while it loaded.
+        self._manifest_digest: str | None = None
+        self._incomplete: bool = False
 
     @property
     def available(self) -> bool:
@@ -118,9 +138,12 @@ class VaultIndex:
         return self._ready
 
     def maybe_reload(self) -> None:
-        """Reload if index file changed or enough time passed."""
+        """Reload if index file changed or enough time passed.
+
+        An incomplete snapshot is loaded again on the next call.
+        """
         now = time.time()
-        if now - self._last_loaded < VAULT_INDEX_RELOAD_INTERVAL:
+        if not self._incomplete and now - self._last_loaded < VAULT_INDEX_RELOAD_INTERVAL:
             return
 
         index_path = self.tokenpak_dir / "index.json"
@@ -129,7 +152,7 @@ class VaultIndex:
 
         try:
             mtime = index_path.stat().st_mtime
-            if mtime == self._last_mtime and self.blocks:
+            if mtime == self._last_mtime and self.blocks and not self._incomplete:
                 self._last_loaded = now
                 return
         except OSError:
@@ -142,10 +165,13 @@ class VaultIndex:
         """Return path for BM25 precomputed cache file."""
         return index_path.parent / ".bm25_cache.json"
 
-    def _try_load_bm25_cache(self, index_path: Path, mtime: float) -> bool:
+    def _try_load_bm25_cache(
+        self, index_path: Path, mtime: float, digest: str | None = None
+    ) -> bool:
         """
         Try to load precomputed BM25 state from cache file.
-        Returns True and populates self if cache is valid (mtime matches).
+        Returns True and populates self if the cache was built from the
+        current manifest (same text digest and mtime).
         Returns False if cache is missing, stale, or corrupt.
         """
         cache_path = self._bm25_cache_path(index_path)
@@ -157,11 +183,19 @@ class VaultIndex:
                     return False
             except OSError:
                 return False
-            cached = cast(dict[str, object], json.loads(cache_path.read_text(encoding="utf-8-sig")))
-            if cached.get("mtime") != mtime:
+            if digest is None:
+                digest = _manifest_digest(_read_text(index_path))
+            cached = cast(dict[str, object], json.loads(_read_text(cache_path)))
+            # A reader that loaded an older manifest can save its cache after a
+            # rebuild. Timestamps can match, so compare the manifest digest.
+            if cached.get("manifest") != digest or cached.get("mtime") != mtime:
                 return False  # stale — index changed
-            # Restore block metadata (no content stored)
-            self.blocks = cast(Dict[str, VaultBlock], cached["blocks"])
+            # Restore block metadata (no content stored). The vault may have moved.
+            blocks = cast(Dict[str, VaultBlock], cached["blocks"])
+            blocks_dir = index_path.parent / "blocks"
+            for bid, block in blocks.items():
+                block["_content_file"] = str(blocks_dir / f"{bid}.txt")
+            self.blocks = blocks
             self._df = cast(Dict[str, int], cached["df"])
             self._block_tfs = cast(Dict[str, Dict[str, int]], cached["block_tfs"])
             self._block_dl = cast(Dict[str, int], cached["block_dl"])
@@ -170,8 +204,9 @@ class VaultIndex:
             cached_inverted = cast(Dict[str, List[str]], cached["inverted"])
             self._inverted = {term: set(block_ids) for term, block_ids in cached_inverted.items()}
             self._last_mtime = mtime
+            self._manifest_digest = digest
+            self._incomplete = False
             # Rebuild LRU cache from blocks dir (preload top-N recent)
-            blocks_dir = index_path.parent / "blocks"
             preload_n = VAULT_CACHE_PRELOAD
             new_cache: OrderedDict[str, str] = OrderedDict()
             new_cache_bytes = 0
@@ -187,7 +222,7 @@ class VaultIndex:
                 candidates.sort(key=lambda x: -x[2])
                 for bid, cf, _mt in candidates[:preload_n]:
                     try:
-                        content = cf.read_text(encoding="utf-8", errors="replace")
+                        content = _read_block(cf)
                         sz = len(content.encode("utf-8"))
                         if new_cache_bytes + sz <= self._max_cache_bytes:
                             new_cache[bid] = content
@@ -210,11 +245,16 @@ class VaultIndex:
             print(f"  ⚠️ BM25 cache load failed ({e}), rebuilding...")
             return False
 
-    def _save_bm25_cache(self, index_path: Path, mtime: float) -> None:
+    def _save_bm25_cache(self, index_path: Path, mtime: float, digest: str | None = None) -> None:
         """Persist BM25 precomputed state to cache file for fast future loads."""
+        digest = digest or self._manifest_digest
+        if digest is None:
+            return  # A cache must name the manifest it was built from.
         cache_path = self._bm25_cache_path(index_path)
         try:
             payload = {
+                # Keep first: compression.core reads this prefix to find stale caches.
+                "manifest": digest,
                 "mtime": mtime,
                 "blocks": self.blocks,
                 "df": self._df,
@@ -321,12 +361,13 @@ class VaultIndex:
             self._load_from_sqlite(db_path)
             return
 
-        # Fast path: load from precomputed BM25 cache if index unchanged
-        if self._try_load_bm25_cache(index_path, mtime):
-            return
-
         try:
-            data = json.loads(index_path.read_text(encoding="utf-8-sig"))
+            manifest = _read_text(index_path)
+            digest = _manifest_digest(manifest)
+            # Fast path: load from precomputed BM25 cache if index unchanged
+            if self._try_load_bm25_cache(index_path, mtime, digest):
+                return
+            data = json.loads(manifest)
         except (json.JSONDecodeError, UnicodeError, OSError) as e:
             print(f"  ⚠️ Vault index load error: {e}")
             return
@@ -334,7 +375,7 @@ class VaultIndex:
         blocks_dir = self.tokenpak_dir / "blocks"
         new_blocks: Dict[str, VaultBlock] = {}
 
-        raw_blocks = data.get("blocks", {})
+        raw_blocks = data.get("blocks", {}) if isinstance(data, dict) else None
         if isinstance(raw_blocks, dict):
             items = cast(dict[object, object], raw_blocks).items()
         else:
@@ -349,7 +390,7 @@ class VaultIndex:
 
         def _read_one_block(
             bid_bdata: tuple[object, object],
-        ) -> tuple[str, dict[str, object], str, float] | None:
+        ) -> tuple[str, dict[str, object], str, float] | OSError | None:
             raw_bid, raw_bdata = bid_bdata
             if not isinstance(raw_bdata, dict):
                 return None
@@ -357,17 +398,15 @@ class VaultIndex:
             bdata = cast(dict[str, object], raw_bdata)
             cf = blocks_dir / f"{bid}.txt"
             try:
-                if not cf.exists():
-                    return None
-                content = cf.read_text(encoding="utf-8", errors="replace")
+                content = _read_block(cf)
                 mtime = cf.stat().st_mtime
-                return (bid, bdata, content, mtime)
-            except OSError:
-                return None
+            except OSError as exc:
+                return exc
+            return (bid, bdata, content, mtime)
 
         from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 
-        def _read_batches() -> Iterator[tuple[str, dict[str, object], str, float]]:
+        def _read_batches() -> Iterator[tuple[str, dict[str, object], str, float] | OSError]:
             # Executor.map on older Python eagerly queues every file. Limit
             # outstanding reads to one worker batch, even with preload off.
             pending = iter(items)
@@ -381,7 +420,14 @@ class VaultIndex:
         block_tfs: Dict[str, Dict[str, int]] = {}
         block_dl: Dict[str, int] = {}
         total_dl = 0
+        unread = 0
         for _result in _read_batches():
+            if isinstance(_result, OSError):
+                # A missing copy stays out, as before. Any other error, such
+                # as a lock held by another program, can clear by the next call.
+                if not isinstance(_result, FileNotFoundError):
+                    unread += 1
+                continue
             bid, bdata, content, _mtime = _result
 
             source_value = bdata.get("source_path", bid)
@@ -431,15 +477,21 @@ class VaultIndex:
                 if new_cache_bytes >= self._max_cache_bytes:
                     break
                 try:
-                    content = (blocks_dir / f"{bid}.txt").read_text(
-                        encoding="utf-8", errors="replace"
-                    )
+                    content = _read_block(blocks_dir / f"{bid}.txt")
                 except OSError:
                     continue
                 content_size = len(content.encode("utf-8"))
                 if new_cache_bytes + content_size <= self._max_cache_bytes:
                     new_cache[bid] = content
                     new_cache_bytes += content_size
+
+        # A rebuild may have published a newer manifest and retired blocks
+        # while this one loaded. Never save terms from a superseded manifest.
+        try:
+            superseded = _manifest_digest(_read_text(index_path)) != digest
+        except (UnicodeError, OSError):
+            superseded = True
+        incomplete = bool(unread) or superseded
 
         # Atomic swap — all heavy work done above, lock held briefly
         with self._lock:
@@ -451,6 +503,8 @@ class VaultIndex:
             self._doc_count = doc_count
             self._inverted = inverted
             self._last_mtime = mtime
+            self._manifest_digest = digest
+            self._incomplete = incomplete
             self._content_cache = new_cache
             self._cache_bytes = new_cache_bytes
             # Reset counters on reload
@@ -464,8 +518,16 @@ class VaultIndex:
             f" | cache preloaded: {len(new_cache)} blocks ({new_cache_bytes // 1024 // 1024}MB)"
         )
 
+        if incomplete:
+            # Keep this snapshot in memory only. The next call loads again.
+            print(
+                f"  ⚠️ Vault index incomplete ({unread} unreadable blocks"
+                f"{', index changed' if superseded else ''}); retrying on next load"
+            )
+            return
+
         # Persist BM25 state for fast future loads
-        self._save_bm25_cache(index_path, mtime)
+        self._save_bm25_cache(index_path, mtime, digest)
 
     def _enforce_cache_limit(self) -> None:
         """Evict LRU entries until cache is within byte limit. Must be called with lock held."""
@@ -476,6 +538,32 @@ class VaultIndex:
 
     def _get_content(self, block_id: str) -> str:
         """Fetch block content from LRU cache (Tier 2) or disk (Tier 3)."""
+        content = self._read_content(block_id)
+        return "" if content is None else content
+
+    def _ranked_content(self, block_id: str) -> str | None:
+        """Return the text this snapshot ranked, or None if it is gone or has changed.
+
+        A rebuild can retire or rewrite a block between search() and this read.
+        """
+        expected = self._block_tfs.get(block_id)
+        content = self._read_content(block_id)
+        if content is None or expected is None:
+            return None
+        terms, length = _document_counts(content)
+        if length != self._block_dl.get(block_id) or terms != expected:
+            return None
+        return content
+
+    def _is_current(self) -> bool:
+        """Return True while the loaded snapshot matches the published manifest."""
+        try:
+            text = _read_text(self.tokenpak_dir / "index.json")
+        except (UnicodeError, OSError):
+            return False
+        return self._manifest_digest == _manifest_digest(text)
+
+    def _read_content(self, block_id: str) -> str | None:
         with self._lock:
             if block_id in self._content_cache:
                 # Cache hit — move to end (most recently used)
@@ -487,16 +575,13 @@ class VaultIndex:
             self._cache_misses += 1
 
         # Cache miss — read from disk (Tier 3), outside lock to avoid blocking search
-        block = self.blocks.get(block_id)
-        if not block:
-            return ""
-        content_file = Path(block.get("_content_file", ""))
-        if not content_file.exists():
-            return ""
+        if not self.blocks.get(block_id):
+            return None
+        # Use the current directory. Paths restored from a cache can predate a move.
         try:
-            content = content_file.read_text(encoding="utf-8", errors="replace")
+            content = _read_block(self.tokenpak_dir / "blocks" / f"{block_id}.txt")
         except OSError:
-            return ""
+            return None
 
         # Insert into cache
         content_size = len(content.encode("utf-8"))
