@@ -103,4 +103,4 @@ curl -s http://127.0.0.1:8766/v1/messages/reroute \
 
 ### Inline Bypass in `enforce` Mode
 
-When `reroute.mode: enforce` pauses a request with HTTP `402`, either start a fresh session using the returned `seed_prompt`, or prepend `[TIP: reroute=skip]` (or `[TIP: allow=once]`) to the message to continue the current session. TokenPak strips the `[TIP: ...]` prefix before forwarding upstream.
+When `reroute.mode: enforce` pauses a request with HTTP `402`, either start a fresh session using the returned `seed_prompt`, or prepend `[TIP: reroute=skip]` (or `[TIP: allow=once]`) to the latest user message to continue the current session. This works the same for Messages, Chat Completions and Responses requests, including a Responses `input` string. TokenPak strips the `[TIP: ...]` prefix before forwarding upstream.
