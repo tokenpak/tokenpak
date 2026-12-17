@@ -57,9 +57,18 @@ def _content_parts(value: object) -> Iterator[tuple[str, bool]]:
         elif isinstance(block, list):
             pending.extend((item, marked) for item in reversed(block))
         elif isinstance(block, Mapping):
-            marked = marked or bool(block.get("cache_control"))
+            if block.get("cache_control"):
+                # A marker counts even on a block with no text, such as an image.
+                marked = True
+                yield "", marked
             kind = block.get("type")
-            if kind in ("tool_use", "server_tool_use", "function_call", "custom_tool_call"):
+            if kind in (
+                "tool_use",
+                "server_tool_use",
+                "mcp_tool_use",
+                "function_call",
+                "custom_tool_call",
+            ):
                 for argument in _function_text(block):
                     yield argument, marked
             elif kind in ("function_call_output", "custom_tool_call_output"):
@@ -81,7 +90,7 @@ def _content_parts(value: object) -> Iterator[tuple[str, bool]]:
                 thought = block.get("thinking")
                 if isinstance(thought, str) and thought:
                     yield thought, marked
-            elif kind in ("message", "tool_result", "search_result"):
+            elif kind in ("message", "tool_result", "mcp_tool_result", "search_result"):
                 pending.append((block.get("content"), marked))
 
 
@@ -95,6 +104,8 @@ def _tool_parts(tools: object) -> Iterator[tuple[str, bool]]:
         if not isinstance(function, Mapping):
             continue
         marked = bool(tool.get("cache_control") or function.get("cache_control"))
+        if marked:
+            yield "", marked
         for field in ("name", "description"):
             value = function.get(field)
             if isinstance(value, str) and value:
@@ -122,7 +133,10 @@ def _message_parts(message: object) -> Iterator[tuple[str, bool]]:
 
 
 def request_parts(body: Mapping[str, Any]) -> Iterator[tuple[Section, str, bool]]:
-    """Yield the section, text and explicit cache marker of each component."""
+    """Yield the section, text and explicit cache marker of each component.
+
+    A marked block yields empty text as well, so a marker never depends on text.
+    """
     for text, marked in _content_parts(body.get("system", body.get("instructions"))):
         yield "system", text, marked
     for text, marked in _tool_parts(body.get("tools", body.get("functions"))):

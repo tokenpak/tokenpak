@@ -285,3 +285,193 @@ def test_request_shape_errors_remain_local(method, data):
     assert result["error"]["type"] == "invalid_request_error"
     assert "messages" in result["error"]["message"]
     assert "input" in result["error"]["message"]
+
+
+_MARK = {"type": "ephemeral"}
+# Blocks that carry no counted text, and blocks that do. origin/main found a
+# marker on each of them when it sat in a system list, a tool or message content.
+_MARKER_BLOCKS = {
+    "text": {"type": "text", "text": "hello"},
+    "empty text": {"type": "text", "text": ""},
+    "image": {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+    "image url": {"type": "image", "source": {"type": "url", "url": "https://example.invalid/a"}},
+    "pdf": {"type": "document", "source": {"type": "base64", "data": "AAAA"}},
+    "text document": {"type": "document", "source": {"type": "text", "data": "doc"}},
+    "empty tool result": {"type": "tool_result", "tool_use_id": "t"},
+    "empty string result": {"type": "tool_result", "tool_use_id": "t", "content": ""},
+    "empty list result": {"type": "tool_result", "tool_use_id": "t", "content": []},
+    "image result": {
+        "type": "tool_result",
+        "tool_use_id": "t",
+        "content": [{"type": "image", "source": {"type": "base64", "data": "AAAA"}}],
+    },
+    "tool result": {"type": "tool_result", "tool_use_id": "t", "content": "out"},
+    "tool use": {"type": "tool_use", "id": "t", "name": "get", "input": {"k": 1}},
+    "empty tool use": {"type": "tool_use", "id": "t", "name": "", "input": {}},
+    "empty thinking": {"type": "thinking", "thinking": "", "signature": "s"},
+    "redacted thinking": {"type": "redacted_thinking", "data": "opaque"},
+    "container upload": {"type": "container_upload", "file_id": "f"},
+    "unknown": {"type": "something_new"},
+    "no type": {},
+    "mcp tool use": {"type": "mcp_tool_use", "id": "m", "name": "echo", "input": {"q": "x"}},
+    "mcp tool result": {
+        "type": "mcp_tool_result",
+        "tool_use_id": "m",
+        "content": [{"type": "text", "text": "res"}],
+    },
+    "empty mcp tool result": {"type": "mcp_tool_result", "tool_use_id": "m", "content": []},
+    "web search result": {"type": "web_search_tool_result", "tool_use_id": "w", "content": []},
+}
+
+
+def _main_has_cache_markers(body):
+    """origin/main's marker check in decompose_request_tokens, kept as the reference."""
+    found = False
+    system = body.get("system", "")
+    if isinstance(system, list):
+        for block in system:
+            if isinstance(block, dict) and block.get("cache_control"):
+                found = True
+    for tool in body.get("tools") or []:
+        if isinstance(tool, dict) and tool.get("cache_control"):
+            found = True
+    for msg in body.get("messages") or []:
+        content = msg.get("content", "") if isinstance(msg, dict) else ""
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("cache_control"):
+                    found = True
+    return found
+
+
+def _unmarked(value):
+    if isinstance(value, dict):
+        return {k: _unmarked(v) for k, v in value.items() if k != "cache_control"}
+    if isinstance(value, list):
+        return [_unmarked(v) for v in value]
+    return value
+
+
+def _marker_bodies(block):
+    marked = {**block, "cache_control": _MARK}
+    return {
+        "system": {"system": [marked], "messages": [{"role": "user", "content": "q"}]},
+        "history": {
+            "messages": [
+                {"role": "user", "content": [marked]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "next"},
+            ]
+        },
+        "current": {
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, marked]}]
+        },
+        "unmarked": {"messages": [{"role": "user", "content": [block]}]},
+        "falsy marker": {
+            "messages": [{"role": "user", "content": [{**block, "cache_control": {}}]}]
+        },
+    }
+
+
+@pytest.mark.parametrize("place", ["system", "history", "current", "unmarked", "falsy marker"])
+@pytest.mark.parametrize("name", list(_MARKER_BLOCKS))
+def test_cache_markers_are_found_as_on_main_whether_or_not_a_block_has_text(
+    name, place, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(token_cache, "count_tokens", len)
+    body = _marker_bodies(_MARKER_BLOCKS[name])[place]
+    *_, marked = decompose_request_tokens(body)
+    assert marked is _main_has_cache_markers(body)
+    assert marked is (place in ("system", "history", "current"))
+    # A marker adds no text: the count and the forecast match the unmarked request.
+    plain = _unmarked(body)
+    assert not _main_has_cache_markers(plain)
+    assert forecast.count_request_tokens(body) == forecast.count_request_tokens(plain)
+    report = forecast.build_forecast_response(body, tmp_path / "missing.db")
+    assert report["input_tokens"] == forecast.count_request_tokens(plain)
+
+
+@pytest.mark.parametrize(
+    "tool,expected",
+    [
+        ({"name": "t", "cache_control": _MARK}, True),
+        ({"cache_control": _MARK}, True),
+        ({"name": None, "description": None, "input_schema": None, "cache_control": _MARK}, True),
+        ({"type": "function", "function": {"name": "t"}, "cache_control": _MARK}, True),
+        ({"name": "t"}, False),
+        ({"name": "t", "cache_control": None}, False),
+    ],
+)
+def test_tool_markers_are_found_as_on_main(tool, expected, monkeypatch):
+    monkeypatch.setattr(token_cache, "count_tokens", len)
+    body = {"tools": [tool], "messages": []}
+    assert _main_has_cache_markers(body) is expected
+    assert decompose_request_tokens(body)[3] is expected
+
+
+def _main_message_count(body):
+    """origin/main's count of message content in count_request_tokens."""
+    total = 0
+    for msg in body["messages"]:
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            total += len(content)
+        else:
+            for block in content:
+                total += len(str(block.get("text") or block.get("content") or ""))
+    return total
+
+
+def _mcp_conversation(result, kinds=("mcp_tool_use", "mcp_tool_result")):
+    call = {"type": kinds[0], "id": "m1", "name": "fetch", "input": {"url": "u"}}
+    if kinds[0] == "mcp_tool_use":
+        call["server_name"] = "docs"
+    return {
+        "messages": [
+            {"role": "user", "content": "Read it."},
+            {
+                "role": "assistant",
+                "content": [
+                    call,
+                    {"type": kinds[1], "tool_use_id": "m1", "content": result},
+                    {"type": "text", "text": "Done."},
+                ],
+            },
+            {"role": "user", "content": "next"},
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "Z" * 64_000,
+        [{"type": "text", "text": "Z" * 64_000}],
+        [{"type": "text", "text": "Z" * 32_000}, {"type": "image", "source": {"data": "A" * 9}}]
+        + [{"type": "text", "text": "Z" * 32_000}],
+    ],
+    ids=["string", "text blocks", "text and image"],
+)
+def test_mcp_tool_blocks_count_like_tool_use_and_tool_result(result, tmp_path, monkeypatch):
+    monkeypatch.setattr(token_cache, "count_tokens", len)
+    mcp = _mcp_conversation(result)
+    plain = _mcp_conversation(result, ("tool_use", "tool_result"))
+    history = len("Read it.") + len('fetch{"url":"u"}') + 64_000 + len("Done.")
+    assert (
+        decompose_request_tokens(mcp) == decompose_request_tokens(plain) == (0, history, 4, False)
+    )
+    total = history + len("next")
+    assert forecast.count_request_tokens(mcp) == forecast.count_request_tokens(plain) == total
+    count, _ = invoke(ForwardProxyHandler._handle_count_tokens, mcp)
+    report, _ = invoke(ForwardProxyHandler._handle_cost_forecast, mcp)
+    reroute, _ = invoke(ForwardProxyHandler._handle_session_reroute, mcp)
+    assert count["input_tokens"] == report["input_tokens"] == total
+    assert reroute["tokens"]["total_input"] == total
+    # origin/main read a block's text or content, so it counted the result but
+    # not the tool input. A string result counts the same; text blocks no
+    # longer count their JSON framing.
+    arguments = len('fetch{"url":"u"}')
+    if isinstance(result, str):
+        assert total == _main_message_count(mcp) + arguments
+    else:
+        assert 64_000 + arguments < total < _main_message_count(mcp) + arguments
