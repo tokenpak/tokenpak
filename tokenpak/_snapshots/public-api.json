@@ -1,7 +1,7 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-16T04:12:27Z",
-  "package_version": "1.35.0",
+  "generated_at": "2026-12-17T17:52:30Z",
+  "package_version": "1.36.0",
   "symbols": [
     {
       "module": "tokenpak",
