@@ -7,11 +7,11 @@
 **See what your coding agent sends, how much context it reuses, and when
 starting a fresh session could cost less.**
 
-TokenPak runs a local proxy between your client and its model provider.
-It records a receipt for each monitored request. You can inspect the last
-turn, compare models and estimate the cost of continuing a long conversation
-without opening a dashboard. Claude Code, Codex and SDK clients keep their
-own authentication and model selection.
+TokenPak is an open logistics layer for AI context. Its local proxy sits
+between your client and its model provider and records a receipt for each
+monitored request. Inspect the last turn, compare models and estimate the
+cost of continuing a long conversation from the terminal. Claude Code,
+Codex and SDK clients keep their own authentication and model selection.
 
 | What you want to know | Start here |
 | --- | --- |
