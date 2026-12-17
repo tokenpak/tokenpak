@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -83,18 +84,32 @@ class AgentRegistry:
         if not self.path.exists():
             return {}
         try:
-            data = json.loads(self.path.read_text())
+            data = json.loads(self.path.read_text(encoding="utf-8-sig"))
             return {k: AgentInfo.from_dict(v) for k, v in data.items()}
         except (json.JSONDecodeError, KeyError):
             return {}
 
     def _save(self, agents: Dict[str, AgentInfo]) -> None:
         """Save registry to disk atomically with secure permissions."""
-        data = {k: v.to_dict() for k, v in agents.items()}
-        tmp_path = self.path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(data, indent=2))
-        os.chmod(tmp_path, 0o600)
-        tmp_path.rename(self.path)
+        payload = json.dumps({k: v.to_dict() for k, v in agents.items()}, indent=2)
+        # Each writer owns its staging file. Close it before replacing the
+        # previous snapshot because Windows cannot rename over an existing file.
+        staged = tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=self.path.parent,
+            prefix=f".{self.path.name}.",
+            suffix=".tmp",
+            delete=False,
+        )
+        try:
+            with staged:
+                staged.write(payload)
+            os.chmod(staged.name, 0o600)
+            os.replace(staged.name, self.path)
+        except BaseException:
+            Path(staged.name).unlink(missing_ok=True)
+            raise
 
     def register(
         self,
