@@ -153,6 +153,18 @@ def _schema_text(block: Mapping[str, Any]) -> str | None:
 
 _FIRST_WINDOW = 64
 
+# Characters counted when an overview request compares a note with its section
+# map. Shorter notes are counted whole. A longer note only needs to be shown to
+# cost more than its map, and its leading part already does.
+_DISCLOSURE_SAMPLE = 200_000
+
+
+def _sampled(count: Callable[[str], int]) -> Callable[[str], int]:
+    def measure(text: str) -> int:
+        return count(text[:_DISCLOSURE_SAMPLE])
+
+    return measure
+
 
 def _measure_whole(
     prefix: str, text: str, budget: int, count: Callable[[str], int], room: int
@@ -161,12 +173,14 @@ def _measure_whole(
 
     Leading windows that double in size are measured first, so a source that
     cannot fit costs work in proportion to the budget, not to its size. A cut
-    can tokenize a little differently from the whole text. Then the caller
-    measures a slightly shorter excerpt, never an unmeasured one.
+    can cost more than the complete text, so the complete text is measured
+    too when it is at most twice the window that did not fit.
     """
     window = max(_FIRST_WINDOW, room * 4)
     while window < len(text):
         if count(prefix + text[:window]) > budget:
+            if len(text) <= 2 * window:
+                break
             return None, window
         window *= 2
     total = count(prefix + text)
@@ -243,7 +257,7 @@ def _render_injection(
             content = raw if isinstance(raw, str) else str(raw)
             if prefer_schema and intent and content and not content.isspace():
                 content, _ = disclose(
-                    content, request=intent, source_path=path, count_tokens_fn=count
+                    content, request=intent, source_path=path, count_tokens_fn=_sampled(count)
                 )
             candidate, total = _fit_excerpt(prefix, content, budget, count, room)
 

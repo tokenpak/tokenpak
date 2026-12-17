@@ -410,3 +410,91 @@ def test_sqlite_backend_fits_the_shared_rendering(tmp_path, monkeypatch):
     )
     assert (injection, sources) == (text, ["needle.md"])
     assert injected == vault_bridge.count_tokens(text) <= 4000
+
+
+# ---------------------------------------------------------------------------
+# Second review: same results as origin/main where main was right
+# ---------------------------------------------------------------------------
+
+
+def _complete(path, content, score=4.0):
+    return f"\n\n## Retrieved Context\n--- [{path}] (relevance: {score:.1f}) ---\n{content}"
+
+
+def _cut_cost_contents():
+    # A window that ends inside "testing" costs more than the whole note does.
+    import random
+
+    rng = random.Random(773)
+    contents = ["testing " * n + "testing" for n in range(8, 80)]
+    pieces = ["testing", " ", "x", "\n", "testing testing"]
+    contents += ["".join(rng.choices(pieces, k=rng.randint(10, 120))) for _ in range(150)]
+    return contents
+
+
+@pytest.mark.parametrize("render", [inject_retrieved_context, _compile_from_results])
+def test_a_complete_note_that_fits_is_kept_whole_as_on_main(render):
+    """origin/main kept every complete note that fitted. Keep the same result."""
+    header = _cut_word_count("\n\n## Retrieved Context\n")
+    checked = 0
+    for content in _cut_cost_contents():
+        complete = _complete("notes.md", content)
+        whole = _cut_word_count(complete)
+        for budget in range(whole, whole + 4):
+            if budget - header < 50:
+                continue  # main sent nothing when fewer than 50 tokens remained
+            result = render([row("notes.md", content)], budget, _cut_word_count)
+            assert result == (complete, whole, ["notes.md"]), (content, budget)
+            checked += 1
+        text, used, _ = render([row("notes.md", content)], whole - 1, _cut_word_count)
+        assert used == (_cut_word_count(text) if text else 0) <= whole - 1
+    assert checked > 800
+
+
+def test_overview_requests_count_a_bounded_part_of_large_notes(monkeypatch):
+    from tokenpak.vault import search
+
+    measured = []
+
+    def counter(text):
+        measured.append(len(text))
+        return len(text) // 4
+
+    body = "# Errors\n" + "File not found in the rollout log.\n" * 140_000
+    rows = [row(f"{n}.log", body, 5.0 - n) for n in range(5)]
+    text, used, refs = inject_retrieved_context(rows, 4000, counter, intent="summarize")
+    assert refs == [f"{n}.log" for n in range(5)] and used == counter(text) <= 4000
+    assert len(body) > 4_000_000 and max(measured) < 250_000
+
+    # The sample changes no choice that a complete count would make.
+    small = "# Setup\n" + "install the tools\n" * 400 + "# Usage\n" + "run the job\n" * 400
+    for content in (small, body):
+        for intent in ("summarize", "give me an overview", "raw text"):
+            rows = [row("a.md", content), row("b.md", small, 2.0)]
+            sampled = inject_retrieved_context(rows, 4000, counter, intent=intent)
+            monkeypatch.setattr(search, "_sampled", lambda count: count)
+            exact = inject_retrieved_context(rows, 4000, counter, intent=intent)
+            monkeypatch.undo()
+            assert sampled == exact, intent
+
+
+def test_claude_code_keeps_the_sources_of_another_backend_format(monkeypatch):
+    injection = "Source: rollout.md\n" + "x" * (2001 - len("Source: rollout.md\n"))
+    sent, (used, sources, _) = _claude_code(monkeypatch, 10_000, injection, ["rollout.md"])
+    assert sources == "rollout.md"  # as on main
+    assert sent == injection[:2000] and used == 2000
+    two = "Source: a.md\nalpha\n\nSource: b.md\n" + "y" * 1990
+    sent, (_, sources, _) = _claude_code(monkeypatch, 10_000, two, ["a.md", "b.md"])
+    assert sources == "a.md,b.md"  # as on main
+    assert sent == two[:2000]
+
+
+@pytest.mark.parametrize("extra", [0, 1, 150])
+def test_claude_code_receipt_matches_main_while_every_source_is_sent(monkeypatch, extra):
+    """origin/main reported every listed source. That stays while each one is sent."""
+    second = "\n\n--- [b.md] (relevance: 3.0) ---\n" + "later " * 35
+    filler = "x" * (2000 + extra - len(_LABEL_A) - len(second))
+    injection = _LABEL_A + filler + second
+    sent, (used, sources, _) = _claude_code(monkeypatch, 10_000, injection, ["a.md", "b.md"])
+    assert sources == "a.md,b.md"  # as on main
+    assert sent == injection[:2000] and used == 2000
