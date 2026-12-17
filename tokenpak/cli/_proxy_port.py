@@ -1,43 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Apply a saved port to existing CLI readers for the duration of a command."""
+"""Apply the saved proxy port to environment-based CLI readers for one command.
+
+The lookup itself lives in :mod:`tokenpak.core.runtime._proxy_port`, so that
+start, restart, serve, stop and every reader resolve the same port.
+"""
 
 from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from pathlib import Path
 
-# The empty command shows uptime in the non-interactive overview.
+from tokenpak.core.runtime._proxy_port import (
+    DEFAULT_PORT,
+    SavedPortError,
+    checked_port,
+    saved_port,
+    selected_port,
+)
+
+__all__ = [
+    "DEFAULT_PORT",
+    "SavedPortError",
+    "checked_port",
+    "saved_port",
+    "saved_proxy_port",
+    "selected_port",
+]
+
+# Commands whose modules read TOKENPAK_PORT directly. The bare overview, the
+# menu, status, cost, doctor and the update checks call the shared lookup
+# themselves, so the bare command does not export the port into the commands
+# that the menu starts (doctor would report it as a user setting).
 _READERS = frozenset(
-    {"", "status", "stats", "dashboard", "watch", "version", "integrate", "claude", "codex"}
+    {"status", "stats", "dashboard", "watch", "version", "integrate", "claude", "codex"}
 )
 
 
 def _saved_port() -> int | None:
-    # Reading status must never migrate a legacy config or mutate the config
-    # loader's cache. Limit the lookup to the selected profile when scoped.
-    from tokenpak.core.config_loader import _deep_get, _load_yaml, config_read_path
-
-    try:
-        home = os.environ.get("TOKENPAK_HOME", "").strip()
-        if home and not os.environ.get("TOKENPAK_CONFIG", "").strip():
-            path = Path(home).expanduser() / "config.yaml"
-        else:
-            path = config_read_path()
-        config = _load_yaml(str(path))
-        raw = config.get("port")
-        if raw is None:
-            raw = _deep_get(config, "proxy.port")
-        if isinstance(raw, (str, int)) and not isinstance(raw, bool):
-            port = int(raw)
-            if 1 <= port <= 65535:
-                return port
-    except Exception:
-        # A malformed configuration must not prevent doctor/status from
-        # running their own diagnostics.
-        return None
-    return None
+    """Readers' form of :func:`saved_port`: never raises."""
+    return saved_port(strict=False)
 
 
 @contextmanager

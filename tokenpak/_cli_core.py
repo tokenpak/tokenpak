@@ -400,17 +400,20 @@ def _proxy_base_url() -> str:
     explicit = os.environ.get("TOKENPAK_PROXY_URL", "").strip()
     if explicit:
         return explicit.rstrip("/")
-    port = os.environ.get("TOKENPAK_PORT", "8766").strip() or "8766"
-    return f"http://127.0.0.1:{port}"
+    from tokenpak.core.runtime._proxy_port import selected_port
+
+    # The saved port is the one `tokenpak start` selects, read without
+    # migrating or caching the configuration.
+    return f"http://127.0.0.1:{selected_port(strict=False)}"
 
 
 def _proxy_get(path: str, port: Optional[int] = None) -> JsonObject | None:
     """Fetch JSON from running proxy. Returns None if unreachable."""
     import urllib.request as _urlreq
 
-    port = port or int(os.environ.get("TOKENPAK_PORT", "8766"))
+    base = f"http://127.0.0.1:{port}" if port else _proxy_base_url()
     try:
-        resp = _urlreq.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2)
+        resp = _urlreq.urlopen(f"{base}{path}", timeout=2)
         payload = json.loads(resp.read())
         return cast(JsonObject, payload) if isinstance(payload, dict) else None
     except Exception:
@@ -2324,27 +2327,20 @@ def _maybe_show_compression_notice(safe: bool) -> None:
 
 def _checked_port(value: object, source: str) -> int:
     """Reject invalid selections before writing a config or probing a port."""
-    if isinstance(value, (int, str)) and not isinstance(value, bool):
-        try:
-            port = int(value)
-            if 1 <= port <= 65535:
-                return port
-        except ValueError:
-            pass
-    raise ValueError(f"{source} must be an integer port between 1 and 65535.")
+    from tokenpak.core.runtime._proxy_port import checked_port
+
+    return checked_port(value, source)
 
 
 def _resolve_serve_port(flag_port: int | None) -> int:
-    """Use the same listener for start, restart and serve."""
-    if flag_port is not None:
-        return _checked_port(flag_port, "--port")
-    env_val = os.environ.get("TOKENPAK_PORT", "").strip()
-    if env_val:
-        return _checked_port(env_val, "TOKENPAK_PORT")
+    """Use the same listener for start, restart, serve, stop and every reader.
 
-    from tokenpak.core.config_loader import get as _config_get
+    Raises ``ValueError`` for an invalid ``--port``, ``TOKENPAK_PORT`` or
+    saved port, and for a saved configuration that cannot be read.
+    """
+    from tokenpak.core.runtime._proxy_port import selected_port
 
-    return _checked_port(_config_get("port", 8766), "Configured proxy port")
+    return selected_port(flag_port, strict=True)
 
 
 def cmd_serve(args: CommandArgs) -> int | None:
@@ -4700,7 +4696,7 @@ def _cmd_status_legacy(args: CommandArgs) -> None:
         print(
             fmt.signal(
                 FS.ENABLED,
-                f"Proxy: running (port {os.environ.get('TOKENPAK_PORT', '8766')})",
+                f"Proxy: running ({_proxy_base_url()})",
                 tone="info",
             )
         )
@@ -4930,7 +4926,6 @@ def cmd_status(args: CommandArgs) -> None:
     try:
         from tokenpak.cli.commands.status import run as savings_status_run
 
-        proxy_url = f"http://127.0.0.1:{os.environ.get('TOKENPAK_PORT', '8766')}"
         savings_status_run(
             proxy_base=proxy_url,
             minimal=is_minimal,
@@ -5810,7 +5805,6 @@ except ImportError:  # pragma: no cover - circular import during package init
         PROXY_VERSION = "unknown"
 _LOCK_FILE = Path.home() / "vault" / "System" / "tokenpak.lock.json"
 _TOKENPAK_CFG = _paths.write_home() / "config.json"
-_PROXY_URL = "http://localhost:8766"
 
 
 def _compute_config_hash(cfg: JsonObject) -> str:
@@ -5826,7 +5820,8 @@ def _get_proxy_version() -> ProxyVersionPayload:
     import urllib.request as _ur
 
     try:
-        with _ur.urlopen(f"{_PROXY_URL}/health", timeout=3) as resp:
+        # `version` and `update` ask the proxy that `tokenpak start` selected.
+        with _ur.urlopen(f"{_proxy_base_url()}/health", timeout=3) as resp:
             return cast(ProxyVersionPayload, _json_object(json.loads(resp.read())))
     except Exception as e:
         return {"error": str(e)}

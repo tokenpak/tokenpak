@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from types import SimpleNamespace
@@ -18,6 +19,8 @@ from tokenpak.cli.exit_codes import (
 )
 from tokenpak.core import config_loader
 from tokenpak.core.runtime import lifecycle
+
+_PROXY_GET = cli._proxy_get
 
 
 @pytest.fixture
@@ -157,9 +160,7 @@ def test_status_targets_saved_port_without_migrating_or_leaking_settings(profile
     assert os.environ["TOKENPAK_PORT"] == "19569"
 
 
-@pytest.mark.parametrize(
-    "command", ["stats", "status", "watch", "claude", "codex", "dashboard", "--no-tui"]
-)
+@pytest.mark.parametrize("command", ["stats", "status", "watch", "claude", "codex", "dashboard"])
 def test_command_scope_restores_environment_on_exit(profile, monkeypatch, command):
     from tokenpak.cli._proxy_port import saved_proxy_port
 
@@ -171,22 +172,44 @@ def test_command_scope_restores_environment_on_exit(profile, monkeypatch, comman
     assert os.environ["TOKENPAK_PORT"] == "  "
 
 
-def test_readers_never_migrate_config_or_use_another_scoped_home(profile, monkeypatch, tmp_path):
+def test_readers_never_migrate_config_and_agree_with_start(profile, monkeypatch, tmp_path):
     from tokenpak.cli._proxy_port import saved_proxy_port
 
     other = tmp_path / ".tpk"
     other.mkdir(exist_ok=True)
-    (other / "config.yaml").write_text("port: 13001", encoding="utf-8")
+    (other / "config.yaml").write_text("api_keys: {}\nport: 13001\n", encoding="utf-8")
     profile.parent.mkdir()
     legacy = profile.with_suffix(".json")
-    legacy.write_text('{"port": 10020}', encoding="utf-8")
+    legacy.write_text('{"api_keys": {}, "port": 10020}', encoding="utf-8")
+    # Start moves the scoped config.json into config.yaml before it reads the
+    # port. Readers report that port without moving the file themselves.
     with saved_proxy_port(["stats"]):
-        assert "TOKENPAK_PORT" not in os.environ
+        assert os.environ["TOKENPAK_PORT"] == "10020"
+    assert cli._proxy_base_url() == "http://127.0.0.1:10020"
     assert not profile.exists()
-    assert legacy.read_text(encoding="utf-8") == '{"port": 10020}'
+    assert legacy.read_text(encoding="utf-8") == '{"api_keys": {}, "port": 10020}'
+    seen = _alive(monkeypatch)
+    assert cli.cmd_start(argparse.Namespace()) == 0
+    assert seen == [10020]
+    assert profile.exists() and not legacy.exists()
     monkeypatch.setenv("TOKENPAK_CONFIG", str(other / "config.yaml"))
     with saved_proxy_port(["stats"]):
         assert os.environ["TOKENPAK_PORT"] == "13001"
+
+
+def test_unreadable_legacy_json_is_skipped_like_the_migration(profile, monkeypatch, tmp_path):
+    from tokenpak.cli._proxy_port import saved_proxy_port
+
+    _write_config(tmp_path / ".tpk" / "config.yaml", 13001)
+    profile.parent.mkdir()
+    legacy = profile.with_suffix(".json")
+    legacy.write_text("{not json", encoding="utf-8")
+    with saved_proxy_port(["status"]):
+        assert os.environ["TOKENPAK_PORT"] == "13001"
+    seen = _alive(monkeypatch)
+    assert cli.cmd_start(argparse.Namespace()) == 0
+    assert seen == [13001]
+    assert legacy.read_text(encoding="utf-8") == "{not json"
 
 
 def test_offline_stats_help_and_explicit_url_skip_configuration(profile, monkeypatch):
@@ -248,3 +271,387 @@ def test_doctor_and_integration_instructions_follow_selection(profile, monkeypat
     )
     cli.main()
     assert seen[-1] == "http://127.0.0.1:18000"
+
+
+# ── One saved-port lookup for every reader ───────────────────────────────────
+#
+# Each layout names where the saved configuration lives and the port that
+# `tokenpak start` selects from it. Every reader must probe the same port.
+_LAYOUTS = {
+    # TOKENPAK_HOME unset: the default home.
+    "home-unset": 19566,
+    # TOKENPAK_HOME set to whitespace counts as unset.
+    "home-blank": 19566,
+    # TOKENPAK_HOME set to an empty directory: start reads ~/.tpk/config.yaml.
+    "home-empty-dir": 19566,
+    # TOKENPAK_HOME set to a directory that does not exist yet.
+    "home-missing-dir": 19566,
+    # TOKENPAK_HOME set with its own config: that config wins over ~/.tpk.
+    "home-with-config": 19571,
+    # Only the legacy ~/.tokenpak/config.yaml exists.
+    "legacy-home": 19572,
+    # TOKENPAK_HOME set to an empty directory, only the legacy config exists.
+    "home-empty-legacy": 19572,
+}
+
+
+def _write_config(path, port):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"api_keys: {{}}\nproxy:\n  port: {port}\n", encoding="utf-8")
+
+
+@pytest.fixture(params=sorted(_LAYOUTS))
+def saved(request, monkeypatch, tmp_path):
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key in (
+        "TOKENPAK_HOME",
+        "TOKENPAK_CONFIG",
+        "TOKENPAK_PORT",
+        "TOKENPAK_PROXY_URL",
+        "TOKENPAK_USE_MONOLITH",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(config_loader, "_load_error", None)
+    name = request.param
+    canonical, legacy, scoped = tmp_path / ".tpk", tmp_path / ".tokenpak", tmp_path / "scoped"
+    if name in ("home-unset", "home-blank", "home-empty-dir", "home-missing-dir"):
+        _write_config(canonical / "config.yaml", 19566)
+    if name in ("legacy-home", "home-empty-legacy"):
+        _write_config(legacy / "config.yaml", 19572)
+    if name == "home-with-config":
+        _write_config(canonical / "config.yaml", 19566)
+        _write_config(scoped / "config.yaml", 19571)
+    if name in ("home-empty-dir", "home-empty-legacy"):
+        scoped.mkdir()
+    if name == "home-blank":
+        monkeypatch.setenv("TOKENPAK_HOME", "   ")
+    elif name not in ("home-unset", "legacy-home"):
+        monkeypatch.setenv("TOKENPAK_HOME", str(scoped))
+    return _LAYOUTS[name]
+
+
+def _refuse_urls(monkeypatch):
+    import urllib.request
+
+    asked = []
+
+    def refuse(url, *args, **kwargs):
+        asked.append(url if isinstance(url, str) else url.full_url)
+        raise OSError("no proxy in this test")
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    return asked
+
+
+def _run_cli(monkeypatch, *argv):
+    monkeypatch.setattr(cli, "_maybe_prompt_for_update", lambda *a, **kw: None)
+    monkeypatch.setattr(sys, "argv", ["tokenpak", *argv])
+    before = os.environ.get("TOKENPAK_PORT")
+    try:
+        cli.main()
+    except SystemExit as exc:
+        assert exc.code in (None, 0), exc.code
+    assert os.environ.get("TOKENPAK_PORT") == before
+
+
+def _configs(root):
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in root.rglob("config.*")
+        if p.is_file()
+    }
+
+
+def test_start_serve_and_restart_select_the_saved_port(saved, monkeypatch):
+    seen = _alive(monkeypatch)
+    assert cli._resolve_serve_port(None) == saved
+    assert cli.cmd_start(argparse.Namespace()) == 0
+    monkeypatch.setattr(cli, "cmd_stop", lambda args: 0)
+    monkeypatch.setattr(cli.time, "sleep", lambda *_: None)
+    assert cli.cmd_restart(argparse.Namespace()) == 0
+    assert seen == [saved, saved]
+
+
+def test_status_probes_the_port_start_selects(saved, monkeypatch, tmp_path):
+    from tokenpak.cli.commands import status as status_surface
+
+    before = _configs(tmp_path)
+    probed = []
+    monkeypatch.setattr(status_surface, "run", lambda **kwargs: probed.append(kwargs["proxy_base"]))
+    _run_cli(monkeypatch, "status")
+    assert probed == [f"http://127.0.0.1:{saved}"]
+    # The lookup reads only: no configuration is written, moved or migrated.
+    assert _configs(tmp_path) == before
+
+
+def test_doctor_probes_the_port_start_selects(saved, monkeypatch, capsys):
+    from tokenpak.cli.commands import doctor
+
+    asked = _refuse_urls(monkeypatch)
+    assert doctor._proxy_port() == saved
+    assert doctor.run_doctor(output_json=True) in (0, 1, 2)
+    report = json.loads(capsys.readouterr().out)
+    checks = {check["check"]: check for check in report["checks"]}
+    assert f"port {saved}" in checks["proxy_health"]["message"]
+    assert f"http://127.0.0.1:{saved}/health" in asked
+    assert not any(":8766/" in url for url in asked) or saved == 8766
+    # `doctor --claude-code` checks the same proxy when the client has no
+    # base URL of its own.
+    from tokenpak.cli.commands import doctor_claude_code
+
+    asked.clear()
+    assert doctor_claude_code._check_proxy_reachable()["status"] != "pass"
+    assert asked == [f"http://127.0.0.1:{saved}/health"]
+
+
+def test_idle_gate_samples_the_port_start_selects(saved, monkeypatch):
+    from tokenpak.cli.commands import update_apply
+
+    probed = []
+
+    def probe(port, timeout):
+        probed.append(port)
+        return (False, {})
+
+    monkeypatch.setattr(lifecycle, "probe_health", probe)
+    assert update_apply._port() == saved
+    assert not update_apply.sample()["up"]
+    assert update_apply.busy_reason() is None
+    # Update detection reads the running version from the same proxy.
+    from tokenpak.core.runtime import update_pending
+
+    assert update_pending._health_version(0.1) is None
+    assert probed and set(probed) == {saved}
+
+
+def test_version_update_and_menu_ask_the_port_start_selects(saved, monkeypatch, capsys):
+    from tokenpak.cli.commands import menu_status
+
+    asked = _refuse_urls(monkeypatch)
+    # `tokenpak update` decides whether to restart the proxy from this probe.
+    assert "error" in cli._get_proxy_version()
+    assert asked == [f"http://127.0.0.1:{saved}/health"]
+    # The doctor lifecycle panel, `tokenpak menu` and `tokenpak --json`.
+    assert menu_status._port() == saved
+    _run_cli(monkeypatch, "version")
+    capsys.readouterr()
+    assert asked[1:] == [f"http://127.0.0.1:{saved}/health"]
+
+
+@pytest.mark.parametrize("argv", [[], ["--no-tui"]])
+def test_bare_overview_reads_the_saved_port_without_exporting_it(saved, monkeypatch, argv):
+    from tokenpak.cli._proxy_port import saved_proxy_port
+
+    asked = _refuse_urls(monkeypatch)
+    with saved_proxy_port(argv):
+        # The menu starts doctor and other commands from here; they must not
+        # see the saved port as a TOKENPAK_PORT setting.
+        assert "TOKENPAK_PORT" not in os.environ
+        assert cli._fetch_proxy_uptime() == "unknown"
+    assert asked == [f"http://127.0.0.1:{saved}/health"]
+
+
+def test_cost_live_session_reads_the_port_start_selects(saved, monkeypatch, capsys):
+    asked = _refuse_urls(monkeypatch)
+    _run_cli(monkeypatch, "cost", "--json")
+    assert json.loads(capsys.readouterr().out)["live_session"] is None
+    stats = [url for url in asked if url.endswith("/stats")]
+    assert stats == [f"http://127.0.0.1:{saved}/stats"]
+
+
+@pytest.mark.parametrize("reader", ["start", "status", "doctor", "idle", "cost"])
+def test_explicit_port_overrides_the_saved_port(saved, monkeypatch, capsys, reader):
+    from tokenpak.cli.commands import doctor, update_apply
+    from tokenpak.cli.commands import status as status_surface
+
+    monkeypatch.setenv("TOKENPAK_PORT", "19580")
+    asked = _refuse_urls(monkeypatch)
+    if reader == "start":
+        seen = _alive(monkeypatch)
+        assert cli.cmd_start(argparse.Namespace()) == 0
+        assert cli.cmd_start(argparse.Namespace(port=19581)) == 0
+        assert seen == [19580, 19581]
+        assert cli._resolve_serve_port(19582) == 19582
+    elif reader == "status":
+        probed = []
+        monkeypatch.setattr(
+            status_surface, "run", lambda **kwargs: probed.append(kwargs["proxy_base"])
+        )
+        monkeypatch.setattr(sys, "argv", ["tokenpak", "status"])
+        monkeypatch.setattr(cli, "_maybe_prompt_for_update", lambda *a, **kw: None)
+        cli.main()
+        assert probed == ["http://127.0.0.1:19580"]
+    elif reader == "doctor":
+        assert doctor._proxy_port() == 19580
+        doctor.run_doctor(output_json=True)
+        assert "http://127.0.0.1:19580/health" in asked
+    elif reader == "idle":
+        assert update_apply._port() == 19580
+    else:
+        monkeypatch.setattr(sys, "argv", ["tokenpak", "cost", "--json"])
+        monkeypatch.setattr(cli, "_maybe_prompt_for_update", lambda *a, **kw: None)
+        cli.main()
+        assert [u for u in asked if u.endswith("/stats")] == ["http://127.0.0.1:19580/stats"]
+    capsys.readouterr()
+    assert os.environ["TOKENPAK_PORT"] == "19580"
+
+
+@pytest.mark.parametrize("reader", ["status", "cost"])
+def test_explicit_proxy_url_overrides_the_saved_port(saved, monkeypatch, capsys, reader):
+    from tokenpak.cli.commands import status as status_surface
+
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", "http://127.0.0.1:19583/")
+    asked = _refuse_urls(monkeypatch)
+    probed = []
+    monkeypatch.setattr(status_surface, "run", lambda **kwargs: probed.append(kwargs["proxy_base"]))
+    _run_cli(monkeypatch, reader, *(["--json"] if reader == "cost" else []))
+    capsys.readouterr()
+    if reader == "status":
+        assert probed == ["http://127.0.0.1:19583"]
+    else:
+        assert [u for u in asked if u.endswith("/stats")] == ["http://127.0.0.1:19583/stats"]
+
+
+_MALFORMED_PORTS = {
+    "zero": "0",
+    "negative": "-1",
+    "too-large": "65536",
+    "huge": "1" + "0" * 400,
+    "fraction": "1.5",
+    "integral-float": "19566.0",
+    "nan": ".nan",
+    "infinity": ".inf",
+    "negative-infinity": "-.inf",
+    "boolean": "true",
+    "text": "abc",
+    "empty-text": '""',
+    "list": "[19566]",
+    "mapping": "{value: 19566}",
+}
+
+
+def _readers_port(monkeypatch):
+    """The port that status, doctor, the idle check and cost would probe."""
+    from tokenpak.cli._proxy_port import saved_proxy_port
+    from tokenpak.cli.commands import doctor, update_apply
+
+    with saved_proxy_port(["status"]):
+        # `tokenpak status` probes this base URL.
+        status_port = cli._proxy_base_url().rsplit(":", 1)[1]
+    asked = _refuse_urls(monkeypatch)
+    monkeypatch.setattr(cli, "_proxy_get", _PROXY_GET)
+    assert cli._proxy_get("/stats") is None
+    (cost_url,) = asked
+    from tokenpak.core.runtime import update_pending
+
+    probed = []
+    monkeypatch.setattr(
+        lifecycle, "probe_health", lambda port, timeout: probed.append(port) or (False, {})
+    )
+    update_pending._health_version(0.1)
+    (update_port,) = probed
+    from tokenpak.cli.commands import menu_status
+
+    asked.clear()
+    cli._get_proxy_version()
+    (version_url,) = asked
+    return {
+        "status": int(status_port),
+        "menu": menu_status._port(),
+        "version": int(version_url.rsplit(":", 1)[1].split("/")[0]),
+        "doctor": doctor._proxy_port(),
+        "idle": update_apply._port(),
+        "update": update_port,
+        "cost": int(cost_url.rsplit(":", 1)[1].split("/")[0]),
+    }
+
+
+@pytest.mark.parametrize("key", ["port", "proxy.port"])
+@pytest.mark.parametrize("value", sorted(_MALFORMED_PORTS))
+def test_malformed_saved_port_stops_launches_and_readers_keep_the_default(
+    profile, monkeypatch, capsys, key, value
+):
+    raw = _MALFORMED_PORTS[value]
+    profile.parent.mkdir()
+    line = f"port: {raw}\n" if key == "port" else f"proxy:\n  port: {raw}\n"
+    profile.write_text("api_keys: {}\n" + line, encoding="utf-8")
+    seen = _alive(monkeypatch)
+    assert cli.cmd_start(argparse.Namespace()) == EXIT_NOT_CONFIGURED
+    assert not seen
+    assert "Configured proxy port" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="Configured proxy port"):
+        cli._resolve_serve_port(None)
+    monkeypatch.setattr(lifecycle, "read_pid", lambda: (None, None))
+    assert cli.cmd_stop(argparse.Namespace()) == EXIT_NOT_CONFIGURED
+    # Explicit overrides still win over the bad saved value.
+    assert cli._resolve_serve_port(19584) == 19584
+    monkeypatch.setenv("TOKENPAK_PORT", "19585")
+    assert cli._resolve_serve_port(None) == 19585
+    monkeypatch.delenv("TOKENPAK_PORT")
+    assert set(_readers_port(monkeypatch).values()) == {8766}
+
+
+@pytest.mark.parametrize(
+    "text, port",
+    [
+        ("api_keys: {}\n", 8766),
+        ("api_keys: {}\nport: null\nproxy:\n  port: 19566\n", 19566),
+        ("api_keys: {}\nport: '19566'\n", 19566),
+        ("api_keys: {}\nproxy: 19566\n", 8766),
+        ("api_keys: {}\nproxy: []\n", 8766),
+        ("", 8766),
+        ("- port\n", 8766),
+    ],
+    ids=[
+        "missing",
+        "null-top-level",
+        "digits-text",
+        "scalar-proxy",
+        "empty-proxy",
+        "empty",
+        "list",
+    ],
+)
+def test_saved_port_shapes_match_start(profile, monkeypatch, text, port):
+    profile.parent.mkdir()
+    profile.write_text(text, encoding="utf-8")
+    assert cli._resolve_serve_port(None) == port
+    assert set(_readers_port(monkeypatch).values()) == {port}
+
+
+def test_unparseable_saved_config_stops_launches_and_readers_keep_the_default(
+    profile, monkeypatch, capsys
+):
+    profile.parent.mkdir()
+    profile.write_text("proxy: [\n", encoding="utf-8")
+    seen = _alive(monkeypatch)
+    assert cli.cmd_start(argparse.Namespace()) == EXIT_CORRUPT_STATE
+    assert not seen
+    with pytest.raises(ValueError, match="cannot be read"):
+        cli._resolve_serve_port(None)
+    monkeypatch.setattr(lifecycle, "read_pid", lambda: (None, None))
+    assert cli.cmd_stop(argparse.Namespace()) == EXIT_NOT_CONFIGURED
+    capsys.readouterr()
+    assert set(_readers_port(monkeypatch).values()) == {8766}
+
+
+@pytest.mark.parametrize("value", ["abc", "1.5", "1\udcff", "1" + "0" * 5000])
+def test_non_integer_port_setting_keeps_readers_running(saved, monkeypatch, capsys, value):
+    # Explicit settings win, so the readers do not fall back to the saved port;
+    # they probe the default instead of failing, as doctor already does.
+    try:
+        monkeypatch.setenv("TOKENPAK_PORT", value)
+    except (UnicodeEncodeError, ValueError):
+        pytest.skip("this platform cannot hold the value in the environment")
+    asked = _refuse_urls(monkeypatch)
+    _run_cli(monkeypatch, "cost", "--json")
+    assert json.loads(capsys.readouterr().out)["live_session"] is None
+    assert [u for u in asked if u.endswith("/stats")] == ["http://127.0.0.1:8766/stats"]
+    assert set(_readers_port(monkeypatch).values()) == {8766}

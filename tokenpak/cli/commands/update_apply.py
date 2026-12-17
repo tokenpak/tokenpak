@@ -12,7 +12,6 @@ client is connected to the proxy, it refuses, changes nothing and exits with
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import subprocess
 import time
@@ -34,15 +33,9 @@ _SYSTEMCTL_TIMEOUT_SECONDS = 60
 
 def _port() -> int:
     """Check for active clients on the same port that setup and start use."""
-    from tokenpak.cli._proxy_port import _saved_port
+    from tokenpak.core.runtime._proxy_port import selected_port
 
-    raw = os.environ.get("TOKENPAK_PORT", "").strip()
-    if not raw:
-        return _saved_port() or 8766
-    try:
-        return int(raw)
-    except ValueError:
-        return 8766
+    return selected_port(strict=False)
 
 
 def established_connections(port: int) -> Optional[int]:
