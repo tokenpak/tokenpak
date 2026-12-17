@@ -102,7 +102,7 @@ def test_pre_provider_schema_without_cache_writes_or_explicit_id(tmp_path):
         db.execute(
             "CREATE TABLE requests (model TEXT, input_tokens INTEGER, cache_read_tokens INTEGER)"
         )
-        db.execute("INSERT INTO requests VALUES (?,2000,8000)", (MODEL,))
+        db.execute("INSERT INTO requests VALUES (?,10000,8000)", (MODEL,))
         db.commit()
     assert forecast.estimate_cache_hit_likelihood(MODEL, path) == 1.0
     assert forecast.estimate_cache_read_share(MODEL, path) == 0.8

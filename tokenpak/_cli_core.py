@@ -81,6 +81,9 @@ class PreviewResult(TypedDict):
 
 class _AttributedSavings(TypedDict, total=False):
     savings_amount: float
+    # Successful requests, and those among them with an estimated price.
+    observations: int
+    priced_observations: int
 
 
 class MonitorSavingsData(_AttributedSavings):
@@ -313,6 +316,8 @@ def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
                     total_input=totals.total_input,
                     total_output=totals.total_output,
                     savings_amount=totals.savings_amount,
+                    observations=totals.observations,
+                    priced_observations=totals.priced,
                 )
             # A legacy monitor has no attribution metadata. Preserve its
             # historical average-rate estimate, including stores without a model.
@@ -4872,8 +4877,18 @@ def cmd_savings(args: CommandArgs) -> None:
         ):
             monitor_data = None
 
-        if monitor_data and monitor_data["actual_cost"] > 0:
-            actual = monitor_data["actual_cost"]
+        # The request count, not the cost, tells an empty history apart.
+        observed = monitor_data.get("observations") if monitor_data else None
+        priced = monitor_data.get("priced_observations") if monitor_data else None
+        recorded = type(observed) is int and observed > 0
+        if monitor_data and (
+            monitor_data["actual_cost"] > 0 or (recorded and monitor_data["actual_cost"] == 0)
+        ):
+            cost = monitor_data["actual_cost"]
+            actual: float | None = cost
+            savings_amount: float | None
+            estimated_without: float | None
+            savings_pct: float | None
             cache_hit_rate = monitor_data["cache_hit_rate"]
             compressed = monitor_data["compressed_tokens"]
             cache_read = monitor_data["cache_read"]
@@ -4882,10 +4897,14 @@ def cmd_savings(args: CommandArgs) -> None:
                 savings_amount = monitor_data["savings_amount"]
             else:
                 total_input = monitor_data["total_input"] + monitor_data["total_output"]
-                avg_rate = actual / total_input if total_input > 0 else 0
+                avg_rate = cost / total_input if total_input > 0 else 0
                 savings_amount = (cache_read + compressed) * avg_rate
-            estimated_without = actual + savings_amount
+            estimated_without = cost + savings_amount
             savings_pct = (savings_amount / estimated_without * 100) if estimated_without > 0 else 0
+            if type(priced) is int and priced == 0:
+                # No request has an estimated price (subscription billing or an
+                # unknown route cost), so the dollar figures are unknown, not zero.
+                actual = savings_amount = estimated_without = savings_pct = None
         else:
             monitor_data = None
     except (OSError, sqlite3.Error, ValueError, TypeError, ArithmeticError):
@@ -4908,8 +4927,10 @@ def cmd_savings(args: CommandArgs) -> None:
             print(dumps(payload))
             return
 
+        unknown = actual is None  # no request had an estimated price
         if fmt.minimal:
-            print(fmt.minimal_line([f"{savings_pct:.1f}%", f"${savings_amount:.2f}", f"{days}d"]))
+            cells = ["n/a", "n/a"] if unknown else [f"{savings_pct:.1f}%", f"${savings_amount:.2f}"]
+            print(fmt.minimal_line([*cells, f"{days}d"]))
             _print_savings_verification(verification)
             return
 
@@ -4918,9 +4939,12 @@ def cmd_savings(args: CommandArgs) -> None:
         print(
             fmt.kv(
                 [
-                    ("Actual Cost (est.)", f"${actual:.2f}"),
-                    ("Est. Baseline", f"${estimated_without:.2f}"),
-                    ("Est. Savings", f"${savings_amount:.2f} ({savings_pct:.1f}%)"),
+                    ("Actual Cost (est.)", "n/a" if unknown else f"${actual:.2f}"),
+                    ("Est. Baseline", "n/a" if unknown else f"${estimated_without:.2f}"),
+                    (
+                        "Est. Savings",
+                        "n/a" if unknown else f"${savings_amount:.2f} ({savings_pct:.1f}%)",
+                    ),
                     ("Cache Hit Rate", f"{cache_hit_rate * 100:.1f}%"),
                     ("Compressed Tokens", f"{compressed:,}"),
                 ]
@@ -4941,8 +4965,8 @@ def cmd_savings(args: CommandArgs) -> None:
         print(fmt.raw(payload))
         return
 
-    # Check for empty database
-    if report.total_cost == 0.0 and report.savings_amount == 0.0:
+    # Check for empty database: no successful request, whatever the cost
+    if not report.observations:
         print("No savings data yet. Run your first request through the proxy to start tracking.")
         _print_savings_verification(verification)
         return
