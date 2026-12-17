@@ -230,7 +230,7 @@ jobs:
             case "$1" in
               tokenpak/cli/fleet.py|tokenpak/cli/commands/dashboard.py) return 0 ;;
               tokenpak/tests/test_fleet.py|scripts/install-completions.sh) return 0 ;;
-              tokenpak/proxy/spend_guard/rolling_caps.py) return 0 ;;
+              tokenpak/proxy/spend_guard/rolling_caps.py|tokenpak/proxy/tokenpak_guard/rolling_caps.py) return 0 ;;
               tokenpak/integrations/openclaw/*) return 0 ;;
               *) return 1 ;;
             esac

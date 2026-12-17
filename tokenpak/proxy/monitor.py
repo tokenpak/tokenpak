@@ -19,7 +19,7 @@ from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
-    from tokenpak.proxy.spend_guard.reservation import ReservationRef
+    from tokenpak.proxy.tokenpak_guard.reservation import ReservationRef
 
 DbPath = str | os.PathLike[str]
 SqlValue = int | float | str | bytes | None
@@ -258,7 +258,7 @@ def _notify_spend_guard_commit(admission_ticket: str | None) -> None:
     it as a lost row. The reservation retains its existing TTL backstop.
     """
     try:
-        from tokenpak.proxy.spend_guard.rolling_caps import recorded_spend_committed
+        from tokenpak.proxy.tokenpak_guard.rolling_caps import recorded_spend_committed
 
         recorded_spend_committed(admission_ticket)
     except Exception as exc:
@@ -312,7 +312,7 @@ def _notify_durable_guard_commit(db_path, insert_params, reservation_ref) -> Non
     if reservation_ref is None:
         return
     try:
-        from tokenpak.proxy.spend_guard.reservation import Projection, ReservationStore
+        from tokenpak.proxy.tokenpak_guard.reservation import Projection, ReservationStore
 
         store = ReservationStore(
             reservation_ref.store_path, db_path, accounting_basis=reservation_ref.accounting_basis
@@ -941,7 +941,7 @@ class Monitor:
         if type(guard_usage_complete) is not bool:
             raise ValueError("guard_usage_complete must be a boolean")
         if guard_price_json is not None:
-            from .spend_guard.request_pricing import RequestPrice
+            from .tokenpak_guard.request_pricing import RequestPrice
 
             RequestPrice.from_json(guard_price_json).require_row(
                 model=model,

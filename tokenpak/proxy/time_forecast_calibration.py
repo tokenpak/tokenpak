@@ -68,7 +68,7 @@ from tokenpak.proxy.session_forecast_calibration import (
     _pooled,
     _split,
 )
-from tokenpak.proxy.spend_guard.session_state import _reasoning_effort_cell
+from tokenpak.proxy.tokenpak_guard.session_state import _reasoning_effort_cell
 
 logger = logging.getLogger(__name__)
 
