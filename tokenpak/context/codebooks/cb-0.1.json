@@ -1,9 +1,9 @@
 {
   "id": "cb-0.1",
   "version": "0.1",
-  "ctp": "0.1",
+  "codec": "0.1",
   "tag": "c0.1",
-  "title": "CTP codebook cb-0.1: compact integer slot encoding for state-0.1 (0 is unknown)",
+  "title": "Handoff codebook cb-0.1: compact integer slot encoding for state-0.1 (0 is unknown)",
   "unknown_category": "unknown",
   "syntax": {"segment": "/", "type": ":", "slot": ".", "ref": ","},
   "types": {

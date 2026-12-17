@@ -849,20 +849,6 @@
       "related": []
     },
     {
-      "command": "ica",
-      "tier": "oss",
-      "category": "TIP Spine",
-      "description": "TIP handoff protocol (CTP), lazy ctx:// store, calibrated router, and fidelity gates (alias)",
-      "aliases": [],
-      "usage": "/tokenpak ica {status,packcheck,ctx,eval,route-eval,hook}",
-      "detail": "TIP handoff and lazy-context toolkit: validate CTP codebooks and schemas, manage content-addressed ctx:// chunks, evaluate multi-arm fidelity and cost gates, run calibrated deferral routing, and emit cache-stable hook prompts.",
-      "related": [
-        "reroute",
-        "pak",
-        "cache-audit"
-      ]
-    },
-    {
       "command": "cache-audit",
       "tier": "oss",
       "category": "Analytics",
@@ -881,10 +867,10 @@
       "command": "context",
       "tier": "oss",
       "category": "TIP Spine",
-      "description": "Verified local context views, handoff checks and advisory forecasts",
+      "description": "Handoff codec, lazy ctx:// store, calibrated router, and verified local context views",
       "aliases": [],
-      "usage": "/tokenpak context {view,recover,verify,advise,forecast} [options]",
-      "detail": "Select or recover local evidence, check a TIP handoff against a trusted manifest, and compare input projections without changing routes.",
+      "usage": "/tokenpak context {status,packcheck,store,eval,route-eval,hook,view,recover,verify,advise,forecast} [options]",
+      "detail": "Validate handoff codebooks and schemas, manage content-addressed ctx:// chunks, evaluate multi-arm fidelity gates, run calibrated deferral routing, emit cache-stable hook prompts, and verify local context views and projections.",
       "related": ["reroute", "pak", "cache-audit"]
     },
     {

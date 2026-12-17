@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Calibrated signed-effect deferral and model-tier router (stdlib-only).
 
-Generalizes ICA's signed-effect referral policy (`effect = I(heavy == y) - I(cheap == y)`)
-to arbitrary numeric feature vectors and LLM model tiering:
+Implements a signed-effect referral policy (`effect = I(heavy == y) - I(cheap == y)`)
+for arbitrary numeric feature vectors and LLM model tiering:
 - Built-in Platt probability calibration + threshold sweep fixes miscalibrated LLM peers
   (e.g. high-AUC peers whose default 0.5 threshold over-predicts failures).
 - Cost-weighted expected utility balances fix gain, reversal penalty, and peer token cost.
@@ -18,7 +18,7 @@ import zlib
 from dataclasses import dataclass
 from typing import Any, Dict, List, Sequence, Tuple
 
-from .ctp import CTPError
+from .codec import HandoffCodecError
 
 
 def _sigmoid(z: float) -> float:
@@ -43,7 +43,9 @@ def _fit_binary_logreg(
 ) -> Tuple[List[float], float]:
     """Deterministic L2-regularized binary logistic regression via batch gradient descent."""
     if not xs or len(xs) != len(ys):
-        raise CTPError("invalid_training_data", "xs and ys must be non-empty and equal length")
+        raise HandoffCodecError(
+            "invalid_training_data", "xs and ys must be non-empty and equal length"
+        )
     dim = len(xs[0])
     w = [0.0] * dim
     b = 0.0
@@ -88,7 +90,7 @@ class PlattCalibrator:
     ) -> "PlattCalibrator":
         """Fit Platt scaling parameters and pick the cost-optimal probability threshold."""
         if not raw_scores or len(raw_scores) != len(labels):
-            raise CTPError(
+            raise HandoffCodecError(
                 "invalid_calibration_data",
                 "raw_scores and labels must be non-empty and equal length",
             )
@@ -132,9 +134,9 @@ def apply_causal_budget(
 ) -> List[bool]:
     """Causal per-session budget cap: allows escalation only while spent < floor(j * max_ratio)."""
     if len(wants) != len(session_ids):
-        raise CTPError("length_mismatch", "wants and session_ids must have equal length")
+        raise HandoffCodecError("length_mismatch", "wants and session_ids must have equal length")
     if max_ratio <= 0.0 or max_ratio > 1.0:
-        raise CTPError("invalid_budget_ratio", "max_ratio must be in (0, 1]")
+        raise HandoffCodecError("invalid_budget_ratio", "max_ratio must be in (0, 1]")
     seen_in_session: Dict[str, int] = {}
     spent_in_session: Dict[str, int] = {}
     out: List[bool] = []
@@ -181,7 +183,7 @@ class CalibratedRouter:
         """Train separate fix (+1) and reversal (-1) heads on signed peer effect."""
         n = len(features)
         if n == 0 or len(local_correct) != n or len(peer_correct) != n:
-            raise CTPError(
+            raise HandoffCodecError(
                 "invalid_router_data", "features, local_correct, and peer_correct must match"
             )
         y_fix = [1 if (not lc and pc) else 0 for lc, pc in zip(local_correct, peer_correct)]

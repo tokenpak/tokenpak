@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for tokenpak.ica.router (Platt calibration, signed-effect routing, causal budget)."""
+"""Unit tests for tokenpak.context.deferral_router (Platt calibration, signed-effect routing, causal budget)."""
 
 from __future__ import annotations
 
-from tokenpak.ica.router import CalibratedRouter, PlattCalibrator, apply_causal_budget
+from tokenpak.context.deferral_router import CalibratedRouter, PlattCalibrator, apply_causal_budget
 
 
 def test_platt_calibrator_fixes_miscalibrated_peer() -> None:
-    # Peer scores separate positives (>=0.82) from negatives (0.55..0.70), but raw 0.50 threshold
-    # predicts 100% positive (only 25% accuracy). Platt calibration + threshold tuning fixes it.
     raw_scores = [0.55, 0.60, 0.62, 0.65, 0.68, 0.70, 0.85, 0.90] * 10
     labels = [0, 0, 0, 0, 0, 0, 1, 1] * 10
     raw_acc = sum(int((s >= 0.5) == y) for s, y in zip(raw_scores, labels)) / len(labels)
@@ -20,7 +18,6 @@ def test_platt_calibrator_fixes_miscalibrated_peer() -> None:
 
 
 def test_calibrated_router_learns_fix_vs_reversal_and_serializes() -> None:
-    # Feature 0 high -> peer fixes local error; Feature 1 high -> peer reverses correct local answer.
     features = []
     local_ok = []
     peer_ok = []
@@ -48,5 +45,4 @@ def test_causal_budget_enforces_per_session_ratio() -> None:
     wants = [True] * 8
     sids = ["s1"] * 8
     allowed = apply_causal_budget(wants, sids, max_ratio=0.25)
-    # floor(j * 0.25) hits 1 at j=4 and 2 at j=8 -> exactly 2 calls
     assert allowed == [False, False, False, True, False, False, False, True]

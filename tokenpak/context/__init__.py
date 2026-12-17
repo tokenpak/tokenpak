@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TokenPak ICA: compact agent communication, lazy context resolution, calibrated routing, and fidelity gates."""
+"""TokenPak Context Toolkit: compact handoff codec, lazy ctx:// store, calibrated router, and fidelity gates."""
 
 from __future__ import annotations
 
-from .ctp import (
+from .codec import (
     DEFAULT_CODEBOOK_PATH,
     DEFAULT_DECISION_SCHEMA_PATH,
     DEFAULT_STATE_SCHEMA_PATH,
     Codebook,
-    CTPError,
     DecisionSchema,
-    HybridPack,
-    PulseGuard,
+    EnvelopeGuard,
+    HandoffCodecError,
+    HybridPak,
     UsageRecord,
     break_even_fanout,
     canonical_json,
-    cognitive_induction_ratio,
     content_sha256,
     full_count_cost,
     make_ulid,
+    token_efficiency_gain,
 )
-from .ctx import ChunkManifestEntry, ContextStore, build_cache_stable_prompt
+from .deferral_router import CalibratedRouter, PlattCalibrator, apply_causal_budget
 from .fidelity import (
     ArmDecision,
     GateResult,
@@ -29,11 +29,10 @@ from .fidelity import (
     is_graded,
     scan_no_leak,
 )
-from .router import CalibratedRouter, PlattCalibrator, apply_causal_budget
+from .store import ChunkManifestEntry, ContextStore, build_cache_stable_prompt
 
 __all__ = [
     "ArmDecision",
-    "CTPError",
     "CalibratedRouter",
     "ChunkManifestEntry",
     "Codebook",
@@ -42,16 +41,16 @@ __all__ = [
     "DEFAULT_DECISION_SCHEMA_PATH",
     "DEFAULT_STATE_SCHEMA_PATH",
     "DecisionSchema",
+    "EnvelopeGuard",
     "GateResult",
-    "HybridPack",
+    "HandoffCodecError",
+    "HybridPak",
     "PlattCalibrator",
-    "PulseGuard",
     "UsageRecord",
     "apply_causal_budget",
     "break_even_fanout",
     "build_cache_stable_prompt",
     "canonical_json",
-    "cognitive_induction_ratio",
     "content_sha256",
     "distribution_overlap",
     "evaluate_multi_arm",
@@ -59,4 +58,5 @@ __all__ = [
     "is_graded",
     "make_ulid",
     "scan_no_leak",
+    "token_efficiency_gain",
 ]

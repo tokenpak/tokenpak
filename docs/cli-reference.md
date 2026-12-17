@@ -565,6 +565,115 @@ Example:
 - `--verbose`, `-v` — Show compression blocks
 - `--json` — Output as machine-readable JSON
 
+### `tokenpak context`
+
+TokenPak Context Toolkit: validate handoff codebooks/schemas, manage content-addressed ctx:// chunks, evaluate multi-arm fidelity gates, test calibrated deferral routing, and verify local context views and advisory projections.
+
+**Subcommands:**
+
+- `pilot`
+  - `--csv` — One comparison, anonymized numeric receipts
+  - `--header` — Print a blank CSV header
+  - `--example` — Print a complete synthetic CSV example
+  - `--read-weight` — Model a cached input price relative to fresh input
+  - `--output-weight` — Model an output price relative to fresh input
+  - `--billed` — Include measured charges in the header or require them when scoring
+- `view`
+  - `SOURCE`
+  - `--sha256` — Require this source digest before selecting
+  - `--mode` — default: auto — choices: `auto`, `select`, `errors`, `build`, `changes`
+  - `--contract` — JSON file with id, field and keys for select
+  - `--patterns` — Consider byte-verified templates for recurring text in auto mode
+  - `--cache` — Cache cost assumptions for auto mode with --cl100k
+  - `--store` — Opt in to keeping the full source locally for bounded lookup
+  - `--scope` — Recipient and workspace scope file
+  - `--ttl` — Snapshot lifetime in seconds (default 3600)
+  - `--cl100k` — Use optional tiktoken (may fetch vocabulary)
+  - `--body-only` — Write only the verified UTF-8 payload to stdout
+- `recall`
+  - `--store`
+  - `--scope`
+  - `--ref`
+  - `--lines` — Inclusive one-based range, e.g. 5:9
+  - `--match` — Literal present in the requested lines
+  - `--pointer` — Single JSON value, e.g. /3/version
+  - `--contract` — JSON or CSV selector file
+  - `--limit` — Maximum returned UTF-8 bytes (default: 16384)
+  - `--body-only` — Write only the verified UTF-8 payload to stdout
+- `recover`
+  - `SOURCE`
+  - `--sha256`
+  - `--body-only` — Write only the verified UTF-8 payload to stdout
+- `forecast`
+  - `INPUT` — JSON file containing current and history
+- `history`
+  - `--log`
+  - `--role`
+- `evaluate`
+  - `--history` — Numeric history file. Repeat for additional files
+  - `--at-call` — Score once per ongoing task at this call number
+  - `--minimum-calls` — Future calls needed to justify a handoff
+  - `--since-ms` — Freeze training before this Unix millisecond and evaluate tasks started since
+  - `--adaptive` — Compare forecast methods on earlier sessions
+- `progress`
+  - `--log` — Native Codex session JSONL
+  - `--history` — Earlier task activity from context history. Repeat for additional files
+  - `--role`
+  - `--plan` — Request-bound output criteria
+  - `--adaptive` — Compare forecast methods on earlier sessions
+- `verify`
+  - `--pak`
+  - `--manifest`
+  - `--workspace`
+  - `--revision`
+  - `--session`
+  - `--records` — Optional scoped recovery file
+  - `--fact-store` — Resolve missing signed facts from this local ctx store
+  - `--signature` — Base64 detached Ed25519 signature file
+  - `--trust` — Receiver-controlled issuer registry file
+  - `--recipient` — Expected receiving client
+  - `--receipt-only` — Return a local verification summary without fact text or labels
+- `advise`
+  - `INPUT` — JSON assumptions file
+  - `--log` — Native Codex session JSONL
+  - `--history` — Earlier task activity from context history. Repeat for additional files
+  - `--role`
+  - `--plan` — Request-bound output criteria
+  - `--adaptive` — Include an adaptive token estimate without changing routing
+  - `--pak`
+  - `--manifest`
+  - `--workspace`
+  - `--revision`
+  - `--session`
+  - `--records` — Optional scoped recovery file
+  - `--fact-store` — Resolve missing signed facts from this local ctx store
+  - `--signature` — Base64 detached Ed25519 signature file
+  - `--trust` — Receiver-controlled issuer registry file
+  - `--recipient` — Expected receiving client
+- `status`
+  - `--json` — Emit JSON output
+- `packcheck`
+  - `--json` — Emit JSON output
+- `store`
+- `eval`
+  - `--input` — JSON file with reference, repeat, and candidates arms
+  - `--draws` — Bootstrap draws (default 2000) (default: 2000)
+  - `--seed` — Bootstrap RNG seed (default: 57001)
+  - `--delta` — Non-inferiority margin in percentage points (default: 10.0)
+  - `--max-cost-ratio` — Optional G-b max candidate/reference token ratio
+  - `--json` — Emit JSON output
+- `route-eval`
+  - `--input` — JSON file with dev/test features and local/peer correctness
+  - `--max-ratio` — Causal per-session escalation cap (default: 0.25)
+  - `--json` — Emit JSON output
+- `hook`
+  - `--store` — SQLite ContextStore DB path
+  - `--recipient` — Recipient agent/session ID for ACL
+  - `--prompt-json` — JSON file (or '-' for stdin) with static_prefix, task, and chunks[]
+  - `--writer` — Writer ID recorded in ctx store (default: hook)
+  - `--ttl` — Chunk TTL in seconds (default: 3600.0)
+  - `--json` — Emit JSON output
+
 ### `tokenpak deactivate`
 
 ### `tokenpak features`
@@ -611,36 +720,6 @@ Inspect, validate, and migrate the TokenPak home directory. All paths resolve th
   - `--apply` — Write the changes (default: print the plan only)
   - `--dry-run` — Print the plan without writing (this is the default)
   - `--json` — Machine-readable output
-
-### `tokenpak ica`
-
-TIP Handoff & Lazy-Context Toolkit (backwards-compatible `ica` alias): validate CTP codebooks/schemas, manage content-addressed ctx:// chunks, evaluate multi-arm fidelity gates, and test calibrated signed-effect routing.
-
-**Subcommands:**
-
-- `status`
-  - `--json` — Emit JSON output
-- `packcheck`
-  - `--json` — Emit JSON output
-- `ctx`
-- `eval`
-  - `--input` — JSON file with reference, repeat, and candidates arms
-  - `--draws` — Bootstrap draws (default 2000) (default: 2000)
-  - `--seed` — Bootstrap RNG seed (default: 57001)
-  - `--delta` — Non-inferiority margin in percentage points (default: 10.0)
-  - `--max-cost-ratio` — Optional G-b max candidate/reference token ratio
-  - `--json` — Emit JSON output
-- `route-eval`
-  - `--input` — JSON file with dev/test features and local/peer correctness
-  - `--max-ratio` — Causal per-session escalation cap (default: 0.25)
-  - `--json` — Emit JSON output
-- `hook`
-  - `--store` — SQLite ContextStore DB path
-  - `--recipient` — Recipient agent/session ID for ACL
-  - `--prompt-json` — JSON file (or '-' for stdin) with static_prefix, task, and chunks[]
-  - `--writer` — Writer ID recorded in ctx store (default: hook)
-  - `--ttl` — Chunk TTL in seconds (default: 3600.0)
-  - `--json` — Emit JSON output
 
 ### `tokenpak init`
 

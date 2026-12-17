@@ -581,6 +581,10 @@
     },
     {
       "module": "tokenpak.cli.commands",
+      "name": "context"
+    },
+    {
+      "module": "tokenpak.cli.commands",
       "name": "cost"
     },
     {
@@ -618,10 +622,6 @@
     {
       "module": "tokenpak.cli.commands",
       "name": "help"
-    },
-    {
-      "module": "tokenpak.cli.commands",
-      "name": "ica"
     },
     {
       "module": "tokenpak.cli.commands",
@@ -830,6 +830,34 @@
     {
       "module": "tokenpak.cli.commands.context",
       "name": "build_context_parser"
+    },
+    {
+      "module": "tokenpak.cli.commands.context",
+      "name": "cmd_context_eval"
+    },
+    {
+      "module": "tokenpak.cli.commands.context",
+      "name": "cmd_context_hook"
+    },
+    {
+      "module": "tokenpak.cli.commands.context",
+      "name": "cmd_context_packcheck"
+    },
+    {
+      "module": "tokenpak.cli.commands.context",
+      "name": "cmd_context_route_eval"
+    },
+    {
+      "module": "tokenpak.cli.commands.context",
+      "name": "cmd_context_status"
+    },
+    {
+      "module": "tokenpak.cli.commands.context",
+      "name": "cmd_context_store_put"
+    },
+    {
+      "module": "tokenpak.cli.commands.context",
+      "name": "cmd_context_store_resolve"
     },
     {
       "module": "tokenpak.cli.commands.cost",
@@ -1130,38 +1158,6 @@
     {
       "module": "tokenpak.cli.commands.home_migrate",
       "name": "run"
-    },
-    {
-      "module": "tokenpak.cli.commands.ica",
-      "name": "build_ica_parser"
-    },
-    {
-      "module": "tokenpak.cli.commands.ica",
-      "name": "cmd_ica_ctx_put"
-    },
-    {
-      "module": "tokenpak.cli.commands.ica",
-      "name": "cmd_ica_ctx_resolve"
-    },
-    {
-      "module": "tokenpak.cli.commands.ica",
-      "name": "cmd_ica_eval"
-    },
-    {
-      "module": "tokenpak.cli.commands.ica",
-      "name": "cmd_ica_hook"
-    },
-    {
-      "module": "tokenpak.cli.commands.ica",
-      "name": "cmd_ica_packcheck"
-    },
-    {
-      "module": "tokenpak.cli.commands.ica",
-      "name": "cmd_ica_route_eval"
-    },
-    {
-      "module": "tokenpak.cli.commands.ica",
-      "name": "cmd_ica_status"
     },
     {
       "module": "tokenpak.cli.commands.index",
@@ -4868,6 +4864,230 @@
       "name": "precedence"
     },
     {
+      "module": "tokenpak.context",
+      "name": "ArmDecision"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "CalibratedRouter"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "ChunkManifestEntry"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "Codebook"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "ContextStore"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "DEFAULT_CODEBOOK_PATH"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "DEFAULT_DECISION_SCHEMA_PATH"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "DEFAULT_STATE_SCHEMA_PATH"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "DecisionSchema"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "EnvelopeGuard"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "GateResult"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "HandoffCodecError"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "HybridPak"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "PlattCalibrator"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "UsageRecord"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "apply_causal_budget"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "break_even_fanout"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "build_cache_stable_prompt"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "canonical_json"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "content_sha256"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "distribution_overlap"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "evaluate_multi_arm"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "full_count_cost"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "is_graded"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "make_ulid"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "scan_no_leak"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "token_efficiency_gain"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "Codebook"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "DecisionSchema"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "EnvelopeGuard"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "HandoffCodecError"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "HybridPak"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "UsageRecord"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "break_even_fanout"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "canonical_json"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "content_sha256"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "full_count_cost"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "make_ulid"
+    },
+    {
+      "module": "tokenpak.context.codec",
+      "name": "token_efficiency_gain"
+    },
+    {
+      "module": "tokenpak.context.deferral_router",
+      "name": "CalibratedRouter"
+    },
+    {
+      "module": "tokenpak.context.deferral_router",
+      "name": "HandoffCodecError"
+    },
+    {
+      "module": "tokenpak.context.deferral_router",
+      "name": "PlattCalibrator"
+    },
+    {
+      "module": "tokenpak.context.deferral_router",
+      "name": "apply_causal_budget"
+    },
+    {
+      "module": "tokenpak.context.fidelity",
+      "name": "ArmDecision"
+    },
+    {
+      "module": "tokenpak.context.fidelity",
+      "name": "GateResult"
+    },
+    {
+      "module": "tokenpak.context.fidelity",
+      "name": "HandoffCodecError"
+    },
+    {
+      "module": "tokenpak.context.fidelity",
+      "name": "distribution_overlap"
+    },
+    {
+      "module": "tokenpak.context.fidelity",
+      "name": "evaluate_multi_arm"
+    },
+    {
+      "module": "tokenpak.context.fidelity",
+      "name": "is_graded"
+    },
+    {
+      "module": "tokenpak.context.fidelity",
+      "name": "scan_no_leak"
+    },
+    {
+      "module": "tokenpak.context.store",
+      "name": "ChunkManifestEntry"
+    },
+    {
+      "module": "tokenpak.context.store",
+      "name": "ContextStore"
+    },
+    {
+      "module": "tokenpak.context.store",
+      "name": "HandoffCodecError"
+    },
+    {
+      "module": "tokenpak.context.store",
+      "name": "build_cache_stable_prompt"
+    },
+    {
+      "module": "tokenpak.context.store",
+      "name": "canonical_json"
+    },
+    {
+      "module": "tokenpak.context.store",
+      "name": "content_sha256"
+    },
+    {
       "module": "tokenpak.core",
       "name": "DebugLogger"
     },
@@ -7010,230 +7230,6 @@
     {
       "module": "tokenpak.debug.capture",
       "name": "list_captures"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "ArmDecision"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "CTPError"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "CalibratedRouter"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "ChunkManifestEntry"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "Codebook"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "ContextStore"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "DEFAULT_CODEBOOK_PATH"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "DEFAULT_DECISION_SCHEMA_PATH"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "DEFAULT_STATE_SCHEMA_PATH"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "DecisionSchema"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "GateResult"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "HybridPack"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "PlattCalibrator"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "PulseGuard"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "UsageRecord"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "apply_causal_budget"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "break_even_fanout"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "build_cache_stable_prompt"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "canonical_json"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "cognitive_induction_ratio"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "content_sha256"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "distribution_overlap"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "evaluate_multi_arm"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "full_count_cost"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "is_graded"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "make_ulid"
-    },
-    {
-      "module": "tokenpak.ica",
-      "name": "scan_no_leak"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "CTPError"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "Codebook"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "DecisionSchema"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "HybridPack"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "PulseGuard"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "UsageRecord"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "break_even_fanout"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "canonical_json"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "cognitive_induction_ratio"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "content_sha256"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "full_count_cost"
-    },
-    {
-      "module": "tokenpak.ica.ctp",
-      "name": "make_ulid"
-    },
-    {
-      "module": "tokenpak.ica.ctx",
-      "name": "CTPError"
-    },
-    {
-      "module": "tokenpak.ica.ctx",
-      "name": "ChunkManifestEntry"
-    },
-    {
-      "module": "tokenpak.ica.ctx",
-      "name": "ContextStore"
-    },
-    {
-      "module": "tokenpak.ica.ctx",
-      "name": "build_cache_stable_prompt"
-    },
-    {
-      "module": "tokenpak.ica.ctx",
-      "name": "canonical_json"
-    },
-    {
-      "module": "tokenpak.ica.ctx",
-      "name": "content_sha256"
-    },
-    {
-      "module": "tokenpak.ica.fidelity",
-      "name": "ArmDecision"
-    },
-    {
-      "module": "tokenpak.ica.fidelity",
-      "name": "CTPError"
-    },
-    {
-      "module": "tokenpak.ica.fidelity",
-      "name": "GateResult"
-    },
-    {
-      "module": "tokenpak.ica.fidelity",
-      "name": "distribution_overlap"
-    },
-    {
-      "module": "tokenpak.ica.fidelity",
-      "name": "evaluate_multi_arm"
-    },
-    {
-      "module": "tokenpak.ica.fidelity",
-      "name": "is_graded"
-    },
-    {
-      "module": "tokenpak.ica.fidelity",
-      "name": "scan_no_leak"
-    },
-    {
-      "module": "tokenpak.ica.router",
-      "name": "CTPError"
-    },
-    {
-      "module": "tokenpak.ica.router",
-      "name": "CalibratedRouter"
-    },
-    {
-      "module": "tokenpak.ica.router",
-      "name": "PlattCalibrator"
-    },
-    {
-      "module": "tokenpak.ica.router",
-      "name": "apply_causal_budget"
     },
     {
       "module": "tokenpak.licensing",
