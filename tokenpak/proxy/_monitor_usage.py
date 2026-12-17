@@ -249,12 +249,13 @@ def recorded_usage(row: Mapping[str, object]) -> Usage:
                 total += read + write
             else:
                 total = None
-    # Legacy audits had an independent uncached count. The current proxy
-    # records a full input estimate when no provider total can be used.
-    # Never add a cache read to that estimate a second time.
+    # Every monitor writer stored the full input in input_tokens: before
+    # 1.19.0 the original request estimate, which rows without provider
+    # provenance still hold, and later the estimate or the provider total
+    # with cache. Subtract the cache counts once. Cache counts above the
+    # total make the row inconsistent, so it gives no uncached count and
+    # share calculations leave it out.
     uncached = None
-    if not row.get("provider_usage_source") and not provider:
-        uncached = total
-    elif total is not None and read is not None and write is not None and read + write <= total:
+    if total is not None and read is not None and write is not None and read + write <= total:
         uncached = total - read - write
     return Usage(total, output, read, write, source, out_source, uncached)

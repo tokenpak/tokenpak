@@ -254,8 +254,8 @@ def estimate_cache_read_share(
             out: list[float] = []
             for row in rows:
                 values = dict(row)
-                # Older schemas counted uncached input separately and some
-                # did not record cache writes. Keep their existing convention.
+                # A schema without the cache-write column recorded no cache
+                # writes. Keep counting them as zero there.
                 if not values.get("provider_usage_source") and not values.get(
                     "provider_usage_provider"
                 ):

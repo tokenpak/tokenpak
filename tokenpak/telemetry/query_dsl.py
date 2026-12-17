@@ -316,6 +316,8 @@ class _SavingsTotals:
     total_input: int = 0
     total_output: int = 0
     observations: int = 0
+    # Requests with an estimated price. With none, the dollar totals are unknown.
+    priced: int = 0
     hits: int = 0
     tracked: int = 0
 
@@ -374,6 +376,7 @@ def _savings_totals(conn: sqlite3.Connection, since: str) -> _SavingsTotals:
     # The telemetry report does not depend on output token counts.
     output = "output_tokens" if "output_tokens" in columns else "NULL"
     sql = f"""SELECT model, COUNT(*) AS observations,
+                    COUNT(CASE WHEN priced THEN 1 END) AS priced_observations,
                     COALESCE(SUM(CASE WHEN priced THEN estimated_cost END), 0) AS actual_cost,
                     SUM(CASE WHEN typeof(input_tokens) = 'integer' AND input_tokens > 0
                           THEN input_tokens ELSE 0 END) AS total_input,
@@ -403,6 +406,7 @@ def _savings_totals(conn: sqlite3.Connection, since: str) -> _SavingsTotals:
     for row in rows:
         result.actual_cost += float(row["actual_cost"])
         result.observations += row["observations"]
+        result.priced += row["priced_observations"]
         result.total_input += int(row["total_input"])
         result.total_output += int(row["total_output"])
         result.tracked += row["tracked"]
