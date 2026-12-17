@@ -18,9 +18,13 @@ def _default_dir(name: str) -> str:
     closed world, so it never falls back to the default homes.
     """
     active = _paths.home() / name
-    if os.environ.get(_paths.ENV_VAR, "").strip() or active.exists():
+    if os.environ.get(_paths.ENV_VAR, "").strip() or active.is_dir():
         return str(active)
-    return str(_paths.resolve_existing(name) or active)
+    # A regular file of that name is not a Teacher Pack directory.
+    for base in _paths.read_candidates():
+        if (base / name).is_dir():
+            return str(base / name)
+    return str(active)
 
 
 def main() -> int:
