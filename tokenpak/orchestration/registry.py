@@ -271,10 +271,16 @@ class AgentRegistry:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def _read(self, path: Path) -> Dict[str, AgentInfo]:
-        """Read a snapshot; a missing file is a new registry."""
+        """Read a snapshot; a missing or blank file is a new registry.
+
+        An earlier save that was not flushed to disk could leave an empty
+        file after a crash, which earlier releases read as no agents.
+        """
         try:
             raw = _retry_sharing(path.read_bytes)
         except FileNotFoundError:
+            return {}
+        if not raw.strip():
             return {}
         return _parse_snapshot(raw)
 
@@ -320,6 +326,9 @@ class AgentRegistry:
         for key, record in records.items():
             _agent_from_record(key, record)
         payload = json.dumps(records, indent=2).encode()
+        # json.dumps turns keys such as 1 and "1" into the same text, which
+        # the loader then refuses as a duplicate. Read the payload back first.
+        _parse_snapshot(payload)
         # Each writer owns its staging file. Close it before replacing the
         # previous snapshot because Windows cannot rename over an open file.
         fd, staged = tempfile.mkstemp(
