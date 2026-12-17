@@ -55,10 +55,12 @@ See compression in action
 - `--category` — Filter by category (common_patterns, config, general, go, javascript, markdown, python, rust)
 - `--recipe` — Show details for a specific recipe by name
 - `--file` — Show which recipes match a given file path
-- `--seed` — Populate dashboard with 500 realistic demo events (24h window)
-- `--seed-count` — Number of demo events to generate (default: 500) (default: 500)
-- `--seed-hours` — Time window in hours (default: 24) (default: 24)
-- `--clear` — Remove all demo data from telemetry storage
+- `--seed` — Save synthetic sample requests in the active compression event log
+- `--seed-count` — Number of demo events to generate (default: 500)
+- `--seed-hours` — Time window in hours (default: 24)
+- `--clear` — Remove only marked samples from the active event log
+- `--report` — Show saved sample requests and cache hits by model
+- `--json` — Print the sample report or seed/clear result as JSON
 
 ### `tokenpak cost`
 

@@ -53,8 +53,26 @@ one receipt-enabled foreground proxy, and records one real project request with
 truthful zero-savings attribution. Complete that path before starting another
 proxy or applying a client integration.
 
-`tokenpak demo` remains an optional offline fixture; it is not a receipt from
-your own provider request.
+## Explore a sample without provider traffic
+
+Run `tokenpak demo` to see a built-in example. To inspect cache hits across
+models, generate 20 synthetic requests from the past hour and open their report.
+
+```console
+tokenpak demo --seed --seed-count 20 --seed-hours 1
+tokenpak demo --report
+tokenpak demo --report --json
+```
+
+**With hits** counts requests that reused cached input. **Read tokens** counts
+the tokens they reused. A single large hit can account for more reused tokens
+than several small ones. The JSON field `cache_hit_rate` is a fraction from 0 to 1.
+
+Each seed appends marked samples to the active `compression_events.jsonl` log.
+The report includes previous samples in that log and excludes real requests.
+It creates no provider receipts. Use `tokenpak demo --clear` to remove all
+entries marked `"is_demo": true` from the active log. Rotated logs stay unchanged.
+The seed and clear commands also accept `--json`.
 
 ---
 

@@ -544,9 +544,10 @@ class CompressionStats:
         raising, so a bad telemetry path can never break shutdown.
         """
         line = _json.dumps(record, default=str)
+        from tokenpak.telemetry._event_log import event_writer
+
         try:
-            with self._lock:
-                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock, event_writer(self.log_path):
                 try:
                     size = self.log_path.stat().st_size
                 except FileNotFoundError:
