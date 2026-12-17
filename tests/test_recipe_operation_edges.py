@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -238,3 +239,281 @@ def test_short_base64_and_existing_markdown_heading_are_unchanged():
         assert (
             RecipeSDK().test(ROOT / (name + ".yaml"), input_text=source)["output_preview"] == source
         )
+
+
+# ── Ambiguous JSON stays unchanged ────────────────────────────────────────────
+
+_JSON_OPS = (
+    "json_minify",
+    "json_array_truncate",
+    "json_string_truncate",
+    "json_array_dedup_objects",
+    "json_keep_keys",
+)
+_AMBIGUOUS_JSON = (
+    '[{"k":1.0000000000000001},{"k":1.0}]',
+    '{"a":1,"a":2}',
+    '{"x":{"a":1,"a":1}}',
+    '[{"a":1,"a":1},{"a":1}]',
+    '{"a":123456789012345678901.0}',
+    '{"a":1e400}',
+    '{"a":-1e400}',
+    '{"a":1e-400}',
+    '{"a":1e-99999999999999999999999}',
+    '{"a":0e-99999999999999999999999}',
+    '{"a":1e99999999999999999999999}',
+    '{"a":NaN}',
+    '{"a":Infinity}',
+    '{"a":-Infinity}',
+)
+
+
+@pytest.mark.parametrize("source", _AMBIGUOUS_JSON)
+@pytest.mark.parametrize("name", _JSON_OPS)
+def test_ambiguous_json_is_left_unchanged(name, source):
+    options = {"keys": ["a", "k"]} if name == "json_keep_keys" else {}
+    assert _apply(name, source, **options) is None
+
+
+@pytest.mark.parametrize("source", _AMBIGUOUS_JSON)
+def test_ambiguous_json_is_unchanged_with_a_warning_through_the_sdk(tmp_path, source):
+    path = tmp_path / "recipe.yaml"
+    operations = [{"type": name} for name in _JSON_OPS if name != "json_keep_keys"]
+    operations += [{"type": "json_keep_keys", "keys": ["a", "k"]}, {"type": "json_compact"}]
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "name": "check",
+                "description": "fixture",
+                "category": "json",
+                "pattern": {"match": "any"},
+                "action": {"operations": operations},
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = RecipeSDK().test(path, input_text=source)
+    assert result["output_preview"] == source
+    assert result["ops_applied"] == []
+    skipped = [w for w in result["warnings"] if w.startswith("Skipped")]
+    assert len(skipped) == len(operations)
+    assert RecipeSDK().benchmark(path, samples=[source], runs=1)["compression"]["mean"] == 0
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ('{"a": 0.1}', {"a": 0.1}),
+        ('{"a": 1.50, "b": 1e2, "c": -0.0}', {"a": 1.5, "b": 100.0, "c": -0.0}),
+        ('{"a": 12345678901234567890123}', {"a": 12345678901234567890123}),
+        ('[{"k": 1}, {"k": 1.0}, {"k": true}]', [{"k": 1}, {"k": 1.0}, {"k": True}]),
+    ],
+)
+def test_exact_json_numbers_still_compact(source, expected):
+    for name in ("json_minify", "json_array_dedup_objects"):
+        assert json.loads(_apply(name, source)) == expected
+    result = recipe_sdk._apply_operations(source, [{"type": "json_compact"}])
+    assert result[1] == ["json_compact"] and json.loads(result[0]) == expected
+
+
+# ── Markdown list items respect nesting ───────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("- A\n  - x\n- x\n", "- A\n  - x\n- x\n"),
+        ("- A\n  - B\n    - x\n  - x\n", "- A\n  - B\n    - x\n  - x\n"),
+        ("* x\n- x\n", "* x\n- x\n"),
+        ("- x\n- y\n- x\n", "- x\n- y\n"),
+        ("- x\n- x  \n", "- x\n"),
+        ("- A\n  - x\n- B\n  - x\n", "- A\n  - x\n- B\n  - x\n"),
+    ],
+)
+def test_markdown_list_dedup_compares_items_at_one_level(source, expected):
+    assert _apply("md_dedup_list_items", source) == expected
+
+
+# ── Python edits map AST lines to the same source lines ───────────────────────
+
+
+@pytest.mark.parametrize("separator", ["\x0c", "\u2028", "\x85", "\x0b", "\x1c"])
+def test_python_imports_ignore_characters_that_are_not_python_line_breaks(separator):
+    source = f"# page{separator}break\nimport sys\nimport abc\nimport sys\n"
+    sorted_source = f"# page{separator}break\nimport abc\nimport sys\nimport sys\n"
+    assert _apply("python_import_sort", source) == sorted_source
+    deduped = f"# page{separator}break\nimport sys\nimport abc\n"
+    assert _apply("python_import_dedup", source) == deduped
+    in_string = f"s = 'a{separator}b'\nimport sys\nimport abc\n"
+    assert (
+        _apply("python_import_sort", in_string) == f"s = 'a{separator}b'\nimport abc\nimport sys\n"
+    )
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_python_edits_keep_each_line_ending(newline):
+    source = newline.join(["import sys", "import abc", "import sys", "x = 1", ""])
+    assert _apply("python_import_sort", source) == newline.join(
+        ["import abc", "import sys", "import sys", "x = 1", ""]
+    )
+    assert _apply("python_import_dedup", source) == newline.join(
+        ["import sys", "import abc", "x = 1", ""]
+    )
+    stub = newline.join(["x = 1", "def f():", "    return 2", "y = 3", ""])
+    out = _apply("python_stub_functions", stub, function_pattern="def f")
+    assert out == newline.join(["x = 1", "def f():", "    ...", "y = 3", ""])
+    ast.parse(out)
+
+
+def test_python_form_feed_before_an_import_is_kept():
+    source = "\x0cimport sys\nimport abc\n"
+    out = _apply("python_import_sort", source)
+    ast.parse(out)
+    assert out.count("\x0c") == 1 and "import abc" in out and "import sys" in out
+
+
+# ── Invalid settings fail validation; accepted extremes run ───────────────────
+
+_WRONG = {
+    bool: [0, 1, "true", None, [], {}],
+    int: [True, 1.5, float("nan"), float("inf"), "2", None, [], {}, -1],
+    str: [None, 1, True, [], {}, "", "\ud800"],
+    list: [[], [""], [None], [1], "x", {}, ["\ud800"], None],
+    dict: [[], {}, "x", None, {"a": float("nan")}, {"a": "\ud800"}, {"a": object()}],
+}
+
+
+def _invalid_settings():
+    for kind, (_, defaults) in sorted(OPERATIONS.items()):
+        yield kind, {"surprise": 1}
+        for key, default in defaults.items():
+            if default is ...:
+                yield kind, {key: ...}
+            if key in ("keep", "scope", "condition"):
+                values = ["other", None, [], 1]
+            elif key == "indent":
+                values = [True, 1.5, -1, 10, 10**400, "2", None if kind != "json_minify" else []]
+            elif key == "similarity_threshold":
+                values = [0, -0.5, 1.01, float("nan"), float("inf"), 10**400, True, "0.5", None]
+            elif key == "order":
+                values = [[], ["stdlib"], ["stdlib", "stdlib", "local"], "stdlib", None]
+            elif default is ... and key in ("patterns", "start_patterns", "keys"):
+                values = _WRONG[list] + ([["("]] if key != "keys" else [])
+            elif default is ... and key == "end_pattern":
+                values = _WRONG[str] + ["("]
+            elif default is ...:
+                values = [None, [], 1]
+            else:
+                values = _WRONG[type(default)]
+                if key in ("function_pattern", "pattern"):
+                    values = values + ["("]
+                if type(default) is int and key not in _ZERO_OK:
+                    values = values + [0]
+            required = {k: _VALID_REQUIRED[kind][k] for k, v in defaults.items() if v is ...}
+            for value in values:
+                yield kind, {**required, key: value}
+
+
+_ZERO_OK = {"context_lines", "max_trailing_lines", "min_block_lines"}
+_VALID_REQUIRED = {
+    "remove_lines": {"condition": "blank_only"},
+    "remove_block": {"start_patterns": ["^a"], "end_pattern": "^$"},
+    "truncate_after": {"patterns": ["^---$"]},
+    "json_keep_keys": {"keys": ["a"]},
+}
+_VALID_REQUIRED.update({kind: {} for kind in OPERATIONS if kind not in _VALID_REQUIRED})
+
+
+@pytest.mark.parametrize(("name", "options"), list(_invalid_settings()))
+def test_every_invalid_setting_is_refused(name, options):
+    options = {k: v for k, v in options.items() if v is not ...}
+    with pytest.raises(ValueError, match=name):
+        validate_operation({"type": name, **options})
+
+
+@pytest.mark.parametrize(
+    ("name", "options"),
+    [
+        ("truncate_after", {"patterns": [" "]}),
+        ("truncate_after", {"patterns": ["\t", "x"]}),
+        ("remove_block", {"start_patterns": [" "], "end_pattern": " "}),
+        ("python_stub_functions", {"function_pattern": " "}),
+        ("js_stub_functions", {"pattern": "\t"}),
+        ("json_keep_keys", {"keys": [" "]}),
+    ],
+)
+def test_whitespace_only_patterns_and_keys_are_valid(name, options):
+    validate_operation({"type": name, **options})
+
+
+def _extreme_settings():
+    for kind, (_, defaults) in sorted(OPERATIONS.items()):
+        required = _VALID_REQUIRED[kind]
+        for key, default in defaults.items():
+            if key == "indent":
+                low = None if kind == "json_minify" else 2
+                for value in (low, 0 if kind == "json_minify" else 2, 9):
+                    yield kind, {**required, key: value}
+            elif type(default) is int:
+                minimum = 0 if key in _ZERO_OK else 1
+                for value in (minimum, 10**400, sys.maxsize + 1):
+                    yield kind, {**required, key: value}
+            elif key == "similarity_threshold":
+                for value in (1, 0.5, 1e-300, 5e-324):
+                    yield kind, {**required, key: value}
+
+
+_SAMPLES = {
+    "line_preview": "a\na\na\na\n" + "word " * 30 + "\n\n" + "word " * 30 + "\n---\nb\n",
+    "csv_preview": "h\n1\n2\n3\n",
+    "yaml_preview": "steps:\n  - run: |\n      a\n      b\n",
+    "json_preview": '{"a":[1,2,3],"s":"' + "x" * 30 + '"}',
+    "sql_preview": "select 1 -- c\n from x",
+    "markdown_preview": "# A\n### B\n- x\n- x\n```\ncode\n```\n",
+    "python_preview": "import sys\nimport abc\ndef f():\n    try:\n        a()\n        b()\n    except E:\n        c()\n        d()\n",
+    "script_preview": "function App() { return 1; }\ntry { await x; } catch (e) { y(); }\n",
+}
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(("name", "options"), list(_extreme_settings()))
+def test_accepted_extreme_settings_run_through_each_handler(name, options):
+    op = {"type": name, **options}
+    validate_operation(op)
+    handler = OPERATIONS[name][0]
+    result = apply_operation(_SAMPLES[handler.__name__], op)
+    assert result is None or isinstance(result, str)
+
+
+@pytest.mark.parametrize(
+    ("name", "options"),
+    [
+        ("csv_keep_head", {"max_rows": 1.5}),
+        ("dedup_paragraphs", {"similarity_threshold": float("nan")}),
+        ("json_keep_keys", {"keys": ["\ud800"]}),
+        ("remove_block", {"start_patterns": ["("], "end_pattern": "^$"}),
+        ("md_dedup_list_items", {"scope": "file"}),
+    ],
+)
+def test_invalid_settings_stop_every_sdk_command(tmp_path, name, options):
+    path = tmp_path / "recipe.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "name": "check",
+                "description": "fixture",
+                "category": "general",
+                "pattern": {"match": "any"},
+                "action": {"operations": [{"type": name, **options}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    sdk = RecipeSDK()
+    for call in (
+        sdk.validate,
+        lambda p: sdk.test(p, input_text="x"),
+        lambda p: sdk.benchmark(p, samples=["x"], runs=1),
+    ):
+        with pytest.raises(RecipeValidationError, match=r"action.operations\[0\]"):
+            call(path)

@@ -5,11 +5,54 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import re
-from typing import Any
+from decimal import Decimal
+from typing import Any, NoReturn
 
 import yaml
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _exact_float(text: str) -> float:
+    # A float that writes back as a different decimal (too many digits, an
+    # overflow to infinity or an underflow to zero) would change the data.
+    value = float(text)
+    try:
+        exact = math.isfinite(value) and Decimal(repr(value)) == Decimal(text)
+    except ArithmeticError:  # An exponent beyond the decimal module's range.
+        exact = False
+    if not exact:
+        raise ValueError(f"JSON number {text[:40]} has no exact float form")
+    return value
+
+
+def _no_constant(name: str) -> NoReturn:
+    raise ValueError(f"{name} is not a JSON value")
+
+
+def load_exact_json(text: str) -> Any:
+    """Parse JSON whose values survive a parse and dump unchanged.
+
+    Raise ``ValueError`` for a duplicate key in any object, a number that a
+    float cannot hold exactly, and NaN or Infinity. Previews leave such input
+    unchanged, because dropping a key or rounding a number changes the data.
+    """
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_keys,
+        parse_float=_exact_float,
+        parse_constant=_no_constant,
+    )
 
 
 def _compact(data: object) -> str:
@@ -63,7 +106,7 @@ def json_preview(text: str, op: dict[str, Any]) -> str | None:
         return value
 
     try:
-        value = json.loads(text)
+        value = load_exact_json(text)
         if kind == "json_keep_keys":
             if not isinstance(value, dict):
                 return None

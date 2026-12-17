@@ -109,6 +109,11 @@ _CHOICES = {
     "scope": ("same_block",),
     "condition": ("comment_only", "blank_only"),
 }
+# Regexes and JSON keys are used as written: a space or a tab is a real value,
+# so only the empty string counts as missing. Other text must be visible.
+_LITERAL_TEXT = frozenset(
+    {"keys", "patterns", "start_patterns", "end_pattern", "function_pattern", "pattern"}
+)
 
 
 def _check_option(kind: str, key: str, value: Any, default: Any) -> None:
@@ -121,7 +126,9 @@ def _check_option(kind: str, key: str, value: Any, default: Any) -> None:
         if (
             not isinstance(value, list)
             or not value
-            or not all(isinstance(v, str) and v.strip() for v in value)
+            or not all(
+                isinstance(v, str) and (v if key in _LITERAL_TEXT else v.strip()) for v in value
+            )
         ):
             raise ValueError(f"{key} needs a non-empty list of strings")
         if key == "order" and sorted(value) != sorted(default):
@@ -151,7 +158,7 @@ def _check_option(kind: str, key: str, value: Any, default: Any) -> None:
             raise ValueError(f"{key} must be a non-empty JSON object")
         json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
     else:
-        if not isinstance(value, str) or not value.strip():
+        if not isinstance(value, str) or not (value if key in _LITERAL_TEXT else value.strip()):
             raise ValueError(f"{key} must be a non-empty string")
         value.encode("utf-8")
         if key in {"function_pattern", "end_pattern", "pattern"}:

@@ -52,17 +52,20 @@ def _tables(lines: list[str]) -> list[str]:
 
 
 def _list_items(lines: list[str]) -> list[str]:
+    # Compare the indentation and marker too, so an item only matches an
+    # earlier item at the same nesting level. Trailing spaces do not count.
     seen: set[str] = set()
     result = []
     for i, line in enumerate(lines):
         item = _BULLET.match(line)
         continuation = i + 1 < len(lines) and lines[i + 1].startswith((" ", "\t"))
+        key = line.rstrip()
         if not item or continuation:
             seen.clear()
-        elif line.strip() in seen:
+        elif key in seen:
             continue
         else:
-            seen.add(line.strip())
+            seen.add(key)
         result.append(line)
     return result
 

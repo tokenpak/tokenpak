@@ -29,6 +29,7 @@ from typing import Any
 
 import yaml
 
+from tokenpak.compression._recipe_data import load_exact_json as _load_exact_json
 from tokenpak.compression._recipe_ops import (
     OPERATIONS as _CATALOG_OPS,
 )
@@ -434,7 +435,7 @@ class RecipeSDK:
             kind = op.get("type")
             if isinstance(kind, str) and kind in remaining:
                 remaining.remove(kind)
-            elif isinstance(kind, str) and kind in _CATALOG_OPS:
+            elif isinstance(kind, str) and (kind in _CATALOG_OPS or kind == "json_compact"):
                 warnings.append(
                     f"Skipped {kind}: input was not a supported document for this operation."
                 )
@@ -613,11 +614,13 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
             applied.append(op_type)
 
         elif op_type == "json_compact":
+            # Leave input unchanged when a duplicate key or an inexact number
+            # would make the compact form differ from the data.
             try:
-                parsed = json.loads(result)
+                parsed = _load_exact_json(result)
                 result = json.dumps(parsed, separators=(",", ":"))
                 applied.append(op_type)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 pass
 
         elif op_type == "keyword_filter":
