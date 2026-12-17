@@ -12,42 +12,9 @@ Edge case tests for vault retrieval functions:
 
 from __future__ import annotations
 
-import pytest
-
-# Empty-injection-contract drift skip reason (grep-able)
-# ─────────────────────────────────────────────
-# `test_large_content_block_truncated_by_token_budget` asserts
-# `"## Retrieved Context" in injection` after passing a 250 kB single-block
-# input with `max_tokens=2000`. Production `inject_retrieved_context` was
-# updated (see tokenpak/vault/search.py:173-174) to return `("", 0, [])`
-# when no blocks fit in the budget — even after char-based truncation, a
-# 250 kB block reduces to ~8000 chars (~2000 tokens), still doesn't leave
-# room for the header. Function early-returns empty.
-#
-# The test encodes the OLD contract (always emit header even when no
-# content fits). Production deliberately changed to elide empty-content
-# injections — useful so the LLM doesn't see a "Retrieved Context" header
-# with nothing under it. API drift; same pattern as the other deliberate-drift skips.
-SKIP_INJECT_NO_HEADER_WHEN_EMPTY = (
-    "Test asserts `## Retrieved Context` header in injection. Production "
-    "`inject_retrieved_context` now returns ('', 0, []) when no blocks "
-    "fit — search.py:173-174 — instead of emitting a header with no "
-    "content. API drift; deliberate contract change."
-)
-
-
-try:
-    from tokenpak.vault.retrieval import inject_retrieved_context
-except ImportError:
-    pytest.skip(
-        "Cannot import inject_retrieved_context from tokenpak.vault.retrieval — removed in current build",
-        allow_module_level=True,
-    )
 import concurrent.futures
 import threading
 from typing import Any, Dict, List, Tuple
-
-import pytest
 
 from tokenpak.vault.retrieval import (
     all_must_hits_found,
@@ -98,15 +65,20 @@ def _make_blocks(n: int, base_score: float = 1.0) -> List[Tuple[Dict[str, Any], 
 class TestLargeQueryHandling:
     """Retrieval with very large content blocks."""
 
-    def test_large_content_block_omitted_when_it_cannot_fit(self):
-        """An oversized block that still exceeds the budget leaves no injection."""
-        large_content = "word " * 50_000  # ~250KB of text
-        blocks = [_make_block(content=large_content, score=2.0)]
+    def test_large_content_block_includes_only_a_measured_excerpt(self):
+        blocks = [_make_block(content="word " * 50_000, score=2.0)]
 
         def count_tokens(text):
             return (len(text) + 3) // 4
 
-        assert inject_retrieved_context(blocks, max_tokens=2000, count_tokens_fn=count_tokens) == (
+        text, used, refs = inject_retrieved_context(
+            blocks, max_tokens=2000, count_tokens_fn=count_tokens, intent="exact"
+        )
+        assert text.startswith("\n\n## Retrieved Context\n")
+        assert "word word" in text and text.endswith("…")
+        assert count_tokens(text) == used == 2000
+        assert refs == ["docs/test.md"]
+        assert inject_retrieved_context(blocks, max_tokens=8, count_tokens_fn=count_tokens) == (
             "",
             0,
             [],
@@ -118,7 +90,7 @@ class TestLargeQueryHandling:
 
         injection, token_count, paths = inject_retrieved_context(blocks, max_tokens=1000)
 
-        assert token_count <= 1100, f"Token count {token_count} exceeded budget"
+        assert token_count <= 1000, f"Token count {token_count} exceeded budget"
         assert len(paths) < 100, "All 100 blocks should not fit in 1000 tokens"
 
     def test_10mb_context_does_not_raise(self):
@@ -135,7 +107,7 @@ class TestLargeQueryHandling:
         # Should not raise OOM or time out on reasonable hardware
         injection, token_count, paths = inject_retrieved_context(blocks, max_tokens=4000)
 
-        assert token_count <= 4500
+        assert token_count <= 4000
         assert isinstance(paths, list)
 
     def test_zero_blocks_returns_empty_injection(self):

@@ -1,29 +1,8 @@
-"""test_provider_router.py — Tests for ProviderRouter, estimate_cost, get_model_tier.
-
-Bypasses FastAPI/Starlette incompatibility by patching the broken ingest module
-before triggering the import chain.
-"""
+"""test_provider_router.py — Tests for ProviderRouter, estimate_cost, get_model_tier."""
 
 import json
-import sys
-import types
-from unittest.mock import MagicMock
 
-# ---------------------------------------------------------------------------
-# Patch the broken ingest module BEFORE importing anything that touches
-# tokenpak.vault.ingest
-# ---------------------------------------------------------------------------
-_fake_ingest = types.ModuleType("tokenpak.vault.ingest")
-_fake_ingest.create_ingest_app = MagicMock()
-_fake_ingest.ingest_router = MagicMock()
-_fake_ingest.schema_converter = types.ModuleType("tokenpak.vault.ingest.schema_converter")
-_fake_ingest.schema_converter.should_serve_schema = lambda intent: False
-_fake_ingest.schema_converter.convert_document = MagicMock(return_value={})
-sys.modules.setdefault("tokenpak.vault.ingest", _fake_ingest)
-sys.modules.setdefault("tokenpak.vault.ingest.schema_converter", _fake_ingest.schema_converter)
-sys.modules.setdefault("tokenpak.vault.ingest.api", MagicMock())
-
-from tokenpak.proxy.router import (  # noqa: E402
+from tokenpak.proxy.router import (
     ProviderRouter,
     estimate_cost,
     get_model_tier,

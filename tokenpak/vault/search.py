@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Dict, List, Optional, Tuple
 
 from tokenpak.companion.memory.session_capsules import capsule_retrieval_score
 from tokenpak.vault.ingest.schema_converter import should_serve_schema
+from tokenpak.vault.progressive_disclosure import assess_intent, disclose
 
 # ---------------------------------------------------------------------------
 # Query expansion — optional; falls back to plain re.findall when unavailable
@@ -98,116 +99,134 @@ def inject_retrieved_context(
     count_tokens_fn: Optional[Callable[[str], int]] = None,
     intent: Optional[str] = None,
 ) -> Tuple[str, int, List[str]]:
-    """Build a cache-stable injection block from retrieval results.
+    """Return stable text, its complete token count and the included sources.
 
-    - Sorts deterministically via :func:`sort_retrieval_results`.
-    - Respects a hard token budget (``max_tokens``).
-    - Emits a fixed ``## Retrieved Context`` header every time.
-    - Each result formatted as a fenced block with source path + relevance.
-
-    Args:
-        results: List of (block_dict, score) tuples.
-        max_tokens: Hard token cap for the entire injection (header + content).
-        count_tokens_fn: Optional callable(text) -> int for token counting.
-                         Falls back to ``tokenpak.core.tokens.count_tokens`` if not
-                         provided.
-
-    Returns:
-        Tuple of (injection_text, tokens_used, source_refs).
-        Returns ("", 0, []) if nothing fits in the budget.
+    The budget includes the title, source labels, separators and any ellipsis.
+    An explicit overview can use a section map when no schema is available.
+    Precision requests use source text. A partial source ends with an ellipsis.
+    If even a labeled excerpt will not fit, return ("", 0, []).
     """
-    if count_tokens_fn is None:
-        try:
-            from tokenpak.core.tokens import count_tokens
-
-            count_tokens_fn = count_tokens
-        except ImportError:
-            count_tokens_fn = _fallback_count_tokens
-
-    sorted_results = sort_retrieval_results(results)
-
-    header = f"\n\n{RETRIEVED_CONTEXT_HEADER}\n"
-    header_tokens = count_tokens_fn(header)
-
-    parts: List[str] = []
-    tokens_used = header_tokens
-    source_refs: List[str] = []
-
-    prefer_schema = should_serve_schema(intent)
-
-    # Progressive disclosure middleware
-    _pd_total_saved = 0
-    try:
-        from tokenpak.vault.progressive_disclosure import disclose as _pd_disclose
-
-        _pd_available = True
-    except ImportError:
-        _pd_available = False
-
-    for block, score in sorted_results:
-        source_path = block.get("source_path", block.get("block_id", "unknown"))
-        content = _select_block_content(block, prefer_schema=prefer_schema)
-
-        # Apply progressive disclosure when schema mode is not active
-        if _pd_available and not prefer_schema:
-            content, _pd_meta = _pd_disclose(
-                content,
-                request=intent or "",
-                source_path=source_path,
-                count_tokens_fn=count_tokens_fn,
-            )
-            _pd_total_saved += _pd_meta.get("saved_tokens", 0)
-
-        block_text = f"--- [{source_path}] (relevance: {score:.1f}) ---\n{content}"
-        block_tokens = count_tokens_fn(block_text)
-
-        remaining = max_tokens - tokens_used
-        if remaining < 50:
-            break  # Not enough budget for even a tiny block
-
-        if block_tokens > remaining:
-            # Truncate to fit within budget (char-based approximation)
-            char_limit = remaining * 4
-            content = content[:char_limit].rsplit("\n", 1)[0]
-            block_text = f"--- [{source_path}] (relevance: {score:.1f}) ---\n{content}"
-            block_tokens = count_tokens_fn(block_text)
-            if block_tokens > remaining:
-                break  # Still doesn't fit after truncation
-
-        parts.append(block_text)
-        tokens_used += block_tokens
-        source_refs.append(source_path)
-
-    if not parts:
+    if not results or max_tokens <= 0:
         return "", 0, []
+    return _render_injection(
+        sort_retrieval_results(results),
+        max_tokens,
+        count_tokens_fn or _default_counter(),
+        intent=intent,
+        prefer_schema=should_serve_schema(intent) and not assess_intent(intent),
+    )
 
-    if _pd_total_saved > 0:
-        import logging as _logging
 
-        _logging.getLogger(__name__).debug(
-            "inject_retrieved_context: progressive_disclosure saved %d tokens total",
-            _pd_total_saved,
+def _default_counter() -> Callable[[str], int]:
+    # The token LRU retains the entire input as its key. Avoid filling it with
+    # overlapping excerpts of a potentially large document during a search.
+    try:
+        from tokenpak.core.tokens import count_tokens_uncached
+    except ImportError:
+        return _fallback_count_tokens
+    return count_tokens_uncached
+
+
+def _schema_text(block: Mapping[str, Any]) -> str | None:
+    metadata = block.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    schema = metadata.get("schema")
+    if not isinstance(schema, dict) or not schema:
+        return None
+    try:
+        return json.dumps(
+            {"doc_type": metadata.get("doc_type"), "schema": schema},
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
         )
-
-    injection_text = header + "\n\n".join(parts)
-    # Final recount for accuracy
-    tokens_used = count_tokens_fn(injection_text)
-
-    return injection_text, tokens_used, source_refs
+    except (TypeError, ValueError, RecursionError):
+        # A malformed optional summary need not hide a readable source.
+        return None
 
 
-def _select_block_content(block: Dict[str, Any], prefer_schema: bool) -> str:
-    """Choose schema summary or raw block content for retrieval injection."""
-    if prefer_schema:
-        metadata = block.get("metadata") or {}
-        schema = metadata.get("schema") if isinstance(metadata, dict) else None
-        doc_type = metadata.get("doc_type") if isinstance(metadata, dict) else None
-        if isinstance(schema, dict) and schema:
-            payload = {"doc_type": doc_type, "schema": schema}
-            return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+def _fit_excerpt(
+    prefix: str, content: str, budget: int, count: Callable[[str], int]
+) -> tuple[str, int]:
+    """Measure complete candidates. Never split a Unicode code point or a label."""
+    if not content.strip():
+        return "", 0
+    full = prefix + content
+    total = count(full)
+    if total <= budget:
+        return full, total
 
-    content = block.get("content", "")
-    return content if isinstance(content, str) else str(content)
+    if count(prefix) > budget:
+        return "", 0
+
+    # An estimate is useful for choosing the first probe, never for acceptance.
+    # Expand for compressible input and shrink for dense text. Even a non-additive
+    # tokenizer only returns a candidate that has been measured with its framing.
+    best = ("", 0)
+    low, high = 1, len(content) - 1
+    probe = min(high, max(1, budget * 4))
+    while low <= high:
+        part = content[:probe].rstrip()
+        candidate = prefix + part + "…"
+        used = count(candidate)
+        if used <= budget:
+            if part:
+                best = (candidate, used)
+            low = probe + 1
+        else:
+            high = probe - 1
+        probe = (low + high) // 2
+    return best
+
+
+def _render_injection(
+    rows: Iterable[tuple[Mapping[str, Any], float]],
+    budget: int,
+    count: Callable[[str], int],
+    *,
+    intent: str | None = None,
+    prefer_schema: bool = False,
+) -> tuple[str, int, list[str]]:
+    """Fit ranked sources without reordering, trusting cached sizes or mutating blocks."""
+    if budget <= 0:
+        return "", 0, []
+    header = f"\n\n{RETRIEVED_CONTEXT_HEADER}\n"
+    text = ""
+    used = 0
+    refs: list[str] = []
+    for block, score in rows:
+        path = str(block.get("source_path") or block.get("block_id") or "unknown")
+        prefix = (
+            text + "\n\n" if text else header
+        ) + f"--- [{path}] (relevance: {score:.1f}) ---\n"
+        schema = _schema_text(block) if prefer_schema else None
+        candidate = ""
+        if schema is not None:
+            framed = prefix + schema
+            total = count(framed)
+            if total <= budget:
+                candidate = framed
+
+        if not candidate:
+            raw = block.get("content")
+            if raw is None:
+                continue
+            content = raw if isinstance(raw, str) else str(raw)
+            if prefer_schema and intent and content.strip():
+                content, _ = disclose(
+                    content, request=intent, source_path=path, count_tokens_fn=count
+                )
+            candidate, total = _fit_excerpt(prefix, content, budget, count)
+
+        if not candidate:
+            # A shorter path or later result might still fit.
+            continue
+        text, used = candidate, total
+        refs.append(path)
+        if used == budget:
+            break
+    return text, used, refs
 
 
 def measure_injection_consistency(
@@ -588,53 +607,9 @@ def _bm25_tokenize_query(query: str) -> List[Tuple[str, float]]:
 
 
 def _compile_from_results(
-    results: List[Tuple[Dict[str, Any], float]], budget: int
+    results: List[Tuple[Dict[str, Any], float]],
+    budget: int,
+    count_tokens_fn: Callable[[str], int] | None = None,
 ) -> Tuple[str, int, List[str]]:
-    """Build injection text from pre-scored results within a token budget.
-
-    Used by Augment mode after multi-signal rescoring to format injection
-    from score_and_sort() output without re-searching.
-    """
-    if not results:
-        return "", 0, []
-
-    count_token_fn: Callable[[str], int]
-    try:
-        from tokenpak.core.tokens import count_tokens as _cached_count_tokens
-
-        count_token_fn = _cached_count_tokens
-    except ImportError:
-        count_token_fn = _fallback_count_tokens
-
-    injection_parts: List[str] = []
-    tokens_used = 0
-    source_refs: List[str] = []
-
-    for block, score in results:
-        # Modular VaultIndex stores content directly in block dict
-        content = block.get("content", "")
-        block_tokens = block.get("raw_tokens", 0) or count_token_fn(content)
-
-        remaining = budget - tokens_used
-        if remaining <= 100:
-            break
-
-        if block_tokens > remaining:
-            char_limit = remaining * 4
-            content = content[:char_limit].rsplit("\n", 1)[0]
-            block_tokens = count_token_fn(content)
-            if block_tokens > remaining:
-                break
-
-        source_path = block.get("source_path", block.get("block_id", "unknown"))
-        injection_parts.append(f"--- [{source_path}] (relevance: {score:.1f}) ---\n{content}")
-        tokens_used += block_tokens
-        source_refs.append(source_path)
-
-    if not injection_parts:
-        return "", 0, []
-
-    header = "\n\n## Retrieved Context\n"
-    injection_text = header + "\n\n".join(injection_parts)
-    tokens_used = count_token_fn(injection_text)
-    return injection_text, tokens_used, source_refs
+    """Keep Augment's fused ranking while counting every part of the injection."""
+    return _render_injection(results, budget, count_tokens_fn or _default_counter())
