@@ -21,9 +21,11 @@ tokenpak requests show REQUEST_ID --json
 | `requests` | `requests.jsonl` | One snapshot of the latest journal entries, oldest first, or one entry by ID. JSON omits request and response bodies and session IDs. Use `requests tail` without `--json` to follow new entries. |
 
 `usage --days N` counts N local calendar dates, including today, and ignores
-later dates. `savings --days N`, `leaderboard --days N` and the telemetry
-API's `days` parameter count the same dates, so `--days 1` means today.
-`usage` accepts at most the number of days back to 1 January of year 1.
+later dates. `savings --days N`, `leaderboard --days N` and the `days`
+parameter of the telemetry API's `/cost-summary`, `/model-usage`, `/savings`
+and `/daily-trend` endpoints count the same dates, so `--days 1` means today.
+`/savings/history` still counts `days` as elapsed 24-hour periods back from
+now. `usage` accepts at most the number of days back to 1 January of year 1.
 
 A journal entry's ID is its `id`, or `request_id` when `id` is absent or
 null. Token counts are read the same way from `input_tokens` or `tokens_in`,
