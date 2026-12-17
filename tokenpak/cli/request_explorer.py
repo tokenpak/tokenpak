@@ -22,7 +22,7 @@ class RequestView:
     input_tokens: int
     output_tokens: int
     cache_read: int
-    saved_cost: float
+    saved_cost: float | int
     status: str
     timestamp: str
     session_id: str = ""
@@ -44,7 +44,10 @@ def _safe_int(value: Any) -> int:
         return 0
 
 
-def _safe_float(value: Any) -> float:
+def _coerce_saved_cost(value: Any) -> float | int:
+    # JSON integers beyond this magnitude can round or overflow as floats.
+    if type(value) is int and abs(value) > 2**53:
+        return value
     try:
         return float(value)
     except Exception:
@@ -89,7 +92,7 @@ def to_view(row: dict[str, Any]) -> RequestView:
         input_tokens=_safe_int(row.get("input_tokens")),
         output_tokens=_safe_int(row.get("output_tokens")),
         cache_read=_safe_int(row.get("cache_read")),
-        saved_cost=_safe_float(row.get("saved_cost")),
+        saved_cost=_coerce_saved_cost(row.get("saved_cost")),
         status=str(row.get("status", "")),
         timestamp=str(row.get("timestamp", "")),
         session_id=str(row.get("session_id", "")),
