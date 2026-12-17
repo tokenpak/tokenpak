@@ -1,11 +1,36 @@
 """Local filesystem connector."""
 
 import fnmatch
+import os
 from datetime import datetime
 from pathlib import Path
+from stat import S_ISREG
 from typing import Iterator, Optional
 
 from .base import Connector, RemoteFile
+
+
+def _matches(path: str, pattern: str) -> bool:
+    """Keep shell-style filters and let ** match zero or more directories."""
+    pattern = pattern.replace("\\", "/")
+    if fnmatch.fnmatch(path, pattern):
+        return True
+    if "**/" not in pattern:
+        return False
+    # fnmatch("file.md", "**/*.md") misses files in the root. Walk pattern
+    # segments without enumerating every combination of optional directories.
+    parts = path.split("/")
+    offsets = {0}
+    for segment in pattern.split("/"):
+        if segment == "**":
+            offsets = set(range(min(offsets), len(parts) + 1))
+        else:
+            offsets = {
+                i + 1 for i in offsets if i < len(parts) and fnmatch.fnmatch(parts[i], segment)
+            }
+        if not offsets:
+            return False
+    return len(parts) in offsets
 
 
 class LocalConnector(Connector):
@@ -23,47 +48,45 @@ class LocalConnector(Connector):
         return Path(self.config.source_path).is_dir()
 
     def list_files(self, since: Optional[str] = None) -> Iterator[RemoteFile]:
-        """List files in the local directory."""
+        """Yield regular files with portable relative names and native source IDs."""
         root = Path(self.config.source_path).resolve()
         since_ts = None
         if since:
-            since_ts = datetime.fromisoformat(since).timestamp()
+            # Python 3.10's fromisoformat does not recognize a UTC Z suffix.
+            stamp = since[:-1] + "+00:00" if since.endswith("Z") else since
+            since_ts = datetime.fromisoformat(stamp).timestamp()
 
         max_size = self.config.max_file_size_mb * 1024 * 1024
 
-        for path in root.rglob("*"):
-            if not path.is_file():
-                continue
+        for directory, subdirs, filenames in os.walk(root):
+            # Sort per directory to keep sync results repeatable without
+            # loading the whole vault into memory.
+            subdirs.sort()
+            for name in sorted(filenames):
+                path = Path(directory, name)
+                rel_path = path.relative_to(root).as_posix()
+                if any(_matches(rel_path, p) for p in self.config.exclude_patterns):
+                    continue
+                if not any(_matches(rel_path, p) for p in self.config.include_patterns):
+                    continue
+                try:
+                    # The default walk does not follow links to other directories.
+                    # Use the same rule for files, including root-level entries.
+                    info = path.lstat()
+                except OSError:
+                    continue
+                if not S_ISREG(info.st_mode) or info.st_size > max_size:
+                    continue
+                if since_ts is not None and info.st_mtime < since_ts:
+                    continue
 
-            # Check exclude patterns
-            rel_path = str(path.relative_to(root))
-            if any(fnmatch.fnmatch(rel_path, p) for p in self.config.exclude_patterns):
-                continue
-
-            # Check include patterns
-            if not any(fnmatch.fnmatch(rel_path, p) for p in self.config.include_patterns):
-                continue
-
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-
-            # Skip large files
-            if stat.st_size > max_size:
-                continue
-
-            # Skip if not modified since last sync
-            if since_ts and stat.st_mtime < since_ts:
-                continue
-
-            yield RemoteFile(
-                path=rel_path,
-                source_id=str(path),
-                size_bytes=stat.st_size,
-                modified_at=datetime.fromtimestamp(stat.st_mtime).isoformat(),
-                file_type=path.suffix.lower().lstrip("."),
-            )
+                yield RemoteFile(
+                    path=rel_path,
+                    source_id=str(path),
+                    size_bytes=info.st_size,
+                    modified_at=datetime.fromtimestamp(info.st_mtime).isoformat(),
+                    file_type=path.suffix.lower().lstrip("."),
+                )
 
     def get_content(self, file: RemoteFile) -> bytes:
         """Read file content."""
