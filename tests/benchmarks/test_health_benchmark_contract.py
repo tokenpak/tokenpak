@@ -141,8 +141,25 @@ def _git(repo: Path, *arguments: str) -> str:
     return subprocess.check_output(["git", "-C", str(repo), *arguments], text=True).strip()
 
 
-def _commit(repo: Path, message: str) -> str:
+def _init_repo(repo: Path) -> None:
+    _git(repo, "init", "-q")
+    # Compare exact wheel payload bytes even when Git defaults to CRLF.
+    _git(repo, "config", "--local", "core.autocrlf", "false")
+
+
+def _commit(repo: Path, message: str, *, links: dict[str, str] | None = None) -> str:
     _git(repo, "add", ".")
+    # Exercise the real Git archive without requiring OS symlink privileges.
+    for name, target in (links or {}).items():
+        oid = (
+            subprocess.check_output(
+                ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                input=target.encode("utf-8"),
+            )
+            .decode("ascii")
+            .strip()
+        )
+        _git(repo, "update-index", "--add", "--cacheinfo", f"120000,{oid},{name}")
     _git(
         repo,
         "-c",
@@ -172,7 +189,7 @@ def test_wheel_payload_is_bound_to_declared_source_commit(tmp_path: Path) -> Non
     repo = tmp_path / "repo"
     package = repo / "tokenpak"
     package.mkdir(parents=True)
-    _git(repo, "init", "-q")
+    _init_repo(repo)
     payload = {
         "tokenpak/__init__.py": b'__version__ = "1.0.0"\n',
         "tokenpak/core.py": b'VALUE = "first"\n',
@@ -236,14 +253,17 @@ def test_wheel_payload_is_bound_to_declared_source_commit(tmp_path: Path) -> Non
 def test_wheel_payload_accepts_tracked_relative_symlink_bytes(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     target = repo / "tokenpak/models/data/seed_catalog.json"
-    link = repo / "tokenpak/telemetry/data/pricing_catalog.json"
     target.parent.mkdir(parents=True)
-    link.parent.mkdir(parents=True)
-    _git(repo, "init", "-q")
+    _init_repo(repo)
     payload = b'{"model":"test"}\n'
     target.write_bytes(payload)
-    link.symlink_to("../../models/data/seed_catalog.json")
-    commit = _commit(repo, "tracked-relative-symlink")
+    commit = _commit(
+        repo,
+        "tracked-relative-symlink",
+        links={
+            "tokenpak/telemetry/data/pricing_catalog.json": "../../models/data/seed_catalog.json"
+        },
+    )
     wheel = tmp_path / "tokenpak-1.0.0-py3-none-any.whl"
     _write_test_wheel(
         wheel,
@@ -277,12 +297,8 @@ def test_wheel_payload_rejects_unsafe_tracked_symlinks(
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q")
-    for name, target in links.items():
-        path = repo / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.symlink_to(target)
-    commit = _commit(repo, "unsafe-symlink")
+    _init_repo(repo)
+    commit = _commit(repo, "unsafe-symlink", links=links)
     wheel = tmp_path / "tokenpak-1.0.0-py3-none-any.whl"
     first_name = next(iter(links))
     _write_test_wheel(wheel, {first_name: b"untrusted\n"})
@@ -728,7 +744,7 @@ def test_nonreference_profile_can_never_qualify(
     monkeypatch.setattr(BENCHMARK.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(BENCHMARK.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(BENCHMARK.platform, "python_version", lambda: "3.12.3")
-    monkeypatch.setattr(BENCHMARK.os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3})
+    monkeypatch.setattr(BENCHMARK.os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3}, raising=False)
     qualification = BENCHMARK.reference_qualification(
         profile, args, before, after, [{}, {}], dependency
     )
