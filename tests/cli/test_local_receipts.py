@@ -669,3 +669,42 @@ def test_status_uses_selected_proxy(monkeypatch):
     monkeypatch.setattr(status, "run", lambda **kw: calls.append(kw["proxy_base"]))
     _cli_core.cmd_status(_cli_core.build_parser().parse_args(["status", "--json"]))
     assert calls == ["http://127.0.0.1:8765"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="extended-length paths are a Windows path form")
+def test_reports_open_an_extended_length_monitor_path(tmp_path, monkeypatch):
+    """Regression: Path.as_uri() gives an extended-length path a URI authority SQLite rejects."""
+    db = tmp_path / "a#b%41" / "monitor.db"
+    db.parent.mkdir()
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            """CREATE TABLE requests (model TEXT, timestamp TEXT, status_code INT,
+               input_tokens INT, output_tokens INT, cache_read_tokens INT,
+               cache_creation_tokens INT, latency_ms REAL)"""
+        )
+        conn.execute(
+            "INSERT INTO requests VALUES ('m', datetime('now', 'localtime'), 200, 100, 5, 0, 0, 9)"
+        )
+        conn.commit()
+    extended = "\\\\?\\" + str(db)
+    last = _cli(tmp_path, "last", "--db", extended, "--json")
+    assert last.returncode == 0, last.stdout
+    assert len(json.loads(last.stdout)["requests"]) == 1
+    audit = _cli(tmp_path, "cache-audit", "--db", extended, "--json")
+    assert audit.returncode == 0, audit.stdout
+    assert json.loads(audit.stdout)["summary"]["requests"] == 1
+    selected = {"TOKENPAK_DB": extended}
+    stats = _cli(tmp_path, "stats", "--local", "--json", env_changes=selected)
+    assert stats.returncode == 0, stats.stdout
+    assert json.loads(stats.stdout)["requests_total"] == 1
+    models = _cli(tmp_path, "models", "--raw", env_changes=selected)
+    assert models.returncode == 0, models.stdout
+    assert [row["model"] for row in json.loads(models.stdout)] == ["m"]
+
+    from tokenpak.cli.commands import optimize
+
+    monkeypatch.setenv("TOKENPAK_DB", extended)
+    conn = optimize._db_connect()
+    assert conn is not None
+    with closing(conn):
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
