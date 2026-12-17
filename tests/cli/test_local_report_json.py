@@ -24,12 +24,20 @@ def run_cli(home: Path, *args: str, code: int = 0, **extra: str) -> str:
 
 def run(home: Path, *args: str, code: int = 0, **extra: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
-    for key in ("TOKENPAK_BUDGET_DB", "TOKENPAK_DB", "TOKENPAK_MONITOR_DB", "TOKENPAK_CONFIG"):
+    for key in (
+        "TOKENPAK_BUDGET_DB",
+        "TOKENPAK_DB",
+        "TOKENPAK_MONITOR_DB",
+        "TOKENPAK_CONFIG",
+        "TOKENPAK_PROXY_URL",
+    ):
         env.pop(key, None)
     env.update(
         HOME=str(home.parent),
         USERPROFILE=str(home.parent),
         TOKENPAK_HOME=str(home),
+        # Never reach a proxy that happens to run on this machine.
+        TOKENPAK_PORT="0",
         TOKENPAK_NO_UPDATE_CHECK="1",
         TOKENPAK_NONINTERACTIVE="1",
         PYTHONIOENCODING="cp1252",

@@ -16,7 +16,8 @@ from decimal import Decimal
 from math import isfinite
 from typing import Optional
 
-from tokenpak.telemetry.budget import BudgetTracker, read_spend_window
+from tokenpak.telemetry.budget import BudgetTracker
+from tokenpak.telemetry.budget import read_spend_window as _read_spend_window
 
 
 class _UnreportableSpend(ValueError):
@@ -71,7 +72,7 @@ def get_burn_rate(
     stop = today + timedelta(days=1)
     start = stop - timedelta(days=window_days)
     previous = start - timedelta(days=window_days)
-    source = tracker.iter_spend_window if tracker is not None else read_spend_window
+    source = tracker.iter_spend_window if tracker is not None else _read_spend_window
     boundary = start.isoformat()
     total = prior = Decimal(0)
     models: dict[str, Decimal] = {}

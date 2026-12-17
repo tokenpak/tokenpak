@@ -512,6 +512,11 @@ def get_model_compression_breakdown(
         window = _date_window(days)
         cur = conn.cursor()
         try:
+            columns = {row[1] for row in cur.execute("PRAGMA table_info(requests)")}
+            if "compressed_tokens" not in columns:
+                # A legacy requests table (or none at all) recorded no
+                # compression, so there is nothing to break down per model.
+                return []
             cur.execute(
                 "SELECT model, COUNT(*) as req_count, "
                 "COALESCE(AVG(input_tokens + compressed_tokens),0) as avg_raw, "

@@ -148,8 +148,7 @@ def _cli(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
         TOKENPAK_NO_UPDATE_CHECK="1",
         TOKENPAK_NONINTERACTIVE="1",
         # Never reach a proxy that happens to run on this machine.
-        TOKENPAK_PROXY_URL="http://127.0.0.1:9",
-        TOKENPAK_PORT="9",
+        TOKENPAK_PORT="0",
         PYTHONIOENCODING="utf-8",
         NO_COLOR="1",
     )
@@ -185,6 +184,30 @@ def test_leaderboard_rows_and_savings_share_the_window(tmp_path):
     row = _leaderboard_row(both)
     assert row[1] == "2" and row[-2:] == ["$", "3.0000"]
     assert "Total savings:  $3.0000" in both and "over 2 observation(s)" in both
+
+
+@pytest.mark.parametrize(
+    "column, value",
+    [(None, None), ("cache_origin", "proxy"), ("compressed_tokens", SAVED_TOKENS)],
+)
+def test_leaderboard_reads_tables_without_compression_columns(tmp_path, column, value):
+    # usage reads these older tables, so leaderboard lists the same requests.
+    home = tmp_path / "home"
+    home.mkdir()
+    columns = "timestamp, model, status_code, input_tokens, output_tokens"
+    row: tuple[object, ...] = (f"{date.today().isoformat()}T10:00:00", MODEL, 200, 10, 5)
+    if column is not None:
+        columns, row = f"{columns}, {column}", (*row, value)
+    with closing(sqlite3.connect(home / "monitor.db")) as conn, conn:
+        conn.execute(f"CREATE TABLE requests ({columns})")
+        conn.execute(f"INSERT INTO requests VALUES ({', '.join('?' * len(row))})", row)
+    line = _leaderboard_row(_cli(home, "leaderboard").stdout)
+    assert line[1] == "1"
+    if column == "compressed_tokens":
+        # Without cache_origin, every compressed token counts as the proxy's.
+        assert line[-2:] == ["$", "3.0000"]
+    else:
+        assert line[-1] == "\u2014"
 
 
 def test_default_summary_reports_today_only(tmp_path):
