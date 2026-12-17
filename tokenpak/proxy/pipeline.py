@@ -508,12 +508,17 @@ def stage_byte_restore(
     return request, result
 
 
+def _source_label(source: str) -> str:
+    # The label that the built-in renderer writes before each source.
+    return f"--- [{source}] (relevance: "
+
+
 def _sources_sent(text: str, sources: List[str]) -> List[str]:
     """Return, in order, the sources whose label and some text are in *text*."""
     kept: List[str] = []
     position = 0
     for source in sources:
-        label = f"--- [{source}] (relevance: "
+        label = _source_label(source)
         start = text.find(label, position)
         end = text.find(" ---\n", start + len(label)) if start >= 0 else -1
         if end < 0 or end + len(" ---\n") >= len(text):
@@ -540,8 +545,13 @@ def _report_spliced_injection(vault: StageResult, splice: StageResult) -> None:
     listed = [str(item) for item in sources] if isinstance(sources, (list, tuple)) else []
     vault.details["injection_text"] = sent
     vault.details["injected_tokens"] = tokens
-    vault.details["injected_sources"] = _sources_sent(sent, listed) if sent else []
     vault.tokens_delta = tokens
+    if not sent:
+        vault.details["injected_sources"] = []
+    elif listed and all(_source_label(source) in planned for source in listed):
+        # Only the built-in format names each source in a label. Another
+        # backend's text keeps the sources it reported.
+        vault.details["injected_sources"] = _sources_sent(sent, listed)
 
 
 # ---------------------------------------------------------------------------
