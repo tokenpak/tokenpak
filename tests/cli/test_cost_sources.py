@@ -697,3 +697,39 @@ def test_compare_share_accepts_only_finite_numbers(args, expected):
 
     assert compare_share(*args) == expected
     assert share_reached(*args) is (expected is not None and expected >= 0)
+
+
+def test_ledger_corrections_from_older_writers_count(home, capsys):
+    # 1.35.0's SDK stored negative corrections and its reports added them.
+    save_budget_config(BudgetConfig(1.0, 1.0, 80.0))
+    ledger(home / "budget.db", 0.90)
+    with closing(sqlite3.connect(home / "budget.db")) as conn, conn:
+        conn.execute(
+            "INSERT INTO tp_spend(request_id, timestamp, model, cost_usd) "
+            "SELECT 'correction', timestamp, model, -0.20 FROM tp_spend"
+        )
+    result = report(capsys, "cost", "--local")
+    assert result["source"] == "budget" and result["complete"]
+    assert result["spent_usd"] == pytest.approx(0.70)
+    assert not result["budget"]["monthly"]["alert_triggered"]
+    assert not report(capsys, "budget", "status")["monthly"]["alert_triggered"]
+    amounts = sorted(
+        float(row["cost_usd"])
+        for row in csv.DictReader(io.StringIO(run(capsys, "cost", "--export-csv")))
+    )
+    assert amounts == [-0.20, 0.90]
+
+
+@pytest.mark.parametrize("content", ["empty", "no requests table"])
+def test_override_without_monitor_records_reads_the_ledger(home, capsys, monkeypatch, content):
+    override = home / "override.db"
+    if content == "empty":
+        override.write_bytes(b"")
+    else:
+        with closing(sqlite3.connect(override)) as conn:
+            conn.execute("CREATE TABLE notes(x)")
+    monkeypatch.setenv("TOKENPAK_DB", str(override))
+    ledger(home / "budget.db", 2.0)
+    assert report(capsys, "cost", "--local")["spent_usd"] == 2.0
+    assert report(capsys, "budget", "status")["monthly"] is None
+    assert "2.0" in run(capsys, "cost", "--export-csv")

@@ -137,10 +137,12 @@ def _query(conn: sqlite3.Connection, source: str) -> str:
         return f"CASE WHEN typeof({name}) = 'integer' AND {name} >= 0 THEN {name} END"
 
     amount = column("estimated_cost" if monitor else "cost_usd")
-    usable = [
-        f"typeof({amount}) IN ('integer','real')",
-        f"{amount} BETWEEN 0 AND ?",
-    ]
+    # A monitor estimate is never negative. A ledger written by 1.35.0 can hold
+    # a negative correction, which its readers added; keep any finite amount.
+    bounded = f"{amount} BETWEEN 0 AND ?"
+    if not monitor:
+        bounded = f"({bounded} OR ({amount} < 0 AND {amount} > -9e999))"
+    usable = [f"typeof({amount}) IN ('integer','real')", bounded]
     failed = "0"
     if monitor and "status_code" in columns:
         usable.append("typeof(status_code) = 'integer' AND status_code BETWEEN 200 AND 299")
@@ -220,6 +222,15 @@ def spend_view(
             stack.callback(conn.close)
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN")
+            if (
+                source == "monitor"
+                and not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests'"
+                ).fetchone()
+            ):
+                # An empty file or a database without requests holds no monitor
+                # records, so the ledger can still answer. A damaged file still raises here.
+                continue
             sql = _query(conn, source)
             rows, priced, failed, amount = conn.execute(
                 "SELECT COUNT(*), COUNT(cost_usd), COALESCE(SUM(failed),0), TOTAL(cost_usd) "
