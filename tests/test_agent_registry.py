@@ -283,6 +283,27 @@ class TestAgentRegistry:
         assert neighbor.read_text(encoding="utf-8") == "unrelated"
         assert set(neighbor.parent.iterdir()) == {neighbor, temp_registry.path}
 
+    @pytest.mark.parametrize("damage", ["trailing", "encoding", "schema", "shape"])
+    @pytest.mark.parametrize(
+        "operation", ["register", "prune_stale", "clear", "heartbeat", "deregister"]
+    )
+    def test_damaged_snapshot_is_preserved(self, temp_registry, damage, operation):
+        agent_id = temp_registry.register("alice", "machine")
+        path = temp_registry.path
+        damaged = {
+            "trailing": path.read_bytes() + b",",
+            "encoding": b"\xff\xfe\x80",
+            "schema": b'{"alice": {"hostname": "machine"}}',
+            "shape": b"[]",
+        }[damage]
+        path.write_bytes(damaged)
+        args = {"register": ("bob", "machine"), "heartbeat": (agent_id,), "deregister": (agent_id,)}
+        with pytest.raises(ValueError, match="registry"):
+            getattr(temp_registry, operation)(*args.get(operation, ()))
+        assert path.read_bytes() == damaged
+        assert temp_registry.list_all() == []
+        assert not list(path.parent.glob(f".{path.name}.*.tmp"))
+
     def test_failed_replacement_keeps_previous_snapshot(self, temp_registry, monkeypatch):
         first = temp_registry.register("first", "one")
         before = temp_registry.path.read_bytes()
