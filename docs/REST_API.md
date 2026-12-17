@@ -446,6 +446,12 @@ installed and `probe_failed` when an installed probe fails. `disk.reason` is
 `probe_failed` when disk inspection fails. Successful probes set `available`
 to `true`, return a measured number, and omit `reason`.
 
+On Windows and macOS, run `python -m pip install "tokenpak[serve]"`
+in the environment running the proxy to include `psutil`. Restart the
+proxy and check `/health` again. Linux Memory Guard reads `/proc`. The
+`memory` probe above uses `psutil` when available on any platform.
+Installing the probe leaves the Memory Guard policy unchanged.
+
 The importable `ProxyRoutesMixin` retains its deprecated v1.13 compatibility
 payload and one-second route-local cache for one deprecation window. The
 running `ProxyServer` does not use that mixin for `GET /health`; its canonical
