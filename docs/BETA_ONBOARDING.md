@@ -361,7 +361,7 @@ and ranking pipeline are Pro.
 
 ```bash
 tokenpak pak status      # MultiPak readiness summary
-tokenpak report          # Savings + usage summary (last 24h)
+tokenpak report          # Savings + usage summary (today)
 tokenpak status          # Proxy health
 ```
 
