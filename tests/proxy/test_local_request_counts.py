@@ -108,7 +108,7 @@ def test_missing_history_has_no_filesystem_side_effects(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_history_reads_use_sqlite_read_only_even_for_unusual_filenames(tmp_path):
+def test_history_reads_are_query_only_even_for_unusual_filenames(tmp_path):
     db = tmp_path / "usage #99% 記事.db"
     with closing(sqlite3.connect(db)) as conn:
         conn.execute(
@@ -120,6 +120,6 @@ def test_history_reads_use_sqlite_read_only_even_for_unusual_filenames(tmp_path)
     assert forecast.resolve_default_session_id(db)[0] == "a"
     conn, _ = forecast._open_history_ro(db)
     with closing(conn):
-        conn.execute("PRAGMA query_only = OFF")
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             conn.execute("INSERT INTO requests DEFAULT VALUES")
