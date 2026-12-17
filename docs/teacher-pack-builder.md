@@ -34,9 +34,12 @@ check exits with status 1.
 
 Repeat `--source-root` or `--command-root` to include additional directories.
 For each option you omit, the script uses `vault`, `commands` or
-`teacher-output` under the active TokenPak home. Set `TOKENPAK_HOME`
-to keep a project separate. To keep a previous custom directory layout,
-pass the three paths explicitly.
+`teacher-output` under the active TokenPak home. When the active home
+does not have that directory, the script uses the first of `~/.tpk` and
+`~/.tokenpak` that has it, so the 1.x location `~/.tokenpak` still works.
+Set `TOKENPAK_HOME` to keep a project separate. The script then reads and
+writes only under that directory. To keep a previous custom directory
+layout, pass the three paths explicitly.
 
 The builder searches Markdown recursively. It looks for `.py` command
 filenames immediately inside each command directory, ignores names starting
@@ -49,19 +52,26 @@ matching notes are required and up to three more are optional.
 
 Each run writes two JSON files under `v1/` in the output directory. It
 replaces previous reports there. The files contain local paths, so review
-them before sharing.
+them before sharing. Run one build at a time for each output directory.
+Two runs at the same time can leave the two files from different runs.
+The printed summary and the exit status always describe the run itself.
 
 - `intent_recipes.json` lists the selected notes, estimated token cost
   and target. The default budget is 1,600 tokens per recipe. Estimates
   use word counts and can understate dense code and multilingual text.
 - `validation_report.json` lists commands without notes, unresolved
   local file links and over-budget recipes. It checks paths relative
-  to each note, including percent-encoded names and common
-  `[[Note#Heading|label]]` links. It does not check URL reachability or
-  whether a heading exists inside a file.
+  to each note, including percent-encoded names, Windows drive paths
+  such as `C:/notes/a.md` and common `[[Note#Heading|label]]` links.
+  A wiki link names an existing file such as `[[LICENSE]]`, or else the
+  note with `.md` added. It does not check URL reachability or whether a
+  heading exists inside a file.
 
 The two reports carry the same `source_fingerprint`. Compare that field
-across runs to detect changed notes or command names. The generation
+across runs to detect changed notes or command names. It covers the
+decoded text of each note and the command names after underscores
+become hyphens, so renaming `save_draft.py` to `save-draft.py` keeps it.
+A note reached through two source roots counts once. The generation
 timestamp can change between identical runs. Existing 1.x reports should
 be regenerated once because the fingerprint now includes note contents.
 

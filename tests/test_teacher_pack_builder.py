@@ -1,18 +1,42 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
-from tokenpak.compression.teacher import build_teacher_pack
+import pytest
+
+from tokenpak.compression.teacher import TeacherPackResult, build_teacher_pack
 
 
 def _write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "generate_teacher_recipes.py"
+
+
+def _stale_targets(result: TeacherPackResult) -> list[str]:
+    report = json.loads(result.validation_path.read_text(encoding="utf-8"))
+    return sorted(r["ref"].split(" -> ", 1)[1] for r in report["stale_refs"])
+
+
+def _run_script(env: dict[str, str], cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = dict(env, PYTHONIOENCODING="utf-8", PYTHONPATH=str(SCRIPT.parents[1]))
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=45,
+    )
 
 
 def test_teacher_builder_is_deterministic(tmp_path: Path) -> None:
@@ -162,3 +186,129 @@ def test_script_checks_active_profile_and_explicit_paths(tmp_path: Path) -> None
     empty = run("--command-root", str(tmp_path / "none"), "--strict")
     assert empty.returncode == 1
     assert "Generated 0 recipes" in empty.stdout
+
+
+def test_script_reads_legacy_teacher_directories_beside_an_empty_home(tmp_path: Path) -> None:
+    user = tmp_path / "user"
+    (user / ".tpk").mkdir(parents=True)
+    legacy = user / ".tokenpak"
+    _write(legacy / "vault" / "readme.md", "deploy")
+    _write(legacy / "commands" / "deploy.py", "raise RuntimeError('never execute the command')")
+    (legacy / "teacher-output").mkdir()
+    env = {k: v for k, v in os.environ.items() if k != "TOKENPAK_HOME"}
+    env.update(HOME=str(user), USERPROFILE=str(user))
+
+    found = _run_script(env, tmp_path, "--strict")
+    assert found.returncode == 0, found.stdout + found.stderr
+    assert "Generated 1 recipes" in found.stdout
+    assert (legacy / "teacher-output" / "v1" / "intent_recipes.json").exists()
+    assert not (user / ".tpk" / "teacher-output").exists()
+
+    # A directory in the active home wins over the legacy one.
+    _write(user / ".tpk" / "vault" / "other.md", "nothing relevant")
+    active = _run_script(env, tmp_path, "--strict")
+    assert active.returncode == 1
+    assert "Missing sources 1" in active.stdout
+
+    # A scoped home never reads the default homes.
+    scoped = tmp_path / "scoped home"
+    closed = _run_script(dict(env, TOKENPAK_HOME=str(scoped)), tmp_path, "--strict")
+    assert closed.returncode == 1
+    assert "Generated 0 recipes" in closed.stdout
+    assert (scoped / "teacher-output" / "v1" / "validation_report.json").exists()
+
+
+def test_strict_exit_uses_the_summary_of_its_own_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = importlib.util.spec_from_file_location("generate_teacher_recipes", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    notes, commands, output = tmp_path / "notes", tmp_path / "commands", tmp_path / "out"
+    _write(notes / "guide.md", "nothing relevant")
+    _write(commands / "deploy.py", "")
+    _write(tmp_path / "other" / "guide.md", "deploy")
+
+    def build_then_other_build(**kwargs: Any) -> TeacherPackResult:
+        own = build_teacher_pack(**kwargs)
+        # A second build into the same output directory finishes first.
+        build_teacher_pack([str(tmp_path / "other")], [str(commands)], str(output))
+        return own
+
+    monkeypatch.setattr(script, "build_teacher_pack", build_then_other_build)
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+    argv = ["x", "--source-root", str(notes), "--command-root", str(commands)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--output-root", str(output), "--strict"])
+    assert script.main() == 1
+    assert "Missing sources 1" in capsys.readouterr().out
+
+    result = build_teacher_pack([str(notes)], [str(commands)], str(output))
+    report = json.loads(result.validation_path.read_text(encoding="utf-8"))
+    assert result.validation_summary == report["summary"]
+    assert result.validation_summary["missing_source_count"] == 1
+
+
+def test_wiki_links_try_the_exact_file_before_the_note_name(tmp_path: Path) -> None:
+    root = tmp_path / "notes"
+    _write(root / "Release 1.2.md", "changes")
+    _write(root / "LICENSE", "terms")
+    (root / "Folder").mkdir()
+    _write(
+        root / "Home.md",
+        "[[Release 1.2#Changes|Details]] [[LICENSE]] [[Missing 2.0]] [[Folder]] [[Gone.md]]",
+    )
+    result = build_teacher_pack([str(root)], [str(tmp_path / "none")], str(tmp_path / "out"))
+    assert _stale_targets(result) == ["Folder.md", "Gone.md", "Missing 2.0.md"]
+
+
+def test_windows_drive_paths_are_checked_as_local_files(tmp_path: Path) -> None:
+    root = tmp_path / "notes"
+    _write(root / "Present.md", "here")
+    links = [
+        "[a](C:/teacher-pack-missing/a.md)",
+        "[b](<c:\\teacher-pack-missing\\b.md>)",
+        "[[D:/teacher-pack-missing/c]]",
+        "[mail](mailto:someone@example.org) [web](https://example.org/C:/x.md)",
+    ]
+    if os.name == "nt":
+        links.append(f"[present]({(root / 'Present.md').as_posix()})")
+    _write(root / "Home.md", "\n".join(links))
+    result = build_teacher_pack([str(root)], [str(tmp_path / "none")], str(tmp_path / "out"))
+    assert _stale_targets(result) == [
+        "C:/teacher-pack-missing/a.md",
+        "D:/teacher-pack-missing/c.md",
+        "c:\\teacher-pack-missing\\b.md",
+    ]
+
+
+def test_equivalent_roots_count_each_note_once(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    note = root / "guide.md"
+    _write(note, "deploy the release")
+    _write(tmp_path / "commands" / "deploy.py", "")
+    commands, out = [str(tmp_path / "commands")], str(tmp_path / "out")
+    alias = str(root / ".." / "vault")
+    single = build_teacher_pack([str(root)], commands, out)
+    single_doc = json.loads(single.recipes_path.read_text(encoding="utf-8"))
+    both = build_teacher_pack([str(root), alias], commands, out)
+    doc = json.loads(both.recipes_path.read_text(encoding="utf-8"))
+    assert doc["recipes"][0]["required_blocks"] == [str(note)]
+    assert doc["recipes"][0]["token_budget"] == single_doc["recipes"][0]["token_budget"]
+    assert both.source_fingerprint == single.source_fingerprint
+    reverse = build_teacher_pack([alias, str(root)], commands, out)
+    reverse_doc = json.loads(reverse.recipes_path.read_text(encoding="utf-8"))
+    assert reverse_doc["recipes"][0]["required_blocks"] == [str(Path(alias) / "guide.md")]
+
+
+def test_link_destinations_with_parentheses_and_quoted_titles(tmp_path: Path) -> None:
+    root = tmp_path / "notes"
+    for name in ("Notes(draft).md", "Notes (draft).md", "Reference.md"):
+        _write(root / name, "text")
+    _write(
+        root / "Home.md",
+        '[a](Notes(draft).md) [b](<Notes (draft).md>) [c](Reference.md "Bob\'s notes")\n'
+        "[d](Reference.md 'Say \"hi\"') [e](Reference.md (Overview)) [f](Gone(1).md)",
+    )
+    result = build_teacher_pack([str(root)], [str(tmp_path / "none")], str(tmp_path / "out"))
+    assert _stale_targets(result) == ["Gone(1).md"]
