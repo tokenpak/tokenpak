@@ -1,277 +1,304 @@
 #!/usr/bin/env python3
-"""Generate API reference markdown from tokenpak source code.
+# SPDX-License-Identifier: Apache-2.0
+"""Generate docs/API_REFERENCE.md from the two supported Python import surfaces.
 
-Scans public classes and methods, then writes docs/API_REFERENCE.md.
+Edit scripts/sdk_reference_intro.md for the runnable examples. Run
+python scripts/generate_api_reference.py --check to detect stale output.
 """
 
 from __future__ import annotations
 
-import ast
-from dataclasses import dataclass, field
+import argparse
+import importlib
+import inspect
+import re
+import sys
+from collections.abc import Iterator
+from enum import Enum
 from pathlib import Path
-from typing import Iterable
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-SRC_DIR = ROOT / "tokenpak"
 OUT_FILE = ROOT / "docs" / "API_REFERENCE.md"
+INTRO = Path(__file__).with_name("sdk_reference_intro.md")
+PACKAGES = ("tokenpak", "tokenpak.sdk")
 
-EXCLUDE_DIRS = {"__pycache__", "Projects"}
-EXCLUDE_FILES = {"__main__.py"}
+# These are navigation groups only. The packages decide which names exist.
+_GROUPS = {
+    "Prompts and compilation": "pack_prompt count_tokens ContextPack PackBlock CompiledResult CompileReport Decision Action",
+    "Clients and decisions": "TokenPakClient AsyncTokenPakClient DEFAULT_PROXY_URL parse_control_plane_error parse_reroute_headers RerouteHeaderSummary SpendGuardBlockedError SessionRerouteError tip_directive prepend_tip_directive evaluate_reroute RerouteDecision",
+    "Provider adapters": "wrap_anthropic wrap_openai TokenPakAdapter AnthropicAdapter OpenAIAdapter LangChainAdapter LiteLLMAdapter TokenPakAdapterError TokenPakConfigError TokenPakAuthError TokenPakTimeoutError",
+    "Handoffs and portable context": "TokenPak HandoffBlock HandoffWire Handoff HandoffManager HandoffStatus ContextRef Pak PakSubtype",
+    "Storage and budgeting": "Block BlockRegistry CacheManager TelemetryCollector CompletionTracker Budgeter BudgetBlock",
+    "Engines and entry point": "CompressionEngine HeuristicEngine get_engine main",
+}
 
-
-@dataclass
-class MethodDoc:
-    name: str
-    signature: str
-    doc: str
-    returns: str
-    raises: list[str] = field(default_factory=list)
-
-
-@dataclass
-class ClassDoc:
-    module: str
-    name: str
-    bases: list[str]
-    doc: str
-    methods: list[MethodDoc] = field(default_factory=list)
-
-
-def _ann_to_str(node: ast.AST | None) -> str:
-    if node is None:
-        return "Any"
-    try:
-        return ast.unparse(node)
-    except Exception:
-        return "Any"
-
-
-def _format_arg(arg: ast.arg, default: ast.AST | None = None) -> str:
-    part = arg.arg
-    if arg.annotation is not None:
-        part += f": {_ann_to_str(arg.annotation)}"
-    if default is not None:
-        try:
-            part += f" = {ast.unparse(default)}"
-        except Exception:
-            part += " = ..."
-    return part
-
-
-def _build_signature(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
-    args = fn.args
-    parts: list[str] = []
-
-    pos_args = list(args.posonlyargs) + list(args.args)
-    defaults = [None] * (len(pos_args) - len(args.defaults)) + list(args.defaults)
-    for arg, default in zip(pos_args, defaults):
-        parts.append(_format_arg(arg, default))
-
-    if args.vararg:
-        var = f"*{args.vararg.arg}"
-        if args.vararg.annotation:
-            var += f": {_ann_to_str(args.vararg.annotation)}"
-        parts.append(var)
-    elif args.kwonlyargs:
-        parts.append("*")
-
-    for arg, default in zip(args.kwonlyargs, args.kw_defaults):
-        parts.append(_format_arg(arg, default))
-
-    if args.kwarg:
-        kw = f"**{args.kwarg.arg}"
-        if args.kwarg.annotation:
-            kw += f": {_ann_to_str(args.kwarg.annotation)}"
-        parts.append(kw)
-
-    ret = _ann_to_str(fn.returns)
-    prefix = "async def" if isinstance(fn, ast.AsyncFunctionDef) else "def"
-    return f"{prefix} {fn.name}({', '.join(parts)}) -> {ret}"
+_DESCRIPTIONS = {
+    "pack_prompt": "Compile instructions, documents and conversation history into plain text.",
+    "ContextPack": "Compile named blocks in priority order within a token budget.",
+    "count_tokens": "Count text locally using the configured tokenizer or the fallback estimator.",
+    "PackBlock": "One named input to a context pack. Keep its ID stable across compilations.",
+    "CompiledResult": "The compiled text and the report that explains how the budget was used.",
+    "TokenPak": "A container of named handoff blocks. For prompt budgets use `ContextPack`.",
+    "HandoffWire": "A serializable handoff with a sender, a recipient and a `TokenPak` of context.",
+    "Action": "The outcome of a block decision during compilation.",
+    "HandoffStatus": "State of a handoff as it moves between participants.",
+    "main": "Run the command-line interface using the current process arguments.",
+    "TokenPakClient": "Synchronously inspect the local proxy and request projections.",
+    "AsyncTokenPakClient": "Await the same proxy operations inside an async context manager.",
+    "DEFAULT_PROXY_URL": "The fallback loopback address when no proxy URL or port is supplied.",
+    "TokenPakAdapter": "Base class for provider adapters. Instantiate a concrete adapter for your provider.",
+    "CompressionEngine": "Base interface for compaction. Use `get_engine()` to choose an implementation.",
+    "wrap_openai": "Configure an existing OpenAI client in place for Chat Completions and Responses.",
+    "wrap_anthropic": "Configure an existing Anthropic client in place for the TokenPak proxy.",
+    "AnthropicAdapter": "Prepare and send Messages requests to a proxy using a provider key.",
+    "OpenAIAdapter": "Prepare and send Chat Completions and Responses requests to a proxy using a provider key.",
+    "tip_directive": "Build a leading TIP directive. Choose either a cost ceiling or an integral token ceiling.",
+    "parse_reroute_headers": "Read a recommendation from response headers. Returns `None` when the action is absent.",
+    "parse_control_plane_error": "Translate a recognized HTTP 402 body. Returns `None` for other responses.",
+    "RerouteHeaderSummary": "Session routing advice and any measurements supplied by the proxy.",
+    "RerouteDecision": "The result of evaluating whether to continue a session or start a new one.",
+    "Block": "An indexed content record. Use `PackBlock` for prompt compilation.",
+    "Pak": "A portable knowledge bundle with scope, provenance and retention information.",
+}
+_CLIENT_METHODS = {
+    "health": "Check whether the proxy is responding.",
+    "status": "Read the current proxy status.",
+    "stats": "Fetch live proxy counters.",
+    "savings": "Read savings over the requested interval.",
+    "forecast": "Project input and output usage, cost and timing for a request.",
+    "count_tokens": "Count input at the proxy without requesting a completion.",
+    "reroute": "Evaluate session options. Disable `include_handoff` to skip handoff generation.",
+    "session_economics": "Read the recorded cost, burn rate and guard state for a session.",
+    "cache_audit": "Inspect the selected cache history. Use `hours=None` for all recorded hours.",
+    "list_handoffs": "List saved handoff files, optionally filtering by session.",
+    "handoffs": "Alias for `list_handoffs()`.",
+    "close": "Close the HTTP client if TokenPak created it.",
+    "aclose": "Close the async HTTP client if TokenPak created it.",
+}
 
 
-def _extract_raises(doc: str) -> list[str]:
-    if not doc:
-        return []
-    lines = [ln.strip() for ln in doc.splitlines()]
-    out: list[str] = []
-    in_raises = False
-    for ln in lines:
-        low = ln.lower()
-        if low in {"raises:", "raise:", "exceptions:"}:
-            in_raises = True
-            continue
-        if in_raises:
-            if not ln:
-                if out:
-                    break
+def exports() -> Iterator[tuple[str, str, Any]]:
+    """Resolve public imports, including lazy attributes and exported submodules."""
+    for namespace in PACKAGES:
+        package = importlib.import_module(namespace)
+        for name in package.__all__:
+            if name.startswith("_"):
                 continue
-            if ":" in ln:
-                out.append(ln.split(":", 1)[0].strip(" -`*"))
-            else:
-                out.append(ln.strip(" -`*"))
-    return [r for r in out if r]
+            try:
+                value = getattr(package, name)
+            except AttributeError:
+                # "from package import name" also tries the named submodule.
+                value = importlib.import_module(f"{namespace}.{name}")
+            yield namespace, name, value
 
 
-def discover_python_files() -> Iterable[Path]:
-    for path in sorted(SRC_DIR.rglob("*.py")):
-        rel = path.relative_to(SRC_DIR)
-        if any(p in EXCLUDE_DIRS for p in rel.parts):
+def _hint(annotation: Any) -> str:
+    if annotation is inspect.Signature.empty:
+        return ""
+    if isinstance(annotation, str):
+        result = annotation.strip("'\"")
+    else:
+        result = inspect.formatannotation(annotation)
+    return re.sub(r"\b(?:tokenpak(?:\.\w+)*|typing)\.", "", result)
+
+
+def _default(value: object) -> str:
+    text = repr(value)
+    if re.search(r" at 0x[0-9A-Fa-f]+>", text):
+        raise ValueError("Unstable default. Give this parameter a portable representation.")
+    return text
+
+
+def signature(name: str, obj: Any, *, bound: bool = False) -> str:
+    """Keep parameter kinds and defaults. Display the call as the reader writes it."""
+    sig = inspect.signature(obj)
+    parts = []
+    needs_star = True
+    positional_only = False
+    for index, parameter in enumerate(sig.parameters.values()):
+        if bound and index == 0 and parameter.name in {"self", "cls"}:
             continue
-        if path.name in EXCLUDE_FILES:
-            continue
-        yield path
+        kind = parameter.kind
+        if positional_only and kind is not parameter.POSITIONAL_ONLY:
+            parts.append("/")
+        positional_only = kind is parameter.POSITIONAL_ONLY
+        prefix = ""
+        if kind is parameter.VAR_POSITIONAL:
+            prefix = "*"
+            needs_star = False
+        elif kind is parameter.VAR_KEYWORD:
+            prefix = "**"
+        elif kind is parameter.KEYWORD_ONLY and needs_star:
+            parts.append("*")
+            needs_star = False
+        hint = _hint(parameter.annotation)
+        default = parameter.default
+        piece = prefix + parameter.name
+        if hint:
+            piece += ": " + hint
+        if default is not inspect.Parameter.empty:
+            piece += (" = " if hint else "=") + _default(default)
+        parts.append(piece)
+    if positional_only:
+        parts.append("/")
+    prefix = "await " if inspect.iscoroutinefunction(obj) else ""
+    result = _hint(sig.return_annotation) if not inspect.isclass(obj) else ""
+    suffix = " -> " + result if result else ""
+    params = ", ".join(parts)
+    if len(prefix + name + params + suffix) > 84 and len(parts) > 1:
+        params = "\n    " + ",\n    ".join(parts) + ",\n"
+    return f"{prefix}{name}({params}){suffix}"
 
 
-def parse_classes(path: Path) -> list[ClassDoc]:
-    text = path.read_text(encoding="utf-8")
-    tree = ast.parse(text)
-    module = path.relative_to(ROOT).with_suffix("").as_posix().replace("/", ".")
-    classes: list[ClassDoc] = []
-
-    for node in tree.body:
-        if not isinstance(node, ast.ClassDef):
-            continue
-        if node.name.startswith("_"):
-            continue
-        class_doc = ast.get_docstring(node) or ""
-        bases = [_ann_to_str(b) for b in node.bases] or ["object"]
-        cdoc = ClassDoc(module=module, name=node.name, bases=bases, doc=class_doc)
-
-        for inner in node.body:
-            if not isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if inner.name.startswith("_") and inner.name not in {"__init__", "__call__"}:
-                continue
-            mdoc = ast.get_docstring(inner) or ""
-            cdoc.methods.append(
-                MethodDoc(
-                    name=inner.name,
-                    signature=_build_signature(inner),
-                    doc=mdoc,
-                    returns=_ann_to_str(inner.returns),
-                    raises=_extract_raises(mdoc),
-                )
-            )
-
-        if cdoc.methods:
-            classes.append(cdoc)
-
-    return classes
-
-
-def build_markdown(classes: list[ClassDoc]) -> str:
-    total_methods = sum(len(c.methods) for c in classes)
-    lines: list[str] = []
-    lines.append("# TokenPak API Reference")
-    lines.append("")
-    lines.append("> Auto-generated from source code docstrings and type hints via `scripts/generate_api_reference.py`.")
-    lines.append("")
-    lines.append(f"**Public classes:** {len(classes)}  ")
-    lines.append(f"**Public methods:** {total_methods}")
-    lines.append("")
-
-    lines.append("## API Index")
-    lines.append("")
-    lines.append("- **TokenPakClient**: SDK client usage pattern (documented in examples; production-facing entrypoint is `ContextPack` + connectors/processors)")
-    lines.append("- **TokenPakProxy**: Proxy service capabilities (implemented across `proxy.py` and `tokenpak/proxy/*` adapters)")
-    lines.append("- **Adapters**: `tokenpak.adapters.*`, `tokenpak.proxy.adapters.*`, `tokenpak.telemetry.adapters.*`")
-    lines.append("- **Metrics**: `tokenpak.monitoring.metrics.ProxyMetricsCollector`, telemetry collectors/storage")
-    lines.append("- **Cache**: `tokenpak.cache.*`, `tokenpak.telemetry.cache.CacheStore`")
-    lines.append("- **Config**: `tokenpak.telemetry.config.*`, policy/config models across modules")
-    lines.append("")
-
-    lines.append("## Type Hints Guide")
-    lines.append("")
-    lines.append("- `Optional[T]` means parameter may be `None`.")
-    lines.append("- `Union[A, B]` or `A | B` means either type is accepted/returned.")
-    lines.append("- Container hints (`list[T]`, `dict[K, V]`) define item/key/value types.")
-    lines.append("- Return type `Any` indicates dynamically shaped data.")
-    lines.append("")
-
-    example_classes = [
-        "ContextPack",
-        "RequestValidator",
-        "OpenAIAdapter",
-        "AnthropicAdapter",
-        "ProxyMetricsCollector",
-    ]
-    lines.append("## Code Examples")
-    lines.append("")
-    for cls in example_classes:
-        lines.append(f"### {cls}")
-        lines.append("```python")
-        if cls == "ContextPack":
-            lines += [
-                "from tokenpak.pack import ContextPack",
-                "pack = ContextPack()",
-                "result = pack.compile_blocks(raw_blocks, source='notes.md')",
-            ]
-        elif cls == "RequestValidator":
-            lines += [
-                "from tokenpak.validation.request_validator import RequestValidator",
-                "validator = RequestValidator()",
-                "validation = validator.validate(payload)",
-            ]
-        elif cls == "OpenAIAdapter":
-            lines += [
-                "from tokenpak.adapters.openai import OpenAIAdapter",
-                "adapter = OpenAIAdapter(model='gpt-4o-mini', api_key='...')",
-                "response = adapter.complete(messages)",
-            ]
-        elif cls == "AnthropicAdapter":
-            lines += [
-                "from tokenpak.adapters.anthropic import AnthropicAdapter",
-                "adapter = AnthropicAdapter(model='claude-3-5-sonnet-latest', api_key='...')",
-                "response = adapter.complete(messages)",
-            ]
+def _summary(obj: Any) -> str:
+    doc = inspect.getdoc(obj) or ""
+    lines = doc.strip().splitlines()
+    if not lines:
+        return ""
+    first = lines[0].strip()
+    if first.startswith(getattr(obj, "__name__", "-") + "(") or first == "An enumeration.":
+        return ""
+    first = re.sub(r":(?:class|func|meth|attr|mod):", "", first)
+    first = first.replace("``", "`").replace(";", ".")
+    if not first.endswith((".", "!", "?")):
+        stop = re.search(r"\.(?:\s`$)", " ".join(lines[:3]))
+        if stop:
+            first = " ".join(lines[:3])[: stop.end()].strip()
         else:
-            lines += [
-                "from tokenpak.monitoring.metrics import ProxyMetricsCollector",
-                "metrics = ProxyMetricsCollector()",
-                "metrics.record_request(provider='openai', status='ok', latency_ms=120)",
+            return ""
+    return first.replace("``", "`")
+
+
+def _members(cls: type[Any]) -> Iterator[tuple[str, Any]]:
+    # Include inherited methods defined by TokenPak, not object or Enum internals.
+    seen = set()
+    for base in cls.__mro__:
+        if not base.__module__.startswith("tokenpak."):
+            continue
+        for name, descriptor in vars(base).items():
+            if name.startswith("_") or name in seen:
+                continue
+            seen.add(name)
+            if isinstance(descriptor, property):
+                yield name, descriptor
+            elif isinstance(descriptor, (classmethod, staticmethod)) or inspect.isfunction(
+                descriptor
+            ):
+                yield name, getattr(cls, name)
+
+
+def _entry(namespace: str, name: str, obj: Any, aliases: list[str]) -> list[str]:
+    result = [f"### `{namespace}.{name}`", ""]
+    if aliases:
+        result.extend(["Also available as " + ", ".join(f"`{x}`" for x in aliases) + ".", ""])
+    summary = _DESCRIPTIONS.get(name) or _summary(obj)
+    if summary:
+        result.extend([summary, ""])
+    if inspect.isclass(obj) and issubclass(obj, Enum):
+        result.extend(["| Member | Value |", "| --- | --- |"])
+        result.extend(f"| `{name}.{x.name}` | `{x.value!r}` |" for x in obj)
+        result.append("")
+    elif not callable(obj):
+        return [*result, "```text", f"{name} = {obj!r}", "```", ""]
+    else:
+        result.extend(["```text", signature(name, obj), "```", ""])
+    if not inspect.isclass(obj):
+        return result
+    for method, fn in _members(obj):
+        result.extend([f"#### `{name}.{method}`", ""])
+        if isinstance(fn, property):
+            summary = _summary(fn)
+            kind = _hint(inspect.signature(fn.fget).return_annotation) if fn.fget else ""
+            result.extend([f"Property of type `{kind}`." if kind else "Property.", ""])
+        else:
+            summary = _summary(fn)
+            if method == "call":
+                summary = "Prepare, send and parse a request through this adapter."
+            elif name == "ContextPack" and method == "compile":
+                summary = (
+                    "Compile the prompt and inspect the budget decisions in the returned report."
+                )
+            elif name == "BlockRegistry" and method == "search":
+                summary = "Find indexed content that matches the search terms."
+            elif name in ("TokenPakClient", "AsyncTokenPakClient"):
+                summary = _CLIENT_METHODS.get(method, summary)
+            result.extend(["```text", signature(method, fn, bound=True), "```", ""])
+        if summary:
+            result.extend([summary, ""])
+    return result
+
+
+def build_markdown() -> str:
+    all_exports = list(exports())
+    pending = {}
+    names: dict[int, list[str]] = {}
+    modules = []
+    for namespace, name, obj in all_exports:
+        path = f"{namespace}.{name}"
+        if inspect.ismodule(obj):
+            modules.append(path)
+            continue
+        key = id(obj)
+        pending[key] = (namespace, name, obj)
+        names.setdefault(key, []).append(path)
+
+    lines = [
+        INTRO.read_text(encoding="utf-8").strip(),
+        "",
+        "<!-- Generated by scripts/generate_api_reference.py. Edit scripts/sdk_reference_intro.md or the public API. -->",
+        "",
+    ]
+    by_name = {name: id(obj) for _, name, obj in all_exports}
+    for group, order in [*_GROUPS.items(), ("Additional exports", " ".join(sorted(by_name)))]:
+        members = [by_name[n] for n in order.split() if n in by_name]
+        if not any(k in pending for k in members):
+            continue
+        lines.extend([f"## {group}", ""])
+        for key in members:
+            if key not in pending:
+                continue
+            namespace, name, obj = pending.pop(key)
+            aliases = [v for v in names[key] if v != f"{namespace}.{name}"]
+            lines.extend(_entry(namespace, name, obj, aliases))
+    if pending:
+        raise ValueError("Two different exports use the same name. Add an explicit heading.")
+    if modules:
+        lines.extend(
+            [
+                "## Public submodules",
+                "",
+                "These names export modules. Their integrations may need extra dependencies.",
+                "",
             ]
-        lines.append("```")
-        lines.append("")
-
-    lines.append("## Class Reference")
-    lines.append("")
-
-    for c in classes:
-        lines.append(f"### `{c.module}.{c.name}`")
-        lines.append("")
-        lines.append(f"**Bases:** {', '.join(c.bases)}")
-        if c.doc:
-            lines.append("")
-            lines.append(c.doc.strip())
-        lines.append("")
-
-        for m in c.methods:
-            lines.append(f"#### `{m.name}`")
-            lines.append("")
-            lines.append("```python")
-            lines.append(m.signature)
-            lines.append("```")
-            lines.append("")
-            lines.append(f"- **Returns:** `{m.returns}`")
-            if m.raises:
-                lines.append(f"- **Raises:** {', '.join(f'`{r}`' for r in m.raises)}")
-            if m.doc:
-                lines.append(f"- **Description:** {m.doc.strip().splitlines()[0]}")
-            lines.append("")
-
+        )
+        lines.extend(f"- `{path}`" for path in sorted(modules))
     return "\n".join(lines).rstrip() + "\n"
 
 
-def main() -> None:
-    all_classes: list[ClassDoc] = []
-    for pyfile in discover_python_files():
-        all_classes.extend(parse_classes(pyfile))
-
-    all_classes.sort(key=lambda c: (c.module, c.name))
-    OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    OUT_FILE.write_text(build_markdown(all_classes), encoding="utf-8")
-    print(f"Wrote {OUT_FILE} with {len(all_classes)} classes")
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=OUT_FILE, help="Destination Markdown file")
+    parser.add_argument(
+        "--check", action="store_true", help="Fail on a stale reference without writing"
+    )
+    args = parser.parse_args()
+    sys.path.insert(0, str(ROOT))
+    text = build_markdown()
+    if args.check:
+        if args.out.is_file() and args.out.read_text(encoding="utf-8") == text:
+            print(f"Current: {args.out}")
+            return 0
+        print(
+            f"Stale reference. Run python scripts/generate_api_reference.py --out {args.out}",
+            file=sys.stderr,
+        )
+        return 1
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(text, encoding="utf-8", newline="\n")
+    print(f"Wrote {args.out}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

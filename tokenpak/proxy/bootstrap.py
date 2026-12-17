@@ -269,11 +269,19 @@ def _resolve_session_id(headers: Mapping[str, object], model: str) -> str:
     Order: X-Claude-Code-Session-Id -> X-TokenPak-Session -> model name.
     """
 
+    if not callable(getattr(headers, "get", None)):
+        return model
+
     def _h(name: str) -> str | None:
-        for variant in (name, name.lower(), name.title()):
-            value = headers.get(variant)
-            if isinstance(value, str) and value:
-                return value
+        value = headers.get(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        # Plain dicts from SDK integrations lack case-insensitive lookup.
+        if isinstance(headers, Mapping):
+            for key, item in headers.items():
+                if isinstance(key, str) and key.lower() == name.lower():
+                    if isinstance(item, str) and item.strip():
+                        return item.strip()
         return None
 
     cc_id = _h("X-Claude-Code-Session-Id")

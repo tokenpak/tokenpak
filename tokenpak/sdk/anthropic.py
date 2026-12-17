@@ -50,10 +50,10 @@ from tokenpak.sdk.base import (
     TokenPakTimeoutError,
 )
 from tokenpak.sdk.client import (
-    parse_control_plane_error as _parse_control_plane_error,
+    _response_metadata,
 )
 from tokenpak.sdk.client import (
-    parse_reroute_headers as _parse_reroute_headers,
+    parse_control_plane_error as _parse_control_plane_error,
 )
 
 _log = logging.getLogger("tokenpak.sdk.anthropic")
@@ -158,6 +158,7 @@ class AnthropicAdapter(TokenPakAdapter):
         }
 
         self.logger.debug("send POST %s model=%s", url, prepared_request.get("model"))
+        self.last_request_id = self.last_reroute = None
         t0 = time.monotonic()
 
         try:
@@ -179,14 +180,7 @@ class AnthropicAdapter(TokenPakAdapter):
         elapsed_ms = (time.monotonic() - t0) * 1000
         self.logger.info("send complete status=%d elapsed_ms=%.1f", resp.status_code, elapsed_ms)
 
-        resp_headers = getattr(resp, "headers", None) or {}
-        if hasattr(resp_headers, "items"):
-            self.last_reroute = _parse_reroute_headers(resp_headers)
-            req_id = resp_headers.get("X-TokenPak-Request-ID") or resp_headers.get(
-                "x-tokenpak-request-id"
-            )
-            if req_id:
-                self.last_request_id = str(req_id)
+        self.last_reroute, self.last_request_id = _response_metadata(getattr(resp, "headers", None))
 
         if resp.status_code in (401, 403):
             raise TokenPakAuthError(
