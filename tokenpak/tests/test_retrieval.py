@@ -5,23 +5,9 @@ compute_final_score, extract_must_hit_terms, compute_coverage_score, score_and_s
 interpret_coverage.
 """
 
-import sys
-import types
-from unittest.mock import MagicMock
+import json
 
-# ---------------------------------------------------------------------------
-# Patch broken ingest module before any tokenpak imports
-# ---------------------------------------------------------------------------
-_fake_ingest = types.ModuleType("tokenpak.vault.ingest")
-_fake_sc = types.ModuleType("tokenpak.vault.ingest.schema_converter")
-_fake_sc.should_serve_schema = lambda intent: False
-_fake_sc.convert_document = MagicMock(return_value={})
-_fake_ingest.schema_converter = _fake_sc
-sys.modules.setdefault("tokenpak.vault.ingest", _fake_ingest)
-sys.modules.setdefault("tokenpak.vault.ingest.schema_converter", _fake_sc)
-sys.modules.setdefault("tokenpak.vault.ingest.api", MagicMock())
-
-from tokenpak.vault.search import (  # noqa: E402
+from tokenpak.vault.search import (
     COVERAGE_OK,
     COVERAGE_STRONG,
     RETRIEVED_CONTEXT_HEADER,
@@ -147,18 +133,18 @@ class TestInjectRetrievedContext:
 
     def test_schema_block_uses_json_when_intent_matches(self):
         """Block with schema metadata and schema intent should use schema content."""
-        from unittest.mock import patch
-
         block = _block(
             "raw content",
             metadata={"schema": {"field": "value"}, "doc_type": "spec"},
         )
-        with patch("tokenpak.vault.ingest.schema_converter.should_serve_schema", return_value=True):
-            text, _, _ = inject_retrieved_context(
-                [(block, 1.0)], intent="schema", count_tokens_fn=_token_counter
-            )
-        # Should contain JSON with schema info
-        assert "field" in text or "spec" in text or "raw content" in text
+        text, _, _ = inject_retrieved_context(
+            [(block, 1.0)], intent="schema", count_tokens_fn=_token_counter
+        )
+        assert json.loads(text.splitlines()[-1]) == {
+            "schema": {"field": "value"},
+            "doc_type": "spec",
+        }
+        assert "raw content" not in text
 
 
 # ---------------------------------------------------------------------------

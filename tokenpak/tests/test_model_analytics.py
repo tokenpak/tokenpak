@@ -1,29 +1,11 @@
-"""test_model_analytics.py — Tests for tokenpak.models (ModelStats, ModelAnalyzer, get_model_pricing).
-
-Uses sys.modules patching to bypass FastAPI/Starlette incompatibility in the import chain.
-"""
+"""test_model_analytics.py — Tests for tokenpak.models (ModelStats, ModelAnalyzer, get_model_pricing)."""
 
 import json
-import sys
-import types
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Patch the broken ingest + proxy import chain
-# ---------------------------------------------------------------------------
-_fake_ingest = types.ModuleType("tokenpak.vault.ingest")
-_fake_sc = types.ModuleType("tokenpak.vault.ingest.schema_converter")
-_fake_sc.should_serve_schema = lambda intent: False
-_fake_sc.convert_document = MagicMock(return_value={})
-_fake_ingest.schema_converter = _fake_sc
-sys.modules.setdefault("tokenpak.vault.ingest", _fake_ingest)
-sys.modules.setdefault("tokenpak.vault.ingest.schema_converter", _fake_sc)
-sys.modules.setdefault("tokenpak.vault.ingest.api", MagicMock())
-
-from tokenpak.telemetry.model_analytics import (  # noqa: E402
+from tokenpak.telemetry.model_analytics import (
     ModelAnalyzer,
     ModelStats,
     get_model_pricing,
