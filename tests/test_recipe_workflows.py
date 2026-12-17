@@ -268,6 +268,11 @@ def test_json_workflow(monkeypatch, capsys, tmp_path):
     catalog = command("list", "--category", "python")
     assert catalog["total"] == len(catalog["recipes"]) > 0
     assert all(row["category"] == "python" for row in catalog["recipes"])
+    name = "gen-whitespace-normalization"
+    assert command("validate", name)["valid"]
+    assert command("test", name, "--input-text", "a   b")["output_preview"] == "a b"
+    assert command("benchmark", name, "--runs", 1)["recipe"] == name
+    assert "recipe list" in command("validate", "unknown-custom-recipe", exit_code=1)["error"]
     created = command("create", "packed", "--output-dir", tmp_path, "--ext", "py")
     path = Path(created["file"])
     assert command("validate", path)["valid"] is True
@@ -287,3 +292,42 @@ def test_json_workflow(monkeypatch, capsys, tmp_path):
     assert "error" in command("benchmark", path, "--runs", 0, exit_code=1)
     assert "error" in command("validate", example, exit_code=1)
     assert "error" in command("create", "packed", "--output-dir", tmp_path, exit_code=1)
+
+
+def test_named_recipes_use_the_valid_overlay_and_do_not_cross_homes(
+    sdk, tmp_path, monkeypatch, caplog
+):
+    from tokenpak.compression.recipes import get_oss_engine
+
+    home = tmp_path / "workspace a"
+    recipes = home / "recipes"
+    recipes.mkdir(parents=True)
+    name = "gen-whitespace-normalization"
+    source = "# retained\nx   y"
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    (recipes / "01-broken.yaml").write_bytes(b"broken: [")
+    (recipes / "02-invalid-utf8.yaml").write_bytes(b"\xff")
+    _recipe(recipes, name=name, action={"operations": [{"type": "strip_comments"}]})
+    invalid = {
+        "name": name,
+        "pattern": {"match": "any"},
+        "category": "general",
+        "description": "invalid local override",
+        "action": {"operations": [], "compression_hint": float("nan")},
+    }
+    (recipes / "zz-invalid.yaml").write_text(yaml.safe_dump(invalid), encoding="utf-8")
+    assert sdk.test(name, input_text=source)["output_preview"] == "x   y"
+    assert get_oss_engine().get_recipe(name).category == "logs"
+    assert "01-broken.yaml" in caplog.text and "02-invalid-utf8.yaml" in caplog.text
+    assert "zz-invalid.yaml" in caplog.text
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "workspace b"))
+    assert sdk.test(name, input_text=source)["output_preview"] == "# retained\nx y"
+    assert get_oss_engine().get_recipe(name).category == "general"
+
+
+def test_local_file_wins_over_same_catalog_name(sdk, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    name = "gen-whitespace-normalization"
+    _recipe(tmp_path, name="project-specific").rename(tmp_path / name)
+    result = sdk.benchmark(name, samples=["hello"], runs=1)
+    assert result["recipe"] == "project-specific"
