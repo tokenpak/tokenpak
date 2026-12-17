@@ -254,7 +254,9 @@ class ContextStore:
             body = bytes(row[1])
             if hashlib.sha256(body).hexdigest() != digest:
                 self._audit(conn, "resolve", recipient, digest, "hash_mismatch", ts)
-                raise HandoffCodecError("hash_mismatch", "stored bytes failed SHA-256 integrity check")
+                raise HandoffCodecError(
+                    "hash_mismatch", "stored bytes failed SHA-256 integrity check"
+                )
             self._audit(conn, "resolve", recipient, digest, "ok", ts)
             return body
 

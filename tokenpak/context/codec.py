@@ -198,7 +198,9 @@ class Codebook:
             cats = list(fspec["categories"])
             if fspec["kind"] == "enum":
                 if idx < 0 or idx >= len(cats):
-                    raise HandoffCodecError("slot_out_of_range", f"{handoff_type}.{fname} slot {idx}")
+                    raise HandoffCodecError(
+                        "slot_out_of_range", f"{handoff_type}.{fname} slot {idx}"
+                    )
                 fields[fname] = cats[idx]
             else:
                 if idx == 0:
@@ -258,7 +260,9 @@ class DecisionSchema:
             probs = entry.get("p")
             cats = list(fspec["categories"])
             if not isinstance(top, str) or top not in cats:
-                raise HandoffCodecError("invalid_top_category", f"{handoff_type}.{fname}.top={top!r}")
+                raise HandoffCodecError(
+                    "invalid_top_category", f"{handoff_type}.{fname}.top={top!r}"
+                )
             if not isinstance(probs, Mapping):
                 raise HandoffCodecError(
                     "missing_distribution", f"{handoff_type}.{fname}.p must be a mapping"
@@ -400,7 +404,9 @@ class EnvelopeGuard:
         if sender not in self.sender_keys:
             raise HandoffCodecError("unknown_sender", f"no HMAC key registered for {sender!r}")
         if scope != "advisory":
-            raise HandoffCodecError("scope_exceeded", "advisory envelopes may only carry 'advisory' scope")
+            raise HandoffCodecError(
+                "scope_exceeded", "advisory envelopes may only carry 'advisory' scope"
+            )
         payload_bytes = canonical_json(payload)
         if len(payload_bytes) > self.max_payload_bytes:
             raise HandoffCodecError(

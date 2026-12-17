@@ -46,7 +46,10 @@ def test_codebook_pack_unpack_round_trip_all_types() -> None:
         "dependencies_count": "1",
         "risk_flags": ["credentials", "agent_control_code"],
     }
-    refs = [{"kind": "task", "value": "item/42"}, {"kind": "file", "value": "tokenpak/context/codec.py"}]
+    refs = [
+        {"kind": "task", "value": "item/42"},
+        {"kind": "file", "value": "tokenpak/context/codec.py"},
+    ]
     packed = cb.pack("H1", h1_fields, refs)
     assert packed.startswith("c0.1/H1:")
     htype, unpacked_fields, unpacked_refs = cb.unpack(packed)
