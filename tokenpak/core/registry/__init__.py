@@ -10,17 +10,17 @@ Hardened for stability:
 
 import atexit
 import hashlib
+import heapq
 import logging
+import os
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Generator, List, Optional
-
-if TYPE_CHECKING:
-    pass
+from typing import Any, Dict, Generator, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ _CLEANUP_REGISTERED = False
 LEGACY_CWD_DB_PATH = ".tokenpak/registry.db"
 
 
-def _default_registry_db_path() -> str:
+def _default_registry_db_path(*, create_home: bool = True) -> str:
     """Resolve the default registry DB path, anchored to the home config dir.
 
     Resolution:
@@ -43,14 +43,18 @@ def _default_registry_db_path() -> str:
          which honors ``TOKENPAK_HOME``) when it exists — or when no legacy
          CWD-relative file exists either (fresh install).
       2. Legacy CWD-relative ``.tokenpak/registry.db`` as a *fallback read*
-         when it exists and the canonical file does not; a WARN naming both
-         paths is logged so operators can migrate.
+         when it exists, the canonical file is absent and no explicit
+         profile is selected. A warning names both locations.
     """
     from tokenpak import _paths
 
-    canonical = _paths.home() / "registry.db"
+    canonical = (_paths.write_home() if create_home else _paths.home()) / "registry.db"
     legacy = Path(LEGACY_CWD_DB_PATH)
-    if not canonical.exists() and legacy.exists():
+    if (
+        not os.environ.get(_paths.ENV_VAR, "").strip()
+        and not canonical.exists()
+        and legacy.exists()
+    ):
         logger.warning(
             "using legacy CWD-relative registry DB %s; the canonical location "
             "is %s — move the file there to make it independent of the "
@@ -61,13 +65,14 @@ def _default_registry_db_path() -> str:
         return str(legacy)
     # Create the home dir with the resolver's canonical permissions (0700)
     # rather than letting the caller's generic mkdir do it.
-    _paths.ensure_home()
+    if create_home:
+        return str(_paths.ensure_home() / "registry.db")
     return str(canonical)
 
 
 def _cleanup_all_registries() -> None:
     """Cleanup hook for process exit."""
-    for reg in _REGISTRIES:
+    for reg in _REGISTRIES.copy():
         try:
             reg.close()
         except Exception:
@@ -117,7 +122,8 @@ class BlockRegistry:
     - Error recovery in transactions
     """
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: Optional[str] = None, *, read_only: bool = False) -> None:
+        """Open an index. Read-only instances require an existing file and skip migrations."""
         global _CLEANUP_REGISTERED
 
         # None and the historical CWD-relative literal (which CLI arg
@@ -125,12 +131,23 @@ class BlockRegistry:
         # it against the home config dir so proxy and CLI agree on one file
         # regardless of working directory.
         if db_path is None or db_path == LEGACY_CWD_DB_PATH:
-            db_path = _default_registry_db_path()
+            db_path = _default_registry_db_path(create_home=not read_only)
         self.db_path = db_path
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._reader_path: Path | None = None
         self._local = threading.local()
         self._closed = False
-        self._init_db()
+        if read_only:
+            # Distinguish a missing file from access errors without creating it.
+            path = Path(db_path)
+            path.stat()
+            self._reader_path = path.absolute()
+        else:
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self._init_db()
+            except Exception:
+                self.close()
+                raise
 
         # Register for cleanup
         _REGISTRIES.append(self)
@@ -144,11 +161,17 @@ class BlockRegistry:
             raise RuntimeError("Registry is closed")
 
         if not hasattr(self._local, "conn") or self._local.conn is None:
+            if self._reader_path is not None:
+                uri = self._reader_path.as_uri() + "?mode=ro"
+                reader = sqlite3.connect(uri, uri=True, timeout=0.5, check_same_thread=False)
+                self._local.conn = reader
+                return reader
             conn = sqlite3.connect(
                 self.db_path,
                 check_same_thread=False,
                 timeout=30.0,  # 30s busy timeout for lock contention
             )
+            self._local.conn = conn
             # Performance pragmas
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
@@ -156,7 +179,6 @@ class BlockRegistry:
             conn.execute("PRAGMA busy_timeout=30000")  # 30s busy timeout
             conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA mmap_size=268435456")  # 256MB mmap
-            self._local.conn = conn
         conn_obj: sqlite3.Connection = self._local.conn
         return conn_obj
 
@@ -179,12 +201,15 @@ class BlockRegistry:
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_type ON blocks(file_type)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_hash ON blocks(content_hash)")
+        # A legacy index needs the new column before SQLite can index it.
+        if not any(col[1] == "slice_id" for col in conn.execute("PRAGMA table_info(blocks)")):
+            try:
+                conn.execute("ALTER TABLE blocks ADD COLUMN slice_id TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError as exc:
+                # A concurrent writer may have completed the same migration.
+                if "duplicate column name" not in str(exc):
+                    raise
         conn.execute("CREATE INDEX IF NOT EXISTS idx_slice ON blocks(slice_id)")
-        # Migration: add slice_id column to existing DBs
-        try:
-            conn.execute("ALTER TABLE blocks ADD COLUMN slice_id TEXT NOT NULL DEFAULT ''")
-        except Exception:
-            pass  # Column already exists
         conn.commit()
 
     @contextmanager
@@ -236,18 +261,22 @@ class BlockRegistry:
         return path
 
     @staticmethod
-    def _block_from_row(row: sqlite3.Row) -> Block:
-        values = dict(row)
-        path = values["path"]
+    def _decode_path(path: Any) -> Any:
         if isinstance(path, bytes):
             try:
                 path.decode("utf-8")
             except UnicodeDecodeError:
                 # Only reinterpret BLOBs in the form written by _path_parameter.
                 try:
-                    values["path"] = path.decode("utf-8", "surrogatepass")
+                    return path.decode("utf-8", "surrogatepass")
                 except UnicodeDecodeError:
                     pass
+        return path
+
+    @staticmethod
+    def _block_from_row(row: sqlite3.Row) -> Block:
+        values = dict(row)
+        values["path"] = BlockRegistry._decode_path(values["path"])
         return Block(**values)
 
     def add_block(self, block: Block) -> Block:
@@ -301,51 +330,46 @@ class BlockRegistry:
 
     def get_block(self, path: str) -> Optional[Block]:
         """Retrieve a block by path."""
-        conn = self._get_connection()
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM blocks WHERE path = ?", (self._path_parameter(path),)
-        ).fetchone()
-        conn.row_factory = None
-        if not row:
-            return None
-        return self._block_from_row(row)
+        with closing(self._get_connection().cursor()) as cursor:
+            cursor.row_factory = sqlite3.Row
+            row = cursor.execute(
+                "SELECT * FROM blocks WHERE path = ?", (self._path_parameter(path),)
+            ).fetchone()
+        return self._block_from_row(row) if row else None
 
     def list_blocks(self, file_type: Optional[str] = None) -> List[Block]:
         """List all blocks, optionally filtered by type."""
-        conn = self._get_connection()
-        conn.row_factory = sqlite3.Row
-        if file_type:
-            rows = conn.execute(
-                "SELECT * FROM blocks WHERE file_type = ? ORDER BY path", (file_type,)
-            ).fetchall()
-        else:
-            rows = conn.execute("SELECT * FROM blocks ORDER BY path").fetchall()
-        conn.row_factory = None
-        return [self._block_from_row(r) for r in rows]
+        with closing(self._get_connection().cursor()) as cursor:
+            cursor.row_factory = sqlite3.Row
+            if file_type:
+                cursor.execute(
+                    "SELECT * FROM blocks WHERE file_type = ? ORDER BY path", (file_type,)
+                )
+            else:
+                cursor.execute("SELECT * FROM blocks ORDER BY path")
+            return [self._block_from_row(row) for row in cursor]
 
     def search(self, query: str, top_k: int = 10) -> List[Block]:
-        """Simple keyword search across compressed content."""
-        conn = self._get_connection()
-        conn.row_factory = sqlite3.Row
+        """Rank keyword hits in one pass, keeping at most top_k matching rows."""
         terms = query.lower().split()
-        if not terms:
+        if not terms or top_k <= 0:
             return []
 
-        rows = conn.execute("SELECT * FROM blocks").fetchall()
-        conn.row_factory = None
+        with closing(self._get_connection().cursor()) as cursor:
+            cursor.row_factory = sqlite3.Row
 
-        scored = []
-        for row in rows:
-            block = self._block_from_row(row)
-            content_lower = block.compressed_content.lower()
-            path_lower = block.path.lower()
-            score = sum(1 for term in terms if term in content_lower or term in path_lower)
-            if score > 0:
-                scored.append((score / len(terms), block))
+            def scored_rows() -> Iterator[tuple[int, sqlite3.Row]]:
+                for row in cursor.execute("SELECT * FROM blocks"):
+                    content = row["compressed_content"].lower()
+                    path = self._decode_path(row["path"]).lower()
+                    score = sum(1 for term in terms if term in content or term in path)
+                    if score:
+                        yield score, row
 
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [block for _, block in scored[:top_k]]
+            # All scores have the same denominator. nlargest preserves scan
+            # order on ties and only the winners need to become Blocks.
+            winners = heapq.nlargest(top_k, scored_rows(), key=lambda pair: pair[0])
+            return [self._block_from_row(row) for _, row in winners]
 
     def get_stats(self) -> Dict[str, Any]:
         """Get registry statistics."""

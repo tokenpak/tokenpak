@@ -16,8 +16,9 @@ import os
 import socket
 import sys
 import time
-from collections.abc import Sized
+from collections.abc import Iterator, Sized
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from importlib.metadata import EntryPoint
 from pathlib import Path
 from typing import (
@@ -1840,11 +1841,40 @@ def _cmd_reindex(args: CommandArgs) -> None:
 def _registry_file_count(db_path: str) -> int:
     """Return the total file count from the registry DB, or 0 on error."""
     try:
-        from tokenpak.core.registry import BlockRegistry
-
-        return int(BlockRegistry(db_path).get_stats().get("total_files", 0))
+        with BlockRegistry(db_path, read_only=True) as registry:
+            return int(registry.get_stats().get("total_files", 0))
     except Exception:
         return 0
+
+
+@contextmanager
+def _index_reader(db_path: str | None) -> Iterator[BlockRegistry | None]:
+    """Inspect the same index as the writer without creating or upgrading it."""
+    import sqlite3
+
+    try:
+        reader = BlockRegistry(db_path, read_only=True)
+    except FileNotFoundError as exc:
+        print(
+            f"No index found at {_display_text(str(exc.filename))}. "
+            "Run `tokenpak index <directory>` first."
+        )
+        yield None
+        return
+    except (OSError, ValueError) as exc:
+        print(f"Cannot open index: {_display_text(str(exc))}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    try:
+        yield reader
+    except (sqlite3.Error, OSError, ValueError, TypeError, LookupError, AttributeError) as exc:
+        print(
+            f"Cannot read index at {_display_text(str(reader.db_path))}: "
+            f"{_display_text(str(exc))}. Check --db and try again.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
+    finally:
+        reader.close()
 
 
 def cmd_index(args: CommandArgs) -> None:
@@ -1856,26 +1886,19 @@ def cmd_index(args: CommandArgs) -> None:
 
     # --status mode: show stats from BlockRegistry
     if getattr(args, "status", False):
-        import os
-
-        from tokenpak.core.registry import BlockRegistry
-
-        db_path = getattr(args, "db", os.path.join(os.getcwd(), ".tokenpak", "registry.db"))
-        if not os.path.exists(db_path):
-            print(
-                f"No index found at {_display_text(str(db_path))}. Run `tokenpak index <directory>` first."
-            )
-            return
-        registry = BlockRegistry(db_path)
-        stats = registry.get_stats()
+        with _index_reader(getattr(args, "db", None)) as reader:
+            if reader is None:
+                return
+            db_path = reader.db_path
+            stats = reader.get_stats()
         total = stats.get("total_files", 0)
-        sep = "────────────────────────────────────────"
+        sep = "-" * 40
         print("Vault Index Status")
         print(sep)
         print(f"  Database:            {_display_text(str(db_path))}")
         print(f"  Total indexed files: {total}")
         if total == 0:
-            print("  (no files indexed yet — run: tokenpak index <path>)")
+            print("  No files indexed yet. Run `tokenpak index <path>`.")
         else:
             by_type = stats.get("by_type", {})
             if by_type:
@@ -1923,7 +1946,11 @@ def cmd_index(args: CommandArgs) -> None:
 
 def _do_index(args: CommandArgs) -> None:
     """Core index logic (used by cmd_index and watch mode)."""
-    registry = BlockRegistry(args.db)
+    with BlockRegistry(args.db) as registry:
+        _index_files(args, registry)
+
+
+def _index_files(args: CommandArgs, registry: BlockRegistry) -> None:
     files = list(walk_directory(args.directory))
 
     start_time = time.perf_counter()
@@ -2049,16 +2076,21 @@ def _do_index(args: CommandArgs) -> None:
 
 def cmd_search(args: CommandArgs) -> None:
     """Search indexed content."""
-    registry = BlockRegistry(args.db)
+    if args.budget < 1 or args.top_k < 1:
+        print("Both --budget and --top-k must be positive.", file=sys.stderr)
+        raise SystemExit(2)
+    with _index_reader(getattr(args, "db", None)) as reader:
+        if reader is None:
+            return
 
-    # Retrieval expansion: if query overlaps with a prior miss, double top_k
-    top_k = args.top_k
-    gaps_path = getattr(args, "gaps", DEFAULT_GAPS_PATH)
-    if should_expand_retrieval(args.query, gaps_path=gaps_path):
-        top_k = top_k * 2
-        print(f"[miss-detector] expanded due to prior miss: top_k={top_k}", flush=True)
+        # Retrieval expansion: if query overlaps with a prior miss, double top_k
+        top_k = args.top_k
+        gaps_path = getattr(args, "gaps", DEFAULT_GAPS_PATH)
+        if should_expand_retrieval(args.query, gaps_path=gaps_path):
+            top_k = top_k * 2
+            print(f"[miss-detector] expanded due to prior miss: top_k={top_k}", flush=True)
 
-    matches = registry.search(args.query, top_k=top_k)
+        matches = reader.search(args.query, top_k=top_k)
     if not matches:
         print("No matches found.")
         return
@@ -2080,10 +2112,18 @@ def cmd_search(args: CommandArgs) -> None:
     alloc = quadratic_allocate(budget_blocks, args.budget)
 
     wire_blocks = []
+    remaining = args.budget
     for m in matches:
+        if remaining <= 0:
+            break
         ref = f"{m.path}#v{m.version}"
-        max_tokens = alloc.get(ref, 200)
+        max_tokens = min(remaining, alloc.get(ref, 0))
+        if max_tokens <= 0:
+            continue
         content, token_count = truncate_to_tokens(m.compressed_content, max_tokens)
+        if not content:
+            continue
+        remaining -= token_count
         wire_blocks.append(
             {
                 "ref": ref,
@@ -2100,7 +2140,7 @@ def cmd_search(args: CommandArgs) -> None:
         output = compile_with_refs(wire_blocks, args.query, args.budget)
     else:
         output = pack(wire_blocks, args.budget, {"query": args.query})
-    print(output)
+    print(_display_text(output))
 
 
 def cmd_stats(args: CommandArgs) -> None:
