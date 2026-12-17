@@ -9501,12 +9501,16 @@ def _build_demo_parser(sub: Subparsers) -> None:
         "--samples-file",
         default=None,
         metavar="FILE",
-        help="JSON file with list of sample strings (default: auto-generated)",
+        help="UTF-8 text file or JSON array of strings (default: generated samples)",
     )
     p_rbench.add_argument(
         "--runs", type=int, default=5, help="Repetitions per sample for timing (default: 5)"
     )
     p_rbench.set_defaults(func=cmd_recipe_benchmark)
+    for recipe_command in (p_rlist, p_rcreate, p_rvalidate, p_rtest, p_rbench):
+        recipe_command.add_argument(
+            "--json", action="store_true", help="Print a single JSON object"
+        )
     p_recipe.set_defaults(
         func=_bare_help(
             "recipe",
@@ -9742,25 +9746,25 @@ def _print_oss_recipe_catalog(
 ) -> None:
     """Print the baked-in OSS recipe catalog, optionally filtered by category."""
     summary = engine.summary()
-    print("TokenPak — Baked-in Compression Recipes")
-    print("=" * 50)
-    print(f"Total recipes: {summary['total']}")
-    print()
+    _recipe_line("TokenPak - Baked-in Compression Recipes")
+    _recipe_line("=" * 50)
+    _recipe_line(f"Total recipes: {summary['total']}")
+    _recipe_line()
 
     categories = [category] if category else engine.categories()
 
     for cat in categories:
         recipes = engine.by_category(cat)
         if not recipes:
-            print(f"  [no recipes in category '{cat}']")
+            _recipe_line(f"  [no recipes in category '{cat}']")
             continue
-        print(f"  ── {cat} ({len(recipes)}) ──")
+        _recipe_line(f"  -- {cat} ({len(recipes)}) --")
         for r in recipes:
             hint = f"~{int(r.compression_hint * 100)}%" if r.compression_hint > 0 else "   "
-            print(f"    {r.name:<45}  {hint}  {r.description[:60]}")
-        print()
+            _recipe_line(f"    {r.name:<45}  {hint}  {r.description[:60]}")
+        _recipe_line()
 
-    print(
+    _recipe_line(
         "Use `tokenpak demo --recipe <name>` for details, "
         "or `tokenpak demo --file <path>` to see applicable recipes."
     )
@@ -9844,136 +9848,160 @@ def cmd_demo(args: CommandArgs) -> None:
 # ── Recipe SDK CLI commands ────────────────────────────────────────────────────
 
 
+def _recipe_line(message: str = "", *, error: bool = False) -> None:
+    """Keep the human-readable preview usable in legacy redirected terminals."""
+    stream = sys.stderr if error else sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        message = message.encode(encoding, "backslashreplace").decode(encoding)
+    print(message, file=stream)
+
+
+def _recipe_error(args: CommandArgs, error: ValueError) -> SystemExit:
+    if getattr(args, "json", False):
+        print(json.dumps({"valid": False, "error": str(error)}))
+    else:
+        _recipe_line(f"Recipe error: {error}", error=True)
+    return SystemExit(1)
+
+
 def cmd_recipe_list(args: CommandArgs) -> None:
-    """List baked-in OSS compression recipes."""
+    """List available OSS compression recipes."""
     from tokenpak.compression.recipes import get_oss_engine
 
     engine = get_oss_engine()
+    if getattr(args, "json", False):
+        categories = [args.category] if args.category else engine.categories()
+        rows = [
+            {
+                "name": r.name,
+                "category": r.category,
+                "description": r.description,
+                "match": r.match_mode,
+            }
+            for category in categories
+            for r in engine.by_category(category)
+        ]
+        print(json.dumps({"total": len(rows), "recipes": rows}))
+        return
     _print_oss_recipe_catalog(engine, category=args.category)
 
 
 def cmd_recipe_create(args: CommandArgs) -> None:
     """Scaffold a new custom recipe file."""
-    from tokenpak.compression.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError
 
-    sdk = RecipeSDK()
-    out = sdk.create(
-        args.name,
-        output_dir=args.output_dir,
-        category=args.category or "general",
-        description=args.description or "",
-        match_mode=args.match_mode or "extension",
-        ext=args.ext or "txt",
-        domain_example=args.domain_example,
-    )
-    print(f"✅ Recipe scaffolded: {out}")
-    print(f"   Next: tokenpak recipe validate {out}")
-    print(f"         tokenpak recipe test {out}")
+    try:
+        out = RecipeSDK().create(
+            args.name,
+            output_dir=args.output_dir,
+            category=args.category,
+            description=args.description,
+            match_mode=args.match_mode,
+            ext=args.ext,
+            domain_example=args.domain_example,
+        )
+    except RecipeValidationError as exc:
+        raise _recipe_error(args, exc) from exc
+    if getattr(args, "json", False):
+        print(json.dumps({"file": str(out)}))
+        return
+    _recipe_line(f"Recipe created: {out}")
+    _recipe_line(f'Next: tokenpak recipe validate "{out}"')
+    _recipe_line(f'      tokenpak recipe test "{out}"')
 
 
 def cmd_recipe_validate(args: CommandArgs) -> None:
     """Validate a recipe YAML file against the schema."""
     from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError
 
-    sdk = RecipeSDK()
     try:
-        warnings = sdk.validate(args.file)
+        warnings = RecipeSDK().validate(args.file)
     except RecipeValidationError as exc:
-        print(f"❌ Validation FAILED: {exc}")
-        raise SystemExit(1)
-    if warnings:
-        print(f"⚠️  Validation passed with {len(warnings)} warning(s):")
-        for w in warnings:
-            print(f"   • {w}")
-    else:
-        print(f"✅ Recipe '{args.file}' is valid — no issues found.")
+        raise _recipe_error(args, exc) from exc
+    if getattr(args, "json", False):
+        print(json.dumps({"file": str(args.file), "valid": True, "warnings": warnings}))
+        return
+    _recipe_line(f"Recipe '{args.file}' is valid.")
+    for warning in warnings:
+        _recipe_line(f"Warning: {warning}")
 
 
 def cmd_recipe_test(args: CommandArgs) -> None:
     """Test a recipe against sample input and show compression result."""
     from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError
 
-    sdk = RecipeSDK()
     try:
-        result = sdk.test(
+        result = RecipeSDK().test(
             args.file,
             input_text=args.input_text,
             input_file=args.input_file,
             filename_hint=args.filename_hint or "",
         )
     except RecipeValidationError as exc:
-        print(f"❌ Recipe validation error: {exc}")
-        raise SystemExit(1)
-
-    print(f"Recipe test: {args.file}")
-    print("─" * 50)
-    if result["warnings"]:
-        for w in result["warnings"]:
-            print(f"  ⚠️  {w}")
-    print(
-        f"  Pattern match  : {'✅ yes' if result['pattern_match'] else '❌ no (check pattern settings)'}"
+        raise _recipe_error(args, exc) from exc
+    if getattr(args, "json", False):
+        print(json.dumps(result))
+        return
+    _recipe_line(f"Recipe test: {args.file}")
+    _recipe_line("-" * 50)
+    for warning in result["warnings"]:
+        _recipe_line(f"Warning: {warning}")
+    match = "yes" if result["pattern_match"] else "no (preview applies operations anyway)"
+    _recipe_line(f"  Pattern match  : {match}")
+    _recipe_line(f"  Filename hint  : {result['filename_hint']}")
+    _recipe_line(f"  Ops applied    : {', '.join(result['ops_applied']) or '(none)'}")
+    _recipe_line(f"  Input chars    : {result['input_chars']}")
+    _recipe_line(f"  Output chars   : {result['output_chars']}")
+    ratio = result["compression_ratio"]
+    _recipe_line(f"  Compression    : {ratio:.1%} by character count")
+    if result["compression_hint"] is not None:
+        _recipe_line(
+            f"  Hint vs actual : {result['compression_hint']:.1%} expected, {ratio:.1%} actual"
+        )
+    _recipe_line()
+    _recipe_line(
+        "Output preview (first 500 characters):"
+        if result["output_truncated"]
+        else "Output preview:"
     )
-    print(f"  Filename hint  : {result['filename_hint']}")
-    print(f"  Ops applied    : {', '.join(result['ops_applied']) or '(none)'}")
-    print(f"  Input chars    : {result['input_chars']}")
-    print(f"  Output chars   : {result['output_chars']}")
-    ratio_pct = round(result["compression_ratio"] * 100, 1)
-    print(f"  Compression    : {ratio_pct}% removed")
-    if result.get("compression_hint") is not None:
-        hint_pct = round(result["compression_hint"] * 100, 1)
-        print(f"  Hint vs actual : {hint_pct}% expected → {ratio_pct}% actual")
-    print()
-    print("Output preview:")
-    print("─" * 50)
-    print(result["output_preview"])
+    _recipe_line("-" * 50)
+    _recipe_line(result["output_preview"])
 
 
 def cmd_recipe_benchmark(args: CommandArgs) -> None:
-    """Benchmark a recipe's compression ratio and throughput."""
-    from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError
-
-    sdk = RecipeSDK()
-
-    samples = None
-    if args.samples_file:
-        import json as _json
-
-        raw = open(args.samples_file).read()
-        try:
-            loaded = _json.loads(raw)
-            if isinstance(loaded, list):
-                samples = [str(s) for s in loaded]
-            else:
-                samples = [raw]
-        except Exception:
-            samples = [raw]
+    """Benchmark a recipe's compression ratio and elapsed time."""
+    from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError, _load_samples
 
     try:
-        result = sdk.benchmark(args.file, samples=samples, runs=args.runs)
+        samples = _load_samples(Path(args.samples_file)) if args.samples_file is not None else None
+        result = RecipeSDK().benchmark(args.file, samples=samples, runs=args.runs)
     except RecipeValidationError as exc:
-        print(f"❌ Recipe validation error: {exc}")
-        raise SystemExit(1)
-
-    print(f"Benchmark: {result['recipe']}  [{result['category']}]")
-    print("─" * 50)
-    print(f"  Samples tested        : {result['samples_tested']}")
-    print(f"  Runs per sample       : {result['runs_per_sample']}")
-    print(f"  Total chars processed : {result['total_chars_processed']:,}")
-    print()
+        raise _recipe_error(args, exc) from exc
+    if getattr(args, "json", False):
+        print(json.dumps(result))
+        return
+    _recipe_line(f"Benchmark: {result['recipe']}  [{result['category']}]")
+    _recipe_line("-" * 50)
+    for warning in result["warnings"]:
+        _recipe_line(f"Warning: {warning}")
+    _recipe_line(f"  Samples tested        : {result['samples_tested']}")
+    _recipe_line(f"  Runs per sample       : {result['runs_per_sample']}")
+    _recipe_line(f"  Input chars per pass  : {result['input_chars']:,}")
+    _recipe_line(f"  Total chars processed : {result['total_chars_processed']:,}")
     c = result["compression"]
-    print(
-        f"  Compression (mean)    : {round(c['mean'] * 100, 1)}%  "
-        f"[min {round(c['min'] * 100, 1)}% – max {round(c['max'] * 100, 1)}%]"
+    _recipe_line(
+        f"  Compression (mean)    : {c['mean']:.1%}  [min {c['min']:.1%}, max {c['max']:.1%}]"
     )
-    if result["hint_vs_actual"]["hint"] is not None:
-        hint_pct = round(result["hint_vs_actual"]["hint"] * 100, 1)
-        actual_pct = round(result["hint_vs_actual"]["actual_mean"] * 100, 1)
-        delta = actual_pct - hint_pct
-        sign = "+" if delta >= 0 else ""
-        print(f"  Hint vs actual        : {hint_pct}% → {actual_pct}%  ({sign}{delta:.1f}% delta)")
+    hint = result["hint_vs_actual"]["hint"]
+    if hint is not None:
+        delta = (c["mean"] - hint) * 100
+        _recipe_line(
+            f"  Hint vs actual        : {hint:.1%} vs {c['mean']:.1%} ({delta:+.1f} points)"
+        )
     t = result["timing_ms"]
-    print(
-        f"  Timing ms (mean)      : {t['mean']:.3f} ms  [min {t['min']:.3f} – max {t['max']:.3f}]"
+    _recipe_line(
+        f"  Timing ms (mean)      : {t['mean']:.3f} ms  [min {t['min']:.3f}, max {t['max']:.3f}]"
     )
 
 
