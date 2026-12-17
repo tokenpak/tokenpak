@@ -134,8 +134,15 @@ def print_budget_status(raw: bool = False) -> None:
     monthly_limit = cfg.get("monthly_limit_usd")
     alert_pct = float(cfg.get("alert_at_percent", 80.0))
 
-    daily_spent = _get_spent("daily")
-    monthly_spent = _get_spent("monthly")
+    totals: dict[str, float] = {}
+    # Labels use the decimal sum of the records, not the float sum shown.
+    measured: dict[str, object] = {}
+    for period, period_limit in (("daily", daily_limit), ("monthly", monthly_limit)):
+        with _spend(period) as view:
+            totals[period] = _get_spent(period, view.summary)
+            exact = view.exact_total() if period_limit else None
+        measured[period] = totals[period] if exact is None else exact
+    daily_spent, monthly_spent = totals["daily"], totals["monthly"]
 
     data = {
         "daily": {
@@ -165,7 +172,6 @@ def print_budget_status(raw: bool = False) -> None:
         return
 
     hard_stop = cfg.get("hard_stop", False)
-    measured = {"daily": daily_spent, "monthly": monthly_spent}
     print("TOKENPAK  |  Budget Status")
     print(SEP)
     if hard_stop:

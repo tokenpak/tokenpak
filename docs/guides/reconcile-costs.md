@@ -63,9 +63,11 @@ tokenpak cost show-budget --json
 ```
 
 For a monthly target of $10 with an alert at 80%, a complete $8.25 estimate
-shows 82.5% used, the alert active and $1.75 remaining. The alert compares the
-decimal amounts and includes its threshold, so $4.52 of a $5.65 target is
-exactly 80% and activates an 80% alert. If prices are missing,
+shows 82.5% used, the alert active and $1.75 remaining. The alert adds and
+compares the decimal amounts and includes its threshold. $4.52 of a $5.65
+target, or records of $0.70 and $0.10 against a $1.00 target, is exactly 80%
+and activates an 80% alert. The spent amount shown is the float sum of the
+records. If prices are missing,
 the remaining amount can be unknown. When the known subtotal already reaches
 the threshold, the report can still show that the alert is active.
 
@@ -76,4 +78,6 @@ enforcement settings separately.
 
 For a separate project, set `TOKENPAK_HOME` to a dedicated directory before
 collecting and reading records. Explicit database overrides can select files
-outside that directory. Keep the same overrides for every comparison.
+outside that directory. Keep the same overrides for every comparison. When
+`TOKENPAK_DB` names a file that does not exist yet, the proxy keeps writing to
+the profile's existing monitor database, and the reports read that database.

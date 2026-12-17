@@ -26,10 +26,12 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
 from tokenpak.telemetry._budget_settings import (
+    decimal_total,
     read_settings,
     settings_path,
     share_reached,
@@ -299,6 +301,28 @@ class BudgetTracker:
             query += " WHERE " + condition
         return float(self._conn().execute(query, params).fetchone()[0])
 
+    def _spent(self, period: str) -> tuple[float, Decimal | None]:
+        """Return ``total_spent`` and the decimal sum of the same rows.
+
+        One statement reads both, so they count the same records. Each amount
+        is read as SUM reads it. The decimal sum is ``None`` when one is not
+        finite.
+        """
+        condition, params = self._period_filter(period)
+        where = " WHERE " + condition if condition else ""
+        total = 0.0
+        amounts: list[object] = []
+        for row in self._conn().execute(
+            f"SELECT 1, COALESCE(SUM(cost_usd), 0) FROM tp_spend{where} "
+            f"UNION ALL SELECT 0, CAST(cost_usd AS REAL) FROM tp_spend{where}",
+            params * 2,
+        ):
+            if row[0]:
+                total = float(row[1])
+            elif row[1] is not None:
+                amounts.append(row[1])
+        return total, decimal_total(amounts)
+
     def get_status(self, period: str = "daily") -> Optional[BudgetStatus]:
         """Return BudgetStatus for the period, or None if no limit is configured."""
         field = "daily_limit_usd" if period == "daily" else "monthly_limit_usd"
@@ -310,12 +334,15 @@ class BudgetTracker:
             {field: getattr(self.config, field), "alert_at_percent": self.config.alert_at_percent}
         )
         limit = checked[field]
-        spent = self.total_spent(period)
+        spent, exact = self._spent(period)
         if not math.isfinite(spent):
             raise ValueError("Spend is outside the supported numeric range.")
         remaining = max(0.0, limit - spent)
         pct = spent / limit * 100
-        alert = share_reached(spent, limit, checked["alert_at_percent"])
+        # Decide on the decimal sum: SQLite's float sum of $0.70 + $0.10 is
+        # below $0.80, while the amounts recorded are not.
+        amount = spent if exact is None else exact
+        alert = share_reached(amount, limit, checked["alert_at_percent"])
         return BudgetStatus(
             period=period,
             limit_usd=limit,
