@@ -17,7 +17,11 @@ from typing import Any
 
 import pytest
 
-from tests.proxy.test_local_request_counts import BLOCK_TYPES, block_conversation
+from tests.proxy.test_local_request_counts import (
+    BLOCK_TYPES,
+    block_conversation,
+    search_result_session,
+)
 from tokenpak._cli_core import build_parser
 from tokenpak.proxy.reroute import (
     ERR_REROUTE_RECOMMENDED,
@@ -1183,3 +1187,114 @@ def test_proxy_enforce_decides_each_block_type_as_on_main(
         upstream.server_close()
     assert decisions == expected
     assert len(forwarded) == list(expected.values()).count(200)
+
+
+def _search_results_near_threshold(source: bool = True) -> dict[str, Any]:
+    """12,019 history tokens at chars/4; the text alone is 8,119."""
+    return search_result_session(
+        "https://example.org/ledger/2026-11/invoice/reconciliation/accounts/item-{i:03d}"
+        if source
+        else "",
+        "Invoice reconciliation report for account {i:03d}: payments matched to the November ledger"
+        if source
+        else "",
+    )
+
+
+@pytest.mark.timeout(90)
+def test_proxy_enforce_counts_search_result_source_and_title(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """origin/main paused these search results (14,562 history tokens with the repr
+    framing) and continued them without source and title (10,537). This branch
+    counts the billed source and title, so it decides both as main did.
+    """
+    monkeypatch.setattr("tokenpak.proxy.token_cache.count_tokens", _quarter)
+    cfg = RerouteConfig(mode="enforce", write_handoff_pak=False)
+    near = evaluate_reroute(_search_results_near_threshold(), config=cfg, include_handoff=False)
+    assert (near.history_tokens, near.action) == (12_019, "reroute")
+    bare = evaluate_reroute(
+        _search_results_near_threshold(False), config=cfg, include_handoff=False
+    )
+    assert (bare.history_tokens, bare.action) == (8_119, "continue")
+
+    forwarded: list[str] = []
+
+    class _StubUpstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            forwarded.append(self.path)
+            resp = json.dumps(
+                {
+                    "id": "msg_search",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 100, "output_tokens": 10},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    up_port = _free_port()
+    upstream = HTTPServer(("127.0.0.1", up_port), _StubUpstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    monkeypatch.setattr("tokenpak.proxy.config.MONITOR_DB", str(tmp_path / "monitor.db"))
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_VAULT_INDEX", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+
+    proxy_port = _free_port()
+    server = ProxyServer(host="127.0.0.1", port=proxy_port, intercept_hosts={"127.0.0.1"})
+    server.start(blocking=False)
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", proxy_port), timeout=0.5).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+
+    def send(body: dict[str, Any], session: str) -> tuple[int, Any, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=30)
+        try:
+            conn.request(
+                "POST",
+                f"http://127.0.0.1:{up_port}/v1/messages",
+                body=json.dumps(body).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "x-api-key": "sk-ant-test",
+                    "anthropic-version": "2023-06-01",
+                    "X-TokenPak-Session": session,
+                },
+            )
+            resp = conn.getresponse()
+            return resp.status, resp, resp.read()
+        finally:
+            conn.close()
+
+    try:
+        status, resp, raw = send(_search_results_near_threshold(), "sess-search")
+        assert status == HTTP_REROUTE, raw[:300]
+        assert json.loads(raw)["error"]["type"] == ERR_REROUTE_RECOMMENDED
+        assert resp.getheader("X-TokenPak-Reroute-Cache-State") == "cold"
+        assert forwarded == []
+
+        status, resp, raw = send(_search_results_near_threshold(False), "sess-bare")
+        assert status == 200, raw[:300]
+        assert resp.getheader("X-TokenPak-Reroute") == "continue"
+        assert len(forwarded) == 1
+    finally:
+        server.stop()
+        upstream.shutdown()
+        upstream.server_close()

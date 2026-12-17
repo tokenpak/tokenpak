@@ -398,6 +398,9 @@ def test_cache_markers_are_found_as_on_main_whether_or_not_a_block_has_text(
         ({"cache_control": _MARK}, True),
         ({"name": None, "description": None, "input_schema": None, "cache_control": _MARK}, True),
         ({"type": "function", "function": {"name": "t"}, "cache_control": _MARK}, True),
+        ({"type": "function", "function": "t", "cache_control": _MARK}, True),
+        ({"function": None, "cache_control": _MARK}, True),
+        ({"type": "function", "function": "t"}, False),
         ({"name": "t"}, False),
         ({"name": "t", "cache_control": None}, False),
     ],
@@ -409,16 +412,16 @@ def test_tool_markers_are_found_as_on_main(tool, expected, monkeypatch):
     assert decompose_request_tokens(body)[3] is expected
 
 
-def _main_message_count(body):
+def _main_message_count(body, count=len):
     """origin/main's count of message content in count_request_tokens."""
     total = 0
     for msg in body["messages"]:
         content = msg.get("content", "")
         if isinstance(content, str):
-            total += len(content)
+            total += count(content)
         else:
             for block in content:
-                total += len(str(block.get("text") or block.get("content") or ""))
+                total += count(str(block.get("text") or block.get("content") or ""))
     return total
 
 
@@ -491,7 +494,8 @@ def _executed(kind, result):
 # Each content block type with a large payload, and how this branch's count
 # compares with origin/main's: "same"; "more", where it also reads tool input,
 # thinking or a text document that main left out; or "text", nested text
-# without the JSON framing main counted with it.
+# without the JSON framing main counted with it (a search result also counts
+# its source and title).
 BLOCK_TYPES = {
     "text": ({"type": "text", "text": BIG}, "same"),
     "image": ({"type": "image", "source": {"type": "base64", "data": BIG}}, "same"),
@@ -500,8 +504,8 @@ BLOCK_TYPES = {
     "search result": (
         {
             "type": "search_result",
-            "source": "s",
-            "title": "t",
+            "source": "https://example.org/ledger",
+            "title": "Ledger export",
             "content": [{"type": "text", "text": BIG}],
         },
         "text",
@@ -618,4 +622,149 @@ def test_every_block_type_counts_as_on_main_or_more(name, monkeypatch):
         assert total >= main + len(BIG)
     else:
         # Only the JSON framing of the nested blocks is left out.
-        assert total == main - (len(str(block["content"])) - len(BIG))
+        billed = len(BIG) + len(block.get("source", "")) + len(block.get("title", ""))
+        assert total == main - len(str(block["content"])) + billed
+
+
+def search_result_session(source, title, kind="tool_result"):
+    """100 search results with 324 characters of text each in one tool result."""
+    results = [
+        {
+            "type": "search_result",
+            "source": source.format(i=i),
+            "title": title.format(i=i),
+            "content": [{"type": "text", "text": "The invoice has been paid. " * 12}],
+        }
+        for i in range(100)
+    ]
+    call = {
+        "type": "tool_use",
+        "id": "mcptoolu_1",
+        "name": "ledger_export",
+        "input": {"month": "2026-11"},
+    }
+    return {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "user", "content": "Reconcile the open invoices."},
+            {"role": "assistant", "content": [call]},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": kind,
+                        "tool_use_id": "mcptoolu_1",
+                        "is_error": False,
+                        "content": results,
+                    }
+                ],
+            },
+            {"role": "assistant", "content": [{"type": "text", "text": "The export is loaded."}]},
+            {"role": "user", "content": "List the invoices that still need review."},
+        ],
+    }
+
+
+def _quarter(text):
+    return len(text) // 4
+
+
+def test_nested_search_results_leave_out_only_the_framing_main_counted(monkeypatch):
+    """The Codex re-check case on 56a2f32c, which counted only the result text.
+
+    origin/main counted the Python repr of the result list. This branch counts
+    the text, source and title the provider bills, and the tool input. History
+    tokens at chars/4: origin/main 12,982, this branch 10,519 (56a2f32c 8,119).
+    """
+    body = search_result_session(
+        "https://example.org/ledger/invoice/reconciliation/item-{i}",
+        "Invoice reconciliation report: account {i}",
+    )
+    results = body["messages"][2]["content"][0]["content"]
+    current = body["messages"][-1]["content"]
+    tool_input = len('ledger_export{"month":"2026-11"}')
+    # The repr with every billed string emptied: keys, quotes, braces and commas.
+    empty = {"source": "", "title": "", "content": [{"type": "text", "text": ""}]}
+    framing = len(str([{**result, **empty} for result in results]))
+    billed = sum(len(r["source"]) + len(r["title"]) + len(r["content"][0]["text"]) for r in results)
+    assert len(str(results)) == framing + billed
+
+    monkeypatch.setattr(token_cache, "count_tokens", len)
+    main = _main_message_count(body) - len(current)
+    history = decompose_request_tokens(body)[1]
+    assert history == main - framing + tool_input
+    assert (main, history, framing) == (51_929, 42_261, 9_700)
+    assert forecast.count_request_tokens(body) == history + len(current)
+
+    monkeypatch.setattr(token_cache, "count_tokens", _quarter)
+    main = _main_message_count(body, _quarter) - _quarter(current)
+    assert (main, decompose_request_tokens(body)[1]) == (12_982, 10_519)
+
+
+def _search_result_places(result):
+    in_user = [result]
+    tool_result = [{"type": "tool_result", "tool_use_id": "t", "content": [result]}]
+    mcp_result = [{"type": "mcp_tool_result", "tool_use_id": "m", "content": [result]}]
+    return {
+        "user content": [in_user, "ok"],
+        "tool result": [tool_result, "ok"],
+        "mcp tool result": ["q", mcp_result],
+        "tool result list": [[{**tool_result[0], "content": [[result]]}], "ok"],
+    }
+
+
+@pytest.mark.parametrize(
+    "place", ["user content", "tool result", "mcp tool result", "tool result list"]
+)
+def test_search_results_count_source_and_title_wherever_they_sit(place, monkeypatch):
+    monkeypatch.setattr(token_cache, "count_tokens", len)
+    source, title = "https://example.org/ledger/a", "Ledger export A"
+    result = {
+        "type": "search_result",
+        "source": source,
+        "title": title,
+        "content": [{"type": "text", "text": "paid"}],
+        "citations": {"enabled": True},
+    }
+
+    def body(block):
+        first, second = _search_result_places(block)[place]
+        return {
+            "messages": [
+                {"role": "user", "content": first},
+                {"role": "assistant", "content": second},
+                {"role": "user", "content": "next"},
+            ]
+        }
+
+    full = body(result)
+    blank = body({**result, "source": "", "title": ""})
+    added = len(source) + len(title)
+    assert decompose_request_tokens(full)[1] == decompose_request_tokens(blank)[1] + added
+    assert forecast.count_request_tokens(full) == forecast.count_request_tokens(blank) + added
+
+
+def test_cited_text_is_not_counted_as_on_main(monkeypatch):
+    """The provider does not bill cited_text that is passed back in later turns."""
+    monkeypatch.setattr(token_cache, "count_tokens", len)
+    citation = {
+        "type": "search_result_location",
+        "source": "https://example.org/ledger/a",
+        "title": "Ledger export A",
+        "cited_text": "The invoice has been paid.",
+        "search_result_index": 0,
+        "start_block_index": 0,
+        "end_block_index": 1,
+    }
+    body = {
+        "messages": [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Paid.", "citations": [citation]}],
+            },
+            {"role": "user", "content": "next"},
+        ]
+    }
+    assert decompose_request_tokens(body)[1] == len("qPaid.") == _main_message_count(body) - 4
