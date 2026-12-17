@@ -370,7 +370,7 @@ def _build_forward_headers(request: Request, target_url: str) -> dict[str, str]:
     """Build headers to forward to the upstream provider."""
     from urllib.parse import urlparse
 
-    from tokenpak.proxy.spend_guard.classifier import is_internal_header
+    from tokenpak.proxy.tokenpak_guard.classifier import is_internal_header
 
     parsed = urlparse(target_url)
     skip = {
