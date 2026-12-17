@@ -19,7 +19,7 @@ from tokenpak.proxy._monitor_usage import count, measurement, recorded_usage
 from tokenpak.proxy.cache_audit import run_cache_audit
 
 
-def _cli(home: Path, *args: str, encoding="utf-8", stdin=b""):
+def _cli(home: Path, *args: str, encoding="utf-8", stdin=b"", env_changes=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}
     env.update(
         HOME=str(home),
@@ -30,6 +30,11 @@ def _cli(home: Path, *args: str, encoding="utf-8", stdin=b""):
         NO_COLOR="1",
         PYTHONIOENCODING=encoding + ":strict",
     )
+    for name, value in (env_changes or {}).items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
     result = subprocess.run(
         [sys.executable, "-m", "tokenpak", *args],
         env=env,
@@ -144,7 +149,24 @@ def test_stats_cannot_open_selected_database(tmp_path):
         assert path.exists() is exists
 
 
-def test_stats_keeps_live_and_historical_sources_separate(monkeypatch, tmp_path, capsys):
+@pytest.fixture
+def isolated_collector(monkeypatch, tmp_path):
+    """A fresh in-process collector and home, never the process-wide ones."""
+    from tokenpak.proxy import stats as proxy_stats
+
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / ".tpk"))
+    for name in ("TOKENPAK_DB", "TOKENPAK_MONITOR_DB", "TOKENPAK_PROXY_URL"):
+        monkeypatch.delenv(name, raising=False)
+    collector = proxy_stats.CompressionStats(tmp_path / "events.jsonl")
+    monkeypatch.setattr(proxy_stats, "get_compression_stats", lambda: collector)
+    return collector
+
+
+def test_stats_keeps_live_and_historical_sources_separate(
+    monkeypatch, tmp_path, capsys, isolated_collector
+):
     import argparse
     import io
 
@@ -177,6 +199,67 @@ def test_stats_keeps_live_and_historical_sources_separate(monkeypatch, tmp_path,
         local = json.loads(capsys.readouterr().out)
         assert local["source"] == "monitor" and local["requests_total"] == 1
         assert local["avg_latency_ms"]["value"] == 20
+
+
+def test_live_stats_do_not_turn_a_missing_counter_into_zero(
+    monkeypatch, capsys, isolated_collector
+):
+    import argparse
+    import io
+
+    def health(payload):
+        monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: io.BytesIO(payload))
+
+    monkeypatch.setattr(_cli_core, "_get_monitor_db_path", lambda: None)
+    health(b'{"requests_total": 4, "uptime_seconds": 61}')
+    _cli_core.cmd_stats(argparse.Namespace(raw=True))
+    live = json.loads(capsys.readouterr().out)
+    assert live["source"] == "proxy" and live["requests_total"] == 4
+    assert live["requests_errors"] is None
+    assert _cli_core.cmd_stats(argparse.Namespace(raw=False)) == 0
+    assert "4 total, errors not reported" in capsys.readouterr().out
+    for errors in ("0", "2", "1.5"):
+        health(b'{"requests_total": 4, "requests_errors": %s}' % errors.encode())
+        _cli_core.cmd_stats(argparse.Namespace(raw=True))
+        assert json.loads(capsys.readouterr().out)["requests_errors"] == json.loads(errors)
+    for errors in ("null", "true", '"2"', "-1e999", "[]"):
+        health(b'{"requests_total": 4, "requests_errors": %s}' % errors.encode())
+        _cli_core.cmd_stats(argparse.Namespace(raw=True))
+        assert json.loads(capsys.readouterr().out)["requests_errors"] is None
+
+
+def test_live_stats_label_counters_by_their_source(monkeypatch, capsys, isolated_collector):
+    import argparse
+    import io
+
+    isolated_collector.record_compression("m", 100, 10, 0.25, 40, status="error")
+    monkeypatch.setattr(_cli_core, "_get_monitor_db_path", lambda: None)
+    for payload in (
+        b'{"error": "offline"}',
+        b'{"status": "ok", "compression_ratio_avg": 0.9, "requests_errors": 7}',
+        b'{"requests_total": null, "requests_errors": 7}',
+        b"[]",
+    ):
+        monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: io.BytesIO(payload))
+        _cli_core.cmd_stats(argparse.Namespace(raw=True))
+        data = json.loads(capsys.readouterr().out)
+        assert data["source"] == "process"
+        assert data["requests_total"] == data["requests_errors"] == 1
+        assert data["avg_ratio"]["value"] == 0.25 and data["avg_latency_ms"]["value"] == 40
+
+
+def test_offline_stats_never_read_the_saved_compression_log(tmp_path):
+    """The in-process collector is memory only. Saved events are not live counters."""
+    events = tmp_path / ".tpk" / "compression_events.jsonl"
+    events.parent.mkdir()
+    record = {"model": "m", "tokens_in": 100, "tokens_out": 10, "ratio": 0.9, "latency_ms": 5}
+    events.write_text("\n".join(json.dumps(record) for _ in range(50)) + "\n", encoding="utf-8")
+    with closing(sqlite3.connect(tmp_path / ".tpk" / "monitor.db")) as conn, conn:
+        conn.execute("CREATE TABLE requests (model TEXT, status_code INT, latency_ms INT)")
+        conn.execute("INSERT INTO requests VALUES ('m', 200, 20)")
+    data = json.loads(_cli(tmp_path, "stats", "--json").stdout)
+    assert data["source"] == "monitor" and data["requests_total"] == 1
+    assert data["avg_latency_ms"]["value"] == 20 and data["avg_ratio"]["value"] is None
 
 
 def test_session_analyzer_opens_the_selected_monitor_read_only(tmp_path, monkeypatch):
@@ -431,6 +514,135 @@ def test_invalid_database_is_a_json_error(tmp_path, command):
     assert result.returncode == EXIT_FAILURE
     assert json.loads(result.stdout)["state"] == "error"
     assert path.read_bytes() == b"not a ledger"
+
+
+_HISTORY_READERS = [
+    ("last", "--json"),
+    ("stats", "--local", "--json"),
+    ("stats", "--json"),  # nothing listens on the selected port, so saved history is read
+    ("cache-audit", "--json"),
+    ("models", "--raw"),
+]
+
+
+def _damage(path: Path, kind: str) -> object:
+    """Leave a database file that exists but cannot serve as request history."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "directory":
+        path.mkdir()
+        return "directory"
+    if kind == "other_schema":
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("CREATE TABLE notes (body TEXT)")
+            conn.execute("INSERT INTO notes VALUES ('private')")
+    else:
+        path.write_bytes({"corrupt": b"not a ledger, " * 16, "empty": b""}[kind])
+    return path.read_bytes()
+
+
+def _unchanged(path: Path, before: object) -> bool:
+    return path.is_dir() if before == "directory" else path.read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["corrupt", "empty", "other_schema", "directory"])
+@pytest.mark.parametrize("command", _HISTORY_READERS, ids=" ".join)
+def test_unusable_default_database_is_a_read_error(tmp_path, command, kind):
+    """A damaged ledger is not an empty one. Only an absent ledger is no data."""
+    path = tmp_path / ".tpk" / "monitor.db"
+    before = _damage(path, kind)
+    result = _cli(tmp_path, *command)
+    assert result.returncode == EXIT_FAILURE, result.stdout
+    assert json.loads(result.stdout)["state"] == "error"
+    assert b"private" not in result.stdout
+    assert _unchanged(path, before)
+
+
+@pytest.mark.parametrize(
+    "command", [("last",), ("stats", "--local"), ("cache-audit",), ("models",)]
+)
+def test_unusable_default_database_text_output(tmp_path, command):
+    _damage(tmp_path / ".tpk" / "monitor.db", "corrupt")
+    result = _cli(tmp_path, *command)
+    assert result.returncode == EXIT_FAILURE
+    assert b"Cannot" in result.stderr and b"No " not in result.stdout
+
+
+@pytest.mark.parametrize("location", ["TOKENPAK_DB", ".tpk", ".tokenpak", "tokenpak"])
+def test_each_default_location_tells_absent_from_damaged(tmp_path, location):
+    env = {"TOKENPAK_HOME": None}
+    if location == "TOKENPAK_DB":
+        path = tmp_path / "selected" / "monitor.db"
+        env["TOKENPAK_DB"] = str(path)
+    else:
+        path = tmp_path / location / "monitor.db"
+    absent = _cli(tmp_path, "last", "--json", env_changes=env)
+    assert absent.returncode == EXIT_NO_DATA
+    assert json.loads(absent.stdout)["state"] == "no_data"
+    before = _damage(path, "corrupt")
+    damaged = _cli(tmp_path, "last", "--json", env_changes=env)
+    assert damaged.returncode == EXIT_FAILURE
+    assert json.loads(damaged.stdout)["state"] == "error"
+    assert _unchanged(path, before)
+
+
+def test_a_usable_database_still_wins_over_a_damaged_one(tmp_path):
+    _damage(tmp_path / ".tpk" / "monitor.db", "corrupt")
+    legacy = tmp_path / ".tokenpak" / "monitor.db"
+    legacy.parent.mkdir()
+    with closing(sqlite3.connect(legacy)) as conn, conn:
+        conn.execute("CREATE TABLE requests (id INTEGER PRIMARY KEY, model TEXT, status_code INT)")
+        conn.execute("INSERT INTO requests VALUES (NULL, 'legacy-model', 200)")
+    env = {"TOKENPAK_HOME": None}
+    result = _cli(tmp_path, "last", "--json", env_changes=env)
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["requests"][0]["model"] == "legacy-model"
+    stats = json.loads(_cli(tmp_path, "stats", "--local", "--json", env_changes=env).stdout)
+    assert stats["source"] == "monitor" and stats["requests_total"] == 1
+
+
+@pytest.mark.parametrize("command", [("last",), ("stats",), ("cache-audit",)])
+@pytest.mark.parametrize("target", ["missing.db", "folder", ""])
+def test_a_selected_database_that_does_not_exist_is_an_error(tmp_path, command, target):
+    path = tmp_path / target if target else Path(target)
+    if target == "folder":
+        path.mkdir()
+    selected = str(path) if target else ""
+    result = _cli(tmp_path, *command, "--db", selected, "--json")
+    assert result.returncode == EXIT_FAILURE, result.stdout
+    assert json.loads(result.stdout)["state"] == "error"
+    text = _cli(tmp_path, *command, "--db", selected)
+    assert text.returncode == EXIT_FAILURE
+    assert b"Cannot" in text.stderr
+    assert not (tmp_path / "missing.db").exists()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["last", "--session", "\ud800"],
+        ["last", "--model", "a\udcffb"],
+        ["cache-audit", "--session", "\udcff"],
+        ["cache-audit", "--model", "\ud800"],
+    ],
+)
+def test_filters_reject_text_utf8_cannot_encode(argv, capsys):
+    with pytest.raises(SystemExit) as exc:
+        _cli_core.build_parser().parse_args(argv)
+    assert exc.value.code == 2
+    assert f"argument {argv[1]}: expected UTF-8 text" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["last", "cache-audit"])
+def test_unencodable_filter_is_named_by_the_command(tmp_path, command):
+    path = tmp_path / "monitor.db"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE requests (id INTEGER PRIMARY KEY, model TEXT, session_id TEXT)")
+        conn.execute("INSERT INTO requests VALUES (NULL, 'm', 's')")
+    # Both platforms pass this lone surrogate to the child's argv unchanged.
+    result = _cli(tmp_path, command, "--db", str(path), "--session", "\udcff", "--json")
+    assert result.returncode == 2
+    assert b"argument --session: expected UTF-8 text" in result.stderr
+    assert _cli(tmp_path, command, "--db", str(path), "--session", "s", "--json").returncode == 0
 
 
 @pytest.mark.parametrize("limit", ["0", "-1", "1.5", "101", "abc", str(10**400)])

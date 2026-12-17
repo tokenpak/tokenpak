@@ -18,6 +18,7 @@ from tokenpak.proxy._monitor_usage import (
     USAGE_COLUMNS,
     count,
     estimated_cost,
+    history_db,
     measurement,
     metadata_rows,
     recorded_usage,
@@ -125,7 +126,13 @@ def run_last(args: argparse.Namespace) -> int:
     """Read the local monitor without starting the proxy or contacting a provider."""
     receipts: list[dict[str, Any]] = []
     try:
-        path = Path(args.monitor_db).expanduser() if args.monitor_db else _paths.monitor_db()
+        # A path the user selected must exist. A default ledger that exists
+        # but cannot be read is an error too. Only an absent one is no data.
+        path = (
+            Path(args.monitor_db).expanduser()
+            if args.monitor_db is not None
+            else history_db(_paths.monitor_db())
+        )
         if path is not None:
             receipts = _recent(path, args)
     except (OSError, RuntimeError, sqlite3.Error, ValueError):

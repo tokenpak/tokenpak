@@ -185,9 +185,17 @@ def estimate_cache_hit_likelihood(
     then falls back to model-scoped history over the past ``window_hours``
     (and recent 200 model requests if ISO-8601 timestamp formatting misses
     SQLite's space-delimited datetime filter).
-    Returns 0.0 if there is no history or the DB is unavailable.
+    Returns 0.0 if there is no history or the DB is unavailable. Raises
+    ValueError for a model or session ID that UTF-8 cannot encode.
     """
     from tokenpak.proxy._monitor_usage import recorded_usage
+
+    for name, value in (("model", model), ("session_id", session_id)):
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError(f"{name} must be text that UTF-8 can encode") from None
 
     def observations(rows: list[sqlite3.Row], minimum: int = 1) -> float | None:
         reads = [recorded_usage(dict(row)).cache_read_tokens for row in rows]

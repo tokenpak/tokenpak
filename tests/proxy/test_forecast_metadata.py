@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 
@@ -121,6 +122,56 @@ def test_missing_bad_and_failed_samples_do_not_erase_other_history(tmp_path, mon
     assert forecast.estimate_cache_read_share(MODEL, path) == 0.8
     assert forecast.estimate_output_tokens(MODEL, None, path)[:3] == (320, 320, 2)
     assert forecast.estimate_request_timing(MODEL, 3000, 320, 320, path)["ttfb_p50_ms"] == 330
+
+
+@pytest.mark.parametrize(
+    ("model", "session", "field"),
+    [("\ud800", "", "model"), (MODEL, "\udcff", "session_id"), ("a\ud800", "\ud800", "model")],
+)
+def test_text_utf8_cannot_encode_is_a_named_validation_error(tmp_path, model, session, field):
+    path = tmp_path / "usage.db"
+    _monitor(path)
+    body = {"model": model, "messages": [{"role": "user", "content": "hello"}]}
+    message = f"{field} must be text that UTF-8 can encode"
+    for db in (path, tmp_path / "absent.db"):
+        with pytest.raises(ValueError, match=message):
+            forecast.estimate_cache_hit_likelihood(model, db, session_id=session)
+        with pytest.raises(ValueError, match=message):
+            forecast.build_forecast_response(body, db, session_id=session)
+        with pytest.raises(ValueError, match=message):
+            forecast.build_calibrated_request_forecast(body, db, session_id=session)
+
+
+def _post_forecast(monkeypatch, db, body: bytes, session: str = ""):
+    import io
+    from types import SimpleNamespace
+
+    from tokenpak.proxy import config
+    from tokenpak.proxy import server as proxy_server
+
+    monkeypatch.setattr(config, "MONITOR_DB", str(db))
+    handler = object.__new__(proxy_server._ProxyHandler)
+    handler.headers = {"Content-Length": str(len(body)), "x-claude-code-session-id": session}
+    handler.rfile = io.BytesIO(body)
+    handler.wfile = io.BytesIO()
+    handler.send_response = lambda code, *a, **k: setattr(handler, "status", code)
+    handler.send_header = lambda *a, **k: None
+    handler.end_headers = lambda: None
+    handler.server = SimpleNamespace()
+    proxy_server._ProxyHandler._handle_cost_forecast(handler)
+    return handler.status, json.loads(handler.wfile.getvalue())
+
+
+def test_forecast_endpoint_rejects_a_model_utf8_cannot_encode(tmp_path, monkeypatch):
+    path = tmp_path / "usage.db"
+    _monitor(path)
+    template = '{"model": "%s", "messages": [{"role": "user", "content": "hello"}]}'
+    status, data = _post_forecast(monkeypatch, path, (template % "\\ud800").encode())
+    assert status == 400
+    assert data["error"]["message"] == "forecast error: model must be text that UTF-8 can encode"
+    status, data = _post_forecast(monkeypatch, path, (template % MODEL).encode(), session="s")
+    assert status == 200 and data["model"] == MODEL
+    assert data["cache_hit_likelihood"] == 1.0
 
 
 @pytest.mark.parametrize(

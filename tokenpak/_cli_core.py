@@ -10827,6 +10827,7 @@ def _build_optimize_parser(sub: Subparsers) -> argparse.ArgumentParser:
 
 def _build_last_parser(sub: Subparsers) -> argparse.ArgumentParser:
     """Build the last command parser."""
+    from tokenpak.cli._ui import utf8_argument
 
     def limit(value: str) -> int:
         n = int(value)
@@ -10851,8 +10852,8 @@ def _build_last_parser(sub: Subparsers) -> argparse.ArgumentParser:
         "--limit", type=limit, default=1, help="Show 1 to 100 requests (default: 1)"
     )
     p_last.add_argument("--db", dest="monitor_db", help="Read a specific monitor.db file")
-    p_last.add_argument("--session", help="Filter by exact session ID")
-    p_last.add_argument("--model", help="Filter by exact model ID")
+    p_last.add_argument("--session", type=utf8_argument, help="Filter by exact session ID")
+    p_last.add_argument("--model", type=utf8_argument, help="Filter by exact model ID")
     output = p_last.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="Output as JSON")
     output.add_argument(
