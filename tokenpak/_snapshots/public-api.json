@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-17T22:23:01Z",
+  "generated_at": "2026-12-17T22:34:34Z",
   "package_version": "1.36.0",
   "symbols": [
     {
@@ -1281,7 +1281,15 @@
     },
     {
       "module": "tokenpak.cli.commands.last",
+      "name": "last_cmd"
+    },
+    {
+      "module": "tokenpak.cli.commands.last",
       "name": "run"
+    },
+    {
+      "module": "tokenpak.cli.commands.last",
+      "name": "run_last"
     },
     {
       "module": "tokenpak.cli.commands.license_cmd",
@@ -1440,6 +1448,10 @@
       "name": "cmd_sync"
     },
     {
+      "module": "tokenpak.cli.commands.models",
+      "name": "run_models"
+    },
+    {
       "module": "tokenpak.cli.commands.optimize",
       "name": "COMPRESSION_MODES"
     },
@@ -1450,6 +1462,10 @@
     {
       "module": "tokenpak.cli.commands.optimize",
       "name": "SEP"
+    },
+    {
+      "module": "tokenpak.cli.commands.optimize",
+      "name": "readonly_uri"
     },
     {
       "module": "tokenpak.cli.commands.optimize",
@@ -1754,6 +1770,10 @@
     {
       "module": "tokenpak.cli.commands.setup",
       "name": "run_setup_cmd"
+    },
+    {
+      "module": "tokenpak.cli.commands.stats",
+      "name": "run_stats"
     },
     {
       "module": "tokenpak.cli.commands.status",
