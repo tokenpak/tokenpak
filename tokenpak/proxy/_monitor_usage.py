@@ -76,6 +76,7 @@ def metadata_rows(
     model: str | None = None,
     session_id: str | None = None,
     cutoff: str | None = None,
+    before: str | None = None,
     latest: int | None = None,
 ) -> sqlite3.Cursor | tuple[()]:
     """Project fixed metadata columns, never request content, even on old schemas."""
@@ -116,11 +117,12 @@ def metadata_rows(
                 return ()  # a filter must never silently widen to all sessions/models
             filters.append(key + " = ?")
             params.append(value)
-    if cutoff is not None:
-        if "timestamp" not in available:
-            return ()
-        filters.append("timestamp >= ?")
-        params.append(cutoff)
+    for bound, operator in ((cutoff, ">="), (before, "<")):
+        if bound is not None:
+            if "timestamp" not in available:
+                return ()
+            filters.append("timestamp " + operator + " ?")
+            params.append(bound)
     where = " WHERE " + " AND ".join(filters) if filters else ""
     sql = " ".join(("SELECT", selected, source)) + where
     if latest is not None:

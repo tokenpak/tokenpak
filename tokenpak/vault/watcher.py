@@ -283,7 +283,6 @@ class VaultWatcher:
             from tokenpak.vault.walker import FILE_TYPES
 
             db = self.config.db_path
-            registry = BlockRegistry(db) if db else BlockRegistry()
 
             for path in changed_paths:
                 p = Path(path)
@@ -298,6 +297,11 @@ class VaultWatcher:
                 except OSError:
                     continue
 
+                # Open the index only for a file it tracks. Opening it changes the
+                # index's own -wal and -shm files, which may sit inside a watched
+                # directory; those events alone must not reopen it.
+                if registry is None:
+                    registry = BlockRegistry(db) if db else BlockRegistry()
                 if not registry.has_changed(str(p), content):
                     continue
 

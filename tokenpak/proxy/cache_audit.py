@@ -26,6 +26,7 @@ from tokenpak.proxy._monitor_usage import (
     metadata_rows,
     recorded_usage,
 )
+from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 
 def _quantile(sorted_vals: list[float], q: float) -> float:
@@ -146,7 +147,7 @@ def run_cache_audit(
         cutoff_utc = since.replace(tzinfo=None, microsecond=0)
         cutoff_sql = (since - timedelta(days=1)).date().isoformat()
 
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+    conn = sqlite3.connect(readonly_uri(path), uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA query_only = ON")

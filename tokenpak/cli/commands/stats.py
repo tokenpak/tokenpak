@@ -20,6 +20,7 @@ from tokenpak.cli._ui import console_text
 from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_OK
 from tokenpak.core.contracts import measured, no_data
 from tokenpak.proxy._monitor_usage import count, history_db, measurement, metadata_rows
+from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 __all__ = ["run_stats"]
 
@@ -54,7 +55,7 @@ def _local(path: Path | None) -> _Stats:
     if path is None:
         return stats
 
-    uri = path.resolve().as_uri() + "?mode=ro"
+    uri = readonly_uri(path)
     errors = 0
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
         conn.row_factory = sqlite3.Row

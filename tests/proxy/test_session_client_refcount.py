@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import time
 from typing import Iterator
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -90,6 +91,33 @@ def test_leased_client_survives_idle_reap_pass():
     pool._release_session_client(NETLOC, "sess-live", held)
     pool._release_session_client(NETLOC, "sess-other", other)
     pool.close()
+
+
+@pytest.mark.parametrize(
+    ("limit", "elapsed", "expired"),
+    [(0.0, 0.0, True), (5.0, 4.75, False), (5.0, 5.0, True), (5.0, 5.25, True)],
+)
+def test_idle_deadline_does_not_depend_on_clock_resolution(limit, elapsed, expired):
+    pool = _pool(_ok_transport(), session_client_idle_seconds=limit)
+    try:
+        # Mock only the pool module's clock. Test timeouts use real time.
+        with patch("tokenpak.proxy.connection_pool.time", wraps=time) as clock:
+            clock.monotonic.return_value = 100.0
+            held = pool._get_session_client(NETLOC, "live", checkout=True)
+            client = pool._get_session_client(NETLOC, "idle", checkout=True)
+            pool._release_session_client(NETLOC, "idle", client)
+            clock.monotonic.return_value += elapsed
+            replacement = pool._get_session_client(NETLOC, "idle")
+            assert (replacement is not client) is expired
+            assert pool._session_clients[(NETLOC, "live")][0] is held
+            assert not held.is_closed
+            pool._release_session_client(NETLOC, "live", held)
+        if expired:
+            _wait_closed(pool, client)
+        else:
+            assert not client.is_closed
+    finally:
+        pool.close()
 
 
 def test_idle_unleased_client_is_closed_promptly():

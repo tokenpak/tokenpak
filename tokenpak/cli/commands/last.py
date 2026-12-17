@@ -23,6 +23,7 @@ from tokenpak.proxy._monitor_usage import (
     metadata_rows,
     recorded_usage,
 )
+from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 __all__ = ["HAS_CLICK", "run", "run_last"]
 
@@ -75,7 +76,7 @@ def _receipt(row: dict[str, Any], verbose: bool) -> dict[str, Any]:
 
 def _recent(path: Path, args: argparse.Namespace) -> list[dict[str, Any]]:
     # Select metadata only, even on installations with request-body logging.
-    uri = path.resolve().as_uri() + "?mode=ro"
+    uri = readonly_uri(path)
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
         conn.row_factory = sqlite3.Row
         allowed = _RECEIPT_COLUMNS + (("session_id",) if args.verbose else ())

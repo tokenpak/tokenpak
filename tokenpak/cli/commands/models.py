@@ -10,7 +10,6 @@ import sqlite3
 import sys
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +25,8 @@ from tokenpak.proxy._monitor_usage import (
     metadata_rows,
     recorded_usage,
 )
+from tokenpak.telemetry._sqlite_uri import readonly_uri
+from tokenpak.telemetry.query_dsl import _date_window
 
 __all__ = ["run_models"]
 
@@ -97,13 +98,12 @@ def _aggregate(path: Path | None, target: str) -> tuple[list[_Totals], _Totals]:
     if not path.is_file():
         raise FileNotFoundError("request history not found")
     by_model: dict[str, _Totals] = {}
-    # The monitor writes local timestamps. Include today and 29 prior dates.
-    cutoff = (date.today() - timedelta(days=29)).isoformat()
-    with closing(
-        sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
-    ) as conn:
+    # The monitor writes local timestamps. Count the same local dates as the
+    # other reports: today and the 29 dates before it, and no later dates.
+    start, stop = _date_window(30)
+    with closing(sqlite3.connect(readonly_uri(path), uri=True, timeout=2)) as conn:
         conn.row_factory = sqlite3.Row
-        for record in metadata_rows(conn, "requests", _COLUMNS, cutoff=cutoff):
+        for record in metadata_rows(conn, "requests", _COLUMNS, cutoff=start, before=stop):
             row = dict(record)
             status = count(row.get("status_code"))
             if "status_code" in row and (status is None or not 200 <= status < 300):

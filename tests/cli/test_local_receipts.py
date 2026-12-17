@@ -435,7 +435,12 @@ def test_models_include_exactly_thirty_local_dates(tmp_path):
         conn.execute("CREATE TABLE requests (model TEXT, timestamp TEXT, status_code INT)")
         conn.executemany(
             "INSERT INTO requests VALUES (?, datetime('now', 'localtime', ?), 200)",
-            [("old", "-30 days"), ("first", "-29 days"), ("today", "+0 days")],
+            [
+                ("old", "-30 days"),
+                ("first", "-29 days"),
+                ("today", "+0 days"),
+                ("later", "+1 days"),
+            ],
         )
         conn.commit()
     result = _cli(tmp_path, "models", "--raw")

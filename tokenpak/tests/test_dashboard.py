@@ -25,11 +25,11 @@ from unittest.mock import patch
 
 
 def test_dashboard_package_importable():
-    import dashboard  # noqa: F401
+    import tokenpak.dashboard  # noqa: F401
 
 
 def test_get_dashboard_files_returns_dict():
-    from dashboard import get_dashboard_files
+    from tokenpak.dashboard import get_dashboard_files
 
     files = get_dashboard_files()
     assert isinstance(files, dict)
@@ -37,7 +37,7 @@ def test_get_dashboard_files_returns_dict():
 
 
 def test_get_dashboard_files_contains_expected_keys():
-    from dashboard import get_dashboard_files
+    from tokenpak.dashboard import get_dashboard_files
 
     files = get_dashboard_files()
     assert "index.html" in files
@@ -47,21 +47,21 @@ def test_get_dashboard_files_contains_expected_keys():
 
 
 def test_get_dashboard_files_values_are_path_objects():
-    from dashboard import get_dashboard_files
+    from tokenpak.dashboard import get_dashboard_files
 
     for val in get_dashboard_files().values():
         assert isinstance(val, Path)
 
 
 def test_serve_dashboard_file_unknown_path_returns_none():
-    from dashboard import serve_dashboard_file
+    from tokenpak.dashboard import serve_dashboard_file
 
     result = asyncio.run(serve_dashboard_file("nonexistent.txt"))
     assert result is None
 
 
 def test_serve_dashboard_file_root_defaults_to_index():
-    from dashboard import serve_dashboard_file
+    from tokenpak.dashboard import serve_dashboard_file
 
     result = asyncio.run(serve_dashboard_file(""))
     # index.html should exist in the dashboard dir
@@ -71,7 +71,7 @@ def test_serve_dashboard_file_root_defaults_to_index():
 
 
 def test_serve_dashboard_file_slash_defaults_to_index():
-    from dashboard import serve_dashboard_file
+    from tokenpak.dashboard import serve_dashboard_file
 
     result = asyncio.run(serve_dashboard_file("/"))
     if result is not None:
@@ -80,7 +80,7 @@ def test_serve_dashboard_file_slash_defaults_to_index():
 
 
 def test_serve_dashboard_file_strips_leading_slash():
-    from dashboard import serve_dashboard_file
+    from tokenpak.dashboard import serve_dashboard_file
 
     with_slash = asyncio.run(serve_dashboard_file("/metrics.js"))
     without_slash = asyncio.run(serve_dashboard_file("metrics.js"))
@@ -91,7 +91,7 @@ def test_serve_dashboard_file_strips_leading_slash():
 
 
 def test_serve_dashboard_file_js_mime_type():
-    from dashboard import serve_dashboard_file
+    from tokenpak.dashboard import serve_dashboard_file
 
     result = asyncio.run(serve_dashboard_file("metrics.js"))
     if result is not None:
@@ -105,7 +105,7 @@ def test_serve_dashboard_file_js_mime_type():
 
 
 def test_filter_params_defaults():
-    from dashboard.session_filter import FilterParams
+    from tokenpak.dashboard.session_filter import FilterParams
 
     fp = FilterParams()
     assert fp.model is None
@@ -117,7 +117,7 @@ def test_filter_params_defaults():
 
 
 def test_filter_params_custom_values():
-    from dashboard.session_filter import FilterParams
+    from tokenpak.dashboard.session_filter import FilterParams
 
     fp = FilterParams(
         model="gpt-4o",
@@ -136,21 +136,21 @@ def test_filter_params_custom_values():
 
 
 def test_filter_params_limit_capped_at_500():
-    from dashboard.session_filter import FilterParams
+    from tokenpak.dashboard.session_filter import FilterParams
 
     fp = FilterParams(limit=9999)
     assert fp.limit == 500
 
 
 def test_filter_params_offset_clamped_to_zero():
-    from dashboard.session_filter import FilterParams
+    from tokenpak.dashboard.session_filter import FilterParams
 
     fp = FilterParams(offset=-10)
     assert fp.offset == 0
 
 
 def test_filter_params_invalid_status_raises():
-    from dashboard.session_filter import FilterParams
+    from tokenpak.dashboard.session_filter import FilterParams
 
     try:
         FilterParams(status="invalid_status")
@@ -160,7 +160,7 @@ def test_filter_params_invalid_status_raises():
 
 
 def test_filter_params_all_valid_statuses():
-    from dashboard.session_filter import VALID_STATUSES, FilterParams
+    from tokenpak.dashboard.session_filter import VALID_STATUSES, FilterParams
 
     for s in VALID_STATUSES:
         fp = FilterParams(status=s)
@@ -168,7 +168,7 @@ def test_filter_params_all_valid_statuses():
 
 
 def test_filter_params_from_query_string_model_and_status():
-    from dashboard.session_filter import FilterParams
+    from tokenpak.dashboard.session_filter import FilterParams
 
     fp = FilterParams.from_query_string("model=claude-sonnet-4-6&status=success&limit=25")
     assert fp.model == "claude-sonnet-4-6"
@@ -177,7 +177,7 @@ def test_filter_params_from_query_string_model_and_status():
 
 
 def test_filter_params_from_query_string_empty():
-    from dashboard.session_filter import FilterParams
+    from tokenpak.dashboard.session_filter import FilterParams
 
     fp = FilterParams.from_query_string("")
     assert fp.model is None
@@ -191,7 +191,7 @@ def test_filter_params_from_query_string_empty():
 
 
 def test_db_path_default():
-    from dashboard.session_filter import _db_path
+    from tokenpak.dashboard.session_filter import _db_path
 
     p = _db_path()
     assert isinstance(p, Path)
@@ -199,7 +199,7 @@ def test_db_path_default():
 
 
 def test_db_path_env_override(tmp_path):
-    from dashboard.session_filter import _db_path
+    from tokenpak.dashboard.session_filter import _db_path
 
     custom = str(tmp_path / "custom.db")
     with patch.dict(os.environ, {"TOKENPAK_DB": custom}):
@@ -213,7 +213,7 @@ def test_db_path_env_override(tmp_path):
 
 
 def test_session_filter_no_db_returns_empty_sessions(tmp_path):
-    from dashboard.session_filter import FilterParams, SessionFilter
+    from tokenpak.dashboard.session_filter import FilterParams, SessionFilter
 
     sf = SessionFilter(db_path=tmp_path / "nonexistent.db")
     result = sf.query(FilterParams())
@@ -222,7 +222,7 @@ def test_session_filter_no_db_returns_empty_sessions(tmp_path):
 
 
 def test_session_filter_no_db_returns_correct_limit_offset(tmp_path):
-    from dashboard.session_filter import FilterParams, SessionFilter
+    from tokenpak.dashboard.session_filter import FilterParams, SessionFilter
 
     sf = SessionFilter(db_path=tmp_path / "nonexistent.db")
     result = sf.query(FilterParams(limit=20, offset=5))
@@ -231,7 +231,7 @@ def test_session_filter_no_db_returns_correct_limit_offset(tmp_path):
 
 
 def test_session_filter_distinct_models_no_db(tmp_path):
-    from dashboard.session_filter import SessionFilter
+    from tokenpak.dashboard.session_filter import SessionFilter
 
     sf = SessionFilter(db_path=tmp_path / "nonexistent.db")
     assert sf.distinct_models() == []
@@ -325,7 +325,7 @@ def _make_temp_db(path: Path) -> None:
 
 
 def test_session_filter_with_db_returns_rows(tmp_path):
-    from dashboard.session_filter import FilterParams, SessionFilter
+    from tokenpak.dashboard.session_filter import FilterParams, SessionFilter
 
     db = tmp_path / "monitor.db"
     _make_temp_db(db)
@@ -336,7 +336,7 @@ def test_session_filter_with_db_returns_rows(tmp_path):
 
 
 def test_session_filter_with_db_model_filter(tmp_path):
-    from dashboard.session_filter import FilterParams, SessionFilter
+    from tokenpak.dashboard.session_filter import FilterParams, SessionFilter
 
     db = tmp_path / "monitor.db"
     _make_temp_db(db)
@@ -346,7 +346,7 @@ def test_session_filter_with_db_model_filter(tmp_path):
 
 
 def test_session_filter_with_db_status_success(tmp_path):
-    from dashboard.session_filter import FilterParams, SessionFilter
+    from tokenpak.dashboard.session_filter import FilterParams, SessionFilter
 
     db = tmp_path / "monitor.db"
     _make_temp_db(db)
@@ -356,7 +356,7 @@ def test_session_filter_with_db_status_success(tmp_path):
 
 
 def test_session_filter_with_db_status_error(tmp_path):
-    from dashboard.session_filter import FilterParams, SessionFilter
+    from tokenpak.dashboard.session_filter import FilterParams, SessionFilter
 
     db = tmp_path / "monitor.db"
     _make_temp_db(db)
@@ -366,7 +366,7 @@ def test_session_filter_with_db_status_error(tmp_path):
 
 
 def test_session_filter_distinct_models_with_db(tmp_path):
-    from dashboard.session_filter import SessionFilter
+    from tokenpak.dashboard.session_filter import SessionFilter
 
     db = tmp_path / "monitor.db"
     _make_temp_db(db)
@@ -376,7 +376,7 @@ def test_session_filter_distinct_models_with_db(tmp_path):
 
 
 def test_session_filter_pagination(tmp_path):
-    from dashboard.session_filter import FilterParams, SessionFilter
+    from tokenpak.dashboard.session_filter import FilterParams, SessionFilter
 
     db = tmp_path / "monitor.db"
     _make_temp_db(db)
@@ -387,7 +387,7 @@ def test_session_filter_pagination(tmp_path):
 
 
 def test_session_filter_build_where_no_filters():
-    from dashboard.session_filter import FilterParams, SessionFilter
+    from tokenpak.dashboard.session_filter import FilterParams, SessionFilter
 
     sf = SessionFilter(db_path=Path("/nonexistent"))
     where_sql, args = sf._build_where(FilterParams())
@@ -396,7 +396,7 @@ def test_session_filter_build_where_no_filters():
 
 
 def test_session_filter_build_where_with_model():
-    from dashboard.session_filter import FilterParams, SessionFilter
+    from tokenpak.dashboard.session_filter import FilterParams, SessionFilter
 
     sf = SessionFilter(db_path=Path("/nonexistent"))
     where_sql, args = sf._build_where(FilterParams(model="gpt-4o"))
@@ -405,7 +405,7 @@ def test_session_filter_build_where_with_model():
 
 
 def test_session_filter_build_where_with_date_range():
-    from dashboard.session_filter import FilterParams, SessionFilter
+    from tokenpak.dashboard.session_filter import FilterParams, SessionFilter
 
     sf = SessionFilter(db_path=Path("/nonexistent"))
     where_sql, args = sf._build_where(FilterParams(from_dt="2026-01-01", to_dt="2026-01-31"))
@@ -421,21 +421,21 @@ def test_session_filter_build_where_with_date_range():
 
 
 def test_export_format_enum_values():
-    from dashboard.export_csv import ExportFormat
+    from tokenpak.dashboard.export_csv import ExportFormat
 
     assert ExportFormat.FULL.value == "full"
     assert ExportFormat.SIMPLIFIED.value == "simplified"
 
 
 def test_export_data_type_enum_values():
-    from dashboard.export_csv import ExportDataType
+    from tokenpak.dashboard.export_csv import ExportDataType
 
     assert ExportDataType.TRACES.value == "traces"
     assert ExportDataType.STATS.value == "stats"
 
 
 def test_format_filename_with_fixed_timestamp():
-    from dashboard.export_csv import _format_filename
+    from tokenpak.dashboard.export_csv import _format_filename
 
     ts = datetime(2026, 4, 12, 21, 0, 0)
     name = _format_filename(ts)
@@ -443,7 +443,7 @@ def test_format_filename_with_fixed_timestamp():
 
 
 def test_format_filename_without_arg():
-    from dashboard.export_csv import _format_filename
+    from tokenpak.dashboard.export_csv import _format_filename
 
     name = _format_filename()
     assert name.startswith("tokenpak-export-")
@@ -456,7 +456,7 @@ def test_format_filename_without_arg():
 
 
 def test_csv_exporter_empty_traces_full():
-    from dashboard.export_csv import CSVExporter, ExportDataType, ExportFormat
+    from tokenpak.dashboard.export_csv import CSVExporter, ExportDataType, ExportFormat
 
     exporter = CSVExporter(traces=[], session_stats={})
     csv_bytes, filename = exporter.export(data_type=ExportDataType.TRACES, fmt=ExportFormat.FULL)
@@ -466,7 +466,12 @@ def test_csv_exporter_empty_traces_full():
 
 
 def test_csv_exporter_trace_full_columns():
-    from dashboard.export_csv import _TRACE_FULL_COLUMNS, CSVExporter, ExportDataType, ExportFormat
+    from tokenpak.dashboard.export_csv import (
+        _TRACE_FULL_COLUMNS,
+        CSVExporter,
+        ExportDataType,
+        ExportFormat,
+    )
 
     exporter = CSVExporter(traces=[])
     csv_bytes, _ = exporter.export(data_type=ExportDataType.TRACES, fmt=ExportFormat.FULL)
@@ -476,7 +481,7 @@ def test_csv_exporter_trace_full_columns():
 
 
 def test_csv_exporter_trace_simplified_columns():
-    from dashboard.export_csv import (
+    from tokenpak.dashboard.export_csv import (
         _TRACE_SIMPLIFIED_COLUMNS,
         CSVExporter,
         ExportDataType,
@@ -494,7 +499,7 @@ def test_csv_exporter_trace_simplified_columns():
 
 
 def test_csv_exporter_trace_data_row():
-    from dashboard.export_csv import CSVExporter, ExportDataType, ExportFormat
+    from tokenpak.dashboard.export_csv import CSVExporter, ExportDataType, ExportFormat
 
     traces = [
         {
@@ -520,7 +525,7 @@ def test_csv_exporter_trace_data_row():
 
 
 def test_csv_exporter_stats_output():
-    from dashboard.export_csv import CSVExporter, ExportDataType
+    from tokenpak.dashboard.export_csv import CSVExporter, ExportDataType
 
     stats = {"total_requests": 100, "total_cost": 1.23, "tokens_saved": 5000}
     exporter = CSVExporter(session_stats=stats)
@@ -533,7 +538,7 @@ def test_csv_exporter_stats_output():
 
 
 def test_csv_exporter_returns_utf8_bytes():
-    from dashboard.export_csv import CSVExporter, ExportDataType, ExportFormat
+    from tokenpak.dashboard.export_csv import CSVExporter, ExportDataType, ExportFormat
 
     exporter = CSVExporter()
     result, _ = exporter.export(data_type=ExportDataType.TRACES, fmt=ExportFormat.FULL)
@@ -541,7 +546,7 @@ def test_csv_exporter_returns_utf8_bytes():
 
 
 def test_csv_exporter_filename_matches_format():
-    from dashboard.export_csv import CSVExporter, ExportDataType
+    from tokenpak.dashboard.export_csv import CSVExporter, ExportDataType
 
     ts = datetime(2026, 1, 15, 9, 30, 0)
     exporter = CSVExporter()
@@ -550,7 +555,7 @@ def test_csv_exporter_filename_matches_format():
 
 
 def test_csv_exporter_stages_empty():
-    from dashboard.export_csv import CSVExporter, ExportDataType, ExportFormat
+    from tokenpak.dashboard.export_csv import CSVExporter, ExportDataType, ExportFormat
 
     traces = [{"request_id": "x", "stages": []}]
     exporter = CSVExporter(traces=traces)
@@ -562,7 +567,7 @@ def test_csv_exporter_stages_empty():
 
 
 def test_csv_exporter_no_bom():
-    from dashboard.export_csv import CSVExporter, ExportDataType, ExportFormat
+    from tokenpak.dashboard.export_csv import CSVExporter, ExportDataType, ExportFormat
 
     exporter = CSVExporter()
     csv_bytes, _ = exporter.export(data_type=ExportDataType.TRACES, fmt=ExportFormat.FULL)
@@ -576,7 +581,7 @@ def test_csv_exporter_no_bom():
 
 
 def test_export_api_empty_body_defaults():
-    from dashboard.export_api import ExportAPI
+    from tokenpak.dashboard.export_api import ExportAPI
 
     body, status, headers = ExportAPI.handle(raw_body=b"")
     assert status == 200
@@ -584,7 +589,7 @@ def test_export_api_empty_body_defaults():
 
 
 def test_export_api_explicit_full_traces():
-    from dashboard.export_api import ExportAPI
+    from tokenpak.dashboard.export_api import ExportAPI
 
     req_body = json.dumps({"format": "full", "data_type": "traces"}).encode()
     body, status, headers = ExportAPI.handle(raw_body=req_body, traces=[])
@@ -593,7 +598,7 @@ def test_export_api_explicit_full_traces():
 
 
 def test_export_api_stats():
-    from dashboard.export_api import ExportAPI
+    from tokenpak.dashboard.export_api import ExportAPI
 
     req_body = json.dumps({"format": "full", "data_type": "stats"}).encode()
     body, status, headers = ExportAPI.handle(raw_body=req_body, session_stats={"requests": 5})
@@ -602,7 +607,7 @@ def test_export_api_stats():
 
 
 def test_export_api_invalid_json_returns_400():
-    from dashboard.export_api import ExportAPI
+    from tokenpak.dashboard.export_api import ExportAPI
 
     body, status, headers = ExportAPI.handle(raw_body=b"{not valid json")
     assert status == 400
@@ -611,7 +616,7 @@ def test_export_api_invalid_json_returns_400():
 
 
 def test_export_api_invalid_format_returns_400():
-    from dashboard.export_api import ExportAPI
+    from tokenpak.dashboard.export_api import ExportAPI
 
     req_body = json.dumps({"format": "csv_turbo"}).encode()
     body, status, headers = ExportAPI.handle(raw_body=req_body)
@@ -621,7 +626,7 @@ def test_export_api_invalid_format_returns_400():
 
 
 def test_export_api_invalid_data_type_returns_400():
-    from dashboard.export_api import ExportAPI
+    from tokenpak.dashboard.export_api import ExportAPI
 
     req_body = json.dumps({"data_type": "metrics"}).encode()
     body, status, headers = ExportAPI.handle(raw_body=req_body)
@@ -631,7 +636,7 @@ def test_export_api_invalid_data_type_returns_400():
 
 
 def test_export_api_response_has_content_disposition():
-    from dashboard.export_api import ExportAPI
+    from tokenpak.dashboard.export_api import ExportAPI
 
     body, status, headers = ExportAPI.handle(raw_body=b"")
     assert "Content-Disposition" in headers
@@ -640,7 +645,7 @@ def test_export_api_response_has_content_disposition():
 
 
 def test_export_api_content_length_header():
-    from dashboard.export_api import ExportAPI
+    from tokenpak.dashboard.export_api import ExportAPI
 
     body, status, headers = ExportAPI.handle(raw_body=b"")
     assert "Content-Length" in headers
@@ -648,7 +653,7 @@ def test_export_api_content_length_header():
 
 
 def test_export_api_error_helper_structure():
-    from dashboard.export_api import ExportAPI
+    from tokenpak.dashboard.export_api import ExportAPI
 
     body, status, headers = ExportAPI._error(422, "test_code", "test detail")
     assert status == 422
@@ -659,7 +664,7 @@ def test_export_api_error_helper_structure():
 
 
 def test_export_api_cors_header():
-    from dashboard.export_api import ExportAPI
+    from tokenpak.dashboard.export_api import ExportAPI
 
     body, status, headers = ExportAPI.handle(raw_body=b"")
     assert headers.get("Access-Control-Allow-Origin") == "*"
@@ -671,7 +676,7 @@ def test_export_api_cors_header():
 
 
 def test_get_user_id_from_tokenpak_user_id():
-    from dashboard.account_dashboard import _get_user_id
+    from tokenpak.dashboard.account_dashboard import _get_user_id
 
     with patch.dict(os.environ, {"TOKENPAK_USER_ID": "user-abc", "TOKENPAK_API_KEY": ""}):
         uid = _get_user_id()
@@ -679,7 +684,7 @@ def test_get_user_id_from_tokenpak_user_id():
 
 
 def test_get_user_id_falls_back_to_api_key():
-    from dashboard.account_dashboard import _get_user_id
+    from tokenpak.dashboard.account_dashboard import _get_user_id
 
     env = {"TOKENPAK_USER_ID": "", "TOKENPAK_API_KEY": "sk-test-key"}
     with patch.dict(os.environ, env):
@@ -688,7 +693,7 @@ def test_get_user_id_falls_back_to_api_key():
 
 
 def test_get_user_id_returns_none_when_both_missing():
-    from dashboard.account_dashboard import _get_user_id
+    from tokenpak.dashboard.account_dashboard import _get_user_id
 
     env = {"TOKENPAK_USER_ID": "", "TOKENPAK_API_KEY": ""}
     with patch.dict(os.environ, env):
@@ -697,7 +702,7 @@ def test_get_user_id_returns_none_when_both_missing():
 
 
 def test_calculate_roi_zero_tokens():
-    from dashboard.account_dashboard import _calculate_roi
+    from tokenpak.dashboard.account_dashboard import _calculate_roi
 
     result = _calculate_roi(0)
     assert result["total_saved_tokens"] == 0
@@ -705,14 +710,14 @@ def test_calculate_roi_zero_tokens():
 
 
 def test_calculate_roi_positive_savings():
-    from dashboard.account_dashboard import _calculate_roi
+    from tokenpak.dashboard.account_dashboard import _calculate_roi
 
     result = _calculate_roi(1_000_000)
     assert result["estimated_savings_usd"] > 0
 
 
 def test_calculate_roi_returns_required_keys():
-    from dashboard.account_dashboard import _calculate_roi
+    from tokenpak.dashboard.account_dashboard import _calculate_roi
 
     result = _calculate_roi(500_000)
     assert "total_saved_tokens" in result
@@ -721,14 +726,14 @@ def test_calculate_roi_returns_required_keys():
 
 
 def test_calculate_roi_savings_usd_is_float():
-    from dashboard.account_dashboard import _calculate_roi
+    from tokenpak.dashboard.account_dashboard import _calculate_roi
 
     result = _calculate_roi(12345)
     assert isinstance(result["estimated_savings_usd"], float)
 
 
 def test_calculate_roi_total_saved_tokens_matches_input():
-    from dashboard.account_dashboard import _calculate_roi
+    from tokenpak.dashboard.account_dashboard import _calculate_roi
 
     result = _calculate_roi(77777)
     assert result["total_saved_tokens"] == 77777
@@ -740,7 +745,7 @@ def test_calculate_roi_total_saved_tokens_matches_input():
 
 
 def test_today_returns_string():
-    from dashboard.app import _today
+    from tokenpak.dashboard.app import _today
 
     t = _today()
     assert isinstance(t, str)
@@ -751,7 +756,7 @@ def test_today_returns_string():
 
 
 def test_days_ago_returns_string():
-    from dashboard.app import _days_ago
+    from tokenpak.dashboard.app import _days_ago
 
     result = _days_ago(7)
     assert isinstance(result, str)
@@ -763,7 +768,7 @@ def test_days_ago_returns_string():
 def test_days_ago_offset_is_correct():
     from datetime import date
 
-    from dashboard.app import _days_ago, _today
+    from tokenpak.dashboard.app import _days_ago, _today
 
     today_str = _today()
     seven_ago_str = _days_ago(7)
@@ -773,6 +778,6 @@ def test_days_ago_offset_is_correct():
 
 
 def test_days_ago_zero():
-    from dashboard.app import _days_ago, _today
+    from tokenpak.dashboard.app import _days_ago, _today
 
     assert _days_ago(0) == _today()

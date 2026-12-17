@@ -10,24 +10,21 @@ conformance violation, not a design choice.
 """
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from tests._profile_env import isolated_profile
+
 
 def _run(args, home, tp_home=None):
     env = {
-        "HOME": str(home),
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        **isolated_profile(home),
         "TERM": "dumb",
         "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
     }
-    # Pin a port nothing listens on. Without this, `setup` reaches its
-    # start-the-proxy branch and spawns a detached process on the default 8766;
-    # whether it does depends on whether something already holds that port, so
-    # the test's behaviour would vary with ambient machine state.
+    # Setup starts a daemon only with --start. Keep this test configuration-only.
     env.setdefault("TOKENPAK_PORT", "8899")
     if tp_home is not None:
         env["TOKENPAK_HOME"] = str(tp_home)
@@ -141,10 +138,10 @@ class TestClearPidRespectsOverride:
             code = "from tokenpak.core.runtime.lifecycle import clear_pid; clear_pid()"
             subprocess.run(
                 [sys.executable, "-c", code],
+                check=True,
                 capture_output=True,
                 env={
-                    "HOME": str(home),
-                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    **isolated_profile(home),
                     "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
                     "TOKENPAK_HOME": str(sandbox),
                 },
