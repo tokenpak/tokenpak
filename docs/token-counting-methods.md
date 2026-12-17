@@ -12,12 +12,23 @@ record tells you what was actually billed.
 | chars ÷ 4 | `len(text) // 4` over a Python string | Rough approximation, especially sensitive to code and non-English text |
 | bytes ÷ 4 | `len(text.encode("utf-8")) // 4` (or a raw byte length already on hand) | Same as chars/4 on ASCII. Multibyte characters contribute more bytes, which may still overestimate or underestimate token counts |
 
-## Estimating a Messages request locally
+## Estimating a request locally
 
-Send the same Messages JSON to `POST /v1/messages/count_tokens` and
-`POST /v1/messages/forecast`. Compare the `input_tokens` field and the
-`X-TokenPak-Token-Counter` response header. Both paths use the same local
-text estimate. Neither sends the prompt to a model provider.
+You can use the same Messages, Chat Completions or Responses JSON for all
+three local endpoints. They estimate text without sending the prompt to a
+provider. The `X-TokenPak-Token-Counter` response header identifies the
+estimator.
+
+| POST path | Where to find the estimate |
+| --- | --- |
+| `/v1/messages/count_tokens` | `input_tokens` |
+| `/v1/messages/forecast` | `input_tokens`, with cost and timing estimates |
+| `/v1/messages/reroute` | `tokens.total_input`, split into system and tools, history and current turn |
+
+For example, try `{"model":"gpt-4o","input":"Explain this function","max_output_tokens":64}`.
+Use a new session to compare the totals. Reroute can add earlier context
+inferred from a session's last receipt when the request contains only the
+current turn. Explicit simulation overrides also affect its estimate.
 
 - `cl100k_base` means the optional tiktoken vocabulary loaded. Text that
   looks like a special token in a code sample counts as ordinary text.
@@ -27,6 +38,9 @@ text estimate. Neither sends the prompt to a model provider.
 
 The estimate includes system and message text, tool names and descriptions,
 JSON schemas and arguments, nested tool results and text document sources.
+System, developer and instruction text stay in the fixed portion of the
+reroute estimate. Only the most recent message counts as the current turn.
+The forecast honors `max_tokens`, `max_output_tokens` and `max_completion_tokens`.
 It leaves out binary media, opaque signatures and provider message framing.
 Use the provider's final usage for billing.
 
