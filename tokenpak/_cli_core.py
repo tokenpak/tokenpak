@@ -1676,7 +1676,7 @@ def cmd_logs(args: CommandArgs) -> None:
 
 from .compression.processors import get_processor
 from .compression.wire import pack
-from .core.registry import Block, BlockRegistry
+from .core.registry import LEGACY_CWD_DB_PATH, Block, BlockRegistry
 from .orchestration.calibration import calibrate_workers, get_recommended_workers
 from .telemetry.budget_allocator import BudgetBlock, quadratic_allocate
 from .telemetry.miss_detector import DEFAULT_GAPS_PATH, should_expand_retrieval
@@ -1848,11 +1848,24 @@ def _registry_file_count(db_path: str) -> int:
         return 0
 
 
+def _explicit_registry_path(db_path: str | None) -> str | None:
+    """Return the file an explicit ``--db`` names, relative to the working directory.
+
+    ``BlockRegistry`` reads the literal ``.tokenpak/registry.db`` as "use the
+    default". The CLI default is ``None``, so that spelling only arrives here
+    when a user typed it, and it names the project index in this directory.
+    Other relative paths already open relative to the working directory.
+    """
+    if db_path == LEGACY_CWD_DB_PATH:
+        return os.path.abspath(db_path)
+    return db_path
+
+
 @contextmanager
 def _index_reader(db_path: str | None) -> Iterator[BlockRegistry | None]:
     """Inspect the same index as the writer without creating or upgrading it."""
     try:
-        reader = BlockRegistry(db_path, read_only=True)
+        reader = BlockRegistry(_explicit_registry_path(db_path), read_only=True)
     except FileNotFoundError as exc:
         print(
             f"No index found at {_display_text(str(exc.filename))}. "
@@ -1961,7 +1974,7 @@ def cmd_index(args: CommandArgs) -> None:
 
 def _do_index(args: CommandArgs) -> None:
     """Core index logic (used by cmd_index and watch mode)."""
-    with BlockRegistry(args.db) as registry:
+    with BlockRegistry(_explicit_registry_path(args.db)) as registry:
         _index_files(args, registry)
 
 
@@ -2135,9 +2148,8 @@ def cmd_search(args: CommandArgs) -> None:
         max_tokens = min(remaining, alloc.get(ref, 0))
         if max_tokens <= 0:
             continue
+        # A match on the file name alone has no content; keep its reference.
         content, token_count = truncate_to_tokens(m.compressed_content, max_tokens)
-        if not content:
-            continue
         remaining -= token_count
         wire_blocks.append(
             {
@@ -4079,7 +4091,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--help", "-h", action="store_true", default=False, help="Show quick-start help"
     )
-    parser.add_argument("--db", default=".tokenpak/registry.db", help="Registry SQLite path")
+    parser.add_argument("--db", default=None, help="Registry SQLite path")
 
     sub = parser.add_subparsers(dest="command", required=False)
 
