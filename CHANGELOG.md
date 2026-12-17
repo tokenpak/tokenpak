@@ -11,6 +11,9 @@ This project follows [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Unified `tokenpak gemini` companion launcher supporting Google Antigravity CLI (`agy`) and Google Gemini CLI (`gemini`), including MCP registration, cross-platform lifecycle hooks, `GEMINI.md`, bundled skills, `doctor`, `uninstall`, and `tokenpak integrate antigravity|gemini`. ([#736](https://github.com/tokenpak/tokenpak/pull/736))
+- Export model usage, cost forecasts and request journal snapshots with --json. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Use Messages, Chat Completions and Responses payloads with the local count, forecast and reroute endpoints and with tokenpak reroute check. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- `tokenpak budget clear` removes a limit without deleting spend history, `tokenpak budget alert` reads or changes the alert percentage, and `--json` reports are available on `budget status`, `budget show`, `budget history` and `cost show-budget`. `tokenpak cost --local` skips the live proxy session lookup. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
 
 ### Fixed
 
@@ -26,15 +29,40 @@ This project follows [Semantic Versioning](https://semver.org/).
 - `tokenpak -h <command>` and `tokenpak --help <command>` print help for that command instead of running it. ([#736](https://github.com/tokenpak/tokenpak/pull/736))
 - Vault indexing now handles short Windows file locks, reads multilingual blocks consistently and preserves the existing index when transcript import cannot read it. ([#779](https://github.com/tokenpak/tokenpak/pull/779))
 - The proxy retires idle session clients at their configured deadline even when consecutive requests share one clock tick. Active streams remain open. ([#764](https://github.com/tokenpak/tokenpak/pull/764))
+- Forecasts include complete spend windows beyond 10,000 transactions and read old budget databases without modifying them. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Usage, savings, leaderboard, daily report and telemetry API reports count the same local calendar days, so one day means today, and exclude future records. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Usage and leaderboard count requests in older monitor databases that have no latency or compression columns. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Request journal lookups and exports read request_id, tokens_in and tokens_out entries and find numeric IDs. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Local reports open databases on Windows extended-length and network paths and on paths that contain # or %. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Forecasts report spend too large to show instead of printing infinity, and show an overage under one cent as <$0.01. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Windows agent registries save repeated registrations, heartbeats and removals without losing the previous snapshot on a failed write. ([#756](https://github.com/tokenpak/tokenpak/pull/756))
+- Agent registry updates from several processes no longer lose registrations or heartbeats, and a damaged registry is left unchanged instead of being rewritten or pruned. ([#756](https://github.com/tokenpak/tokenpak/pull/756))
+- Local and Obsidian sync discover root notes, return portable paths, handle UTC cutoffs and preserve the order of links and embeds. ([#772](https://github.com/tokenpak/tokenpak/pull/772))
+- Index status and search read the active vault without creating a missing database or migrating an older one, including an index on a Windows share or an extended-length path. ([#766](https://github.com/tokenpak/tokenpak/pull/766))
+- Local keyword search retains only the leading matches, preserves citations for undecodable file names and keeps returned content within its token budget. ([#766](https://github.com/tokenpak/tokenpak/pull/766))
+- Local Messages counts and forecasts include tool conversations consistently, disclose the estimator and leave missing history databases untouched. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- With reroute enforce mode, a leading [TIP: reroute=skip] or [TIP: allow=once] continues a Responses request, as it does for Messages and Chat Completions. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- Cost totals, breakdowns, budgets and CSV exports reconcile recorded requests, flag incomplete prices and protect existing limits during updates. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- Budget alerts include spend exactly at the alert percentage, such as $4.52 of a $5.65 limit at 80% or records of $0.70 and $0.10 against a $1.00 limit. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
 
 ### Changed
 
 - A blank TOKENPAK_OLLAMA_URL disables Ollama embedding discovery. Leave it unset to discover a server on the default local port. ([#753](https://github.com/tokenpak/tokenpak/pull/753))
+- Reroute forecasts now count tool inputs (including server and MCP tool calls and Chat `tool_calls` arguments), Chat function tool definitions, Responses `function_call_output`, thinking text, text documents, text from content-source documents, and search result sources and titles. In enforce mode, a request with large content of these kinds can pause with HTTP 402 where 1.35.0 continued. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- Reroute and local counts read the text inside tool, MCP and search results that hold block lists, and no longer count image or file data inside them as text. In enforce mode, a session with screenshots in tool results can continue where 1.35.0 paused with HTTP 402. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- Reroute also finds cache markers in nested positions, such as blocks inside tool results. In enforce mode, such a session counts as warm and can continue where 1.35.0 paused with HTTP 402. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- The budget burn rate averages spend over the last seven days, including days with no spend, so the projection and the depletion date can be lower than in 1.35.0. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
 
 ### Compatibility
 
 - New decision IDs use the dec_ prefix and 32 hexadecimal characters. Existing shorter IDs remain valid. ([#760](https://github.com/tokenpak/tokenpak/pull/760))
 - Blocks with equal priority now keep insertion order. Compile report totals count the joined prompt, so they can differ from the sum of isolated block counts. ([#765](https://github.com/tokenpak/tokenpak/pull/765))
+- An agent registry with a malformed record, a duplicate key or a missing, boolean, negative or non-finite timestamp is now treated as damaged; updates refuse it and `tokenpak agent list` and `tokenpak agent match` exit 1 and name the problem instead of listing no agents. ([#756](https://github.com/tokenpak/tokenpak/pull/756))
+- On Windows, local and Obsidian sources report relative paths with "/" instead of "\"; update stored or compared paths. ([#772](https://github.com/tokenpak/tokenpak/pull/772))
+- When TOKENPAK_HOME is set, the registry no longer falls back to `.tokenpak/registry.db` in the working directory; pass that file with `--db` or move it to `<TOKENPAK_HOME>/registry.db`. ([#766](https://github.com/tokenpak/tokenpak/pull/766))
+- `tokenpak ica` is now `tokenpak context`: `tokenpak ica status`, `packcheck`, `eval`, `route-eval` and `hook` moved under `tokenpak context`, and `tokenpak ica ctx put` and `ctx resolve` became `tokenpak context store put` and `store resolve`. The `tokenpak.ica` package is now `tokenpak.context` (`ctp` became `codec`, `ctx` became `store`, `router` became `deferral_router`, `fidelity` kept its name). The old command and package names are removed. ([#785](https://github.com/tokenpak/tokenpak/pull/785))
+- `BudgetTracker.get_status` raises `BudgetSettingsError` for a limit or alert percentage that `budget_config.yaml` would refuse, such as zero, NaN or infinity. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- `BudgetTracker.record_spend` raises `ValueError` for a negative, non-finite or boolean amount, which 1.35.0 stored. `BudgetConfig.from_dict` and `load_budget_config` raise `BudgetSettingsError` for invalid settings. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
 
 ## [1.35.0] — 2026-12-16
 

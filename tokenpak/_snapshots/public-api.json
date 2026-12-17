@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-17T17:52:30Z",
+  "generated_at": "2026-12-17T22:23:01Z",
   "package_version": "1.36.0",
   "symbols": [
     {
@@ -713,7 +713,23 @@
     },
     {
       "module": "tokenpak.cli.commands.budget",
+      "name": "BudgetSettingsError"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "PeriodSpend"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
       "name": "SEP"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "SpendView"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "compare_share"
     },
     {
       "module": "tokenpak.cli.commands.budget",
@@ -737,7 +753,35 @@
     },
     {
       "module": "tokenpak.cli.commands.budget",
+      "name": "read_settings"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "report_monitor_path"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
       "name": "run_budget_cmd"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "settings_path"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "share_reached"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "spend_view"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "update_settings"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "validate_settings"
     },
     {
       "module": "tokenpak.cli.commands.cache_audit",
@@ -10701,6 +10745,14 @@
     },
     {
       "module": "tokenpak.proxy.forecast_endpoint",
+      "name": "output_limit"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_endpoint",
+      "name": "request_parts"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_endpoint",
       "name": "resolve_default_session_id"
     },
     {
@@ -12969,7 +13021,15 @@
     },
     {
       "module": "tokenpak.proxy.token_cache",
+      "name": "cache_stats"
+    },
+    {
+      "module": "tokenpak.proxy.token_cache",
       "name": "count_tokens"
+    },
+    {
+      "module": "tokenpak.proxy.token_cache",
+      "name": "counter_name"
     },
     {
       "module": "tokenpak.proxy.tool_schema_registry",
