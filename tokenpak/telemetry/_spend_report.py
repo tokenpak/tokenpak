@@ -10,11 +10,13 @@ import sys
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator
 
 from tokenpak import _paths
 from tokenpak.core.paths import get_db_path
+from tokenpak.telemetry._budget_settings import decimal_total
 
 COLUMNS = ("request_id", "timestamp", "model", "cost_usd", "tokens_input", "tokens_output", "agent")
 
@@ -81,6 +83,16 @@ class SpendView:
             "WHERE cost_usd IS NOT NULL GROUP BY model ORDER BY cost_usd DESC, model",
         )
         return [dict(row) for row in rows]
+
+    def exact_total(self) -> Decimal | None:
+        """The decimal sum of the priced records, for threshold decisions.
+
+        Reports show ``summary.spent_usd``, SQLite's float sum of the same
+        records in the same snapshot.
+        """
+        if not self.summary.priced:
+            return None
+        return decimal_total(row[0] for row in self._rows("cost_usd", "WHERE cost_usd IS NOT NULL"))
 
     def by_day(self) -> list[dict[str, Any]]:
         rows = self._rows(
@@ -166,6 +178,11 @@ def _query(conn: sqlite3.Connection, source: str) -> str:
 
 def report_monitor_path() -> Path:
     """Resolve at each call, including an override for a file yet to be created."""
+    # The proxy writer appends to the first valid candidate, even when an
+    # override names a missing file. A scoped home lists no other profile.
+    active = _paths.monitor_db(mode="read")
+    if active is not None:
+        return active
     candidates = _paths._monitor_db_candidates()
     if any(
         os.environ.get(name, "").strip()
@@ -173,9 +190,6 @@ def report_monitor_path() -> Path:
     ):
         # A different profile's existing monitor must not override the selection.
         return candidates[0]
-    active = _paths.monitor_db(mode="read")
-    if active is not None:
-        return active
     # Surface an unreadable store instead of silently reporting a fresh profile.
     return next((path for path in candidates if path.is_file()), candidates[0])
 

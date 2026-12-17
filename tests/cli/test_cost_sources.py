@@ -12,10 +12,12 @@ import sqlite3
 import sys
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 
-from tokenpak import _cli_core
+from tokenpak import _cli_core, _paths
 from tokenpak.cli._spend import _session
 from tokenpak.telemetry._spend_report import period_bounds, spend_view
 from tokenpak.telemetry.budget import BudgetConfig, BudgetTracker, save_budget_config
@@ -185,23 +187,41 @@ def test_explicit_database_wins_even_with_uri_characters(home, capsys, monkeypat
     assert report(capsys, "budget", "history")["entries"][0]["model"] == "chosen"
 
 
-def test_changing_overrides_do_not_fall_back_to_another_monitor(home, capsys, monkeypatch):
+def test_changing_overrides_follow_the_monitor_the_proxy_writes(home, capsys, monkeypatch):
     monitor(home / "monitor.db", [("default", 3, 200, "")])
     other = home / "other.db"
     monitor(other, [("other", 7, 200, "")])
     monkeypatch.setenv("TOKENPAK_MONITOR_DB", str(other))
     assert report(capsys, "cost", "--local")["spent_usd"] == 7
 
+    # TOKENPAK_DB replaces TOKENPAK_MONITOR_DB. While it names a missing file,
+    # the proxy keeps writing to the profile's monitor, so reports read that.
     empty = home / "unused" / "monitor.db"
     monkeypatch.setenv("TOKENPAK_DB", str(empty))
-    assert report(capsys, "cost", "--local")["spent_usd"] is None
-    assert report(capsys, "budget", "history")["entries"] == []
+    assert _paths.monitor_db(mode="write") == home / "monitor.db"
+    assert report(capsys, "cost", "--local")["spent_usd"] == 3
+    assert report(capsys, "budget", "history")["entries"][0]["model"] == "default"
     assert not empty.parent.exists()
 
     monkeypatch.delenv("TOKENPAK_DB")
     assert report(capsys, "budget", "history")["entries"][0]["model"] == "other"
     monkeypatch.delenv("TOKENPAK_MONITOR_DB")
     assert report(capsys, "budget", "history")["entries"][0]["model"] == "default"
+
+
+def test_missing_override_stays_inside_the_scoped_home(home, capsys, monkeypatch):
+    profile = home / "profile"
+    profile.mkdir()
+    (home / ".tpk").mkdir()
+    monitor(home / ".tpk" / "monitor.db", [("other profile", 5, 200, "")])
+    monkeypatch.setenv("TOKENPAK_HOME", str(profile))
+    monkeypatch.setenv("TOKENPAK_DB", str(home / "missing.db"))
+    assert report(capsys, "cost", "--local")["spent_usd"] is None
+    monitor(profile / "monitor.db", [("profile", 4.52, 200, "")])
+    assert _paths.monitor_db(mode="write") == profile / "monitor.db"
+    assert report(capsys, "cost", "--local")["spent_usd"] == 4.52
+    assert report(capsys, "budget", "history")["entries"][0]["model"] == "profile"
+    assert not (home / "missing.db").exists()
 
 
 def test_one_snapshot_during_wal_write(home):
@@ -400,6 +420,112 @@ def test_inclusive_alert_compares_decimal_amounts(home, capsys, limit, percent, 
             assert status.to_dict()["alert_triggered"] is expected
 
 
+def sqlite_total(amounts):
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE t(v REAL)")
+        conn.executemany("INSERT INTO t VALUES (?)", [(a,) for a in amounts])
+        return conn.execute("SELECT TOTAL(v) FROM t").fetchone()[0]
+
+
+# Records whose decimal amounts add up to exactly 80 percent of $1.00, and
+# controls one cent or one float step away. SQLite 3.40 (Python 3.10) adds
+# both exact cases to 0.7999999999999999; later versions add 8 x 0.10 to 0.8.
+SUMMED = {
+    "0.70 + 0.10": ([0.70, 0.10], True),
+    "8 x 0.10": ([0.10] * 8, True),
+    "0.70 + 0.09": ([0.70, 0.09], False),
+    "float below": ([0.10] * 7 + [math.nextafter(0.10, 0)], False),
+    "float above": ([0.10] * 7 + [math.nextafter(0.10, 1)], True),
+}
+
+
+@pytest.mark.parametrize("source", ["monitor", "budget"])
+@pytest.mark.parametrize("case", list(SUMMED))
+def test_inclusive_alert_adds_records_in_decimal(home, capsys, source, case):
+    from tokenpak.cli.commands import budget as command
+
+    amounts, expected = SUMMED[case]
+    save_budget_config(BudgetConfig(1.0, 1.0, 80.0))
+    if source == "monitor":
+        monitor(home / "monitor.db", [("model", amount, 200, "") for amount in amounts])
+    else:
+        with closing(BudgetTracker(db_path=str(home / "budget.db"))) as tracker:
+            for n, amount in enumerate(amounts):
+                tracker.record_spend(amount, request_id=str(n), model="model")
+    for limits in (
+        report(capsys, "budget", "status"),
+        report(capsys, "budget", "show"),
+        report(capsys, "cost", "show-budget"),
+        report(capsys, "cost", "--local")["budget"],
+    ):
+        for period in ("daily", "monthly"):
+            assert limits[period]["source"] == source
+            # The total shown stays SQLite's float sum. Only the decision changed.
+            assert limits[period]["spent_usd"] == sqlite_total(amounts)
+            assert limits[period]["alert_triggered"] is expected
+    assert ("ALERT" in run(capsys, "budget", "status")) is expected
+    assert ("ALERT" in run(capsys, "cost", "--local")) is expected
+    command.print_budget_status()
+    progress = [line for line in capsys.readouterr().out.splitlines() if "Progress:" in line]
+    assert len(progress) == 2
+    assert all(("WARNING" in line) is expected for line in progress)
+    with closing(BudgetTracker(BudgetConfig(1.0, 1.0, 80.0))) as tracker:
+        for n, amount in enumerate(amounts):
+            tracker.record_spend(amount, request_id=str(n))
+        for period in ("daily", "monthly"):
+            status = tracker.get_status(period)
+            assert status is not None and status.alert_triggered is expected
+            assert status.spent_usd == tracker.total_spent(period) == sqlite_total(amounts)
+
+
+@pytest.mark.parametrize(
+    "stored,expected",
+    [
+        ([0.70, 0.10, None], True),  # a missing amount adds nothing, as in SUM
+        ([0.70, 0.10, float("nan")], True),  # SQLite stores NaN as NULL
+        ([0.70, 0.10, "not a number"], True),  # SUM reads text as 0
+        ([0.70, 0.20, -0.10], True),  # a negative correction still counts
+        ([0.70, 0.09, False], False),
+        ([0.70, True], True),
+        ([0.70, 0.10, float("inf")], ValueError),
+        ([0.70, 0.10, float("-inf")], ValueError),
+    ],
+)
+def test_sdk_status_adds_stored_amounts_as_sum_reads_them(home, stored, expected):
+    # An older ledger without the NOT NULL constraint can hold any of these.
+    path = home / "budget.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(
+            "CREATE TABLE tp_spend(request_id TEXT,timestamp TEXT,model TEXT,cost_usd REAL)"
+        )
+        conn.executemany(
+            "INSERT INTO tp_spend VALUES (?, ?, 'm', ?)",
+            [(str(n), datetime.now().isoformat(), value) for n, value in enumerate(stored)],
+        )
+        conn.commit()
+    with closing(BudgetTracker(BudgetConfig(1.0, 1.0, 80.0), db_path=str(path))) as tracker:
+        if expected is ValueError:
+            with pytest.raises(ValueError, match="numeric range"):
+                tracker.get_status("daily")
+            return
+        status = tracker.get_status("daily")
+        assert status is not None and status.alert_triggered is expected
+        assert status.spent_usd == tracker.total_spent("daily")
+
+
+def test_decimal_total_adds_printed_amounts_exactly():
+    from tokenpak.telemetry._budget_settings import decimal_total
+
+    big, tiny = sys.float_info.max, 5e-324
+    assert decimal_total([]) == 0
+    assert decimal_total([0.70, 0.10]) == decimal_total([0.10] * 8) == Decimal("0.8")
+    assert decimal_total([0.70, -0.10]) == Decimal("0.6")
+    assert decimal_total([10**400, 1]) == 10**400 + 1
+    assert Fraction(decimal_total([big, tiny])) == Fraction(repr(big)) + Fraction(repr(tiny))
+    for invalid in (float("nan"), float("inf"), float("-inf"), True, "0.1", None, Decimal("0.1")):
+        assert decimal_total([0.70, invalid]) is None
+
+
 @pytest.mark.parametrize(
     "spent,label",
     [
@@ -556,9 +682,17 @@ def test_sdk_status_missing_limit_and_overflowing_spend():
         ((4.52, 5.65, None), None),
         ((None, 5.65, 80), None),
         ((4.52, [], 80), None),
+        ((Decimal("0.8"), 1.0, 80), 0),
+        ((Fraction(4, 5), 1, 80), 0),
+        ((Decimal("0.79999999999999999"), 1.0, 80), -1),
+        ((4.52, Decimal("5.65"), Fraction(80)), 0),
+        ((Decimal("NaN"), 1.0, 80), None),
+        ((Decimal("Infinity"), 1.0, 80), None),
+        ((Decimal("-0.01"), 1.0, 80), None),
+        ((Fraction(-1, 100), 1.0, 80), None),
     ],
 )
-def test_compare_share_accepts_only_finite_ints_and_floats(args, expected):
+def test_compare_share_accepts_only_finite_numbers(args, expected):
     from tokenpak.telemetry._budget_settings import compare_share, share_reached
 
     assert compare_share(*args) == expected

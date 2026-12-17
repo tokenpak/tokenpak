@@ -8,9 +8,9 @@ import math
 import os
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from decimal import Decimal
+from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -59,7 +59,15 @@ def validate_settings(data: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _decimal(value: object) -> Fraction | None:
-    """Return the decimal amount behind a finite int or float, or ``None``."""
+    """Return the decimal amount behind a finite number, or ``None``.
+
+    Accepts an int or float, and a ``Decimal`` or ``Fraction`` such as the
+    total from ``decimal_total``.
+    """
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, Decimal):
+        return Fraction(value) if value.is_finite() else None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if isinstance(value, int):
@@ -71,14 +79,34 @@ def _decimal(value: object) -> Fraction | None:
     return Fraction(Decimal(repr(value)))
 
 
+def decimal_total(amounts: Iterable[object]) -> Decimal | None:
+    """Add each amount as the decimal it prints as, without rounding.
+
+    SQLite and Python add binary floats, so $0.70 + $0.10 is
+    ``0.7999999999999999`` and an inclusive 80 percent alert on $1.00 missed
+    it. Returns ``None`` when an amount is not a finite int or float.
+    """
+    total = Decimal(0)
+    with localcontext() as context:
+        # With the maximum precision and exponent range, addition is exact.
+        context.prec, context.Emax, context.Emin = MAX_PREC, MAX_EMAX, MIN_EMIN
+        for amount in amounts:
+            if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+                return None
+            if isinstance(amount, float) and not math.isfinite(amount):
+                return None
+            total += Decimal(repr(amount) if isinstance(amount, float) else amount)
+    return total
+
+
 def compare_share(amount: object, limit: object, percent: object) -> int | None:
     """Compare *amount* with *percent* of *limit*: -1 below, 0 at, 1 above.
 
     The comparison uses the decimal amounts, not binary floats. In float
     arithmetic ``4.52 / 5.65 * 100`` is ``79.99999999999999``, so an 80 percent
     alert missed spend that is exactly 80 percent of the limit. Returns
-    ``None`` for a value that is not an int or float, is not finite or is
-    negative, and for a limit that is not positive.
+    ``None`` for a value that is not a finite int, float, ``Decimal`` or
+    ``Fraction`` or is negative, and for a limit that is not positive.
     """
     spent, cap, share = _decimal(amount), _decimal(limit), _decimal(percent)
     if spent is None or cap is None or share is None or spent < 0 or cap <= 0 or share < 0:

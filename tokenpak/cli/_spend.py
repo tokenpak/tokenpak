@@ -16,7 +16,7 @@ from typing import Any, Iterator
 
 from tokenpak.cli.exit_codes import EXIT_CORRUPT_STATE
 from tokenpak.telemetry._budget_settings import BudgetSettingsError, compare_share
-from tokenpak.telemetry._spend_report import COLUMNS, PeriodSpend, spend_view
+from tokenpak.telemetry._spend_report import COLUMNS, PeriodSpend, SpendView, spend_view
 from tokenpak.telemetry.budget import load_budget_config
 
 
@@ -38,17 +38,17 @@ def reporting(machine: bool) -> Iterator[None]:
         raise SystemExit(EXIT_CORRUPT_STATE) from exc
 
 
-def _budgets(today: date, selected: str = "", active: PeriodSpend | None = None) -> dict[str, Any]:
+def _budgets(today: date, selected: str = "", active: SpendView | None = None) -> dict[str, Any]:
     cfg = load_budget_config()
     result: dict[str, Any] = {"daily": None, "monthly": None}
     for period, limit in (("daily", cfg.daily_limit_usd), ("monthly", cfg.monthly_limit_usd)):
         if limit is None:
             continue
         if selected == period and active is not None:
-            totals = active
+            totals, exact = active.summary, active.exact_total()
         else:
             with spend_view(period, today=today) as view:
-                totals = view.summary
+                totals, exact = view.summary, view.exact_total()
         spent = totals.spent_usd
         remaining = percent = alert = None
         if spent is not None:
@@ -58,8 +58,8 @@ def _budgets(today: date, selected: str = "", active: PeriodSpend | None = None)
             if math.isfinite(ratio):
                 percent = round(ratio, 1)
             # Decide inclusive thresholds on the decimal amounts, never on the
-            # rounded or binary float ratio shown beside them.
-            reached = compare_share(spent, limit, cfg.alert_at_percent)
+            # rounded or binary float ratio or float sum shown beside them.
+            reached = compare_share(spent if exact is None else exact, limit, cfg.alert_at_percent)
             if reached is not None and reached >= 0:
                 alert = True
             elif reached is not None and not totals.unpriced:
@@ -263,7 +263,7 @@ def cost(args: argparse.Namespace, stats: dict[str, object] | None = None) -> No
                 )
             print(f"\nTotal: ${amount:.4f}")
             return
-        budget = _budgets(today, period, totals)
+        budget = _budgets(today, period, view)
         live = _session(stats)
         if machine:
             print(
