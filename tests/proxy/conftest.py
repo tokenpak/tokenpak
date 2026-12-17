@@ -23,6 +23,32 @@ from typing import Generator
 
 import pytest
 
+
+@pytest.fixture
+def forwarding_proxy(monkeypatch):
+    """Build a loopback proxy without the independent auth maintenance loop.
+
+    On Windows an asyncio event loop opens its own ephemeral TCP socket pair.
+    The forwarding tests intentionally restrict connections to their listener
+    ports. Keep that restriction and exercise the maintenance loop separately
+    in test_oauth_refresher_lifecycle.py.
+    """
+    from tokenpak.core import config
+    from tokenpak.proxy import server
+
+    def create():
+        settings = config.get_config()
+        auth = dict(settings.get("auth") or {})
+        auth.update(oauth_auto_refresh=False, auto_clear_cooldowns=False)
+        with monkeypatch.context() as local:
+            local.setattr(config, "get_config", lambda: {**settings, "auth": auth})
+            proxy = server.ProxyServer(host="127.0.0.1", port=0)
+        assert not proxy._oauth_refresher_snapshot()["enabled"]
+        return proxy
+
+    return create
+
+
 # ---------------------------------------------------------------------------
 # FTS5 availability — shared with the /pak/v1/list HTTP coverage which opens
 # RecallStore (FTS5 virtual table is created at open time).
