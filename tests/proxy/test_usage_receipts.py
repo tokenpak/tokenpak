@@ -173,6 +173,27 @@ def test_legacy_routes_share_the_counter_and_destination(state, tmp_path):
     assert len(received) == state.session["ingest_entries"] == 4
 
 
+def test_partial_write_does_not_swallow_the_next_receipt(tmp_path):
+    folder = tmp_path / "entries"
+    complete = dict(EVENT, id="complete")
+    confirmed = dict(EVENT, id="confirmed")
+
+    def tear_second_record(entry, stream):
+        if entry is complete:
+            return _entries.write_line(entry, stream)
+        stream.write(b'{"id":"to')
+        raise OSError("simulated partial write")
+
+    status, failed = _entries.save([complete, EVENT], folder, tear_second_record)
+    assert status == 500 and failed["ids"] == ["complete"] and failed["failed_index"] == 1
+    status, saved = _entries.save([confirmed], folder)
+    assert status == 200 and saved["ids"] == ["confirmed"]
+    lines = next(folder.glob("*.jsonl")).read_bytes().splitlines()
+    assert json.loads(lines[0]) == complete
+    assert lines[1] == b'{"id":"to'
+    assert json.loads(lines[2]) == confirmed
+
+
 def test_stop_at_unconfirmed_write_and_release_lock(state, tmp_path, monkeypatch):
     written = dict(EVENT, id="written")
     broken = dict(EVENT, timestamp="2026-03-05T01:02:00Z")
