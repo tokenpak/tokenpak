@@ -138,15 +138,28 @@ def _quantile(sorted_vals: list[float], q: float) -> float:
     return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
 
 
+def _connect_ro(path: str, *, timeout: float = 2.0) -> sqlite3.Connection:
+    """Share the live ledger's SQLite mode without creating or writing to it."""
+    # Match the calibration readers. A second open mode on Unix can leave
+    # another descriptor parked until the active WAL writer shuts down.
+    location = Path(path).absolute()
+    conn = sqlite3.connect(location.as_uri() + "?mode=rw", uri=True, timeout=timeout)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
 def _open_history_ro(db_path: Union[str, object]) -> tuple[sqlite3.Connection, set[str]] | None:
     """Open monitor.db read-only and return (conn, available_columns) or None."""
     try:
         path = Path(str(db_path)).absolute()
         if not path.is_file():
             return None
-        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
+        conn = _connect_ro(str(path))
         try:
-            conn.execute("PRAGMA query_only = ON")
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
             if not cols:
                 conn.close()
@@ -767,7 +780,7 @@ def resolve_default_session_id(db_path: Union[str, object, None]) -> tuple[str, 
     try:
         if not path.is_file():
             return "", "monitor ledger is unavailable"
-        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5.0)
+        conn = _connect_ro(str(path), timeout=5.0)
         try:
             table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests'"
