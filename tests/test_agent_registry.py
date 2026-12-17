@@ -763,7 +763,15 @@ class TestStoredRecordValidation:
         assert [a.agent_id for a in registry.list_all()] == ["a1"]
 
 
-BLANK = {"empty": b"", "space": b" ", "newline": b"\n", "mixed": b" \r\n\t\x0b\x0c "}
+BLANK = {
+    "empty": b"",
+    "space": b" ",
+    "newline": b"\n",
+    "mixed": b" \r\n\t\x0b\x0c ",
+    # Set-Content -Encoding UTF8 in Windows PowerShell 5.1 writes these for an empty string.
+    "bom": b"\xef\xbb\xbf",
+    "bom-newline": b"\xef\xbb\xbf\r\n",
+}
 BLANK_RESULTS = {"heartbeat": False, "deregister": False, "prune_stale": 0, "clear": 0}
 
 
