@@ -2576,6 +2576,250 @@
       "name": "resolve_journal_file"
     },
     {
+      "module": "tokenpak.companion.gemini",
+      "name": "launch"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "AUTO_PRIORITY"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "CLIENT_ALL"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "CLIENT_ANTIGRAVITY"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "CLIENT_AUTO"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "CLIENT_BINARIES"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "CLIENT_ENV_VAR"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "CLIENT_GEMINI"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "CLIENT_LABELS"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "ClientPaths"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "detect_available_clients"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "find_antigravity_app"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "find_antigravity_binary"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "find_client_binary"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "find_gemini_cli_binary"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "normalize_client_choice"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "resolve_launch_client"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "resolve_paths"
+    },
+    {
+      "module": "tokenpak.companion.gemini.clients",
+      "name": "resolve_target_clients"
+    },
+    {
+      "module": "tokenpak.companion.gemini.doctor",
+      "name": "main"
+    },
+    {
+      "module": "tokenpak.companion.gemini.doctor",
+      "name": "run"
+    },
+    {
+      "module": "tokenpak.companion.gemini.gemini_md",
+      "name": "SECTION_MARKER"
+    },
+    {
+      "module": "tokenpak.companion.gemini.gemini_md",
+      "name": "clean_gemini_md"
+    },
+    {
+      "module": "tokenpak.companion.gemini.gemini_md",
+      "name": "generate_gemini_md"
+    },
+    {
+      "module": "tokenpak.companion.gemini.gemini_md",
+      "name": "install_gemini_md"
+    },
+    {
+      "module": "tokenpak.companion.gemini.gemini_md",
+      "name": "merge_gemini_md"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hook_runner",
+      "name": "dispatch"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hook_runner",
+      "name": "handle_antigravity_event"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hook_runner",
+      "name": "handle_gemini_event"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hook_runner",
+      "name": "main"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "ANTIGRAVITY_EVENTS"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "ANTIGRAVITY_HOOK_KEY"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "GEMINI_EVENTS"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "HOOK_RUNNER_MODULE"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "TOKENPAK_HOOK_MARKER"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "check_antigravity_hooks"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "check_gemini_hooks"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "clean_antigravity_hooks"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "clean_gemini_hooks"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "clean_hooks"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "generate_antigravity_hook_spec"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "generate_gemini_hooks_block"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "install_antigravity_hooks"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "install_gemini_hooks"
+    },
+    {
+      "module": "tokenpak.companion.gemini.hooks",
+      "name": "install_hooks"
+    },
+    {
+      "module": "tokenpak.companion.gemini.launcher",
+      "name": "main"
+    },
+    {
+      "module": "tokenpak.companion.gemini.launcher",
+      "name": "provision_client"
+    },
+    {
+      "module": "tokenpak.companion.gemini.mcp_config",
+      "name": "MCP_MODULE"
+    },
+    {
+      "module": "tokenpak.companion.gemini.mcp_config",
+      "name": "SERVER_NAME"
+    },
+    {
+      "module": "tokenpak.companion.gemini.mcp_config",
+      "name": "build_mcp_env"
+    },
+    {
+      "module": "tokenpak.companion.gemini.mcp_config",
+      "name": "build_server_entry"
+    },
+    {
+      "module": "tokenpak.companion.gemini.mcp_config",
+      "name": "is_mcp_registered"
+    },
+    {
+      "module": "tokenpak.companion.gemini.mcp_config",
+      "name": "register_mcp"
+    },
+    {
+      "module": "tokenpak.companion.gemini.mcp_config",
+      "name": "unregister_mcp"
+    },
+    {
+      "module": "tokenpak.companion.gemini.skills",
+      "name": "bundled_skill_names"
+    },
+    {
+      "module": "tokenpak.companion.gemini.skills",
+      "name": "install_client_skills"
+    },
+    {
+      "module": "tokenpak.companion.gemini.skills",
+      "name": "list_client_skills"
+    },
+    {
+      "module": "tokenpak.companion.gemini.skills",
+      "name": "skills_dir_for_client"
+    },
+    {
+      "module": "tokenpak.companion.gemini.skills",
+      "name": "uninstall_client_skills"
+    },
+    {
+      "module": "tokenpak.companion.gemini.uninstall",
+      "name": "main"
+    },
+    {
+      "module": "tokenpak.companion.gemini.uninstall",
+      "name": "run"
+    },
+    {
       "module": "tokenpak.companion.hooks.pre_send",
       "name": "main"
     },

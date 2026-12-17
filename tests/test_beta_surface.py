@@ -117,7 +117,7 @@ def test_supported_command_help_exits_zero(command, tmp_path):
     )
 
 
-@pytest.mark.parametrize("command", ["claude", "codex"])
+@pytest.mark.parametrize("command", ["claude", "codex", "gemini"])
 def test_companion_help_creates_no_state(command, tmp_path):
     """A help request must not provision anything for the wrapped client."""
     home = tmp_path / f"home-{command}"
