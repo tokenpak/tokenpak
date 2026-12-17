@@ -21,6 +21,7 @@ from tokenpak.proxy._monitor_usage import (
     Usage,
     count,
     estimated_cost,
+    history_db,
     measurement,
     metadata_rows,
     recorded_usage,
@@ -93,6 +94,8 @@ def _aggregate(path: Path | None, target: str) -> tuple[list[_Totals], _Totals]:
     overall = _Totals("TOTAL")
     if path is None:
         return [], overall
+    if not path.is_file():
+        raise FileNotFoundError("request history not found")
     by_model: dict[str, _Totals] = {}
     # The monitor writes local timestamps. Include today and 29 prior dates.
     cutoff = (date.today() - timedelta(days=29)).isoformat()
@@ -137,7 +140,8 @@ def _row(r: _Totals) -> list[str]:
 def run_models(args: argparse.Namespace, path: Path | None) -> int:
     target = args.model or ""
     try:
-        models, total = _aggregate(path, target)
+        # A damaged default ledger is a read error, not an empty history.
+        models, total = _aggregate(history_db(path), target)
     except (OSError, RuntimeError, sqlite3.Error, ValueError):
         message = "Cannot read model usage. Check monitor.db and try again."
         if args.raw:

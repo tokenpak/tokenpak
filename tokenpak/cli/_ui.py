@@ -102,6 +102,21 @@ def console_text(text: str) -> str:
     return text
 
 
+def utf8_argument(value: str) -> str:
+    """Accept a command-line filter only if UTF-8 can encode it.
+
+    A lone surrogate reaches ``sys.argv`` from bytes the platform cannot
+    decode. No stored request can match it, and SQLite cannot bind it.
+    """
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        import argparse
+
+        raise argparse.ArgumentTypeError("expected UTF-8 text") from None
+    return value
+
+
 def _plain_text_error(error: UnicodeError) -> tuple[str, int]:
     if not isinstance(error, UnicodeEncodeError):
         raise error

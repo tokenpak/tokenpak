@@ -18,8 +18,10 @@ from typing import Any
 
 def _default_monitor_db() -> Path | None:
     from tokenpak import _paths
+    from tokenpak.proxy._monitor_usage import history_db
 
-    return _paths.monitor_db()
+    # A damaged default ledger is a read error, not an empty history.
+    return history_db(_paths.monitor_db())
 
 
 def run_cache_audit(
@@ -38,7 +40,12 @@ def run_cache_audit(
 def cmd_cache_audit(args: Any) -> int | None:
     """CLI handler for ``tokenpak cache-audit``."""
     try:
-        db_path = Path(args.db).expanduser() if getattr(args, "db", None) else _default_monitor_db()
+        selected = getattr(args, "db", None)
+        db_path = Path(selected).expanduser() if selected is not None else _default_monitor_db()
+        if db_path is not None and not db_path.is_file():
+            # The library reports a missing file as no history yet. A path
+            # from --db, or a damaged default ledger, is a read error instead.
+            raise FileNotFoundError("request history not found")
         hours = None if getattr(args, "all_time", False) else getattr(args, "hours", 24)
         report = run_cache_audit(
             db_path,
@@ -168,6 +175,8 @@ def cmd_cache_audit(args: Any) -> int | None:
 
 
 def build_cache_audit_parser(subparsers: Any) -> argparse.ArgumentParser:
+    from tokenpak.cli._ui import utf8_argument
+
     p: argparse.ArgumentParser = subparsers.add_parser(
         "cache-audit",
         help="Prompt-cache forensics: hit rate, net cache savings, and invalidation root causes",
@@ -176,8 +185,8 @@ def build_cache_audit_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument(
         "--all", dest="all_time", action="store_true", help="Inspect full monitor.db history"
     )
-    p.add_argument("--model", default="", help="Filter by exact model ID")
-    p.add_argument("--session", default="", help="Filter by session ID")
+    p.add_argument("--model", default="", type=utf8_argument, help="Filter by exact model ID")
+    p.add_argument("--session", default="", type=utf8_argument, help="Filter by session ID")
     p.add_argument("--db", default=None, help="Explicit monitor.db path")
     p.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output")
     p.set_defaults(func=cmd_cache_audit)

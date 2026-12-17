@@ -329,35 +329,74 @@ def _savings_cutoff(days: int) -> str:
     return _date_cutoff(min(date.today().toordinal() - 1, max(0, days - 1)))
 
 
+# The cost bases whose estimated_cost is a rate estimate. Rows with another
+# basis (subscription billing, unknown route cost, failed requests) store a
+# placeholder that is not a cost. Keep this list equal to the one in
+# tokenpak.proxy._monitor_usage.estimated_cost, which local receipts use.
+_PRICED_COST_BASES = (
+    "provider_usage_rate_estimate",
+    "mixed_usage_rate_estimate",
+    "local_usage_rate_estimate",
+)
+
+
 def _savings_totals(conn: sqlite3.Connection, since: str) -> _SavingsTotals:
-    # Each request contributes to the observed hit rate, but only proxy-managed
-    # work contributes to the estimated reduction. Group once so a concurrent
-    # commit cannot move the denominator between queries.
+    """Total successful requests the way their local receipts read them.
+
+    The cache read of a request is the provider's count when the provider
+    reported usage, else the monitor's count. Each request with a known
+    cache read contributes to the hit rate. Only rows with a priced cost
+    basis contribute dollars, and only proxy-managed rows contribute
+    savings. A column that older stores lack takes the value its rows had
+    before the column existed. Group once so a concurrent commit cannot move
+    the denominator between queries.
+    """
     columns = {r[1] for r in conn.execute("PRAGMA table_info(requests)")}
-    sql = """SELECT model, COUNT(*) AS observations,
-                    COALESCE(SUM(estimated_cost), 0) AS actual_cost,
+    if {"provider_usage_source", "provider_cache_read_tokens"} <= columns:
+        read = (
+            "CASE WHEN provider_usage_source = 'provider_usage_object'"
+            " AND provider_cache_read_tokens IS NOT NULL"
+            " THEN provider_cache_read_tokens ELSE cache_read_tokens END"
+        )
+    else:
+        read = "cache_read_tokens"
+    # Rows written before cost_basis existed hold rate estimates. NULL and
+    # the migration default '' mean the same. Any other value is unpriced.
+    priced = (
+        "(cost_basis IS NULL OR cost_basis IN ('', "
+        + ", ".join(f"'{basis}'" for basis in _PRICED_COST_BASES)
+        + "))"
+        if "cost_basis" in columns
+        else "1"
+    )
+    # Before the origin column existed, all rows were proxy-managed.
+    proxy = "cache_origin = 'proxy'" if "cache_origin" in columns else "1"
+    # The telemetry report does not depend on output token counts.
+    output = "output_tokens" if "output_tokens" in columns else "NULL"
+    sql = f"""SELECT model, COUNT(*) AS observations,
+                    COALESCE(SUM(CASE WHEN priced THEN estimated_cost END), 0) AS actual_cost,
                     SUM(CASE WHEN typeof(input_tokens) = 'integer' AND input_tokens > 0
                           THEN input_tokens ELSE 0 END) AS total_input,
                     SUM(CASE WHEN typeof(output_tokens) = 'integer' AND output_tokens > 0
                           THEN output_tokens ELSE 0 END) AS total_output,
-                    COUNT(CASE WHEN typeof(cache_read_tokens) = 'integer'
-                          AND cache_read_tokens >= 0 THEN 1 END) AS tracked,
-                    COUNT(CASE WHEN typeof(cache_read_tokens) = 'integer'
-                          AND cache_read_tokens > 0 THEN 1 END) AS hits,
-                    SUM(CASE WHEN cache_origin = 'proxy'
-                          AND typeof(cache_read_tokens) = 'integer' AND cache_read_tokens > 0
-                          THEN cache_read_tokens ELSE 0 END) AS cache_read,
-                    SUM(CASE WHEN cache_origin = 'proxy'
-                          AND typeof(compressed_tokens) = 'integer' AND compressed_tokens > 0
-                          THEN compressed_tokens ELSE 0 END) AS compressed
-             FROM requests WHERE timestamp >= ? AND status_code BETWEEN 200 AND 299
+                    COUNT(CASE WHEN typeof(read_tokens) = 'integer'
+                          AND read_tokens >= 0 THEN 1 END) AS tracked,
+                    COUNT(CASE WHEN typeof(read_tokens) = 'integer'
+                          AND read_tokens > 0 THEN 1 END) AS hits,
+                    SUM(CASE WHEN proxy AND typeof(read_tokens) = 'integer' AND read_tokens > 0
+                          THEN read_tokens ELSE 0 END) AS cache_read,
+                    SUM(CASE WHEN proxy AND typeof(compressed_tokens) = 'integer'
+                          AND compressed_tokens > 0 THEN compressed_tokens ELSE 0 END) AS compressed,
+                    SUM(CASE WHEN priced AND proxy AND typeof(read_tokens) = 'integer'
+                          AND read_tokens > 0 THEN read_tokens ELSE 0 END) AS priced_cache_read,
+                    SUM(CASE WHEN priced AND proxy AND typeof(compressed_tokens) = 'integer'
+                          AND compressed_tokens > 0 THEN compressed_tokens ELSE 0 END)
+                          AS priced_compressed
+             FROM (SELECT model, estimated_cost, input_tokens, {output} AS output_tokens,
+                          {read} AS read_tokens, compressed_tokens,
+                          {priced} AS priced, {proxy} AS proxy
+                   FROM requests WHERE timestamp >= ? AND status_code BETWEEN 200 AND 299)
              GROUP BY model"""
-    if "cache_origin" not in columns:
-        # Before the origin column existed, all rows were proxy-managed.
-        sql = sql.replace("cache_origin = 'proxy'", "1")
-    if "output_tokens" not in columns:
-        # The telemetry report does not depend on output token counts.
-        sql = sql.replace("output_tokens", "NULL")
     rows = conn.execute(sql, (since,))
 
     result = _SavingsTotals()
@@ -370,11 +409,12 @@ def _savings_totals(conn: sqlite3.Connection, since: str) -> _SavingsTotals:
         result.hits += row["hits"]
         result.compressed += row["compressed"]
         result.cache_read += row["cache_read"]
-        if row["compressed"] or row["cache_read"]:
+        # Dollars saved are counted only where dollars spent are counted.
+        if row["priced_compressed"] or row["priced_cache_read"]:
             result.savings_amount += _bucket_savings_usd(
                 row["model"] if isinstance(row["model"], str) else "",
-                row["compressed"],
-                row["cache_read"],
+                row["priced_compressed"],
+                row["priced_cache_read"],
             )
     return result
 
@@ -390,8 +430,12 @@ def get_savings_report(db_path: str | Path | None = None, days: int = 30) -> Sav
     same exclusion the live proxy's own savings accounting applies
     (``tokenpak.proxy.monitor.Monitor.get_savings_report``) — because that
     savings was not caused by this product. ``total_cost`` and
-    ``cache_hit_rate`` are reported across all rows regardless of origin,
-    since those are observed totals, not an attribution claim.
+    ``cache_hit_rate`` are reported across all successful rows regardless of
+    origin, since those are observed totals, not an attribution claim.
+    ``total_cost`` and ``savings_amount`` leave out rows whose ``cost_basis``
+    marks the stored cost as a placeholder, such as subscription billing.
+    ``cache_hit_rate`` is the share of requests with a known cache read that
+    read from the cache, using the provider's count when it reported usage.
     """
     try:
         conn = _get_conn(db_path)

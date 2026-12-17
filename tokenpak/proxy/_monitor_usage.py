@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import math
+import os
 import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Mapping
 
 from tokenpak.services.providers._registry import get_input_tokens_include_cache
@@ -22,6 +24,30 @@ USAGE_COLUMNS = (
     "provider_usage_source",
     "provider_usage_provider",
 )
+
+
+def history_db(selected: Path | None) -> Path | None:
+    """Keep a damaged default ledger apart from a fresh installation.
+
+    ``selected`` is the shared resolver's answer, which skips every database
+    it cannot use. When it found none, return the first default candidate
+    that exists anyway (corrupt, unreadable, empty or without a ``requests``
+    table), so a local report fails with a read error instead of reporting
+    no history. ``None`` means that no candidate exists.
+    """
+    if selected is not None:
+        return selected
+    from tokenpak import _paths
+
+    for candidate in _paths._monitor_db_candidates():
+        try:
+            os.lstat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            pass  # present, but not even its metadata can be read
+        return candidate
+    return None
 
 
 def history_select(available: set[str], *, reroute: bool = False) -> str:
