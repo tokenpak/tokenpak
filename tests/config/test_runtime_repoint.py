@@ -33,6 +33,7 @@ from tokenpak.core import config_loader
 def homes(tmp_path, monkeypatch):
     """Fake $HOME with no TokenPak dirs; returns (canonical, legacy) paths."""
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("TOKENPAK_HOME", raising=False)
     monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
     monkeypatch.setattr(config_loader, "_config", None)
