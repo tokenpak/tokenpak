@@ -9,6 +9,16 @@ from tokenpak.core.validation.frontmatter import FrontmatterDiagnostics, parse_f
 from .base import ConnectorConfig, RemoteFile
 from .local import LocalConnector
 
+# A target or alias stays on one line and stops at "]" or at a new "[[", so a
+# literal "[[" earlier on the line, such as one in inline code, does not
+# swallow a later link or embed.
+_WIKI_LINK = re.compile(
+    r"\[\["
+    r"((?:(?!\[\[)[^\]|\r\n])+)"  # target
+    r"(?:\|(?:(?!\[\[)[^\]\r\n])*)?"  # optional alias
+    r"\]\]"
+)
+
 
 class ObsidianConnector(LocalConnector):
     """
@@ -81,7 +91,7 @@ class ObsidianConnector(LocalConnector):
         """Extract wiki-links from content."""
         # Embeds use the same brackets as notes. A single pass keeps each
         # occurrence exactly once, including intentional repeated references.
-        return re.findall(r"\[\[([^\]|\r\n]+)(?:\|[^\]\r\n]*)?\]\]", content)
+        return _WIKI_LINK.findall(content)
 
     def extract_frontmatter(self, content: str, strict: bool = False) -> dict[str, Any]:
         """Extract YAML frontmatter from content.
