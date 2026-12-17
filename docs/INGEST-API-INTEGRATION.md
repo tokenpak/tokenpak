@@ -13,7 +13,9 @@ ledger and spend guard.
 
 The standalone app is included in the `serve` extra. Use the same base URL
 and authentication settings as the service you are calling. Send UTF-8 JSON
-with `Content-Type: application/json`.
+with `Content-Type: application/json`. The threaded proxy refuses any other
+media type with HTTP 415, and refuses a request with an `Origin` header, which
+browsers send, with HTTP 403, so a web page cannot record usage in your profile.
 
 ## Start with one event
 
@@ -32,7 +34,9 @@ The server confirms the ID after it syncs the entry.
 The required fields are a nonempty model name, a nonnegative integer token
 count and a finite nonnegative cost in USD. Send numbers as JSON numbers.
 Zero is valid. You can include `agent`, `provider`, `session_id` and an
-`extra` object. Omit the ISO 8601 timestamp to use the current UTC time.
+`extra` object. Objects and arrays in an entry can nest 64 levels deep, the
+entry itself being the first. Omit the ISO 8601 timestamp to use the current
+UTC time.
 
 Omit `id` to get a generated UUID, or provide your own nonempty string.
 Repeated IDs are allowed. Use a unique ID per event if you need to reconcile
@@ -62,14 +66,19 @@ $0.25 for the two examples above.
 Each entry is one JSON line in `<active TokenPak home>/entries/YYYY-MM-DD.jsonl`.
 The file uses the calendar date in the supplied timestamp. Set
 `TOKENPAK_ENTRIES_DIR` to choose an explicit directory for both ingest
-and query. Include only the metadata you want stored in plaintext.
+and query. Include only the metadata you want stored in plaintext. The query
+routes read lines that end in `\n`, `\r\n` or `\r`. They skip, and log, a line
+that is not a JSON object or nests deeper than the ingest limit, and return
+HTTP 500 when a total is too large for a floating-point number.
 
 ## Handle failures without duplicating a batch
 
 - A malformed request or a validation error returns a 4xx response before
   the first write. Correct the input before retrying.
 - Consecutive entries for the same date in a batch are
-  flushed and synced together. A storage failure returns HTTP 500. The
+  flushed and synced together. On Linux and macOS, a new entries directory
+  or day file is also synced in its parent directory before the IDs are
+  returned. A storage failure returns HTTP 500. The
   response includes `ids` for the confirmed prefix, `failed_index` for the
   first unconfirmed position (zero-based), and `unconfirmed` for the number
   of attempted writes without confirmation. The standalone app nests these

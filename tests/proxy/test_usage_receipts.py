@@ -102,6 +102,7 @@ def test_receipts_round_trip_through_the_actual_proxy(state, tmp_path):
 )
 def test_unreadable_or_oversize_body(state, tmp_path, size, raw, status):
     headers = Message()
+    headers["Content-Type"] = "application/json"
     headers["Content-Length"] = size
     assert _read_usage(state, "/ingest", headers, io.BytesIO(raw))[0] == status
     assert not (tmp_path / "entries").exists()
@@ -167,6 +168,7 @@ def test_legacy_routes_share_the_counter_and_destination(state, tmp_path):
     legacy._ingest_batch({"events": [EVENT, EVENT]})
     body = json.dumps([EVENT]).encode()
     legacy.rfile = io.BytesIO(body)
+    legacy.headers["Content-Type"] = "application/json"
     legacy.headers["Content-Length"] = str(len(body))
     legacy._ingest("/ingest/batch")
     assert [entry["id"] for entry in _rows(tmp_path / "entries")] == received
@@ -289,11 +291,15 @@ def test_full_batch_syncs_once_and_counts_all_receipts(state, tmp_path, monkeypa
         calls.append(fd)
         original(fd)
 
+    directories = []
     with monkeypatch.context() as patch:
+        # Directory syncs also call os.fsync on POSIX; count the file syncs alone.
+        patch.setattr(_entries, "_sync_directory", directories.append)
         patch.setattr(_entries.os, "fsync", track)
         status, result = _save_usage(state, "/ingest/batch", [EVENT] * 1000)
     assert status == 200
     assert len(calls) == 1 and len(set(result["ids"])) == 1000
+    assert directories == [tmp_path, tmp_path / "entries"]
     assert [row["id"] for row in _rows(tmp_path / "entries")] == result["ids"]
     assert state.session["ingest_entries"] == 1000
 
@@ -311,6 +317,8 @@ def test_sync_failure_withholds_the_entire_unconfirmed_day(state, tmp_path, monk
         original(fd)
 
     with monkeypatch.context() as patch:
+        # Fail the second file sync on every platform, not a directory sync.
+        patch.setattr(_entries, "_sync_directory", lambda folder: None)
         patch.setattr(_entries.os, "fsync", fail_second)
         status, result = _save_usage(state, "/ingest/batch", [first, next_day, next_day, EVENT])
     assert status == 500 and result["status"] == "partial"
@@ -326,3 +334,166 @@ def test_recheck_the_tail_after_an_external_append(state, tmp_path):
         stream.write(b'{"id":"external"}')
     assert _save_usage(state, "/ingest", dict(EVENT, id="last"))[0] == 200
     assert [row["id"] for row in _rows(folder)] == ["first", "external", "last"]
+
+
+def _serve(state):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ProxyHandler)
+    server.proxy_server = state
+    runner = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+    runner.start()
+    return server, runner
+
+
+def _raw_post(port, path, body, headers):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("POST", path, body, {**headers, "Content-Length": str(len(body))})
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
+REFUSED = [
+    # A cross-origin "simple" request needs no preflight, so the Origin header decides.
+    ({"Content-Type": "text/plain;charset=UTF-8", "Origin": "https://evil.example"}, 403),
+    ({"Content-Type": "application/json", "Origin": "https://evil.example"}, 403),
+    ({"Content-Type": "application/json", "Origin": "null"}, 403),
+    ({"Content-Type": "application/json", "Origin": ""}, 403),
+    ({"Content-Type": "application/x-www-form-urlencoded"}, 415),
+    ({"Content-Type": "multipart/form-data; boundary=x"}, 415),
+    ({"Content-Type": "text/plain"}, 415),
+    ({"Content-Type": "application/jsonl"}, 415),
+    ({}, 415),
+]
+
+
+@pytest.mark.parametrize("path", ["/ingest", "/ingest/batch", "/ingest/batch?x=1"])
+def test_browser_origins_and_other_media_types_never_write(state, tmp_path, path):
+    body = json.dumps([EVENT] if "batch" in path else EVENT).encode()
+    server, runner = _serve(state)
+    try:
+        for headers, expected in REFUSED:
+            status, result = _raw_post(server.server_port, path, body, headers)
+            assert (status, "ids" in result) == (expected, False), headers
+        assert not (tmp_path / "entries").exists()
+        assert state.session["ingest_entries"] == 0
+        for media in ("application/json; charset=utf-8", "Application/JSON"):
+            status, result = _raw_post(server.server_port, path, body, {"Content-Type": media})
+            assert status == 200 and len(result["ids"]) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        runner.join(5)
+    assert len(_rows(tmp_path / "entries")) == state.session["ingest_entries"] == 2
+
+
+@pytest.mark.parametrize(("headers", "expected"), REFUSED)
+def test_legacy_route_refuses_browser_origins_and_other_media_types(
+    state, tmp_path, headers, expected
+):
+    sent = []
+
+    class Legacy(ProxyRoutesMixin):
+        _ps = state
+
+        def _send_json(self, data, *, status=200):
+            sent.append((status, data))
+
+    legacy = Legacy()
+    body = json.dumps(EVENT).encode()
+    legacy.headers = Message()
+    for key, value in {**headers, "Content-Length": str(len(body))}.items():
+        legacy.headers[key] = value
+    legacy.rfile = io.BytesIO(body)
+    legacy._ingest("/ingest")
+    assert [status for status, _ in sent] == [expected]
+    assert not (tmp_path / "entries").exists()
+
+
+def _depth(levels):
+    value = 1
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def test_nesting_limit_is_checked_before_any_write(state, tmp_path):
+    # The entry object is level 1 and extra is level 2.
+    allowed = dict(EVENT, extra={"labels": _depth(_entries.MAX_DEPTH - 2)})
+    for levels in (_entries.MAX_DEPTH - 1, 100, 900):
+        deep = dict(EVENT, extra={"labels": _depth(levels)})
+        status, result = _save_usage(state, "/ingest/batch", [EVENT, deep])
+        assert status == 422 and result["failed_index"] == 1, levels
+        assert "nest" in result["error"]
+        assert not (tmp_path / "entries").exists()
+    deep_unknown_field = dict(EVENT, more={"a": _depth(_entries.MAX_DEPTH)})
+    assert _save_usage(state, "/ingest", deep_unknown_field)[0] == 422
+    assert _save_usage(state, "/ingest", allowed)[0] == 200
+    assert _rows(tmp_path / "entries")[0]["extra"] == allowed["extra"]
+
+
+def test_final_byte_is_checked_even_when_size_and_times_match(state, tmp_path):
+    """An external rewrite can keep the size and modification time of the log."""
+    import os
+
+    folder = tmp_path / "entries"
+    assert _save_usage(state, "/ingest", dict(EVENT, id="first"))[0] == 200
+    logfile = folder / f"{DAY}.jsonl"
+    before = os.stat(logfile)
+    with logfile.open("r+b") as stream:
+        stream.seek(-1, os.SEEK_END)
+        stream.write(b" ")
+    os.utime(logfile, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = os.stat(logfile)
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert _save_usage(state, "/ingest", dict(EVENT, id="second"))[0] == 200
+    assert [row["id"] for row in _rows(folder)] == ["first", "second"]
+
+
+def test_new_directory_entries_are_synced_before_receipts(state, tmp_path, monkeypatch):
+    synced = []
+    monkeypatch.setattr(_entries, "_sync_directory", synced.append)
+    folder = tmp_path / "a" / "b" / "entries"
+    assert _entries.save([EVENT], folder)[0] == 200
+    # Each created directory is recorded in its parent; the new day file in its folder.
+    assert synced == [tmp_path, tmp_path / "a", tmp_path / "a" / "b", folder]
+    synced.clear()
+    assert _entries.save([EVENT, EVENT], folder)[0] == 200
+    assert synced == []
+    next_day = dict(EVENT, timestamp="2026-03-05T00:00:00Z")
+    assert _entries.save([EVENT, next_day], folder)[0] == 200
+    assert synced == [folder]
+
+
+def test_directory_sync_failure_withholds_receipts_until_a_later_sync(state, tmp_path, monkeypatch):
+    synced = []
+
+    def fail_once(folder):
+        synced.append(folder)
+        if len(synced) == 1:
+            raise OSError("directory sync failed")
+
+    monkeypatch.setattr(_entries, "_sync_directory", fail_once)
+    folder = tmp_path / "entries"
+    status, result = _save_usage(state, "/ingest", dict(EVENT, id="unconfirmed"))
+    assert status == 500 and result["ids"] == [] and result["unconfirmed"] == 1
+    assert state.session["ingest_entries"] == 0
+    # The next writer repeats the pending syncs before it confirms anything.
+    status, result = _save_usage(state, "/ingest", dict(EVENT, id="confirmed"))
+    assert status == 200 and result["ids"] == ["confirmed"]
+    assert synced == [tmp_path, tmp_path, folder]
+    assert [row["id"] for row in _rows(folder)] == ["unconfirmed", "confirmed"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no directory fsync")
+def test_directory_sync_uses_the_real_directory_on_posix(tmp_path):
+    _entries._sync_directory(tmp_path)
+    with pytest.raises(OSError):
+        _entries._sync_directory(tmp_path / "missing")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_directory_sync_is_skipped_on_windows(tmp_path):
+    # Opening a directory as a file fails on Windows, so a real attempt would raise.
+    _entries._sync_directory(tmp_path / "missing")

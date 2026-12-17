@@ -20,6 +20,9 @@ from typing import Any, BinaryIO
 from tokenpak import _paths
 
 MAX_ENTRIES = 1000
+# Supported nesting of objects and arrays in one entry, the entry object being
+# level 1. The query API renders this depth with room to spare.
+MAX_DEPTH = 64
 _APPEND_LOCK = threading.Lock()
 
 
@@ -38,6 +41,24 @@ def _number(value: object) -> bool:
         return False
 
 
+def too_deep(value: object, limit: int = MAX_DEPTH) -> bool:
+    """Return True when objects and arrays nest deeper than ``limit`` levels."""
+    pending = [(value, 1)]
+    while pending:
+        item, level = pending.pop()
+        children: Iterable[object]
+        if isinstance(item, dict):
+            children = item.values()
+        elif isinstance(item, (list, tuple)):
+            children = item
+        else:
+            continue
+        if level > limit:
+            return True
+        pending.extend((child, level + 1) for child in children)
+    return False
+
+
 def _encode(entry: dict[str, Any]) -> bytes:
     try:
         return json.dumps(entry, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode(
@@ -49,6 +70,8 @@ def _encode(entry: dict[str, Any]) -> bytes:
 
 def validate(entry: dict[str, Any]) -> None:
     """Validate before the first write, including fields read by the query API."""
+    if too_deep(entry):
+        raise ValueError(f"entry values must nest at most {MAX_DEPTH} levels")
     model = entry.get("model")
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model must be a nonempty string")
@@ -85,11 +108,43 @@ def validate(entry: dict[str, Any]) -> None:
     _encode(entry)
 
 
+# Directories whose new entries this process has not yet synced, in order.
+# Only accessed under _writer. A failed sync stays here for the next writer.
+_UNSYNCED: dict[Path, None] = {}
+
+
+def _sync_directory(folder: Path) -> None:
+    """Make a new directory entry in ``folder`` durable before a receipt."""
+    if sys.platform == "win32":
+        # Not supported: Windows cannot open a directory for fsync without
+        # backup semantics. File data is still synced before every receipt.
+        return
+    descriptor = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _sync_new_entries() -> None:
+    for folder in list(_UNSYNCED):
+        _sync_directory(folder)
+        del _UNSYNCED[folder]
+
+
 @contextmanager
 def _writer(folder: Path) -> Iterator[None]:
     """Serialize whole records across threads and cooperating worker processes."""
     with _APPEND_LOCK:
+        missing = []
+        for candidate in (folder, *folder.parents):
+            if candidate.exists():
+                break
+            missing.append(candidate)
         folder.mkdir(parents=True, exist_ok=True)
+        # Each new directory is an entry in its parent, outermost first.
+        for created in reversed(missing):
+            _UNSYNCED[created.parent] = None
         # Keep this file in place so every writer locks the same inode.
         # Closing the descriptor releases either OS lock, including on errors.
         with (folder / ".ingest.lock").open("a+b") as lock:
@@ -105,33 +160,25 @@ def _writer(folder: Path) -> Iterator[None]:
             yield
 
 
-# A single file identity and size, never a path, payload or open descriptor.
-# Only accessed under _writer. Any external modification triggers a fresh read.
-_last_synced: tuple[int, int, int, int, int] | None = None
-
-
-def _identity(stat: os.stat_result) -> tuple[int, int, int, int, int]:
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-
 @contextmanager
 def _day_file(path: Path) -> Iterator[BinaryIO]:
-    """Avoid reopening the log for reading on every single-entry append."""
-    global _last_synced
+    """Append whole lines and sync them, with any new directory entry, before receipts."""
+    if not path.exists():
+        # A link to a missing file creates its target beside the target's path.
+        _UNSYNCED[Path(os.path.realpath(path)).parent if path.is_symlink() else path.parent] = None
     with path.open("ab") as stream:
-        current = os.fstat(stream.fileno())
-        if current.st_size and (not current.st_ino or _identity(current) != _last_synced):
+        # Another program can rewrite the log and keep its size and times, so
+        # always check the final byte rather than trusting file metadata.
+        if os.fstat(stream.fileno()).st_size:
             with path.open("rb") as prior:
                 prior.seek(-1, os.SEEK_END)
                 if prior.read(1) != b"\n":
                     if stream.write(b"\n") != 1:
                         raise OSError("short usage entry separator write")
-        _last_synced = None
         yield stream
         stream.flush()
         os.fsync(stream.fileno())
-        written = os.fstat(stream.fileno())
-    _last_synced = _identity(written)
+    _sync_new_entries()
 
 
 def _with_time(entry: dict[str, Any]) -> dict[str, Any]:
@@ -162,7 +209,6 @@ def save(
     write: Callable[[dict[str, Any], BinaryIO], str] = write_line,
 ) -> tuple[int, dict[str, Any]]:
     """Serialize one request. Sync consecutive entries for the same day together."""
-    global _last_synced
     ids: list[str] = []
     attempted = 0
     try:
@@ -180,8 +226,7 @@ def save(
                 ids.extend(pending)
                 if attempted != len(ids):
                     # A failed write can leave a partial line after the confirmed
-                    # prefix. Recheck the tail before the next writer appends.
-                    _last_synced = None
+                    # prefix. The next writer checks the final byte first.
                     break
             else:
                 return 200, {"status": "ok", "ids": ids}

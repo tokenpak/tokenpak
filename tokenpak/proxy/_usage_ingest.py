@@ -49,7 +49,12 @@ def _save_usage(ps: ProxyServer, path: str, payload: object) -> tuple[int, dict[
 def _read_usage(
     ps: ProxyServer, path: str, headers: Message, stream: BinaryIO
 ) -> tuple[int, dict[str, Any]]:
-    """Read a bounded JSON body without involving a provider or the monitor DB."""
+    """Read a bounded JSON body without involving a provider or the monitor DB.
+
+    A browser page on any site can send a "simple" cross-origin POST, such as
+    ``text/plain``, without a preflight. Refuse every request that carries an
+    ``Origin`` header and every media type other than JSON before parsing it.
+    """
     try:
         size = int(headers.get("Content-Length", "0"))
     except (ValueError, TypeError):
@@ -61,6 +66,12 @@ def _read_usage(
     raw = stream.read(size)
     if len(raw) != size:
         return 400, {"error": "incomplete request body"}
+    # Checked after the read, so the client receives the refusal rather than a
+    # connection reset from closing a socket with unread data.
+    if headers.get("Origin") is not None:
+        return 403, {"error": "browser_origin_forbidden"}
+    if headers.get_content_type() != "application/json":
+        return 415, {"error": "expected Content-Type: application/json"}
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (ValueError, OverflowError, RecursionError):
