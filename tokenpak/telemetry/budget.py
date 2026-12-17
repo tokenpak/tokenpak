@@ -32,6 +32,7 @@ from typing import Any, Optional, TypedDict, cast
 from tokenpak.telemetry._budget_settings import (
     read_settings,
     settings_path,
+    share_reached,
     update_settings,
     validate_settings,
 )
@@ -300,13 +301,21 @@ class BudgetTracker:
 
     def get_status(self, period: str = "daily") -> Optional[BudgetStatus]:
         """Return BudgetStatus for the period, or None if no limit is configured."""
-        limit = self.config.daily_limit_usd if period == "daily" else self.config.monthly_limit_usd
-        if limit is None:
+        field = "daily_limit_usd" if period == "daily" else "monthly_limit_usd"
+        if getattr(self.config, field) is None:
             return None
+        # Refuse what budget_config.yaml refuses, naming the field, instead of
+        # reporting NaN or raising OverflowError for an integer such as 10**400.
+        checked = validate_settings(
+            {field: getattr(self.config, field), "alert_at_percent": self.config.alert_at_percent}
+        )
+        limit = checked[field]
         spent = self.total_spent(period)
+        if not math.isfinite(spent):
+            raise ValueError("Spend is outside the supported numeric range.")
         remaining = max(0.0, limit - spent)
-        pct = (spent / limit * 100) if limit > 0 else 0.0
-        alert = pct >= self.config.alert_at_percent
+        pct = spent / limit * 100
+        alert = share_reached(spent, limit, checked["alert_at_percent"])
         return BudgetStatus(
             period=period,
             limit_usd=limit,

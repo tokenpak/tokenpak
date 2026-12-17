@@ -13,8 +13,10 @@ from typing import Any, ContextManager, Optional
 
 from tokenpak.telemetry._budget_settings import (
     BudgetSettingsError,
+    compare_share,
     read_settings,
     settings_path,
+    share_reached,
     update_settings,
     validate_settings,
 )
@@ -163,6 +165,7 @@ def print_budget_status(raw: bool = False) -> None:
         return
 
     hard_stop = cfg.get("hard_stop", False)
+    measured = {"daily": daily_spent, "monthly": monthly_spent}
     print("TOKENPAK  |  Budget Status")
     print(SEP)
     if hard_stop:
@@ -182,13 +185,16 @@ def print_budget_status(raw: bool = False) -> None:
             bar_filled = int(min(100, pct) / 5) if pct is not None else 0
             bar = "█" * bar_filled + "░" * (20 - bar_filled)
             warn_pct = float(cfg.get("warn_at_percent", 95.0))
+            # Compare the unrounded decimal spend: the 0.1 percent display
+            # rounding must not raise a label early or a float ratio miss one.
+            amount = measured[period_name]
             alert = (
                 "🔴 OVER BUDGET"
-                if pct is not None and pct >= 100
+                if share_reached(amount, limit_f, 100)
                 else (
                     "🟠 ALERT"
-                    if pct is not None and pct >= warn_pct
-                    else ("⚠ WARNING" if pct is not None and pct >= alert_pct else "")
+                    if share_reached(amount, limit_f, warn_pct)
+                    else ("⚠ WARNING" if share_reached(amount, limit_f, alert_pct) else "")
                 )
             )
             print(f"  {label}:")
@@ -312,8 +318,14 @@ def print_budget_forecast(raw: bool = False) -> None:
     print(f"  {'Projected Total:':<28}{_fmt_cost(data['projected_total_usd'])}")
     if monthly_limit:
         limit_f = float(monthly_limit)
-        pct = data["projected_total_usd"] / limit_f * 100 if limit_f else 0
-        status = "⚠ OVER BUDGET" if pct > 100 else ("⚠ CLOSE" if pct > 80 else "✓ OK")
+        projected = data["projected_total_usd"]
+        pct = projected / limit_f * 100 if limit_f else 0
+        if compare_share(projected, limit_f, 100) == 1:
+            status = "⚠ OVER BUDGET"
+        elif compare_share(projected, limit_f, 80) == 1:
+            status = "⚠ CLOSE"
+        else:
+            status = "✓ OK"
         print(f"  {'Monthly Limit:':<28}{_fmt_cost(limit_f)}")
         print(f"  {'Forecast vs Limit:':<28}{pct:.1f}% {status}")
     print()

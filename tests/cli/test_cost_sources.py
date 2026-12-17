@@ -7,7 +7,9 @@ import argparse
 import csv
 import io
 import json
+import math
 import sqlite3
+import sys
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
 
@@ -350,3 +352,214 @@ def test_text_reports_escape_unprintable_model_and_legacy_encoding(home):
             args.func(args)
     assert "2.0000" in out.getvalue()
     assert out.getvalue().count(r"\u6e2c\u8a66\nmodel") == 2
+
+
+# Spend exactly at the alert percentage in decimal. In binary floating point
+# each ratio but the 50 and 100 percent controls falls just below it, so
+# 4.52 / 5.65 * 100 is 79.99999999999999.
+AT_THRESHOLD = [
+    (5.65, 80.0, 4.52),
+    (0.2, 75.0, 0.15),
+    (0.1, 90.0, 0.09),
+    (2.2, 95.0, 2.09),
+    (10.0, 50.0, 5.0),
+    (3.3, 100.0, 3.3),
+]
+NEAR_THRESHOLD = {
+    "cent below": (lambda at: round(at - 0.01, 2), False),
+    "float below": (lambda at: math.nextafter(at, 0), False),
+    "exactly at": (lambda at: at, True),
+    "float above": (lambda at: math.nextafter(at, math.inf), True),
+    "cent above": (lambda at: round(at + 0.01, 2), True),
+}
+
+
+@pytest.mark.parametrize("where", list(NEAR_THRESHOLD))
+@pytest.mark.parametrize("limit,percent,at", AT_THRESHOLD)
+def test_inclusive_alert_compares_decimal_amounts(home, capsys, limit, percent, at, where):
+    move, expected = NEAR_THRESHOLD[where]
+    spent = move(at)
+    save_budget_config(BudgetConfig(limit, limit, percent))
+    monitor(home / "monitor.db", [("model", spent, 200, "provider_usage_rate_estimate")])
+    for limits in (
+        report(capsys, "budget", "status"),
+        report(capsys, "budget", "show"),
+        report(capsys, "cost", "show-budget"),
+        report(capsys, "cost", "--local")["budget"],
+    ):
+        for period in ("daily", "monthly"):
+            assert limits[period]["spent_usd"] == spent
+            assert limits[period]["alert_triggered"] is expected
+    assert ("ALERT" in run(capsys, "budget", "status")) is expected
+    assert ("ALERT" in run(capsys, "cost", "--local")) is expected
+    with closing(BudgetTracker(BudgetConfig(limit, limit, percent))) as tracker:
+        tracker.record_spend(spent, request_id="boundary")
+        for period in ("daily", "monthly"):
+            status = tracker.get_status(period)
+            assert status is not None and status.alert_triggered is expected
+            assert status.to_dict()["alert_triggered"] is expected
+
+
+@pytest.mark.parametrize(
+    "spent,label",
+    [
+        (4.519, ""),  # 79.98 percent is shown as 80.0
+        (4.52, "WARNING"),  # exactly 80 percent
+        (5.3674, "WARNING"),  # 94.998 percent is shown as 95.0
+        (5.3675, "ALERT"),  # exactly 95 percent
+        (5.6499, "ALERT"),  # 99.998 percent is shown as 100.0
+        (5.65, "OVER BUDGET"),
+    ],
+)
+def test_status_labels_use_unrounded_decimal_spend(home, capsys, spent, label):
+    from tokenpak.cli.commands import budget as command
+
+    save_budget_config(BudgetConfig(daily_limit_usd=5.65, alert_at_percent=80))
+    monitor(home / "monitor.db", [("model", spent, 200, "")])
+    command.print_budget_status()
+    progress = next(line for line in capsys.readouterr().out.splitlines() if "Progress:" in line)
+    found = [name for name in ("WARNING", "OVER BUDGET", "ALERT") if name in progress]
+    assert found == ([label] if label else [])
+
+
+@pytest.mark.parametrize(
+    "projected,status",
+    [(0.5599, "OK"), (0.56, "OK"), (0.5601, "CLOSE"), (0.7, "CLOSE"), (0.7001, "OVER BUDGET")],
+)
+def test_forecast_thresholds_compare_decimal_amounts(monkeypatch, capsys, projected, status):
+    from tokenpak.cli.commands import budget as command
+
+    # 0.56 / 0.7 * 100 is 80.00000000000001 in binary floating point.
+    forecast = dict.fromkeys(
+        ("daily_avg_usd", "already_spent_usd", "projected_additional_usd"), 0.0
+    )
+    forecast.update(basis_days=7, days_remaining=0, projected_total_usd=projected)
+    monkeypatch.setattr(command, "_budget_forecast", lambda period: dict(forecast))
+    monkeypatch.setattr(command, "_load_config", lambda: {"monthly_limit_usd": 0.7})
+    command.run_budget_cmd(argparse.Namespace(budget_cmd="forecast", raw=False))
+    line = next(row for row in capsys.readouterr().out.splitlines() if "Forecast vs" in row)
+    assert line.rstrip().endswith(status)
+
+
+BIG = "1" + "0" * 400  # 10**400 after YAML parsing
+
+
+@pytest.mark.parametrize("field", ["daily_limit_usd", "alert_at_percent", "warn_at_percent"])
+@pytest.mark.parametrize("value", [".nan", ".inf", "-.inf", "-1", BIG, "true", "[]"])
+def test_invalid_saved_threshold_fails_closed_in_every_report(home, capsys, field, value):
+    values = {"daily_limit_usd": "5.65", "monthly_limit_usd": "5.65", "alert_at_percent": "80"}
+    values[field] = value
+    path = home / "budget_config.yaml"
+    path.write_text("".join(f"{k}: {v}\n" for k, v in values.items()), encoding="utf-8")
+    monitor(home / "monitor.db", [("model", 4.52, 200, "")])
+    before = path.read_bytes()
+    for command in (
+        ("budget", "status", "--json"),
+        ("cost", "--local", "--json"),
+        ("cost", "show-budget", "--json"),
+        ("budget", "intelligence", "--raw"),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            run(capsys, *command)
+        assert exc.value.code == 8
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["available"] is False and field in payload["error"]
+    assert path.read_bytes() == before
+
+
+def test_missing_values_on_each_side_of_the_alert_comparison(home, capsys):
+    path = home / "budget_config.yaml"
+    # No alert percentage: the documented default of 80 applies at its boundary.
+    path.write_text("daily_limit_usd: 5.65\n", encoding="utf-8")
+    daily = report(capsys, "budget", "status")["daily"]
+    assert daily["spent_usd"] is None and daily["alert_triggered"] is None
+    monitor(home / "monitor.db", [("model", 4.52, 200, "")])
+    daily = report(capsys, "budget", "status")["daily"]
+    assert daily["alert_at_percent"] == 80 and daily["alert_triggered"] is True
+    # No limit: no budget entry and no alert, whatever was spent.
+    path.write_text("alert_at_percent: 0\n", encoding="utf-8")
+    assert report(capsys, "budget", "status") == {
+        "section": "budget",
+        "daily": None,
+        "monthly": None,
+    }
+    assert report(capsys, "cost", "--local")["budget"] == {"daily": None, "monthly": None}
+    # No usable spend: neither a measured zero nor an alert.
+    path.write_text("daily_limit_usd: 5.65\nalert_at_percent: 0\n", encoding="utf-8")
+    (home / "monitor.db").unlink()
+    monitor(home / "monitor.db", [("model", None, 200, "")])
+    daily = report(capsys, "budget", "status")["daily"]
+    assert daily["spent_usd"] is None and daily["alert_triggered"] is None
+
+
+INVALID = [float("nan"), float("inf"), float("-inf"), -1, 10**400, True, [], None]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("daily_limit_usd", v) for v in [*INVALID[:-1], 0]]
+    + [("monthly_limit_usd", v) for v in [*INVALID[:-1], 0]]
+    + [("alert_at_percent", v) for v in [*INVALID, 100.5]],
+)
+def test_sdk_status_refuses_values_the_settings_file_refuses(field, value):
+    from tokenpak.telemetry._budget_settings import BudgetSettingsError
+
+    config = BudgetConfig(5.65, 5.65, 80.0)
+    setattr(config, field, value)
+    period = "monthly" if field == "monthly_limit_usd" else "daily"
+    with closing(BudgetTracker(config)) as tracker:
+        tracker.record_spend(4.52, request_id="r")
+        with pytest.raises(BudgetSettingsError, match=field):
+            tracker.get_status(period)
+
+
+def test_sdk_status_reads_numeric_text_like_the_settings_file():
+    with closing(BudgetTracker(BudgetConfig("5.65", "5.65", "80"))) as tracker:
+        tracker.record_spend(4.52, request_id="r")
+        status = tracker.get_status("daily")
+        assert status is not None and status.alert_triggered is True
+        assert status.limit_usd == 5.65
+
+
+def test_sdk_status_missing_limit_and_overflowing_spend():
+    with closing(BudgetTracker(BudgetConfig(daily_limit_usd=None, monthly_limit_usd=10))) as t:
+        assert t.get_status("daily") is None
+        t.record_spend(sys.float_info.max, request_id="a")
+        t.record_spend(sys.float_info.max, request_id="b")
+        with pytest.raises(ValueError, match="numeric range"):
+            t.get_status("monthly")
+
+
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        ((4.52, 5.65, 80), 0),
+        ((4.52, 5.65, 80.0), 0),
+        ((math.nextafter(4.52, 0), 5.65, 80), -1),
+        ((math.nextafter(4.52, 9), 5.65, 80), 1),
+        ((0, 5.65, 0), 0),
+        ((0, 5.65, 1e-300), -1),
+        ((10**400, 10**400, 100), 0),
+        ((10**400 - 1, 10**400, 100), -1),
+        ((1.0, 10**400, 0), 1),
+        ((1.0, 1e-300, 10**400), -1),
+        ((sys.float_info.max, 5e-324, 100), 1),
+        ((float("nan"), 5.65, 80), None),
+        ((4.52, float("inf"), 80), None),
+        ((4.52, 5.65, float("-inf")), None),
+        ((-0.01, 5.65, 80), None),
+        ((4.52, 0, 80), None),
+        ((4.52, -5.65, 80), None),
+        ((4.52, 5.65, -1), None),
+        ((True, 5.65, 80), None),
+        ((4.52, "5.65", 80), None),
+        ((4.52, 5.65, None), None),
+        ((None, 5.65, 80), None),
+        ((4.52, [], 80), None),
+    ],
+)
+def test_compare_share_accepts_only_finite_ints_and_floats(args, expected):
+    from tokenpak.telemetry._budget_settings import compare_share, share_reached
+
+    assert compare_share(*args) == expected
+    assert share_reached(*args) is (expected is not None and expected >= 0)

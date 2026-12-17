@@ -63,7 +63,9 @@ tokenpak cost show-budget --json
 ```
 
 For a monthly target of $10 with an alert at 80%, a complete $8.25 estimate
-shows 82.5% used, the alert active and $1.75 remaining. If prices are missing,
+shows 82.5% used, the alert active and $1.75 remaining. The alert compares the
+decimal amounts and includes its threshold, so $4.52 of a $5.65 target is
+exactly 80% and activates an 80% alert. If prices are missing,
 the remaining amount can be unknown. When the known subtotal already reaches
 the threshold, the report can still show that the alert is active.
 

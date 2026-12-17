@@ -10,6 +10,8 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +56,41 @@ def validate_settings(data: Mapping[str, Any]) -> dict[str, Any]:
     if "hard_stop" in data and not isinstance(data["hard_stop"], bool):
         raise BudgetSettingsError("hard_stop must be a boolean")
     return result
+
+
+def _decimal(value: object) -> Fraction | None:
+    """Return the decimal amount behind a finite int or float, or ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, int):
+        return Fraction(value)
+    if not math.isfinite(value):
+        return None
+    # repr() is the shortest text that reads back as this float: the amount
+    # a user typed in settings and the amount the reports print.
+    return Fraction(Decimal(repr(value)))
+
+
+def compare_share(amount: object, limit: object, percent: object) -> int | None:
+    """Compare *amount* with *percent* of *limit*: -1 below, 0 at, 1 above.
+
+    The comparison uses the decimal amounts, not binary floats. In float
+    arithmetic ``4.52 / 5.65 * 100`` is ``79.99999999999999``, so an 80 percent
+    alert missed spend that is exactly 80 percent of the limit. Returns
+    ``None`` for a value that is not an int or float, is not finite or is
+    negative, and for a limit that is not positive.
+    """
+    spent, cap, share = _decimal(amount), _decimal(limit), _decimal(percent)
+    if spent is None or cap is None or share is None or spent < 0 or cap <= 0 or share < 0:
+        return None
+    left, right = spent * 100, cap * share
+    return (left > right) - (left < right)
+
+
+def share_reached(amount: object, limit: object, percent: object) -> bool:
+    """True when *amount* is at least *percent* of *limit* (see ``compare_share``)."""
+    order = compare_share(amount, limit, percent)
+    return order is not None and order >= 0
 
 
 def _document(path: Path) -> dict[str, Any]:
