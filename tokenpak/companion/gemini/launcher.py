@@ -45,6 +45,7 @@ from tokenpak.status.binding import create_launch_dir
 from .. import _proxy_endpoint as _endpoint
 from .._formatting_compat import safe_stderr_line
 from ..config import CompanionConfig
+from . import _statusline as _agy_statusline
 from . import hooks as _hooks
 from ._redact import redact_url
 from .clients import (
@@ -52,6 +53,7 @@ from .clients import (
     CLIENT_BINARIES,
     CLIENT_GEMINI,
     CLIENT_LABELS,
+    _antigravity_cli_settings_path,
     find_antigravity_app,
     find_client_binary,
     resolve_launch_client,
@@ -126,6 +128,75 @@ def _local_proxy_is_healthy(
     return bool(_endpoint.bounded_call(answered, timeout))
 
 
+def _extract_settings_flag_values(forwarded: list[str]) -> list[str]:
+    """Return values passed to ``--settings`` before ``--``."""
+    values: list[str] = []
+    idx = 0
+    while idx < len(forwarded):
+        token = forwarded[idx]
+        if token == "--":
+            break
+        if token == "--settings" and idx + 1 < len(forwarded):
+            values.append(forwarded[idx + 1])
+            idx += 2
+            continue
+        if token.startswith("--settings="):
+            values.append(token.split("=", 1)[1])
+            idx += 1
+            continue
+        idx += 1
+    return values
+
+
+def _read_settings_json(raw: str) -> dict[str, Any] | None:
+    """Parse an Antigravity ``--settings`` value (inline JSON object or file path)."""
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        if stripped.startswith("{"):
+            parsed = json.loads(stripped)
+        else:
+            path = Path(stripped).expanduser()
+            if not path.is_file():
+                return None
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _antigravity_model_provider(
+    forwarded: list[str],
+    environ: Mapping[str, str],
+) -> str:
+    """Resolve effective ``modelProvider`` for an Antigravity CLI launch."""
+    for raw in reversed(_extract_settings_flag_values(forwarded)):
+        parsed = _read_settings_json(raw)
+        if parsed is not None and "modelProvider" in parsed:
+            provider = parsed.get("modelProvider")
+            return provider.strip().lower() if isinstance(provider, str) else ""
+
+    settings_path = _antigravity_cli_settings_path(environ)
+    if settings_path.is_file():
+        parsed = _read_settings_json(str(settings_path))
+        if parsed is not None:
+            provider = parsed.get("modelProvider")
+            if isinstance(provider, str):
+                return provider.strip().lower()
+    return ""
+
+
+def _antigravity_uses_gemini_api(
+    forwarded: list[str],
+    environ: Mapping[str, str],
+) -> bool:
+    """Return True when ``agy`` is configured for direct Gemini API key mode."""
+    if not (environ.get("GEMINI_API_KEY") or "").strip():
+        return False
+    return _antigravity_model_provider(forwarded, environ) == "gemini"
+
+
 def _print_banner(
     *,
     client: str,
@@ -133,17 +204,21 @@ def _print_banner(
     proxy_url: str,
     proxy_healthy: bool,
     inherited_base_url: str | None,
+    uses_gemini_base_url: bool | None = None,
 ) -> None:
     """Print a concise, legacy-encoding-safe startup banner to stderr."""
     label = CLIENT_LABELS.get(client, client)
     shown_proxy = redact_url(proxy_url)
     mode = config.profile.capitalize()
     budget = f"${config.budget_daily_usd:.2f}/day" if config.budget_daily_usd > 0 else "Unlimited"
+    routes_gemini_api = (
+        (client == CLIENT_GEMINI) if uses_gemini_base_url is None else uses_gemini_base_url
+    )
 
     safe_stderr_line("")
     safe_stderr_line(f"  TokenPak {label} Companion (v{_TOKENPAK_VERSION})")
     safe_stderr_line(f"  Ready | Mode: {mode} | Budget: {budget}")
-    if client == CLIENT_GEMINI:
+    if routes_gemini_api:
         if inherited_base_url:
             safe_stderr_line(
                 f"  Routed by inherited GOOGLE_GEMINI_BASE_URL -> {redact_url(inherited_base_url)} "
@@ -366,11 +441,14 @@ def main(
     config.journal_dir.mkdir(parents=True, exist_ok=True)
     session_dir = create_launch_dir(config.run_dir)
 
+    # Never persist an ephemeral per-launch ``session-*`` path into the shared
+    # global ``mcp_config.json`` or ``settings.json``: doing so breaks later
+    # non-launcher Antigravity App/IDE sessions and races concurrent launches.
     try:
         summary = provision_client(
             resolved_client,
             config,
-            session_dir=session_dir,
+            session_dir=None,
             proxy_url=proxy_url,
         )
     except (OSError, ValueError) as exc:
@@ -380,7 +458,15 @@ def main(
         return _EXIT_CORRUPT_STATE if isinstance(exc, ValueError) else 1
 
     env = os.environ.copy()
-    env[SESSION_DIR_ENV] = str(session_dir)
+    # Gemini CLI strips inherited ``*TOKEN*`` vars from MCP subprocesses, so its
+    # MCP server resolves the shared ``config.run_dir`` via the explicit
+    # ``TOKENPAK_COMPANION_JOURNAL_DIR`` in ``settings.json``; point its hooks
+    # at the same ``config.run_dir`` so hooks and MCP always agree. Antigravity
+    # inherits the child env into both hooks and MCP (or uses its shared server
+    # env for both), so a launch-scoped ``session_dir`` stays consistent.
+    env[SESSION_DIR_ENV] = (
+        str(session_dir) if resolved_client == CLIENT_ANTIGRAVITY else str(config.run_dir)
+    )
     env["TOKENPAK_COMPANION_PYTHON"] = sys.executable
     env["TOKENPAK_COMPANION_JOURNAL_DIR"] = str(config.journal_dir)
     env["TOKENPAK_PROXY_URL"] = proxy_url
@@ -391,7 +477,10 @@ def main(
     if config.style != "standard":
         env["TOKENPAK_COMPANION_STYLE"] = config.style
 
-    if resolved_client == CLIENT_GEMINI and proxy_healthy and not inherited_base_url:
+    uses_gemini_base_url = (resolved_client == CLIENT_GEMINI) or (
+        resolved_client == CLIENT_ANTIGRAVITY and _antigravity_uses_gemini_api(forwarded, env)
+    )
+    if uses_gemini_base_url and proxy_healthy and not inherited_base_url:
         env["GOOGLE_GEMINI_BASE_URL"] = proxy_url
 
     for note in summary["notes"]:
@@ -402,9 +491,26 @@ def main(
         proxy_url=proxy_url,
         proxy_healthy=proxy_healthy,
         inherited_base_url=inherited_base_url,
+        uses_gemini_base_url=uses_gemini_base_url,
     )
 
-    cmd = [binary, *forwarded]
+    launch_args = list(forwarded)
+    if (
+        resolved_client == CLIENT_ANTIGRAVITY
+        and config.enabled
+        and _agy_statusline.should_inject_statusline(
+            forwarded,
+            settings_path=_antigravity_cli_settings_path(env),
+            environ=env,
+        )
+    ):
+        try:
+            overlay_path = _agy_statusline.write_settings_overlay(session_dir)
+            launch_args = ["--settings", str(overlay_path), *launch_args]
+        except OSError:
+            pass
+
+    cmd = [binary, *launch_args]
     try:
         return _run_client_process(cmd, env)
     except OSError as exc:

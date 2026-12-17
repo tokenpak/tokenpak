@@ -163,6 +163,11 @@ def resolve_paths(environ: Mapping[str, str] | None = None) -> ClientPaths:
     )
 
 
+def _antigravity_cli_settings_path(environ: Mapping[str, str] | None = None) -> Path:
+    """Path to Antigravity CLI's ``settings.json`` (``~/.gemini/antigravity-cli/settings.json``)."""
+    return resolve_paths(environ).gemini_dir / "antigravity-cli" / "settings.json"
+
+
 def _which_with_env(name: str, env: Mapping[str, str]) -> str | None:
     path_val = env.get("PATH")
     found = shutil.which(name, path=path_val)

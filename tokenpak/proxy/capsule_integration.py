@@ -249,18 +249,37 @@ def _estimate_tokens(body: bytes) -> int:
         import json
 
         data = json.loads(body)
+        if not isinstance(data, dict):
+            return len(body) // 4
+        total_chars = 0
         messages = data.get("messages")
         if not isinstance(messages, list):
-            messages = data.get("input", [])
-        total_chars = 0
+            messages = data.get("input")
+        if not isinstance(messages, list):
+            messages = data.get("contents")
+            sys_inst = data.get("systemInstruction")
+            if isinstance(sys_inst, str):
+                total_chars += len(sys_inst)
+            elif isinstance(sys_inst, dict):
+                sys_parts = sys_inst.get("parts")
+                if isinstance(sys_parts, list):
+                    for part in sys_parts:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            total_chars += len(part["text"])
+        if not isinstance(messages, list):
+            messages = []
         for msg in messages:
-            content = msg.get("content", "")
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if content is None and "parts" in msg:
+                content = msg.get("parts")
             if isinstance(content, str):
                 total_chars += len(content)
             elif isinstance(content, list):
                 for part in content:
-                    if isinstance(part, dict):
-                        total_chars += len(part.get("text", ""))
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        total_chars += len(part["text"])
         return total_chars // 4
     except Exception:
         return len(body) // 4
