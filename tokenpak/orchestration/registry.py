@@ -280,7 +280,8 @@ class AgentRegistry:
             raw = _retry_sharing(path.read_bytes)
         except FileNotFoundError:
             return {}
-        if not raw.strip():
+        # Windows PowerShell 5.1 writes a UTF-8 byte order mark even for an empty string.
+        if not raw.removeprefix(b"\xef\xbb\xbf").strip():
             return {}
         return _parse_snapshot(raw)
 
