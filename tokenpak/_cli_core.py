@@ -9777,6 +9777,7 @@ def _print_oss_recipe_catalog(
 
 def _demo_events(args: CommandArgs) -> None:
     from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_USAGE
+    from tokenpak.telemetry._event_log import EventLogLinkError
     from tokenpak.telemetry.demo import clear_demo_data, demo_report, seed_demo_data
 
     def fail(message: str, code: int) -> None:
@@ -9800,6 +9801,9 @@ def _demo_events(args: CommandArgs) -> None:
             result = demo_report()
     except ValueError as exc:
         fail(str(exc), EXIT_USAGE)
+        return
+    except EventLogLinkError as exc:
+        fail(str(exc), EXIT_FAILURE)
         return
     except OSError:
         fail(

@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import os
 import random
-import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from tokenpak.telemetry._event_log import decode_event, event_writer
+from tokenpak.telemetry._event_log import (
+    active_event_log,
+    decode_event,
+    record_file,
+    stage_beside,
+)
 
 from .proxy_collector import TelemetryCollector as ProxyCollector
 
@@ -85,29 +89,32 @@ def _revision(path: Path) -> tuple[int, int, int, int] | None:
 
 
 def _update_events(count: int, hours: int, *, clear: bool) -> dict[str, Any]:
-    from tokenpak.telemetry._proxy_stats import MAX_LOG_BYTES, default_log_path
+    from tokenpak.telemetry._proxy_stats import MAX_LOG_BYTES
 
-    path = default_log_path()
-    if path.is_symlink():
-        raise ValueError("Cannot replace a linked compression event log.")
-    if clear and _revision(path) is None:
-        return {"deleted_events": 0, "remaining_events": 0}
-
-    with event_writer(path):
-        original = _revision(path)
+    # Resolve the log only while holding the lock, so a concurrent home
+    # migration or shutdown append cannot move it between choice and write.
+    with active_event_log(create=not clear) as path:
+        if path is None:
+            return {"deleted_events": 0, "remaining_events": 0}
+        # A linked log is written through, never replaced by a regular file.
+        target = record_file(path)
+        if target is None:
+            if clear:
+                return {"deleted_events": 0, "remaining_events": 0}
+            target = path
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        original = _revision(target)
         kept = deleted = hits = reads = 0
         needs_separator = False
         now = datetime.now(timezone.utc)
-        # Stage bytes beside the live log. An unreadable record or a failed
-        # publish must never truncate the user's telemetry.
-        temporary = tempfile.NamedTemporaryFile(
-            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
-        )
-        staged = Path(temporary.name)
+        # Stage bytes beside the file itself, so the replace is atomic. An
+        # unreadable record or a failed publish must never truncate the
+        # user's telemetry.
+        temporary, staged = stage_beside(target)
         try:
             with temporary as output:
                 if original is not None:
-                    with path.open("rb") as source:
+                    with target.open("rb") as source:
                         for line in source:
                             if clear:
                                 record = decode_event(line)
@@ -132,9 +139,9 @@ def _update_events(count: int, hours: int, *, clear: bool) -> dict[str, Any]:
                         )
                 output.flush()
                 os.fsync(output.fileno())
-            if _revision(path) != original:
+            if _revision(target) != original:
                 raise OSError("The event log changed during the update. Retry the command.")
-            os.replace(staged, path)
+            os.replace(staged, target)
         finally:
             staged.unlink(missing_ok=True)
 
