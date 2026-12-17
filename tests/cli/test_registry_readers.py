@@ -429,3 +429,45 @@ def test_indexed_file_without_content_is_found_by_name(profile, tmp_path, capsys
     run_cli("search", name.split(".")[0])
     output = capsys.readouterr().out
     assert name in output and "BLOCKS: 1" in output
+
+
+@pytest.mark.parametrize("db", [None, LEGACY_CWD_DB_PATH])
+def test_watch_mode_updates_the_index_of_the_first_pass(profile, tmp_path, monkeypatch, db):
+    # origin/main: later edits under --watch land in the same index as the first pass.
+    from tokenpak.vault import watcher
+
+    seen = {}
+
+    class Recorder:
+        def __init__(self, config):
+            seen["db_path"] = config.db_path
+
+        def start(self, blocking=True):
+            seen["started"] = blocking
+
+    monkeypatch.setattr(watcher, "VaultWatcher", Recorder)
+    monkeypatch.setattr(_cli_core, "_do_index", lambda args: seen.setdefault("first", args.db))
+    _cli_core.cmd_index(Namespace(db=db, watch=True, directory=str(tmp_path)))
+    expected = None if db is None else os.path.abspath(LEGACY_CWD_DB_PATH)
+    assert seen == {"first": db, "db_path": expected, "started": True}
+
+
+def test_file_name_matches_survive_a_spent_budget(profile, capsys):
+    # origin/main lists every file-name match; they cost no tokens.
+    with BlockRegistry() as store:
+        store.add_block(Block("launch.py", "hash", 1, "code", 3, 0, ""))
+        store.add_block(Block("tools/launch.py", "hash", 1, "code", 3, 0, ""))
+        store.add_block(block("launch-notes.md", "launch the violet checkerboard"))
+    _cli_core.cmd_search(Namespace(db=None, query="launch", top_k=5, budget=1))
+    output = capsys.readouterr().out
+    assert "launch.py#v1" in output and "tools/launch.py#v1" in output
+    assert "BUDGET: {max:1, used:1}" in output and "BLOCKS: 3" in output
+
+
+def test_reindex_counts_the_index_it_wrote(profile):
+    # The reindex writer resolves the legacy spelling to the project index, so the
+    # health count must read the same file (origin/main counted 1 here).
+    with BlockRegistry(str(Path(LEGACY_CWD_DB_PATH).absolute())) as project:
+        project.add_block(block("project.md"))
+    assert _cli_core._registry_file_count(LEGACY_CWD_DB_PATH) == 1
+    assert not profile.exists()

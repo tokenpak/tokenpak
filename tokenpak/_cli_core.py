@@ -1842,7 +1842,7 @@ def _cmd_reindex(args: CommandArgs) -> None:
 def _registry_file_count(db_path: str) -> int:
     """Return the total file count from the registry DB, or 0 on error."""
     try:
-        with BlockRegistry(db_path, read_only=True) as registry:
+        with BlockRegistry(_explicit_registry_path(db_path), read_only=True) as registry:
             return int(registry.get_stats().get("total_files", 0))
     except Exception:
         return 0
@@ -1962,6 +1962,7 @@ def cmd_index(args: CommandArgs) -> None:
         config = WatcherConfig(
             watch_paths=[args.directory],
             debounce_ms=getattr(args, "debounce", 500),
+            db_path=_explicit_registry_path(args.db),
         )
         watcher = VaultWatcher(config)
         watcher.start(blocking=True)
@@ -2142,13 +2143,12 @@ def cmd_search(args: CommandArgs) -> None:
     wire_blocks = []
     remaining = args.budget
     for m in matches:
-        if remaining <= 0:
-            break
         ref = f"{m.path}#v{m.version}"
-        max_tokens = min(remaining, alloc.get(ref, 0))
-        if max_tokens <= 0:
+        max_tokens = max(0, min(remaining, alloc.get(ref, 0)))
+        # A match on the file name alone has no content and costs no tokens, so keep
+        # its reference even when the budget is spent.
+        if max_tokens <= 0 and m.compressed_content:
             continue
-        # A match on the file name alone has no content; keep its reference.
         content, token_count = truncate_to_tokens(m.compressed_content, max_tokens)
         remaining -= token_count
         wire_blocks.append(
