@@ -487,14 +487,14 @@ class TestCrossProcessPrefixHash:
 
     _SCRIPT = """\
 import sys, json
-sys.path.insert(0, "{project_root}")
+sys.path.insert(0, sys.argv[1])
 from tokenpak.proxy.server import _compute_stable_prefix_hash
-body = json.dumps({{
+body = json.dumps({
     "model": "claude-sonnet-4-6",
     "max_tokens": 128,
     "system": "You are a helpful assistant. Answer questions concisely.",
-    "messages": [{{"role": "user", "content": "What is machine learning?"}}],
-}}).encode()
+    "messages": [{"role": "user", "content": "What is machine learning?"}],
+}).encode()
 print(_compute_stable_prefix_hash(body), end="")
 """
 
@@ -505,12 +505,11 @@ print(_compute_stable_prefix_hash(body), end="")
         from pathlib import Path
 
         project_root = str(Path(__file__).parent.parent)
-        script = self._SCRIPT.format(project_root=project_root)
 
         outputs = []
         for _ in range(3):
             result = subprocess.run(
-                [sys.executable, "-c", script],
+                [sys.executable, "-c", self._SCRIPT, project_root],
                 capture_output=True,
                 text=True,
                 timeout=30,

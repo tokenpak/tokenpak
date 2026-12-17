@@ -157,9 +157,12 @@ def test_stop_reaches_server_shutdown_when_pool_client_close_hangs():
         ps.stop()
         elapsed = time.monotonic() - started
 
-        assert close_started.is_set()
         assert elapsed < 0.5
         server.shutdown.assert_called_once_with()
+        # The pool can time out before the independent close worker runs.
+        # Require it to start within the same overall budget, still blocked.
+        assert close_started.wait(max(0.0, started + 0.5 - time.monotonic()))
+        assert not close_finished.is_set()
         assert ps._server is None
     finally:
         release_close.set()

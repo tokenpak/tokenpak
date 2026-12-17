@@ -37,7 +37,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Dict, List, Tuple, TypedDict, cast
 
-from tokenpak.vault._atomic import _atomic_write
+from tokenpak.vault._atomic import _atomic_write, _read_published_text
 
 
 def _fallback_count_tokens(text: str) -> int:
@@ -83,12 +83,12 @@ def _document_counts(text: str) -> tuple[dict[str, int], int]:
 
 def _read_text(path: Path) -> str:
     """Read index.json or the BM25 cache."""
-    return path.read_text(encoding="utf-8-sig")
+    return _read_published_text(path, encoding="utf-8-sig")
 
 
 def _read_block(path: Path) -> str:
     """Read one block. Every block read uses this decoding, so term counts compare."""
-    return path.read_text(encoding="utf-8", errors="replace")
+    return _read_published_text(path, errors="replace")
 
 
 def _manifest_digest(text: str) -> str:

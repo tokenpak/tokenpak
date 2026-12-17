@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator, Optional, cast
 
-from tokenpak.vault._atomic import _atomic_write
+from tokenpak.vault._atomic import _atomic_write, _read_published_text
 
 # ---------------------------------------------------------------------------
 # File classification
@@ -257,7 +257,7 @@ def _old_blocks(index_file: Path, for_mcp: bool) -> tuple[dict[str, _BlockMetada
     if not index_file.exists():
         return {}, ""
     try:
-        text = index_file.read_text(encoding="utf-8-sig")
+        text = _read_published_text(index_file, encoding="utf-8-sig")
         data = json.loads(text)
         if not isinstance(data, dict) or not isinstance(data.get("blocks"), dict):
             raise ValueError("Missing blocks")
