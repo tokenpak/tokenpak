@@ -7,7 +7,10 @@ from typing import Any, Dict, List
 
 def make_slice_id(content: str, ref: str) -> str:
     """Generate a short unique slice_id from content + ref."""
-    digest = hashlib.sha256(f"{ref}:{content}".encode()).hexdigest()[:8]
+    # Indexed paths can contain lone surrogates. Hash the original reference,
+    # not its display spelling, and retain the existing bytes for valid Unicode.
+    raw = ref.encode("utf-8", "surrogatepass") + b":" + content.encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()[:8]
     return f"s_{digest}"
 
 
@@ -39,10 +42,13 @@ def pack(
         content = block.get("content", "").strip()
         ref = block.get("ref", "unknown")
         slice_id = block.get("slice_id") or make_slice_id(content, ref)
+        # Escape only for presentation, including literal backslashes so a name
+        # containing a surrogate cannot alias a name containing its escape text.
+        shown_ref = ref.replace("\\", "\\\\").encode("utf-8", "backslashreplace").decode("utf-8")
 
         # Build header line
         header = (
-            f"[REF: {ref}] "
+            f"[REF: {shown_ref}] "
             f"[TYPE: {block.get('type', 'unknown')}] "
             f"[QUALITY: {float(block.get('quality', 1.0)):.2f}] "
             f"[TOKENS: {int(block.get('tokens', 0))}] "
