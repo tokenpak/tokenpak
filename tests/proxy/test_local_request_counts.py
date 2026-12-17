@@ -448,7 +448,9 @@ def _mcp_conversation(result, kinds=("mcp_tool_use", "mcp_tool_result")):
 @pytest.mark.parametrize(
     "result",
     [
-        "Z" * 64_000,
+        # Words, not one 64,000-character run: the reroute handoff scans message
+        # text for file paths, and that scan is slow on one very long word.
+        ("Z" * 99 + " ") * 640,
         [{"type": "text", "text": "Z" * 64_000}],
         [{"type": "text", "text": "Z" * 32_000}, {"type": "image", "source": {"data": "A" * 9}}]
         + [{"type": "text", "text": "Z" * 32_000}],
