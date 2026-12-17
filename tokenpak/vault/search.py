@@ -111,10 +111,15 @@ def inject_retrieved_context(
     return _render_injection(
         sort_retrieval_results(results),
         max_tokens,
-        count_tokens_fn or _default_counter(),
+        _counter(count_tokens_fn),
         intent=intent,
         prefer_schema=should_serve_schema(intent) and not assess_intent(intent),
     )
+
+
+def _counter(count_tokens_fn: Callable[[str], int] | None) -> Callable[[str], int]:
+    # Any supplied callable is the counter, even a falsy one such as an empty mapping.
+    return _default_counter() if count_tokens_fn is None else count_tokens_fn
 
 
 def _default_counter() -> Callable[[str], int]:
@@ -146,26 +151,44 @@ def _schema_text(block: Mapping[str, Any]) -> str | None:
         return None
 
 
+_FIRST_WINDOW = 64
+
+
+def _measure_whole(
+    prefix: str, text: str, budget: int, count: Callable[[str], int], room: int
+) -> tuple[int | None, int]:
+    """Return the framed count if all of *text* fits, and a length bound for an excerpt.
+
+    Leading windows that double in size are measured first, so a source that
+    cannot fit costs work in proportion to the budget, not to its size. A cut
+    can tokenize a little differently from the whole text. Then the caller
+    measures a slightly shorter excerpt, never an unmeasured one.
+    """
+    window = max(_FIRST_WINDOW, room * 4)
+    while window < len(text):
+        if count(prefix + text[:window]) > budget:
+            return None, window
+        window *= 2
+    total = count(prefix + text)
+    return (total if total <= budget else None), len(text)
+
+
 def _fit_excerpt(
-    prefix: str, content: str, budget: int, count: Callable[[str], int]
+    prefix: str, content: str, budget: int, count: Callable[[str], int], room: int
 ) -> tuple[str, int]:
     """Measure complete candidates. Never split a Unicode code point or a label."""
-    if not content.strip():
+    if not content or content.isspace():
         return "", 0
-    full = prefix + content
-    total = count(full)
-    if total <= budget:
-        return full, total
-
-    if count(prefix) > budget:
-        return "", 0
+    total, limit = _measure_whole(prefix, content, budget, count, room)
+    if total is not None:
+        return prefix + content, total
 
     # An estimate is useful for choosing the first probe, never for acceptance.
     # Expand for compressible input and shrink for dense text. Even a non-additive
     # tokenizer only returns a candidate that has been measured with its framing.
     best = ("", 0)
-    low, high = 1, len(content) - 1
-    probe = min(high, max(1, budget * 4))
+    low, high = 1, min(limit, len(content) - 1)
+    probe = min(high, max(1, room * 4))
     while low <= high:
         part = content[:probe].rstrip()
         candidate = prefix + part + "…"
@@ -200,24 +223,29 @@ def _render_injection(
         prefix = (
             text + "\n\n" if text else header
         ) + f"--- [{path}] (relevance: {score:.1f}) ---\n"
+        prefix_tokens = count(prefix)
+        if prefix_tokens > budget:
+            # Measure no source text when even its label cannot fit. A shorter
+            # path or a later result might still fit.
+            continue
+        room = budget - prefix_tokens
         schema = _schema_text(block) if prefer_schema else None
-        candidate = ""
+        candidate, total = "", 0
         if schema is not None:
-            framed = prefix + schema
-            total = count(framed)
-            if total <= budget:
-                candidate = framed
+            fitted, _ = _measure_whole(prefix, schema, budget, count, room)
+            if fitted is not None:
+                candidate, total = prefix + schema, fitted
 
         if not candidate:
             raw = block.get("content")
             if raw is None:
                 continue
             content = raw if isinstance(raw, str) else str(raw)
-            if prefer_schema and intent and content.strip():
+            if prefer_schema and intent and content and not content.isspace():
                 content, _ = disclose(
                     content, request=intent, source_path=path, count_tokens_fn=count
                 )
-            candidate, total = _fit_excerpt(prefix, content, budget, count)
+            candidate, total = _fit_excerpt(prefix, content, budget, count, room)
 
         if not candidate:
             # A shorter path or later result might still fit.
@@ -612,4 +640,4 @@ def _compile_from_results(
     count_tokens_fn: Callable[[str], int] | None = None,
 ) -> Tuple[str, int, List[str]]:
     """Keep Augment's fused ranking while counting every part of the injection."""
-    return _render_injection(results, budget, count_tokens_fn or _default_counter())
+    return _render_injection(results, budget, _counter(count_tokens_fn))

@@ -3,6 +3,7 @@
 
 import copy
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -124,7 +125,7 @@ def test_index_hydrates_only_while_there_is_room(monkeypatch):
     assert all("content" not in block for block, _ in metadata)
 
 
-def _proxy(monkeypatch, limit, glossary, index, *, skeleton=False):
+def _proxy(monkeypatch, limit, glossary, index, *, skeleton=False, counter=len):
     from tokenpak.proxy import bootstrap, vault_bridge
     from tokenpak.proxy.adapters.anthropic_adapter import AnthropicAdapter
 
@@ -138,7 +139,7 @@ def _proxy(monkeypatch, limit, glossary, index, *, skeleton=False):
     terms = SimpleNamespace(injection_text=glossary, canonical_ids=["term"], tokens_estimate=1)
     resolver = SimpleNamespace(resolve_terms=lambda query: terms)
     monkeypatch.setattr(vault_bridge, "INJECT_BUDGET", limit)
-    monkeypatch.setattr(vault_bridge, "count_tokens", len)
+    monkeypatch.setattr(vault_bridge, "count_tokens", counter)
     monkeypatch.setattr(vault_bridge, "TERM_RESOLVER_ENABLED", True)
     monkeypatch.setattr(vault_bridge, "SKELETON_ENABLED", skeleton)
     monkeypatch.setattr(vault_bridge, "get_vault_index", lambda: index)
@@ -173,9 +174,239 @@ def test_proxy_discards_oversized_external_results_without_phantom_refs(monkeypa
     assert result == (body, 0, [], "")
 
 
+def test_a_join_that_costs_one_more_token_keeps_the_glossary(monkeypatch):
+    budgets = []
+
+    def compile_injection(query, budget, **kwargs):
+        budgets.append(budget)
+        return "a" * (4 * budget + 3), 1, ["a.md"]
+
+    index = SimpleNamespace(available=True, compile_injection=compile_injection)
+    quarter = lambda text: len(text) // 4  # noqa: E731 - rounds each part down
+    _, (_, used, refs, text) = _proxy(monkeypatch, 20, "g" * 9, index, counter=quarter)
+    assert budgets == [18, 17] and refs == ["a.md"]
+    assert text == "g" * 9 + "\n\n" + "a" * 71 and used == quarter(text) == 20
+
+    # A backend that ignores the smaller budget still keeps its ranked sources.
+    fixed = SimpleNamespace(available=True, compile_injection=lambda *a, **k: ("a" * 75, 1, ["a"]))
+    _, (_, used, refs, text) = _proxy(monkeypatch, 20, "g" * 9, fixed, counter=quarter)
+    assert (text, used, refs) == ("a" * 75, 18, ["a"])
+
+
 def test_no_retrieval_when_glossary_consumes_the_budget(monkeypatch):
     index = SimpleNamespace(available=True)
     _, (_, used, refs, text) = _proxy(monkeypatch, 20, "g" * 20, index)
     assert text == "g" * 20 and used == 20 and refs == []
     body, result = _proxy(monkeypatch, 0, "g" * 20, index)
     assert result == (body, 0, [], "")
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups: Claude Code splice, special tokens, large sources, SQLite
+# ---------------------------------------------------------------------------
+
+_SPECIAL = "<|endoftext|>"
+
+
+class _TiktokenLike:
+    """Refuse special-token text in encode() as tiktoken does. Count runs otherwise."""
+
+    def encode(self, text, **kwargs):
+        if _SPECIAL in text:
+            raise ValueError("Encountered text corresponding to disallowed special token")
+        return self.encode_ordinary(text)
+
+    def encode_ordinary(self, text):
+        return re.findall(r"\S+|\s+", text)
+
+
+def _ordinary_count(text):
+    return len(_TiktokenLike().encode_ordinary(text))
+
+
+def _cut_word_count(text):
+    # "testing" is one token. Every other character, so a cut "testin", costs one each.
+    return len(re.findall(r"testing|.", text, re.S))
+
+
+def _claude_code(monkeypatch, limit, injection, sources, *, question=None, system=True):
+    from tokenpak.proxy import bootstrap, vault_bridge
+    from tokenpak.proxy import config as proxy_config
+    from tokenpak.proxy.pipeline import process_request
+    from tokenpak.proxy.request import ROUTE_CLAUDE_CODE, ProxyRequest
+    from tokenpak.proxy.route_policy import get_policy
+    from tokenpak.proxy.server import _read_injection_receipt
+
+    def compile_injection(query, budget, **kwargs):
+        return injection, _cut_word_count(injection), list(sources)
+
+    index = SimpleNamespace(available=True, compile_injection=compile_injection)
+    monkeypatch.setattr(proxy_config, "VAULT_INJECTION_ENABLED", True)
+    monkeypatch.setattr(vault_bridge, "INJECT_BUDGET", limit)
+    monkeypatch.setattr(vault_bridge, "count_tokens", _cut_word_count)
+    monkeypatch.setattr(vault_bridge, "SKELETON_ENABLED", False)
+    monkeypatch.setattr(vault_bridge, "get_vault_index", lambda: index)
+    monkeypatch.setattr(vault_bridge, "get_term_resolver", lambda: None)
+    monkeypatch.setattr(bootstrap, "SEMANTIC_SCORER", None, raising=False)
+    monkeypatch.setattr(bootstrap, "SESSION", {})
+    question = question or "Find the release notes for the vault budget feature, please."
+    body = {
+        "model": "claude-test",
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": question}],
+    }
+    if system:
+        body["system"] = [{"type": "text", "text": "stable"}]
+    original = json.dumps(body).encode()
+    request = ProxyRequest(
+        method="POST", url="https://api.anthropic.com/v1/messages", headers={}, body=original
+    )
+    result = process_request(
+        request, get_policy(ROUTE_CLAUDE_CODE), route=ROUTE_CLAUDE_CODE, client_has_auth=True
+    )
+    blocks = json.loads(result.request.body).get("system", [])
+    sent = blocks[-1]["text"] if len(blocks) > 1 else ""
+    if not sent:
+        assert result.request.body == original
+    return sent, _read_injection_receipt(result)
+
+
+_LABEL_A = "\n\n## Retrieved Context\n--- [a.md] (relevance: 4.0) ---\n"
+
+
+def test_claude_code_splice_recounts_a_word_cut_by_the_character_limit(monkeypatch):
+    injection = _LABEL_A + "x" * (2001 - len(_LABEL_A) - len(" testing")) + " testing"
+    assert len(injection) == 2001 and _cut_word_count(injection[:2000]) == 2000
+    budget = _cut_word_count(injection)
+    sent, (used, sources, reason) = _claude_code(monkeypatch, budget, injection, ["a.md"])
+    assert injection.startswith(sent) and len(sent) <= 2000
+    assert used == _cut_word_count(sent) <= budget
+    assert (sources, reason) == ("a.md", "")
+
+
+def test_claude_code_receipt_names_only_sources_whose_label_was_sent(monkeypatch):
+    second = "\n\n--- [b.md] (relevance: 3.0) ---\nlater"
+    injection = _LABEL_A + "x" * (1990 - len(_LABEL_A)) + second
+    sent, (used, sources, _) = _claude_code(monkeypatch, 10_000, injection, ["a.md", "b.md"])
+    assert sent == injection[:2000] and used == len(sent) == 2000
+    assert sources == "a.md"
+    whole = injection[:1960] + second
+    sent, (used, sources, _) = _claude_code(monkeypatch, 10_000, whole, ["a.md", "b.md"])
+    assert sent == whole and used == len(whole) and sources == "a.md,b.md"
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"question": "Short question?"}, {"system": False}], ids=["short", "no-system"]
+)
+def test_claude_code_receipt_is_zero_when_nothing_is_spliced(monkeypatch, kwargs):
+    sent, receipt = _claude_code(monkeypatch, 500, _LABEL_A + "note", ["a.md"], **kwargs)
+    assert sent == "" and receipt == (0, "", "")
+
+
+def test_special_token_text_in_a_note_counts_as_ordinary_text(monkeypatch):
+    from tokenpak.core import tokens
+    from tokenpak.proxy import token_cache
+
+    monkeypatch.setattr(tokens, "_get_encoder", lambda: _TiktokenLike())
+    rows = [row("a.md", "alpha " * 50, 9.0), row("b.md", f"quoted {_SPECIAL} marker", 1.0)]
+    text, used, refs = inject_retrieved_context(rows, 150)
+    assert refs == ["a.md", "b.md"] and _SPECIAL in text
+    assert used == _ordinary_count(text) <= 150
+    index = SimpleNamespace(
+        search=lambda *args, **kwargs: [({"block_id": "b", "source_path": "b.md"}, 1.0)],
+        _get_content=lambda key: _SPECIAL,
+    )
+    text, used, refs = vault_index.VaultIndex.compile_injection(index, "q", budget=150)
+    assert refs == ["b.md"] and used == _ordinary_count(text)
+    assert token_cache._token_count_cached(_SPECIAL + " x", _TiktokenLike()) == 3
+
+
+def test_sources_that_cannot_fit_are_never_measured_whole():
+    measured = []
+
+    def counter(text):
+        measured.append(len(text))
+        return len(text)
+
+    first = row("a.md", "a" * 60, 9.0)
+    huge = [row(f"{n}.md", "b" * 5_000_000, 1.0) for n in range(4)]
+    complete, used, _ = inject_retrieved_context([first], 1000, counter)
+    measured.clear()
+    assert inject_retrieved_context([first, *huge], used + 1, counter) == (
+        complete,
+        used,
+        ["a.md"],
+    )
+    assert max(measured) < 1000
+
+    measured.clear()
+    text, used, refs = _compile_from_results(huge, 4000, counter)
+    assert refs == ["0.md"] and used == len(text) == 4000 and text.endswith("…")
+    assert max(measured) < 50_000
+
+    measured.clear()
+    schema = row("s.md", "short body", 1.0, metadata={"schema": {"text": "c" * 5_000_000}})
+    text, used, refs = inject_retrieved_context([schema], 4000, counter, intent="summarize")
+    assert refs == ["s.md"] and text.endswith("short body") and used == len(text)
+    assert max(measured) < 50_000
+
+
+class _EmptyCallableDict(dict):
+    def __call__(self, text):
+        return byte_count(text)
+
+
+@pytest.mark.parametrize("render", [inject_retrieved_context, _compile_from_results])
+def test_a_falsy_custom_counter_is_still_used(render):
+    counter = _EmptyCallableDict()
+    assert not counter
+    text, used, refs = render([row("a.md", "é" * 400)], 100, counter)
+    assert refs == ["a.md"] and used == byte_count(text) <= 100
+
+
+def _needle_vault(tmp_path):
+    from tokenpak.vault.sqlite_backend import SQLiteRetrievalBackend
+
+    (tmp_path / "blocks").mkdir()
+    blocks = {}
+    notes = [("n", "needle.md", "needle " * 3999)]
+    notes += [(f"f{n}", f"f{n}.md", f"filler words {n}") for n in range(9)]
+    for key, path, text in notes:
+        (tmp_path / "blocks" / f"{key}.txt").write_text(text, encoding="utf-8")
+        blocks[key] = {"source_path": path, "raw_tokens": 1}
+    (tmp_path / "index.json").write_text(json.dumps({"blocks": blocks}), encoding="utf-8")
+    backend = SQLiteRetrievalBackend(str(tmp_path))
+    backend.maybe_reload()
+    assert backend.available
+    return backend
+
+
+def test_sqlite_backend_fits_the_shared_rendering(tmp_path, monkeypatch):
+    from tokenpak.vault.search import _default_counter
+
+    backend = _needle_vault(tmp_path)
+    text, used, refs = backend.compile_injection("needle", budget=4000)
+    assert refs == ["needle.md"] and text.endswith("…")
+    assert used == _default_counter()(text) <= 4000
+    assert backend.compile_injection("needle", budget=0) == ("", 0, [])
+
+    from tokenpak.proxy import vault_bridge
+
+    monkeypatch.setattr(vault_bridge, "INJECT_BUDGET", 4000)
+    monkeypatch.setattr(vault_bridge, "TERM_RESOLVER_ENABLED", False)
+    monkeypatch.setattr(vault_bridge, "SKELETON_ENABLED", False)
+    monkeypatch.setattr(vault_bridge, "get_vault_index", lambda: backend)
+    monkeypatch.setattr(vault_bridge, "get_term_resolver", lambda: None)
+    from tokenpak.proxy import bootstrap
+    from tokenpak.proxy.adapters.anthropic_adapter import AnthropicAdapter
+
+    monkeypatch.setattr(bootstrap, "SEMANTIC_SCORER", None, raising=False)
+    monkeypatch.setattr(bootstrap, "SESSION", {})
+    body = json.dumps(
+        {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "needle"}]}
+    ).encode()
+    _, injected, sources, injection = vault_bridge._retrieve_vault_context_with_text(
+        body, adapter=AnthropicAdapter()
+    )
+    assert (injection, sources) == (text, ["needle.md"])
+    assert injected == vault_bridge.count_tokens(text) <= 4000

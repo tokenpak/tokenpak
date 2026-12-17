@@ -1426,14 +1426,13 @@ def _retrieve_vault_context_with_text(
         pass
 
     # Augment mode: if a semantic scorer is configured, fuse BM25 + semantic scores
-    source_refs: list[str]
-    if not remaining_budget:
-        injection_text, source_refs = "", []
-    elif semantic_scorer is not None:
+    rescored: list[tuple[dict[str, object], float]] | None = None
+    if remaining_budget and semantic_scorer is not None:
         try:
             bm25_results = vault_idx.search(
                 query, top_k=INJECT_TOP_K * 2, min_score=INJECT_MIN_SCORE
             )
+            rescored = []
             if bm25_results:
                 block_ids = [
                     block_id
@@ -1447,21 +1446,23 @@ def _retrieve_vault_context_with_text(
                     query=query,
                     semantic_scores=semantic_scores,
                 )[:INJECT_TOP_K]
-                # Build injection from rescored results
-                injection_text, _, source_refs = _compile_from_results(
-                    rescored, remaining_budget, count_tokens
-                )
-            else:
-                injection_text, _, source_refs = "", 0, []
         except Exception as _sem_err:
             logging.warning("Semantic scorer failed, falling back to BM25: %s", _sem_err)
-            injection_text, _, source_refs = vault_idx.compile_injection(
-                query, budget=remaining_budget, top_k=INJECT_TOP_K, min_score=INJECT_MIN_SCORE
+            rescored = None
+
+    def _compile(limit: int) -> tuple[str, list[str]]:
+        if limit <= 0:
+            return "", []
+        if rescored is not None:
+            # Build injection from rescored results
+            text, _, refs = _compile_from_results(rescored, limit, count_tokens)
+        else:
+            text, _, refs = vault_idx.compile_injection(
+                query, budget=limit, top_k=INJECT_TOP_K, min_score=INJECT_MIN_SCORE
             )
-    else:
-        injection_text, _, source_refs = vault_idx.compile_injection(
-            query, budget=remaining_budget, top_k=INJECT_TOP_K, min_score=INJECT_MIN_SCORE
-        )
+        return text, refs
+
+    injection_text, source_refs = _compile(remaining_budget)
     _t_bm25_ms = (time.perf_counter() - _t3) * 1000
 
     # Verify the final text even for external backends and non-additive counters.
@@ -1472,9 +1473,17 @@ def _retrieve_vault_context_with_text(
         return body_bytes, 0, [], ""
     combined_tokens = count_tokens(combined_injection)
     if combined_tokens > INJECT_BUDGET:
-        # If the join increased the count, keep the ranked sources.
-        combined_injection = injection_text
-        combined_tokens = count_tokens(combined_injection)
+        # A counter can charge the join more than its parts. Take the excess
+        # from retrieval once. If that fails, keep the ranked sources alone.
+        retry_text, retry_refs = _compile(remaining_budget - (combined_tokens - INJECT_BUDGET))
+        retry = glossary_injection + "\n\n" + retry_text
+        retry_tokens = count_tokens(retry) if retry_text else INJECT_BUDGET + 1
+        if retry_tokens <= INJECT_BUDGET:
+            injection_text, source_refs = retry_text, retry_refs
+            combined_injection, combined_tokens = retry, retry_tokens
+        else:
+            combined_injection = injection_text
+            combined_tokens = count_tokens(combined_injection)
 
     _t4 = time.perf_counter()
     if SKELETON_ENABLED:
@@ -1504,6 +1513,33 @@ def _retrieve_vault_context_with_text(
     }
 
     return new_body, combined_tokens, source_refs, combined_injection
+
+
+def _fit_spliced_text(text: str, max_chars: int) -> tuple[str, int]:
+    """Return the text that a byte splice may send and its true token count.
+
+    The splice keeps at most ``max_chars`` characters. A cut can split a word
+    into more tokens than the whole word had, so measure the cut text against
+    the injection budget again and keep the longest prefix that fits.
+    """
+    if max_chars <= 0 or INJECT_BUDGET <= 0 or not text:
+        return "", 0
+    cut = text[:max_chars]
+    used = count_tokens(cut)
+    if used <= INJECT_BUDGET:
+        return cut, used
+    best = ("", 0)
+    low, high = 1, len(cut) - 1
+    while low <= high:
+        middle = (low + high) // 2
+        part = cut[:middle]
+        part_tokens = count_tokens(part)
+        if part_tokens <= INJECT_BUDGET:
+            best = (part, part_tokens)
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best
 
 
 def _inject_vault_context_with_text(

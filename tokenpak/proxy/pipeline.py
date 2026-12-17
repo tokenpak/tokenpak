@@ -453,16 +453,24 @@ def stage_byte_restore(
 
     # Import byte-level injection functions (modular request.py)
     byte_inject: Callable[[bytes, str], bytes] | None = None
+    fit_spliced_text: Callable[[str, int], Tuple[str, int]] | None = None
     try:
         from tokenpak.proxy.request import (
             _byte_inject_system_block as imported_byte_inject,
         )
+        from tokenpak.proxy.vault_bridge import _fit_spliced_text
 
         byte_inject = imported_byte_inject
+        fit_spliced_text = _fit_spliced_text
     except ImportError:
         pass
 
-    if not vault_injection_text or max_inject_chars <= 0 or byte_inject is None:
+    if (
+        not vault_injection_text
+        or max_inject_chars <= 0
+        or byte_inject is None
+        or fit_spliced_text is None
+    ):
         request.body = original_body
         result.details["action"] = "restored_original"
         return request, result
@@ -481,11 +489,59 @@ def stage_byte_restore(
         result.details["action"] = "restored_original_short_query"
         return request, result
 
-    trimmed = vault_injection_text[:max_inject_chars]
-    request.body = byte_inject(original_body, trimmed)
+    # A character cut can split a word into more tokens than the receipt
+    # counted. Measure the text that is sent against the budget again.
+    trimmed, trimmed_tokens = fit_spliced_text(vault_injection_text, max_inject_chars)
+    spliced = byte_inject(original_body, trimmed) if trimmed else original_body
+    if spliced == original_body:
+        request.body = original_body
+        result.details["action"] = (
+            "restored_original_no_system_block" if trimmed else "restored_original_over_budget"
+        )
+        return request, result
+
+    request.body = spliced
     result.details["action"] = "byte_spliced"
     result.details["injected_chars"] = len(trimmed)
+    result.details["injected_tokens"] = trimmed_tokens
+    result.details["injection_text"] = trimmed
     return request, result
+
+
+def _sources_sent(text: str, sources: List[str]) -> List[str]:
+    """Return, in order, the sources whose label and some text are in *text*."""
+    kept: List[str] = []
+    position = 0
+    for source in sources:
+        label = f"--- [{source}] (relevance: "
+        start = text.find(label, position)
+        end = text.find(" ---\n", start + len(label)) if start >= 0 else -1
+        if end < 0 or end + len(" ---\n") >= len(text):
+            break
+        kept.append(source)
+        position = end
+    return kept
+
+
+def _report_spliced_injection(vault: StageResult, splice: StageResult) -> None:
+    """Make the vault receipt describe the text that the byte splice sent.
+
+    The splice can cut the text to a character limit. It sends nothing for a
+    short query or a body without a system array.
+    """
+    planned = vault.details.get("injection_text")
+    if vault.skipped or not isinstance(planned, str) or not planned:
+        return
+    sent = splice.details.get("injection_text", "")
+    if sent == planned:
+        return
+    tokens = splice.details.get("injected_tokens", 0) if sent else 0
+    sources = vault.details.get("injected_sources")
+    listed = [str(item) for item in sources] if isinstance(sources, (list, tuple)) else []
+    vault.details["injection_text"] = sent
+    vault.details["injected_tokens"] = tokens
+    vault.details["injected_sources"] = _sources_sent(sent, listed) if sent else []
+    vault.tokens_delta = tokens
 
 
 # ---------------------------------------------------------------------------
@@ -565,10 +621,9 @@ def _passthrough_pipeline(
     pipeline.stages.append(stage)
 
     # Stage 1: Vault injection (computes injection text only — no body mutation)
-    request, stage = stage_vault_injection(request, policy, adapter=adapter)
-    pipeline.stages.append(stage)
-    vault_text = stage.details.get("injection_text", "")
-    pipeline.vault_injection_text = vault_text
+    request, vault_stage = stage_vault_injection(request, policy, adapter=adapter)
+    pipeline.stages.append(vault_stage)
+    vault_text = vault_stage.details.get("injection_text", "")
 
     # Stage: Header forwarding
     request, stage = stage_header_forwarding(
@@ -595,6 +650,9 @@ def _passthrough_pipeline(
         adapter=adapter,
     )
     pipeline.stages.append(stage)
+    # The receipt reports the text that the splice sent, not the text it planned.
+    _report_spliced_injection(vault_stage, stage)
+    pipeline.vault_injection_text = vault_stage.details.get("injection_text", "")
 
     pipeline.request = request
     return pipeline
