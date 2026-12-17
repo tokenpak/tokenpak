@@ -9,7 +9,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from tokenpak.ica.ctx import ContextStore
+from tokenpak.context.store import ContextStore
 from tokenpak.services.optimization.verified_context import _pointer_body, digest, parse_json, view
 
 _LIMIT = 6_100_000

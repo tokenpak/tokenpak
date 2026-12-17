@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Multi-arm fidelity and cost-Pareto evaluation harness (stdlib-only).
 
-Evaluates one or more candidate representations (e.g. TokenPak compression, hybrid packs,
+Evaluates one or more candidate representations (e.g. TokenPak compression, hybrid paks,
 or lazy ctx manifests) against a single shared reference (`P_ref`) and repeat (`P_rep`)
 baseline using paired project-cluster bootstrap resampling:
 - G-a (fidelity): LB(F_cand - F_rep) > -delta_points (default -10.0 pp)
 - G-m (content informativeness): LB(F_cand - F_mode) > 0.0 pp
-- G-o (graded multi-category overlap, Goal G2): LB(O_cand - O_rep) > -delta_points
+- G-o (graded multi-category overlap): LB(O_cand - O_rep) > -delta_points
   and graded_share >= min_graded_share (default 0.25)
 - G-b (integrated full-count cost gate): C_cand / C_ref <= max_cost_ratio
 - Privacy leak scanner verifying no sensitive payload window leaked into output artifacts.
@@ -23,7 +23,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from .ctp import CTPError
+from .codec import HandoffCodecError
 
 
 @dataclass(frozen=True)
@@ -94,7 +94,7 @@ def _cluster_bootstrap_interval(
     """Paired cluster bootstrap returning `(lower, upper)` on the ratio 100 * sum(num)/sum(den)."""
     clusters = sorted(cluster_values.keys())
     if not clusters:
-        raise CTPError("empty_clusters", "no clusters provided for bootstrap")
+        raise HandoffCodecError("empty_clusters", "no clusters provided for bootstrap")
     sums: List[Tuple[Fraction, Fraction]] = []
     for cl in clusters:
         c_num = sum((n for n, _ in cluster_values[cl]), Fraction(0))
@@ -131,10 +131,9 @@ def evaluate_multi_arm(
     """Score multiple candidate arms against one shared `reference` and `repeat` baseline."""
     ref_map = {d.item_id: d for d in reference if d.top is not None}
     if not ref_map:
-        raise CTPError("empty_reference", "reference arm has no valid decisions")
+        raise HandoffCodecError("empty_reference", "reference arm has no valid decisions")
     rep_map = {d.item_id: d for d in repeat}
 
-    # Per-handoff-type majority mode on reference (F_mode baseline for G-m)
     by_type_counts: Dict[str, collections.Counter[str]] = collections.defaultdict(
         collections.Counter
     )

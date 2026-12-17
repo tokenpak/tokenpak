@@ -766,13 +766,13 @@ def _handle_resolve_ctx(state: CompanionState, args: dict[str, Any]) -> str:
 
         db_path = _paths.data_dir() / "ctx_store.db"
 
-    from tokenpak.ica.ctp import CTPError
-    from tokenpak.ica.ctx import ContextStore
+    from tokenpak.context.codec import HandoffCodecError
+    from tokenpak.context.store import ContextStore
 
     store = ContextStore(db_path)
     try:
         blob = store.resolve_chunk(digest, recipient=recipient, max_bytes=max_bytes)
-    except CTPError as exc:
+    except HandoffCodecError as exc:
         return json.dumps({"error": exc.code, "detail": str(exc)})
 
     try:
@@ -1073,7 +1073,7 @@ TOOLS: list[ToolDef] = [
         name="resolve_ctx",
         description=(
             "Tier-1 selective pull for a content-addressed ctx://<sha256> artifact from the "
-            "local ICA ContextStore with recipient ACL and SHA-256 verification."
+            "local TokenPak ContextStore with recipient ACL and SHA-256 verification."
         ),
         input_schema={
             "type": "object",

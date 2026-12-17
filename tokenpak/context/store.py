@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Two-tier lazy content-addressed reference store and resolver (`ctx` plane).
+"""Two-tier lazy content-addressed reference store and resolver (`ctx://` store).
 
-Implements the optimized PLAN-CTX-1 architecture:
+Implements a two-tier lazy context architecture:
 - Immutable SHA-256 content-addressed blobs stored in WAL-mode SQLite (O(1) concurrent access).
 - Per-recipient access control, TTL expiry, writer-only revocation tombstones, and uniform
   ``not_resolvable`` refusal so guessed digests leak no existence information.
 - Tier 0 delivers a compact chunk manifest (~30-60 tokens) with zero eager expansion.
 - Tier 1 selectively pulls only the exact requested chunk within a configurable byte ceiling
-  (default 16 KiB, avoiding the 400-byte EXPAND bottleneck).
+  (default 16 KiB).
 - Cache-stable prompt assembly keeps volatile metadata out of the shared prefix.
 """
 
@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
-from .ctp import CTPError, canonical_json, content_sha256
+from .codec import HandoffCodecError, canonical_json, content_sha256
 
 
 @dataclass(frozen=True)
@@ -128,15 +128,15 @@ class ContextStore:
     ) -> ChunkManifestEntry:
         """Store immutable *data* and return its Tier-0 manifest entry."""
         if not isinstance(data, (bytes, bytearray)):
-            raise CTPError("invalid_body", "data must be bytes")
+            raise HandoffCodecError("invalid_body", "data must be bytes")
         raw = bytes(data)
         if len(raw) > max_object_bytes:
-            raise CTPError("object_too_large", f"{len(raw)} > {max_object_bytes}")
+            raise HandoffCodecError("object_too_large", f"{len(raw)} > {max_object_bytes}")
         if ttl_s <= 0:
-            raise CTPError("invalid_ttl", "ttl_s must be positive")
+            raise HandoffCodecError("invalid_ttl", "ttl_s must be positive")
         recips = sorted({r.strip() for r in recipients if isinstance(r, str) and r.strip()})
         if not recips:
-            raise CTPError("missing_recipients", "at least one recipient is required")
+            raise HandoffCodecError("missing_recipients", "at least one recipient is required")
         digest = hashlib.sha256(raw).hexdigest()
         ts = float(time.time() if now is None else now)
         short_summary = summary.strip()[:200]
@@ -163,7 +163,7 @@ class ContextStore:
                 )
             else:
                 if existing[2] is not None:
-                    raise CTPError("object_revoked", f"{digest} is revoked")
+                    raise HandoffCodecError("object_revoked", f"{digest} is revoked")
                 merged = sorted(set(json.loads(existing[1])) | set(recips))
                 conn.execute(
                     "UPDATE ctx_objects SET recipients_json=?, expires_at=MAX(expires_at, ?) WHERE sha256=?",
@@ -186,9 +186,9 @@ class ContextStore:
                 "SELECT writer FROM ctx_objects WHERE sha256=?", (digest,)
             ).fetchone()
             if row is None:
-                raise CTPError("not_resolvable", f"{digest} is not resolvable")
+                raise HandoffCodecError("not_resolvable", f"{digest} is not resolvable")
             if row[0] != writer:
-                raise CTPError(
+                raise HandoffCodecError(
                     "revoke_not_writer", f"{writer!r} cannot revoke object owned by {row[0]!r}"
                 )
             conn.execute("UPDATE ctx_objects SET revoked_at=? WHERE sha256=?", (ts, digest))
@@ -243,18 +243,20 @@ class ContextStore:
             ).fetchone()
             if row is None or row[4] is not None or ts > float(row[3]):
                 self._audit(conn, "resolve", recipient, digest, "not_resolvable", ts)
-                raise CTPError("not_resolvable", "artifact unavailable or unauthorized")
+                raise HandoffCodecError("not_resolvable", "artifact unavailable or unauthorized")
             recips = json.loads(row[0])
             if recipient not in recips and "*" not in recips:
                 self._audit(conn, "resolve", recipient, digest, "not_resolvable", ts)
-                raise CTPError("not_resolvable", "artifact unavailable or unauthorized")
+                raise HandoffCodecError("not_resolvable", "artifact unavailable or unauthorized")
             if int(row[2]) > max_bytes:
                 self._audit(conn, "resolve", recipient, digest, "exceeds_max_bytes", ts)
-                raise CTPError("exceeds_max_bytes", f"{row[2]} > {max_bytes}")
+                raise HandoffCodecError("exceeds_max_bytes", f"{row[2]} > {max_bytes}")
             body = bytes(row[1])
             if hashlib.sha256(body).hexdigest() != digest:
                 self._audit(conn, "resolve", recipient, digest, "hash_mismatch", ts)
-                raise CTPError("hash_mismatch", "stored bytes failed SHA-256 integrity check")
+                raise HandoffCodecError(
+                    "hash_mismatch", "stored bytes failed SHA-256 integrity check"
+                )
             self._audit(conn, "resolve", recipient, digest, "ok", ts)
             return body
 
@@ -289,7 +291,7 @@ def build_cache_stable_prompt(
     """Assemble a prompt with a byte-stable cacheable prefix ahead of per-call blocks.
 
     Returns both the rendered text and exact prefix/total byte counts so callers can track
-    cacheable share (M2b) without leaking volatile IDs or timestamps into the shared prefix.
+    cacheable share without leaking volatile IDs or timestamps into the shared prefix.
     """
     prefix_clean = shared_prefix.rstrip("\n") + "\n" if shared_prefix else ""
     parts: List[str] = [prefix_clean] if prefix_clean else []
