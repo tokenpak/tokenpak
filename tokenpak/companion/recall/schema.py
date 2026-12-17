@@ -20,7 +20,7 @@ short title, and a short summary may sit here. The FTS index is
 external-content-free for the same reason.
 
 References (architecture):
-    - MultiPak Pro Architecture standard, sections on the recall model,
+    - PakRecall Architecture specification, sections on the recall model,
       context delivery levels, phasing, and Decision #9.
     - Pro Tier Architecture standard, section 1.1: TIP capabilities must
       land in the open-source surface before the Pro-tier daemon can

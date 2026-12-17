@@ -312,7 +312,7 @@ cost estimation and budget enforcement out-of-band in all profiles.
 | `resolve_ctx` | Tier-1 selective pull for a content-addressed `ctx://<sha256>` artifact from the local TokenPak `ContextStore` with recipient ACL and SHA-256 verification. |
 
 `vault_search` and `vault_retrieve` are relevance-ranked BM25 search/retrieval
-over indexed vault blocks. They are not structured Pak or MultiPak recall.
+over indexed vault blocks. They are not structured Pak or PakRecall recall.
 
 ### Tool parameters
 
