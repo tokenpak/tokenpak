@@ -19,6 +19,10 @@ from typing import Optional
 from tokenpak.telemetry.budget import BudgetTracker, read_spend_window
 
 
+class _UnreportableSpend(ValueError):
+    """The ledger holds spend that a report cannot show as finite USD amounts."""
+
+
 @dataclass
 class BurnRateAnalysis:
     """Burn rate analysis for a time window."""
@@ -75,7 +79,9 @@ def get_burn_rate(
     count = 0
     for row in source(previous, stop):
         if not isfinite(row["cost_usd"]):
-            raise ValueError("non-finite spend")
+            raise _UnreportableSpend(
+                "Recorded spend includes an amount that is not a finite number."
+            )
         cost = Decimal(str(row["cost_usd"]))
         if row["timestamp"] < boundary:
             prior += cost
@@ -88,11 +94,10 @@ def get_burn_rate(
         activities[activity] = activities.get(activity, 0) + cost
 
     trend = float((total - prior) * 100 / prior) if window_days >= 7 and prior else None
-    daily = float(total / window_days)
-    return BurnRateAnalysis(
+    analysis = BurnRateAnalysis(
         window_days=window_days,
         total_cost=float(total),
-        daily_avg=daily,
+        daily_avg=float(total / window_days),
         weekly_avg=float(total * 7 / window_days),
         monthly_projection=float(total * 30 / window_days),
         week_over_week_trend=trend,
@@ -102,6 +107,20 @@ def get_burn_rate(
         start_date=start,
         end_date=today,
     )
+    figures = [
+        analysis.total_cost,
+        analysis.daily_avg,
+        analysis.weekly_avg,
+        analysis.monthly_projection,
+        *analysis.by_model.values(),
+        *analysis.by_activity.values(),
+    ]
+    if trend is not None:
+        figures.append(trend)
+    if not all(isfinite(value) for value in figures):
+        # Each amount was finite, but a total or projection exceeds a float.
+        raise _UnreportableSpend("Recorded spend is too large to report.")
+    return analysis
 
 
 def _calculate_wow_trend(tracker: BudgetTracker, current_window: int = 7) -> Optional[float]:
@@ -143,8 +162,9 @@ def format_burn_rate_display(analysis: BurnRateAnalysis, threshold: Optional[flo
 
     # Alert if over threshold
     if threshold is not None and analysis.monthly_projection > threshold:
-        over = analysis.monthly_projection - threshold
-        lines.append(f"⚠️  Over budget: +${over:.2f}")
+        over = f"${analysis.monthly_projection - threshold:.2f}"
+        # A real overage below half a cent must not read as zero.
+        lines.append(f"⚠️  Over budget: +{'<$0.01' if over == '$0.00' else over}")
 
     # Trend
     if analysis.week_over_week_trend is not None:
