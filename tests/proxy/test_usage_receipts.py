@@ -44,6 +44,11 @@ def _rows(folder):
     return [json.loads(line) for line in (folder / f"{DAY}.jsonl").read_bytes().splitlines()]
 
 
+def _chain(folder):
+    """Every directory that holds a day file in ``folder``, outermost first."""
+    return [*reversed(folder.parents), folder]
+
+
 def test_receipts_round_trip_through_the_actual_proxy(state, tmp_path):
     with ThreadingHTTPServer(("127.0.0.1", 0), _ProxyHandler) as server:
         server.proxy_server = state
@@ -299,7 +304,7 @@ def test_full_batch_syncs_once_and_counts_all_receipts(state, tmp_path, monkeypa
         status, result = _save_usage(state, "/ingest/batch", [EVENT] * 1000)
     assert status == 200
     assert len(calls) == 1 and len(set(result["ids"])) == 1000
-    assert directories == [tmp_path, tmp_path / "entries"]
+    assert directories == _chain(tmp_path / "entries")
     assert [row["id"] for row in _rows(tmp_path / "entries")] == result["ids"]
     assert state.session["ingest_entries"] == 1000
 
@@ -457,13 +462,13 @@ def test_new_directory_entries_are_synced_before_receipts(state, tmp_path, monke
     folder = tmp_path / "a" / "b" / "entries"
     assert _entries.save([EVENT], folder)[0] == 200
     # Each created directory is recorded in its parent; the new day file in its folder.
-    assert synced == [tmp_path, tmp_path / "a", tmp_path / "a" / "b", folder]
+    assert synced == _chain(folder)
     synced.clear()
     assert _entries.save([EVENT, EVENT], folder)[0] == 200
     assert synced == []
     next_day = dict(EVENT, timestamp="2026-03-05T00:00:00Z")
     assert _entries.save([EVENT, next_day], folder)[0] == 200
-    assert synced == [folder]
+    assert synced == _chain(folder)
 
 
 def test_directory_sync_failure_withholds_receipts_until_a_later_sync(state, tmp_path, monkeypatch):
@@ -479,10 +484,10 @@ def test_directory_sync_failure_withholds_receipts_until_a_later_sync(state, tmp
     status, result = _save_usage(state, "/ingest", dict(EVENT, id="unconfirmed"))
     assert status == 500 and result["ids"] == [] and result["unconfirmed"] == 1
     assert state.session["ingest_entries"] == 0
-    # The next writer repeats the pending syncs before it confirms anything.
+    # The next writer repeats the syncs before it confirms anything.
     status, result = _save_usage(state, "/ingest", dict(EVENT, id="confirmed"))
     assert status == 200 and result["ids"] == ["confirmed"]
-    assert synced == [tmp_path, tmp_path, folder]
+    assert synced == [_chain(folder)[0], *_chain(folder)]
     assert [row["id"] for row in _rows(folder)] == ["unconfirmed", "confirmed"]
 
 
@@ -497,3 +502,116 @@ def test_directory_sync_uses_the_real_directory_on_posix(tmp_path):
 def test_directory_sync_is_skipped_on_windows(tmp_path):
     # Opening a directory as a file fails on Windows, so a real attempt would raise.
     _entries._sync_directory(tmp_path / "missing")
+
+
+def test_failed_sync_for_one_profile_does_not_block_another(state, tmp_path, monkeypatch):
+    first, second = tmp_path / "first" / "entries", tmp_path / "second" / "entries"
+    synced = []
+
+    def sync(folder):
+        synced.append(folder)
+        if folder == first:
+            raise OSError("directory sync failed")
+
+    monkeypatch.setattr(_entries, "_sync_directory", sync)
+    assert _entries.save([dict(EVENT, id="a1")], first)[0] == 500
+    synced.clear()
+    assert _entries.save([dict(EVENT, id="b1")], second) == (200, {"status": "ok", "ids": ["b1"]})
+    assert synced == _chain(second)
+    synced.clear()
+    # The failed profile repeats its own sync; the healthy one needs none.
+    assert _entries.save([dict(EVENT, id="a2")], first)[0] == 500
+    assert synced == _chain(first)
+    synced.clear()
+    assert _entries.save([dict(EVENT, id="b2")], second)[0] == 200
+    assert synced == []
+    assert [row["id"] for row in _rows(first)] == ["a1", "a2"]
+    assert [row["id"] for row in _rows(second)] == ["b1", "b2"]
+
+
+_WORKER = """
+import json, sys
+from pathlib import Path
+from tokenpak.vault import _entries
+folder, mode, event = Path(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])
+synced = []
+def sync(directory):
+    synced.append(directory)
+    if mode == "fail" and directory == folder:
+        raise OSError("directory sync failed")
+_entries._sync_directory = sync
+results = []
+for index in range(2):
+    status, _ = _entries.save([dict(event, id=f"{mode}-{sys.argv[4]}-{index}")], folder)
+    results.append([status, synced.count(folder)])
+    synced.clear()
+print(json.dumps(results))
+"""
+
+
+def test_each_worker_syncs_directories_before_its_first_receipt(tmp_path):
+    folder = tmp_path / "entries"
+    folder.mkdir()
+
+    def worker(mode, name):
+        done = subprocess.run(
+            [sys.executable, "-c", _WORKER, str(folder), mode, json.dumps(EVENT), name],
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=60,
+        )
+        return json.loads(done.stdout)
+
+    # Worker A creates the day file and cannot sync its directory.
+    assert worker("fail", "a") == [[500, 1], [500, 1]]
+    # Worker B finds the file and still syncs before its first receipt.
+    assert worker("fail", "b") == [[500, 1], [500, 1]]
+    # Once the sync works, a new worker syncs once and then reuses that success.
+    assert worker("ok", "c") == [[200, 1], [200, 0]]
+    rows = [row["id"] for row in _rows(folder)]
+    assert rows == ["fail-a-0", "fail-a-1", "fail-b-0", "fail-b-1", "ok-c-0", "ok-c-1"]
+
+
+def test_a_replaced_day_file_is_synced_again(state, tmp_path, monkeypatch):
+    synced = []
+    monkeypatch.setattr(_entries, "_sync_directory", synced.append)
+    folder = tmp_path / "entries"
+    assert _entries.save([EVENT], folder)[0] == 200
+    assert _entries.save([EVENT], folder)[0] == 200
+    assert synced == _chain(folder)
+    synced.clear()
+    # Another program moves the log away; the next write creates a new file.
+    (folder / f"{DAY}.jsonl").rename(folder / "moved.jsonl")
+    assert _entries.save([dict(EVENT, id="new")], folder)[0] == 200
+    assert synced == _chain(folder)
+    assert [row["id"] for row in _rows(folder)] == ["new"]
+
+
+def test_directories_this_process_cannot_open_above_the_destination(state, tmp_path, monkeypatch):
+    folder = tmp_path / "entries"
+    denied = {tmp_path.parent}
+    synced = []
+
+    def sync(directory):
+        synced.append(directory)
+        if directory in denied:
+            raise PermissionError("cannot open directory")
+
+    monkeypatch.setattr(_entries, "_sync_directory", sync)
+    # A directory above the destination that this process cannot open is skipped.
+    assert _entries.save([EVENT], folder)[0] == 200
+    assert synced == _chain(folder)
+    # The destination itself must sync, so the same error withholds the receipt.
+    denied.add(folder)
+    next_day = dict(EVENT, timestamp="2026-03-05T00:00:00Z")
+    assert _entries.save([next_day], folder)[0] == 500
+
+
+@pytest.mark.parametrize("route", ["/ingest", "/ingest/batch"])
+def test_null_compression_ratio_is_accepted_through_the_proxy(state, tmp_path, route):
+    unmeasured = dict(EVENT, extra={"compression_ratio": None})
+    body = unmeasured if route == "/ingest" else [EVENT, unmeasured]
+    status, result = _save_usage(state, route, body)
+    assert status == 200
+    assert _rows(tmp_path / "entries")[-1]["extra"] == {"compression_ratio": None}

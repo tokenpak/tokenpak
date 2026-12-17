@@ -4,6 +4,9 @@
 import csv
 import io
 import json
+import os
+import time
+from datetime import datetime, timezone
 
 import pytest
 
@@ -244,6 +247,152 @@ def test_aggregates_that_overflow_are_reported_not_rendered_as_null(
         assert response.json() == {"detail": "Usage totals are out of range"}
 
 
+def _main_bucket(stamp, window_sec=300):
+    """origin/main's rollup bucket, kept as the reference for years it could read."""
+    epoch = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    return datetime.fromtimestamp(
+        int(epoch // window_sec) * window_sec, tz=timezone.utc
+    ).isoformat()
+
+
+@pytest.fixture
+def pacific_time():
+    """Use a zone with daylight saving time where the platform can set one."""
+    if not hasattr(time, "tzset"):
+        yield  # Windows reads the machine's own zone.
+        return
+    before = os.environ.get("TZ")
+    os.environ["TZ"] = "PST8PDT,M3.2.0,M11.1.0"
+    time.tzset()
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = before
+        time.tzset()
+
+
+NAIVE_STAMPS = [
+    DAY + "T18:11:09",
+    DAY + "T23:59:59.999999",
+    "2026-03-05T00:00:00",
+    "2026-03-08T02:30:00",  # skipped by a spring change
+    "2026-07-04T18:11:09",
+    "2026-11-01T01:30:00",  # repeated by an autumn change
+    "2026-12-31T23:58:00",
+]
+
+
+def test_naive_rollup_timestamps_are_local_time_as_on_main(tmp_path, monkeypatch, pacific_time):
+    monkeypatch.setenv("TOKENPAK_ENTRIES_DIR", str(tmp_path))
+    offset = [DAY + "T18:11:09-08:00", "2026-07-04T18:11:09Z", "2026-11-01T01:30:00.500000+05:30"]
+    stamps = NAIVE_STAMPS + offset
+    dates = {"start_date": DAY, "end_date": "2026-12-31"}
+    with TestClient(api.create_ingest_app()) as client:
+        for index, stamp in enumerate(stamps):
+            event = dict(EVENT, timestamp=stamp, tokens=index + 1)
+            assert client.post("/ingest", json=event).status_code == 200
+        for window in (5, 60, 1440):
+            expected: dict[str, int] = {}
+            for index, stamp in enumerate(stamps):
+                bucket = _main_bucket(stamp, window * 60)
+                expected[bucket] = expected.get(bucket, 0) + index + 1
+            response = client.get("/query/rollups", params=dict(dates, window_minutes=window))
+            assert response.status_code == 200
+            rollups = response.json()["rollups"]
+            assert {b["timestamp"]: b["total_tokens"] for b in rollups} == expected, window
+
+
+def test_same_instant_with_and_without_an_offset_shares_a_bucket(
+    tmp_path, monkeypatch, pacific_time
+):
+    monkeypatch.setenv("TOKENPAK_ENTRIES_DIR", str(tmp_path))
+    local = datetime(2026, 3, 4, 18, 11, 9).astimezone()
+    with TestClient(api.create_ingest_app()) as client:
+        for stamp in (local.replace(tzinfo=None).isoformat(), local.isoformat()):
+            assert client.post("/ingest", json=dict(EVENT, timestamp=stamp)).status_code == 200
+        params = {"start_date": DAY, "end_date": DAY, "window_minutes": 1440}
+        rollups = client.get("/query/rollups", params=params).json()["rollups"]
+    day = local.astimezone(timezone.utc).date().isoformat()
+    assert rollups == [
+        {
+            "timestamp": day + "T00:00:00+00:00",
+            "total_tokens": 50,
+            "cache_tokens": 20,
+            "request_count": 2,
+        }
+    ]
+
+
+def _main_or_utc_bucket(stamp):
+    try:
+        return _main_bucket(stamp)
+    except (OverflowError, OSError, ValueError):
+        moment = datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc)
+        minute = moment.minute - moment.minute % 5
+        return moment.replace(minute=minute, second=0, microsecond=0).isoformat()
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    ["0001-01-01T12:00:00", "1960-01-01T00:03:00", "9999-12-31T12:00:00", "9999-12-31T23:59:59"],
+)
+def test_naive_timestamps_at_calendar_extremes_never_fail_rollups(
+    tmp_path, monkeypatch, pacific_time, stamp
+):
+    # origin/main returned HTTP 500 for each on Windows, which cannot convert
+    # them, and for the last on POSIX west of UTC, where it falls in year 10000.
+    monkeypatch.setenv("TOKENPAK_ENTRIES_DIR", str(tmp_path))
+    day = stamp[:10]
+    with TestClient(api.create_ingest_app()) as client:
+        assert client.post("/ingest", json=dict(EVENT, timestamp=stamp)).status_code == 200
+        response = client.get("/query/rollups", params={"start_date": day, "end_date": day})
+    assert response.status_code == 200
+    assert [b["timestamp"] for b in response.json()["rollups"]] == [_main_or_utc_bucket(stamp)]
+
+
+@pytest.mark.parametrize("route", ["/ingest", "/ingest/batch"])
+def test_null_compression_ratio_is_accepted_and_left_out_as_on_main(tmp_path, monkeypatch, route):
+    monkeypatch.setenv("TOKENPAK_ENTRIES_DIR", str(tmp_path))
+    unmeasured = dict(EVENT, agent="Bo", extra={"cache_tokens": 10, "compression_ratio": None})
+    with TestClient(api.create_ingest_app()) as client:
+        if route == "/ingest":
+            for event in (EVENT, unmeasured):
+                assert client.post(route, json=event).status_code == 200
+        else:
+            assert client.post(route, json=[EVENT, unmeasured]).status_code == 200
+        ratios = client.get("/query/compression-ratio", params={"date": DAY}).json()
+        summary = client.get("/query/usage-summary", params={"date": DAY}).json()["summary"]
+        rows = client.get("/query/entries", params={"start_date": DAY, "end_date": DAY}).json()
+    # origin/main skipped null ratios in both aggregates.
+    assert ratios["compression"] == [
+        {"agent_id": "Ada", "avg_compression_ratio": 1.5, "sample_count": 1}
+    ]
+    assert summary["avg_compression"] == 1.5 and summary["total_requests"] == 2
+    assert [row["extra"]["compression_ratio"] for row in rows["entries"]] == [1.5, None]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"compression_ratio": "2"},
+        {"compression_ratio": True},
+        {"compression_ratio": []},
+        {"compression_ratio": 10**400},
+        # origin/main's daily stats failed on a null compression_pct.
+        {"compression_pct": None},
+    ],
+)
+def test_supplied_compression_values_stay_finite_numbers(tmp_path, monkeypatch, extra):
+    monkeypatch.setenv("TOKENPAK_ENTRIES_DIR", str(tmp_path / "out"))
+    with TestClient(api.create_ingest_app()) as client:
+        response = client.post("/ingest/batch", json=[EVENT, dict(EVENT, extra=extra)])
+    assert response.status_code == 422
+    assert not (tmp_path / "out").exists()
+
+
 def test_rollups_use_utc_arithmetic_for_any_accepted_year(tmp_path, monkeypatch):
     monkeypatch.setenv("TOKENPAK_ENTRIES_DIR", str(tmp_path))
     stamps = {
@@ -258,8 +407,8 @@ def test_rollups_use_utc_arithmetic_for_any_accepted_year(tmp_path, monkeypatch)
         for day, expected in (
             ("1960-01-01", "1960-01-01T00:00:00+00:00"),
             ("9999-12-31", "9999-12-31T23:55:00+00:00"),
-            # A naive timestamp is UTC, the clock its day file uses.
-            (DAY, DAY + "T18:10:00+00:00"),
+            # A naive timestamp is local time, as on origin/main.
+            (DAY, _main_bucket(DAY + "T18:11:09")),
         ):
             response = client.get("/query/rollups", params={"start_date": day, "end_date": day})
             assert response.status_code == 200, day

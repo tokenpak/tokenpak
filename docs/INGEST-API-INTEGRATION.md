@@ -64,7 +64,9 @@ the saved rows. Check the IDs against the response. On a fresh profile,
 $0.25 for the two examples above.
 
 Each entry is one JSON line in `<active TokenPak home>/entries/YYYY-MM-DD.jsonl`.
-The file uses the calendar date in the supplied timestamp. Set
+The file uses the calendar date in the supplied timestamp.
+`GET /query/rollups` reads a timestamp without a UTC offset as the server's
+local time and reports its buckets in UTC. Set
 `TOKENPAK_ENTRIES_DIR` to choose an explicit directory for both ingest
 and query. Include only the metadata you want stored in plaintext. The query
 routes read lines that end in `\n`, `\r\n` or `\r`. They skip, and log, a line
@@ -76,9 +78,10 @@ HTTP 500 when a total is too large for a floating-point number.
 - A malformed request or a validation error returns a 4xx response before
   the first write. Correct the input before retrying.
 - Consecutive entries for the same date in a batch are
-  flushed and synced together. On Linux and macOS, a new entries directory
-  or day file is also synced in its parent directory before the IDs are
-  returned. A storage failure returns HTTP 500. The
+  flushed and synced together. On Linux and macOS, before a server process
+  returns its first IDs from a day file, it also syncs the entries directory
+  and each directory above it that it can open, even when another process
+  created the file. A storage failure returns HTTP 500. The
   response includes `ids` for the confirmed prefix, `failed_index` for the
   first unconfirmed position (zero-based), and `unconfirmed` for the number
   of attempted writes without confirmation. The standalone app nests these

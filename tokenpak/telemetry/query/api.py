@@ -245,8 +245,12 @@ class EntryStore:
             except (ValueError, AttributeError):
                 continue
             if ts_dt.tzinfo is None:
-                # Day files group a naive timestamp by its own date, as UTC.
-                ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+                # A naive timestamp is local time, read as before. Some platforms
+                # cannot convert every year; read those as UTC, not fail the query.
+                try:
+                    ts_dt = datetime.fromtimestamp(ts_dt.timestamp(), timezone.utc)
+                except (OverflowError, OSError, ValueError):
+                    ts_dt = ts_dt.replace(tzinfo=timezone.utc)
             # Exact UTC arithmetic: platform timestamp calls reject some years.
             since = ts_dt - _EPOCH
             seconds = since.days * 86400 + since.seconds
