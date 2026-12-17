@@ -12,10 +12,21 @@ Reads ``monitor.db`` strictly read-only to report:
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from tokenpak.proxy._monitor_usage import (
+    USAGE_COLUMNS,
+    InputMix,
+    count,
+    measurement,
+    metadata_rows,
+    recorded_usage,
+)
+from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 
 def _quantile(sorted_vals: list[float], q: float) -> float:
@@ -49,49 +60,59 @@ def _model_rates(model: str) -> tuple[float, float, float]:
     return inp, cr, cw
 
 
-def _norm_ts(raw: Any) -> str:
-    """Normalize an ISO-8601 / SQLite timestamp to ``YYYY-MM-DD HH:MM:SS``."""
-    return str(raw or "").replace("T", " ")[:19]
-
-
-def _ts_in_window(raw: Any, cutoff_local: str, cutoff_utc: str) -> bool:
+def _ts_in_window(raw: Any, cutoff_local: datetime, cutoff_utc: datetime) -> bool:
     """Return True if raw timestamp is on or after the window cutoff.
 
     ``Monitor`` stamps ``requests.timestamp`` with naive local ISO strings
     (``YYYY-MM-DDTHH:MM:SS...``), whereas SQLite ``datetime('now')`` and
     ``Z``/offset ISO strings are UTC.
     """
-    s = str(raw or "").strip()
-    if not s:
-        return True
-    norm = s.replace("T", " ")[:19]
-    is_local_iso = "T" in s and not (s.endswith("Z") or "+" in s[10:])
-    return norm >= (cutoff_local if is_local_iso else cutoff_utc)
+    if not isinstance(raw, str):
+        return False
+    s = raw.strip()
+    try:
+        dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return dt >= cutoff_utc
+        return dt >= (cutoff_local if "T" in s else cutoff_utc)
+    except (ValueError, OverflowError):
+        return False
 
 
-_INVALIDATION_QUERIES: tuple[tuple[str, str], ...] = (
-    ("cache_invalidations", "SELECT * FROM cache_invalidations"),
-    ("cache_invalidator_events", "SELECT * FROM cache_invalidator_events"),
+_REQUEST_COLUMNS = (
+    "timestamp",
+    "status_code",
+    "model",
+    "ttfb_ms",
+    "stream_duration_ms",
+    *USAGE_COLUMNS,
 )
+_EVENT_COLUMNS = ("timestamp", "event_type", "estimated_lost_savings_usd")
 
 
 def run_cache_audit(
-    db_path: Path | str,
+    db_path: Path | str | None,
     *,
     hours: int | None = 24,
     model: str = "",
     session_id: str = "",
 ) -> dict[str, Any]:
     """Compute read-only prompt-cache forensics from ``monitor.db``."""
-    path = Path(db_path)
+    if hours is not None and (type(hours) is not int or hours < 0):
+        raise ValueError("hours must be a non-negative integer or None")
+    path = Path(db_path) if db_path is not None else None
     empty: dict[str, Any] = {
-        "db_path": str(path),
+        "db_path": str(path) if path is not None else None,
         "window_hours": hours,
         "filters": {"model": model or None, "session_id": session_id or None},
         "summary": {
             "requests": 0,
             "cache_hit_requests": 0,
             "cache_hit_rate": 0.0,
+            "cache_read_share": None,
+            "share_samples": 0,
+            "input_mix": InputMix().breakdown(),
             "cache_read_tokens": 0,
             "cache_creation_tokens": 0,
             "uncached_input_tokens": 0,
@@ -103,22 +124,30 @@ def run_cache_audit(
         "invalidations": [],
         "recommendations": [],
     }
-    if not path.is_file():
+    if path is None or not path.is_file():
         empty["recommendations"].append(
             "No monitor.db found yet. Start the proxy with `tokenpak serve` and send requests first."
         )
         return empty
 
-    cutoff_local: str | None = None
-    cutoff_utc: str | None = None
+    cutoff_local: datetime | None = None
+    cutoff_utc: datetime | None = None
     cutoff_sql: str | None = None
-    if hours is not None and hours > 0:
-        delta = timedelta(hours=int(hours))
-        cutoff_local = (datetime.now() - delta).strftime("%Y-%m-%d %H:%M:%S")
-        cutoff_utc = (datetime.now(timezone.utc) - delta).strftime("%Y-%m-%d %H:%M:%S")
-        cutoff_sql = min(cutoff_local, cutoff_utc)
+    # Zero means all history. A window older than the calendar does too.
+    now = datetime.now(timezone.utc)
+    if hours and hours < (now.toordinal() - 2) * 24:
+        since = now - timedelta(hours=hours)
+        try:
+            local = since.astimezone()
+        except (OSError, ValueError, OverflowError):
+            # Windows localtime may reject dates before the Unix epoch.
+            local = since.astimezone(now.astimezone().tzinfo)
+        # Match SQLite's one-second timestamps without formatting every row.
+        cutoff_local = local.replace(tzinfo=None, microsecond=0)
+        cutoff_utc = since.replace(tzinfo=None, microsecond=0)
+        cutoff_sql = (since - timedelta(days=1)).date().isoformat()
 
-    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn = sqlite3.connect(readonly_uri(path), uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA query_only = ON")
@@ -127,16 +156,15 @@ def run_cache_audit(
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
         if "requests" not in tables:
-            return empty
-
-        req_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
-        if cutoff_sql is not None and "timestamp" in req_cols:
-            raw_rows = conn.execute(
-                "SELECT * FROM requests WHERE REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= ?",
-                (cutoff_sql,),
-            ).fetchall()
-        else:
-            raw_rows = conn.execute("SELECT * FROM requests").fetchall()
+            raise ValueError("Expected a TokenPak requests table")
+        raw_rows = metadata_rows(
+            conn,
+            "requests",
+            _REQUEST_COLUMNS,
+            model=model or None,
+            session_id=session_id or None,
+            cutoff=cutoff_sql,
+        )
 
         per_model: dict[str, dict[str, Any]] = {}
         tot_reqs = 0
@@ -144,70 +172,66 @@ def run_cache_audit(
         tot_cr = 0
         tot_cc = 0
         tot_inp = 0
+        mix = InputMix()
+        skipped = 0
         tot_saved = 0.0
         tot_write_overhead = 0.0
 
-        for row in raw_rows:
-            keys = set(row.keys())
-            if "status_code" in keys:
-                sc = row["status_code"]
-                if sc is None or not (200 <= int(sc) <= 299):
+        for record in raw_rows:
+            row = dict(record)
+            if "status_code" in row:
+                sc = count(row["status_code"])
+                if sc is None or not (200 <= sc <= 299):
                     continue
-            if cutoff_local is not None and cutoff_utc is not None and "timestamp" in keys:
+            if cutoff_local is not None and cutoff_utc is not None:
                 if not _ts_in_window(row["timestamp"], cutoff_local, cutoff_utc):
                     continue
-            if model and "model" in keys and str(row["model"] or "") != model:
+            usage = recorded_usage(row)
+            cr_i = usage.cache_read_tokens
+            if cr_i is None:
+                skipped += 1
                 continue
-            if session_id and "session_id" in keys and str(row["session_id"] or "") != session_id:
-                continue
-
-            m_raw = row["model"] if "model" in keys else "unknown"
-            inp_v = row["input_tokens"] if "input_tokens" in keys else 0
-            cr_v = row["cache_read_tokens"] if "cache_read_tokens" in keys else 0
-            cc_v = row["cache_creation_tokens"] if "cache_creation_tokens" in keys else 0
-            ttfb_v = row["ttfb_ms"] if "ttfb_ms" in keys else None
-            dur_v = row["stream_duration_ms"] if "stream_duration_ms" in keys else None
-
-            m_name = str(m_raw or "unknown").strip() or "unknown"
-            inp_i = max(0, int(inp_v or 0))
-            cr_i = max(0, int(cr_v or 0))
-            cc_i = max(0, int(cc_v or 0))
+            inp_i = usage.uncached_input
+            cc_i = usage.cache_creation_tokens or 0
+            ttfb_v = measurement(row.get("ttfb_ms"))
+            dur_v = measurement(row.get("stream_duration_ms"))
+            m_name = str(row.get("model") or "unknown").strip() or "unknown"
             is_hit = cr_i > 0
 
-            bucket = per_model.setdefault(
-                m_name,
-                {
+            if m_name not in per_model:
+                per_model[m_name] = {
                     "model": m_name,
                     "requests": 0,
                     "cache_hit_requests": 0,
                     "cache_read_tokens": 0,
                     "cache_creation_tokens": 0,
-                    "uncached_input_tokens": 0,
+                    "mix": InputMix(),
                     "shares": [],
                     "ttfbs": [],
                     "durs": [],
-                },
-            )
+                }
+            bucket = per_model[m_name]
             bucket["requests"] += 1
             bucket["cache_read_tokens"] += cr_i
             bucket["cache_creation_tokens"] += cc_i
-            bucket["uncached_input_tokens"] += inp_i
+            bucket["mix"].add(usage)
+            mix.add(usage)
             if is_hit:
                 bucket["cache_hit_requests"] += 1
-                denom = inp_i + cr_i + cc_i
-                if denom > 0:
-                    bucket["shares"].append(cr_i / denom)
-            if ttfb_v is not None and float(ttfb_v) > 0:
-                bucket["ttfbs"].append(float(ttfb_v))
-            if dur_v is not None and float(dur_v) > 0:
-                bucket["durs"].append(float(dur_v))
+            denom = usage.complete_input
+            if denom and is_hit:
+                bucket["shares"].append(cr_i / denom)
+            if ttfb_v:
+                bucket["ttfbs"].append(ttfb_v)
+            if dur_v:
+                bucket["durs"].append(dur_v)
 
             tot_reqs += 1
             if is_hit:
                 tot_hits += 1
             tot_cr += cr_i
             tot_cc += cc_i
-            tot_inp += inp_i
+            tot_inp += inp_i or 0
 
         models_out: list[dict[str, Any]] = []
         for m_name, b in sorted(per_model.items(), key=lambda kv: -kv[1]["requests"]):
@@ -229,6 +253,8 @@ def run_cache_audit(
                     "requests": b["requests"],
                     "cache_hit_requests": b["cache_hit_requests"],
                     "cache_hit_rate": round(b["cache_hit_requests"] / max(1, b["requests"]), 4),
+                    "cache_read_share": b["mix"].share,
+                    "share_samples": b["mix"].samples,
                     "median_cache_read_share": round(_quantile(shares_s, 0.5), 4)
                     if shares_s
                     else 0.0,
@@ -257,27 +283,28 @@ def run_cache_audit(
             else 0.0
         )
 
-        # Invalidation root-cause forensics (static queries, zero SQL interpolation)
+        # Invalidation root-cause forensics
         inv_counts: dict[str, dict[str, Any]] = {}
-        for tbl, static_sql in _INVALIDATION_QUERIES:
+        for tbl in ("cache_invalidations", "cache_invalidator_events"):
             if tbl not in tables:
                 continue
-            for inv_row in conn.execute(static_sql).fetchall():
+            for inv_row in metadata_rows(
+                conn,
+                tbl,
+                _EVENT_COLUMNS,
+                model=model or None,
+                session_id=session_id or None,
+                cutoff=cutoff_sql,
+            ):
                 ik = set(inv_row.keys())
                 if "event_type" not in ik:
                     continue
                 if cutoff_local is not None and cutoff_utc is not None and "timestamp" in ik:
                     if not _ts_in_window(inv_row["timestamp"], cutoff_local, cutoff_utc):
                         continue
-                if (
-                    session_id
-                    and "session_id" in ik
-                    and str(inv_row["session_id"] or "") != session_id
-                ):
-                    continue
                 key = str(inv_row["event_type"] or "unknown")
                 lost_val = (
-                    float(inv_row["estimated_lost_savings_usd"] or 0.0)
+                    measurement(inv_row["estimated_lost_savings_usd"]) or 0.0
                     if "estimated_lost_savings_usd" in ik
                     else 0.0
                 )
@@ -291,9 +318,9 @@ def run_cache_audit(
                     },
                 )
                 rec["count"] += 1
-                rec["estimated_lost_savings_usd"] = round(
-                    rec["estimated_lost_savings_usd"] + lost_val, 4
-                )
+                amount = rec["estimated_lost_savings_usd"] + lost_val
+                if math.isfinite(amount):
+                    rec["estimated_lost_savings_usd"] = round(amount, 4)
 
         for rec in inv_counts.values():
             if rec["estimated_lost_savings_usd"] <= 0.0 and est_per_bust_usd > 0.0:
@@ -305,6 +332,16 @@ def run_cache_audit(
         net_total = round(tot_saved - tot_write_overhead, 4)
 
         recs: list[str] = []
+        if skipped:
+            recs.append(f"Skipped {skipped} requests without a valid cache-read count.")
+        if mix.samples < tot_reqs:
+            recs.append(
+                f"Input reuse covers {mix.samples} of {tot_reqs} requests with complete, nonzero input totals."
+            )
+        if model and not invalidations:
+            recs.append(
+                "Events without a matching model are excluded. Omit --model to inspect session events."
+            )
         if tot_reqs == 0:
             recs.append("No matching completed requests in the selected window.")
         else:
@@ -338,6 +375,9 @@ def run_cache_audit(
                 "requests": tot_reqs,
                 "cache_hit_requests": tot_hits,
                 "cache_hit_rate": hit_rate,
+                "cache_read_share": mix.share,
+                "share_samples": mix.samples,
+                "input_mix": mix.breakdown(),
                 "cache_read_tokens": tot_cr,
                 "cache_creation_tokens": tot_cc,
                 "uncached_input_tokens": tot_inp,

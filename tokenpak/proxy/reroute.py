@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Literal, Mapping, Optional, Union
 
 from tokenpak import _json_output, _paths
+from tokenpak.proxy._monitor_usage import history_select as _history_select
 from tokenpak.proxy._request_text import output_limit, request_messages, request_parts
 
 RerouteMode = Literal["off", "advise", "enforce"]
@@ -210,7 +211,7 @@ def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> Rerou
             if cfg_file.suffix.lower() == ".json":
                 loaded = json.loads(text)
             else:
-                import yaml  # type: ignore[import-untyped]
+                import yaml
 
                 loaded = yaml.safe_load(text)
             if isinstance(loaded, dict) and isinstance(loaded.get("reroute"), dict):
@@ -620,7 +621,7 @@ def _read_session_cache_context(
             return None, None, None, None
         conn.row_factory = sqlite3.Row
         row = conn.execute(
-            "SELECT * FROM requests WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+            _history_select(cols, reroute=True) + " WHERE session_id = ? ORDER BY id DESC LIMIT 1",
             (session_id,),
         ).fetchone()
         if row is None:
@@ -670,9 +671,9 @@ def _model_rates(model: str) -> tuple[float, float, float, float, Optional[int]]
 
     ctx_win: Optional[int] = None
     try:
-        from tokenpak.proxy.spend_guard._context_window import get_context_window
+        from tokenpak.proxy.spend_guard._context_window import get_model_max_context
 
-        ctx_win = get_context_window(model)
+        ctx_win = get_model_max_context(model)
     except Exception:
         ctx_win = None
 
@@ -1023,7 +1024,7 @@ def evaluate_reroute(
             and break_even is not None
             and break_even <= horizon
         )
-        if meets_econ:
+        if meets_econ and break_even is not None:
             reasons.append(
                 f"cold_start_saves_${savings_usd:.4f} ({savings_pct:.1f}%)_break_even_turn_{break_even}"
             )
@@ -1161,62 +1162,55 @@ def scan_recent_reroute_opportunities(
             return empty
         conn.row_factory = sqlite3.Row
         has_ts = "timestamp" in cols
+        select = _history_select(cols, reroute=True)
+        where = " WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
+        cutoff_local = cutoff_utc = ""
         if has_ts and hours > 0:
-            from datetime import datetime as _dt_rr
-            from datetime import timedelta as _td_rr
-            from datetime import timezone as _tz_rr
+            from datetime import timedelta
 
-            delta_rr = _td_rr(hours=int(hours))
-            cutoff_local = (_dt_rr.now() - delta_rr).strftime("%Y-%m-%d %H:%M:%S")
-            cutoff_utc = (_dt_rr.now(_tz_rr.utc) - delta_rr).strftime("%Y-%m-%d %H:%M:%S")
-            cutoff_sql = min(cutoff_local, cutoff_utc)
-            raw_rows = conn.execute(
-                "SELECT * FROM requests "
-                "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
-                "AND REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= ? "
-                "ORDER BY id ASC",
-                (cutoff_sql,),
-            ).fetchall()
-            rows = []
-            for r in raw_rows:
-                raw_ts = str(r["timestamp"] or "").strip()
-                if not raw_ts:
-                    rows.append(r)
-                    continue
-                norm = raw_ts.replace("T", " ")[:19]
-                is_local_iso = "T" in raw_ts and not (raw_ts.endswith("Z") or "+" in raw_ts[10:])
-                if norm >= (cutoff_local if is_local_iso else cutoff_utc):
-                    rows.append(r)
-        else:
+            delta = timedelta(hours=int(hours))
+            cutoff_local = (datetime.now() - delta).strftime("%Y-%m-%d %H:%M:%S")
+            cutoff_utc = (datetime.now(timezone.utc) - delta).strftime("%Y-%m-%d %H:%M:%S")
             rows = conn.execute(
-                "SELECT * FROM requests "
-                "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
-                "ORDER BY id ASC LIMIT 2000"
-            ).fetchall()
+                select
+                + where
+                + "AND REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= ? ORDER BY id ASC",
+                (min(cutoff_local, cutoff_utc),),
+            )
+        else:
+            rows = conn.execute(select + where + "ORDER BY id ASC LIMIT 2000")
 
-        by_sess: dict[str, list[sqlite3.Row]] = {}
+        # Each session's estimate needs only its first input size, last
+        # observation and turn count. Stream through the ordered history.
+        by_sess: dict[str, tuple[int, sqlite3.Row, int]] = {}
         for r in rows:
-            # Group by the same exact identifier used in the cache lookup.
-            # A trimmed key can merge another session's costs into this one.
+            if cutoff_utc:
+                raw_ts = str(r["timestamp"] or "").strip()
+                is_local_iso = "T" in raw_ts and not (raw_ts.endswith("Z") or "+" in raw_ts[10:])
+                if raw_ts and raw_ts.replace("T", " ")[:19] < (
+                    cutoff_local if is_local_iso else cutoff_utc
+                ):
+                    continue
+            # Group by the exact identifier. Trimming would combine distinct sessions.
             sid = r["session_id"]
             if not isinstance(sid, str) or not sid.strip():
                 continue
-            by_sess.setdefault(sid, []).append(r)
+            previous = by_sess.get(sid)
+            first = previous[0] if previous else int(r["input_tokens"] or 0)
+            by_sess[sid] = (first, r, previous[2] + 1 if previous else 1)
 
         sess_rows: list[dict[str, Any]] = []
         total_saveable = 0.0
         n_cand = 0
         now_ep = time.time()
-        for sid, srows in by_sess.items():
-            last = srows[-1]
+        for sid, (first_in, last, turns) in by_sess.items():
             model = str(last["model"] or "") if "model" in cols else ""
             in_tok = int(last["input_tokens"] or 0)
             cr_tok = int(last["cache_read_tokens"] or 0) if "cache_read_tokens" in cols else 0
             cc_tok = (
                 int(last["cache_creation_tokens"] or 0) if "cache_creation_tokens" in cols else 0
             )
-            first_in = int(srows[0]["input_tokens"] or 0)
-            if len(srows) == 1:
+            if turns == 1:
                 est_sys = min(12_000, max(2_000, int(first_in * 0.25)))
             else:
                 est_sys = min(16_000, max(2_000, int(first_in * 0.7)))
@@ -1233,7 +1227,7 @@ def scan_recent_reroute_opportunities(
                 elif cr_tok > 0:
                     c_state = "warm"
                 else:
-                    c_state = "expired" if len(srows) > 1 else "warm"
+                    c_state = "expired" if turns > 1 else "warm"
             else:
                 c_state = "cold"
             dec = evaluate_reroute(
@@ -1254,7 +1248,7 @@ def scan_recent_reroute_opportunities(
                 {
                     "session_id": sid,
                     "model": model,
-                    "turns": len(srows),
+                    "turns": turns,
                     "latest_input_tokens": in_tok,
                     "cache_state": c_state,
                     "action": dec.action,
