@@ -2,6 +2,39 @@
 
 TokenPak provides comprehensive observability tools for monitoring proxy health, performance, and errors.
 
+## Read local reports in a script
+
+Each of these commands prints one JSON document and exits. You can run them
+without starting a proxy or sending a provider request.
+
+```sh
+tokenpak usage --days 7 --json
+tokenpak forecast --period 7d --alert 50 --json
+tokenpak requests --limit 5 --json
+tokenpak requests show REQUEST_ID --json
+```
+
+| Command | Source | What to read |
+| --- | --- | --- |
+| `usage` | `monitor.db` | Request counts and recorded input and output tokens by model. The period includes today and excludes failed requests. Latency is null when the column is absent. |
+| `forecast` | `budget.db` | Recorded USD spend, model and activity breakdowns, and a 30-day projection based on the daily average over 7, 30 or 90 local calendar days. |
+| `requests` | `requests.jsonl` | One snapshot of the latest journal entries, oldest first, or one entry by ID. JSON omits request and response bodies and session IDs. Use `requests tail` without `--json` to follow new entries. |
+
+These stores can have different coverage. A proxy receipt can exist without a
+corresponding budget entry or JSONL record. Check `available` before using a
+report. For usage and requests it indicates the source exists and is readable.
+For forecast it indicates spend records in the selected period. A recorded
+zero produces a zero projection. An empty period produces a null projection.
+
+`week_over_week_trend` compares the selected period with the preceding period
+of equal length. It is a percentage and is null without a nonzero baseline.
+`alert_exceeded` is true only when the projection exceeds the supplied USD
+threshold. It is null without a threshold or projection. Alerts leave the
+exit status at zero so scripts can choose their own policy.
+
+A read error exits with code 1. Invalid options exit with code 2. A missing
+request ID in a lookup exits with code 5. An empty snapshot succeeds.
+
 ## OpenTelemetry Exporter
 
 For code that calls `tokenpak.telemetry.otel_exporter.record_request`, install the `otel` extra (`pip install 'tokenpak[otel]'`) and set `TOKENPAK_OTEL_ENDPOINT` before the process starts. Use an OTLP/HTTP collector base URL such as `http://localhost:4318`. The exporter appends `/v1/traces` and `/v1/metrics`.

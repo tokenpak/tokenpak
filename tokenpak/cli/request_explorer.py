@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
-from codecs import BOM_UTF8
+import math
+import sys
+from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from io import TextIOWrapper
 from pathlib import Path
 from typing import Any, Optional
 
 from tokenpak import _paths
 
-REQUESTS_PATH = _paths.write_home() / "requests.jsonl"
+REQUESTS_PATH = _paths.resolve_existing("requests.jsonl") or _paths.write_home() / "requests.jsonl"
 
 
 @dataclass
@@ -46,54 +48,73 @@ def _safe_int(value: Any) -> int:
 
 def _safe_float(value: Any) -> float:
     try:
-        return float(value)
+        amount = float(value)
+        return amount if math.isfinite(amount) else 0.0
     except Exception:
         return 0.0
 
 
+def _request_rows(path: Path) -> Iterator[dict[str, Any]]:
+    """Read one JSON object per line. Only a leading file signature is special."""
+    if not path.exists():
+        return
+    with path.open("r", encoding="utf-8-sig", errors="replace") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(row, dict):
+                yield row
+
+
 def load_requests(path: Optional[Path] = None, limit: Optional[int] = None) -> list[dict[str, Any]]:
-    p = path or REQUESTS_PATH
-    if not p.exists():
-        return []
-    rows: list[dict[str, Any]] = []
-    with p.open("rb") as raw:
-        # Consume only the file signature and retain the default text decoder.
-        if raw.peek(len(BOM_UTF8)).startswith(BOM_UTF8):
-            raw.read(len(BOM_UTF8))
-        with TextIOWrapper(raw) as stream:
-            lines = stream.read().splitlines()
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    if limit:
-        return rows[-limit:]
-    return rows
+    rows = _request_rows(path or REQUESTS_PATH)
+    if limit and limit > 0:
+        return list(deque(rows, maxlen=min(limit, sys.maxsize)))
+    return list(rows)[-limit:] if limit else list(rows)
 
 
 def get_request_by_id(request_id: str, path: Optional[Path] = None) -> Optional[dict[str, Any]]:
-    for row in load_requests(path=path):
+    for row in _request_rows(path or REQUESTS_PATH):
         if row.get("id") == request_id:
             return row
     return None
 
 
+def _label(value: object) -> str:
+    return str(value) if isinstance(value, (str, int)) else ""
+
+
 def to_view(row: dict[str, Any]) -> RequestView:
     return RequestView(
-        request_id=str(row.get("id", "")),
-        model=str(row.get("model", "")),
+        request_id=_label(row.get("id", "")),
+        model=_label(row.get("model", "")),
         input_tokens=_safe_int(row.get("input_tokens")),
         output_tokens=_safe_int(row.get("output_tokens")),
         cache_read=_safe_int(row.get("cache_read")),
         saved_cost=_safe_float(row.get("saved_cost")),
-        status=str(row.get("status", "")),
-        timestamp=str(row.get("timestamp", "")),
-        session_id=str(row.get("session_id", "")),
+        status=_label(row.get("status", "")),
+        timestamp=_label(row.get("timestamp", "")),
+        session_id=_label(row.get("session_id", "")),
     )
+
+
+def request_metadata(row: dict[str, Any]) -> dict[str, object]:
+    """Export only display metadata, even when the journal includes payloads."""
+    view = to_view(row)
+    return {
+        "request_id": view.request_id,
+        "model": view.model,
+        "timestamp": view.timestamp,
+        "input_tokens": view.input_tokens,
+        "output_tokens": view.output_tokens,
+        "cache_read": view.cache_read,
+        "saved_cost": view.saved_cost,
+        "status": view.status,
+    }
 
 
 def cache_pct(view: RequestView) -> float:
