@@ -74,7 +74,11 @@ async function run() {
         return {ok: true, json: async () => ({
             config: {enabled: true}, window: {spend_usd: value, requests: 4, errors: 0},
             summary: {requests: mode === "empty" ? 0 : 4, cache_hit_requests: 2,
+                      cache_read_share: 0.75, share_samples: 3,
+                      input_mix: {cache_read_tokens: 75, cache_creation_tokens: 5, uncached_input_tokens: 20},
                       net_cache_savings_usd: value, cache_read_tokens: value},
+            models: [{model: "example", requests: 4, cache_hit_rate: 0.5,
+                      cache_read_share: 0.75, median_cache_read_share: 0.95}],
             scan: {estimated_saveable_usd: value, sessions_scanned: 4},
         })};
     };
@@ -83,6 +87,11 @@ async function run() {
     const sameWindow = refresh(24);
     assert.equal(text("kpi-spend-value"), "$175.00");
     await sameWindow;
+    assert.match(text("kpi-cache-sub"), /75.0% input reused/);
+    assert.equal(element("mix-read").style.width, "75%");
+    assert.match(element("mix-legend").innerHTML, /3 of 4 requests/);
+    assert.match(element("cache-models-wrap").innerHTML, /75.0%/);
+    assert.doesNotMatch(element("cache-models-wrap").innerHTML, /95.0%/);
     const old = refresh(1);
     for (const field of ["spend", "reroute", "cache", "guard"]) {
         assert.equal(text("kpi-" + field + "-value"), "Loading…", field);

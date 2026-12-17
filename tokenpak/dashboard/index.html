@@ -1161,7 +1161,10 @@
             hitPill.textContent = `${fmtPct(hitRate)} hit`;
             hitPill.className = `pill ${hitCls}`;
             valEl.textContent = fmtUsd(s.net_cache_savings_usd || 0);
-            subEl.textContent = `${fmtNum(s.cache_read_tokens)} read · -${fmtUsd(s.cache_write_overhead_usd || 0)} write overhead`;
+            const share = s.cache_read_share;
+            const hasShare = Number.isFinite(share) && share >= 0 && share <= 1;
+            const readLabel = hasShare ? `${fmtPct(share)} input reused` : `${fmtNum(s.cache_read_tokens)} read`;
+            subEl.textContent = `${readLabel} · -${fmtUsd(s.cache_write_overhead_usd || 0)} write overhead`;
 
             // The origin endpoint only reports 24 hours.
             const orig = (activeHours === '24' && cacheStats?.window_24h?.cache_read_by_origin) || {};
@@ -1173,18 +1176,23 @@
                 origPill.className = `pill ${hitCls}`;
             }
 
-            // Stacked mix bar
-            const cr = Number(s.cache_read_tokens || 0);
-            const cw = Number(s.cache_creation_tokens || 0);
-            const unc = Number(s.uncached_input_tokens || 0);
+            // Use only records with a complete split. Older servers supply totals only.
+            const mix = s.input_mix ?? s;
+            const cr = Number(mix.cache_read_tokens || 0);
+            const cw = Number(mix.cache_creation_tokens || 0);
+            const unc = Number(mix.uncached_input_tokens || 0);
             const tot = Math.max(1, cr + cw + unc);
             document.getElementById('mix-read').style.width = `${(cr / tot) * 100}%`;
             document.getElementById('mix-write').style.width = `${(cw / tot) * 100}%`;
             document.getElementById('mix-uncached').style.width = `${(unc / tot) * 100}%`;
-            document.getElementById('mix-legend').innerHTML = [
+            const coverage = Number.isInteger(s.share_samples) && s.share_samples < s.requests
+                ? `<span>Complete input counts for ${fmtNum(s.share_samples)} of ${fmtNum(s.requests)} requests</span>` : '';
+            document.getElementById('mix-legend').innerHTML = s.share_samples === 0
+                ? 'Input breakdown unavailable for this window.' : [
                 `<span><i class="legend-dot" style="background: var(--tp-accent);"></i>Cache read: <strong>${fmtNum(cr)}</strong> (${((cr / tot) * 100).toFixed(1)}%)</span>`,
                 `<span><i class="legend-dot" style="background: var(--tp-warn);"></i>Cache write: <strong>${fmtNum(cw)}</strong> (${((cw / tot) * 100).toFixed(1)}%)</span>`,
                 `<span><i class="legend-dot" style="background: #3b4252;"></i>Uncached in: <strong>${fmtNum(unc)}</strong> (${((unc / tot) * 100).toFixed(1)}%)</span>`,
+                coverage,
             ].join('');
 
             // By-model table
@@ -1196,17 +1204,19 @@
                     const hr = Number(m.cache_hit_rate || 0);
                     const cls = hr >= 0.75 ? 'ok' : (hr >= 0.4 ? 'warn' : 'danger');
                     const ttfb = m.ttfb_p50_ms != null ? `${Number(m.ttfb_p50_ms).toLocaleString()}ms` : '—';
+                    const reused = Number.isFinite(m.cache_read_share) && m.cache_read_share >= 0 && m.cache_read_share <= 1
+                        ? fmtPct(m.cache_read_share) : '—';
                     return `<tr>
                         <td class="mono">${esc(m.model)}</td>
                         <td class="num">${Number(m.requests || 0).toLocaleString()}</td>
                         <td class="num"><span class="pill ${cls}">${fmtPct(hr)}</span></td>
-                        <td class="num">${fmtPct(m.median_cache_read_share || 0)}</td>
+                        <td class="num">${reused}</td>
                         <td class="num teal">${fmtUsd(m.net_cache_savings_usd || 0)}</td>
                         <td class="num">${esc(ttfb)}</td>
                     </tr>`;
                 }).join('');
                 document.getElementById('cache-models-wrap').innerHTML =
-                    `<table class="data-table"><thead><tr><th>Model</th><th class="num">Reqs</th><th class="num">Hit %</th><th class="num">Read Share</th><th class="num">Net Saved</th><th class="num">TTFB p50</th></tr></thead><tbody>${mRows}</tbody></table>`;
+                    `<table class="data-table"><thead><tr><th>Model</th><th class="num">Reqs</th><th class="num">Hit %</th><th class="num">Reused</th><th class="num">Net Saved</th><th class="num">TTFB p50</th></tr></thead><tbody>${mRows}</tbody></table>`;
             }
 
             // Invalidation causes

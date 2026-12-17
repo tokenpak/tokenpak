@@ -137,22 +137,27 @@ def _fetch_recent_rows(
     session_id: str = "",
     model: str = "",
     limit: int = 200,
+    window_hours: int | None = None,
 ) -> list[sqlite3.Row]:
-    """Fetch recent completed rows using purely static SQL statements."""
-    has_status = "status_code" in cols
+    """Fetch just the metadata used by request estimates, including on old schemas."""
+    from tokenpak.proxy._monitor_usage import history_select
+
     if session_id and "session_id" in cols:
-        rows = conn.execute(
-            "SELECT * FROM requests WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-            (session_id, limit),
-        ).fetchall()
-        return [r for r in rows if _row_ok(r, has_status)]
-    if model and "model" in cols:
-        rows = conn.execute(
-            "SELECT * FROM requests WHERE model = ? ORDER BY id DESC LIMIT ?",
-            (model, limit),
-        ).fetchall()
-        return [r for r in rows if _row_ok(r, has_status)]
-    return []
+        condition, key = " WHERE session_id = ?", session_id
+    elif model and "model" in cols:
+        condition, key = " WHERE model = ?", model
+    else:
+        return []
+    args: list[str | int] = [key]
+    if window_hours is not None:
+        if "timestamp" not in cols:
+            return []
+        condition += " AND REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= datetime('now', ?)"
+        args.append(f"-{window_hours} hours")
+    order = " ORDER BY id DESC LIMIT ?" if "id" in cols else " ORDER BY rowid DESC LIMIT ?"
+    rows = conn.execute(history_select(cols) + condition + order, [*args, limit])
+    has_status = "status_code" in cols
+    return [row for row in rows if _row_ok(row, has_status)]
 
 
 def estimate_cache_hit_likelihood(
@@ -167,47 +172,48 @@ def estimate_cache_hit_likelihood(
     then falls back to model-scoped history over the past ``window_hours``
     (and recent 200 model requests if ISO-8601 timestamp formatting misses
     SQLite's space-delimited datetime filter).
-    Returns 0.0 if there is no history or the DB is unavailable.
+    Returns 0.0 if there is no history or the DB is unavailable. Raises
+    ValueError for a model or session ID that UTF-8 cannot encode.
     """
+    from tokenpak.proxy._monitor_usage import recorded_usage
+
+    for name, value in (("model", model), ("session_id", session_id)):
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError(f"{name} must be text that UTF-8 can encode") from None
+
+    def observations(rows: list[sqlite3.Row], minimum: int = 1) -> float | None:
+        reads = [recorded_usage(dict(row)).cache_read_tokens for row in rows]
+        measured = [value for value in reads if value is not None]
+        if len(measured) < minimum:
+            return None
+        return round(sum(value > 0 for value in measured) / len(measured), 4)
+
     opened = _open_history_ro(db_path)
     if opened is None:
         return 0.0
     conn, cols = opened
     conn.row_factory = sqlite3.Row
     try:
-        if "cache_read_tokens" not in cols:
+        if not {"cache_read_tokens", "provider_cache_read_tokens"}.intersection(cols):
             return 0.0
-        if session_id and "session_id" in cols:
-            srows = _fetch_recent_rows(conn, cols, session_id=session_id, limit=20)
-            if len(srows) >= 3:
-                hits = sum(1 for r in srows if (r["cache_read_tokens"] or 0) > 0)
-                return round(hits / len(srows), 4)
-
-        if "model" not in cols:
-            return 0.0
-        if "timestamp" in cols:
-            has_status = "status_code" in cols
-            wrows = conn.execute(
-                """SELECT * FROM requests
-                   WHERE model = ?
-                     AND REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= datetime('now', ?)
-                   ORDER BY id DESC LIMIT 200""",
-                (model, f"-{window_hours} hours"),
-            ).fetchall()
-            wrows = [r for r in wrows if _row_ok(r, has_status)]
-            if wrows:
-                hits = sum(1 for r in wrows if (r["cache_read_tokens"] or 0) > 0)
-                return float(round(hits / len(wrows), 4))
-
-        mrows = _fetch_recent_rows(conn, cols, model=model, limit=200)
-        if mrows:
-            hits = sum(1 for r in mrows if (r["cache_read_tokens"] or 0) > 0)
-            return float(round(hits / len(mrows), 4))
-    except Exception:
-        pass
+        if session_id:
+            share = observations(_fetch_recent_rows(conn, cols, session_id=session_id, limit=20), 3)
+            if share is not None:
+                return share
+        if model and "timestamp" in cols:
+            share = observations(
+                _fetch_recent_rows(conn, cols, model=model, window_hours=window_hours)
+            )
+            if share is not None:
+                return share
+        return observations(_fetch_recent_rows(conn, cols, model=model)) or 0.0
+    except sqlite3.Error:
+        return 0.0
     finally:
         conn.close()
-    return 0.0
 
 
 def estimate_cache_read_share(
@@ -220,27 +226,32 @@ def estimate_cache_read_share(
     Returns 1.0 when ``input_tokens`` is not tracked in the DB schema (backward
     compatible with minimal test fixtures).
     """
+    from tokenpak.proxy._monitor_usage import recorded_usage
+
     opened = _open_history_ro(db_path)
     if opened is None:
         return 1.0
     conn, cols = opened
     conn.row_factory = sqlite3.Row
     try:
-        if "cache_read_tokens" not in cols or "input_tokens" not in cols:
+        if not {"input_tokens", "provider_input_tokens"}.intersection(cols):
             return 1.0
-        has_cc = "cache_creation_tokens" in cols
 
         def _extract_shares(rows: list[sqlite3.Row]) -> list[float]:
             out: list[float] = []
-            for r in rows:
-                cr = int(r["cache_read_tokens"] or 0)
-                if cr <= 0:
-                    continue
-                inp = int(r["input_tokens"] or 0)
-                cc = int(r["cache_creation_tokens"] or 0) if has_cc else 0
-                denom = inp + cr + cc
-                if denom > 0:
-                    out.append(min(1.0, max(0.0, float(cr) / denom)))
+            for row in rows:
+                values = dict(row)
+                # A schema without the cache-write column recorded no cache
+                # writes. Keep counting them as zero there.
+                if not values.get("provider_usage_source") and not values.get(
+                    "provider_usage_provider"
+                ):
+                    values.setdefault("cache_creation_tokens", 0)
+                usage = recorded_usage(values)
+                read = usage.cache_read_tokens
+                total = usage.complete_input
+                if read and total and read <= total:
+                    out.append(read / total)
             return sorted(out)
 
         sess_shares = (
@@ -290,16 +301,14 @@ def estimate_output_tokens(
             _fetch_recent_rows(conn, cols, session_id=session_id, limit=25) if session_id else []
         )
         model_rows = _fetch_recent_rows(conn, cols, model=model, limit=200) if model else []
-        sess_vals = sorted(
-            float(r["output_tokens"])
-            for r in sess_rows
-            if r["output_tokens"] is not None and float(r["output_tokens"]) > 0
-        )
-        model_vals = sorted(
-            float(r["output_tokens"])
-            for r in model_rows
-            if r["output_tokens"] is not None and float(r["output_tokens"]) > 0
-        )
+
+        def positive_outputs(rows: list[sqlite3.Row]) -> list[float]:
+            from tokenpak.proxy._monitor_usage import measurement
+
+            return sorted(value for row in rows if (value := measurement(row["output_tokens"])))
+
+        sess_vals = positive_outputs(sess_rows)
+        model_vals = positive_outputs(model_rows)
 
         if not sess_vals and not model_vals:
             return default_p50, default_p90, 0, "default"
@@ -396,12 +405,12 @@ def estimate_request_timing(
         )
         model_rows = _fetch_recent_rows(conn, cols, model=model, limit=200) if model else []
 
+        from tokenpak.proxy._monitor_usage import measurement
+
         def _extract_col(rows: list[sqlite3.Row], name: str, present: bool) -> list[float]:
             if not present:
                 return []
-            return sorted(
-                float(r[name]) for r in rows if r[name] is not None and float(r[name]) > 0
-            )
+            return sorted(value for row in rows if (value := measurement(row[name])))
 
         s_ttfb = _extract_col(sess_rows, "ttfb_ms", has_ttfb)
         m_ttfb = _extract_col(model_rows, "ttfb_ms", has_ttfb)
@@ -460,14 +469,13 @@ def estimate_request_timing(
         ttfb_90 = max(ttfb_50, int(round(ttfb_90_f or (ttfb_50 * 1.5))))
 
         ms_per_tok_samples = sorted(
-            float(r["stream_duration_ms"]) / float(r["output_tokens"])
+            duration / output
             for r in (sess_rows + model_rows)
             if has_dur
             and has_out
-            and r["stream_duration_ms"] is not None
-            and r["output_tokens"] is not None
-            and float(r["stream_duration_ms"]) > 0
-            and float(r["output_tokens"]) >= 10
+            and (duration := measurement(r["stream_duration_ms"]))
+            and (output := measurement(r["output_tokens"]))
+            and output >= 10
         )
         if s_dur or m_dur:
             dur_50_obs = _shrink(

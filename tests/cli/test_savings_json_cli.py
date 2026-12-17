@@ -19,7 +19,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -319,12 +319,14 @@ def monitor_query(monkeypatch):
 
     reader = Mock(wraps=_cli_core._monitor_db_savings)
     connection = Mock()
+    connection.execute.return_value.fetchone.return_value = None  # pre-attribution schema
     cursor = connection.cursor.return_value
     monkeypatch.setattr(_cli_core, "_get_monitor_db_path", lambda: Path("fixture.db"))
     monkeypatch.setattr(sqlite3, "connect", Mock(return_value=connection))
     cursor.fetchone.return_value = {
         "actual_cost": "2",
         "cache_read": "0",
+        "cache_hit_rate": "0",
         "total_input": "1",
         "compressed": "1",
         "total_output": "0",
@@ -347,6 +349,7 @@ def test_monitor_reader_retains_defaults_and_truncation(
 ):
     reader, cursor = monitor_query
     cursor.fetchone.return_value[field] = value
+    cursor.fetchone.return_value["cache_hit_rate"] = 0.25
     payload, fallback = dispatch_savings(None, "--json", reader=reader)
     fallback.assert_not_called()
     inputs = {
@@ -359,12 +362,11 @@ def test_monitor_reader_retains_defaults_and_truncation(
     }
     total = inputs["total_input"] + inputs["total_output"]
     saved = (inputs["cache_read"] + inputs["compressed"]) * (2.0 / total if total > 0 else 0)
-    cache_total = inputs["cache_read"] + inputs["total_input"]
     assert payload == _live_payload(
         savings_amount=saved,
         savings_pct=saved / (2.0 + saved) * 100,
         estimated_without_compression=2.0 + saved,
-        cache_hit_rate=inputs["cache_read"] / cache_total if cache_total else 0,
+        cache_hit_rate=0.25,  # request frequency is independent of summed token volumes
     )
 
 
@@ -495,6 +497,7 @@ def test_json_with_data_emits_wellformed_document(tmp_path):
     assert payload["section"] == "savings"
     assert payload["days"] == 30
     assert payload["actual_cost"] > 0
+    assert payload["cache_hit_rate"] == 1.0  # both successful requests hit the cache
     for key in (
         "savings_amount",
         "savings_pct",
@@ -502,6 +505,218 @@ def test_json_with_data_emits_wellformed_document(tmp_path):
         "estimated_without_compression",
     ):
         assert key in payload, f"missing key: {key}"
+
+
+def test_hit_rate_counts_requests_even_when_their_sizes_differ(tmp_path):
+    home = _fresh_home(tmp_path)
+    _seed_monitor_db(home)
+    database = home / ".tpk" / "monitor.db"
+    with sqlite3.connect(database) as conn:
+        conn.execute("UPDATE requests SET cache_read_tokens=0 WHERE input_tokens=400")
+    payload = _strict_json(_run_savings(home, "--json").stdout)
+    assert payload["cache_hit_rate"] == 0.5
+
+
+def test_savings_agrees_with_telemetry_on_ownership_and_hit_frequency(tmp_path):
+    from tokenpak.telemetry.pricing_rates import get_rates
+    from tokenpak.telemetry.query_dsl import get_savings_report
+
+    home = _fresh_home(tmp_path)
+    _seed_monitor_db(home)
+    database = home / ".tpk" / "monitor.db"
+    with sqlite3.connect(database) as conn:
+        conn.execute("ALTER TABLE requests ADD COLUMN cache_origin TEXT DEFAULT 'client'")
+        conn.execute(
+            "UPDATE requests SET cache_origin='unknown', cache_read_tokens=0 WHERE input_tokens=400"
+        )
+    # Neither a client's own cache nor an unknown origin can be claimed.
+    client_only = _strict_json(_run_savings(home, "--json").stdout)
+    assert client_only["cache_hit_rate"] == 0.5 and client_only["savings_amount"] == 0.0
+    now = datetime.now()
+    with sqlite3.connect(database) as conn:
+        conn.executemany(
+            "INSERT INTO requests VALUES (?, ?, ?, 0.005, 1000, 20, 500, 0, 100, 0, 'proxy')",
+            [
+                (now.isoformat(), "gpt-4o", 200),
+                (now.isoformat(), "claude-sonnet-4-6", 201),
+                (now.isoformat(), "gpt-4o", 302),
+                (now.isoformat(), "gpt-4o", 503),
+                ((now - timedelta(days=7)).isoformat(), "gpt-4o", 200),
+            ],
+        )
+    data = _strict_json(_run_savings(home, "--json", "--days", "7").stdout)
+    report = get_savings_report(database, days=7)
+    assert report.observations == 4
+    assert data["actual_cost"] == report.total_cost == pytest.approx(0.36)
+    assert data["cache_hit_rate"] == report.cache_hit_rate == 0.75
+    expected = 0.0
+    for model in ("gpt-4o", "claude-sonnet-4-6"):
+        rates = get_rates(model)
+        expected += (100 * rates["input"] + 500 * (rates["input"] - rates["cached"])) / 1_000_000
+    assert data["savings_amount"] == report.savings_amount == pytest.approx(expected)
+    assert data["savings_pct"] == report.savings_pct
+
+
+_ATTRIBUTION_COLUMNS = (
+    "model",
+    "status_code",
+    "estimated_cost",
+    "cost_basis",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "provider_usage_source",
+    "provider_cache_read_tokens",
+    "cache_origin",
+    "compressed_tokens",
+)
+_PRICED = ("provider_usage_rate_estimate", "mixed_usage_rate_estimate", "local_usage_rate_estimate")
+_ATTRIBUTION_ROWS = [
+    # The provider reported 850 cache-read tokens. The monitor's own count is 0.
+    ("gpt-4o", 200, 0.01, _PRICED[0], 1000, 20, 0, "provider_usage_object", 850, "proxy", 100),
+    # A provider zero outranks a local count.
+    ("gpt-4o", 200, 0.02, _PRICED[1], 1000, 20, 5, "provider_usage_object", 0, "proxy", 0),
+    # A provider that reported no cache field keeps the monitor's count.
+    ("gpt-4o", 200, 0.03, "", 1000, 20, 7, "provider_usage_object", None, "proxy", 50),
+    # Another usage source never supplies provider counts.
+    ("gpt-4o", 200, 0.04, None, 1000, 20, 0, "unavailable", 900, "proxy", 0),
+    # A malformed provider count is not a measurement.
+    ("gpt-4o", 200, 0.05, _PRICED[2], 1000, 20, 3, "provider_usage_object", -1, "proxy", 0),
+    ("gpt-4o", 200, 0.05, _PRICED[2], 1000, 20, 3, "provider_usage_object", "9", "proxy", 0),
+    # Requests without an estimated price stay out of every dollar total.
+    ("claude-sonnet-4-6", 200, 0.5, "subscription_billed_cost_unknown", 1000, 20, 0,
+     "provider_usage_object", 600, "proxy", 400),
+    ("claude-sonnet-4-6", 200, 0.7, "route_cost_unknown", 1000, 20, 300, "", None, "proxy", 0),
+    ("claude-sonnet-4-6", 200, 0.9, "unknown_basis", 1000, 20, 1, "", None, "proxy", 0),
+    ("claude-sonnet-4-6", 200, 0.9, 7, 1000, 20, 1, "", None, "proxy", 0),
+    # Client, unknown and missing origins earn no product savings.
+    ("gpt-4o", 200, 0.06, _PRICED[0], 1000, 20, 0, "provider_usage_object", 400, "client", 200),
+    ("gpt-4o", 200, 0.07, _PRICED[0], 1000, 20, 0, "provider_usage_object", 400, "unknown", 0),
+    ("gpt-4o", 200, 0.08, _PRICED[0], 1000, 20, 0, "provider_usage_object", 400, None, 0),
+    ("gpt-4o", 500, 9.0, "non_success_cost_unmeasured", 1000, 20, 0, "provider_usage_object",
+     999, "proxy", 999),
+]  # fmt: skip
+
+
+def _attribution_store(path: Path, dropped: str | None) -> list[dict]:
+    columns = [c for c in _ATTRIBUTION_COLUMNS if c != dropped]
+    rows = [
+        {k: v for k, v in zip(_ATTRIBUTION_COLUMNS, spec) if k != dropped}
+        for spec in _ATTRIBUTION_ROWS
+    ]
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"CREATE TABLE requests (timestamp TEXT, {', '.join(columns)})")
+        conn.executemany(
+            f"INSERT INTO requests VALUES (?, {', '.join('?' * len(columns))})",
+            [(datetime.now().isoformat(), *row.values()) for row in rows],
+        )
+    return rows
+
+
+def _attribution_expected(rows: list[dict], dropped: str | None) -> dict:
+    """What the local receipts say, summed: the reference for every savings total."""
+    from tokenpak.proxy._monitor_usage import estimated_cost, recorded_usage
+    from tokenpak.telemetry.query_dsl import _bucket_savings_usd
+
+    tracked = hits = observations = 0
+    cost = 0.0
+    attributed: dict[str, list[int]] = {}
+    for row in rows:
+        if not 200 <= row["status_code"] <= 299:
+            continue
+        observations += 1
+        read = recorded_usage(row).cache_read_tokens
+        tracked += read is not None
+        hits += bool(read)
+        price = estimated_cost(row)
+        proxy = dropped == "cache_origin" or row["cache_origin"] == "proxy"
+        if price is not None:
+            cost += price
+            if proxy:
+                bucket = attributed.setdefault(row["model"], [0, 0])
+                bucket[0] += row["compressed_tokens"]
+                bucket[1] += read or 0
+    savings = sum(_bucket_savings_usd(m, *bucket) for m, bucket in attributed.items())
+    return {
+        "observations": observations,
+        "cost": cost,
+        "savings": savings,
+        "hit_rate": hits / tracked,
+    }
+
+
+@pytest.mark.parametrize(
+    "dropped",
+    [None, "cost_basis", "cache_origin", "provider_usage_source", "provider_cache_read_tokens"],
+)
+def test_savings_totals_follow_receipt_rules_on_each_schema(tmp_path, dropped):
+    from tokenpak.telemetry.query_dsl import get_savings_report
+
+    home = _fresh_home(tmp_path)
+    database = home / ".tpk" / "monitor.db"
+    expected = _attribution_expected(_attribution_store(database, dropped), dropped)
+    assert expected["savings"] > 0 and 0 < expected["hit_rate"] < 1
+
+    report = get_savings_report(database, days=1)
+    assert report.available and report.observations == expected["observations"]
+    assert report.total_cost == pytest.approx(expected["cost"])
+    assert report.savings_amount == pytest.approx(expected["savings"])
+    assert report.cache_hit_rate == pytest.approx(expected["hit_rate"])
+    assert report.savings_pct == pytest.approx(
+        expected["savings"] / (expected["cost"] + expected["savings"]) * 100
+    )
+    if dropped == "cache_origin":
+        return  # a store without origins keeps its historical average-rate CLI estimate
+    data = _strict_json(_run_savings(home, "--json", "--days", "1").stdout)
+    assert data["actual_cost"] == pytest.approx(expected["cost"])
+    assert data["savings_amount"] == pytest.approx(expected["savings"])
+    assert data["cache_hit_rate"] == pytest.approx(expected["hit_rate"])
+
+
+def test_provider_reported_cache_read_is_a_hit_through_the_monitor_writer(tmp_path):
+    from tokenpak.proxy.monitor import Monitor
+    from tokenpak.telemetry.pricing_rates import get_rates
+    from tokenpak.telemetry.query_dsl import get_savings_report
+
+    home = _fresh_home(tmp_path)
+    database = home / ".tpk" / "monitor.db"
+    monitor = Monitor(database)
+    try:
+        for basis, cost in (
+            ("provider_usage_rate_estimate", 0.01),
+            ("subscription_billed_cost_unknown", 0.5),
+        ):
+            monitor.log(
+                model="gpt-4o",
+                input_tokens=1000,
+                output_tokens=20,
+                cost=cost,
+                latency_ms=100,
+                status_code=200,
+                endpoint="never-shown",
+                cache_read_tokens=0,
+                cache_origin="proxy",
+                provider_usage_provider="openai",
+                provider_usage_source="provider_usage_object",
+                provider_input_tokens=1000,
+                provider_output_tokens=20,
+                provider_cache_read_tokens=850,
+                provider_cache_creation_tokens=0,
+                cost_basis=basis,
+            )
+        assert monitor.flush()
+    finally:
+        monitor.stop()
+    rates = get_rates("gpt-4o")
+    saved = 850 * (rates["input"] - rates["cached"]) / 1_000_000
+    data = _strict_json(_run_savings(home, "--json").stdout)
+    assert data["cache_hit_rate"] == 1.0
+    assert data["actual_cost"] == pytest.approx(0.01)
+    assert data["savings_amount"] == pytest.approx(saved)
+    report = get_savings_report(database)
+    assert report.cache_hit_rate == 1.0 and report.observations == 2
+    assert report.total_cost == pytest.approx(0.01)
+    assert report.savings_amount == pytest.approx(saved)
 
 
 def test_json_with_infinite_monitor_cost_from_sqlite(tmp_path):
