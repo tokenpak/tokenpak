@@ -33,8 +33,14 @@ _SYSTEMCTL_TIMEOUT_SECONDS = 60
 
 
 def _port() -> int:
+    """Check for active clients on the same port that setup and start use."""
+    from tokenpak.cli._proxy_port import _saved_port
+
+    raw = os.environ.get("TOKENPAK_PORT", "").strip()
+    if not raw:
+        return _saved_port() or 8766
     try:
-        return int(os.environ.get("TOKENPAK_PORT", "8766"))
+        return int(raw)
     except ValueError:
         return 8766
 

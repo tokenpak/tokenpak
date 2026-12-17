@@ -1184,21 +1184,19 @@ def cmd_setup(args: CommandArgs) -> int:
     # Port precedence: --port, then TOKENPAK_PORT, then the prompt/default.
     # TOKENPAK_PORT must be honoured here because the port-conflict message
     # below tells users to re-run with it — an instruction that has to work.
-    try:
-        env_port: Optional[int] = int(os.environ["TOKENPAK_PORT"])
-    except (KeyError, ValueError):
-        env_port = None
-
-    default_port = cli_port or env_port or 8766
-    if cli_port is not None or env_port is not None:
-        port = default_port
+    env_port = os.environ.get("TOKENPAK_PORT", "").strip()
+    if cli_port is not None:
+        selection, source = cli_port, "--port"
+    elif env_port:
+        selection, source = env_port, "TOKENPAK_PORT"
     else:
-        port_input = input(f"Port number [{default_port}]: ").strip() if is_tty else ""
-        try:
-            port = int(port_input) if port_input else default_port
-        except ValueError:
-            print(f"Error: '{port_input}' is not a valid port number.")
-            return 2
+        port_input = input("Port number [8766]: ").strip() if is_tty else ""
+        selection, source = port_input or 8766, "port"
+    try:
+        port = _checked_port(selection, source)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     # Ask for profile
     print("\nChoose a TIP Control-Plane profile:")
@@ -1412,12 +1410,12 @@ def cmd_setup(args: CommandArgs) -> int:
 
 
 def cmd_start(args: CommandArgs) -> int:
-    """Start the proxy on localhost:8766 (launches proxy.py).
+    """Start the proxy on the selected local port."""
+    return _start_proxy(args, restart=False)
 
-    Returns a documented exit code. It previously returned ``None`` on every
-    path, including the ones where the proxy did not start, so a script that
-    ran `tokenpak start && tokenpak status` saw success after a failed boot.
-    """
+
+def _start_proxy(args: CommandArgs, *, restart: bool) -> int:
+    """Validate the next launch before interrupting an existing proxy."""
     import subprocess
 
     from tokenpak.cli.exit_codes import (
@@ -1426,19 +1424,10 @@ def cmd_start(args: CommandArgs) -> int:
         EXIT_OK,
         EXIT_RUNTIME_UNAVAILABLE,
     )
-    from tokenpak.core.runtime import lifecycle as _lifecycle
-
-    # --port is declared on this command and was being ignored: the port came
-    # from the environment only, so `tokenpak start --port 8799` ran its
-    # ownership preflight against 8766 and refused whenever anything else held
-    # the default port. Explicit flag wins, then TOKENPAK_PORT, then the default.
-    _flag_port = getattr(args, "port", None)
-    port = (
-        int(_flag_port) if _flag_port is not None else int(os.environ.get("TOKENPAK_PORT", "8766"))
-    )
 
     # Validate config on boot (P1-T5)
-    from tokenpak.core.config_loader import config_load_error, load_config
+    from tokenpak.core.config_loader import config_load_error, config_read_path, load_config
+    from tokenpak.core.runtime import lifecycle as _lifecycle
 
     _config = load_config()
 
@@ -1460,6 +1449,12 @@ def cmd_start(args: CommandArgs) -> int:
         return EXIT_CORRUPT_STATE
 
     try:
+        port = _resolve_serve_port(getattr(args, "port", None))
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_NOT_CONFIGURED
+
+    try:
         from tokenpak.core.config_validator import ConfigValidator
 
         validator_factory = cast(Callable[[], ConfigValidator], ConfigValidator)
@@ -1467,6 +1462,15 @@ def cmd_start(args: CommandArgs) -> int:
         _errors = _validator.validate(_config)
         if _errors:
             import sys as _sys
+
+            if not _config and not config_read_path().exists():
+                print("No TokenPak proxy configuration found.", file=_sys.stderr)
+                print(
+                    "Run tokenpak setup --profile balanced, then tokenpak start.", file=_sys.stderr
+                )
+                print("For a foreground session, run tokenpak serve.", file=_sys.stderr)
+                print("Clients can use their existing authentication.", file=_sys.stderr)
+                return EXIT_NOT_CONFIGURED
 
             print(f"\n✗ Config validation failed ({len(_errors)} error(s)):", file=_sys.stderr)
             for _err in _errors:
@@ -1480,7 +1484,14 @@ def cmd_start(args: CommandArgs) -> int:
             print("  • Or use: tokenpak config-check <file>", file=_sys.stderr)
             return EXIT_NOT_CONFIGURED
     except Exception as _e:
-        print(f"Warning: Config validation skipped ({_e})")
+        print(f"Could not validate proxy configuration: {_e}", file=sys.stderr)
+        return EXIT_NOT_CONFIGURED
+
+    if restart:
+        stopped = cmd_stop(args)
+        if stopped:
+            return stopped
+        time.sleep(1)
 
     # One observation of lifecycle state, shared with setup, stop, restart,
     # status and doctor. These commands previously each decided for themselves
@@ -1593,17 +1604,22 @@ def cmd_start(args: CommandArgs) -> int:
     return EXIT_OK
 
 
-def cmd_stop(args: CommandArgs) -> None:
+def cmd_stop(args: CommandArgs) -> int:
     """Stop the proxy this install started."""
     import signal as _signal
 
+    from tokenpak.cli.exit_codes import EXIT_NOT_CONFIGURED, EXIT_RUNTIME_UNAVAILABLE
     from tokenpak.core.runtime import lifecycle as _lifecycle
 
-    port = int(os.environ.get("TOKENPAK_PORT", "8766"))
     pid, source = _lifecycle.read_pid()
 
     if pid is None:
         print("No proxy PID on record — this install has not started a proxy.")
+        try:
+            port = _resolve_serve_port(getattr(args, "port", None))
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return EXIT_NOT_CONFIGURED
         # Distinguish "nothing running" from "running, but not ours". Saying
         # "is the proxy running?" while something answers on the port is the
         # kind of answer that sends people in circles.
@@ -1612,32 +1628,31 @@ def cmd_stop(args: CommandArgs) -> None:
             print("   so it will not be stopped. Run `tokenpak status` to inspect it.")
         else:
             print("   Tip: run `tokenpak status` to check.")
-        return
+        return 0
 
     if not _lifecycle.pid_alive(pid):
         _lifecycle.clear_pid()
         print(f"Proxy was not running (stale PID {pid} from {source} removed).")
-        return
+        return 0
 
     try:
         os.kill(pid, _signal.SIGTERM)
     except ProcessLookupError:
         _lifecycle.clear_pid()
         print(f"Proxy was not running (stale PID {pid} removed).")
-        return
+        return 0
     except Exception as e:
-        print(f"Error stopping proxy (PID {pid}): {e}")
-        return
+        print(f"Error stopping proxy (PID {pid}): {e}", file=sys.stderr)
+        return EXIT_RUNTIME_UNAVAILABLE
 
     _lifecycle.clear_pid()
     print(f"Proxy stopped (PID {pid}).")
+    return 0
 
 
-def cmd_restart(args: CommandArgs) -> None:
-    """Restart the proxy (stop + start)."""
-    cmd_stop(args)
-    time.sleep(1)
-    cmd_start(args)
+def cmd_restart(args: CommandArgs) -> int:
+    """Return the launch result to callers, including failed restarts."""
+    return _start_proxy(args, restart=True)
 
 
 def cmd_logs(args: CommandArgs) -> None:
@@ -2307,35 +2322,29 @@ def _maybe_show_compression_notice(safe: bool) -> None:
     _ = safe
 
 
-def _resolve_serve_port(flag_port: int | None) -> int:
-    """Resolve the port for ``tokenpak serve``.
-
-    Precedence: explicit ``--port`` flag > ``TOKENPAK_PORT`` env var >
-    ``~/.tpk/config.yaml`` ``port`` key > built-in default (8766). This
-    mirrors the flag > env precedence already used by ``cmd_start`` for the
-    same flag, extended with the config-file step ``cmd_start`` does not
-    need (it forwards ``TOKENPAK_PORT`` to a subprocess that reads config
-    itself; ``cmd_serve`` starts the proxy in-process and must resolve
-    config here).
-
-    Raises:
-        ValueError: ``TOKENPAK_PORT`` is set but is not a valid integer.
-    """
-    if flag_port is not None:
-        return int(flag_port)
-
-    env_val = os.environ.get("TOKENPAK_PORT")
-    if env_val is not None and env_val.strip():
+def _checked_port(value: object, source: str) -> int:
+    """Reject invalid selections before writing a config or probing a port."""
+    if isinstance(value, (int, str)) and not isinstance(value, bool):
         try:
-            return int(env_val.strip())
+            port = int(value)
+            if 1 <= port <= 65535:
+                return port
         except ValueError:
-            raise ValueError(
-                f"TOKENPAK_PORT={env_val!r} is not a valid port number (expected an integer)."
-            ) from None
+            pass
+    raise ValueError(f"{source} must be an integer port between 1 and 65535.")
+
+
+def _resolve_serve_port(flag_port: int | None) -> int:
+    """Use the same listener for start, restart and serve."""
+    if flag_port is not None:
+        return _checked_port(flag_port, "--port")
+    env_val = os.environ.get("TOKENPAK_PORT", "").strip()
+    if env_val:
+        return _checked_port(env_val, "TOKENPAK_PORT")
 
     from tokenpak.core.config_loader import get as _config_get
 
-    return _config_get("port", 8766, None, int)
+    return _checked_port(_config_get("port", 8766), "Configured proxy port")
 
 
 def cmd_serve(args: CommandArgs) -> int | None:
@@ -3761,7 +3770,7 @@ def _build_stub_parsers(sub: Subparsers) -> None:
     p_integrate.add_argument(
         "--proxy-url",
         default=None,
-        help="Override the printed proxy URL (default: $TOKENPAK_PROXY_URL or http://localhost:8766)",
+        help="Override the configured proxy URL in client instructions",
     )
     p_integrate.add_argument(
         "--apply",
@@ -3790,6 +3799,8 @@ def _build_stub_parsers(sub: Subparsers) -> None:
     def _integrate_dispatch(args: CommandArgs) -> object:
         from tokenpak.cli.commands.integrate import run_integrate
 
+        if not args.proxy_url and os.environ.get("TOKENPAK_PORT", "").strip():
+            args.proxy_url = _proxy_base_url()
         return run_integrate(args)
 
     p_integrate.set_defaults(func=_integrate_dispatch)
@@ -4113,7 +4124,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--port",
         type=int,
         default=None,
-        help="Port to listen on (default: 8766, or TOKENPAK_PORT)",
+        help="Override TOKENPAK_PORT, the saved proxy port or the default 8766",
     )
     p_start.add_argument(
         "--workers", type=int, default=2, help="Number of worker processes (default: 2)"
@@ -4236,7 +4247,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--port",
         type=int,
         default=None,
-        help="Port to listen on (default: 8766, or TOKENPAK_PORT, or config's `port`)",
+        help="Override TOKENPAK_PORT, the saved proxy port or the default 8766",
     )
     p_serve.add_argument("--telemetry", action="store_true", help="Start telemetry ingest server")
     p_serve.add_argument("--ingest", action="store_true", help="Start Phase 5A ingest API server")
@@ -7143,6 +7154,13 @@ def _bare_help(
 
 
 def main() -> None:
+    from tokenpak.cli._proxy_port import saved_proxy_port
+
+    with saved_proxy_port(sys.argv[1:]):
+        _dispatch_cli()
+
+
+def _dispatch_cli() -> None:
     # Strip --no-tui from argv before any other parsing so per-subcommand
     # parsers don't need to know about it.
     if "--no-tui" in sys.argv:

@@ -9,7 +9,6 @@ Validates config dict fields on proxy startup:
 - URL formats (provider_urls)
 """
 
-import os
 import tempfile
 
 from tokenpak.core.config_validator import ConfigValidationError, ConfigValidator
@@ -377,20 +376,11 @@ class TestConfigValidatorIsValid:
 class TestConfigValidatorValidateFile:
     """Tests for validate_file() method."""
 
-    def test_validate_file_reads_json(self):
+    def test_validate_file_reads_json(self, tmp_path):
         """validate_file loads and validates JSON file."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            import json
-
-            json.dump({"api_keys": {"anthropic": "sk-test"}}, f)
-            f.flush()
-
-            try:
-                validator = ConfigValidator()
-                result = validator.validate_file(f.name)
-                assert result is True
-            finally:
-                os.unlink(f.name)
+        path = tmp_path / "config.json"
+        path.write_text('{"api_keys": {"anthropic": "sk-test"}}', encoding="utf-8")
+        assert ConfigValidator().validate_file(str(path)) is True
 
     def test_validate_file_missing_file(self):
         """validate_file returns False for missing file."""
@@ -398,30 +388,14 @@ class TestConfigValidatorValidateFile:
         result = validator.validate_file("/nonexistent/config.json")
         assert result is False
 
-    def test_validate_file_invalid_json(self):
+    def test_validate_file_invalid_json(self, tmp_path):
         """validate_file returns False for invalid JSON."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            f.write("{invalid json}")
-            f.flush()
+        path = tmp_path / "config.json"
+        path.write_text("{invalid json}", encoding="utf-8")
+        assert ConfigValidator().validate_file(str(path)) is False
 
-            try:
-                validator = ConfigValidator()
-                result = validator.validate_file(f.name)
-                assert result is False
-            finally:
-                os.unlink(f.name)
-
-    def test_validate_file_invalid_config(self):
+    def test_validate_file_invalid_config(self, tmp_path):
         """validate_file returns False for invalid config."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            import json
-
-            json.dump({"api_keys": "not a dict"}, f)
-            f.flush()
-
-            try:
-                validator = ConfigValidator()
-                result = validator.validate_file(f.name)
-                assert result is False
-            finally:
-                os.unlink(f.name)
+        path = tmp_path / "config.json"
+        path.write_text('{"api_keys": "not a dict"}', encoding="utf-8")
+        assert ConfigValidator().validate_file(str(path)) is False
