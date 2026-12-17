@@ -919,3 +919,162 @@ def test_proxy_enforce_skip_directive_bypasses_responses_and_chat(
         server.stop()
         upstream.shutdown()
         upstream.server_close()
+
+
+def _quarter(text: str) -> int:
+    return len(text) // 4
+
+
+def _session_with_marked_image() -> dict[str, Any]:
+    """About 12,900 history tokens at chars/4; an image holds the only cache marker."""
+    msgs = _make_large_session_messages(
+        last_prompt="Now add the reconcile_invoice rollback test for sqlite3 OperationalError.",
+        repeat=100,
+    )
+    image = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="},
+        "cache_control": {"type": "ephemeral"},
+    }
+    msgs[0] = {"role": "user", "content": [{"type": "text", "text": msgs[0]["content"]}, image]}
+    return {"model": "claude-sonnet-4-6", "max_tokens": 1024, "messages": msgs}
+
+
+def _session_with_mcp_result() -> dict[str, Any]:
+    """A 64,000-character MCP tool result in history, then a new request."""
+    result = "invoice 4471 reconciled; " * 2560
+    return {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "user", "content": "Reconcile the open invoices."},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "mcp_tool_use",
+                        "id": "mcptoolu_1",
+                        "name": "ledger_export",
+                        "server_name": "ledger",
+                        "input": {"month": "2026-11"},
+                    },
+                    {
+                        "type": "mcp_tool_result",
+                        "tool_use_id": "mcptoolu_1",
+                        "is_error": False,
+                        "content": [{"type": "text", "text": result}],
+                    },
+                    {"type": "text", "text": "The export is loaded."},
+                ],
+            },
+            {"role": "user", "content": "List the invoices that still need review."},
+        ],
+    }
+
+
+def test_image_marker_and_mcp_history_decide_as_on_main(monkeypatch: pytest.MonkeyPatch):
+    """origin/main kept the first session warm and read the MCP result as history."""
+    monkeypatch.setattr("tokenpak.proxy.token_cache.count_tokens", _quarter)
+    cfg = RerouteConfig(mode="enforce", write_handoff_pak=False)
+
+    warm = evaluate_reroute(_session_with_marked_image(), config=cfg, include_handoff=False)
+    assert warm.history_tokens >= cfg.min_history_tokens
+    assert (warm.cache_state, warm.action) == ("warm", "continue")
+    # Without the marker the same request is cold and pauses.
+    unmarked = _session_with_marked_image()
+    del unmarked["messages"][0]["content"][1]["cache_control"]
+    cold = evaluate_reroute(unmarked, config=cfg, include_handoff=False)
+    assert (cold.cache_state, cold.action) == ("cold", "reroute")
+
+    mcp = evaluate_reroute(_session_with_mcp_result(), config=cfg, include_handoff=False)
+    assert mcp.history_tokens >= 16_000
+    assert (mcp.cache_state, mcp.action) == ("cold", "reroute")
+
+
+@pytest.mark.timeout(90)
+def test_proxy_enforce_reads_image_markers_and_mcp_results(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Live pre-send check: origin/main forwarded the first request and paused the second."""
+    received: list[dict[str, Any]] = []
+
+    class _StubUpstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            received.append(json.loads(self.rfile.read(length) if length > 0 else b"{}"))
+            resp = json.dumps(
+                {
+                    "id": "msg_markers",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 100, "output_tokens": 10},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    up_port = _free_port()
+    upstream = HTTPServer(("127.0.0.1", up_port), _StubUpstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    monkeypatch.setattr("tokenpak.proxy.token_cache.count_tokens", _quarter)
+    monkeypatch.setattr("tokenpak.proxy.config.MONITOR_DB", str(tmp_path / "monitor.db"))
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_VAULT_INDEX", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+
+    proxy_port = _free_port()
+    server = ProxyServer(host="127.0.0.1", port=proxy_port, intercept_hosts={"127.0.0.1"})
+    server.start(blocking=False)
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", proxy_port), timeout=0.5).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+
+    def send(body: dict[str, Any], session: str) -> tuple[int, Any, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=30)
+        try:
+            conn.request(
+                "POST",
+                f"http://127.0.0.1:{up_port}/v1/messages",
+                body=json.dumps(body).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "x-api-key": "sk-ant-test",
+                    "anthropic-version": "2023-06-01",
+                    "X-TokenPak-Session": session,
+                },
+            )
+            resp = conn.getresponse()
+            return resp.status, resp, resp.read()
+        finally:
+            conn.close()
+
+    try:
+        status, resp, raw = send(_session_with_mcp_result(), "sess-mcp")
+        assert status == HTTP_REROUTE, raw[:300]
+        assert json.loads(raw)["error"]["type"] == ERR_REROUTE_RECOMMENDED
+        assert resp.getheader("X-TokenPak-Reroute-Cache-State") == "cold"
+        assert received == []
+
+        status, resp, raw = send(_session_with_marked_image(), "sess-image")
+        assert status == 200, raw[:300]
+        assert resp.getheader("X-TokenPak-Reroute-Cache-State") == "warm"
+        assert resp.getheader("X-TokenPak-Reroute") == "continue"
+        assert len(received) == 1
+    finally:
+        server.stop()
+        upstream.shutdown()
+        upstream.server_close()
