@@ -250,15 +250,14 @@ def recorded_usage(row: Mapping[str, object]) -> Usage:
             else:
                 total = None
     # Monitor writers stored the full input in input_tokens, so subtract the
-    # cache counts once. Rows without provider provenance (before 1.19.0)
-    # hold a message-text estimate, which can be smaller than the provider's
-    # cache counts for the system prompt and tools. Such a row keeps the
-    # separate-count fallback: its input counts as uncached. A row with
-    # provenance whose cache counts exceed its total is inconsistent and
-    # gives no uncached count.
+    # cache counts once. A provider total includes the cache counts. The
+    # recorded input can be a message-text estimate, smaller than the
+    # provider's cache counts for the system prompt and tools; a row whose
+    # cache counts exceed its total keeps the separate-count fallback, in
+    # which its input counts as uncached.
     uncached = None
-    if total is not None and read is not None and write is not None and read + write <= total:
-        uncached = total - read - write
+    if total is not None and read is not None and write is not None:
+        uncached = total - read - write if read + write <= total else total
     elif not row.get("provider_usage_source") and not provider:
         uncached = total
     return Usage(total, output, read, write, source, out_source, uncached)
