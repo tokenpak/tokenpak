@@ -27,7 +27,7 @@ def profile(tmp_path, monkeypatch):
     return directory
 
 
-def inspect_index(action, db=LEGACY_CWD_DB_PATH):
+def inspect_index(action, db=None):
     if action == "status":
         _cli_core.cmd_index(Namespace(db=db, status=True))
     else:
@@ -41,7 +41,7 @@ def test_index_status_and_search_share_the_writer_across_directories(
     notes.mkdir()
     (notes / "intro.md").write_text("Use a violet checkerboard.", encoding="utf-8")
     before = registry._REGISTRIES.copy()
-    _cli_core.cmd_index(Namespace(directory=str(notes), db=LEGACY_CWD_DB_PATH, workers=1))
+    _cli_core.cmd_index(Namespace(directory=str(notes), db=None, workers=1))
     assert "Indexed: 1" in capsys.readouterr().out
     monkeypatch.chdir(notes)
     inspect_index("status")
@@ -341,7 +341,7 @@ def test_undecodable_miss_history_keeps_its_own_error(profile, tmp_path, capsys)
     gaps.write_bytes(b'[{"query": "\x81\xff"}]')
     with pytest.raises(UnicodeDecodeError):
         _cli_core.cmd_search(
-            Namespace(db=LEGACY_CWD_DB_PATH, query="checkerboard", top_k=5, budget=200, gaps=gaps)
+            Namespace(db=None, query="checkerboard", top_k=5, budget=200, gaps=gaps)
         )
     assert "Cannot read index" not in capsys.readouterr().err
 
@@ -361,3 +361,71 @@ def test_registry_read_failures_still_name_the_index(profile, monkeypatch, actio
     message = capsys.readouterr().err
     assert "Cannot read index at" in message and "malformed" in message
     assert str(profile / "registry.db") in message
+
+
+def run_cli(*argv):
+    args = _cli_core.build_parser().parse_args(list(argv))
+    args.func(args)
+
+
+def test_parser_leaves_the_registry_default_to_the_registry():
+    parser = _cli_core.build_parser()
+    assert parser.parse_args(["search", "x"]).db is None
+    assert parser.parse_args(["--db", LEGACY_CWD_DB_PATH, "search", "x"]).db == LEGACY_CWD_DB_PATH
+
+
+def test_explicit_legacy_db_uses_the_project_index_in_a_profile(profile, tmp_path, capsys):
+    # origin/main: an explicit --db .tokenpak/registry.db reads and writes the
+    # project index even when TOKENPAK_HOME names an empty profile.
+    with BlockRegistry(str(Path(LEGACY_CWD_DB_PATH).absolute())) as project:
+        project.add_block(block("project.md"))
+    capsys.readouterr()
+    run_cli("--db", LEGACY_CWD_DB_PATH, "search", "checkerboard")
+    assert "project.md" in capsys.readouterr().out
+    run_cli("--db", LEGACY_CWD_DB_PATH, "index", "--status")
+    assert "Total indexed files: 1" in capsys.readouterr().out
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "intro.md").write_text("Use a violet checkerboard.", encoding="utf-8")
+    run_cli("--db", LEGACY_CWD_DB_PATH, "index", str(notes), "--workers", "1")
+    capsys.readouterr()
+    with BlockRegistry(str(Path(LEGACY_CWD_DB_PATH).absolute())) as project:
+        assert project.get_stats()["total_files"] == 2
+    assert not profile.exists()
+
+
+def test_default_db_stays_in_the_profile(profile, capsys):
+    with BlockRegistry(str(Path(LEGACY_CWD_DB_PATH).absolute())) as project:
+        project.add_block(block("project.md"))
+    run_cli("search", "checkerboard")
+    output = capsys.readouterr().out
+    assert str(profile / "registry.db") in output and "project.md" not in output
+    assert not profile.exists()
+
+
+@pytest.mark.parametrize("name", ["launch.py", "front.md"])
+def test_file_name_match_without_content_keeps_its_reference(profile, capsys, name):
+    # origin/main returns the reference of a file-name match with zero content tokens.
+    with BlockRegistry() as store:
+        store.add_block(Block(name, "hash", 1, "code", 3, 0, ""))
+    query = name.split(".")[0]
+    _cli_core.cmd_search(Namespace(db=None, query=query, top_k=5, budget=200))
+    output = capsys.readouterr().out
+    assert f"{name}#v1" in output
+    assert "[TOKENS: 0]" in output
+    assert "BLOCKS: 1" in output
+
+
+@pytest.mark.parametrize(
+    "name, text",
+    [("launch.py", "print(42)\n"), ("front.md", "---\ntitle: Launch notes\n---\n")],
+)
+def test_indexed_file_without_content_is_found_by_name(profile, tmp_path, capsys, name, text):
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / name).write_text(text, encoding="utf-8")
+    run_cli("index", str(notes), "--workers", "1")
+    capsys.readouterr()
+    run_cli("search", name.split(".")[0])
+    output = capsys.readouterr().out
+    assert name in output and "BLOCKS: 1" in output
