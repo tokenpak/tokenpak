@@ -9768,6 +9768,8 @@ def _print_oss_recipe_catalog(
         "Use `tokenpak demo --recipe <name>` for details, "
         "or `tokenpak demo --file <path>` to see applicable recipes."
     )
+    for name, problem in sorted(engine.invalid_recipes().items()):
+        _recipe_line(f"Warning: recipe '{name}' is unavailable: {problem}", error=True)
 
 
 def cmd_demo(args: CommandArgs) -> None:
@@ -9813,6 +9815,10 @@ def cmd_demo(args: CommandArgs) -> None:
     # ── Single recipe detail
     if args.recipe:
         recipe = engine.get_recipe(args.recipe)
+        problem = engine.invalid_recipes().get(args.recipe)
+        if recipe is None and problem is not None:
+            _recipe_line(f"Recipe '{args.recipe}' is unavailable: {problem}")
+            return
         if recipe is None:
             print(f"Recipe '{args.recipe}' not found.")
             print(f"Available: {', '.join(engine.list_recipes()[:5])} ...")
@@ -9882,7 +9888,11 @@ def cmd_recipe_list(args: CommandArgs) -> None:
             for category in categories
             for r in engine.by_category(category)
         ]
-        print(json.dumps({"total": len(rows), "recipes": rows}))
+        unavailable = [
+            {"name": name, "error": problem}
+            for name, problem in sorted(engine.invalid_recipes().items())
+        ]
+        print(json.dumps({"total": len(rows), "recipes": rows, "unavailable": unavailable}))
         return
     _print_oss_recipe_catalog(engine, category=args.category)
 

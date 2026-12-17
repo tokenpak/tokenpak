@@ -10,7 +10,9 @@ Try a bundled recipe before creating a file. These commands run locally with the
 tokenpak recipe test gen-whitespace-normalization --input-text "hello   world" --json
 ```
 
-The preview should say `hello world`. You can pass a name from `tokenpak recipe list` to `validate`, `test`, or `benchmark`. An existing local file with the same name takes priority. Pass the YAML path explicitly when testing unlisted edits.
+The preview should say `hello world`. You can pass a name from `tokenpak recipe list` to `validate`, `test`, or `benchmark`, exactly as listed. Quote a name that has spaces. An existing local file with the same name takes priority. Pass the YAML path explicitly when testing unlisted edits.
+
+When the text is neither an existing file nor a listed name, the error depends on its form. Text with a `/` or `\` or a `.yaml` or `.yml` ending reports a missing file. Other text reports an unknown recipe.
 
 To create your own recipe, start in a new working directory.
 
@@ -74,7 +76,7 @@ Operations run in the order you list them. Some useful starting points are below
 | `truncate_lines` | Set a positive integer `max_length` for each line. |
 | `keyword_filter` | Set `keep_keywords` to a nonempty list of strings worth retaining. |
 | `json_compact` | Valid JSON is serialized without formatting whitespace. |
-| `regex_replace` | Check both the changed lines and lines you expect to stay intact. |
+| `regex_replace` | Check both the changed lines and lines you expect to stay intact. A pattern of only whitespace, such as `"\t"`, is valid; an empty pattern is not. |
 
 For example, replace the operations in `spaces.yaml` with the following to remove a log prefix while keeping each message.
 
@@ -112,7 +114,9 @@ tokenpak recipe list --category python
 tokenpak recipe list --json
 ```
 
-The list includes the bundled catalog and any local YAML files in the `recipes` directory under your active TokenPak home. A local recipe with a matching name shadows the packaged one. To try a project recipe, validate it first, copy its YAML into that directory, and run `list` in a new process. Move the local copy out to restore the packaged definition. Listing a recipe does not turn on proxy compression.
+The list includes the bundled catalog and any local YAML files in the `recipes` directory under your active TokenPak home. A local recipe with a matching name shadows the packaged one. Local files load in file name order, and a later valid file replaces an earlier one with the same name. To try a project recipe, validate it first, copy its YAML into that directory, and run `list` in a new process. Move the local copy out to restore the packaged definition. Listing a recipe does not turn on proxy compression.
+
+An invalid local file never brings back the packaged recipe. Its name becomes unavailable: `list` names the file and the error (under `unavailable` with `--json`), `validate`, `test` and `benchmark` fail for that name, and a route policy that names it skips it. Fix or remove the file to use the name again. When TokenPak cannot read the `name` field, it uses the file name without its extension.
 
 Share the YAML with an example input, expected output, and one test where the pattern should miss. This makes changes reviewable without using production traffic.
 
