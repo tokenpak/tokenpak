@@ -443,11 +443,12 @@ def _message_text(msg: Any) -> str:
 
 
 def has_reroute_skip_directive(body: Mapping[str, Any]) -> bool:
-    """Return True if the latest user message starts with ``[TIP: reroute=skip]`` / ``allow=once``."""
-    msgs = body.get("messages")
-    if not isinstance(msgs, list) or not msgs:
-        return False
-    for msg in reversed(msgs):
+    """Return True if the latest user turn starts with ``[TIP: reroute=skip]`` / ``allow=once``.
+
+    Reads Messages and Chat ``messages`` and Responses ``input`` (a string or a list of
+    items), the same turns the Spend Guard TIP header parser strips the directive from.
+    """
+    for msg in reversed(request_messages(body)):
         if isinstance(msg, Mapping) and msg.get("role") == "user":
             txt = _message_text(msg)
             return bool(_REROUTE_SKIP_RE.match(txt))
@@ -713,7 +714,7 @@ def build_reroute_handoff_pak(
         PakSubtype,
     )
 
-    msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
+    msgs = request_messages(body)
     last_user = ""
     recent_assistant: list[str] = []
     files_seen: set[str] = set()
@@ -899,11 +900,6 @@ def evaluate_reroute(
         except Exception:
             pass  # Keep the capped fallback when calibration is unavailable.
 
-    # Project Responses input into turns only for topic drift and handoff.
-    # Keep directive handling and the provider-bound request unchanged.
-    if "messages" not in body and "input" in body:
-        body = {**body, "messages": request_messages(body)}
-
     # Topic drift
     if drift_override is not None:
         d_score = min(1.0, max(0.0, float(drift_override)))
@@ -916,8 +912,8 @@ def evaluate_reroute(
             score=round(d_score, 4), label=d_label, reason="explicit_drift_override"
         )
     else:
-        msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
-        drift = compute_topic_drift(msgs, drift_threshold=cfg.drift_threshold)
+        # Responses input is read as turns; the provider-bound request is unchanged.
+        drift = compute_topic_drift(request_messages(body), drift_threshold=cfg.drift_threshold)
 
     # Effective compact TIP Handoff Pak size
     if hist_tok == 0:
