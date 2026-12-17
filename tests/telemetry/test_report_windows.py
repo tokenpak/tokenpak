@@ -135,7 +135,7 @@ def test_api_endpoints_agree_for_the_same_days(monitor, monkeypatch):
         assert sum(row["request_count"] for row in trend) == requests
 
 
-def _cli(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _cli(home: Path, *args: str, io_encoding: str = "utf-8") -> subprocess.CompletedProcess[str]:
     env = {
         key: value
         for key, value in os.environ.items()
@@ -149,7 +149,7 @@ def _cli(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
         TOKENPAK_NONINTERACTIVE="1",
         # Never reach a proxy that happens to run on this machine.
         TOKENPAK_PORT="0",
-        PYTHONIOENCODING="utf-8",
+        PYTHONIOENCODING=io_encoding,
         NO_COLOR="1",
     )
     result = subprocess.run(
@@ -157,7 +157,8 @@ def _cli(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
-        encoding="utf-8",
+        encoding=io_encoding,
+        errors="replace",
         timeout=60,
         stdin=subprocess.DEVNULL,
     )
@@ -186,11 +187,18 @@ def test_leaderboard_rows_and_savings_share_the_window(tmp_path):
     assert "Total savings:  $3.0000" in both and "over 2 observation(s)" in both
 
 
+@pytest.mark.parametrize("io_encoding", ["utf-8", "cp1252"])
 @pytest.mark.parametrize(
     "column, value",
-    [(None, None), ("cache_origin", "proxy"), ("compressed_tokens", SAVED_TOKENS)],
+    [
+        (None, None),
+        ("cache_origin", "proxy"),
+        ("compressed_tokens", SAVED_TOKENS),
+        # SQLite matches column names without regard to case.
+        ("COMPRESSED_TOKENS", SAVED_TOKENS),
+    ],
 )
-def test_leaderboard_reads_tables_without_compression_columns(tmp_path, column, value):
+def test_leaderboard_reads_tables_without_compression_columns(tmp_path, column, value, io_encoding):
     # usage reads these older tables, so leaderboard lists the same requests.
     home = tmp_path / "home"
     home.mkdir()
@@ -201,13 +209,30 @@ def test_leaderboard_reads_tables_without_compression_columns(tmp_path, column, 
     with closing(sqlite3.connect(home / "monitor.db")) as conn, conn:
         conn.execute(f"CREATE TABLE requests ({columns})")
         conn.execute(f"INSERT INTO requests VALUES ({', '.join('?' * len(row))})", row)
-    line = _leaderboard_row(_cli(home, "leaderboard").stdout)
+    # A legacy Windows console encoding must not stop the report.
+    line = _leaderboard_row(_cli(home, "leaderboard", io_encoding=io_encoding).stdout)
     assert line[1] == "1"
-    if column == "compressed_tokens":
+    if column is not None and column.lower() == "compressed_tokens":
         # Without cache_origin, every compressed token counts as the proxy's.
         assert line[-2:] == ["$", "3.0000"]
     else:
         assert line[-1] == "\u2014"
+
+
+@pytest.mark.parametrize("column", ["latency_ms", "LATENCY_MS"])
+def test_model_usage_reads_latency_in_any_letter_case(tmp_path, column):
+    db = tmp_path / "monitor.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE requests (timestamp, model, status_code, input_tokens, "
+            f"output_tokens, {column})"
+        )
+        conn.execute(
+            "INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?)",
+            (f"{date.today().isoformat()}T10:00:00", MODEL, 200, 10, 5, 71),
+        )
+    (usage,) = query_dsl.get_model_usage(db, days=1)
+    assert usage.avg_latency_ms == 71.0
 
 
 def test_default_summary_reports_today_only(tmp_path):
