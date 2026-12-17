@@ -20,6 +20,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING as TYPE_CHECKING  # Retain the v1.35 registry export.
 from typing import Any, Dict, Generator, List, Optional
 
 logger = logging.getLogger(__name__)
