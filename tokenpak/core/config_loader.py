@@ -271,6 +271,10 @@ def get(
 
     # Check config file
     file_val = _deep_get(cfg, key)
+    if key == "port" and file_val is None:
+        # setup stores the proxy settings together. Existing top-level
+        # port overrides continue to win when both formats are present.
+        file_val = _nested_proxy_port(cfg)
     if file_val is not None:
         if cast is bool and isinstance(file_val, str):
             return _bool_env(file_val)
@@ -279,6 +283,37 @@ def get(
         return file_val
 
     return default
+
+
+_warned_nested_ports: set[str] = set()
+
+
+def _nested_proxy_port(cfg: ConfigDict) -> int | None:
+    """``proxy.port`` when it is a port; otherwise ``None`` and one warning.
+
+    Readers fall back to their default for a malformed value, as they did
+    before ``proxy.port`` was read; only the launch commands refuse it.
+    """
+    value = _deep_get(cfg, "proxy.port")
+    if value is None:
+        return None
+    if isinstance(value, (int, str)) and not isinstance(value, bool):
+        try:
+            port = int(value)
+        except ValueError:
+            pass
+        else:
+            if 1 <= port <= 65535:
+                return port
+    shown = repr(value)[:40]
+    if shown not in _warned_nested_ports:
+        _warned_nested_ports.add(shown)
+        print(
+            f"tokenpak: ignoring proxy.port {shown} in the configuration: "
+            "it is not a port from 1 to 65535",
+            file=sys.stderr,
+        )
+    return None
 
 
 def get_all() -> ConfigDict:

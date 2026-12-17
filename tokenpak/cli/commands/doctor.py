@@ -91,11 +91,7 @@ class Colors:
 
 
 def _proxy_port() -> int:
-    """The proxy port: ``TOKENPAK_PORT``, or 8766 when that is not an integer.
-
-    The same rule as the home migration idle check, which samples the proxy
-    through ``update_apply``. The env conflict check reports a non-default value.
-    """
+    """Use the migration idle check's port without changing the environment."""
     from tokenpak.cli.commands.update_apply import _port
 
     return _port()
@@ -186,6 +182,16 @@ def _validate_canonical_health(payload: dict[str, Any]) -> tuple[bool, str]:
 # Mirrors install.PROXY_URL so the route check compares against the same value
 # `tokenpak setup` writes. Overridable via TOKENPAK_PROXY_URL for non-default ports.
 CANONICAL_PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", "http://127.0.0.1:8766")
+
+
+def _selected_proxy_url() -> str:
+    explicit = os.environ.get("TOKENPAK_PROXY_URL", "").strip()
+    if explicit:
+        return explicit
+    port = _proxy_port()
+    return CANONICAL_PROXY_URL if port == 8766 else f"http://127.0.0.1:{port}"
+
+
 _DISK_USAGE_MAX_ENTRIES = 5000
 _DISK_USAGE_TIMEOUT_SECONDS = 0.25
 
@@ -309,7 +315,7 @@ def _route_state() -> tuple[str, str | None]:
     # Compare endpoints, not spellings: localhost:8766/ and 127.0.0.1:8766 are
     # the same TokenPak proxy. Soft uninstall compares the default loopback
     # proxy URLs the same way, so both commands agree on those routes.
-    if same_endpoint(base_url, CANONICAL_PROXY_URL):
+    if same_endpoint(base_url, _selected_proxy_url()):
         return ("active", base_url)
     return ("other", base_url)
 
@@ -1025,7 +1031,7 @@ def run_doctor(
             or (config_writes := _paths.legacy_written_since_migration(config_only=True)) is None
             or config_name in config_writes
         ):
-            names = ", ".join(shadowed[:5]) + (
+            setting_names = ", ".join(shadowed[:5]) + (
                 f" and {len(shadowed) - 5} more" if len(shadowed) > 5 else ""
             )
             legacy_config = legacy / config_name
@@ -1033,10 +1039,12 @@ def run_doctor(
             effective = config_read_path()
             if effective == legacy_config:
                 label = "Active legacy settings"
-                detail = f"Settings from {effective} are in effect: {names}."
+                detail = f"Settings from {effective} are in effect: {setting_names}."
             else:
                 label = "Ignored settings" if effective == canonical_config else "Legacy settings"
-                detail = f"Settings are read from {effective}. Legacy-only settings: {names}."
+                detail = (
+                    f"Settings are read from {effective}. Legacy-only settings: {setting_names}."
+                )
 
             # Plan only the YAML entry. The full migration may inspect databases
             # and other unrelated state.
@@ -1188,7 +1196,7 @@ def run_doctor(
             "routing",
             "pass",
             f"Routing             Claude Code → TokenPak proxy (active) — {_route_url}",
-            detail=f"ANTHROPIC_BASE_URL={_route_url} matches canonical {CANONICAL_PROXY_URL}",
+            detail=f"ANTHROPIC_BASE_URL={_route_url} matches canonical {_selected_proxy_url()}",
         )
     elif _route_st == "other":
         _record(
@@ -1196,7 +1204,7 @@ def run_doctor(
             "warn",
             f"Routing             Claude Code → other gateway (not TokenPak) — {_route_url}\n"
             "                    Fix: tokenpak setup",
-            detail=f"ANTHROPIC_BASE_URL={_route_url} (not the canonical {CANONICAL_PROXY_URL})",
+            detail=f"ANTHROPIC_BASE_URL={_route_url} (not the canonical {_selected_proxy_url()})",
         )
     elif _route_st == "not routed":
         _record(

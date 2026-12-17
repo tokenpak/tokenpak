@@ -33,7 +33,7 @@ Example:
 
 **Flags:**
 
-- `--port` — Port to listen on (default: 8766, or TOKENPAK_PORT)
+- `--port` — Override TOKENPAK_PORT, the saved proxy port or the default 8766
 - `--workers` — Number of worker processes (default: 2) (default: 2)
 - `--log-level` — Logging level (default: info) (default: info) — choices: `debug`, `info`, `warning`, `error`
 
@@ -527,7 +527,7 @@ Start proxy server
 
 **Flags:**
 
-- `--port` — Port to listen on (default: 8766, or TOKENPAK_PORT, or config's `port`)
+- `--port` — Override TOKENPAK_PORT, the saved proxy port or the default 8766
 - `--telemetry` — Start telemetry ingest server
 - `--ingest` — Start Phase 5A ingest API server
 - `--workers` — Number of uvicorn workers
@@ -660,7 +660,7 @@ Examples:
 
 - `CLIENT` — Client key: claude-code | cursor | cline | continue | aider | codex | antigravity | gemini | openai-sdk | anthropic-sdk | litellm
 - `--all` — Show instructions for every supported client
-- `--proxy-url` — Override the printed proxy URL (default: $TOKENPAK_PROXY_URL or http://localhost:8766)
+- `--proxy-url` — Override the configured proxy URL in client instructions
 - `--apply` — Auto-write config files for the given client (headless / scripted path)
 - `--revert` — Restore the most recent backup for the given client (undoes --apply)
 - `--tier` — Permission tier to apply with --apply (claude-code / codex only; default: standard). 'fleet' is the legacy full-bypass alias for both TokenPak launchers and never persists into client config. — choices: `strict`, `standard`, `auto`, `fleet`

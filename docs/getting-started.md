@@ -58,44 +58,47 @@ your own provider request.
 
 ---
 
-## Configure a Saved Local Proxy (optional wizard)
+## Save a local proxy configuration
 
-Run the setup wizard once after installing:
+Use `tokenpak setup` for the interactive wizard. For a new profile you can
+also choose the profile and port in one command.
 
 ```bash
-tokenpak setup
+tokenpak setup --profile balanced --port 8766
+tokenpak start
+tokenpak status
 ```
 
-The wizard detects available clients and any optional provider credentials,
-asks for a port and compression profile, writes `~/.tokenpak/config.yaml`, and
-starts a background proxy. It does not require or persist a provider key and
-does not silently rewrite client configuration.
+Setup saves your choices. A fresh installation uses `~/.tpk/config.yaml`.
+Existing installations can keep their current home. Authenticated clients
+can use their existing credentials. Setup leaves client settings unchanged
+and keeps provider keys out of the file.
 
-!!! tip "Non-interactive / CI"
- Configure the proxy with environment variables and use the manual client
- connection instructions below; the interactive setup wizard exits without
- reconfiguration when no terminal is attached.
+`tokenpak start` runs the proxy in the background. You can combine setup and
+startup by adding `--start` to the setup command. Use `tokenpak restart` to
+reload your settings and `tokenpak stop` to shut it down. In a script, pass
+`--yes` to setup only when you intend to overwrite an existing configuration.
 
-To connect supported clients with preview, backup, verification, and revert
-guidance, use `tokenpak integrate` after the proxy is running.
+For a different port, replace `8766` in the setup command and the client
+examples below. Both `start` and `serve` prefer an explicit `--port`, then
+`TOKENPAK_PORT`, then the saved setting. A top-level `port` takes precedence
+over the wizard's `proxy.port`. Without a selection the default is 8766.
+For a temporary override shared by several commands, set `TOKENPAK_PORT`
+in the shell where you run them.
 
 ---
 
-## Start the Proxy Without the Wizard
+## Run a foreground session without setup
+
+For a single session, run this in a separate terminal. Stop any previous
+proxy on the same port first.
 
 ```bash
 tokenpak serve --port 8766
 ```
 
-The proxy starts on `http://localhost:8766` and is ready to accept requests
-immediately. Skip this command if `tokenpak setup` already started the proxy.
-
-!!! tip "Run in background"
- ```bash
- tokenpak serve --port 8766 &
- # Stop with:
- tokenpak stop
- ```
+Wait for the startup message, then connect your client to
+`http://localhost:8766`. Press Ctrl+C in the proxy terminal to stop it.
 
 ---
 
