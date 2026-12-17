@@ -348,7 +348,7 @@ class TestBuildForecastResponse:
                 (
                     "claude-sonnet-4-6",
                     "sess-live",
-                    20_000,  # the full input, including the 18,000 cache-read tokens
+                    2_000,
                     180 if i < 36 else 420,
                     18_000,
                     0,

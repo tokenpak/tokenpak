@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reports read subscription-only and pre-1.19 monitor histories correctly.
 
-Every monitor writer stored the request's full input in ``input_tokens``:
-releases before 1.19.0 stored the original request estimate, later releases
-the estimate or the provider total including cache, with the provider's cache
-counts beside it. Tests named ``test_same_as_main_*`` pin values that
+Monitor writers stored the request's full input in ``input_tokens``, with the
+provider's cache counts beside it. Releases before 1.19.0 stored a message-text
+estimate, which can be smaller than the provider's cache counts for the system
+prompt and tools; such a row keeps the separate-count reading, in which its
+input is uncached. Tests named ``test_same_as_main_*`` pin values that
 origin/main also returns. This file imports only modules that exist there.
 """
 
@@ -47,7 +48,8 @@ _TABLE_1_18_2 = """CREATE TABLE requests (
     event_transform_applied INTEGER DEFAULT 0, stop_reason TEXT DEFAULT '')"""
 
 # (input, cache read, cache write): reuse of 80% of a full input, cache counts
-# that exceed the recorded input, and a request without a cache hit.
+# that exceed the recorded input (read as separate counts: 8,000 of 14,000),
+# and a request without a cache hit.
 _FULL = (10_000, 8_000, 1_000)
 _INCONSISTENT = (5_000, 8_000, 1_000)
 _MISS = (4_000, 0, 0)
@@ -148,39 +150,54 @@ def test_input_reuse_subtracts_cache_counts_from_full_input(tmp_path, migrate):
 
 
 @pytest.mark.parametrize("migrate", [False, True], ids=["1.18.2-table", "migrated-table"])
-def test_cache_counts_above_the_recorded_input_are_left_out_of_shares(tmp_path, migrate):
+def test_cache_counts_above_the_recorded_input_use_separate_counts(tmp_path, migrate):
     home = _home(tmp_path)
     db = _history_1_18_2(home / ".tpk" / "monitor.db", [_FULL, _INCONSISTENT], migrate=migrate)
 
-    summary = run_cache_audit(db, hours=24)["summary"]
+    report = run_cache_audit(db, hours=24)
+    summary = report["summary"]
     assert summary["requests"] == summary["cache_hit_requests"] == 2
-    assert summary["cache_read_share"] == 0.8 and summary["share_samples"] == 1
-    assert summary["uncached_input_tokens"] == 1_000
+    assert summary["cache_read_share"] == round(16_000 / 24_000, 4)
+    assert summary["share_samples"] == 2
+    assert summary["input_mix"] == {
+        "cache_read_tokens": 16_000,
+        "cache_creation_tokens": 2_000,
+        "uncached_input_tokens": 6_000,
+    }
+    assert summary["uncached_input_tokens"] == 6_000
+    assert report["models"][0]["median_cache_read_share"] == round((0.8 + 8 / 14) / 2, 4)
 
     (model,) = json.loads(_tokenpak(home, "models", "--raw").stdout)
-    assert model["cache_read_share"] == 0.8 and model["share_samples"] == 1
+    assert model["cache_read_share"] == summary["cache_read_share"]
+    assert model["share_samples"] == 2
     assert model["requests"] == 2 and model["input_tokens"] == 15_000
 
-    assert forecast.estimate_cache_read_share(MODEL, db) == 0.8
-
-    only_inconsistent = _history_1_18_2(tmp_path / "only.db", [_INCONSISTENT])
-    summary = run_cache_audit(only_inconsistent, hours=24)["summary"]
-    assert summary["cache_read_share"] is None and summary["share_samples"] == 0
-    # With no usable share, the forecast keeps its no-history default.
-    assert forecast.estimate_cache_read_share(MODEL, only_inconsistent) == 1.0
+    assert forecast.estimate_cache_read_share(MODEL, db) == round((0.8 + 8 / 14) / 2, 4)
 
 
-def test_forecast_counts_no_cache_writes_on_a_schema_without_the_column(tmp_path):
+def test_forecast_reads_both_conventions_on_a_schema_without_the_cache_write_column(tmp_path):
     path = tmp_path / "old.db"
     with closing(sqlite3.connect(path)) as conn:
         conn.execute(
             "CREATE TABLE requests (model TEXT, input_tokens INTEGER, cache_read_tokens INTEGER)"
         )
+        # A full input of 10,000 with 8,000 read (0.8), and a read above the
+        # recorded input, read as separate counts (6,000 of 8,000).
         conn.executemany(
-            "INSERT INTO requests VALUES (?, ?, ?)", [(MODEL, 10_000, 8_000), (MODEL, 2_000, 8_000)]
+            "INSERT INTO requests VALUES (?, ?, ?)", [(MODEL, 10_000, 8_000), (MODEL, 2_000, 6_000)]
         )
         conn.commit()
-    assert forecast.estimate_cache_read_share(MODEL, path) == 0.8
+    assert forecast.estimate_cache_read_share(MODEL, path) == round((0.8 + 0.75) / 2, 4)
+
+
+@pytest.mark.parametrize("migrate", [False, True], ids=["1.18.2-table", "migrated-table"])
+def test_same_as_main_shares_when_cache_exceeds_the_recorded_input(tmp_path, migrate):
+    db = _history_1_18_2(tmp_path / "monitor.db", [_INCONSISTENT, _MISS], migrate=migrate)
+    report = run_cache_audit(db, hours=24)
+    assert report["summary"]["uncached_input_tokens"] == 9_000
+    assert report["models"][0]["median_cache_read_share"] == round(8 / 14, 4)
+    assert forecast.estimate_cache_read_share(MODEL, db) == round(8 / 14, 4)
+    assert forecast.estimate_cache_read_share(MODEL, db, session_id="s") == round(8 / 14, 4)
 
 
 def test_same_as_main_cache_audit_counts_on_a_1_18_2_history(tmp_path):

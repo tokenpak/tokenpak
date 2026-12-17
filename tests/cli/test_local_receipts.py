@@ -391,7 +391,8 @@ def test_audit_partial_history_and_offset_times(tmp_path):
     report = run_cache_audit(path, hours=1)
     assert report["summary"]["requests"] == 2
     assert report["summary"]["cache_hit_rate"] == 0.5
-    # input_tokens is the full input: one request reused all 100, one none.
+    # A cache read that fits inside the recorded input is part of it: one
+    # request reused all 100 input tokens and one reused none.
     assert report["summary"]["cache_read_share"] == 0.5
     assert report["models"][0]["cache_read_share"] == 0.5
     assert report["models"][0]["median_cache_read_share"] == 1.0
