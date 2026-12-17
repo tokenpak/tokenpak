@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -46,8 +47,7 @@ def test_impl_resolver_no_legacy_predot_default(tmp_path, monkeypatch):
 
     importlib.reload(_impl)
     resolved = _impl._resolve_db_path()
-    assert resolved.endswith(".tpk/monitor.db")
-    assert "/tokenpak/monitor.db" not in resolved  # no pre-dot legacy default
+    assert Path(resolved) == tmp_path / ".tpk" / "monitor.db"
 
 
 def test_impl_resolver_finds_canonical_db(tmp_path, monkeypatch):
@@ -81,8 +81,7 @@ def test_command_default_monitor_db_is_canonical(modname, tmp_path, monkeypatch)
     # constant was made to look dynamic.
     resolved = mod._monitor_db()
     # No legacy ~/.tokenpak/data default; resolver-backed canonical instead.
-    assert resolved.endswith(".tpk/monitor.db")
-    assert ".tokenpak/data/monitor.db" not in resolved
+    assert Path(resolved) == tmp_path / ".tpk" / "monitor.db"
 
 
 def test_command_monitor_db_respects_env_override(tmp_path, monkeypatch):
@@ -115,6 +114,6 @@ def test_doctor_claude_code_paths_are_canonical(tmp_path, monkeypatch):
     importlib.reload(_paths)
     importlib.reload(dcc)
     # No active DB -> canonical fresh-install path, not legacy ~/.tokenpak.
-    assert str(dcc._monitor_db_path()).endswith(".tpk/monitor.db")
+    assert Path(dcc._monitor_db_path()) == tmp_path / ".tpk" / "monitor.db"
     # pid path follows the resolved home (canonical when no legacy exists)
-    assert str(dcc._proxy_pid_path()).endswith(".tpk/proxy.pid")
+    assert Path(dcc._proxy_pid_path()) == tmp_path / ".tpk" / "proxy.pid"

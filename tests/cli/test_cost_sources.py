@@ -183,6 +183,25 @@ def test_explicit_database_wins_even_with_uri_characters(home, capsys, monkeypat
     assert report(capsys, "budget", "history")["entries"][0]["model"] == "chosen"
 
 
+def test_changing_overrides_do_not_fall_back_to_another_monitor(home, capsys, monkeypatch):
+    monitor(home / "monitor.db", [("default", 3, 200, "")])
+    other = home / "other.db"
+    monitor(other, [("other", 7, 200, "")])
+    monkeypatch.setenv("TOKENPAK_MONITOR_DB", str(other))
+    assert report(capsys, "cost", "--local")["spent_usd"] == 7
+
+    empty = home / "unused" / "monitor.db"
+    monkeypatch.setenv("TOKENPAK_DB", str(empty))
+    assert report(capsys, "cost", "--local")["spent_usd"] is None
+    assert report(capsys, "budget", "history")["entries"] == []
+    assert not empty.parent.exists()
+
+    monkeypatch.delenv("TOKENPAK_DB")
+    assert report(capsys, "budget", "history")["entries"][0]["model"] == "other"
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB")
+    assert report(capsys, "budget", "history")["entries"][0]["model"] == "default"
+
+
 def test_one_snapshot_during_wal_write(home):
     path = home / "monitor.db"
     monitor(path, [("one", 5, 200, "")])
