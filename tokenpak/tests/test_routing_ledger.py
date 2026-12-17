@@ -13,7 +13,6 @@ Covers:
 - Concurrency: multiple threads logging simultaneously
 """
 
-import os
 import tempfile
 import threading
 import unittest
@@ -22,29 +21,32 @@ from pathlib import Path
 from tokenpak.routing.routing_ledger import RoutingLedger
 
 
-class TestRoutingLedgerInit(unittest.TestCase):
+class _LedgerTest(unittest.TestCase):
+    def _database_path(self) -> str:
+        # Leave the path absent for SQLite. No open tempfile may outlive
+        # the fixture, and WAL sidecars belong to the same directory.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return str(Path(directory.name) / "routing.db")
+
+
+class TestRoutingLedgerInit(_LedgerTest):
     def _make_ledger(self):
-        tmp = tempfile.mktemp(suffix=".db")
+        tmp = self._database_path()
         return RoutingLedger(db_path=tmp), tmp
 
     def test_creates_db_file(self):
         ledger, path = self._make_ledger()
         self.assertTrue(Path(path).exists())
-        os.unlink(path)
 
     def test_wal_mode_active(self):
         ledger, path = self._make_ledger()
         self.assertTrue(ledger.wal_mode_active())
-        os.unlink(path)
 
 
-class TestLogTransaction(unittest.TestCase):
+class TestLogTransaction(_LedgerTest):
     def setUp(self):
-        self._f = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        self.ledger = RoutingLedger(db_path=self._f.name)
-
-    def tearDown(self):
-        os.unlink(self._f.name)
+        self.ledger = RoutingLedger(db_path=self._database_path())
 
     def test_returns_row_id(self):
         row_id = self.ledger.log_transaction(
@@ -109,14 +111,10 @@ class TestLogTransaction(unittest.TestCase):
         self.assertEqual(tx["rejection_reason"], "off-topic")
 
 
-class TestRecordOutcome(unittest.TestCase):
+class TestRecordOutcome(_LedgerTest):
     def setUp(self):
-        self._f = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        self.ledger = RoutingLedger(db_path=self._f.name)
+        self.ledger = RoutingLedger(db_path=self._database_path())
         self.row_id = self.ledger.log_transaction("m", "q", [], "r")
-
-    def tearDown(self):
-        os.unlink(self._f.name)
 
     def test_updates_accepted(self):
         self.ledger.record_outcome(self.row_id, accepted=True)
@@ -137,13 +135,9 @@ class TestRecordOutcome(unittest.TestCase):
         self.assertFalse(result)
 
 
-class TestGetTransaction(unittest.TestCase):
+class TestGetTransaction(_LedgerTest):
     def setUp(self):
-        self._f = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        self.ledger = RoutingLedger(db_path=self._f.name)
-
-    def tearDown(self):
-        os.unlink(self._f.name)
+        self.ledger = RoutingLedger(db_path=self._database_path())
 
     def test_returns_dict(self):
         row_id = self.ledger.log_transaction("m", "q", [], "r")
@@ -155,15 +149,11 @@ class TestGetTransaction(unittest.TestCase):
         self.assertIsNone(tx)
 
 
-class TestGetRecent(unittest.TestCase):
+class TestGetRecent(_LedgerTest):
     def setUp(self):
-        self._f = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        self.ledger = RoutingLedger(db_path=self._f.name)
+        self.ledger = RoutingLedger(db_path=self._database_path())
         for i in range(5):
             self.ledger.log_transaction("m", f"query {i}", [], "r")
-
-    def tearDown(self):
-        os.unlink(self._f.name)
 
     def test_returns_list(self):
         rows = self.ledger.get_recent()
@@ -179,19 +169,13 @@ class TestGetRecent(unittest.TestCase):
         self.assertEqual(ids, sorted(ids, reverse=True))
 
     def test_empty_ledger_returns_empty(self):
-        f2 = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        empty = RoutingLedger(db_path=f2.name)
+        empty = RoutingLedger(db_path=self._database_path())
         self.assertEqual(empty.get_recent(), [])
-        os.unlink(f2.name)
 
 
-class TestGetStats(unittest.TestCase):
+class TestGetStats(_LedgerTest):
     def setUp(self):
-        self._f = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        self.ledger = RoutingLedger(db_path=self._f.name)
-
-    def tearDown(self):
-        os.unlink(self._f.name)
+        self.ledger = RoutingLedger(db_path=self._database_path())
 
     def test_empty_stats(self):
         stats = self.ledger.get_stats()
@@ -215,13 +199,9 @@ class TestGetStats(unittest.TestCase):
         self.assertIn("claude-haiku-4-5", stats["by_model"])
 
 
-class TestSampleCountAndAcceptanceRate(unittest.TestCase):
+class TestSampleCountAndAcceptanceRate(_LedgerTest):
     def setUp(self):
-        self._f = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        self.ledger = RoutingLedger(db_path=self._f.name)
-
-    def tearDown(self):
-        os.unlink(self._f.name)
+        self.ledger = RoutingLedger(db_path=self._database_path())
 
     def _log(self, model, accepted):
         row_id = self.ledger.log_transaction(model, "q", [], "r")
@@ -268,10 +248,9 @@ class TestContextWeight(unittest.TestCase):
         self.assertEqual(w, 0.25)
 
 
-class TestConcurrency(unittest.TestCase):
+class TestConcurrency(_LedgerTest):
     def test_concurrent_writes_safe(self):
-        f = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        ledger = RoutingLedger(db_path=f.name)
+        ledger = RoutingLedger(db_path=self._database_path())
         errors = []
 
         def worker():
@@ -289,7 +268,6 @@ class TestConcurrency(unittest.TestCase):
         self.assertEqual(errors, [], f"Concurrent write errors: {errors}")
         stats = ledger.get_stats()
         self.assertEqual(stats["total"], 20)
-        os.unlink(f.name)
 
 
 if __name__ == "__main__":
