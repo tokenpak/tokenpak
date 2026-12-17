@@ -19,6 +19,7 @@ proxy (``http://127.0.0.1:8766``) with one line of code:
 from __future__ import annotations
 
 import inspect
+from functools import wraps
 from typing import Any, Callable, Mapping, Optional
 
 from tokenpak.sdk.client import (
@@ -42,7 +43,14 @@ def _extract_error_payload(exc: BaseException) -> tuple[Optional[int], Any]:
             body = resp.json()
         except Exception:
             body = None
-    return (int(status) if status is not None else None), body
+    try:
+        code = int(status) if status is not None else None
+    except (ValueError, TypeError, OverflowError):
+        return None, None
+    # Some provider clients expose only the nested error in .body.
+    if code == 402 and isinstance(body, Mapping) and "type" in body and "error" not in body:
+        body = {"error": body}
+    return code, body
 
 
 def _inject_default_headers(client: Any, headers: Mapping[str, str]) -> None:
@@ -103,7 +111,9 @@ def _wrap_callable(
     """Wrap a sync or async SDK method to translate HTTP 402s into typed TIP exceptions."""
     if inspect.iscoroutinefunction(fn):
 
+        @wraps(fn)
         async def _async_wrapped(*args: Any, **kwargs: Any) -> Any:
+            capture_headers({})
             try:
                 result = await fn(*args, **kwargs)
             except Exception as exc:
@@ -119,7 +129,9 @@ def _wrap_callable(
 
         return _async_wrapped
 
+    @wraps(fn)
     def _sync_wrapped(*args: Any, **kwargs: Any) -> Any:
+        capture_headers({})
         try:
             result = fn(*args, **kwargs)
         except Exception as exc:
@@ -181,10 +193,12 @@ def _wrap_client_common(
 
     def _capture(resp_headers: Mapping[str, Any]) -> None:
         summary = parse_reroute_headers(resp_headers)
-        if summary is not None:
-            client.tokenpak_last_reroute = summary
-            if on_reroute is not None and summary.should_reroute:
-                on_reroute(summary)
+        previous = client.tokenpak_last_reroute
+        client.tokenpak_last_reroute = summary
+        # A provider can expose the same response through a transport hook
+        # and a returned response object. Report the recommendation once.
+        if summary and summary.should_reroute and summary != previous and on_reroute is not None:
+            on_reroute(summary)
 
     _attach_response_hook(client, _capture)
     return _capture
