@@ -10165,6 +10165,66 @@
     },
     {
       "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_AUDIT_DB_PATH"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_BLOCK_COST_USD"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_BLOCK_TOKENS"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_DEFAULT_BASIS"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_DEFAULT_CONTEXT_WINDOW_PERCENT"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_DOLLAR_CAP_ENABLED_BY_DEFAULT"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_ENABLED"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_HARD_BLOCK_COST_USD"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_HARD_BLOCK_TOKENS"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_PENDING_TTL_SECONDS"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_SESSION_BLOCK_COST_USD"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_SESSION_WINDOW_SECONDS"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_WARN_COST_USD"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "TOKENPAK_GUARD_WARN_TOKENS"
+    },
+    {
+      "module": "tokenpak.proxy.config",
       "name": "TRACE_ENABLED"
     },
     {
@@ -12557,6 +12617,10 @@
     },
     {
       "module": "tokenpak.proxy.spend_guard.policy",
+      "name": "TokenPakGuardConfig"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.policy",
       "name": "decide"
     },
     {
@@ -12970,6 +13034,578 @@
     {
       "module": "tokenpak.proxy.token_cache",
       "name": "count_tokens"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "DEFAULT_BLOCK_RATIO"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "GuardOutcome"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "PendingRequest"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "PreflightDecision"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "RiskEstimate"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "TIPDirective"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "decide_policy"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "derive_block_threshold"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "estimate_request"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "evaluate"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "get_model_max_context"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.audit",
+      "name": "EVENT_TYPES"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.audit",
+      "name": "query_recent"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.audit",
+      "name": "write_audit"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "ERR_BLOCKED"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "ERR_CANCELLED"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "ERR_HARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "ERR_PENDING_WAITING"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "ERR_REPROMPT"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "ERR_ROLLING_CAP_BLOCKED"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "HTTP_BLOCK"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "HTTP_CANCELLED"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "HTTP_ESTIMATE"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "HTTP_HARD_BLOCK"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "HTTP_PENDING_WAITING"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "HTTP_REPROMPT"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "INFO_ESTIMATE"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "PendingRequest"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "PreflightDecision"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "RiskEstimate"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "block"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "block_store_unavailable"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "build_rolling_cap_block"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "cancelled"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "estimate_only"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "hard_block"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "pending_waiting"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.block_response",
+      "name": "reprompt"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.contracts",
+      "name": "GuardOutcome"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.contracts",
+      "name": "PendingRequest"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.contracts",
+      "name": "PreflightDecision"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.contracts",
+      "name": "RiskEstimate"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.contracts",
+      "name": "TIPDirective"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.estimator",
+      "name": "RiskEstimate"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.estimator",
+      "name": "estimate"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.intent",
+      "name": "Intent"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.intent",
+      "name": "parse_intent"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "GuardOutcome"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "PendingRequest"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "PendingStore"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "SpendGuardConfig"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "build_block"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "build_block_store_unavailable"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "build_cancelled"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "build_estimate"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "build_hard_block"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "build_pending_waiting"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "build_reprompt"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "decide"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "evaluate"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "hash_request"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "load_config"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "run_estimate"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.pending",
+      "name": "PendingRequest"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.pending",
+      "name": "PendingStore"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.pending",
+      "name": "hash_request"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.pending",
+      "name": "redact_headers"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.pending",
+      "name": "reset_schema_cache_for_testing"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "DEFAULT_BASIS_CONTEXT_WINDOW_PERCENT"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "DEFAULT_BASIS_DOLLAR"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "DEFAULT_BLOCK_RATIO"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "PreflightDecision"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "RiskEstimate"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "SpendGuardConfig"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "TIPDirective"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "TokenPakGuardConfig"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "decide"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "derive_block_threshold"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "load_config"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.policy",
+      "name": "validate_accounting_basis"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.replay",
+      "name": "resolve_pending"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_accounting",
+      "name": "GuardOutcome"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_accounting",
+      "name": "Projection"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_accounting",
+      "name": "RequestAccounting"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_accounting",
+      "name": "ReservationStore"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_accounting",
+      "name": "ReservationUnavailable"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_accounting",
+      "name": "RollingCapsConfig"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_accounting",
+      "name": "pessimistic_output_reservation"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_pricing",
+      "name": "ModelRegistry"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_pricing",
+      "name": "PricingContext"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_pricing",
+      "name": "RateBand"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_pricing",
+      "name": "RequestPrice"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_pricing",
+      "name": "RequestWorkload"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_pricing",
+      "name": "parse_pricing_timestamp"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_pricing",
+      "name": "price_request"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_token_shape",
+      "name": "observe_shape"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_tokens",
+      "name": "RequestTokenObservation"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_tokens",
+      "name": "observe_request"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_tokens",
+      "name": "observe_response"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_tokens",
+      "name": "observe_shape"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_tokens",
+      "name": "token_response"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_workload",
+      "name": "RequestWorkload"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_workload",
+      "name": "observe_request"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.request_workload",
+      "name": "observe_response"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.reservation",
+      "name": "CapBreach"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.reservation",
+      "name": "Projection"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.reservation",
+      "name": "ReservationBreach"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.reservation",
+      "name": "ReservationRef"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.reservation",
+      "name": "ReservationStore"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.reservation",
+      "name": "ReservationUnavailable"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.reservation",
+      "name": "RollingCapsConfig"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.reservation",
+      "name": "RollingUsage"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.reservation",
+      "name": "pessimistic_output_reservation"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.response_token_shape",
+      "name": "token_response"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.rolling_caps",
+      "name": "CAP_DIMENSION_UNMEASURABLE"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.rolling_caps",
+      "name": "CapBreach"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.rolling_caps",
+      "name": "RollingCapsConfig"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.rolling_caps",
+      "name": "admit_pending_spend"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.rolling_caps",
+      "name": "check_rolling_caps"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.rolling_caps",
+      "name": "check_rolling_caps_and_admit"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.rolling_caps",
+      "name": "compute_rolling_usage"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.rolling_caps",
+      "name": "record_session_agent"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.rolling_caps",
+      "name": "recorded_spend_committed"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.rolling_caps",
+      "name": "reset_caches_for_testing"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.rolling_caps",
+      "name": "settle_pending_spend"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.serving_basis",
+      "name": "ServingBasis"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.serving_basis",
+      "name": "capture_serving_basis"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.serving_basis",
+      "name": "check_environment"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.serving_basis",
+      "name": "check_policy"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.serving_basis",
+      "name": "explicitly_disabled"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.session_state",
+      "name": "session_cumulative_cost"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.session_state",
+      "name": "session_cumulative_cost_from_audit"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.tip_header",
+      "name": "DIRECTIVE_REGISTRY"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.tip_header",
+      "name": "parse_and_strip_tip_header"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.tip_header",
+      "name": "parse_tip_header"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.tip_header",
+      "name": "strip_tip_header"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.token_accounting",
+      "name": "RequestTokenObservation"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.token_accounting",
+      "name": "ReservationRef"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.token_accounting",
+      "name": "ReservationStore"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.token_accounting",
+      "name": "ReservationUnavailable"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.token_accounting",
+      "name": "recorded_tokens"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.token_accounting",
+      "name": "settle_tokens"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.token_accounting",
+      "name": "token_snapshot"
     },
     {
       "module": "tokenpak.proxy.tool_schema_registry",
@@ -18797,6 +19433,14 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "ERR_TOKENPAK_GUARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "ERR_TOKENPAK_GUARD_HARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "FidelityPolicy"
     },
     {
@@ -19029,11 +19673,19 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "TIP_TOKENPAK_GUARD_V1"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "TIP_TOOL_SCHEMA_STABILITY_V1"
     },
     {
       "module": "tokenpak.tip",
       "name": "TelemetryPolicy"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TokenPakGuardBlockPayload"
     },
     {
       "module": "tokenpak.tip",
@@ -19181,6 +19833,10 @@
     },
     {
       "module": "tokenpak.tip.capabilities",
+      "name": "TIP_TOKENPAK_GUARD_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
       "name": "TIP_TOOL_SCHEMA_STABILITY_V1"
     },
     {
@@ -19253,6 +19909,14 @@
     },
     {
       "module": "tokenpak.tip.control_plane_contract",
+      "name": "ERR_TOKENPAK_GUARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "ERR_TOKENPAK_GUARD_HARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
       "name": "REROUTE_HEADER_NAMES"
     },
     {
@@ -19274,6 +19938,10 @@
     {
       "module": "tokenpak.tip.control_plane_contract",
       "name": "TIP_DIRECTIVE_KEYS"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "TokenPakGuardBlockPayload"
     },
     {
       "module": "tokenpak.tip.fidelity_contract",

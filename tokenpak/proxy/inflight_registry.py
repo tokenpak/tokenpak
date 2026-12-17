@@ -118,7 +118,7 @@ def snapshot() -> list[dict[str, object]]:
     (no recomputation here) via
     ``spend_guard.rolling_caps.get_admitted_projection``.
     """
-    from tokenpak.proxy.spend_guard.rolling_caps import get_admitted_projection
+    from tokenpak.proxy.tokenpak_guard.rolling_caps import get_admitted_projection
 
     now = time.time()
     cutoff = now - _INFLIGHT_TTL_SEC
