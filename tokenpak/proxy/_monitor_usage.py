@@ -24,6 +24,24 @@ USAGE_COLUMNS = (
 )
 
 
+def history_select(available: set[str], *, reroute: bool = False) -> str:
+    """Build a projection from fixed metadata names, never arbitrary schema text."""
+    allowed = (
+        (
+            "timestamp",
+            "session_id",
+            "model",
+            "input_tokens",
+            "cache_read_tokens",
+            "cache_creation_tokens",
+        )
+        if reroute
+        else ("status_code", "ttfb_ms", "latency_ms", "stream_duration_ms", *USAGE_COLUMNS)
+    )
+    fields = ", ".join(name for name in allowed if name in available)
+    return " ".join(("SELECT", fields or "1", "FROM requests"))
+
+
 def metadata_rows(
     conn: sqlite3.Connection,
     table: str,
