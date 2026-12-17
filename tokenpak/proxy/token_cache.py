@@ -39,7 +39,8 @@ def _token_count_cached(text: str, encoder: Any) -> int:
         _inc_token_cache_hit()
         return _TOKEN_COUNT_CACHE[key]
     _inc_token_cache_miss()
-    result = len(encoder.encode(text))
+    # Count special-token markup such as <|endoftext|> as text. encode() refuses it.
+    result = len(encoder.encode_ordinary(text))
     if len(_TOKEN_COUNT_CACHE) >= _TOKEN_COUNT_CACHE_MAX:
         # Evict oldest key (dict insertion order preserved in Python 3.7+)
         _TOKEN_COUNT_CACHE.pop(next(iter(_TOKEN_COUNT_CACHE)))

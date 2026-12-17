@@ -17,7 +17,9 @@ from typing import Optional, Protocol, Sequence, Tuple
 class _Encoder(Protocol):
     """Minimal interface used from a tiktoken encoder."""
 
-    def encode(self, text: str) -> Sequence[int]: ...
+    # ``encode`` refuses text such as ``<|endoftext|>`` in a note or a prompt.
+    # A counter measures text, so it counts special-token markup as text.
+    def encode_ordinary(self, text: str) -> Sequence[int]: ...
 
 
 class CacheStats(Protocol):
@@ -73,7 +75,7 @@ def count_tokens(text: str) -> int:
         return 0
     enc = _get_encoder()
     if enc is not None:
-        return len(enc.encode(text))
+        return len(enc.encode_ordinary(text))
     # Fallback: ~4 chars per token
     return max(1, len(text) // 4)
 
@@ -84,7 +86,7 @@ def count_tokens_uncached(text: str) -> int:
         return 0
     enc = _get_encoder()
     if enc is not None:
-        return len(enc.encode(text))
+        return len(enc.encode_ordinary(text))
     return max(1, len(text) // 4)
 
 
