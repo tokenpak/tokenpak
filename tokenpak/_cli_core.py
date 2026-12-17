@@ -466,7 +466,7 @@ _COMMAND_GROUPS = {
         ("validate", "Validate JSON files"),
         ("config-check", "Validate config"),
         ("diff", "Show context changes"),
-        ("stats", "Recent compression, request counts, errors, latency and proxy uptime"),
+        ("stats", "Live proxy statistics or the latest 100 local requests"),
         ("serve", "Start proxy server"),
         ("retrieval", "Test search retrieval"),
     ],
@@ -2054,116 +2054,11 @@ def cmd_search(args: CommandArgs) -> None:
     print(output)
 
 
-def cmd_stats(args: CommandArgs) -> None:
-    """Show compression telemetry stats (last 100 requests)."""
-    import math
+def cmd_stats(args: CommandArgs) -> int:
+    """Show live proxy statistics or the latest local receipts."""
+    from tokenpak.cli.commands.stats import run_stats
 
-    SEP = "─" * 45
-
-    # Try to pull live stats from the running proxy
-    proxy_data = None
-    try:
-        import urllib.request as _urlreq
-
-        proxy_base = _proxy_base_url()
-        with _urlreq.urlopen(f"{proxy_base}/health", timeout=3) as r:
-            proxy_data = json.loads(r.read())
-    except Exception:
-        proxy_data = None
-
-    # Also read from the JSONL file for accurate rolling stats
-    from tokenpak.proxy.stats import CompressionStats
-
-    cs = CompressionStats()
-    file_stats = cs.get_stats()
-
-    # Prefer live proxy data for request counts / uptime when available
-    health = _json_object(proxy_data)
-
-    def health_count(key: str) -> int | float:
-        value = health.get(key)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-        if isinstance(value, float) and math.isfinite(value):
-            return value
-        return _as_int(file_stats.get(key))
-
-    requests_total = health_count("requests_total")
-    requests_errors = health_count("requests_errors")
-    avg_ratio = _as_float(file_stats.get("avg_ratio"))
-    health_ratio = health.get("compression_ratio_avg")
-    if isinstance(health_ratio, (int, float)) and not isinstance(health_ratio, bool):
-        try:
-            if math.isfinite(float(health_ratio) * 100):
-                avg_ratio = health_ratio
-        except OverflowError:
-            pass
-    uptime_s = health.get("uptime_seconds")
-
-    avg_latency = _as_float(file_stats.get("avg_latency_ms"))
-
-    # A compression ratio or latency of exactly 0 is not something the pipeline
-    # can produce — it means the rolling window holds no observations. Printing
-    # "0.0% token reduction" / "0ms" told users we measured their traffic and
-    # found no benefit. Report the absence instead.
-    from tokenpak.core.contracts import measured as _measured
-    from tokenpak.core.contracts import no_data as _no_data
-
-    # `ratio` is recorded by the proxy as `saved / input_tokens` — a savings
-    # *fraction*, not a compressed/original ratio (see
-    # proxy/server_async.py: `ratio = round(saved / input_tokens, 4)`).
-    # This previously computed `(1 - ratio) * 100`, which turned a measured 1%
-    # saving into a reported "99.4% token reduction".
-    observed = bool(file_stats.get("requests_total")) or bool(avg_ratio)
-    ratio_m = _measured(avg_ratio) if (observed and avg_ratio) else _no_data("no requests observed")
-    latency_m = (
-        _measured(avg_latency) if (observed and avg_latency) else _no_data("no requests observed")
-    )
-    pct_m = (
-        _measured(round(avg_ratio * 100, 1))
-        if (observed and avg_ratio)
-        else _no_data("no requests observed")
-    )
-
-    uptime_str = "n/a (proxy not running)"
-    uptime_int = None
-    if isinstance(uptime_s, (int, float, str)) and not isinstance(uptime_s, bool):
-        try:
-            uptime_int = int(uptime_s)
-        except (ValueError, OverflowError):
-            pass
-    if uptime_int is not None:
-        h, rem = divmod(uptime_int, 3600)
-        m = rem // 60
-        uptime_str = f"{h}h {m:02d}m" if h else f"{m}m"
-
-    if getattr(args, "raw", False):
-        print(
-            json.dumps(
-                {
-                    "requests_total": requests_total,
-                    "requests_errors": requests_errors,
-                    "avg_ratio": ratio_m.to_json(),
-                    "avg_latency_ms": latency_m.to_json(),
-                    "uptime": uptime_str,
-                },
-                indent=2,
-            )
-        )
-        return
-
-    print("TokenPak Compression Stats (last 100 requests)")
-    print(SEP)
-    print(f"{'Requests:':<17}{requests_total} total, {requests_errors} errors")
-    if ratio_m.is_measured:
-        print(f"{'Avg savings:':<17}{pct_m.render(fmt='pct')} of input tokens avoided")
-    else:
-        print(f"{'Avg savings:':<17}{ratio_m.render()}")
-    print(
-        f"{'Avg latency:':<17}"
-        f"{latency_m.render(fmt='ms') if latency_m.is_measured else latency_m.render()}"
-    )
-    print(f"{'Uptime:':<17}{uptime_str}")
+    return run_stats(args, _get_monitor_db_path)
 
 
 def cmd_models(args: CommandArgs) -> int:
@@ -4105,8 +4000,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_search.set_defaults(func=cmd_search)
 
-    p_stats = sub.add_parser("stats", help="Show recent compression and proxy statistics")
-    p_stats.add_argument("--raw", action="store_true", help="Output as JSON")
+    p_stats = sub.add_parser(
+        "stats",
+        help="Show live proxy statistics or recent local receipts",
+        description="Show live proxy statistics. If the proxy is offline, read up to 100 local receipts.",
+    )
+    p_stats.add_argument(
+        "--local", action="store_true", help="Read saved receipts without contacting the proxy"
+    )
+    p_stats.add_argument(
+        "--db",
+        dest="monitor_db",
+        metavar="PATH",
+        help="Read a specific monitor database (implies --local)",
+    )
+    p_stats.add_argument("--raw", "--json", action="store_true", help="Output as JSON")
     p_stats.set_defaults(func=cmd_stats)
 
     p_models = sub.add_parser("models", help="Show per-model usage and efficiency breakdown")

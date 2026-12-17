@@ -62,6 +62,123 @@ def test_first_run_offline(tmp_path):
     assert "requests_total" in json.loads(stats.stdout)
 
 
+def test_stats_after_shutdown_only_reads_committed_metadata(tmp_path):
+    path = tmp_path / ".tpk" / "monitor.db"
+    path.parent.mkdir()
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("""CREATE TABLE requests (
+            timestamp TEXT, model TEXT, status_code INTEGER, input_tokens INTEGER,
+            compressed_tokens INTEGER, latency_ms REAL, guard_reservation_id TEXT,
+            provider_input_tokens INTEGER, request_body TEXT, session_id TEXT)""")
+        writer.executemany(
+            "INSERT INTO requests VALUES ('now', 'model', ?, ?, ?, ?, ?, 2, 'secret-body', 'private-id')",
+            [
+                (200, 100, 50, 12.5, ""),
+                (200, 5000, 0, 0, ""),
+                (429, 10, 10, 1000, ""),
+                (200, 10, 20, None, ""),
+                (200, 10, 2, 25, "guarded"),
+                (200, None, 1, float("inf"), ""),
+            ],
+        )
+        writer.commit()
+        writer.execute("INSERT INTO requests (status_code) VALUES (500)")
+        result = _cli(tmp_path, "stats", "--raw")
+        assert result.returncode == 0
+        assert b"secret-body" not in result.stdout and b"private-id" not in result.stdout
+        data = json.loads(result.stdout)
+        assert data["source"] == "monitor"
+        assert data["requests_total"] == data["status_samples"] == 6
+        assert data["requests_errors"] == 1
+        assert data["ratio_samples"] == 2
+        assert data["avg_ratio"]["value"] == 0.25
+        assert data["latency_samples"] == 3
+        assert data["avg_latency_ms"]["value"] == 12.5
+        assert json.loads(_cli(tmp_path, "stats", "--local", "--json").stdout) == data
+        writer.commit()
+    text = _cli(tmp_path, "stats", "--local", encoding="cp1252")
+    assert text.returncode == 0
+    assert b"7 total, 2 errors" in text.stdout and b"25.0%" in text.stdout
+    assert b"12.5ms" in text.stdout and b"local requests" in text.stdout
+
+
+def test_stats_window_respects_recording_order_and_measured_zero(tmp_path):
+    path = tmp_path / "r\u00e9sum\u00e9 #1 %.db"
+    with closing(sqlite3.connect(path)) as writer, writer:
+        writer.execute("""CREATE TABLE requests (
+            timestamp TEXT, status_code INTEGER, input_tokens INTEGER,
+            compressed_tokens INTEGER, latency_ms REAL)""")
+        writer.execute("INSERT INTO requests VALUES ('later', 500, 1, 1, 99)")
+        writer.executemany("INSERT INTO requests VALUES ('earlier', 200, ?, 0, 0)", [(100,)] * 100)
+    data = json.loads(_cli(tmp_path, "stats", "--db", str(path), "--json").stdout)
+    assert data["requests_total"] == data["ratio_samples"] == data["latency_samples"] == 100
+    assert data["requests_errors"] == 0
+    for key in ("avg_ratio", "avg_latency_ms"):
+        assert data[key]["state"] == "measured" and data[key]["value"] == 0
+    text = _cli(tmp_path, "stats", "--db", str(path))
+    assert b"0.0%" in text.stdout and b"0.0ms" in text.stdout
+
+
+def test_stats_missing_and_unknown_measurements_are_not_zero(tmp_path):
+    path = tmp_path / "legacy.db"
+    with closing(sqlite3.connect(path)) as writer, writer:
+        writer.execute("CREATE TABLE requests (model TEXT, status_code, latency_ms)")
+        writer.executemany(
+            "INSERT INTO requests VALUES ('m', ?, ?)", [(None, 0), (999, 5), (400, 1), (200, -1)]
+        )
+    data = json.loads(_cli(tmp_path, "stats", "--db", str(path), "--raw").stdout)
+    assert data["requests_total"] == 4 and data["requests_errors"] is None
+    assert data["status_samples"] == 2 and data["observed_errors"] == 1
+    assert data["avg_ratio"]["value"] is None and data["avg_latency_ms"]["value"] is None
+
+
+def test_stats_cannot_open_selected_database(tmp_path):
+    path = tmp_path / "missing.db"
+    for exists in (False, True):
+        if exists:
+            path.write_bytes(b"private data, not a monitor")
+        result = _cli(tmp_path, "stats", "--db", str(path), "--json")
+        assert result.returncode == EXIT_FAILURE
+        assert json.loads(result.stdout)["state"] == "error" and b"private" not in result.stdout
+        assert path.exists() is exists
+
+
+def test_stats_keeps_live_and_historical_sources_separate(monkeypatch, tmp_path, capsys):
+    import argparse
+    import io
+
+    path = tmp_path / "history.db"
+    with closing(sqlite3.connect(path)) as writer, writer:
+        writer.execute("CREATE TABLE requests (model TEXT, status_code INT, latency_ms INT)")
+        writer.execute("INSERT INTO requests VALUES ('m', 200, 20)")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected access to the other source")
+
+    def health(*args, **kwargs):
+        return io.BytesIO(b'{"requests_total":0,"requests_errors":0,"uptime_seconds":3}')
+
+    monkeypatch.setattr("urllib.request.urlopen", health)
+    monkeypatch.setattr(_cli_core, "_get_monitor_db_path", unexpected)
+    _cli_core.cmd_stats(argparse.Namespace(raw=True))
+    live = json.loads(capsys.readouterr().out)
+    assert live["source"] == "proxy" and live["requests_total"] == 0
+    assert live["avg_latency_ms"]["value"] is None
+    monkeypatch.setattr(_cli_core, "_get_monitor_db_path", lambda: path)
+    monkeypatch.setattr(
+        "urllib.request.urlopen", lambda *a, **kw: io.BytesIO(b'{"error": "offline"}')
+    )
+    _cli_core.cmd_stats(argparse.Namespace(raw=True))
+    assert json.loads(capsys.readouterr().out)["requests_total"] == 1
+    monkeypatch.setattr("urllib.request.urlopen", unexpected)
+    for kwargs in ({"local": True}, {"monitor_db": str(path)}):
+        _cli_core.cmd_stats(argparse.Namespace(raw=True, **kwargs))
+        local = json.loads(capsys.readouterr().out)
+        assert local["source"] == "monitor" and local["requests_total"] == 1
+        assert local["avg_latency_ms"]["value"] == 20
+
+
 def test_session_analyzer_opens_the_selected_monitor_read_only(tmp_path, monkeypatch):
     from tokenpak.cli.commands import optimize
 

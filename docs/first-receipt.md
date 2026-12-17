@@ -86,16 +86,30 @@ tokenpak last --limit 5 --line
 tokenpak last --model my-model --json
 tokenpak cache-audit --hours 24
 tokenpak models
+tokenpak stats --local --json
 ```
 
 Replace `my-model` with the exact model from your receipt. Use `--session` to
 isolate one conversation. The default limit is one request and the maximum is
-100. Both `last` and `cache-audit` accept `--db PATH` for a particular
+100. The `last`, `stats` and `cache-audit` commands accept `--db PATH` for a particular
 monitor database.
 
 `tokenpak models` compares input reuse, latency and estimated cost across
 models over the past 30 days. For scripts, `tokenpak models --raw` returns a
-JSON list. Use `tokenpak stats --raw` for proxy and compression statistics.
+JSON list.
+
+`tokenpak stats` shows live request counts and uptime. After shutdown it
+reads the latest 100 local receipts. Use `--local` to skip the live check
+or `--db PATH` to select a saved database. Both `--json` and `--raw` return
+the source and measurements. A local average of zero means TokenPak
+measured zero. A missing measurement has a null value.
+
+Local averages use successful requests with valid measurements. The savings
+ratio is the mean fraction removed from each request's original input. It
+excludes rows where spend-guard accounting can replace the original count.
+Check `ratio_samples` and `latency_samples` for coverage. If any status is
+missing, `requests_errors` is null and `observed_errors` counts recorded
+HTTP errors among the `status_samples` known statuses.
 
 - **Input and output** show provider counts when available. A `monitor`
   label means the local record supplied the count, which may be an estimate.
