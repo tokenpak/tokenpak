@@ -255,10 +255,49 @@ class TestAgentRegistry:
         assert count == 3
         assert len(populated_registry.list_all()) == 0
 
-    def test_file_permissions(self, temp_registry):
+    def test_file_permissions(self, temp_registry, monkeypatch):
+        original = os.chmod
+        modes = []
+
+        def record_mode(path, mode):
+            modes.append(mode)
+            original(path, mode)
+
+        monkeypatch.setattr(os, "chmod", record_mode)
         temp_registry.register("test", "testhost")
-        mode = os.stat(temp_registry.path).st_mode & 0o777
-        assert mode == 0o600
+        assert modes[-1] == 0o600
+        if os.name != "nt":  # Windows stat reports only the read-only attribute.
+            assert os.stat(temp_registry.path).st_mode & 0o777 == 0o600
+
+    def test_repeated_updates_keep_unrelated_staging_files(self, temp_registry):
+        neighbor = temp_registry.path.with_suffix(".tmp")
+        neighbor.write_text("unrelated", encoding="utf-8")
+        first = temp_registry.register("α", "one")
+        second = temp_registry.register("β", "two")
+        assert temp_registry.heartbeat(first, status="busy")
+        assert temp_registry.deregister(second)
+        reopened = AgentRegistry(path=temp_registry.path)
+        assert reopened.get(first).name == "α"
+        assert reopened.get(first).status == "busy"
+        assert reopened.get(second) is None
+        assert neighbor.read_text(encoding="utf-8") == "unrelated"
+        assert set(neighbor.parent.iterdir()) == {neighbor, temp_registry.path}
+
+    def test_failed_replacement_keeps_previous_snapshot(self, temp_registry, monkeypatch):
+        first = temp_registry.register("first", "one")
+        before = temp_registry.path.read_bytes()
+
+        def fail_replace(source, target):
+            assert Path(source).parent == target.parent
+            assert json.loads(Path(source).read_text(encoding="utf-8"))[first]["status"] == "busy"
+            raise PermissionError("replacement failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", fail_replace)
+            with pytest.raises(PermissionError, match="replacement failed"):
+                temp_registry.heartbeat(first, status="busy")
+        assert temp_registry.path.read_bytes() == before
+        assert list(temp_registry.path.parent.iterdir()) == [temp_registry.path]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
