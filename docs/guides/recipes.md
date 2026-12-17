@@ -1,285 +1,111 @@
 # Recipe Development Guide
 
-Build custom compression recipes to squeeze more savings from your specific domain.
-
----
-
-## What Are Recipes?
-
-Recipes are declarative YAML files that tell TokenPak how to compress content. They're matched by file type, extension, or content pattern, then apply a sequence of operations to reduce token count while preserving semantics.
-
-TokenPak ships with built-in recipes for Python, JavaScript, Markdown, JSON, YAML, SQL, and more. Custom recipes let you target your own conventions.
-
----
+A recipe selects text by filename, path, or content and applies an ordered list of edits. Try it locally before you depend on it. An edit that saves space can also drop a useful comment, a timestamp, or whitespace that matters to a program.
 
 ## Quick Start
 
+In a new working directory, try one small edit with a known result. These commands require the TokenPak CLI with recipe support and run without a provider or API key.
+
 ```bash
-# Scaffold a new recipe
-tokenpak recipe create my-legal-cleanup --category legal
-
-# Edit it
-$EDITOR my-legal-cleanup.yaml
-
-# Validate the schema
-tokenpak recipe validate my-legal-cleanup.yaml
-
-# Test against sample input
-tokenpak recipe test my-legal-cleanup.yaml --input-file contract.txt
-
-# Benchmark compression performance
-tokenpak recipe benchmark my-legal-cleanup.yaml --runs 10
-
-# Install to your active recipe set
-tokenpak recipe install my-legal-cleanup.yaml
+tokenpak recipe create tidy-log --ext log
+tokenpak recipe validate tidy-log.yaml
+tokenpak recipe test tidy-log.yaml --filename-hint app.log --input-text "hello   world"
 ```
 
----
+Look for a positive pattern match, **13 input characters**, **11 output characters**, and a preview of `hello world`. The two removed spaces account for a 15.4% reduction. The default recipe also strips lines starting with `#`. Check whether you want both operations on your data.
+
+Running `create` again with the same name stops before changing the existing file. To start another example, choose a different name or pass `--output-dir`.
 
 ## Recipe Format
 
-Every recipe is a YAML file with five top-level keys:
+For a less aggressive edit, save the following as `spaces.yaml`. It only collapses whitespace. The hint records your estimate and has no effect on the result.
 
 ```yaml
-name: my-recipe-name            # unique identifier; kebab-case
-category: general               # see categories below
-description: "What it does"     # shown in tokenpak demo --list
-
-pattern:
-  match: extension              # how to trigger this recipe
-  extensions:
-    - .txt
-    - .md
-
-action:
-  compression_hint: 0.20        # expected fraction removed (0.0–1.0)
-  operations:
-    - type: strip_comments
-    - type: collapse_whitespace
-```
-
----
-
-## Pattern Match Modes
-
-| Mode | Required key | Description |
-|------|-------------|-------------|
-| `any` | — | Always triggers (use carefully) |
-| `extension` | `extensions` | Match by file extension: `.py`, `.md`, etc. |
-| `filename` | `filenames` | Exact filenames: `Makefile`, `Cargo.toml` |
-| `content` | `keywords` | Triggers if content contains any keyword |
-| `path_pattern` | `path_patterns` | Regex match on full file path |
-
-**Examples:**
-
-```yaml
-# Match Python files
+name: spaces
+category: logs
+description: Collapse repeated whitespace in log messages
 pattern:
   match: extension
-  extensions: [.py]
-
-# Match test files anywhere
-pattern:
-  match: path_pattern
-  path_patterns: [".*/tests?/.*"]
-
-# Match content with legal boilerplate
-pattern:
-  match: content
-  keywords: ["WHEREAS", "INDEMNIFY", "hereinafter"]
-```
-
----
-
-## Built-in Operations
-
-### Text Operations
-
-| Operation | Params | Description |
-|-----------|--------|-------------|
-| `strip_comments` | — | Remove `#` single-line comments |
-| `collapse_whitespace` | — | Normalize spaces and newlines |
-| `remove_empty_lines` | `max_consecutive` (default: 1) | Collapse blank lines |
-| `deduplicate_lines` | — | Remove duplicate lines (preserves order) |
-| `truncate_lines` | `max_length` (default: 120) | Truncate long lines |
-| `remove_filler_phrases` | — | Remove hedging language ("Please note that...") |
-
-### Code Operations
-
-| Operation | Params | Description |
-|-----------|--------|-------------|
-| `python_docstring_compress` | `mode`: `keep_summary` \| `remove` | Shorten Python docstrings |
-| `regex_replace` | `pattern`, `replacement`, `flags` | Arbitrary regex substitution |
-
-### Structured Data Operations
-
-| Operation | Params | Description |
-|-----------|--------|-------------|
-| `json_compact` | — | Minify JSON (remove whitespace) |
-| `keyword_filter` | `keep_keywords` (list) | Keep only lines containing these keywords |
-
----
-
-## Recipe Examples
-
-### Strip Python Type Annotations (Lossy)
-
-```yaml
-name: python-strip-types
-category: python
-description: Remove type annotations to save tokens in large Python files
-
-pattern:
-  match: extension
-  extensions: [.py]
-
+  extensions: [".log"]
 action:
   compression_hint: 0.15
   operations:
-    - type: regex_replace
-      pattern: ':\s*(str|int|float|bool|list|dict|Optional\[.*?\]|List\[.*?\])\s*='
-      replacement: ' ='
-      flags: MULTILINE
-    - type: python_docstring_compress
-      mode: keep_summary
-    - type: remove_empty_lines
-      max_consecutive: 1
-```
-
-### Legal Boilerplate Squasher
-
-```yaml
-name: legal-boilerplate
-category: legal
-description: Compress repetitive legal preamble while preserving operative clauses
-
-pattern:
-  match: content
-  keywords: ["WHEREAS", "NOW, THEREFORE", "hereinafter referred to"]
-
-action:
-  compression_hint: 0.30
-  operations:
-    - type: regex_replace
-      pattern: 'WHEREAS.*?(?=WHEREAS|NOW, THEREFORE)'
-      replacement: '[WHEREAS clause omitted]\n'
-      flags: DOTALL
-    - type: remove_filler_phrases
     - type: collapse_whitespace
 ```
 
-### Test File Compressor
-
-```yaml
-name: test-file-compress
-category: python
-description: Strip verbose test descriptions, keep assertions
-
-pattern:
-  match: path_pattern
-  path_patterns: [".*/tests?/.*\\.py$", ".*test_.*\\.py$"]
-
-action:
-  compression_hint: 0.25
-  operations:
-    - type: python_docstring_compress
-      mode: remove
-    - type: strip_comments
-    - type: remove_empty_lines
-      max_consecutive: 1
+```bash
+tokenpak recipe validate spaces.yaml --json
+tokenpak recipe test spaces.yaml --filename-hint app.log --input-text "hello   world" --json
 ```
 
-### Obsidian Note Cleaner
+Each command with `--json` emits one JSON object. On validation or input failure, the process exits with status 1 and the object includes `error`. Fix the named field or YAML location first. Warnings allow the command to finish, so check `warnings` before trusting the result.
+
+## Pattern Match Modes
+
+Choose `--match-mode` at creation, then edit the generated pattern. Matching is case sensitive. For a real file use `--input-file` in place of `--input-text`. Its path becomes the filename hint unless you supply one separately.
+
+| Mode | Field to edit | Positive example |
+| --- | --- | --- |
+| `any` | No extra field | Any input |
+| `extension` | `extensions: [".py", ".pyi"]` | `src/app.py` |
+| `filename` | `filenames: ["Dockerfile"]` | `api/Dockerfile` |
+| `content` | `keywords: ["ERROR", "WARN"]` | `WARN low memory` in the first 2,000 characters |
+| `path_pattern` | `path_patterns: ['(^|[/\\])tests[/\\]']` | `tests/test_store.py` |
+
+`test` reports whether the pattern matches and always previews the operations. A negative `pattern_match` means this recipe would miss the input during selection. Check the name, capitalization, path separator, or sample text.
+
+## Built-in Operations
+
+Operations run in the order you list them. Some useful starting points are below.
+
+| Operation | What to check in the preview |
+| --- | --- |
+| `collapse_whitespace` | Spaces and tabs collapse, and long blank runs shrink. Indentation can change. |
+| `strip_comments` | Lines starting with optional whitespace and `#` disappear. This also removes shebangs and Markdown headings. |
+| `deduplicate_lines` | Only the first copy of a line survives, comparing trimmed text. |
+| `truncate_lines` | Set a positive integer `max_length` for each line. |
+| `keyword_filter` | Set `keep_keywords` to a nonempty list of strings worth retaining. |
+| `json_compact` | Valid JSON is serialized without formatting whitespace. |
+| `regex_replace` | Check both the changed lines and lines you expect to stay intact. |
+
+For example, replace the operations in `spaces.yaml` with the following to remove a log prefix while keeping each message.
 
 ```yaml
-name: obsidian-notes
-category: markdown
-description: Strip Obsidian-specific syntax before sending notes to LLMs
-
-pattern:
-  match: content
-  keywords: ["%%", "^", "[["]
-
-action:
-  compression_hint: 0.10
   operations:
     - type: regex_replace
-      pattern: '%%.*?%%'
+      pattern: '^debug:\s*'
       replacement: ''
-      flags: DOTALL
-    - type: regex_replace
-      pattern: '\[\[([^\]|]+)\|([^\]]+)\]\]'
-      replacement: '\2'
-    - type: regex_replace
-      pattern: '\[\[([^\]]+)\]\]'
-      replacement: '\1'
-    - type: remove_empty_lines
-      max_consecutive: 1
+      flags: [MULTILINE, IGNORECASE]
+    - type: collapse_whitespace
 ```
 
----
+Single-quoted YAML keeps the backslash in the regular expression. Validate after editing. The SDK checks regex syntax, flag names and group references. A custom operation can require a separate engine. The local preview warns when it skips one.
 
 ## Testing & Benchmarking
 
-### Test Against Sample Input
+Save the next two strings as a UTF-8 file named `samples.json`.
 
-```bash
-tokenpak recipe test my-recipe.yaml --input-file sample.py
-# Shows: original tokens, compressed tokens, reduction %
+```json
+["hello   world", "a  b"]
 ```
 
-### Benchmark Multiple Runs
-
 ```bash
-tokenpak recipe benchmark my-recipe.yaml --runs 10
-# Reports: mean reduction, p95 latency, worst-case output
+tokenpak recipe benchmark tidy-log.yaml --samples-file samples.json --runs 5 --json
 ```
 
-### A/B Test Two Recipes
+Expect `samples_tested` to be 2, `input_chars` to be 17 per pass, and `total_chars_processed` to be 85 over ten timed operations. The mean reduction gives each sample equal weight. `timing_ms` summarizes one call on one sample. Use the same sample file and run count when comparing recipes. Without a file, TokenPak generates three examples for the category.
 
-```bash
-tokenpak ab create recipe-test \
-  --variant-a "recipe:my-recipe-v1" \
-  --variant-b "recipe:my-recipe-v2"
-
-tokenpak ab status recipe-test
-# After enough traffic:
-tokenpak ab apply recipe-test   # apply the winner
-```
-
----
-
-## Known Categories
-
-`python`, `javascript`, `typescript`, `markdown`, `yaml`, `json`, `sql`, `html`,
-`css`, `shell`, `go`, `rust`, `java`, `kotlin`, `swift`, `ruby`, `php`,
-`legal`, `medical`, `financial`, `ops`, `general`
-
-Use an existing category when possible — it helps TokenPak apply category-level heuristics.
-
----
+The benchmark measures character counts and elapsed time. Token counts and provider charges require a separate measurement using the target model. Neither `test` nor `benchmark` changes the source file. A preview shows up to 500 characters, so use synthetic or redacted examples when sharing output.
 
 ## Installing & Sharing Recipes
 
 ```bash
-# Install a local recipe file
-tokenpak recipe install my-recipe.yaml
-
-# List installed recipes
-tokenpak recipe list
-
-# Remove a recipe
-tokenpak recipe remove my-recipe-name
+tokenpak recipe list --category python
+tokenpak recipe list --json
 ```
 
-Recipes are stored in `~/.tokenpak/recipes/`. You can version them in your project's git repo and install on deploy.
+The list includes the bundled catalog and any local YAML files in the `recipes` directory under your active TokenPak home. A local recipe with a matching name shadows the packaged one. To try a project recipe, validate it first, copy its YAML into that directory, and run `list` in a new process. Move the local copy out to restore the packaged definition. Listing a recipe does not turn on proxy compression.
 
----
+Share the YAML with an example input, expected output, and one test where the pattern should miss. This makes changes reviewable without using production traffic.
 
-## Tips
-
-- **Start with `compression_hint: 0.10`** — be conservative, test, then increase
-- **Never compress code that will be executed** — recipes are for context, not output
-- **Use `regex_replace` with `flags: MULTILINE`** for multiline patterns
-- **Test with real files** from your domain, not toy examples
-- **Check `tokenpak trace --last`** to see which recipe fired on a recent request
+These commands were checked on Windows 10.0.26300 with CPython 3.10.11, 3.11.14, 3.12.11 and 3.13.9.
