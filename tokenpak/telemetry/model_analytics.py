@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from tokenpak.telemetry._event_log import model_events
+from tokenpak.telemetry._proxy_stats import CompressionStats as CompressionStats
 from tokenpak.telemetry._proxy_stats import default_log_path
 
 # Standard model pricing (USD per million tokens)

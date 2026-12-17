@@ -16,6 +16,12 @@ from tokenpak.telemetry import _proxy_stats, demo
 from tokenpak.telemetry.model_analytics import ModelAnalyzer, get_model_pricing
 
 
+def test_model_analytics_preserves_compression_stats_import():
+    from tokenpak.telemetry.model_analytics import CompressionStats
+
+    assert CompressionStats is _proxy_stats.CompressionStats
+
+
 @pytest.fixture
 def log(tmp_path, monkeypatch):
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
