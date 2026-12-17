@@ -18,29 +18,17 @@ from tokenpak.telemetry._budget_settings import (
     update_settings,
     validate_settings,
 )
-from tokenpak.telemetry._spend_report import PeriodSpend, SpendView, spend_view
+from tokenpak.telemetry._spend_report import PeriodSpend, SpendView, report_monitor_path, spend_view
 
 SEP = "────────────────────────────────────────"
 
 
-# Reuse monitor DB for spend queries.
-# Resolve via the canonical resolver so this command reads the same store as
-# every other reader. Kept as a module-level constant
-# (rather than inlined) so tests can patch ``budget._monitor_db``.
 def _default_monitor_db() -> str:
-    from tokenpak import _paths
-
-    resolved = _paths.monitor_db(mode="read")
-    return str(resolved) if resolved is not None else ""
+    return str(report_monitor_path())
 
 
 def _monitor_db() -> str:
-    """Resolve the request store at call time.
-
-    Was a module-level constant, so the path was fixed at import — before any
-    caller could set TOKENPAK_HOME, and pointing at whichever home happened to
-    exist when the module first loaded.
-    """
+    """Resolve the active profile or override for each budget query."""
     return _default_monitor_db()
 
 

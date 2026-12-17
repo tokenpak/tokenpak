@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import os
 import sqlite3
 import sys
 from contextlib import ExitStack, contextmanager
@@ -163,6 +164,22 @@ def _query(conn: sqlite3.Connection, source: str) -> str:
     """
 
 
+def report_monitor_path() -> Path:
+    """Resolve at each call, including an override for a file yet to be created."""
+    candidates = _paths._monitor_db_candidates()
+    if any(
+        os.environ.get(name, "").strip()
+        for name in ("TOKENPAK_DB", "TOKENPAK_MONITOR_DB", "TOKENPAK_HOME")
+    ):
+        # A different profile's existing monitor must not override the selection.
+        return candidates[0]
+    active = _paths.monitor_db(mode="read")
+    if active is not None:
+        return active
+    # Surface an unreadable store instead of silently reporting a fresh profile.
+    return next((path for path in candidates if path.is_file()), candidates[0])
+
+
 @contextmanager
 def spend_view(
     period: str | int,
@@ -179,12 +196,7 @@ def spend_view(
     # Older SQLite versions can round the decimal literal for DBL_MAX to infinity.
     # Bind the exact binary value so invalid amounts cannot poison the sum.
     bounds = (sys.float_info.max, *period_bounds(period, today or date.today()))
-    primary = monitor if monitor is not None else _paths.monitor_db(mode="read")
-    if primary is None:
-        # A locked or damaged request store must not silently turn into a
-        # fresh profile or an unrelated spend-ledger total.
-        if any(path.is_file() for path in _paths._monitor_db_candidates()):
-            raise ValueError("Cannot open the request store.")
+    primary = monitor if monitor is not None else report_monitor_path()
     empty = SpendView(PeriodSpend())
     with ExitStack() as stack:
         for source, path in (("monitor", primary), ("budget", get_db_path("budget.db"))):
