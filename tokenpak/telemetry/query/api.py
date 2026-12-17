@@ -25,11 +25,14 @@ import csv
 import io
 import json
 import logging
+import math
+import os
+import stat
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Coroutine, Optional
+from typing import Any, BinaryIO, Callable, Coroutine, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -58,7 +61,7 @@ def _directory() -> Path:
 
 
 def _date_range(start_date: str, end_date: str) -> Iterator[str]:
-    """Yield each date lazily so a limited query can finish early."""
+    """Check both dates now, then yield each date lazily so a limited query can finish early."""
     try:
         start = datetime.strptime(start_date, "%Y-%m-%d").date()
         end = datetime.strptime(end_date, "%Y-%m-%d").date()
@@ -66,8 +69,97 @@ def _date_range(start_date: str, end_date: str) -> Iterator[str]:
         raise HTTPException(status_code=400, detail=f"Invalid date format: {exc}") from exc
     if start > end:
         raise HTTPException(status_code=400, detail="start_date must be <= end_date")
-    for offset in range((end - start).days + 1):
-        yield (start + timedelta(days=offset)).isoformat()
+    return (
+        (start + timedelta(days=offset)).isoformat() for offset in range((end - start).days + 1)
+    )
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _unreadable() -> HTTPException:
+    return HTTPException(status_code=500, detail="Cannot read usage entries")
+
+
+def _out_of_range() -> HTTPException:
+    return HTTPException(status_code=500, detail="Usage totals are out of range")
+
+
+def _finite(*values: Any) -> None:
+    """Report a total that a float cannot hold instead of rendering it as null."""
+    if any(isinstance(value, float) and not math.isfinite(value) for value in values):
+        raise _out_of_range()
+
+
+def _mean(values: list[Any]) -> float:
+    try:
+        mean = float(sum(values) / len(values)) if values else 0.0
+    except OverflowError:
+        raise _out_of_range() from None
+    _finite(mean)
+    return mean
+
+
+def _ratio(part: Any, whole: Any) -> float:
+    try:
+        return float(part / whole) if whole else 0.0
+    except OverflowError:
+        raise _out_of_range() from None
+
+
+def _records(stream: BinaryIO) -> Iterator[bytes]:
+    """Split on \\r\\n, \\r and \\n as text mode does, keeping each record's bytes.
+
+    Latin-1 maps every byte to one character, so splitting cannot fail; each
+    record is decoded as UTF-8 on its own, and an interrupted write hides only itself.
+    """
+    for line in io.TextIOWrapper(stream, encoding="latin-1", newline=None):
+        yield line.encode("latin-1")
+
+
+def _read(folder: Path, dates: Iterable[str], limit: Optional[int] = None) -> list[dict[str, Any]]:
+    """Load entries from one entries directory for each date in turn."""
+    try:
+        if not stat.S_ISDIR(os.stat(folder).st_mode):
+            # Ingest cannot write here either, so this is not an empty history.
+            raise _unreadable()
+    except FileNotFoundError:
+        pass  # Nothing has been recorded in this profile yet.
+    except OSError as exc:
+        raise _unreadable() from exc
+    entries: list[dict[str, Any]] = []
+    for date_str in dates:
+        path = folder / f"{date_str}.jsonl"
+        try:
+            with path.open("rb") as stream:
+                for line in _records(stream):
+                    if not line.strip():
+                        continue
+                    try:
+                        # An interrupted UTF-8 write must not hide later receipts.
+                        entry = json.loads(line.decode("utf-8"))
+                        if not isinstance(entry, dict):
+                            raise ValueError
+                    except (ValueError, RecursionError, OverflowError):
+                        logger.warning("Skipping malformed usage entry for %s", date_str)
+                        continue
+                    if _entries.too_deep(entry):
+                        # Ingest refuses these now; one written earlier must not
+                        # stop the other records of the day from rendering.
+                        logger.warning(
+                            "Skipping usage entry nested deeper than %d levels for %s",
+                            _entries.MAX_DEPTH,
+                            date_str,
+                        )
+                        continue
+                    entries.append(entry)
+                    if limit and len(entries) >= limit:
+                        return entries
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _unreadable() from exc
+    return entries
 
 
 # ---------------------------------------------------------------------------
@@ -96,31 +188,7 @@ class EntryStore:
         limit: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         """Load entries from JSONL files in the given date range."""
-        entries: list[dict[str, Any]] = []
-        folder = self.entries_dir
-        for date_str in _date_range(start_date, end_date):
-            path = folder / f"{date_str}.jsonl"
-            try:
-                with path.open("rb") as stream:
-                    for line in stream:
-                        if not line.strip():
-                            continue
-                        try:
-                            # An interrupted UTF-8 write must not hide later receipts.
-                            entry = json.loads(line.decode("utf-8"))
-                            if not isinstance(entry, dict):
-                                raise ValueError
-                        except (ValueError, RecursionError, OverflowError):
-                            logger.warning("Skipping malformed usage entry for %s", date_str)
-                            continue
-                        entries.append(entry)
-                        if limit and len(entries) >= limit:
-                            return entries
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                raise HTTPException(status_code=500, detail="Cannot read usage entries") from exc
-        return entries
+        return _read(self.entries_dir, _date_range(start_date, end_date), limit)
 
     def compute_stats(self, date: str) -> dict[str, Any]:
         """Aggregate metrics for a single date."""
@@ -139,17 +207,14 @@ class EntryStore:
 
         # Cache hit tokens come from extra.cache_tokens if present
         cache_tokens = sum((e.get("extra") or {}).get("cache_tokens", 0) for e in entries)
-        cache_hit_pct = (cache_tokens / total_tokens * 100) if total_tokens else 0.0
+        cache_hit_pct = _ratio(cache_tokens, total_tokens) * 100
 
         # Compression ratio: raw_tokens / final_tokens - 1 (pct reduction)
         compression_pct_values = [
             (e.get("extra") or {}).get("compression_pct", 0.0) for e in entries
         ]
-        compression_pct = (
-            sum(compression_pct_values) / len(compression_pct_values)
-            if compression_pct_values
-            else 0.0
-        )
+        compression_pct = _mean(compression_pct_values)
+        _finite(total_cost, cache_hit_pct)
 
         return {
             "date": date,
@@ -177,11 +242,20 @@ class EntryStore:
             ts_str = entry.get("timestamp", "")
             try:
                 ts_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                epoch = ts_dt.timestamp()
             except (ValueError, AttributeError):
                 continue
-            bucket_epoch = int(epoch // window_sec) * window_sec
-            bucket_ts = datetime.fromtimestamp(bucket_epoch, tz=timezone.utc).isoformat()
+            if ts_dt.tzinfo is None:
+                # Day files group a naive timestamp by its own date, as UTC.
+                ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+            # Exact UTC arithmetic: platform timestamp calls reject some years.
+            since = ts_dt - _EPOCH
+            seconds = since.days * 86400 + since.seconds
+            try:
+                start = _EPOCH + timedelta(seconds=seconds // window_sec * window_sec)
+            except OverflowError:
+                logger.warning("Skipping usage entry whose bucket is outside the calendar")
+                continue
+            bucket_ts = start.isoformat()
             if bucket_ts not in buckets:
                 buckets[bucket_ts] = {
                     "timestamp": bucket_ts,
@@ -221,14 +295,16 @@ class EntryStore:
     ) -> list[dict[str, Any]]:
         """Cache hit rate over time (one point per day)."""
         trends = []
+        folder = self.entries_dir  # One profile for the whole range.
         for date_str in _date_range(start_date, end_date):
-            entries = self.read_entries(date_str, date_str)
+            entries = _read(folder, (date_str,))
             if not entries:
                 continue
             total_tokens = sum(e.get("tokens", 0) for e in entries)
             cache_tokens = sum((e.get("extra") or {}).get("cache_tokens", 0) for e in entries)
-            hit_rate = (cache_tokens / total_tokens) if total_tokens else 0.0
+            hit_rate = _ratio(cache_tokens, total_tokens)
             miss_rate = 1.0 - hit_rate
+            _finite(hit_rate, miss_rate)
             trends.append(
                 {
                     "timestamp": date_str,
@@ -246,13 +322,17 @@ class EntryStore:
             agent_id = entry.get("agent") or "unknown"
             ratio = (entry.get("extra") or {}).get("compression_ratio", None)
             if ratio is not None:
-                agent_data[agent_id].append(float(ratio))
+                try:
+                    agent_data[agent_id].append(float(ratio))
+                except OverflowError:
+                    raise _out_of_range() from None
         result = []
         for agent_id, ratios in agent_data.items():
+            average = _mean(ratios)
             result.append(
                 {
                     "agent_id": agent_id,
-                    "avg_compression_ratio": round(sum(ratios) / len(ratios), 4),
+                    "avg_compression_ratio": round(average, 4),
                     "sample_count": len(ratios),
                 }
             )
@@ -275,9 +355,7 @@ class EntryStore:
         cache_tokens = sum((e.get("extra") or {}).get("cache_tokens", 0) for e in entries)
         compression_vals = [(e.get("extra") or {}).get("compression_ratio", None) for e in entries]
         valid_compression = [v for v in compression_vals if v is not None]
-        avg_compression = (
-            sum(valid_compression) / len(valid_compression) if valid_compression else 0.0
-        )
+        avg_compression = _mean(valid_compression)
         unique_agents = len({e.get("agent") for e in entries if e.get("agent")})
         return {
             "date": date,
