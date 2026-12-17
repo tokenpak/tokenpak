@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tokenpak.telemetry._event_log import (
-    active_event_log,
     decode_event,
+    demo_event_log,
+    iter_records,
     record_file,
     stage_beside,
 )
@@ -91,9 +92,9 @@ def _revision(path: Path) -> tuple[int, int, int, int] | None:
 def _update_events(count: int, hours: int, *, clear: bool) -> dict[str, Any]:
     from tokenpak.telemetry._proxy_stats import MAX_LOG_BYTES
 
-    # Resolve the log only while holding the lock, so a concurrent home
-    # migration or shutdown append cannot move it between choice and write.
-    with active_event_log(create=not clear) as path:
+    # The log is confirmed while its lock is held, so it cannot move between
+    # the choice and the write, and a shutdown append waits for the update.
+    with demo_event_log(create=not clear) as path:
         if path is None:
             return {"deleted_events": 0, "remaining_events": 0}
         # A linked log is written through, never replaced by a regular file.
@@ -102,7 +103,6 @@ def _update_events(count: int, hours: int, *, clear: bool) -> dict[str, Any]:
             if clear:
                 return {"deleted_events": 0, "remaining_events": 0}
             target = path
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         original = _revision(target)
         kept = deleted = hits = reads = 0
         needs_separator = False
@@ -115,7 +115,7 @@ def _update_events(count: int, hours: int, *, clear: bool) -> dict[str, Any]:
             with temporary as output:
                 if original is not None:
                     with target.open("rb") as source:
-                        for line in source:
+                        for line in iter_records(source):
                             if clear:
                                 record = decode_event(line)
                                 if record is not None and record.get("is_demo") is True:
@@ -123,7 +123,7 @@ def _update_events(count: int, hours: int, *, clear: bool) -> dict[str, Any]:
                                     continue
                             output.write(line)
                             kept += int(bool(line.strip()))
-                            needs_separator = not line.endswith(b"\n")
+                            needs_separator = not line.endswith((b"\n", b"\r"))
                 if clear and not deleted:
                     return {"deleted_events": 0, "remaining_events": kept}
                 if count and needs_separator:

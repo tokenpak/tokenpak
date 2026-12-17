@@ -64,6 +64,7 @@ def _command(home, *flags, code=0):
         TOKENPAK_HOME=str(home / ".tpk"),
         TOKENPAK_NONINTERACTIVE="1",
         TOKENPAK_NO_UPDATE_CHECK="1",
+        TOKENPAK_PORT="0",
         PYTHONIOENCODING="cp1252",
         PYTHONUTF8="0",
         NO_COLOR="1",
@@ -376,8 +377,8 @@ def test_rotations_in_a_row_keep_links_and_every_real_record(log, monkeypatch, l
     assert backup_file.read_bytes() == archived[-1]
 
 
-@pytest.mark.parametrize("layout", ["plain", "active", "backup", "both"])
-def test_failed_rotation_keeps_records_and_still_appends(log, monkeypatch, capsys, layout):
+@pytest.mark.parametrize("layout", ["active", "backup", "both"])
+def test_failed_linked_rotation_keeps_records_and_still_appends(log, monkeypatch, capsys, layout):
     monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", 16)
     active_file, backup_file = _layout(log, layout)
     active_file.write_bytes(REAL)
@@ -419,18 +420,103 @@ def test_rotation_stopped_after_the_backup_copy_loses_nothing(log, monkeypatch, 
     _assert_links(log, layout, active_file, backup_file)
 
 
-def test_shutdown_appends_without_a_lock_it_cannot_create(log, capsys):
+def test_shutdown_appends_without_a_lock_it_cannot_create(log, monkeypatch, capsys):
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", 16)
     (log.parent / ".compression_events.jsonl.lock").mkdir()
     log.write_bytes(REAL)
     written = _shutdown(1)
     assert "lock unavailable" in capsys.readouterr().err
+    # Without the lock the record is appended and the rotation waits.
     assert log.read_bytes() == REAL + written
+    assert not log.with_suffix(".jsonl.1").exists()
     # Demo changes need the lock, so they stop without touching the log.
     for operation in (lambda: demo.seed_demo_data(2, 1), demo.clear_demo_data):
         with pytest.raises(OSError, match="lock"):
             operation()
     assert log.read_bytes() == REAL + written
     assert not list(log.parent.glob("*.tmp"))
+
+
+def _platform_lock():
+    """The OS lock call the event log uses, as (module, name)."""
+    import importlib
+
+    if os.name == "nt":
+        return importlib.import_module("msvcrt"), "locking"
+    return importlib.import_module("fcntl"), "flock"
+
+
+def _lock_file(handle) -> None:
+    module, _ = _platform_lock()
+    if os.name == "nt":
+        handle.seek(0)
+        module.locking(handle.fileno(), module.LK_NBLCK, 1)
+    else:
+        module.flock(handle.fileno(), module.LOCK_EX | module.LOCK_NB)
+
+
+@pytest.mark.timeout(60)
+def test_shutdown_appends_without_rotating_when_the_lock_stays_held(log, monkeypatch, capsys):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", 16)
+    log.write_bytes(REAL)
+    held = (log.parent / ".compression_events.jsonl.lock").open("a+b")
+    try:
+        _lock_file(held)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            shutdown = pool.submit(_shutdown, 1)
+            try:
+                # Shutdown waits briefly, then appends without the lock.
+                written = shutdown.result(timeout=8)
+            finally:
+                held.close()
+    finally:
+        held.close()
+    assert "lock unavailable" in capsys.readouterr().err
+    assert log.read_bytes() == REAL + written
+    assert not log.with_suffix(".jsonl.1").exists()
+
+
+def test_shutdown_appends_without_rotating_when_locking_fails(log, monkeypatch, capsys):
+    import errno
+
+    module, name = _platform_lock()
+
+    def no_locks(*args, **kwargs):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", 16)
+    monkeypatch.setattr(module, name, no_locks)
+    log.write_bytes(REAL)
+    written = _shutdown(1)
+    monkeypatch.undo()
+    assert "lock unavailable" in capsys.readouterr().err
+    assert log.read_bytes() == REAL + written
+    assert not log.with_suffix(".jsonl.1").exists()
+
+
+def test_clear_then_shutdown_keeps_one_record_per_line(log):
+    log.write_bytes(b'{"is_demo":true,"model":"x"}\n{"model":"real"}')
+    assert demo.clear_demo_data() == {"deleted_events": 1, "remaining_events": 1}
+    assert log.read_bytes() == b'{"model":"real"}'
+    _shutdown(1)
+    rows = [json.loads(line) for line in log.read_bytes().splitlines()]
+    assert rows == [{"model": "real"}, {"event": "shutdown", "session_requests": 1}]
+
+
+@pytest.mark.parametrize("ending", [b"\r", b"\r\n", b"\n"])
+def test_clear_and_report_split_records_at_any_line_ending(log, ending):
+    sample = b'{"is_demo":true,"model":"example","cache_read":7}'
+    keep = b'{"model":"real"}' + ending + b'{"model":"other"}' + ending
+    log.write_bytes(sample + ending + keep)
+    assert demo.demo_report()["events"] == 1
+    assert set(ModelAnalyzer().load_from_file()) == {"real", "other"}
+    assert demo.clear_demo_data() == {"deleted_events": 1, "remaining_events": 2}
+    assert log.read_bytes() == keep
+    assert demo.seed_demo_data(count=1, hours=1)["total_events"] == 3
+    assert demo.clear_demo_data() == {"deleted_events": 1, "remaining_events": 2}
+    assert log.read_bytes() == keep
 
 
 @pytest.mark.parametrize("layout", ["plain", "active", "backup", "both"])
@@ -506,7 +592,7 @@ def test_writer_killed_mid_write_keeps_log_and_link(log, tmp_path, layout):
     active_file.write_bytes(REAL)
     marker = tmp_path / "staged.txt"
     env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}
-    env["TOKENPAK_HOME"] = str(log.parent)
+    env.update(TOKENPAK_HOME=str(log.parent), TOKENPAK_PORT="0")
     proc = subprocess.Popen(
         [sys.executable, "-c", _STALLED_SEED, str(marker)],
         cwd=Path(__file__).resolve().parents[2],
@@ -605,6 +691,8 @@ def default_homes(tmp_path, monkeypatch):
     from tokenpak.cli.commands import home_migrate
 
     monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
+    monkeypatch.setenv("TOKENPAK_PORT", "0")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -638,73 +726,230 @@ def test_legacy_install_keeps_its_log_and_gets_no_second_home(default_homes):
     assert sorted(p.name for p in legacy.iterdir()) == before
 
 
-def test_seed_waits_for_migration_and_writes_the_migrated_log(default_homes, monkeypatch):
+@pytest.mark.parametrize("first", ["migration", "seed"])
+def test_concurrent_migration_and_seed_keep_every_real_record(default_homes, monkeypatch, first):
+    """Known issue: migration takes no event log lock, as on main.
+
+    A seed can land in the legacy log after migration copied it. Real records
+    survive in both homes either way.
+    """
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     from tokenpak.cli.commands import home_migrate
 
     legacy, canonical = default_homes
-    copying = Event()
+    paused = Event()
     resume = Event()
-    copy_file = home_migrate._copy_file
+    if first == "migration":
+        copy_file = home_migrate._copy_file
 
-    def pause_copy(src, dest, ctx, **kwargs):
-        if dest.name == "compression_events.jsonl":
-            copying.set()
-            assert resume.wait(10)
-        return copy_file(src, dest, ctx, **kwargs)
+        def pause(src, dest, ctx, **kwargs):
+            if dest.name == "compression_events.jsonl":
+                paused.set()
+                assert resume.wait(10)
+            return copy_file(src, dest, ctx, **kwargs)
 
-    monkeypatch.setattr(home_migrate, "_copy_file", pause_copy)
+        monkeypatch.setattr(home_migrate, "_copy_file", pause)
+    else:
+        real_sync = demo.os.fsync
+
+        def pause(fd):
+            real_sync(fd)
+            if not paused.is_set():
+                paused.set()
+                assert resume.wait(10)
+
+        monkeypatch.setattr(demo.os, "fsync", pause)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        migrating = pool.submit(_migrate)
-        assert copying.wait(10)
-        seeding = pool.submit(demo.seed_demo_data, 5, 1)
+        started = pool.submit(
+            _migrate if first == "migration" else lambda: demo.seed_demo_data(5, 1)
+        )
         try:
-            time.sleep(0.5)
-            assert not seeding.done()
+            assert paused.wait(10)
+            other = pool.submit(
+                lambda: demo.seed_demo_data(5, 1) if first == "migration" else _migrate()
+            )
+            # Neither waits for the other, so the second one finishes first.
+            other.result(timeout=10)
         finally:
             resume.set()
-        assert migrating.result() == 0
-        assert seeding.result()["total_events"] == 6
-    migrated = canonical / "compression_events.jsonl"
-    assert (legacy / "compression_events.jsonl").read_bytes() == REAL
-    assert demo.demo_report()["events"] == 5
-    assert demo.clear_demo_data() == {"deleted_events": 5, "remaining_events": 1}
-    assert migrated.read_bytes() == REAL
-
-
-def test_migration_waits_for_seed_and_carries_its_samples(default_homes, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-
-    legacy, canonical = default_homes
-    staged = Event()
-    publish = Event()
-    real_sync = demo.os.fsync
-
-    def pause_seed(fd):
-        real_sync(fd)
-        if not staged.is_set():
-            staged.set()
-            assert publish.wait(10)
-
-    monkeypatch.setattr(demo.os, "fsync", pause_seed)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        seeding = pool.submit(demo.seed_demo_data, 5, 1)
-        assert staged.wait(10)
-        migrating = pool.submit(_migrate)
-        try:
-            time.sleep(0.5)
-            assert not migrating.done()
-            assert not (canonical / "compression_events.jsonl").exists()
-        finally:
-            publish.set()
-        assert seeding.result()["total_events"] == 6
-        assert migrating.result() == 0
-    source = (legacy / "compression_events.jsonl").read_bytes()
-    assert (canonical / "compression_events.jsonl").read_bytes() == source
-    assert source.startswith(REAL) and len(source.splitlines()) == 6
-    assert demo.demo_report()["events"] == 5
-    assert demo.clear_demo_data() == {"deleted_events": 5, "remaining_events": 1}
+        started.result(timeout=10)
+    found = {}
+    for home in (canonical, legacy):
+        rows = [
+            json.loads(line)
+            for line in (home / "compression_events.jsonl").read_bytes().splitlines()
+        ]
+        assert rows[0] == {"model": "real", "n": 0}
+        found[home.name] = sum(row.get("is_demo") is True for row in rows)
+    # Seed first: its samples stay in the legacy log after migration copied it.
+    assert found == (
+        {".tpk": 5, ".tokenpak": 5} if first == "migration" else {".tpk": 0, ".tokenpak": 5}
+    )
+    demo.clear_demo_data()
     assert (canonical / "compression_events.jsonl").read_bytes() == REAL
+
+
+def _link_dir(link: Path, target: Path) -> None:
+    try:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            os.symlink(target, link, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Cannot link one home to the other here: {exc}")
+
+
+_ALIASED_HOMES = """
+import json
+from tokenpak.telemetry import _proxy_stats, demo
+
+written = _proxy_stats.CompressionStats().flush_shutdown_record({"event": "shutdown"})
+seeded = demo.seed_demo_data(2, 1)["total_events"]
+cleared = demo.clear_demo_data()["deleted_events"]
+print(json.dumps([written, seeded, cleared]))
+"""
+
+
+@pytest.mark.timeout(150)
+@pytest.mark.parametrize("linked", [".tokenpak", ".tpk"])
+def test_homes_linked_to_each_other_do_not_wait_on_themselves(tmp_path, linked):
+    real = tmp_path / (".tpk" if linked == ".tokenpak" else ".tokenpak")
+    real.mkdir()
+    (real / "compression_events.jsonl").write_bytes(REAL)
+    _link_dir(tmp_path / linked, real)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}
+    env.update(
+        HOME=str(tmp_path), USERPROFILE=str(tmp_path), APPDATA=str(tmp_path), TOKENPAK_PORT="0"
+    )
+    # A child process, so the run is stopped and reaped at the time limit.
+    proc = subprocess.run(
+        [sys.executable, "-c", _ALIASED_HOMES],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert b"lock unavailable" not in proc.stderr
+    assert json.loads(proc.stdout.splitlines()[-1]) == [True, 4, 2]
+    rows = [
+        json.loads(line) for line in (real / "compression_events.jsonl").read_bytes().splitlines()
+    ]
+    assert rows == [{"model": "real", "n": 0}, {"event": "shutdown"}]
+
+
+def test_shutdown_beside_an_empty_legacy_home_writes_where_main_does(tmp_path, monkeypatch):
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    legacy = tmp_path / ".tokenpak"
+    legacy.mkdir()
+    written = _shutdown(1)
+    assert (tmp_path / ".tpk" / "compression_events.jsonl").read_bytes() == written
+    assert list(legacy.iterdir()) == []
+
+
+def _main_flush(log_path: Path, record: dict, max_bytes: int) -> bool:
+    """origin/main's CompressionStats.flush_shutdown_record, copied for comparison."""
+    line = json.dumps(record, default=str)
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            size = log_path.stat().st_size
+        except FileNotFoundError:
+            size = 0
+        if size >= max_bytes:
+            log_path.replace(log_path.with_suffix(".jsonl.1"))
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        return True
+    except OSError:
+        return False
+
+
+def _tree(root: Path) -> dict:
+    files = {}
+    for path in sorted(root.rglob("*")):
+        if path.name == ".compression_events.jsonl.lock":
+            continue
+        files[path.relative_to(root).as_posix()] = None if path.is_dir() else path.read_bytes()
+    return files
+
+
+_LIMIT = 64
+_FULL = b'{"model":"real","pad":"' + b"x" * 40 + b'"}\n'
+
+
+def _case_files(home: Path, case: str) -> None:
+    log = home / "compression_events.jsonl"
+    backup = log.with_suffix(".jsonl.1")
+    if case == "no-home":
+        return
+    if case == "home-is-a-file":
+        home.write_bytes(b"not a directory")
+        return
+    home.mkdir()
+    contents = {
+        "empty-log": b"",
+        "one-record": REAL,
+        "crlf": b'{"a":1}\r\n',
+        "cr": b'{"a":1}\r',
+        "at-limit": _FULL.ljust(_LIMIT, b" ")[: _LIMIT - 1] + b"\n",
+        "below-limit": REAL * 2,
+        "over-limit-with-backup": _FULL * 2,
+        "backup-is-a-directory": _FULL * 2,
+    }
+    if case == "log-is-a-directory":
+        log.mkdir()
+    elif case in contents:
+        log.write_bytes(contents[case])
+    if case == "over-limit-with-backup":
+        backup.write_bytes(b'{"old":1}\n')
+    if case == "backup-is-a-directory":
+        backup.mkdir()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no-home",
+        "home-is-a-file",
+        "empty-home",
+        "empty-log",
+        "one-record",
+        "crlf",
+        "cr",
+        "below-limit",
+        "at-limit",
+        "over-limit-with-backup",
+        "log-is-a-directory",
+        "backup-is-a-directory",
+    ],
+)
+def test_shutdown_matches_main_for_plain_files(tmp_path, monkeypatch, case):
+    monkeypatch.setattr(_proxy_stats, "MAX_LOG_BYTES", _LIMIT)
+    results = []
+    for side in ("main", "head"):
+        root = tmp_path / side
+        root.mkdir()
+        home = root / "home"
+        _case_files(home, case)
+        log = home / "compression_events.jsonl"
+        for n in (1, 2):
+            record = {"event": "shutdown", "session_requests": n}
+            if side == "main":
+                written = _main_flush(log, record, _LIMIT)
+            else:
+                written = _proxy_stats.CompressionStats(log_path=log).flush_shutdown_record(record)
+            results.append((side, n, written))
+        results.append((side, _tree(root)))
+    main, head = results[:3], results[3:]
+    assert [r[1:] for r in head] == [r[1:] for r in main]

@@ -4980,7 +4980,7 @@ def __init__(self, log_path: str | Path | None = None) -> None
 ```
 
 - **Returns:** `None`
-- **Description:** Create a collector. `log_path`, also available as the `log_path` attribute (a `Path`), is the JSONL file that `flush_shutdown_record()` appends to. When it is omitted, the collector resolves the path when it is created: the first existing `compression_events.jsonl` in `TOKENPAK_HOME`, `~/.tpk` or `~/.tokenpak`, checked in that order, or else a new file in the home where TokenPak writes new state.
+- **Description:** Create a collector. `log_path`, also available as the `log_path` attribute (a `Path`), is the JSONL file that `flush_shutdown_record()` appends to. When it is omitted, the collector resolves the path when it is created: `compression_events.jsonl` in `TOKENPAK_HOME` when that is set, otherwise the first existing `compression_events.jsonl` in `~/.tpk` or `~/.tokenpak`, checked in that order, or else a new file in the home where TokenPak writes new state.
 
 #### `record_compression`
 
@@ -5007,7 +5007,7 @@ def flush_shutdown_record(self, record: Mapping[str, object]) -> bool
 ```
 
 - **Returns:** `bool`
-- **Description:** Append `record` to `log_path` as one JSON line, then flush and sync it to disk. If the file is already 10 MB (`MAX_LOG_BYTES`) or larger, it is first renamed to a single backup whose last suffix is replaced by `.jsonl.1` (`compression_events.jsonl.1` for the default log), replacing any earlier backup. Values that are not JSON types are written with `str()`. Returns `True` when the record is written. If the write fails, it prints a warning to stderr and returns `False` instead of raising.
+- **Description:** Append `record` to `log_path` as one JSON line, then flush and sync it to disk. If the file is already 10 MB (`MAX_LOG_BYTES`) or larger, it is first renamed to a single backup whose last suffix is replaced by `.jsonl.1` (`compression_events.jsonl.1` for the default log), replacing any earlier backup. The rotation and append hold the lock that `tokenpak demo` uses. When that lock cannot be taken within about two seconds, the record is appended without it and the rotation waits for a later shutdown. When the log or its backup is a symbolic link, the rotation copies the records into the backup's target and empties the log's target, so both links stay; if that fails, the rotation is skipped and the record is still appended. When the last record in the file has no line ending, one is added first. Values that are not JSON types are written with `str()`. Returns `True` when the record is written. If the write fails, it prints a warning to stderr and returns `False` instead of raising.
 
 ### `tokenpak.agent.proxy.stats_api.StatsAPI`
 
