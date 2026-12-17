@@ -1618,8 +1618,15 @@ def cmd_stop(args: CommandArgs) -> int:
 
     if pid is None:
         print("No proxy PID on record — this install has not started a proxy.")
+        from tokenpak.core.runtime._proxy_port import selected_port
+
+        flag = getattr(args, "port", None)
+        explicit = flag is not None or bool(os.environ.get("TOKENPAK_PORT", "").strip())
         try:
-            port = _resolve_serve_port(getattr(args, "port", None))
+            # --port and TOKENPAK_PORT are checked as start checks them. A
+            # saved configuration that start refuses reads as the default
+            # here, as before: without a PID, stop only reports on the port.
+            port = selected_port(flag, strict=explicit)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return EXIT_NOT_CONFIGURED
@@ -3795,8 +3802,15 @@ def _build_stub_parsers(sub: Subparsers) -> None:
     def _integrate_dispatch(args: CommandArgs) -> object:
         from tokenpak.cli.commands.integrate import run_integrate
 
-        if not args.proxy_url and os.environ.get("TOKENPAK_PORT", "").strip():
-            args.proxy_url = _proxy_base_url()
+        if (
+            not args.proxy_url
+            and "TOKENPAK_PROXY_URL" not in os.environ
+            and os.environ.get("TOKENPAK_PORT", "").strip()
+        ):
+            from tokenpak.core.runtime._proxy_port import selected_port
+
+            # The integration default's spelling, on the port start selects.
+            args.proxy_url = f"http://localhost:{selected_port(strict=False)}"
         return run_integrate(args)
 
     p_integrate.set_defaults(func=_integrate_dispatch)
@@ -4926,8 +4940,10 @@ def cmd_status(args: CommandArgs) -> None:
     try:
         from tokenpak.cli.commands.status import run as savings_status_run
 
+        # This view pairs the proxy's numbers with the local PID and listener,
+        # so it reads the local proxy even when TOKENPAK_PROXY_URL is set.
         savings_status_run(
-            proxy_base=proxy_url,
+            proxy_base=_local_proxy_url(),
             minimal=is_minimal,
             full=is_full,
             by_source=by_source,
@@ -5815,13 +5831,21 @@ def _compute_config_hash(cfg: JsonObject) -> str:
     return "sha256:" + _hl.sha256(raw).hexdigest()[:12]
 
 
+def _local_proxy_url() -> str:
+    """The local proxy that ``tokenpak start`` selects, whatever TOKENPAK_PROXY_URL says."""
+    from tokenpak.core.runtime._proxy_port import selected_port
+
+    return f"http://127.0.0.1:{selected_port(strict=False)}"
+
+
 def _get_proxy_version() -> ProxyVersionPayload:
     """Query the proxy ``/health`` endpoint (which carries ``version``). Returns dict or raises."""
     import urllib.request as _ur
 
     try:
-        # `version` and `update` ask the proxy that `tokenpak start` selected.
-        with _ur.urlopen(f"{_proxy_base_url()}/health", timeout=3) as resp:
+        # `version` and `update` ask the local proxy, the one `update` restarts,
+        # as before: TOKENPAK_PROXY_URL may name another proxy.
+        with _ur.urlopen(f"{_local_proxy_url()}/health", timeout=3) as resp:
             return cast(ProxyVersionPayload, _json_object(json.loads(resp.read())))
     except Exception as e:
         return {"error": str(e)}

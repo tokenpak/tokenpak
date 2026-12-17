@@ -6,8 +6,8 @@ that selection decides where the proxy listens. Every command that probes
 the proxy afterwards (status, doctor, update detection, the update and home
 migration idle checks, the live cost session) must arrive at the same port,
 including when ``TOKENPAK_HOME`` names a directory without a configuration
-of its own and the configuration loader falls back to ``~/.tpk`` or
-``~/.tokenpak``.
+of its own and the configuration loader falls back to ``~/.tpk`` or the
+legacy home.
 
 Precedence: ``--port``, then ``TOKENPAK_PORT``, then the saved port in the
 configuration that ``tokenpak start`` loads, then 8766.
@@ -44,7 +44,7 @@ def _saved_settings() -> Mapping[str, object] | None:
 
     ``load_config()`` first moves a legacy ``config.json`` into a missing
     ``config.yaml`` and then reads the first non-empty ``config.yaml`` in
-    ``TOKENPAK_CONFIG``, ``TOKENPAK_HOME``, ``~/.tpk`` and ``~/.tokenpak``.
+    ``TOKENPAK_CONFIG``, ``TOKENPAK_HOME``, ``~/.tpk`` and the legacy home.
     This reads the same file with the loader's own parser, never migrates,
     and never touches the loader's cache.
     """

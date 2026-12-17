@@ -70,9 +70,19 @@ COMPRESSION_MODES = {
 # ---------------------------------------------------------------------------
 
 
+def _proxy_base() -> str:
+    """``TOKENPAK_PROXY_URL``, else the local port that ``tokenpak start`` selects."""
+    url = os.environ.get("TOKENPAK_PROXY_URL")
+    if url is not None:
+        return url
+    from tokenpak.core.runtime._proxy_port import selected_port
+
+    return f"http://127.0.0.1:{selected_port(strict=False)}"
+
+
 def _proxy_get(path: str, timeout: int = 5) -> Optional[Dict[str, Any]]:
     try:
-        with urllib.request.urlopen(f"{PROXY_BASE}{path}", timeout=timeout) as r:
+        with urllib.request.urlopen(f"{_proxy_base()}{path}", timeout=timeout) as r:
             return cast(Dict[str, Any], json.loads(r.read()))
     except Exception:
         return None
