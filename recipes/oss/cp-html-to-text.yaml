@@ -12,11 +12,11 @@ action:
   - type: regex_replace
     pattern: <script[^>]*>[\s\S]*?</script>
     replacement: ''
-    flags: ignorecase
+    flags: [IGNORECASE]
   - type: regex_replace
     pattern: <style[^>]*>[\s\S]*?</style>
     replacement: ''
-    flags: ignorecase
+    flags: [IGNORECASE]
   - type: regex_replace
     pattern: <[^>]+>
     replacement: ''
