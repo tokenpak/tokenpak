@@ -43,8 +43,7 @@ def _seed_cache_db(path: Path) -> None:
                (model, session_id, status_code, input_tokens, output_tokens,
                 cache_read_tokens, cache_creation_tokens, ttfb_ms, stream_duration_ms, timestamp)
                VALUES (?, ?, 200, ?, ?, ?, ?, ?, ?, datetime('now', '-1 hour'))""",
-            # The monitor records the full input, cache reads and writes included.
-            ("claude-sonnet-4-6", "sess-1", 85_000, 300, cr, cc, 1200.0 + i * 10, 2400.0),
+            ("claude-sonnet-4-6", "sess-1", 5_000, 300, cr, cc, 1200.0 + i * 10, 2400.0),
         )
     conn.execute(
         """INSERT INTO cache_invalidations
