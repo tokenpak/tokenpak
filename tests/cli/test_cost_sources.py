@@ -720,6 +720,26 @@ def test_ledger_corrections_from_older_writers_count(home, capsys):
     assert amounts == [-0.20, 0.90]
 
 
+def test_a_period_with_only_a_correction_is_below_the_alert(home, capsys):
+    save_budget_config(BudgetConfig(1.0, 1.0, 80.0))
+    ledger(home / "budget.db", 0.90)
+    with closing(sqlite3.connect(home / "budget.db")) as conn, conn:
+        (stamp,) = conn.execute("SELECT timestamp FROM tp_spend").fetchone()
+        yesterday = (date.fromisoformat(stamp[:10]) - timedelta(days=1)).isoformat()
+        conn.execute("UPDATE tp_spend SET timestamp = ?", (yesterday + stamp[10:],))
+        conn.execute(
+            "INSERT INTO tp_spend(request_id, timestamp, model, cost_usd) "
+            "VALUES ('correction', ?, 'ledger-only', -0.20)",
+            (stamp,),
+        )
+    daily = report(capsys, "budget", "status")["daily"]
+    assert daily["complete"] and daily["spent_usd"] == pytest.approx(-0.20)
+    assert daily["alert_triggered"] is False
+    assert report(capsys, "cost", "--local")["budget"]["daily"]["alert_triggered"] is False
+    bars = [line.strip() for line in run(capsys, "budget", "status").splitlines() if "[" in line]
+    assert bars and all(len(bar) == 32 for bar in bars)
+
+
 @pytest.mark.parametrize("content", ["empty", "no requests table"])
 def test_override_without_monitor_records_reads_the_ledger(home, capsys, monkeypatch, content):
     override = home / "override.db"
@@ -729,7 +749,11 @@ def test_override_without_monitor_records_reads_the_ledger(home, capsys, monkeyp
         with closing(sqlite3.connect(override)) as conn:
             conn.execute("CREATE TABLE notes(x)")
     monkeypatch.setenv("TOKENPAK_DB", str(override))
+    save_budget_config(BudgetConfig(10.0, 10.0, 80.0))
     ledger(home / "budget.db", 2.0)
     assert report(capsys, "cost", "--local")["spent_usd"] == 2.0
-    assert report(capsys, "budget", "status")["monthly"] is None
-    assert "2.0" in run(capsys, "cost", "--export-csv")
+    monthly = report(capsys, "budget", "status")["monthly"]
+    assert monthly["source"] == "budget" and monthly["spent_usd"] == 2.0
+    assert monthly["alert_triggered"] is False
+    rows = list(csv.DictReader(io.StringIO(run(capsys, "cost", "--export-csv"))))
+    assert [float(row["cost_usd"]) for row in rows] == [2.0]
