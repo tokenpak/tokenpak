@@ -25,6 +25,7 @@ _ESSENTIAL_COMMANDS = {
     "start": "Start the local proxy",
     "stop": "Stop the proxy",
     "status": "Health, Spend Guard, and savings summary",
+    "last": "Inspect recent request receipts offline",
     "reroute": "Continue-vs-cold-start forecasting & TIP Handoff Paks",
     "cache-audit": "Prompt-cache hit rate & invalidation forensics",
     "cost": "API spend and token usage",
@@ -35,7 +36,7 @@ _ESSENTIAL_COMMANDS = {
 
 _INTERMEDIATE_COMMANDS = {
     "logs": "View proxy logs",
-    "stats": "Registry and cache statistics",
+    "stats": "Compression, latency and proxy statistics",
     "config": "View/edit configuration",
     "integrate": "Client-specific setup guides",
     "index": "Index files for context retrieval",

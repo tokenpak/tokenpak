@@ -36,17 +36,21 @@ def _readme_panel() -> str:
     return match.group(1).rstrip()
 
 
-def _actual_panel(tmp_home: Path) -> str:
+def _demo_output(tmp_home: Path) -> str:
     env = {
         "HOME": str(tmp_home),
+        "USERPROFILE": str(tmp_home),
+        "PYTHONIOENCODING": "utf-8",
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "NO_COLOR": "1",
         "TERM": "dumb",
     }
+    if "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
     result = subprocess.run(
         [sys.executable, "-m", "tokenpak.cli", "demo"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         cwd=str(REPO_ROOT),
         env=env,
         timeout=180,
@@ -54,12 +58,15 @@ def _actual_panel(tmp_home: Path) -> str:
     assert result.returncode == 0, (
         f"`tokenpak demo` exited {result.returncode}\n{result.stdout}\n{result.stderr}"
     )
-    lines = result.stdout.splitlines()
+    return result.stdout
+
+
+def _actual_panel(tmp_home: Path) -> str:
+    output = _demo_output(tmp_home)
+    lines = output.splitlines()
     start = next((i for i, ln in enumerate(lines) if ln.startswith("┌")), None)
     end = next((i for i, ln in enumerate(lines) if ln.startswith("└")), None)
-    assert start is not None and end is not None, (
-        f"`tokenpak demo` printed no panel:\n{result.stdout}"
-    )
+    assert start is not None and end is not None, f"`tokenpak demo` printed no panel:\n{output}"
     return "\n".join(lines[start : end + 1]).rstrip()
 
 
@@ -95,23 +102,9 @@ def test_demo_panel_states_it_is_not_a_receipt(clean_home: Path) -> None:
 
 def test_demo_next_steps_do_not_claim_zero_config(clean_home: Path) -> None:
     """`tokenpak serve … (zero-config)` contradicted setup, doctor and status."""
-    env = {
-        "HOME": str(clean_home),
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "NO_COLOR": "1",
-        "TERM": "dumb",
-    }
-    result = subprocess.run(
-        [sys.executable, "-m", "tokenpak.cli", "demo"],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=env,
-        timeout=180,
+    output = _demo_output(clean_home)
+    assert "zero-config" not in output, f"demo still advertises a zero-config path:\n{output}"
+    assert "tokenpak setup" in output, (
+        f"demo should point at setup as the first real step:\n{output}"
     )
-    assert "zero-config" not in result.stdout, (
-        f"demo still advertises a zero-config path:\n{result.stdout}"
-    )
-    assert "tokenpak setup" in result.stdout, (
-        f"demo should point at setup as the first real step:\n{result.stdout}"
-    )
+    assert "tokenpak last" in output

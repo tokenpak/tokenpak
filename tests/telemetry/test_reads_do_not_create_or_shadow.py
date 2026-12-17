@@ -23,6 +23,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -57,15 +58,25 @@ print(json.dumps(out))
 """
 
 
+def _probe_environment(home: Path) -> dict[str, str]:
+    return {
+        **{k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ},
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "PYTHONUTF8": "1",
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    }
+
+
 def _probe(home: Path, cwd: Path) -> dict:
     import json
 
     result = subprocess.run(
         [sys.executable, "-c", _PROBE],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         cwd=str(cwd),
-        env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        env=_probe_environment(home),
         timeout=180,
     )
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
@@ -115,6 +126,32 @@ def _seed_monitor_db(path: Path) -> None:
     conn.close()
 
 
+def test_savings_legacy_columns_and_escaped_path(tmp_path: Path) -> None:
+    from tokenpak.telemetry.query_dsl import get_savings_report
+
+    path = tmp_path / "report #1 %20.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("""CREATE TABLE requests (
+            timestamp TEXT, model TEXT, status_code INT, estimated_cost REAL,
+            input_tokens INT, cache_read_tokens INT, compressed_tokens INT)""")
+        conn.executemany(
+            """INSERT INTO requests VALUES (
+                datetime('now', 'localtime'), 'gpt-4o', 200, 0.01, 1000, ?, 0)""",
+            [(900,), (0,), (None,), ("bad",), (-1,)],
+        )
+        conn.commit()
+        conn.execute("INSERT INTO requests SELECT * FROM requests")
+        pending = get_savings_report(path)
+        assert pending.available and pending.observations == 5
+        assert pending.cache_hit_rate == 0.5
+        assert pending.savings_amount > 0
+        conn.commit()
+    committed = get_savings_report(path, days=10**100)
+    assert committed.observations == 10
+    assert committed.cache_hit_rate == 0.5
+    assert committed.savings_amount == 2 * pending.savings_amount
+
+
 def test_a_database_in_the_source_tree_does_not_shadow_the_home(home: Path, tmp_path: Path) -> None:
     """Resolution must answer to HOME, not to an unrelated file elsewhere on disk."""
     fake_repo = tmp_path / "checkout"
@@ -138,11 +175,10 @@ def test_telemetry_verbs_report_no_data_instead_of_a_traceback(home: Path, verb:
     result = subprocess.run(
         [sys.executable, "-m", "tokenpak.cli", verb],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         cwd=str(REPO_ROOT),
         env={
-            "HOME": str(home),
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            **_probe_environment(home),
             "NO_COLOR": "1",
             "TERM": "dumb",
             "TOKENPAK_PORT": "8899",
