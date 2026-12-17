@@ -15,9 +15,8 @@ UTC = _timezone.utc
 
 FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
 TAG_LINE_RE = re.compile(r"^tags:\s*\[(.*?)\]\s*$", re.MULTILINE)
-# A destination may hold one level of balanced parentheses: ``(Notes (draft).md)``.
-MD_LINK_RE = re.compile(r"\[[^\]]+\]\(((?:[^()]|\([^()]*\))+)\)")
-MD_TITLE_RE = re.compile(r"""\s+(?:"[^"]*"|'[^']*'|\([^()]*\))$""")
+MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+MD_TITLE_RE = re.compile(r"""\s+(?:"[^"]*"|'[^']*')$""")
 WIKI_LINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
@@ -194,13 +193,14 @@ class TeacherPackBuilder:
                     raw = raw.partition("|")[0]
                 else:
                     raw = MD_TITLE_RE.sub("", raw).strip("<>")
-                local = unquote(raw.partition("#")[0].partition("?")[0].strip())
-                if not local or local.startswith(("//", "\\\\")):
+                target = raw.partition("#")[0].partition("?")[0].strip()
+                if not target or target.startswith(("//", "\\\\", "http://", "https://")):
                     continue
-                # ``C:/notes/a.md`` is a local file, not a URI with scheme ``C``.
-                if not DRIVE_PATH_RE.match(local) and URI_SCHEME_RE.match(local):
+                # Detect a scheme before decoding, so ``Design%3A%20API.md`` stays
+                # a local file. ``C:/notes/a.md`` is a local file, not scheme ``C``.
+                if not wiki and not DRIVE_PATH_RE.match(target) and URI_SCHEME_RE.match(target):
                     continue
-                links.append((local, wiki))
+                links.append((target if wiki else unquote(target), wiki))
         return links
 
     def _validate(
@@ -238,7 +238,7 @@ class TeacherPackBuilder:
                     shown = link + ".md"
                     if _resolves(base / link, file_only=True):
                         continue
-                if _resolves(base / shown, file_only=False):
+                if _resolves(base / shown, file_only=wiki):
                     continue
                 stale_refs.append({"intent": "source-link", "ref": f"{source['path']} -> {shown}"})
 

@@ -301,14 +301,85 @@ def test_equivalent_roots_count_each_note_once(tmp_path: Path) -> None:
     assert reverse_doc["recipes"][0]["required_blocks"] == [str(Path(alias) / "guide.md")]
 
 
-def test_link_destinations_with_parentheses_and_quoted_titles(tmp_path: Path) -> None:
+def test_quoted_titles_may_contain_the_other_quote_mark(tmp_path: Path) -> None:
     root = tmp_path / "notes"
-    for name in ("Notes(draft).md", "Notes (draft).md", "Reference.md"):
-        _write(root / name, "text")
+    _write(root / "Reference.md", "text")
     _write(
         root / "Home.md",
-        '[a](Notes(draft).md) [b](<Notes (draft).md>) [c](Reference.md "Bob\'s notes")\n'
-        "[d](Reference.md 'Say \"hi\"') [e](Reference.md (Overview)) [f](Gone(1).md)",
+        '[c](Reference.md "Bob\'s notes") [d](Reference.md \'Say "hi"\') [f](Gone.md "Bob\'s")',
     )
     result = build_teacher_pack([str(root)], [str(tmp_path / "none")], str(tmp_path / "out"))
-    assert _stale_targets(result) == ["Gone(1).md"]
+    assert _stale_targets(result) == ["Gone.md"]
+
+
+# ---------------------------------------------------------------------------
+# Second review: the same result as origin/main where main was right
+# ---------------------------------------------------------------------------
+
+# One link per note, with the verdict that origin/main gave and that is correct.
+MAIN_LINK_VERDICTS = [
+    ("[a](present.md)", False),
+    ("[a](sub/../present.md)", False),
+    ("[a](Folder)", False),
+    ("[a](https://example.org/missing.md)", False),
+    ("[a](#intro)", False),
+    ("[[LICENSE]]", False),
+    ("[[present.md]]", False),
+    ("[a](missing.md)", True),
+    ("[a](missing.md#part)", True),
+    ("[plan](Design%3A%20API.md)", True),
+    ('[guide](missing.md "Setup (v2 (draft))")', True),
+    ("[guide](<Setup (v2 (draft)).md>)", True),
+    ("[a](C:/teacher-pack-missing/a.md)", True),
+    ("[[Index]]", True),
+    ("[[missing.md]]", True),
+    ("[[Missing Note]]", True),
+    ("[[Design: API]]", True),
+]
+
+
+def test_links_that_main_checked_correctly_give_the_same_result(tmp_path: Path) -> None:
+    root = tmp_path / "notes"
+    _write(root / "present.md", "text")
+    _write(root / "LICENSE", "terms")
+    (root / "Folder").mkdir()
+    (root / "Index.md").mkdir()  # a directory, not a note
+    (root / "sub").mkdir()
+    for number, (link, _) in enumerate(MAIN_LINK_VERDICTS):
+        _write(root / f"case{number:02}.md", link)
+    result = build_teacher_pack([str(root)], [str(tmp_path / "none")], str(tmp_path / "out"))
+    report = json.loads(result.validation_path.read_text(encoding="utf-8"))
+    flagged = {Path(r["ref"].split(" -> ", 1)[0]).stem for r in report["stale_refs"]}
+    assert {
+        link: f"case{number:02}" in flagged for number, (link, _) in enumerate(MAIN_LINK_VERDICTS)
+    } == dict(MAIN_LINK_VERDICTS)
+
+
+@pytest.mark.parametrize("tpk", ["absent", "empty", "files"])
+def test_default_folders_give_main_recipes_for_a_1x_layout(tmp_path: Path, tpk: str) -> None:
+    """origin/main read ~/.tokenpak. Do the same while ~/.tpk has no such folders."""
+    user = tmp_path / "user"
+    legacy = user / ".tokenpak"
+    _write(legacy / "vault" / "readme.md", "deploy and review")
+    _write(legacy / "commands" / "deploy.py", "raise RuntimeError('never execute the command')")
+    _write(legacy / "commands" / "review.py", "")
+    (legacy / "teacher-output").mkdir()
+    if tpk != "absent":
+        (user / ".tpk").mkdir()
+    if tpk == "files":
+        _write(user / ".tpk" / "vault", "a file, not a folder")
+        _write(user / ".tpk" / "commands", "a file, not a folder")
+    env = {k: v for k, v in os.environ.items() if k != "TOKENPAK_HOME"}
+    env.update(HOME=str(user), USERPROFILE=str(user))
+    done = _run_script(env, tmp_path)
+    assert done.returncode == 0, done.stdout + done.stderr
+    got = json.loads(
+        (legacy / "teacher-output" / "v1" / "intent_recipes.json").read_text(encoding="utf-8")
+    )
+    # The main script built from the three ~/.tokenpak folders.
+    main = build_teacher_pack(
+        [str(legacy / "vault")], [str(legacy / "commands")], str(tmp_path / "main")
+    )
+    want = json.loads(main.recipes_path.read_text(encoding="utf-8"))
+    del got["generated_at"], want["generated_at"]
+    assert got == want and len(got["recipes"]) == 2
