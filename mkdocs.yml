@@ -77,6 +77,7 @@ nav:
     - Proxy Setup: guides/proxy-setup.md
     - Recipe Development: guides/recipes.md
     - Telemetry & Dashboard: guides/telemetry.md
+    - Reconcile Local Costs: guides/reconcile-costs.md
     - Dashboard — Per-Mode Views: guides/dashboard-per-mode.md
     - Team Server: guides/team-server.md
     - Dispatch (v0.1-alpha preview): guides/dispatch.md

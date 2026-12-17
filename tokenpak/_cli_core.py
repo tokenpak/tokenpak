@@ -254,38 +254,15 @@ def _get_monitor_db_path() -> Optional[Path]:
 
 
 def _monitor_db_cost(period: str = "daily") -> Optional[float]:
-    """Total estimated_cost from monitor.db for *period*, or ``None``.
-
-    ``None`` means no request store exists or it could not be read. That is a
-    different fact from "you spent nothing", and rendering both as $0.0000
-    told a user with no data that we had measured their spend and it was zero.
-    """
+    """Read the same period and eligible costs as the CLI."""
     import sqlite3
-    from datetime import date, timedelta
 
-    db = _get_monitor_db_path()
-    if db is None:
-        return None
-
-    today = date.today()
-    if period == "daily":
-        since = today.isoformat()
-    elif period == "weekly":
-        since = (today - timedelta(days=6)).isoformat()
-    else:  # monthly
-        since = today.replace(day=1).isoformat()
+    from tokenpak.telemetry._spend_report import spend_view
 
     try:
-        conn = sqlite3.connect(str(db), timeout=2)
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT COALESCE(SUM(estimated_cost), 0) FROM requests WHERE timestamp >= ?",
-            (since,),
-        )
-        total = float(cur.fetchone()[0] or 0.0)
-        conn.close()
-        return total
-    except Exception:
+        with spend_view(period) as view:
+            return view.summary.spent_usd if view.summary.source == "monitor" else None
+    except (OSError, sqlite3.Error, ValueError, OverflowError):
         return None
 
 
@@ -7965,195 +7942,41 @@ def cmd_trigger_watch(args: CommandArgs) -> None:
 
 
 def _budget_tracker() -> "BudgetTracker":
+    from tokenpak.telemetry._budget_settings import BudgetSettingsError
     from tokenpak.telemetry.budget import get_budget_tracker
 
-    return get_budget_tracker()
+    try:
+        return get_budget_tracker()
+    except (BudgetSettingsError, OSError) as exc:
+        print(f"Cannot load the budget. {exc}", file=sys.stderr)
+        raise SystemExit(8) from exc
 
 
 def cmd_cost(args: CommandArgs) -> None:
-    """Show cost summary for a time period."""
-    tracker = _budget_tracker()
-    period = "monthly" if args.month else ("weekly" if args.week else "daily")
-    as_json = getattr(args, "as_json", False)
+    """Show one period of local spending with optional live session context."""
+    from tokenpak.cli._spend import cost
 
-    if args.by_model:
-        rows = tracker.by_model_summary(period=period)
-        if as_json:
-            print(
-                json.dumps(
-                    {
-                        "section": "cost",
-                        "period": period,
-                        "by_model": [dict(r) for r in rows],
-                        "total_cost_usd": round(sum(r["cost_usd"] for r in rows), 4),
-                    }
-                )
-            )
-            return
-        if not rows:
-            print(f"No spend recorded for {period} period.")
-            return
-        print(f"{'MODEL':<30} {'REQUESTS':>9} {'INPUT':>9} {'OUTPUT':>9} {'COST':>10}")
-        print("-" * 72)
-        for r in rows:
-            print(
-                f"{(r['model'] or 'unknown'):<30} "
-                f"{r['requests']:>9} "
-                f"{r['tokens_input']:>9,} "
-                f"{r['tokens_output']:>9,} "
-                f"${r['cost_usd']:>9.4f}"
-            )
-        total = sum(r["cost_usd"] for r in rows)
-        print(f"\nTotal: ${total:.4f}")
-        return
-
-    if args.export_csv:
-        print(tracker.export_csv(period=period), end="")
-        return
-
-    # Prefer monitor.db (proxy's live database) over budget tracker
-    monitor_total = _monitor_db_cost(period)
-    tracked = tracker.total_spent(period)
-    label = {"daily": "Today", "weekly": "This week", "monthly": "This month"}[period]
-
-    if monitor_total is not None and monitor_total > 0:
-        spent_usd, measured = monitor_total, True
-    elif tracked > 0:
-        spent_usd, measured = tracked, True
-    elif monitor_total is None:
-        # No request store at all — nothing has been measured.
-        spent_usd, measured = None, False
-    else:
-        # The store exists and genuinely records no spend for this period.
-        spent_usd, measured = 0.0, True
-
-    # Live proxy session cost, if available.
-    live_session = None
-    stats = _proxy_get("/stats")
-    if stats:
-        session = _json_object(stats.get("session"))
-        proxy_cost = _as_float(session.get("cost"))
-        proxy_saved = _as_float(session.get("cost_saved"))
-        saved_tokens = _as_int(session.get("saved_tokens"))
-        if proxy_cost > 0 or saved_tokens > 0:
-            live_session = {
-                "cost_usd": proxy_cost,
-                "cost_saved_usd": proxy_saved if proxy_saved > 0 else None,
-                "saved_tokens": saved_tokens if saved_tokens > 0 else None,
-            }
-
-    # Budget status per period, if configured.
-    budget = {}
-    for p in ("daily", "monthly"):
-        status = tracker.get_status(p)
-        budget[p] = status.to_dict() if status else None
-
-    if as_json:
-        print(
-            json.dumps(
-                {
-                    "section": "cost",
-                    "period": period,
-                    "available": measured,
-                    "spent_usd": spent_usd,
-                    "live_session": live_session,
-                    "budget": budget,
-                }
-            )
-        )
-        return
-
-    print(f"TokenPak Cost Summary — {label}")
-    if not measured:
-        print("  Spent:  no measurements yet — no request database exists")
-    elif spent_usd:
-        print(f"  Spent:  ${spent_usd:.4f}")
-    else:
-        print("  Spent:  $0.0000  (measured: no requests in this period)")
-
-    if live_session:
-        print("\n  Live session (proxy):")
-        print(f"    Cost:          ${live_session['cost_usd']:.4f}")
-        if live_session["cost_saved_usd"]:
-            print(f"    Cost saved:    ${live_session['cost_saved_usd']:.4f}")
-        if live_session["saved_tokens"]:
-            print(f"    Tokens saved:  {live_session['saved_tokens']:,}")
-
-    for p in ("daily", "monthly"):
-        status_dict = budget[p]
-        if status_dict:
-            alert_tag = " ⚠️  ALERT" if status_dict["alert_triggered"] else ""
-            print(
-                f"  {p.capitalize()} budget: ${status_dict['spent_usd']:.4f} / "
-                f"${status_dict['limit_usd']:.2f} ({status_dict['percent_used']:.1f}%){alert_tag}"
-            )
+    local_only = getattr(args, "local", False) or args.by_model or args.export_csv
+    stats = None if local_only else _proxy_get("/stats")
+    cost(args, stats)
 
 
 def cmd_budget_set(args: CommandArgs) -> None:
-    from tokenpak.telemetry.budget import load_budget_config, save_budget_config
+    from tokenpak.cli.commands.budget import run_budget_cmd
 
-    cfg = load_budget_config()
-    changed = False
-    if args.daily is not None:
-        cfg.daily_limit_usd = args.daily
-        changed = True
-    if args.monthly is not None:
-        cfg.monthly_limit_usd = args.monthly
-        changed = True
-    if args.alert_at is not None:
-        cfg.alert_at_percent = args.alert_at
-        changed = True
-    if args.hard_stop is not None:
-        cfg.hard_stop = args.hard_stop
-        changed = True
-    if changed:
-        save_budget_config(cfg)
-        print("Budget config saved.")
-    print(f"  Daily limit:   {f'${cfg.daily_limit_usd:.2f}' if cfg.daily_limit_usd else 'not set'}")
-    print(
-        f"  Monthly limit: {f'${cfg.monthly_limit_usd:.2f}' if cfg.monthly_limit_usd else 'not set'}"
-    )
-    print(f"  Alert at:      {cfg.alert_at_percent:.0f}%")
-    print(f"  Hard stop:     {'yes' if cfg.hard_stop else 'no'}")
+    run_budget_cmd(argparse.Namespace(**{**vars(args), "budget_cmd": "set"}))
 
 
 def cmd_budget_status(args: CommandArgs) -> None:
-    tracker = _budget_tracker()
-    printed = False
-    for period in ("daily", "monthly"):
-        status = tracker.get_status(period)
-        if status:
-            bar_width = 30
-            filled = int(bar_width * min(status.percent_used, 100) / 100)
-            bar = "█" * filled + "░" * (bar_width - filled)
-            alert_tag = " ⚠️  ALERT" if status.alert_triggered else ""
-            print(f"{period.capitalize()} budget{alert_tag}")
-            print(f"  [{bar}] {status.percent_used:.1f}%")
-            print(
-                f"  ${status.spent_usd:.4f} / ${status.limit_usd:.2f} (${status.remaining_usd:.4f} remaining)"
-            )
-            printed = True
-    if not printed:
-        print("No budget limits configured. Use `tokenpak budget set --daily N` to set one.")
+    from tokenpak.cli._spend import budget_status
+
+    budget_status(args)
 
 
 def cmd_budget_history(args: CommandArgs) -> None:
-    tracker = _budget_tracker()
-    period = "monthly" if args.month else "daily"
-    rows = tracker.list_spend(limit=args.limit, period=period)
-    if not rows:
-        print("No spend records found.")
-        return
-    print(f"{'TIMESTAMP':<22} {'MODEL':<25} {'COST':>10} {'TOKENS_IN':>10} {'TOKENS_OUT':>10}")
-    print("-" * 82)
-    for r in rows:
-        print(
-            f"{r['timestamp'][:19]:<22} "
-            f"{(r['model'] or 'unknown'):<25} "
-            f"${r['cost_usd']:>9.4f} "
-            f"{r['tokens_input']:>10,} "
-            f"{r['tokens_output']:>10,}"
-        )
+    from tokenpak.cli._spend import budget_history
+
+    budget_history(args)
 
 
 # ── Forecast (Burn Rate & Cost Projections) ──────────────────────────────────
@@ -8544,8 +8367,10 @@ def _build_goals_parser(sub: Subparsers) -> None:
 
 def _build_cost_parser(sub: Subparsers) -> None:
     p_cost = sub.add_parser("cost", help="Show API cost summary")
-    p_cost.add_argument("--week", action="store_true", help="Show weekly totals")
-    p_cost.add_argument("--month", action="store_true", help="Show monthly totals")
+    periods = p_cost.add_mutually_exclusive_group()
+    periods.add_argument("--week", action="store_true", help="Show the last seven calendar days")
+    periods.add_argument("--month", action="store_true", help="Show this month through today")
+    p_cost.add_argument("--local", action="store_true", help="Skip the live proxy session lookup")
     p_cost.add_argument("--by-model", action="store_true", help="Break down by model")
     cost_output_group = p_cost.add_mutually_exclusive_group()
     cost_output_group.add_argument("--export-csv", action="store_true", help="Export as CSV")
@@ -8560,8 +8385,38 @@ def _build_cost_parser(sub: Subparsers) -> None:
     # Subcommands for cost
     cost_sub = p_cost.add_subparsers(dest="cost_subcmd")
     p_show_budget = cost_sub.add_parser("show-budget", help="Show budget status and alerts")
-    p_show_budget.add_argument("--config", help="Path to tokenpak config file")
+    p_show_budget.add_argument("--config", help="Inspect legacy cost_budget limits in a JSON file")
+    p_show_budget.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit one JSON report",
+    )
     p_show_budget.set_defaults(func=cmd_cost_show_budget)
+
+
+def _budget_percentage(raw: str) -> float:
+    value = float(raw.strip().removesuffix("%"))
+    if not 0 <= value <= 100:
+        raise argparse.ArgumentTypeError("expected a percentage from 0 to 100")
+    return value
+
+
+def _budget_limit(raw: str) -> float:
+    import math
+
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("expected a positive, finite USD amount")
+    return value
+
+
+def _history_limit(raw: str) -> int:
+    value = int(raw)
+    if not 1 <= value <= sys.maxsize:
+        raise argparse.ArgumentTypeError("expected a positive number of rows")
+    return value
 
 
 def _build_budget_parser(sub: Subparsers) -> None:
@@ -8571,26 +8426,44 @@ def _build_budget_parser(sub: Subparsers) -> None:
     bsub = p_budget.add_subparsers(dest="budget_cmd", required=False)
 
     p_set = bsub.add_parser("set", help="Configure budget limits")
-    p_set.add_argument("--daily", type=float, metavar="USD", help="Daily spend limit in USD")
-    p_set.add_argument("--monthly", type=float, metavar="USD", help="Monthly spend limit in USD")
     p_set.add_argument(
-        "--alert-at", type=float, metavar="PCT", help="Alert threshold %% (default 80)"
+        "--daily", type=_budget_limit, metavar="USD", help="Daily spend limit in USD"
     )
     p_set.add_argument(
-        "--hard-stop", action="store_true", default=None, help="Block requests when limit exceeded"
+        "--monthly", type=_budget_limit, metavar="USD", help="Monthly spend limit in USD"
+    )
+    p_set.add_argument(
+        "--alert-at", type=_budget_percentage, metavar="PCT", help="Alert threshold %% (default 80)"
+    )
+    p_set.add_argument(
+        "--hard-stop",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Store the limit preference for enforcing clients. This does not enable proxy blocking.",
     )
     p_set.set_defaults(func=cmd_budget_set)
 
-    bsub.add_parser("status", help="Show current budget status").set_defaults(
-        func=cmd_budget_status
+    p_clear = bsub.add_parser("clear", help="Remove a limit without deleting spend history")
+    p_clear.add_argument("target", choices=("daily", "monthly", "all"))
+    p_clear.set_defaults(func=run_budget_cmd)
+
+    p_alert = bsub.add_parser("alert", help="Read or change the alert percentage")
+    p_alert.add_argument(
+        "--at", type=_budget_percentage, metavar="PCT", help="Alert threshold from 0 to 100"
     )
-    bsub.add_parser("show", help="Alias for status — show current budget status").set_defaults(
-        func=cmd_budget_status
-    )
+    p_alert.set_defaults(func=run_budget_cmd)
+
+    for name in ("status", "show"):
+        p_status = bsub.add_parser(name, help="Show current budget status")
+        p_status.add_argument(
+            "--json", dest="as_json", action="store_true", help="Emit one JSON report"
+        )
+        p_status.set_defaults(func=cmd_budget_status)
 
     p_hist = bsub.add_parser("history", help="Show recent spend records")
-    p_hist.add_argument("--limit", type=int, default=20)
+    p_hist.add_argument("--limit", type=_history_limit, default=20)
     p_hist.add_argument("--month", action="store_true", help="Show this month")
+    p_hist.add_argument("--json", dest="as_json", action="store_true", help="Emit a JSON report")
     p_hist.set_defaults(func=cmd_budget_history)
 
     p_intelligence = bsub.add_parser(
@@ -11091,8 +10964,14 @@ def cmd_monitor(args: CommandArgs) -> None:
 
 
 def cmd_cost_show_budget(args: CommandArgs) -> int:
-    """Show budget status and spending progress."""
+    """Show active limits or inspect an explicit legacy cost_budget file."""
     import json
+    import math
+
+    if not getattr(args, "config", None):
+        cmd_budget_status(args)
+        return 0
+    machine = getattr(args, "as_json", False)
 
     try:
         from tokenpak.telemetry.costs.budget_tracker import BudgetTracker
@@ -11106,7 +10985,7 @@ def cmd_cost_show_budget(args: CommandArgs) -> int:
     config = BudgetConfigInput()
     if config_path:
         try:
-            with open(config_path) as f:
+            with open(config_path, encoding="utf-8-sig") as f:
                 config_data = json.load(f)
                 raw_config = (
                     config_data.get("cost_budget") if isinstance(config_data, dict) else None
@@ -11123,12 +11002,22 @@ def cmd_cost_show_budget(args: CommandArgs) -> int:
                         config["weekly_limit"] = float(weekly_limit)
                     if isinstance(enabled, bool):
                         config["enabled"] = enabled
-        except Exception as e:
-            print(f"Error loading config: {e}")
+                    for limit in (config.get("daily_limit"), config.get("weekly_limit")):
+                        if limit is not None and (not math.isfinite(limit) or limit < 0):
+                            raise ValueError("invalid legacy limit")
+        except (OSError, ValueError, OverflowError, RecursionError):
+            message = "Cannot load cost_budget. Check the JSON file and its limits."
+            if machine:
+                print(json.dumps({"available": False, "error": message}))
+            else:
+                print(message, file=sys.stderr)
             return 1
 
     tracker = BudgetTracker(config)
     summary = tracker.get_budget_summary()
+    if machine:
+        print(json.dumps({"source": "cost_budget", **summary}, allow_nan=False))
+        return 0
 
     print("\n📊 TokenPak Budget Status\n" + "=" * 40)
     if not summary.get("enabled"):

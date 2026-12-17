@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read and safely edit the active budget_config.yaml across CLI and SDK callers."""
+
+from __future__ import annotations
+
+import importlib
+import math
+import os
+import tempfile
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from tokenpak import _paths
+
+
+class BudgetSettingsError(ValueError):
+    """An invalid budget setting or a file that cannot be edited safely."""
+
+
+def settings_path() -> Path:
+    # A scoped profile must never inherit or overwrite a real user's limits.
+    if os.environ.get("TOKENPAK_HOME", "").strip():
+        return _paths.write_home() / "budget_config.yaml"
+    return (
+        _paths.resolve_existing("budget_config.yaml") or _paths.write_home() / "budget_config.yaml"
+    )
+
+
+def validate_settings(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize known fields and preserve additional settings from other clients."""
+    result = dict(data)
+    for key in ("daily_limit_usd", "monthly_limit_usd", "alert_at_percent", "warn_at_percent"):
+        if key not in data:
+            continue
+        raw = data[key]
+        percent = key.endswith("_percent")
+        if raw is None and not percent:
+            continue
+        message = f"{key} must be " + ("between 0 and 100" if percent else "a positive USD amount")
+        if isinstance(raw, bool) or not isinstance(raw, (str, float, int)):
+            raise BudgetSettingsError(message)
+        try:
+            value = float(raw)
+        except (ValueError, OverflowError) as exc:
+            raise BudgetSettingsError(message) from exc
+        if not math.isfinite(value) or (not 0 <= value <= 100 if percent else value <= 0):
+            raise BudgetSettingsError(message)
+        result[key] = value
+    if "hard_stop" in data and not isinstance(data["hard_stop"], bool):
+        raise BudgetSettingsError("hard_stop must be a boolean")
+    return result
+
+
+def _document(path: Path) -> dict[str, Any]:
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise BudgetSettingsError("budget_config.yaml points to a missing file") from None
+        return {}
+    except (yaml.YAMLError, ValueError, RecursionError, OverflowError) as exc:
+        # Parser errors can include private source lines.
+        raise BudgetSettingsError(
+            "Cannot parse budget_config.yaml. Check its YAML and UTF-8 encoding."
+        ) from exc
+    if not isinstance(data, dict) or not all(isinstance(key, str) for key in data):
+        raise BudgetSettingsError("budget_config.yaml must contain a mapping with text keys")
+    return data
+
+
+def read_settings(path: Path) -> dict[str, Any]:
+    return validate_settings(_document(path))
+
+
+@contextmanager
+def _settings_lock() -> Iterator[None]:
+    """Keep a stable lock across resolution, read, merge and replacement."""
+    root = _paths.ensure_home()
+    with (root / ".budget_config.lock").open("a+b") as lock:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                if os.name == "nt":
+                    windows = importlib.import_module("msvcrt")
+                    lock.seek(0)
+                    windows.locking(lock.fileno(), windows.LK_NBLCK, 1)
+                else:
+                    posix = importlib.import_module("fcntl")
+                    posix.flock(lock, posix.LOCK_EX | posix.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError) as exc:
+                if time.monotonic() >= deadline:
+                    raise BudgetSettingsError(
+                        "The budget configuration is busy. Try again."
+                    ) from exc
+                time.sleep(0.025)
+        yield
+
+
+def update_settings(
+    resolve: Callable[[], Path],
+    changes: Mapping[str, Any],
+    *,
+    remove: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Refuse malformed files and replace only a validated, flushed document."""
+    updates = validate_settings(changes)
+    with _settings_lock():
+        path = resolve()
+        # Updating the bad field explicitly can repair an old invalid numeric value.
+        data = _document(path)
+        for key in remove:
+            data.pop(key, None)
+        data.update(updates)
+        data = validate_settings(data)
+        target = path.resolve()
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        payload = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+        temp: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=target.parent, prefix=".budget-", delete=False
+            ) as stream:
+                temp = Path(stream.name)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            _paths.secure_file(temp)
+            os.replace(temp, target)
+            temp = None
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+        return data

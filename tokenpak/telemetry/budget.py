@@ -21,14 +21,21 @@ __all__ = (
 )
 
 
+import math
 import sqlite3
 import threading
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
-import yaml
+from tokenpak.telemetry._budget_settings import (
+    read_settings,
+    settings_path,
+    update_settings,
+    validate_settings,
+)
+from tokenpak.telemetry._spend_report import COLUMNS, period_bounds
 
 # ---------------------------------------------------------------------------
 # Data classes
@@ -42,7 +49,7 @@ class BudgetConfig:
     daily_limit_usd: Optional[float] = None
     monthly_limit_usd: Optional[float] = None
     alert_at_percent: float = 80.0  # Alert when this % of budget is consumed
-    hard_stop: bool = False  # If True, block requests when budget exceeded
+    hard_stop: bool = False  # Preference for clients that enforce budget limits
 
     def to_dict(self) -> dict[str, float | bool | None]:
         return {
@@ -54,6 +61,7 @@ class BudgetConfig:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "BudgetConfig":
+        d = validate_settings(d)
         return cls(
             daily_limit_usd=d.get("daily_limit_usd"),
             monthly_limit_usd=d.get("monthly_limit_usd"),
@@ -241,6 +249,13 @@ class BudgetTracker:
                 "record_spend requires a non-empty request_id; refusing to "
                 "fabricate one (fabricated ids collide and corrupt budget totals)"
             )
+        try:
+            amount = float(cost_usd)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Expected a finite, nonnegative USD amount.") from exc
+        if isinstance(cost_usd, bool) or not math.isfinite(amount) or amount < 0:
+            raise ValueError("Expected a finite, nonnegative USD amount.")
+        cost_usd = amount
         ts = timestamp or datetime.now()
         rid = request_id
         record = SpendRecord(
@@ -269,27 +284,19 @@ class BudgetTracker:
     # Read
     # -----------------------------------------------------------------------
 
-    def total_spent(self, period: str = "daily") -> float:
-        """Return total spend for the given period ('daily' or 'monthly')."""
-        conn = self._conn()
-        if period == "daily":
-            since = date.today().isoformat()
-            fmt = "date(timestamp) >= ?"
-        elif period == "monthly":
-            since = date.today().strftime("%Y-%m")
-            fmt = "strftime('%Y-%m', timestamp) >= ?"
-        elif period == "weekly":
-            since = (date.today() - timedelta(days=6)).isoformat()
-            fmt = "date(timestamp) >= ?"
-        else:
-            # all-time
-            row = conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM tp_spend").fetchone()
-            return float(row[0])
+    @staticmethod
+    def _period_filter(period: str | None) -> tuple[str, tuple[str, ...]]:
+        if period is None or period not in {"daily", "weekly", "monthly"}:
+            return "", ()
+        return "timestamp >= ? AND timestamp < ?", period_bounds(period, date.today())
 
-        row = conn.execute(
-            f"SELECT COALESCE(SUM(cost_usd), 0) FROM tp_spend WHERE {fmt}", (since,)
-        ).fetchone()
-        return float(row[0])
+    def total_spent(self, period: str = "daily") -> float:
+        """Sum today, the last seven calendar days, month to date, or all time."""
+        query = "SELECT COALESCE(SUM(cost_usd), 0) FROM tp_spend"
+        condition, params = self._period_filter(period)
+        if condition:
+            query += " WHERE " + condition
+        return float(self._conn().execute(query, params).fetchone()[0])
 
     def get_status(self, period: str = "daily") -> Optional[BudgetStatus]:
         """Return BudgetStatus for the period, or None if no limit is configured."""
@@ -328,18 +335,9 @@ class BudgetTracker:
         agent: Optional[str] = None,
     ) -> list[SpendRow]:
         """List spend records with optional filters."""
-        conditions: list[str] = []
-        params: list[Any] = []
-
-        if period == "daily":
-            conditions.append("date(timestamp) = ?")
-            params.append(date.today().isoformat())
-        elif period == "monthly":
-            conditions.append("strftime('%Y-%m', timestamp) = ?")
-            params.append(date.today().strftime("%Y-%m"))
-        elif period == "weekly":
-            conditions.append("date(timestamp) >= ?")
-            params.append((date.today() - timedelta(days=6)).isoformat())
+        condition, dates = self._period_filter(period)
+        conditions = [condition] if condition else []
+        params: list[Any] = list(dates)
 
         if model:
             conditions.append("model = ?")
@@ -370,16 +368,8 @@ class BudgetTracker:
 
     def by_model_summary(self, period: Optional[str] = None) -> list[ModelSpendSummary]:
         """Return spend grouped by model."""
-        conditions: list[str] = []
-        params: list[Any] = []
-        if period == "daily":
-            conditions.append("date(timestamp) = ?")
-            params.append(date.today().isoformat())
-        elif period == "monthly":
-            conditions.append("strftime('%Y-%m', timestamp) = ?")
-            params.append(date.today().strftime("%Y-%m"))
-
-        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        condition, params = self._period_filter(period)
+        where = "WHERE " + condition if condition else ""
         rows = (
             self._conn()
             .execute(
@@ -413,13 +403,16 @@ class BudgetTracker:
         import csv
         import io
 
-        rows = self.list_spend(limit=100_000, period=period)
-        if not rows:
-            return "request_id,timestamp,model,cost_usd,tokens_input,tokens_output,agent\n"
+        condition, params = self._period_filter(period)
+        where = "WHERE " + condition if condition else ""
+        rows = self._conn().execute(
+            f"SELECT {', '.join(COLUMNS)} FROM tp_spend {where} ORDER BY timestamp DESC, rowid DESC",
+            params,
+        )
         buf = io.StringIO()
-        w = csv.DictWriter(buf, fieldnames=rows[0].keys())
-        w.writeheader()
-        w.writerows(rows)
+        writer = csv.writer(buf)
+        writer.writerow(COLUMNS)
+        writer.writerows(rows)
         return buf.getvalue()
 
     def prune(self, days: int = 90) -> int:
@@ -442,47 +435,14 @@ class BudgetTracker:
 # ---------------------------------------------------------------------------
 
 
-def _budget_config_read_path() -> Optional[Path]:
-    """Existing budget config in any read home, or ``None``.
-
-    Was hardcoded to ``~/.tokenpak/budget_config.yaml``, which ignored both
-    ``TOKENPAK_HOME`` and the canonical home.
-    """
-    from tokenpak import _paths
-
-    return _paths.resolve_existing("budget_config.yaml")
-
-
-def _budget_config_write_path() -> Path:
-    """Where a new budget config is written: the canonical home, always."""
-    from tokenpak import _paths
-
-    return _paths.write_home() / "budget_config.yaml"
-
-
 def load_budget_config() -> BudgetConfig:
-    p = _budget_config_read_path()
-    if p is None or not p.exists():
-        return BudgetConfig()
-    try:
-        with open(p) as f:
-            data = yaml.safe_load(f) or {}
-        return BudgetConfig.from_dict(data)
-    except Exception:
-        return BudgetConfig()
+    """Read validated limits without creating a configuration or spend ledger."""
+    return BudgetConfig.from_dict(read_settings(settings_path()))
 
 
 def save_budget_config(cfg: BudgetConfig) -> None:
-    from tokenpak import _paths
-
-    # Update in place if a config already exists somewhere; otherwise create
-    # it canonically. Never fork state by writing a second copy.
-    p = _budget_config_read_path() or _budget_config_write_path()
-    _paths.ensure_home()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "w") as f:
-        yaml.dump(cfg.to_dict(), f, default_flow_style=False)
-    _paths.secure_file(p)
+    """Save known settings and preserve fields supplied by other tools."""
+    update_settings(settings_path, cfg.to_dict())
 
 
 # ---------------------------------------------------------------------------
