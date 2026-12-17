@@ -59,7 +59,13 @@ def _budgets(today: date, selected: str = "", active: SpendView | None = None) -
                 percent = round(ratio, 1)
             # Decide inclusive thresholds on the decimal amounts, never on the
             # rounded or binary float ratio or float sum shown beside them.
-            reached = compare_share(spent if exact is None else exact, limit, cfg.alert_at_percent)
+            amount = spent if exact is None else exact
+            reached = compare_share(amount, limit, cfg.alert_at_percent)
+            valid = compare_share(0, limit, cfg.alert_at_percent) is not None
+            if reached is None and amount < 0 and valid:
+                # Ledger corrections alone can total below zero, which is below
+                # any threshold that a valid limit and percentage define.
+                reached = -1
             if reached is not None and reached >= 0:
                 alert = True
             elif reached is not None and not totals.unpriced:
@@ -93,7 +99,7 @@ def _show_budgets(budget: dict[str, Any]) -> None:
         if remaining is not None:
             print(f"    ${remaining:.4f} remaining")
         if percent is not None:
-            filled = int(min(100.0, percent) * 0.3)
+            filled = int(min(100.0, max(0.0, percent)) * 0.3)
             print(f"    [{'#' * filled}{'-' * (30 - filled)}]")
         print(f"    Source: {entry['source']} | Alert at {entry['alert_at_percent']:g}%")
         if entry["unpriced"]:
