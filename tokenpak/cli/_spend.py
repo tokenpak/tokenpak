@@ -15,7 +15,7 @@ from datetime import date, datetime
 from typing import Any, Iterator
 
 from tokenpak.cli.exit_codes import EXIT_CORRUPT_STATE
-from tokenpak.telemetry._budget_settings import BudgetSettingsError
+from tokenpak.telemetry._budget_settings import BudgetSettingsError, compare_share
 from tokenpak.telemetry._spend_report import COLUMNS, PeriodSpend, spend_view
 from tokenpak.telemetry.budget import load_budget_config
 
@@ -57,9 +57,12 @@ def _budgets(today: date, selected: str = "", active: PeriodSpend | None = None)
             ratio = spent / limit * 100
             if math.isfinite(ratio):
                 percent = round(ratio, 1)
-            if ratio >= cfg.alert_at_percent:
+            # Decide inclusive thresholds on the decimal amounts, never on the
+            # rounded or binary float ratio shown beside them.
+            reached = compare_share(spent, limit, cfg.alert_at_percent)
+            if reached is not None and reached >= 0:
                 alert = True
-            elif not totals.unpriced:
+            elif reached is not None and not totals.unpriced:
                 alert = False
         result[period] = {
             **totals.coverage(),
