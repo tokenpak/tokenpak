@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional, cast
 
-from tokenpak.vault._atomic import _atomic_write
+from tokenpak.vault._atomic import _atomic_write, _read_published_text
 
 # ---------------------------------------------------------------------------
 # File classification
@@ -215,7 +215,7 @@ def index_directory(
     old_blocks: dict[str, _BlockMetadata] = {}
     if index_file.exists():
         try:
-            old_data = cast(dict[str, object], json.loads(index_file.read_text()))
+            old_data = cast(dict[str, object], json.loads(_read_published_text(index_file)))
             old_blocks = cast(dict[str, _BlockMetadata], old_data.get("blocks", {}))
         except Exception:
             pass

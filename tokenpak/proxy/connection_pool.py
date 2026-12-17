@@ -415,7 +415,6 @@ class ConnectionPool:
         behavior for existing callers and tests.
         """
         cfg = self._config
-        now = time.monotonic() if hasattr(time, "monotonic") else time.time()
         key = (netloc, session_key)
         result: Optional[httpx.Client] = None
         self._kick_cleanup()
@@ -432,11 +431,15 @@ class ConnectionPool:
             # "idle" plus an active lease means a long-running request, not
             # reclaimable garbage. A zero-reference client has no in-flight
             # user, so close it now instead of accumulating it for 900 seconds.
+            # Sample under the lock so a waiting checkout cannot overwrite
+            # a newer release timestamp. At the deadline the client is idle,
+            # even if a zero timeout and release share the same clock tick.
+            now = time.monotonic()
             idle_cutoff = now - cfg.session_client_idle_seconds
             stale_keys = [
                 k
                 for k, (c, last) in self._session_clients.items()
-                if last < idle_cutoff and self._session_client_refs.get(c, 0) <= 0
+                if last <= idle_cutoff and self._session_client_refs.get(c, 0) <= 0
             ]
             for k in stale_keys:
                 client, _ = self._session_clients[k]
@@ -557,11 +560,10 @@ class ConnectionPool:
         """Re-stamp a session client's last_used after a request completes,
         so long-running streams don't age it into the idle reaper's window."""
         key = (netloc, session_key)
-        now = time.monotonic()
         with self._session_lock:
             entry = self._session_clients.get(key)
             if entry is not None:
-                self._session_clients[key] = (entry[0], now)
+                self._session_clients[key] = (entry[0], time.monotonic())
 
     def _retire(self, client: httpx.Client) -> None:
         """Queue *client* to be closed after the in-flight grace period."""

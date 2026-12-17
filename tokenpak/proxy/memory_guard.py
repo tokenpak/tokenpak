@@ -116,7 +116,12 @@ def memory_measurement_support() -> dict[str, Any]:
             "supported": supported,
             "platform": platform_name,
             "source": "psutil" if supported else None,
-            "reason": None if supported else "psutil is required for memory measurement",
+            "reason": (
+                None
+                if supported
+                else "psutil is required for memory measurement. "
+                "Install tokenpak[serve] or psutil in the proxy environment and restart the proxy."
+            ),
         }
 
     return {

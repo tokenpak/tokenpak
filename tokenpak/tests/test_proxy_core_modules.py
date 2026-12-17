@@ -551,11 +551,16 @@ class TestConnectionPoolInit:
 
         pool = ConnectionPool()
 
-        mock_client = MagicMock()
-        pool._clients["api.anthropic.com"] = mock_client
+        # The pool skips clients already closed by their transport. An
+        # unconfigured MagicMock.is_closed is truthy and skips the open path.
+        open_client = MagicMock(is_closed=False)
+        closed_client = MagicMock(is_closed=True)
+        pool._clients["api.anthropic.com"] = open_client
+        pool._clients["api.openai.com"] = closed_client
 
         pool.close()
-        mock_client.close.assert_called_once()
+        open_client.close.assert_called_once_with()
+        closed_client.close.assert_not_called()
         assert pool.active_providers == []
 
 

@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
-from tokenpak.vault._atomic import _atomic_write
+from tokenpak.vault._atomic import _atomic_write, _read_published_text
 
 if TYPE_CHECKING:
     from tokenpak.vault.slicer import SliceRecord
@@ -147,11 +147,11 @@ class BlockStore:
 
     def _load(self) -> None:
         path = Path(self._path).expanduser()
-        if not path.exists():
-            return
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(_read_published_text(path))
             self._blocks = {bid: BlockRecord.from_dict(bd) for bid, bd in data.items()}
+        except FileNotFoundError:
+            return
         except (json.JSONDecodeError, KeyError, TypeError):
             self._blocks = {}
 
@@ -289,16 +289,16 @@ class SliceStore:
         from tokenpak.vault.slicer import SliceRecord
 
         path = Path(self._path).expanduser()
-        if not path.exists():
-            return
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(_read_published_text(path))
             for sid, d in data.items():
                 r = SliceRecord(**d)
                 self._slices[sid] = r
                 self._parent_index.setdefault(r.parent_block_id, [])
                 if sid not in self._parent_index[r.parent_block_id]:
                     self._parent_index[r.parent_block_id].append(sid)
+        except FileNotFoundError:
+            return
         except (json.JSONDecodeError, KeyError, TypeError):
             self._slices = {}
             self._parent_index = {}
