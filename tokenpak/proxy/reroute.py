@@ -41,6 +41,7 @@ from typing import Any, Literal, Mapping, Optional, Union
 
 from tokenpak import _json_output, _paths
 from tokenpak.proxy._monitor_usage import history_select as _history_select
+from tokenpak.proxy._request_text import output_limit, request_messages, request_parts
 
 RerouteMode = Literal["off", "advise", "enforce"]
 RerouteAction = Literal["continue", "warn_reroute", "reroute"]
@@ -443,11 +444,12 @@ def _message_text(msg: Any) -> str:
 
 
 def has_reroute_skip_directive(body: Mapping[str, Any]) -> bool:
-    """Return True if the latest user message starts with ``[TIP: reroute=skip]`` / ``allow=once``."""
-    msgs = body.get("messages")
-    if not isinstance(msgs, list) or not msgs:
-        return False
-    for msg in reversed(msgs):
+    """Return True if the latest user turn starts with ``[TIP: reroute=skip]`` / ``allow=once``.
+
+    Reads Messages and Chat ``messages`` and Responses ``input`` (a string or a list of
+    items), the same turns the Spend Guard TIP header parser strips the directive from.
+    """
+    for msg in reversed(request_messages(body)):
         if isinstance(msg, Mapping) and msg.get("role") == "user":
             txt = _message_text(msg)
             return bool(_REROUTE_SKIP_RE.match(txt))
@@ -569,59 +571,12 @@ def decompose_request_tokens(body: Mapping[str, Any]) -> tuple[int, int, int, bo
     """Return ``(system_and_tools_tokens, history_tokens, current_turn_tokens, has_cache_markers)``."""
     from tokenpak.proxy.token_cache import count_tokens
 
+    counts = {"system": 0, "history": 0, "current": 0}
     has_cache_markers = False
-    sys_tokens = 0
-    system = body.get("system", "")
-    if isinstance(system, str):
-        sys_tokens += count_tokens(system)
-    elif isinstance(system, list):
-        for block in system:
-            if isinstance(block, Mapping):
-                if block.get("cache_control"):
-                    has_cache_markers = True
-                txt = block.get("text", "")
-                if isinstance(txt, str):
-                    sys_tokens += count_tokens(txt)
-            elif isinstance(block, str):
-                sys_tokens += count_tokens(block)
-
-    for tool in body.get("tools") or []:
-        if not isinstance(tool, Mapping):
-            continue
-        if tool.get("cache_control"):
-            has_cache_markers = True
-        sys_tokens += count_tokens(str(tool.get("name", "")))
-        sys_tokens += count_tokens(str(tool.get("description", "")))
-        schema = tool.get("input_schema") or tool.get("parameters")
-        if isinstance(schema, Mapping):
-            sys_tokens += count_tokens(json.dumps(schema, separators=(",", ":")))
-
-    msgs = body.get("messages") or []
-    hist_tokens = 0
-    cur_tokens = 0
-    if isinstance(msgs, list) and msgs:
-        for i, msg in enumerate(msgs):
-            if not isinstance(msg, Mapping):
-                continue
-            content = msg.get("content", "")
-            toks = 0
-            if isinstance(content, str):
-                toks = count_tokens(content)
-            elif isinstance(content, list):
-                for block in content:
-                    if isinstance(block, Mapping):
-                        if block.get("cache_control"):
-                            has_cache_markers = True
-                        txt = block.get("text") or block.get("content") or ""
-                        toks += count_tokens(str(txt))
-                    elif isinstance(block, str):
-                        toks += count_tokens(block)
-            if i < len(msgs) - 1:
-                hist_tokens += toks
-            else:
-                cur_tokens += toks
-
-    return sys_tokens, hist_tokens, cur_tokens, has_cache_markers
+    for section, text, marked in request_parts(body):
+        counts[section] += count_tokens(text)
+        has_cache_markers |= marked
+    return counts["system"], counts["history"], counts["current"], has_cache_markers
 
 
 def _parse_iso_epoch(ts: str) -> Optional[float]:
@@ -760,8 +715,7 @@ def build_reroute_handoff_pak(
         PakSubtype,
     )
 
-    values = body.get("messages")
-    msgs = values if isinstance(values, list) else []
+    msgs = request_messages(body)
     last_user = ""
     recent_assistant: list[str] = []
     files_seen: set[str] = set()
@@ -935,18 +889,17 @@ def evaluate_reroute(
     caching_active = has_cache_markers or cache_state in ("warm", "expired")
 
     # Calibrated per-turn output estimate (reuses PR #719 empirical-Bayes estimator)
-    output_p50 = 600
+    limit = output_limit(body)
+    output_p50 = min(600, limit) if limit is not None else 600
     if db_path:
         try:
             from tokenpak.proxy.forecast_endpoint import estimate_output_tokens
 
-            out_50, _, _, _ = estimate_output_tokens(
-                model, body.get("max_tokens"), db_path, session_id=session_id
-            )
+            out_50, _, _, _ = estimate_output_tokens(model, limit, db_path, session_id=session_id)
             if out_50 > 0:
                 output_p50 = int(out_50)
         except Exception:
-            output_p50 = 600
+            pass  # Keep the capped fallback when calibration is unavailable.
 
     # Topic drift
     if drift_override is not None:
@@ -960,9 +913,8 @@ def evaluate_reroute(
             score=round(d_score, 4), label=d_label, reason="explicit_drift_override"
         )
     else:
-        values = body.get("messages")
-        msgs = values if isinstance(values, list) else []
-        drift = compute_topic_drift(msgs, drift_threshold=cfg.drift_threshold)
+        # Responses input is read as turns; the provider-bound request is unchanged.
+        drift = compute_topic_drift(request_messages(body), drift_threshold=cfg.drift_threshold)
 
     # Effective compact TIP Handoff Pak size
     if hist_tok == 0:

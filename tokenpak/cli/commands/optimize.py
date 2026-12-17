@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from tokenpak._proxy_url import proxy_base_url as _proxy_base_url
+from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -86,7 +87,7 @@ def _db_connect() -> Optional[sqlite3.Connection]:
     db = Path(_monitor_db())
     if not db.exists():
         return None
-    conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+    conn = sqlite3.connect(readonly_uri(db), uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 

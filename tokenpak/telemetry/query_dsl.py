@@ -155,11 +155,13 @@ def _get_conn(db_path: str | Path | None = None) -> sqlite3.Connection:
     Callers translate ``TelemetryUnavailable`` into their own unavailable
     value rather than propagating a stack trace to a user's terminal.
     """
+    from tokenpak.telemetry._sqlite_uri import readonly_uri
+
     resolved = Path(db_path) if db_path else _default_db_path()
     if resolved is None or not resolved.exists():
         raise TelemetryUnavailable(f"no telemetry store at {resolved}")
     try:
-        conn = sqlite3.connect(resolved.resolve().as_uri() + "?mode=ro", uri=True)
+        conn = sqlite3.connect(readonly_uri(resolved), uri=True)
     except (OSError, RuntimeError, sqlite3.Error) as exc:
         raise TelemetryUnavailable(f"cannot read {resolved}: {exc}") from exc
     conn.row_factory = sqlite3.Row
@@ -176,6 +178,20 @@ def _date_cutoff(days: int) -> str:
     monitor-backed CLI paths (``_cli_core._monitor_db_savings`` et al.).
     """
     return (date.today() - timedelta(days=days)).isoformat()
+
+
+def _date_window(days: int) -> tuple[str, str]:
+    """Return ``[start, stop)`` ISO dates for the last ``days`` local dates, including today.
+
+    Every windowed query in this module uses these bounds, so reports that
+    combine them describe the same requests: ``days=1`` is today only, and
+    rows dated after today are excluded. Plain dates compare correctly
+    against the local ISO-8601 ``requests.timestamp`` text. A value below 1
+    counts as 1, and a window longer than the calendar starts at its first date.
+    """
+    today = date.today().toordinal()
+    first = max(1, today - max(1, int(days)) + 1)
+    return date.fromordinal(first).isoformat(), date.fromordinal(today + 1).isoformat()
 
 
 def _iso_to_epoch(ts: str | None) -> float:
@@ -223,19 +239,19 @@ def get_cost_summary(db_path: str | Path | None = None, days: int = 30) -> CostS
     except TelemetryUnavailable:
         return CostSummary(period_days=days)
     try:
-        since = _date_cutoff(days)
+        window = _date_window(days)
         cur = conn.cursor()
         try:
             cur.execute(
                 "SELECT COALESCE(SUM(estimated_cost),0) FROM requests "
-                "WHERE timestamp >= ? AND status_code < 400",
-                (since,),
+                "WHERE timestamp >= ? AND timestamp < ? AND status_code < 400",
+                window,
             )
             total = cur.fetchone()[0] or 0.0
             cur.execute(
                 "SELECT model, COALESCE(SUM(estimated_cost),0) as cost FROM requests "
-                "WHERE timestamp >= ? AND status_code < 400 GROUP BY model",
-                (since,),
+                "WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 GROUP BY model",
+                window,
             )
             by_model = {(r["model"] or "unknown"): (r["cost"] or 0.0) for r in cur.fetchall()}
             by_provider: dict[str, float] = {}
@@ -244,9 +260,9 @@ def get_cost_summary(db_path: str | Path | None = None, days: int = 30) -> CostS
                 by_provider[provider] = by_provider.get(provider, 0.0) + cost
             cur.execute(
                 "SELECT DATE(timestamp) as d, COALESCE(SUM(estimated_cost),0) as cost "
-                "FROM requests WHERE timestamp >= ? AND status_code < 400 "
+                "FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 "
                 "GROUP BY d ORDER BY d",
-                (since,),
+                window,
             )
             daily = [{"date": r["d"], "cost": r["cost"] or 0.0} for r in cur.fetchall()]
         except sqlite3.OperationalError as exc:
@@ -264,28 +280,39 @@ def get_cost_summary(db_path: str | Path | None = None, days: int = 30) -> CostS
         conn.close()
 
 
-def get_model_usage(db_path: str | Path | None = None, days: int = 30) -> list[ModelUsage]:
-    """Query per-model token usage from the monitor DB."""
+def get_model_usage(
+    db_path: str | Path | None = None, days: int = 30, *, strict: bool = False
+) -> list[ModelUsage]:
+    """Count successful requests across the last N local dates, including today.
+
+    Strict readers need to distinguish an unreadable store from a measured zero.
+    Existing callers still get an empty list for absent or legacy schemas.
+    """
     try:
         conn = _get_conn(db_path)
     except TelemetryUnavailable:
+        if strict:
+            raise
         return []
     try:
-        since = _date_cutoff(days)
+        window = _date_window(days)
         cur = conn.cursor()
         try:
+            # SQLite matches column names without regard to case.
+            columns = {row[1].lower() for row in cur.execute("PRAGMA table_info(requests)")}
+            latency = "AVG(latency_ms)" if "latency_ms" in columns else "NULL"
             cur.execute(
                 "SELECT model, COUNT(*) as cnt, "
                 "COALESCE(SUM(input_tokens),0) as inp, "
                 "COALESCE(SUM(output_tokens),0) as outp, "
-                "AVG(latency_ms) as avg_latency "
-                "FROM requests WHERE timestamp >= ? AND status_code < 400 "
-                "GROUP BY model ORDER BY cnt DESC",
-                (since,),
+                f"{latency} as avg_latency "
+                "FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 "
+                "GROUP BY model ORDER BY cnt DESC, model",
+                window,
             )
             rows = cur.fetchall()
         except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc) or "no such column" in str(exc):
+            if not strict and ("no such table" in str(exc) or "no such column" in str(exc)):
                 return []
             raise
         return [
@@ -326,11 +353,6 @@ class _SavingsTotals:
         return self.hits / self.tracked if self.tracked else 0.0
 
 
-def _savings_cutoff(days: int) -> str:
-    """Include today in the selected number of local dates."""
-    return _date_cutoff(min(date.today().toordinal() - 1, max(0, days - 1)))
-
-
 # The cost bases whose estimated_cost is a rate estimate. Rows with another
 # basis (subscription billing, unknown route cost, failed requests) store a
 # placeholder that is not a cost. Keep this list equal to the one in
@@ -342,7 +364,7 @@ _PRICED_COST_BASES = (
 )
 
 
-def _savings_totals(conn: sqlite3.Connection, since: str) -> _SavingsTotals:
+def _savings_totals(conn: sqlite3.Connection, window: tuple[str, str]) -> _SavingsTotals:
     """Total successful requests the way their local receipts read them.
 
     The cache read of a request is the provider's count when the provider
@@ -353,7 +375,7 @@ def _savings_totals(conn: sqlite3.Connection, since: str) -> _SavingsTotals:
     before the column existed. Group once so a concurrent commit cannot move
     the denominator between queries.
     """
-    columns = {r[1] for r in conn.execute("PRAGMA table_info(requests)")}
+    columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
     if {"provider_usage_source", "provider_cache_read_tokens"} <= columns:
         read = (
             "CASE WHEN provider_usage_source = 'provider_usage_object'"
@@ -398,9 +420,10 @@ def _savings_totals(conn: sqlite3.Connection, since: str) -> _SavingsTotals:
              FROM (SELECT model, estimated_cost, input_tokens, {output} AS output_tokens,
                           {read} AS read_tokens, compressed_tokens,
                           {priced} AS priced, {proxy} AS proxy
-                   FROM requests WHERE timestamp >= ? AND status_code BETWEEN 200 AND 299)
+                   FROM requests WHERE timestamp >= ? AND timestamp < ?
+                   AND status_code BETWEEN 200 AND 299)
              GROUP BY model"""
-    rows = conn.execute(sql, (since,))
+    rows = conn.execute(sql, window)
 
     result = _SavingsTotals()
     for row in rows:
@@ -449,7 +472,7 @@ def get_savings_report(db_path: str | Path | None = None, days: int = 30) -> Sav
         return SavingsReport(available=False)
     try:
         try:
-            totals = _savings_totals(conn, _savings_cutoff(days))
+            totals = _savings_totals(conn, _date_window(days))
             estimated_without = totals.actual_cost + totals.savings_amount
             return SavingsReport(
                 total_cost=totals.actual_cost,
@@ -530,7 +553,7 @@ def get_model_compression_breakdown(
 
     Args:
         db_path: Optional path to the SQLite DB (uses default if None).
-        days: Number of days to look back (default 1 for daily report).
+        days: Local dates to include, ending today (default 1: today, for the daily report).
 
     Returns:
         List of ModelCompressionBreakdown sorted by tokens_saved descending.
@@ -550,9 +573,15 @@ def get_model_compression_breakdown(
     except TelemetryUnavailable:
         return []
     try:
-        since = _date_cutoff(days)
+        window = _date_window(days)
         cur = conn.cursor()
         try:
+            # SQLite matches column names without regard to case.
+            columns = {row[1].lower() for row in cur.execute("PRAGMA table_info(requests)")}
+            if "compressed_tokens" not in columns:
+                # A legacy requests table (or none at all) recorded no
+                # compression, so there is nothing to break down per model.
+                return []
             cur.execute(
                 "SELECT model, COUNT(*) as req_count, "
                 "COALESCE(AVG(input_tokens + compressed_tokens),0) as avg_raw, "
@@ -560,10 +589,10 @@ def get_model_compression_breakdown(
                 "COALESCE(SUM(compressed_tokens),0) as tokens_saved, "
                 "COALESCE(SUM(CASE WHEN cache_origin='proxy' THEN compressed_tokens "
                 "ELSE 0 END),0) as comp_proxy "
-                "FROM requests WHERE timestamp >= ? AND status_code < 400 "
+                "FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 "
                 "AND model IS NOT NULL AND model != '' "
                 "GROUP BY model ORDER BY tokens_saved DESC",
-                (since,),
+                window,
             )
             rows = cur.fetchall()
         except sqlite3.OperationalError as exc:
@@ -574,10 +603,10 @@ def get_model_compression_breakdown(
                     "COALESCE(AVG(input_tokens),0) as avg_final, "
                     "COALESCE(SUM(compressed_tokens),0) as tokens_saved, "
                     "COALESCE(SUM(compressed_tokens),0) as comp_proxy "
-                    "FROM requests WHERE timestamp >= ? AND status_code < 400 "
+                    "FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 "
                     "AND model IS NOT NULL AND model != '' "
                     "GROUP BY model ORDER BY tokens_saved DESC",
-                    (since,),
+                    window,
                 )
                 rows = cur.fetchall()
             elif "no such table" in str(exc):
@@ -616,7 +645,7 @@ def get_daily_trend(db_path: str | Path | None = None, days: int = 30) -> list[D
     except TelemetryUnavailable:
         return []
     try:
-        since = _date_cutoff(days)
+        window = _date_window(days)
         cur = conn.cursor()
         try:
             cur.execute(
@@ -625,9 +654,9 @@ def get_daily_trend(db_path: str | Path | None = None, days: int = 30) -> list[D
                 "COALESCE(SUM(input_tokens),0) as inp, "
                 "COALESCE(SUM(output_tokens),0) as outp, "
                 "COUNT(*) as cnt "
-                "FROM requests WHERE timestamp >= ? AND status_code < 400 "
+                "FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 "
                 "GROUP BY d ORDER BY d",
-                (since,),
+                window,
             )
             rows = cur.fetchall()
         except sqlite3.OperationalError as exc:

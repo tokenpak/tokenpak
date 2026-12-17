@@ -16,8 +16,9 @@ import os
 import socket
 import sys
 import time
-from collections.abc import Sized
+from collections.abc import Iterator, Sized
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from importlib.metadata import EntryPoint
 from pathlib import Path
 from typing import (
@@ -26,10 +27,12 @@ from typing import (
     Callable,
     Literal,
     Mapping,
+    NoReturn,
     Optional,
     Sequence,
     Tuple,
     TypedDict,
+    TypeVar,
     cast,
 )
 
@@ -251,62 +254,38 @@ def _get_monitor_db_path() -> Optional[Path]:
 
 
 def _monitor_db_cost(period: str = "daily") -> Optional[float]:
-    """Total estimated_cost from monitor.db for *period*, or ``None``.
-
-    ``None`` means no request store exists or it could not be read. That is a
-    different fact from "you spent nothing", and rendering both as $0.0000
-    told a user with no data that we had measured their spend and it was zero.
-    """
+    """Read the same period and eligible costs as the CLI."""
     import sqlite3
-    from datetime import date, timedelta
 
-    db = _get_monitor_db_path()
-    if db is None:
-        return None
-
-    today = date.today()
-    if period == "daily":
-        since = today.isoformat()
-    elif period == "weekly":
-        since = (today - timedelta(days=6)).isoformat()
-    else:  # monthly
-        since = today.replace(day=1).isoformat()
+    from tokenpak.telemetry._spend_report import spend_view
 
     try:
-        conn = sqlite3.connect(str(db), timeout=2)
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT COALESCE(SUM(estimated_cost), 0) FROM requests WHERE timestamp >= ?",
-            (since,),
-        )
-        total = float(cur.fetchone()[0] or 0.0)
-        conn.close()
-        return total
-    except Exception:
+        with spend_view(period) as view:
+            return view.summary.spent_usd if view.summary.source == "monitor" else None
+    except (OSError, sqlite3.Error, ValueError, OverflowError):
         return None
 
 
 def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
-    """Return savings summary from monitor.db."""
+    """Return savings from monitor.db for the same local dates as the telemetry reports."""
     import sqlite3
     from contextlib import closing
 
-    from .telemetry.query_dsl import _savings_cutoff, _savings_totals
+    from .telemetry._sqlite_uri import readonly_uri
+    from .telemetry.query_dsl import _date_window, _savings_totals
 
     db = _get_monitor_db_path()
     if db is None:
         return None
 
-    since = _savings_cutoff(days)
+    window = _date_window(days)
     try:
-        with closing(
-            sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
-        ) as conn:
+        with closing(sqlite3.connect(readonly_uri(db), uri=True, timeout=2)) as conn:
             conn.row_factory = sqlite3.Row
             if conn.execute(
                 "SELECT 1 FROM pragma_table_info('requests') WHERE name = 'cache_origin'"
             ).fetchone():
-                totals = _savings_totals(conn, since)
+                totals = _savings_totals(conn, window)
                 return MonitorSavingsData(
                     actual_cost=totals.actual_cost,
                     cache_read=totals.cache_read,
@@ -331,8 +310,9 @@ def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
                     COALESCE(AVG(CASE WHEN typeof(cache_read_tokens) = 'integer'
                         AND cache_read_tokens >= 0 THEN cache_read_tokens > 0 END), 0) AS cache_hit_rate,
                     COALESCE(SUM(compressed_tokens), 0)    AS compressed
-                FROM requests WHERE timestamp >= ? AND status_code BETWEEN 200 AND 299""",
-                (since,),
+                FROM requests WHERE timestamp >= ? AND timestamp < ?
+                AND status_code BETWEEN 200 AND 299""",
+                window,
             )
             row = cast(JsonObject, dict(cur.fetchone()))
 
@@ -453,6 +433,7 @@ _COMMAND_GROUPS = {
     "Companion": [
         ("claude", "Launch with Claude Code"),
         ("codex", "Launch with Codex"),
+        ("gemini", "Launch with Antigravity / Gemini CLI"),
         ("creds", "Discover credentials + doctor"),
         ("pak", "Inspect/export/import Paks (MultiPak Pro Phase 1)"),
         ("test", "Interactive A/B test"),
@@ -526,7 +507,6 @@ _EXTRA_KNOWN_COMMANDS = {
     "reroute",
     "context",
     "cache-audit",
-    "ica",
     "features",
     "pakplan",
     "home",
@@ -746,7 +726,7 @@ def _print_quick_help() -> None:
         "  dashboard    Real-time telemetry & Spend Guard dashboard\n"
         "  doctor       Run diagnostics & auto-fix issues\n"
         "  config       Config management (sync, validate, migrate)\n"
-        "  ica          TIP handoff (CTP), lazy ctx:// store & calibrated router\n"
+        "  context      Handoff codec, lazy ctx:// store, calibrated router & verification\n"
         "  index        Index a directory into your local context vault\n"
         "  compress     Optional cache-safe text/JSON/code compaction\n"
         "  vault        Vault index health diagnostic and repair\n"
@@ -1630,7 +1610,7 @@ def cmd_logs(args: CommandArgs) -> None:
 
 from .compression.processors import get_processor
 from .compression.wire import pack
-from .core.registry import Block, BlockRegistry
+from .core.registry import LEGACY_CWD_DB_PATH, Block, BlockRegistry
 from .orchestration.calibration import calibrate_workers, get_recommended_workers
 from .telemetry.budget_allocator import BudgetBlock, quadratic_allocate
 from .telemetry.miss_detector import DEFAULT_GAPS_PATH, should_expand_retrieval
@@ -1796,11 +1776,67 @@ def _cmd_reindex(args: CommandArgs) -> None:
 def _registry_file_count(db_path: str) -> int:
     """Return the total file count from the registry DB, or 0 on error."""
     try:
-        from tokenpak.core.registry import BlockRegistry
-
-        return int(BlockRegistry(db_path).get_stats().get("total_files", 0))
+        with BlockRegistry(_explicit_registry_path(db_path), read_only=True) as registry:
+            return int(registry.get_stats().get("total_files", 0))
     except Exception:
         return 0
+
+
+def _explicit_registry_path(db_path: str | None) -> str | None:
+    """Return the file an explicit ``--db`` names, relative to the working directory.
+
+    ``BlockRegistry`` reads the literal ``.tokenpak/registry.db`` as "use the
+    default". The CLI default is ``None``, so that spelling only arrives here
+    when a user typed it, and it names the project index in this directory.
+    Other relative paths already open relative to the working directory.
+    """
+    if db_path == LEGACY_CWD_DB_PATH:
+        return os.path.abspath(db_path)
+    return db_path
+
+
+@contextmanager
+def _index_reader(db_path: str | None) -> Iterator[BlockRegistry | None]:
+    """Inspect the same index as the writer without creating or upgrading it."""
+    try:
+        reader = BlockRegistry(_explicit_registry_path(db_path), read_only=True)
+    except FileNotFoundError as exc:
+        print(
+            f"No index found at {_display_text(str(exc.filename))}. "
+            "Run `tokenpak index <directory>` first."
+        )
+        yield None
+        return
+    except (OSError, ValueError) as exc:
+        print(f"Cannot open index: {_display_text(str(exc))}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    try:
+        yield reader
+    finally:
+        reader.close()
+
+
+_IndexResult = TypeVar("_IndexResult")
+
+
+def _read_index(reader: BlockRegistry, read: Callable[[], _IndexResult]) -> _IndexResult:
+    """Run one registry read and report a damaged, busy or unreachable index.
+
+    Only the registry call is guarded, so errors from other inputs, such as the
+    miss history, keep their own messages instead of blaming ``--db``. A row of
+    the wrong type or shape surfaces as TypeError, LookupError or AttributeError.
+    """
+    import sqlite3
+
+    try:
+        return read()
+    except (sqlite3.Error, OSError, ValueError, TypeError, LookupError, AttributeError) as exc:
+        print(
+            f"Cannot read index at {_display_text(str(reader.db_path))}: "
+            f"{_display_text(str(exc))}. Check --db and try again.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
 
 
 def cmd_index(args: CommandArgs) -> None:
@@ -1812,26 +1848,19 @@ def cmd_index(args: CommandArgs) -> None:
 
     # --status mode: show stats from BlockRegistry
     if getattr(args, "status", False):
-        import os
-
-        from tokenpak.core.registry import BlockRegistry
-
-        db_path = getattr(args, "db", os.path.join(os.getcwd(), ".tokenpak", "registry.db"))
-        if not os.path.exists(db_path):
-            print(
-                f"No index found at {_display_text(str(db_path))}. Run `tokenpak index <directory>` first."
-            )
-            return
-        registry = BlockRegistry(db_path)
-        stats = registry.get_stats()
+        with _index_reader(getattr(args, "db", None)) as reader:
+            if reader is None:
+                return
+            db_path = reader.db_path
+            stats = _read_index(reader, reader.get_stats)
         total = stats.get("total_files", 0)
-        sep = "────────────────────────────────────────"
+        sep = "-" * 40
         print("Vault Index Status")
         print(sep)
         print(f"  Database:            {_display_text(str(db_path))}")
         print(f"  Total indexed files: {total}")
         if total == 0:
-            print("  (no files indexed yet — run: tokenpak index <path>)")
+            print("  No files indexed yet. Run `tokenpak index <path>`.")
         else:
             by_type = stats.get("by_type", {})
             if by_type:
@@ -1867,6 +1896,7 @@ def cmd_index(args: CommandArgs) -> None:
         config = WatcherConfig(
             watch_paths=[args.directory],
             debounce_ms=getattr(args, "debounce", 500),
+            db_path=_explicit_registry_path(args.db),
         )
         watcher = VaultWatcher(config)
         watcher.start(blocking=True)
@@ -1879,7 +1909,11 @@ def cmd_index(args: CommandArgs) -> None:
 
 def _do_index(args: CommandArgs) -> None:
     """Core index logic (used by cmd_index and watch mode)."""
-    registry = BlockRegistry(args.db)
+    with BlockRegistry(_explicit_registry_path(args.db)) as registry:
+        _index_files(args, registry)
+
+
+def _index_files(args: CommandArgs, registry: BlockRegistry) -> None:
     files = list(walk_directory(args.directory))
 
     start_time = time.perf_counter()
@@ -2005,16 +2039,21 @@ def _do_index(args: CommandArgs) -> None:
 
 def cmd_search(args: CommandArgs) -> None:
     """Search indexed content."""
-    registry = BlockRegistry(args.db)
+    if args.budget < 1 or args.top_k < 1:
+        print("Both --budget and --top-k must be positive.", file=sys.stderr)
+        raise SystemExit(2)
+    with _index_reader(getattr(args, "db", None)) as reader:
+        if reader is None:
+            return
 
-    # Retrieval expansion: if query overlaps with a prior miss, double top_k
-    top_k = args.top_k
-    gaps_path = getattr(args, "gaps", DEFAULT_GAPS_PATH)
-    if should_expand_retrieval(args.query, gaps_path=gaps_path):
-        top_k = top_k * 2
-        print(f"[miss-detector] expanded due to prior miss: top_k={top_k}", flush=True)
+        # Retrieval expansion: if query overlaps with a prior miss, double top_k
+        top_k = args.top_k
+        gaps_path = getattr(args, "gaps", DEFAULT_GAPS_PATH)
+        if should_expand_retrieval(args.query, gaps_path=gaps_path):
+            top_k = top_k * 2
+            print(f"[miss-detector] expanded due to prior miss: top_k={top_k}", flush=True)
 
-    matches = registry.search(args.query, top_k=top_k)
+        matches = _read_index(reader, lambda: reader.search(args.query, top_k=top_k))
     if not matches:
         print("No matches found.")
         return
@@ -2036,10 +2075,16 @@ def cmd_search(args: CommandArgs) -> None:
     alloc = quadratic_allocate(budget_blocks, args.budget)
 
     wire_blocks = []
+    remaining = args.budget
     for m in matches:
         ref = f"{m.path}#v{m.version}"
-        max_tokens = alloc.get(ref, 200)
+        max_tokens = max(0, min(remaining, alloc.get(ref, 0)))
+        # A match on the file name alone has no content and costs no tokens, so keep
+        # its reference even when the budget is spent.
+        if max_tokens <= 0 and m.compressed_content:
+            continue
         content, token_count = truncate_to_tokens(m.compressed_content, max_tokens)
+        remaining -= token_count
         wire_blocks.append(
             {
                 "ref": ref,
@@ -2056,7 +2101,7 @@ def cmd_search(args: CommandArgs) -> None:
         output = compile_with_refs(wire_blocks, args.query, args.budget)
     else:
         output = pack(wire_blocks, args.budget, {"query": args.query})
-    print(output)
+    print(_display_text(output))
 
 
 def cmd_stats(args: CommandArgs) -> int:
@@ -2267,23 +2312,56 @@ class Colors:
         return f"{Colors.RED}❌{Colors.RESET}  {text}"
 
 
-def cmd_requests(args: CommandArgs) -> None:
+def _report_error(section: str, message: str, as_json: bool, code: int | None = None) -> int:
+    from tokenpak.cli.exit_codes import EXIT_FAILURE
+
+    if as_json:
+        print(json.dumps({"section": section, "error": message}))
+    else:
+        print(message, file=sys.stderr)
+    return code if code is not None else EXIT_FAILURE
+
+
+def _report_text(text: str) -> None:
+    """Keep local reports legible on legacy Windows terminals."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        text = text.translate(
+            str.maketrans({"─": "-", "↑": "+", "↓": "-", "→": "=", "⚠": "!", "️": ""})
+        )
+        codec = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(codec, errors="backslashreplace").decode(codec))
+
+
+def cmd_requests(args: CommandArgs) -> int | None:
     """Live request explorer: tail or show a request by id."""
+    try:
+        return _request_report(args)
+    except OSError:
+        return _report_error(
+            "requests", "Cannot read the local request ledger.", getattr(args, "as_json", False)
+        )
+
+
+def _request_report(args: CommandArgs) -> int | None:
     import json as _json
     import time as _time
 
+    from tokenpak.cli.exit_codes import EXIT_NO_DATA, EXIT_USAGE
     from tokenpak.cli.request_explorer import (
         REQUESTS_PATH,
         age_label,
         cache_pct,
         get_request_by_id,
         load_requests,
+        request_metadata,
         status_label,
         to_view,
     )
 
     action = getattr(args, "requests_cmd", None) or getattr(args, "action", None)
-    request_id = getattr(args, "request_id", None)
+    request_id = str(getattr(args, "request_id", None) or "")
 
     if action and action not in ("tail", "show"):
         # Allow `tokenpak requests <id>`
@@ -2293,13 +2371,45 @@ def cmd_requests(args: CommandArgs) -> None:
     if action is None:
         action = "show" if request_id else "tail"
 
+    as_json = getattr(args, "as_json", False)
+    limit = getattr(args, "limit", 10)
+    if limit < 1:
+        return _report_error("requests", "Use a positive request limit.", as_json, EXIT_USAGE)
+    if action == "show" and not request_id:
+        return _report_error(
+            "requests", "Provide a request id (e.g. tokenpak requests <id>).", as_json, EXIT_USAGE
+        )
+
+    if as_json:
+        if action == "show":
+            found = get_request_by_id(request_id)
+            if found is None:
+                return _report_error(
+                    "requests", "Request not found in the local ledger.", True, EXIT_NO_DATA
+                )
+            selected = [found]
+        else:
+            selected = load_requests(limit=limit)
+        print(
+            _json.dumps(
+                {
+                    "section": "requests",
+                    "source": "requests.jsonl",
+                    "available": REQUESTS_PATH.exists(),
+                    "count": len(selected),
+                    "rows": [request_metadata(row) for row in selected],
+                },
+                allow_nan=False,
+            )
+        )
+        return None
+
     if action == "tail":
-        limit = getattr(args, "limit", 10)
         follow = not getattr(args, "once", False)
 
         if not REQUESTS_PATH.exists():
-            print("No request ledger found yet. Run requests through the proxy first.")
-            return
+            _report_text("No requests.jsonl ledger found. Try 'tokenpak last' for a proxy receipt.")
+            return None
 
         def _print_rows(rows: Sequence[dict[str, Any]], with_header: bool = False) -> None:
             header = (
@@ -2307,7 +2417,7 @@ def cmd_requests(args: CommandArgs) -> None:
             )
             if with_header:
                 print(header)
-                print("─" * len(header))
+                _report_text("─" * len(header))
             for row in rows:
                 view = to_view(row)
                 cache = f"{cache_pct(view):>5.0f}%"
@@ -2316,7 +2426,7 @@ def cmd_requests(args: CommandArgs) -> None:
                     if view.saved_cost >= 0.01
                     else f"${view.saved_cost:.4f}"
                 )
-                print(
+                _report_text(
                     f"{view.request_id[:8]:<10} {view.model:<17} {view.input_tokens:>6}  {view.output_tokens:>6}  {cache:>6}  {saved:>7}  {status_label(view):<8} {age_label(view.timestamp):>4}"
                 )
 
@@ -2327,43 +2437,45 @@ def cmd_requests(args: CommandArgs) -> None:
             return None
 
         # Follow new entries
-        with REQUESTS_PATH.open("r") as f:
+        with REQUESTS_PATH.open("r", encoding="utf-8-sig", errors="replace") as f:
             f.seek(0, 2)
             try:
+                partial = ""
                 while True:
                     line = f.readline()
                     if not line:
                         _time.sleep(0.5)
                         continue
-                    line = line.strip()
+                    if not line.endswith("\n"):
+                        partial += line
+                        continue
+                    line = (partial + line).strip()
+                    partial = ""
                     if not line:
                         continue
                     try:
                         row = _json.loads(line)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         continue
-                    _print_rows([row], with_header=False)
+                    if isinstance(row, dict):
+                        _print_rows([row], with_header=False)
             except KeyboardInterrupt:
-                return
+                return None
 
     # default: show single request
-    if not request_id:
-        print("Provide a request id (e.g. tokenpak requests <id>).")
-        return None
-
     row = get_request_by_id(request_id)
     if not row:
-        print(f"Request '{request_id}' not found.")
+        _report_text(f"Request '{request_id}' not found.")
         return None
 
     view = to_view(row)
-    print(f"Request ID: {view.request_id}")
-    print("─" * 45)
-    print(f"Model:     {view.model}")
+    _report_text(f"Request ID: {view.request_id}")
+    _report_text("─" * 45)
+    _report_text(f"Model:     {view.model}")
     print(f"Status:    {status_label(view)}")
     print(f"Age:       {age_label(view.timestamp)}")
     if view.session_id:
-        print(f"Session:   {view.session_id}")
+        _report_text(f"Session:   {view.session_id}")
 
     print("\nTokens:")
     print(f"  Input:   {view.input_tokens:,}")
@@ -2371,6 +2483,7 @@ def cmd_requests(args: CommandArgs) -> None:
     if view.cache_read:
         print(f"  Cache:   {view.cache_read:,} (read)")
     print(f"  Saved:   ${view.saved_cost:.4f}")
+    return None
 
 
 def cmd_aggregate(args: CommandArgs) -> None:
@@ -2844,6 +2957,7 @@ def cmd_diagnose(args: CommandArgs) -> None:
 _COMPANION_CLIENTS = {
     "claude": ("Claude Code", "claude"),
     "codex": ("Codex", "codex"),
+    "gemini": ("Antigravity / Gemini CLI", "agy | gemini"),
 }
 
 #: TokenPak-owned flags per wrapper. Everything else is passed through
@@ -2856,6 +2970,14 @@ _COMPANION_WRAPPER_FLAGS = {
         ("--receipt-out PATH", "Write an accounting receipt to PATH"),
         ("--run-id ID", "Correlation id recorded on the receipt"),
         ("--receipt-only", "Emit the receipt without launching"),
+    ],
+    "gemini": [
+        (
+            "--client NAME",
+            "Target client: auto (default: agy then gemini), antigravity/agy, gemini/gemini-cli",
+        ),
+        ("--budget USD", "Daily companion spend ceiling"),
+        ("--install-only", "Provision companion state and exit without launching"),
     ],
 }
 
@@ -2882,14 +3004,40 @@ def _print_companion_wrapper_help(name: str) -> None:
     print("TokenPak flags:")
     for flag, desc in _COMPANION_WRAPPER_FLAGS[name]:
         print(f"  {flag:<22} {desc}")
-    print(f"  -h, --help             Show this message ({binary}'s own help: `{binary} --help`)")
+    if name == "gemini":
+        print(
+            "  -h, --help             Show this message (client help: `agy --help` / `gemini --help`)"
+        )
+    else:
+        print(
+            f"  -h, --help             Show this message ({binary}'s own help: `{binary} --help`)"
+        )
     if name == "codex":
         print()
         print("Subcommands:")
         print("  doctor                 Diagnose the Codex companion installation")
         print("  uninstall              Remove companion state Codex provisioning created")
+    elif name == "gemini":
+        print()
+        print("Subcommands:")
+        print("  doctor                 Diagnose Antigravity / Gemini CLI companion installation")
+        print(
+            "  uninstall              Remove companion state Gemini/Antigravity provisioning created"
+        )
+        print()
+        print("Arguments after `--` always go to the client, including `doctor` and `uninstall`.")
     print()
-    if _which(binary) is None:
+    if name == "gemini":
+        from .companion.gemini.clients import find_antigravity_binary, find_gemini_cli_binary
+
+        agy_bin = find_antigravity_binary()
+        gemini_bin = find_gemini_cli_binary()
+        if not agy_bin and not gemini_bin:
+            print(
+                "Note: neither `agy` (Antigravity CLI) nor `gemini` (Gemini CLI) was found — "
+                "install Antigravity CLI or `@google/gemini-cli` before launching."
+            )
+    elif _which(binary) is None:
         print(f"Note: `{binary}` was not found on PATH — install {label} before launching.")
 
 
@@ -2920,20 +3068,119 @@ def _require_companion_client(name: str) -> None:
 
 
 def cmd_claude(args: CommandArgs) -> None:
-    """Launch Claude Code with tokenpak companion active."""
+    """Launch Claude Code with tokenpak companion active.
+
+    ``--budget`` is TokenPak's only flag here. It is read only before the
+    first ``--`` and must be a finite number of 0 or more; everything else
+    reaches Claude Code unchanged.
+    """
     import os
 
+    budget = getattr(args, "budget", None)
+    forwarded = list(args.args)
+    if not getattr(args, "wrapper_flags_read", False):
+        # Reached through the argparse parser (a global flag came before
+        # ``claude``). Apply the direct route's budget rule, and read a
+        # ``--budget`` that argparse left among the arguments before ``--``.
+        if budget is not None:
+            budget = _parse_companion_budget(str(budget), "claude")
+        rest = _claude_namespace_from_tail(forwarded)
+        if rest.budget is not None:
+            budget = rest.budget
+        forwarded = rest.args
     _require_companion_client("claude")
-    if getattr(args, "budget", None) is not None:
-        os.environ["TOKENPAK_COMPANION_BUDGET"] = str(args.budget)
+    if budget is not None:
+        os.environ["TOKENPAK_COMPANION_BUDGET"] = str(budget)
     from .companion import launch
 
-    forwarded = list(args.args)
     if forwarded[:1] == ["--"]:
         forwarded = forwarded[1:]
     # Exec replaces this process on success; a returned status is a refusal
     # (for example, no reachable proxy) and must reach the shell.
     sys.exit(launch(args=forwarded))
+
+
+def _claude_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
+    """Read TokenPak's ``--budget`` from the ``claude`` arguments.
+
+    Only tokens before the first ``--`` are read. The separator and every
+    token after it stay in ``args`` unchanged; ``cmd_claude`` drops a leading
+    separator before launching, as it always has.
+    """
+    budget: float | None = None
+    passthrough: list[str] = []
+    index = 0
+    while index < len(tail):
+        token = tail[index]
+        if token == "--":
+            passthrough.extend(tail[index:])
+            break
+        if token == "--budget":
+            if index + 1 >= len(tail):
+                print("tokenpak claude: --budget requires USD", file=sys.stderr)
+                sys.exit(2)
+            budget = _parse_companion_budget(tail[index + 1], "claude")
+            index += 2
+            continue
+        if token.startswith("--budget="):
+            budget = _parse_companion_budget(token.split("=", 1)[1], "claude")
+            index += 1
+            continue
+        passthrough.append(token)
+        index += 1
+    return argparse.Namespace(
+        command="claude",
+        func=cmd_claude,
+        budget=budget,
+        args=passthrough,
+        wrapper_flags_read=True,
+        db=".tokenpak/registry.db",
+    )
+
+
+class _NotGlobalOptions(Exception):
+    """Raised by :class:`_GlobalOptionsParser` instead of printing an error."""
+
+
+class _GlobalOptionsParser(argparse.ArgumentParser):
+    """The top-level options alone, read exactly as ``build_parser`` reads them.
+
+    It raises instead of exiting, so a caller can ask whether some words are
+    nothing but global options without printing anything.
+    """
+
+    def error(self, message: str) -> NoReturn:  # type: ignore[override]
+        raise _NotGlobalOptions(message)
+
+
+def _wrapper_after_global_flags(argv: list[str]) -> tuple[str, int, str | None, bool] | None:
+    """``(command, index, db, help)`` when only global options precede a wrapper.
+
+    Covers ``tokenpak --db X claude ...``, ``tokenpak --db=X gemini ...`` and a
+    help request such as ``tokenpak -h codex``. The words before the command
+    are read with the same options and the same rules as ``build_parser``
+    (including a ``--db`` value such as ``-1`` or ``-``), except that an
+    abbreviated option is not accepted here and goes to argparse. ``None``
+    when anything else comes first.
+    """
+    reader = _GlobalOptionsParser(prog="tokenpak", add_help=False, allow_abbrev=False)
+    reader.add_argument("--help", "-h", action="store_true", default=False)
+    reader.add_argument("--db", default=None)
+    for idx in range(2, len(argv)):
+        if argv[idx] not in ("claude", "gemini", "codex"):
+            continue
+        prefix = argv[1:idx]
+        if "--" in prefix:
+            return None
+        try:
+            options = reader.parse_args(prefix)
+        except _NotGlobalOptions:
+            # The word may be the value of ``--db``; a later one may be the command.
+            continue
+        if options.help or (options.db is not None and argv[idx] != "codex"):
+            return argv[idx], idx, options.db, bool(options.help)
+        return None
+    return None
 
 
 def cmd_codex(args: CommandArgs) -> None:
@@ -3098,6 +3345,164 @@ def _codex_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
         receipt_out=receipt_out,
         run_id=run_id,
         args=passthrough,
+        db=".tokenpak/registry.db",
+    )
+
+
+def _parse_companion_budget(raw: str, command_name: str) -> float:
+    """Parse a finite non-negative USD budget flag or exit with usage error 2."""
+    import math
+
+    try:
+        value = float(raw)
+    except ValueError:
+        print(f"tokenpak {command_name}: --budget must be numeric", file=sys.stderr)
+        sys.exit(2)
+    if not math.isfinite(value) or value < 0:
+        print(
+            f"tokenpak {command_name}: --budget must be a finite non-negative number",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return value
+
+
+def cmd_gemini(args: CommandArgs) -> None:
+    """Launch Antigravity (`agy`) or Gemini CLI (`gemini`) with TokenPak companion active.
+
+    Also routes the ``doctor`` and ``uninstall`` subcommands when they appear
+    as the first argument before ``--``. ``args.args`` holds the arguments
+    before the separator and ``args.native_args`` everything after it; words
+    after ``--`` always go to the client verbatim and are never read as a
+    TokenPak subcommand or flag.
+    """
+    import os
+
+    client = getattr(args, "client", None)
+    budget = getattr(args, "budget", None)
+    native_args = getattr(args, "native_args", None)
+    if native_args is None:
+        # Reached through the argparse parser (a global flag came before
+        # ``gemini``). Apply the direct route's budget rule and ``--``
+        # boundary, and read the TokenPak flags that argparse left among the
+        # arguments before ``--``, as the direct route does.
+        if budget is not None:
+            budget = _parse_companion_budget(str(budget), "gemini")
+        rest = _gemini_namespace_from_tail(list(args.args))
+        if rest.budget is not None:
+            budget = rest.budget
+        if rest.client is not None:
+            client = rest.client
+        if rest.install_only:
+            args.install_only = True
+        before, native = list(rest.args), list(rest.native_args)
+    else:
+        before, native = list(args.args), list(native_args)
+    if before and before[0] in ("doctor", "uninstall"):
+        # These verbs launch nothing, so a launch flag given with them is a
+        # mistake to report, not a setting to drop or to leave in the
+        # environment.
+        given = [
+            flag
+            for flag, value in (
+                ("--budget", budget),
+                ("--install-only", getattr(args, "install_only", False)),
+            )
+            if value not in (None, False)
+        ]
+        if given:
+            print(
+                f"tokenpak gemini {before[0]}: {' and '.join(given)} only applies "
+                "when launching a client",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+    if budget is not None:
+        os.environ["TOKENPAK_COMPANION_BUDGET"] = str(budget)
+
+    # ``doctor`` and ``uninstall`` take no client arguments: anything after a
+    # separator reaches them too, and they refuse it instead of ignoring it.
+    sub_args = [*before[1:], *(["--", *native] if native else [])]
+    if before and before[0] == "doctor":
+        from .companion.gemini.doctor import main as doctor_main
+
+        sys.exit(doctor_main(sub_args, client=client))
+    if before and before[0] == "uninstall":
+        from .companion.gemini.uninstall import main as uninstall_main
+
+        sys.exit(uninstall_main(sub_args, client=client))
+
+    install_only = bool(getattr(args, "install_only", False))
+    if install_only and (before or native):
+        # ``--install-only`` starts no client, so client arguments would be
+        # dropped without a word; report them instead.
+        print(
+            "tokenpak gemini: --install-only sets the client up and starts nothing; "
+            "it takes no client arguments",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    from .companion.gemini.launcher import main as gemini_launch
+
+    sys.exit(gemini_launch(args=[*before, *native], client=client, install_only=install_only))
+
+
+def _gemini_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
+    """Parse TokenPak-owned ``gemini`` flags while preserving client-native flags.
+
+    TokenPak flags are read only before the first ``--``. Everything after it
+    is kept apart in ``native_args`` so that no later step can read a native
+    argument as a TokenPak subcommand or flag.
+    """
+    budget: float | None = None
+    client: str | None = None
+    install_only = False
+    passthrough: list[str] = []
+    native: list[str] = []
+
+    index = 0
+    while index < len(tail):
+        token = tail[index]
+        if token == "--":
+            native = list(tail[index + 1 :])
+            break
+        if token == "--budget":
+            if index + 1 >= len(tail):
+                print("tokenpak gemini: --budget requires USD", file=sys.stderr)
+                sys.exit(2)
+            budget = _parse_companion_budget(tail[index + 1], "gemini")
+            index += 2
+            continue
+        if token.startswith("--budget="):
+            budget = _parse_companion_budget(token.split("=", 1)[1], "gemini")
+            index += 1
+            continue
+        if token == "--client":
+            if index + 1 >= len(tail):
+                print("tokenpak gemini: --client requires a client name", file=sys.stderr)
+                sys.exit(2)
+            client = tail[index + 1]
+            index += 2
+            continue
+        if token.startswith("--client="):
+            client = token.split("=", 1)[1]
+            index += 1
+            continue
+        if token == "--install-only":
+            install_only = True
+            index += 1
+            continue
+        passthrough.append(token)
+        index += 1
+
+    return argparse.Namespace(
+        command="gemini",
+        func=cmd_gemini,
+        budget=budget,
+        client=client,
+        install_only=install_only,
+        args=passthrough,
+        native_args=native,
         db=".tokenpak/registry.db",
     )
 
@@ -3340,6 +3745,64 @@ def _build_codex_parser(sub: Subparsers) -> None:
     p.set_defaults(func=cmd_codex)
 
 
+def _build_gemini_parser(sub: Subparsers) -> None:
+    p = sub.add_parser(
+        "gemini",
+        allow_abbrev=False,
+        help="Launch Antigravity or Gemini CLI with companion active",
+        description=(
+            "Launch Google Antigravity CLI (`agy`) or Google Gemini CLI (`gemini`)\n"
+            "with the TokenPak companion active.\n\n"
+            "Auto-detects installed clients (preferring Antigravity `agy` over\n"
+            "Gemini CLI `gemini` when both are installed), registers the companion\n"
+            "MCP server, installs lifecycle hooks, updates GEMINI.md, installs\n"
+            "companion skills, routes Gemini CLI traffic through the local proxy\n"
+            "when healthy, and forwards all other arguments verbatim. Arguments\n"
+            "after `--` always go to the client, never to TokenPak.\n\n"
+            "Examples:\n"
+            "  tokenpak gemini                              # auto-detect (agy -> gemini)\n"
+            "  tokenpak gemini --client antigravity         # launch Antigravity CLI\n"
+            "  tokenpak gemini --client gemini              # launch Gemini CLI\n"
+            "  tokenpak gemini --install-only               # provision without launching\n"
+            "  tokenpak gemini doctor                       # verify installation\n"
+            "  tokenpak gemini uninstall                    # remove TokenPak config\n"
+            '  tokenpak gemini --budget 5.00 -p "Review PR"\n'
+            "  tokenpak gemini -- doctor                    # pass `doctor` to the client"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        "--client",
+        default=None,
+        metavar="CLIENT",
+        help=(
+            "Target client: auto (default: antigravity then gemini), "
+            "antigravity|agy, gemini|gemini-cli, or all (for --install-only/doctor/uninstall)"
+        ),
+    )
+    p.add_argument(
+        "--budget",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="Daily spend cap in USD; sets TOKENPAK_COMPANION_BUDGET env var",
+    )
+    p.add_argument(
+        "--install-only",
+        action="store_true",
+        help="Provision MCP, hooks, GEMINI.md, and skills without launching a client",
+    )
+    p.add_argument(
+        "args",
+        nargs=argparse.REMAINDER,
+        help=(
+            "Arguments forwarded verbatim to `agy` or `gemini` (or `doctor` / `uninstall` "
+            "as the first argument before `--`)"
+        ),
+    )
+    p.set_defaults(func=cmd_gemini)
+
+
 def cmd_creds(args: CommandArgs) -> None:
     """Discover and inspect credentials across platforms."""
     import sys
@@ -3542,7 +4005,7 @@ def _build_stub_parsers(sub: Subparsers) -> None:
         "client",
         nargs="?",
         default=None,
-        help="Client key: claude-code | cursor | cline | continue | aider | codex | openai-sdk | anthropic-sdk | litellm",
+        help="Client key: claude-code | cursor | cline | continue | aider | codex | antigravity | gemini | openai-sdk | anthropic-sdk | litellm",
     )
     p_integrate.add_argument(
         "--all",
@@ -3815,7 +4278,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--help", "-h", action="store_true", default=False, help="Show quick-start help"
     )
-    parser.add_argument("--db", default=".tokenpak/registry.db", help="Registry SQLite path")
+    parser.add_argument("--db", default=None, help="Registry SQLite path")
 
     sub = parser.add_subparsers(dest="command", required=False)
 
@@ -4291,6 +4754,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_req.add_argument("request_id", nargs="?", help="Request id (for show)")
     p_req.add_argument("--limit", "-n", type=int, default=10, help="Number of rows to show")
     p_req.add_argument("--once", action="store_true", help="Print once and exit")
+    p_req.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print one snapshot of request metadata from requests.jsonl and exit",
+    )
     p_req.set_defaults(func=cmd_requests)
 
     p_attr = sub.add_parser("attribution", help="View savings by agent/skill/model")
@@ -4353,9 +4822,9 @@ def build_parser() -> argparse.ArgumentParser:
     _build_retrieval_parser(sub)
     _build_claude_parser(sub)
     _build_codex_parser(sub)
+    _build_gemini_parser(sub)
     _build_creds_parser(sub)
     _build_pak_parser(sub)
-    _build_ica_parser(sub)
     _build_cache_audit_parser(sub)
     _build_reroute_parser(sub)
     from tokenpak.cli.commands.context import build_context_parser
@@ -4750,25 +5219,67 @@ def cmd_status(args: CommandArgs) -> None:
         status_surface._SELECTED_SESSION.reset(token)
 
 
-def cmd_usage(args: CommandArgs) -> None:
+def cmd_usage(args: CommandArgs) -> int | None:
     """Show model token usage summary."""
-    from .telemetry.query_dsl import get_model_usage
+    import sqlite3
+    from datetime import date
+    from math import isfinite
+
+    from .cli.exit_codes import EXIT_USAGE
+    from .telemetry.query_dsl import TelemetryUnavailable, get_model_usage
 
     mode = resolve_mode(args)
     fmt = OutputFormatter("Usage", mode=mode, minimal=getattr(args, "minimal", False))
     days = getattr(args, "days", 30)
-    rows = get_model_usage(days=days)
+    as_json = getattr(args, "as_json", False)
+    # The window may reach back to the first calendar date and no further.
+    longest = date.today().toordinal()
+    if not 1 <= days <= longest:
+        message = f"Use a number of days from 1 to {longest}."
+        return _report_error("usage", message, as_json, EXIT_USAGE)
+    too_large = "Recorded usage totals are too large to report."
+    try:
+        db = _paths.monitor_db(mode="read")
+        if db is None and any(item["exists"] for item in _paths.monitor_db_candidates()):
+            return _report_error("usage", "Cannot read the local usage history.", as_json)
+        rows = get_model_usage(db, days=days, strict=True) if db is not None else []
+        total_in = sum(r.total_input_tokens for r in rows)
+        total_out = sum(r.total_output_tokens for r in rows)
+        # A non-finite row value also makes its total non-finite.
+        figures = [total_in, total_out, total_in + total_out, *(r.avg_latency_ms for r in rows)]
+        if not all(not isinstance(value, float) or isfinite(value) for value in figures):
+            return _report_error("usage", too_large, as_json)
+        if as_json:
+            payload = {
+                "section": "usage",
+                "source": "monitor.db",
+                "available": db is not None,
+                "days": days,
+                "request_count": sum(r.request_count for r in rows),
+                "total_input_tokens": total_in,
+                "total_output_tokens": total_out,
+                "rows": [r.__dict__ for r in rows],
+            }
+            print(json.dumps(payload, allow_nan=False))
+            return None
+    except sqlite3.OperationalError as exc:
+        # SQLite refuses an integer SUM beyond 64 bits instead of wrapping it.
+        overflow = "integer overflow" in str(exc)
+        message = too_large if overflow else "Cannot read the local usage history."
+        return _report_error("usage", message, as_json)
+    except (sqlite3.Error, ValueError, TypeError, OverflowError, OSError, TelemetryUnavailable):
+        return _report_error("usage", "Cannot read the local usage history.", as_json)
 
     if mode == OutputMode.RAW:
         print(fmt.raw({"section": "usage", "days": days, "rows": [r.__dict__ for r in rows]}))
-        return
+        return None
 
     total_requests = sum(r.request_count for r in rows)
     total_tokens = sum(r.total_input_tokens + r.total_output_tokens for r in rows)
 
     if fmt.minimal:
         print(fmt.minimal_line([f"{total_requests} req", f"{total_tokens:,} tok", f"{days}d"]))
-        return
+        return None
 
     print(fmt.header())
     print()
@@ -4785,9 +5296,10 @@ def cmd_usage(args: CommandArgs) -> None:
     if mode == OutputMode.VERBOSE:
         print()
         for r in rows[:10]:
-            print(
+            _report_text(
                 f"{FS.ENABLED} {r.model} ({r.provider})  req={r.request_count} in={r.total_input_tokens} out={r.total_output_tokens}"
             )
+    return None
 
 
 def _savings_verification_payload() -> dict[str, object]:
@@ -5146,7 +5658,7 @@ def cmd_leaderboard(args: CommandArgs) -> None:
     model_stats.sort(key=lambda x: cast(float, x["cost"]), reverse=True)
 
     print(f"TokenPak model usage — last {days} day(s)")
-    print("─" * 62)
+    _report_text("─" * 62)
     print("Cost is billed tokens priced at published rates. Savings are")
     print("measured from recorded baselines; blank means not measured.")
     print()
@@ -5156,7 +5668,7 @@ def cmd_leaderboard(args: CommandArgs) -> None:
     for stat in model_stats:
         saved = stat["saved"]
         saved_col = f"${saved:>10.4f}" if isinstance(saved, (int, float)) else f"{'—':>11}"
-        print(
+        _report_text(
             f"{cast(str, stat['model']):<26} {cast(int, stat['requests']):>9} "
             f"${cast(float, stat['cost']):>10.4f} {saved_col}"
         )
@@ -5277,7 +5789,15 @@ def _build_status_parser(sub: Subparsers) -> None:
 
 def _build_usage_parser(sub: Subparsers) -> None:
     p_usage = sub.add_parser("usage", help="Show model usage summary")
-    p_usage.add_argument("--days", type=int, default=30, help="Rolling window in days")
+    p_usage.add_argument(
+        "--days", type=int, default=30, help="Local calendar days including today (default 30)"
+    )
+    p_usage.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output usage totals and per-model rows as JSON",
+    )
     p_usage.set_defaults(func=cmd_usage)
 
 
@@ -6973,10 +7493,12 @@ def _bare_help(
 
 def main() -> None:
     # Strip --no-tui from argv before any other parsing so per-subcommand
-    # parsers don't need to know about it.
-    if "--no-tui" in sys.argv:
+    # parsers don't need to know about it. Words after ``--`` are arguments,
+    # not options: they are left as they are.
+    _cut = sys.argv.index("--") if "--" in sys.argv else len(sys.argv)
+    if "--no-tui" in sys.argv[:_cut]:
         _interactive._set_no_tui()
-        sys.argv = [a for a in sys.argv if a != "--no-tui"]
+        sys.argv = [a for a in sys.argv[:_cut] if a != "--no-tui"] + sys.argv[_cut:]
 
     # ── Intercept --version / -V ──────────────────────────────────────────────
     if len(sys.argv) >= 2 and sys.argv[1] in ("--version", "-V"):
@@ -7066,8 +7588,8 @@ def main() -> None:
     # parse_args()/parse_known_args() would mishandle flags like
     # permission-bypass flags or split --model <value> pairs.
     if raw_cmd == "claude":
-        claude_idx = sys.argv.index("claude")
-        claude_tail = sys.argv[claude_idx + 1 :]
+        # raw_cmd is sys.argv[1]; slice by position, not by searching for the word.
+        claude_tail = sys.argv[2:]
         # `tokenpak claude --help` asks about *this* wrapper. Verbatim
         # passthrough sent it to the client instead, so the user got the
         # client's help — or, when the client was absent, provisioning ran
@@ -7076,24 +7598,7 @@ def main() -> None:
         if _wants_wrapper_help(claude_tail):
             _print_companion_wrapper_help("claude")
             sys.exit(0)
-        # Extract --budget (the only tokenpak-owned flag) if present
-        budget = None
-        passthrough = []
-        i = 0
-        while i < len(claude_tail):
-            if claude_tail[i] == "--budget" and i + 1 < len(claude_tail):
-                budget = float(claude_tail[i + 1])
-                i += 2
-            else:
-                passthrough.append(claude_tail[i])
-                i += 1
-        args = argparse.Namespace(
-            command="claude",
-            func=cmd_claude,
-            budget=budget,
-            args=passthrough,
-            db=".tokenpak/registry.db",
-        )
+        args = _claude_namespace_from_tail(claude_tail)
     elif raw_cmd == "codex":
         codex_idx = sys.argv.index("codex")
         codex_tail = sys.argv[codex_idx + 1 :]
@@ -7101,8 +7606,43 @@ def main() -> None:
             _print_companion_wrapper_help("codex")
             sys.exit(0)
         args = _codex_namespace_from_tail(codex_tail)
+    elif raw_cmd == "gemini":
+        # raw_cmd is sys.argv[1]; slice by position, not by searching for the word.
+        gemini_tail = sys.argv[2:]
+        if _wants_wrapper_help(gemini_tail):
+            _print_companion_wrapper_help("gemini")
+            sys.exit(0)
+        args = _gemini_namespace_from_tail(gemini_tail)
+    elif (_routed := _wrapper_after_global_flags(sys.argv)) is not None:
+        # Only global options come before ``claude``, ``gemini`` or ``codex``.
+        # A help request among them asks about the wrapper and launches
+        # nothing. Otherwise read the rest exactly as the direct route does,
+        # so argparse never abbreviates TokenPak flags or refuses the
+        # client's own flags.
+        _wrapper, _wrapper_idx, _db, _help_first = _routed
+        _wrapper_tail = sys.argv[_wrapper_idx + 1 :]
+        if _help_first or _wants_wrapper_help(_wrapper_tail):
+            _print_companion_wrapper_help(_wrapper)
+            sys.exit(0)
+        if _wrapper == "claude":
+            args = _claude_namespace_from_tail(_wrapper_tail)
+        else:
+            args = _gemini_namespace_from_tail(_wrapper_tail)
+        args.db = _db
     else:
         args = parser.parse_args()
+        if getattr(args, "help", False):
+            # ``-h``/``--help`` before a command asks about that command; it
+            # never runs it.
+            if args.command in _COMPANION_CLIENTS:
+                _print_companion_wrapper_help(args.command)
+            elif args.command:
+                cmd_help(
+                    argparse.Namespace(more=False, all=False, minimal=False, cmd_name=args.command)
+                )
+            else:
+                _print_quick_help()
+            sys.exit(0)
 
     # No subcommand given → show smart default (savings summary)
     if not args.command:
@@ -7796,239 +8336,100 @@ def cmd_trigger_watch(args: CommandArgs) -> None:
 
 
 def _budget_tracker() -> "BudgetTracker":
+    from tokenpak.telemetry._budget_settings import BudgetSettingsError
     from tokenpak.telemetry.budget import get_budget_tracker
 
-    return get_budget_tracker()
+    try:
+        return get_budget_tracker()
+    except (BudgetSettingsError, OSError) as exc:
+        print(f"Cannot load the budget. {exc}", file=sys.stderr)
+        raise SystemExit(8) from exc
 
 
 def cmd_cost(args: CommandArgs) -> None:
-    """Show cost summary for a time period."""
-    tracker = _budget_tracker()
-    period = "monthly" if args.month else ("weekly" if args.week else "daily")
-    as_json = getattr(args, "as_json", False)
+    """Show one period of local spending with optional live session context."""
+    from tokenpak.cli._spend import cost
 
-    if args.by_model:
-        rows = tracker.by_model_summary(period=period)
-        if as_json:
-            print(
-                json.dumps(
-                    {
-                        "section": "cost",
-                        "period": period,
-                        "by_model": [dict(r) for r in rows],
-                        "total_cost_usd": round(sum(r["cost_usd"] for r in rows), 4),
-                    }
-                )
-            )
-            return
-        if not rows:
-            print(f"No spend recorded for {period} period.")
-            return
-        print(f"{'MODEL':<30} {'REQUESTS':>9} {'INPUT':>9} {'OUTPUT':>9} {'COST':>10}")
-        print("-" * 72)
-        for r in rows:
-            print(
-                f"{(r['model'] or 'unknown'):<30} "
-                f"{r['requests']:>9} "
-                f"{r['tokens_input']:>9,} "
-                f"{r['tokens_output']:>9,} "
-                f"${r['cost_usd']:>9.4f}"
-            )
-        total = sum(r["cost_usd"] for r in rows)
-        print(f"\nTotal: ${total:.4f}")
-        return
-
-    if args.export_csv:
-        print(tracker.export_csv(period=period), end="")
-        return
-
-    # Prefer monitor.db (proxy's live database) over budget tracker
-    monitor_total = _monitor_db_cost(period)
-    tracked = tracker.total_spent(period)
-    label = {"daily": "Today", "weekly": "This week", "monthly": "This month"}[period]
-
-    if monitor_total is not None and monitor_total > 0:
-        spent_usd, measured = monitor_total, True
-    elif tracked > 0:
-        spent_usd, measured = tracked, True
-    elif monitor_total is None:
-        # No request store at all — nothing has been measured.
-        spent_usd, measured = None, False
-    else:
-        # The store exists and genuinely records no spend for this period.
-        spent_usd, measured = 0.0, True
-
-    # Live proxy session cost, if available.
-    live_session = None
-    stats = _proxy_get("/stats")
-    if stats:
-        session = _json_object(stats.get("session"))
-        proxy_cost = _as_float(session.get("cost"))
-        proxy_saved = _as_float(session.get("cost_saved"))
-        saved_tokens = _as_int(session.get("saved_tokens"))
-        if proxy_cost > 0 or saved_tokens > 0:
-            live_session = {
-                "cost_usd": proxy_cost,
-                "cost_saved_usd": proxy_saved if proxy_saved > 0 else None,
-                "saved_tokens": saved_tokens if saved_tokens > 0 else None,
-            }
-
-    # Budget status per period, if configured.
-    budget = {}
-    for p in ("daily", "monthly"):
-        status = tracker.get_status(p)
-        budget[p] = status.to_dict() if status else None
-
-    if as_json:
-        print(
-            json.dumps(
-                {
-                    "section": "cost",
-                    "period": period,
-                    "available": measured,
-                    "spent_usd": spent_usd,
-                    "live_session": live_session,
-                    "budget": budget,
-                }
-            )
-        )
-        return
-
-    print(f"TokenPak Cost Summary — {label}")
-    if not measured:
-        print("  Spent:  no measurements yet — no request database exists")
-    elif spent_usd:
-        print(f"  Spent:  ${spent_usd:.4f}")
-    else:
-        print("  Spent:  $0.0000  (measured: no requests in this period)")
-
-    if live_session:
-        print("\n  Live session (proxy):")
-        print(f"    Cost:          ${live_session['cost_usd']:.4f}")
-        if live_session["cost_saved_usd"]:
-            print(f"    Cost saved:    ${live_session['cost_saved_usd']:.4f}")
-        if live_session["saved_tokens"]:
-            print(f"    Tokens saved:  {live_session['saved_tokens']:,}")
-
-    for p in ("daily", "monthly"):
-        status_dict = budget[p]
-        if status_dict:
-            alert_tag = " ⚠️  ALERT" if status_dict["alert_triggered"] else ""
-            print(
-                f"  {p.capitalize()} budget: ${status_dict['spent_usd']:.4f} / "
-                f"${status_dict['limit_usd']:.2f} ({status_dict['percent_used']:.1f}%){alert_tag}"
-            )
+    local_only = getattr(args, "local", False) or args.by_model or args.export_csv
+    stats = None if local_only else _proxy_get("/stats")
+    cost(args, stats)
 
 
 def cmd_budget_set(args: CommandArgs) -> None:
-    from tokenpak.telemetry.budget import load_budget_config, save_budget_config
+    from tokenpak.cli.commands.budget import run_budget_cmd
 
-    cfg = load_budget_config()
-    changed = False
-    if args.daily is not None:
-        cfg.daily_limit_usd = args.daily
-        changed = True
-    if args.monthly is not None:
-        cfg.monthly_limit_usd = args.monthly
-        changed = True
-    if args.alert_at is not None:
-        cfg.alert_at_percent = args.alert_at
-        changed = True
-    if args.hard_stop is not None:
-        cfg.hard_stop = args.hard_stop
-        changed = True
-    if changed:
-        save_budget_config(cfg)
-        print("Budget config saved.")
-    print(f"  Daily limit:   {f'${cfg.daily_limit_usd:.2f}' if cfg.daily_limit_usd else 'not set'}")
-    print(
-        f"  Monthly limit: {f'${cfg.monthly_limit_usd:.2f}' if cfg.monthly_limit_usd else 'not set'}"
-    )
-    print(f"  Alert at:      {cfg.alert_at_percent:.0f}%")
-    print(f"  Hard stop:     {'yes' if cfg.hard_stop else 'no'}")
+    run_budget_cmd(argparse.Namespace(**{**vars(args), "budget_cmd": "set"}))
 
 
 def cmd_budget_status(args: CommandArgs) -> None:
-    tracker = _budget_tracker()
-    printed = False
-    for period in ("daily", "monthly"):
-        status = tracker.get_status(period)
-        if status:
-            bar_width = 30
-            filled = int(bar_width * min(status.percent_used, 100) / 100)
-            bar = "█" * filled + "░" * (bar_width - filled)
-            alert_tag = " ⚠️  ALERT" if status.alert_triggered else ""
-            print(f"{period.capitalize()} budget{alert_tag}")
-            print(f"  [{bar}] {status.percent_used:.1f}%")
-            print(
-                f"  ${status.spent_usd:.4f} / ${status.limit_usd:.2f} (${status.remaining_usd:.4f} remaining)"
-            )
-            printed = True
-    if not printed:
-        print("No budget limits configured. Use `tokenpak budget set --daily N` to set one.")
+    from tokenpak.cli._spend import budget_status
+
+    budget_status(args)
 
 
 def cmd_budget_history(args: CommandArgs) -> None:
-    tracker = _budget_tracker()
-    period = "monthly" if args.month else "daily"
-    rows = tracker.list_spend(limit=args.limit, period=period)
-    if not rows:
-        print("No spend records found.")
-        return
-    print(f"{'TIMESTAMP':<22} {'MODEL':<25} {'COST':>10} {'TOKENS_IN':>10} {'TOKENS_OUT':>10}")
-    print("-" * 82)
-    for r in rows:
-        print(
-            f"{r['timestamp'][:19]:<22} "
-            f"{(r['model'] or 'unknown'):<25} "
-            f"${r['cost_usd']:>9.4f} "
-            f"{r['tokens_input']:>10,} "
-            f"{r['tokens_output']:>10,}"
-        )
+    from tokenpak.cli._spend import budget_history
+
+    budget_history(args)
 
 
 # ── Forecast (Burn Rate & Cost Projections) ──────────────────────────────────
 
 
-def cmd_forecast(args: CommandArgs) -> None:
-    """Show cost burn rate analysis and projections."""
-    from .cli.forecast import format_burn_rate_display, get_burn_rate
+def cmd_forecast(args: CommandArgs) -> int | None:
+    """Report spend and compare two consecutive periods in the local budget ledger."""
+    import sqlite3
+    from dataclasses import asdict
+    from math import isfinite
 
-    tracker = _budget_tracker()
+    from .cli.exit_codes import EXIT_USAGE
+    from .cli.forecast import _UnreportableSpend, format_burn_rate_display, get_burn_rate
 
-    # Get window size from args
-    period = getattr(args, "period", "7d")
-    if period == "7d":
-        window_days = 7
-    elif period == "30d":
-        window_days = 30
-    elif period == "90d":
-        window_days = 90
-    else:
-        window_days = 7
-
-    # Get threshold if set
+    as_json = getattr(args, "as_json", False)
+    window_days = {"7d": 7, "30d": 30, "90d": 90}.get(getattr(args, "period", "7d"), 7)
     threshold = getattr(args, "alert", None)
-    if threshold is not None:
-        try:
-            threshold = float(threshold)
-        except (ValueError, TypeError):
-            print(f"Invalid threshold: {threshold}")
-            return
-
-    # Calculate burn rate
-    analysis = get_burn_rate(tracker, window_days=window_days)
-
-    # Display
-    output = format_burn_rate_display(analysis, threshold=threshold)
-    print(output)
-
-    # Check threshold and alert if needed
-    if threshold and analysis.monthly_projection > threshold:
-        print()
-        print(
-            f"⚠️  Alert: Projected monthly spend ${analysis.monthly_projection:.2f} exceeds threshold ${threshold:.2f}"
+    if threshold is not None and (not isfinite(threshold) or threshold < 0):
+        return _report_error(
+            "forecast", "Use a finite, non-negative USD threshold.", as_json, EXIT_USAGE
         )
+    try:
+        analysis = get_burn_rate(window_days=window_days)
+        if as_json:
+            available = analysis.data_points > 0
+            alert = (
+                analysis.monthly_projection > threshold
+                if available and threshold is not None
+                else None
+            )
+            payload = {
+                "section": "forecast",
+                "source": "budget.db",
+                "available": available,
+                **asdict(analysis),
+                "alert_threshold_usd": threshold,
+                "alert_exceeded": alert,
+            }
+            if not available:
+                for key in (
+                    "daily_avg",
+                    "weekly_avg",
+                    "monthly_projection",
+                    "week_over_week_trend",
+                ):
+                    payload[key] = None
+            output = json.dumps(payload, default=str, allow_nan=False)
+        else:
+            # Render inside the guard so an unexpected legacy value is reported.
+            output = format_burn_rate_display(analysis, threshold=threshold)
+    except _UnreportableSpend as exc:
+        return _report_error("forecast", str(exc), as_json)
+    except (sqlite3.Error, OSError, ValueError, OverflowError, TypeError):
+        return _report_error("forecast", "Cannot read the local spend history.", as_json)
+    if as_json:
+        print(output)
+    else:
+        _report_text(output)
+    return None
 
 
 # ── Goals (Savings Targets & Progress Tracking) ────────────────────────────────
@@ -8375,8 +8776,10 @@ def _build_goals_parser(sub: Subparsers) -> None:
 
 def _build_cost_parser(sub: Subparsers) -> None:
     p_cost = sub.add_parser("cost", help="Show API cost summary")
-    p_cost.add_argument("--week", action="store_true", help="Show weekly totals")
-    p_cost.add_argument("--month", action="store_true", help="Show monthly totals")
+    periods = p_cost.add_mutually_exclusive_group()
+    periods.add_argument("--week", action="store_true", help="Show the last seven calendar days")
+    periods.add_argument("--month", action="store_true", help="Show this month through today")
+    p_cost.add_argument("--local", action="store_true", help="Skip the live proxy session lookup")
     p_cost.add_argument("--by-model", action="store_true", help="Break down by model")
     cost_output_group = p_cost.add_mutually_exclusive_group()
     cost_output_group.add_argument("--export-csv", action="store_true", help="Export as CSV")
@@ -8391,8 +8794,38 @@ def _build_cost_parser(sub: Subparsers) -> None:
     # Subcommands for cost
     cost_sub = p_cost.add_subparsers(dest="cost_subcmd")
     p_show_budget = cost_sub.add_parser("show-budget", help="Show budget status and alerts")
-    p_show_budget.add_argument("--config", help="Path to tokenpak config file")
+    p_show_budget.add_argument("--config", help="Inspect legacy cost_budget limits in a JSON file")
+    p_show_budget.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit one JSON report",
+    )
     p_show_budget.set_defaults(func=cmd_cost_show_budget)
+
+
+def _budget_percentage(raw: str) -> float:
+    value = float(raw.strip().removesuffix("%"))
+    if not 0 <= value <= 100:
+        raise argparse.ArgumentTypeError("expected a percentage from 0 to 100")
+    return value
+
+
+def _budget_limit(raw: str) -> float:
+    import math
+
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("expected a positive, finite USD amount")
+    return value
+
+
+def _history_limit(raw: str) -> int:
+    value = int(raw)
+    if not 1 <= value <= sys.maxsize:
+        raise argparse.ArgumentTypeError("expected a positive number of rows")
+    return value
 
 
 def _build_budget_parser(sub: Subparsers) -> None:
@@ -8402,26 +8835,44 @@ def _build_budget_parser(sub: Subparsers) -> None:
     bsub = p_budget.add_subparsers(dest="budget_cmd", required=False)
 
     p_set = bsub.add_parser("set", help="Configure budget limits")
-    p_set.add_argument("--daily", type=float, metavar="USD", help="Daily spend limit in USD")
-    p_set.add_argument("--monthly", type=float, metavar="USD", help="Monthly spend limit in USD")
     p_set.add_argument(
-        "--alert-at", type=float, metavar="PCT", help="Alert threshold %% (default 80)"
+        "--daily", type=_budget_limit, metavar="USD", help="Daily spend limit in USD"
     )
     p_set.add_argument(
-        "--hard-stop", action="store_true", default=None, help="Block requests when limit exceeded"
+        "--monthly", type=_budget_limit, metavar="USD", help="Monthly spend limit in USD"
+    )
+    p_set.add_argument(
+        "--alert-at", type=_budget_percentage, metavar="PCT", help="Alert threshold %% (default 80)"
+    )
+    p_set.add_argument(
+        "--hard-stop",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Store the limit preference for enforcing clients. This does not enable proxy blocking.",
     )
     p_set.set_defaults(func=cmd_budget_set)
 
-    bsub.add_parser("status", help="Show current budget status").set_defaults(
-        func=cmd_budget_status
+    p_clear = bsub.add_parser("clear", help="Remove a limit without deleting spend history")
+    p_clear.add_argument("target", choices=("daily", "monthly", "all"))
+    p_clear.set_defaults(func=run_budget_cmd)
+
+    p_alert = bsub.add_parser("alert", help="Read or change the alert percentage")
+    p_alert.add_argument(
+        "--at", type=_budget_percentage, metavar="PCT", help="Alert threshold from 0 to 100"
     )
-    bsub.add_parser("show", help="Alias for status — show current budget status").set_defaults(
-        func=cmd_budget_status
-    )
+    p_alert.set_defaults(func=run_budget_cmd)
+
+    for name in ("status", "show"):
+        p_status = bsub.add_parser(name, help="Show current budget status")
+        p_status.add_argument(
+            "--json", dest="as_json", action="store_true", help="Emit one JSON report"
+        )
+        p_status.set_defaults(func=cmd_budget_status)
 
     p_hist = bsub.add_parser("history", help="Show recent spend records")
-    p_hist.add_argument("--limit", type=int, default=20)
+    p_hist.add_argument("--limit", type=_history_limit, default=20)
     p_hist.add_argument("--month", action="store_true", help="Show this month")
+    p_hist.add_argument("--json", dest="as_json", action="store_true", help="Emit a JSON report")
     p_hist.set_defaults(func=cmd_budget_history)
 
     p_intelligence = bsub.add_parser(
@@ -8443,6 +8894,12 @@ def _build_forecast_parser(sub: Subparsers) -> None:
         type=float,
         metavar="USD",
         help="Alert if monthly projection exceeds this USD amount",
+    )
+    p_forecast.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output spend, trend and alert status as JSON",
     )
     p_forecast.set_defaults(func=cmd_forecast)
 
@@ -8548,13 +9005,6 @@ def _build_pak_parser(sub: Subparsers) -> None:
     from tokenpak.cli.commands.pak import build_pak_parser
 
     build_pak_parser(sub)
-
-
-def _build_ica_parser(sub: Subparsers) -> None:
-    """Register the ``tokenpak ica`` subcommand (CTP, lazy ctx, router, fidelity gate)."""
-    from tokenpak.cli.commands.ica import build_ica_parser
-
-    build_ica_parser(sub)
 
 
 def _build_cache_audit_parser(sub: Subparsers) -> None:
@@ -8738,6 +9188,22 @@ def cmd_agent_locks(args: CommandArgs) -> None:
         print(f"{path:<50} {lock.get('agent', '?'):<15} {remaining:>10.0f}s")
 
 
+_AgentReadResult = TypeVar("_AgentReadResult")
+
+
+def _read_agent_registry(read: Callable[..., _AgentReadResult]) -> _AgentReadResult:
+    """Read the agent registry strictly, so a damaged file is not shown as empty."""
+    try:
+        return read(strict=True)
+    except ValueError as exc:
+        print(
+            f"Error: {_display_text(str(exc))}. No agents were read and the file was left "
+            "unchanged; repair or move it, then try again.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
+
+
 def cmd_agent_list(args: CommandArgs) -> None:
     """List registered agents."""
     import json as json_mod
@@ -8746,9 +9212,9 @@ def cmd_agent_list(args: CommandArgs) -> None:
 
     registry = AgentRegistry()
     if args.all:
-        agents = registry.list_all()
+        agents = _read_agent_registry(registry.list_all)
     else:
-        agents = registry.list_active()
+        agents = _read_agent_registry(registry.list_active)
 
     if args.json:
         print(json_mod.dumps([a.to_dict() for a in agents], indent=2))
@@ -8834,7 +9300,11 @@ def cmd_agent_match(args: CommandArgs) -> None:
         required_providers=args.provider or [],
     )
 
-    matcher = CapabilityMatcher()
+    from tokenpak.orchestration.registry import get_registry
+
+    registry = get_registry()
+    _read_agent_registry(registry.list_all)
+    matcher = CapabilityMatcher(registry=registry)
     matches = matcher.match(requirements)
 
     if args.json:
@@ -10946,8 +11416,14 @@ def cmd_monitor(args: CommandArgs) -> None:
 
 
 def cmd_cost_show_budget(args: CommandArgs) -> int:
-    """Show budget status and spending progress."""
+    """Show active limits or inspect an explicit legacy cost_budget file."""
     import json
+    import math
+
+    if not getattr(args, "config", None):
+        cmd_budget_status(args)
+        return 0
+    machine = getattr(args, "as_json", False)
 
     try:
         from tokenpak.telemetry.costs.budget_tracker import BudgetTracker
@@ -10961,7 +11437,7 @@ def cmd_cost_show_budget(args: CommandArgs) -> int:
     config = BudgetConfigInput()
     if config_path:
         try:
-            with open(config_path) as f:
+            with open(config_path, encoding="utf-8-sig") as f:
                 config_data = json.load(f)
                 raw_config = (
                     config_data.get("cost_budget") if isinstance(config_data, dict) else None
@@ -10978,12 +11454,22 @@ def cmd_cost_show_budget(args: CommandArgs) -> int:
                         config["weekly_limit"] = float(weekly_limit)
                     if isinstance(enabled, bool):
                         config["enabled"] = enabled
-        except Exception as e:
-            print(f"Error loading config: {e}")
+                    for limit in (config.get("daily_limit"), config.get("weekly_limit")):
+                        if limit is not None and (not math.isfinite(limit) or limit < 0):
+                            raise ValueError("invalid legacy limit")
+        except (OSError, ValueError, OverflowError, RecursionError):
+            message = "Cannot load cost_budget. Check the JSON file and its limits."
+            if machine:
+                print(json.dumps({"available": False, "error": message}))
+            else:
+                print(message, file=sys.stderr)
             return 1
 
     tracker = BudgetTracker(config)
     summary = tracker.get_budget_summary()
+    if machine:
+        print(json.dumps({"source": "cost_budget", **summary}, allow_nan=False))
+        return 0
 
     print("\n📊 TokenPak Budget Status\n" + "=" * 40)
     if not summary.get("enabled"):

@@ -24,13 +24,15 @@ with existing callers that use the pre-AC2 nested structure.
 
 from __future__ import annotations
 
-import json
 import sqlite3
 import threading
 from collections import deque
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any, Union
+
+from tokenpak.proxy._request_text import output_limit, request_parts
 
 if _TYPE_CHECKING:
     from tokenpak.core.contracts.session_economics import RateProvenance, SessionEconomics
@@ -45,52 +47,21 @@ _forecast_latencies: deque[float] = deque(maxlen=100)
 _forecast_latency_lock = threading.Lock()
 
 
-def count_request_tokens(body: dict[str, Any]) -> int:
-    """Count input tokens for a /v1/messages-shaped request body.
+def _marked_tokens(body: dict[str, Any]) -> int:
+    from tokenpak.proxy.token_cache import count_tokens
 
-    Handles both string content and list-of-content-block shapes.
-    Uses tokenpak.proxy.token_cache.count_tokens (tiktoken-backed, LRU-cached).
+    return sum(count_tokens(text) for _, text, marked in request_parts(body) if marked)
+
+
+def count_request_tokens(body: dict[str, Any]) -> int:
+    """Estimate request text, including tool arguments, results and schemas.
+
+    Provider-specific message framing, media and opaque signatures are excluded.
+    The count, forecast and reroute endpoints share this traversal.
     """
     from tokenpak.proxy.token_cache import count_tokens
 
-    total = 0
-
-    system = body.get("system", "")
-    if isinstance(system, str):
-        total += count_tokens(system)
-    elif isinstance(system, list):
-        for block in system:
-            if isinstance(block, dict):
-                text = block.get("text", "")
-                if isinstance(text, str):
-                    total += count_tokens(text)
-            elif isinstance(block, str):
-                total += count_tokens(block)
-
-    for msg in body.get("messages", []):
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content", "")
-        if isinstance(content, str):
-            total += count_tokens(content)
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict):
-                    text = block.get("text") or block.get("content") or ""
-                    total += count_tokens(str(text))
-                elif isinstance(block, str):
-                    total += count_tokens(block)
-
-    for tool in body.get("tools", []):
-        if not isinstance(tool, dict):
-            continue
-        total += count_tokens(tool.get("name", ""))
-        total += count_tokens(tool.get("description", ""))
-        schema = tool.get("input_schema", {})
-        if isinstance(schema, dict):
-            total += count_tokens(json.dumps(schema, separators=(",", ":")))
-
-    return total
+    return sum(count_tokens(text) for _, text, _ in request_parts(body))
 
 
 def _quantile(sorted_vals: list[float], q: float) -> float:
@@ -106,12 +77,28 @@ def _quantile(sorted_vals: list[float], q: float) -> float:
     return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
 
 
+def _connect_ro(path: str, *, timeout: float = 2.0) -> sqlite3.Connection:
+    """Share the live ledger's SQLite mode without creating or writing to it."""
+    # Match the calibration readers. A second open mode on Unix can leave
+    # another descriptor parked until the active WAL writer shuts down.
+    location = Path(path).absolute()
+    conn = sqlite3.connect(location.as_uri() + "?mode=rw", uri=True, timeout=timeout)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
 def _open_history_ro(db_path: Union[str, object]) -> tuple[sqlite3.Connection, set[str]] | None:
     """Open monitor.db read-only and return (conn, available_columns) or None."""
     try:
-        conn = sqlite3.connect(str(db_path), timeout=2)
+        path = Path(str(db_path)).absolute()
+        if not path.is_file():
+            return None
+        conn = _connect_ro(str(path))
         try:
-            conn.execute("PRAGMA query_only = ON")
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
             if not cols:
                 conn.close()
@@ -590,34 +577,12 @@ def build_calibrated_request_forecast(
 
     input_tokens = count_request_tokens(body)
 
-    max_tokens = body.get("max_tokens")
+    max_tokens = output_limit(body)
     output_p50, output_p90, output_samples, output_source = estimate_output_tokens(
         model, max_tokens, db_path, session_id=session_id
     )
 
-    cache_creates_estimate = 0
-    system = body.get("system", "")
-    if isinstance(system, list):
-        for block in system:
-            if isinstance(block, dict) and block.get("cache_control"):
-                text = block.get("text", "")
-                if isinstance(text, str):
-                    from tokenpak.proxy.token_cache import count_tokens
-
-                    cache_creates_estimate += count_tokens(text)
-    for msg in body.get("messages", []):
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content", "")
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("cache_control"):
-                    block_text = block.get("text", "")
-                    if isinstance(block_text, str):
-                        from tokenpak.proxy.token_cache import count_tokens
-
-                        cache_creates_estimate += count_tokens(block_text)
-
+    cache_creates_estimate = _marked_tokens(body)
     cache_hit_likelihood = estimate_cache_hit_likelihood(model, db_path, session_id=session_id)
     cache_read_share = estimate_cache_read_share(model, db_path, session_id=session_id)
     cached_tokens = min(
@@ -703,34 +668,12 @@ def build_forecast_response(
         model = ""
 
     input_tokens = count_request_tokens(body)
-    max_tokens = body.get("max_tokens")
+    max_tokens = output_limit(body)
     output_estimate, _out_p90, _out_n, _out_src = estimate_output_tokens(
         model, max_tokens, db_path, session_id=session_id
     )
 
-    cache_creates_estimate = 0
-    system = body.get("system", "")
-    if isinstance(system, list):
-        for block in system:
-            if isinstance(block, dict) and block.get("cache_control"):
-                text = block.get("text", "")
-                if isinstance(text, str):
-                    from tokenpak.proxy.token_cache import count_tokens
-
-                    cache_creates_estimate += count_tokens(text)
-    for msg in body.get("messages", []):
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content", "")
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("cache_control"):
-                    block_text = block.get("text", "")
-                    if isinstance(block_text, str):
-                        from tokenpak.proxy.token_cache import count_tokens
-
-                        cache_creates_estimate += count_tokens(block_text)
-
+    cache_creates_estimate = _marked_tokens(body)
     cache_hit_likelihood = estimate_cache_hit_likelihood(model, db_path, session_id=session_id)
     cache_read_share = estimate_cache_read_share(model, db_path, session_id=session_id)
     cached_tokens = min(
@@ -780,9 +723,11 @@ def resolve_default_session_id(db_path: Union[str, object, None]) -> tuple[str, 
     """
     if db_path is None:
         return "", "monitor ledger is not configured"
-    path = str(db_path)
+    path = Path(str(db_path)).absolute()
     try:
-        conn = sqlite3.connect(path, timeout=5.0)
+        if not path.is_file():
+            return "", "monitor ledger is unavailable"
+        conn = _connect_ro(str(path), timeout=5.0)
         try:
             table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests'"
@@ -797,7 +742,7 @@ def resolve_default_session_id(db_path: Union[str, object, None]) -> tuple[str, 
             ).fetchone()
         finally:
             conn.close()
-    except sqlite3.Error as exc:
+    except (OSError, sqlite3.Error) as exc:
         return "", f"monitor ledger read failed: {type(exc).__name__}"
     if row is None or not str(row[0]).strip():
         return "", "no completed session rows exist yet"
