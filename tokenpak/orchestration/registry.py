@@ -79,14 +79,19 @@ class AgentRegistry:
     def _ensure_dir(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
-    def _load(self) -> Dict[str, AgentInfo]:
-        """Load registry from disk."""
-        if not self.path.exists():
-            return {}
+    def _load(self, *, for_update: bool = False) -> Dict[str, AgentInfo]:
+        """Treat a missing registry as new, but never replace damaged records."""
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+            raw = self.path.read_text(encoding="utf-8-sig")
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("expected a mapping")
             return {k: AgentInfo.from_dict(v) for k, v in data.items()}
-        except (json.JSONDecodeError, KeyError):
+        except FileNotFoundError:
+            return {}
+        except (ValueError, KeyError, TypeError) as exc:
+            if for_update:
+                raise ValueError(f"Cannot update unreadable agent registry: {self.path}") from exc
             return {}
 
     def _save(self, agents: Dict[str, AgentInfo]) -> None:
@@ -124,7 +129,7 @@ class AgentRegistry:
 
         Returns the agent_id.
         """
-        agents = self._load()
+        agents = self._load(for_update=True)
 
         # Generate ID if not provided
         if agent_id is None:
@@ -150,7 +155,7 @@ class AgentRegistry:
 
     def deregister(self, agent_id: str) -> bool:
         """Remove an agent from registry. Returns True if found and removed."""
-        agents = self._load()
+        agents = self._load(for_update=True)
         if agent_id in agents:
             del agents[agent_id]
             self._save(agents)
@@ -159,7 +164,7 @@ class AgentRegistry:
 
     def get(self, agent_id: str) -> Optional[AgentInfo]:
         """Get agent by ID."""
-        agents = self._load()
+        agents = self._load(for_update=True)
         return agents.get(agent_id)
 
     def heartbeat(
@@ -170,7 +175,7 @@ class AgentRegistry:
         Optionally update status and current task.
         Returns True if agent exists.
         """
-        agents = self._load()
+        agents = self._load(for_update=True)
         if agent_id not in agents:
             return False
 
@@ -194,7 +199,7 @@ class AgentRegistry:
 
     def prune_stale(self) -> int:
         """Remove stale agents. Returns count removed."""
-        agents = self._load()
+        agents = self._load(for_update=True)
         original_count = len(agents)
         agents = {k: v for k, v in agents.items() if not v.is_stale(self.expire_seconds)}
         self._save(agents)
@@ -210,7 +215,7 @@ class AgentRegistry:
 
     def clear(self) -> int:
         """Remove all agents. Returns count removed."""
-        agents = self._load()
+        agents = self._load(for_update=True)
         count = len(agents)
         self._save({})
         return count
