@@ -16,6 +16,7 @@ against the real ``_atomic_write``, T6.1/T6.2 could be passing vacuously.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -23,7 +24,7 @@ from typing import Callable, List, Tuple
 
 import pytest
 
-from tokenpak.vault._atomic import _atomic_write
+from tokenpak.vault._atomic import _atomic_write, _read_published_text
 
 pytestmark = [pytest.mark.slow, pytest.mark.timeout(90)]
 
@@ -53,6 +54,7 @@ def _run_race(
     # observations so every distinct torn/error state is still detected.
     observations: set[Observation] = set()
     stop = threading.Event()
+    errors: list[BaseException] = []
 
     def record(observation: Observation) -> None:
         if observation in observations or len(observations) < MAX_UNIQUE_OBSERVATIONS:
@@ -61,19 +63,23 @@ def _run_race(
     def reader() -> None:
         while not stop.is_set():
             try:
-                content = target.read_text(encoding="utf-8", errors="replace")
+                content = _read_published_text(target, errors="replace")
                 record(("ok", content))
-            except FileNotFoundError:
-                # Should not happen after the seed write, but be defensive.
-                pass
             except OSError as exc:
                 record(("oserr", str(exc)))
+            except BaseException as error:
+                errors.append(error)
+                return
             time.sleep(0)
 
     def writer() -> None:
-        for i in range(iterations):
-            writer_func(target, payload_a if i % 2 == 0 else payload_b)
-        stop.set()
+        try:
+            for i in range(iterations):
+                writer_func(target, payload_a if i % 2 == 0 else payload_b)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            stop.set()
 
     # Seed before starting reader so it doesn't see a missing file.
     writer_func(target, payload_a)
@@ -89,6 +95,8 @@ def _run_race(
     assert writer_finished, "writer thread did not finish within its 60-second race budget"
     assert not r.is_alive(), "reader thread did not stop within its 10-second cleanup budget"
 
+    if errors:
+        raise errors[0]
     return list(observations)
 
 
@@ -250,3 +258,219 @@ def test_atomic_blockstore_flush_race(tmp_path: Path, monkeypatch: pytest.Monkey
         seen_values.add(content[:1])
 
     assert seen_values == {"A", "B"}, f"expected reader to observe both A and B, got {seen_values}"
+
+
+@pytest.mark.parametrize("code", [5, 32, 33])
+def test_windows_reader_contention_retries_only_the_swap(tmp_path, monkeypatch, code):
+    import tokenpak.vault._atomic as atomic
+
+    target = tmp_path / "state.json"
+    target.write_bytes(b"previous")
+    replace = os.replace
+    attempts = []
+    flushes = []
+    delay = []
+
+    def retry_once(staged, dest):
+        attempts.append(staged)
+        assert staged.read_bytes() == b"next"
+        assert dest.read_bytes() == b"previous"
+        if len(attempts) == 1:
+            error = PermissionError("busy")
+            error.winerror = code
+            raise error
+        replace(staged, dest)
+
+    with monkeypatch.context() as m:
+        m.setattr(atomic.os, "replace", retry_once)
+        m.setattr(atomic.os, "fsync", flushes.append)
+        m.setattr(atomic.time, "sleep", delay.append)
+        _atomic_write(target, bytearray(b"next"))
+
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert len(flushes) == len(delay) == 1
+    assert target.read_bytes() == b"next"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("code", [None, 87, 32])
+def test_failed_publish_preserves_destination_and_reports_original_error(
+    tmp_path, monkeypatch, code
+):
+    import tokenpak.vault._atomic as atomic
+
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"old")
+    failure = PermissionError("cannot publish")
+    if code is not None:
+        failure.winerror = code
+    delays = []
+
+    def reject(staged, dest):
+        assert dest.read_bytes() == b"old"
+        raise failure
+
+    with monkeypatch.context() as m:
+        m.setattr(atomic.os, "replace", reject)
+        m.setattr(atomic.time, "sleep", delays.append)
+        with pytest.raises(PermissionError) as raised:
+            _atomic_write(target, "new", fsync=False)
+
+    assert raised.value is failure
+    if code == 32:
+        assert 0 < sum(delays) < 0.5
+    else:
+        assert not delays
+    assert target.read_bytes() == b"old"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_failed_fsync_discards_only_own_staged_file(tmp_path, monkeypatch):
+    target = tmp_path / "note"
+    target.write_bytes(b"old")
+    sibling = tmp_path / "note.tmp.another-writer"
+    sibling.write_bytes(b"unpublished")
+
+    def fail(fd):
+        raise OSError("cannot flush")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="cannot flush"):
+        _atomic_write(target, b"new")
+    assert set(tmp_path.iterdir()) == {target, sibling}
+    assert target.read_bytes() == b"old"
+    assert sibling.read_bytes() == b"unpublished"
+
+
+def test_staged_name_collision_does_not_modify_another_writer(tmp_path, monkeypatch):
+    import tokenpak.vault._atomic as atomic
+
+    marker = atomic.uuid.uuid4()
+    existing = tmp_path / f"same.tmp.{os.getpid()}.{marker.hex[:8]}"
+    existing.write_text("other writer", encoding="utf-8")
+    monkeypatch.setattr(atomic.uuid, "uuid4", lambda: marker)
+    with pytest.raises(FileExistsError):
+        _atomic_write(tmp_path / "same", "ignored")
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_text(encoding="utf-8") == "other writer"
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_reopen_during_windows_swap(tmp_path, monkeypatch, error):
+    import tokenpak.vault._atomic as atomic
+
+    target = tmp_path / "block.txt"
+    _atomic_write(target, "café 東京 🌊")
+    read_text = atomic._read_once
+    attempts = 0
+
+    def read(path, **options):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise error("rename pending")
+        return read_text(path, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(atomic.sys, "platform", "win32")
+        patch.setattr(atomic, "_read_once", read)
+        assert _read_published_text(target) == "café 東京 🌊"
+        assert attempts == 3
+
+
+@pytest.mark.parametrize(
+    ("platform", "error", "retries"),
+    [
+        ("linux", PermissionError, False),
+        ("linux", FileNotFoundError, False),
+        ("win32", PermissionError, True),
+        ("win32", FileNotFoundError, True),
+        ("win32", IsADirectoryError, False),
+    ],
+)
+def test_read_failures_surface_after_bounded_retries(
+    tmp_path, monkeypatch, platform, error, retries
+):
+    import tokenpak.vault._atomic as atomic
+
+    failure = error("persistent read error")
+    waits = []
+
+    def fail(path, **options):
+        raise failure
+
+    with monkeypatch.context() as patch:
+        patch.setattr(atomic.sys, "platform", platform)
+        patch.setattr(atomic, "_read_once", fail)
+        patch.setattr(atomic.time, "sleep", waits.append)
+        with pytest.raises(error) as raised:
+            _read_published_text(tmp_path / "block.txt")
+    assert raised.value is failure
+    assert bool(waits) == retries
+    assert len(waits) <= 12
+    assert sum(waits) < 0.04
+    if error is FileNotFoundError:
+        assert not any(waits)
+
+
+def test_published_text_honors_utf8_error_policy(tmp_path):
+    target = tmp_path / "block.txt"
+    _atomic_write(target, b"abc\xff")
+    with pytest.raises(UnicodeDecodeError):
+        _read_published_text(target)
+    assert _read_published_text(target, errors="replace") == "abc\ufffd"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+def test_open_reader_survives_failed_swap_and_then_releases_path(tmp_path, monkeypatch):
+    path = tmp_path / "été 資料.json"
+    _atomic_write(path, "old 🌊")
+    replace = os.replace
+    blocked = []
+
+    with path.open(encoding="utf-8") as held:
+
+        def swap(staged, target):
+            try:
+                replace(staged, target)
+            except PermissionError:
+                blocked.append(held.read())
+                held.close()
+                raise
+
+        monkeypatch.setattr(os, "replace", swap)
+        _atomic_write(path, "new 🎵")
+
+    assert blocked == ["old 🌊"]
+    assert _read_published_text(path) == "new 🎵"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_vault_newlines_match_text_io(tmp_path):
+    path = tmp_path / "block.txt"
+    _atomic_write(path, b"one\r\ntwo\rthree\n")
+    assert _read_published_text(path) == "one\ntwo\nthree\n"
+
+
+def test_index_round_trip_uses_utf8_on_cached_and_cold_reads(tmp_path, monkeypatch):
+    from tokenpak.compression.core import index_directory
+    from tokenpak.vault.retrieval.vault_index import VaultIndex
+
+    doc = "queue record ✓ 世界 🎵 café\n"
+    (tmp_path / "文.md").write_text(doc, encoding="utf-8")
+    root = tmp_path / ".tokenpak"
+    read = Path.read_text
+
+    def legacy_locale(path, encoding=None, errors=None, **kwargs):
+        return read(path, encoding=encoding or "cp1252", errors=errors, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", legacy_locale)
+    index_directory(tmp_path)
+    index_directory(tmp_path)
+    for _ in range(2):
+        vault = VaultIndex(str(root))
+        vault.maybe_reload()
+        assert len(vault.blocks) == 1
+        bid = next(iter(vault.blocks))
+        assert vault._get_content(bid) == doc
+        assert vault._bm25_cache_path(root / "index.json").is_file()
