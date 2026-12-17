@@ -18,11 +18,14 @@ from tokenpak.proxy import server as server_module
 from tokenpak.proxy.spend_guard.request_accounting import RequestAccounting
 from tokenpak.proxy.spend_guard.reservation import ReservationStore
 
-pytestmark = pytest.mark.needs_proxy
+pytestmark = [
+    pytest.mark.needs_proxy,
+    pytest.mark.filterwarnings("error::pytest.PytestUnhandledThreadExceptionWarning"),
+]
 
 
 @pytest.fixture
-def domain(tmp_path, monkeypatch):
+def domain(tmp_path, monkeypatch, forwarding_proxy):
     assert monitor_module._stop_db_write_queue(timeout=3)
     db = tmp_path / "monitor.db"
     audit = tmp_path / "spend_guard.db"
@@ -126,7 +129,7 @@ def domain(tmp_path, monkeypatch):
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     worker = threading.Thread(target=upstream.serve_forever, daemon=True)
     worker.start()
-    proxy = server_module.ProxyServer(host="127.0.0.1", port=0)
+    proxy = forwarding_proxy()
     allowed_ports = {upstream.server_port}
     connect = socket.socket.connect
 
