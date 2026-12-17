@@ -124,7 +124,7 @@ class ConfigValidator:
                             actual="missing (and no env var set)",
                             message="Required field 'api_keys' is missing",
                             suggestion=(
-                                "For client authentication, set api_keys: {} in config.yaml. "
+                                "For client authentication, add api_keys: {} to config.yaml. "
                                 "Direct API users can set their provider's environment variable."
                             ),
                         )
