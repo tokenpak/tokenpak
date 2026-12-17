@@ -13,9 +13,6 @@ Requirements tested:
 
 from __future__ import annotations
 
-import pytest
-
-pytest.importorskip("tokenpak.pack", reason="module not available in current build")
 import hashlib
 import json
 import statistics
@@ -23,8 +20,9 @@ import time
 from typing import List
 
 import pytest
-from tokenpak.pack import ContextPack, PackBlock
-from tokenpak.report import Action, CompileReport
+
+from tokenpak.compression.pack import ContextPack, PackBlock
+from tokenpak.compression.report import Action, CompileReport
 
 # ── Shared fixtures ───────────────────────────────────────────────────────
 
@@ -591,7 +589,7 @@ class TestIncrementalAdoptionRequirement:
     def test_level1_no_other_imports_required(self):
         """count_tokens must work without ContextPack, PackBlock, or gateway."""
         # Direct import from tokens module — bypasses __init__.py
-        from tokenpak.tokens import count_tokens as ct
+        from tokenpak.core.tokens import count_tokens as ct
 
         assert ct("standalone") > 0
 
@@ -639,7 +637,7 @@ class TestIncrementalAdoptionRequirement:
 
     def test_level2_does_not_require_level3(self):
         """pack_prompt must work without importing ContextPack directly."""
-        from tokenpak.pack import pack_prompt as pp
+        from tokenpak.compression.pack import pack_prompt as pp
 
         result = pp(system="Hello.")
         assert isinstance(result, str)
@@ -769,17 +767,17 @@ class TestIncrementalAdoptionRequirement:
     def test_each_level_independent_of_higher_levels(self):
         """Level N must not require importing Level N+1 to work."""
         # Level 1 — no ContextPack needed
-        from tokenpak.tokens import count_tokens as ct
+        from tokenpak.core.tokens import count_tokens as ct
 
         assert ct("hello") > 0
 
         # Level 2 — no report import needed
-        from tokenpak.pack import pack_prompt as pp
+        from tokenpak.compression.pack import pack_prompt as pp
 
         assert isinstance(pp(docs="docs"), str)
 
         # Level 3 — no gateway/cloud needed
-        from tokenpak.pack import ContextPack, PackBlock
+        from tokenpak.compression.pack import ContextPack, PackBlock
 
         p = ContextPack()
         p.add(PackBlock(id="x", type="instructions", content="Hi.", priority="critical"))

@@ -35,7 +35,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Tuple, TypedDict, cast
 
-from tokenpak.vault._atomic import _atomic_write
+from tokenpak.vault._atomic import _atomic_write, _read_published_text
 
 
 def _fallback_count_tokens(text: str) -> int:
@@ -152,7 +152,7 @@ class VaultIndex:
                     return False
             except OSError:
                 return False
-            cached = cast(dict[str, object], json.loads(cache_path.read_text()))
+            cached = cast(dict[str, object], json.loads(_read_published_text(cache_path)))
             if cached.get("mtime") != mtime:
                 return False  # stale — index changed
             # Restore block metadata (no content stored)
@@ -182,7 +182,7 @@ class VaultIndex:
                 candidates.sort(key=lambda x: -x[2])
                 for bid, cf, _mt in candidates[:preload_n]:
                     try:
-                        content = cf.read_text(errors="replace")
+                        content = _read_published_text(cf, errors="replace")
                         sz = len(content.encode("utf-8"))
                         if new_cache_bytes + sz <= self._max_cache_bytes:
                             new_cache[bid] = content
@@ -325,7 +325,7 @@ class VaultIndex:
             return
 
         try:
-            data = json.loads(index_path.read_text())
+            data = json.loads(_read_published_text(index_path))
         except (json.JSONDecodeError, OSError) as e:
             print(f"  ⚠️ Vault index load error: {e}")
             return
@@ -356,9 +356,7 @@ class VaultIndex:
             bdata = cast(dict[str, object], raw_bdata)
             cf = blocks_dir / f"{bid}.txt"
             try:
-                if not cf.exists():
-                    return None
-                content = cf.read_text(errors="replace")
+                content = _read_published_text(cf, errors="replace")
                 mtime = cf.stat().st_mtime
                 return (bid, bdata, content, mtime)
             except OSError:
@@ -485,10 +483,8 @@ class VaultIndex:
         if not block:
             return ""
         content_file = Path(block.get("_content_file", ""))
-        if not content_file.exists():
-            return ""
         try:
-            content = content_file.read_text(errors="replace")
+            content = _read_published_text(content_file, errors="replace")
         except OSError:
             return ""
 

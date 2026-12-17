@@ -28,6 +28,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._profile_env import isolated_profile
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _PROBE = """
@@ -49,8 +51,7 @@ print(json.dumps({
 
 def _probe(home: Path, **env_overrides: str) -> dict:
     env = {
-        "HOME": str(home),
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        **isolated_profile(home),
         # An isolated HOME is mandatory here: resolving a path in write mode
         # creates it, and probing against the live HOME has mutated a real
         # machine before.
@@ -131,8 +132,7 @@ def test_unknown_profile_contributes_nothing(home: Path) -> None:
 def test_doctor_does_not_claim_the_user_enabled_trace(home: Path, tmp_path: Path) -> None:
     """The user-visible half of the fix, asserted on the rendered line."""
     env = {
-        "HOME": str(home),
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        **isolated_profile(home),
         "NO_COLOR": "1",
         "TERM": "dumb",
     }
