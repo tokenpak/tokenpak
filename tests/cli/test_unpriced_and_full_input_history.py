@@ -429,3 +429,73 @@ def test_same_as_main_savings_on_an_empty_history(tmp_path, store):
     data = _strict_json(_tokenpak(home, "savings", "--json").stdout)
     assert data["observations"] == 0 and data["total_cost"] == data["savings_amount"] == 0.0
     assert data["available"] is (store == "empty-table")
+
+
+# ---------------------------------------------------------------------------
+# Column names in any letter case, and invalidations without completed requests
+# ---------------------------------------------------------------------------
+
+
+def _history_with_case(path: Path, names, rows, failed_latency: int = 9_999) -> Path:
+    """A 1.18.2 table whose listed columns are declared in upper case, plus one failed request."""
+    table = _TABLE_1_18_2
+    for name in names:
+        assert f" {name} " in table
+        table = table.replace(f" {name} ", f" {name.upper()} ", 1)
+    insert = """INSERT INTO requests (timestamp, model, request_type, input_tokens, output_tokens,
+               estimated_cost, latency_ms, status_code, endpoint, compressed_tokens,
+               cache_read_tokens, cache_creation_tokens, cache_origin, session_id)
+               VALUES (?, ?, 'chat', ?, 50, 0.25, ?, ?, 'never-shown', 0, ?, ?, 'proxy', 's')"""
+    now = datetime.now().isoformat()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(table)
+        for tokens, read, write in rows:
+            conn.execute(insert, (now, MODEL, tokens, 400, 200, read, write))
+        conn.execute(insert, (now, MODEL, 1_000, failed_latency, 500, 0, 0))
+        conn.commit()
+    return path
+
+
+@pytest.mark.parametrize(
+    "names",
+    [(), ("status_code",), ("latency_ms",), ("status_code", "latency_ms")],
+    ids=["lower", "STATUS_CODE", "LATENCY_MS", "both"],
+)
+def test_same_as_main_model_totals_whatever_the_column_case(tmp_path, names):
+    home = _home(tmp_path)
+    _history_with_case(home / ".tpk" / "monitor.db", names, [_FULL, _INCONSISTENT, _MISS])
+    (model,) = json.loads(_tokenpak(home, "models", "--raw").stdout)
+    # The failed request stays out, as on main, whatever case the schema uses.
+    assert (model["requests"], model["output_tokens"], model["avg_latency"]) == (3, 150, 400)
+
+
+@pytest.mark.parametrize("name", ["cache_origin", "CACHE_ORIGIN"])
+def test_unpriced_savings_whatever_the_cache_origin_case(tmp_path, name):
+    home = _home(tmp_path)
+    _monitor_rows(home, [("subscription_billed_cost_unknown", 0.5)])
+    if name != "cache_origin":
+        with closing(sqlite3.connect(home / ".tpk" / "monitor.db")) as conn:
+            conn.execute("ALTER TABLE requests RENAME COLUMN cache_origin TO origin_tmp")
+            conn.execute(f"ALTER TABLE requests RENAME COLUMN origin_tmp TO {name}")
+            conn.commit()
+    data = _strict_json(_tokenpak(home, "savings", "--json").stdout)
+    assert data == {"section": "savings", "days": 30, "cache_hit_rate": 1.0, **_UNKNOWN}
+
+
+def test_cache_audit_text_shows_invalidations_without_completed_requests(tmp_path):
+    home = _home(tmp_path)
+    db = _history_with_case(home / ".tpk" / "monitor.db", (), [])
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "CREATE TABLE cache_invalidations (id INTEGER PRIMARY KEY, session_id TEXT, "
+            "event_type TEXT, estimated_lost_savings_usd REAL, timestamp TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO cache_invalidations (session_id, event_type, "
+            "estimated_lost_savings_usd, timestamp) VALUES ('s', 'system_changed', 0.5, ?)",
+            (datetime.now().isoformat(),),
+        )
+        conn.commit()
+    assert run_cache_audit(db)["summary"]["requests"] == 0
+    text = _tokenpak(home, "cache-audit", "--db", str(db)).stdout
+    assert "system_changed" in text
