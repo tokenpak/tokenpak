@@ -205,7 +205,7 @@ class HTTPProxy:
         import urllib.error
         import urllib.request
 
-        from tokenpak.proxy.tokenpak_guard.classifier import is_internal_header
+        from tokenpak.proxy.spend_guard.classifier import is_internal_header
 
         # Build forwarded headers
         fwd_headers = {
