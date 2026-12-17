@@ -1576,6 +1576,30 @@
       "name": "set_fleet_mode"
     },
     {
+      "module": "tokenpak.cli.commands.protocol",
+      "name": "CheckResult"
+    },
+    {
+      "module": "tokenpak.cli.commands.protocol",
+      "name": "build_protocol_parser"
+    },
+    {
+      "module": "tokenpak.cli.commands.protocol",
+      "name": "build_tip_parser"
+    },
+    {
+      "module": "tokenpak.cli.commands.protocol",
+      "name": "exit_code_for"
+    },
+    {
+      "module": "tokenpak.cli.commands.protocol",
+      "name": "run_conformance_checks"
+    },
+    {
+      "module": "tokenpak.cli.commands.protocol",
+      "name": "summarize"
+    },
+    {
       "module": "tokenpak.cli.commands.prune",
       "name": "DEFAULT_THRESHOLD"
     },
@@ -1774,6 +1798,10 @@
     {
       "module": "tokenpak.cli.commands.tip",
       "name": "CheckResult"
+    },
+    {
+      "module": "tokenpak.cli.commands.tip",
+      "name": "build_protocol_parser"
     },
     {
       "module": "tokenpak.cli.commands.tip",
@@ -8824,6 +8852,978 @@
       "name": "PluginRegistry"
     },
     {
+      "module": "tokenpak.protocol",
+      "name": "ALL_OPTIMIZATION_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "AnchorBlockPosition"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "CONTROL_PLANE_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "CacheInvalidationReason"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "CacheMissReason"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "CachePolicy"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "CacheTrace"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "CompressionPolicy"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "CompressionTrace"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "ContextLevel"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "ContextPackage"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "ContextScope"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "CoverageConfidence"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "CoverageReport"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "CoverageState"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "ERR_SESSION_REROUTE_RECOMMENDED"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "ERR_SPEND_GUARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "ERR_SPEND_GUARD_HARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "ERR_TOKENPAK_GUARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "ERR_TOKENPAK_GUARD_HARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "FidelityPolicy"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "LEGACY_TIP_VERSION_HEADER"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "MULTIPAK_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "OptimizationContract"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "OptimizationRouteClass"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "OptimizationTrace"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "OrderingHints"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PAK_RECALL_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PROTOCOL_VERSION"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PROTOCOL_VERSION_HEADER"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "Pak"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakAnchor"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakAuthority"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakConfidence"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakPrivacy"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakPrivacyClass"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakRelationships"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakRetention"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakRetentionPolicy"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakScope"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakSource"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakSourceType"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakStatus"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PakSubtype"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "PolicyDecision"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "ProtectedSpanType"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "REROUTE_HEADER_NAMES"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "Recommendation"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "RerouteHeaderContract"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "SavingsAttribution"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "SavingsSource"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "SessionReroutePayload"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "SpendGuardBlockPayload"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "StageTrace"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CACHE_AUDIT_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CACHE_PROMPT_KEY_PRESERVED"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CACHE_PROVIDER_AWARE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CACHE_PROXY_MANAGED"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CACHE_SEMANTIC_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CACHE_TTL_ORDERING"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CAPSULES_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_COMPRESSION_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CONTEXT_COVERAGE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CONTEXT_HANDOFF"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CONTEXT_PACKAGE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CONTEXT_POLICY"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CONTEXT_RESUME"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_CONTROL_PLANE_VERSION"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_DIRECTIVE_KEYS"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_FIDELITY_POLICY_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_INTENT_CLASSIFICATION_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_INTENT_SUGGESTION_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_PAK_CAPTURE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_PAK_HYDRATE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_PAK_INDEX"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_PAK_PROMOTE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_PAK_RECALL"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_ROUTE_CLASS_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_SESSION_REROUTE_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_SPEND_GUARD_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_TELEMETRY_ATTRIBUTION_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_TOKENPAK_GUARD_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TIP_TOOL_SCHEMA_STABILITY_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CACHE_AUDIT_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CACHE_PROMPT_KEY_PRESERVED"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CACHE_PROVIDER_AWARE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CACHE_PROXY_MANAGED"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CACHE_SEMANTIC_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CACHE_TTL_ORDERING"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CAPSULES_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_COMPRESSION_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CONTEXT_COVERAGE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CONTEXT_HANDOFF"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CONTEXT_PACKAGE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CONTEXT_POLICY"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CONTEXT_RESUME"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_CONTROL_PLANE_VERSION"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_DIRECTIVE_KEYS"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_FIDELITY_POLICY_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_INTENT_CLASSIFICATION_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_INTENT_SUGGESTION_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_PAK_CAPTURE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_PAK_HYDRATE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_PAK_INDEX"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_PAK_PROMOTE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_PAK_RECALL"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_ROUTE_CLASS_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_SESSION_REROUTE_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_TELEMETRY_ATTRIBUTION_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_TOKENPAK_GUARD_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TPK_TOOL_SCHEMA_STABILITY_V1"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TelemetryPolicy"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "TokenPakGuardBlockPayload"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "all_subtypes"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "context_level_label"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "default_retention_for"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "parse_context_level"
+    },
+    {
+      "module": "tokenpak.protocol.cache_contract",
+      "name": "CacheMissReason"
+    },
+    {
+      "module": "tokenpak.protocol.cache_contract",
+      "name": "CachePolicy"
+    },
+    {
+      "module": "tokenpak.protocol.cache_contract",
+      "name": "CacheScopeType"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "ALL_OPTIMIZATION_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "CONTROL_PLANE_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "MULTIPAK_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "PAK_RECALL_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CACHE_AUDIT_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CACHE_PROMPT_KEY_PRESERVED"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CACHE_PROVIDER_AWARE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CACHE_PROXY_MANAGED"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CACHE_SEMANTIC_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CACHE_TTL_ORDERING"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CAPSULES_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_COMPRESSION_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CONTEXT_COVERAGE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CONTEXT_HANDOFF"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CONTEXT_PACKAGE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CONTEXT_POLICY"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_CONTEXT_RESUME"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_FIDELITY_POLICY_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_INTENT_CLASSIFICATION_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_INTENT_SUGGESTION_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_PAK_CAPTURE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_PAK_HYDRATE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_PAK_INDEX"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_PAK_PROMOTE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_PAK_RECALL"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_ROUTE_CLASS_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_SESSION_REROUTE_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_SPEND_GUARD_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_TELEMETRY_ATTRIBUTION_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_TOKENPAK_GUARD_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TIP_TOOL_SCHEMA_STABILITY_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CACHE_AUDIT_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CACHE_PROMPT_KEY_PRESERVED"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CACHE_PROVIDER_AWARE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CACHE_PROXY_MANAGED"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CACHE_SEMANTIC_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CACHE_TTL_ORDERING"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CAPSULES_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_COMPRESSION_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CONTEXT_COVERAGE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CONTEXT_HANDOFF"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CONTEXT_PACKAGE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CONTEXT_POLICY"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_CONTEXT_RESUME"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_FIDELITY_POLICY_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_INTENT_CLASSIFICATION_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_INTENT_SUGGESTION_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_PAK_CAPTURE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_PAK_HYDRATE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_PAK_INDEX"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_PAK_PROMOTE"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_PAK_RECALL"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_ROUTE_CLASS_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_SESSION_REROUTE_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_TELEMETRY_ATTRIBUTION_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_TOKENPAK_GUARD_V1"
+    },
+    {
+      "module": "tokenpak.protocol.capabilities",
+      "name": "TPK_TOOL_SCHEMA_STABILITY_V1"
+    },
+    {
+      "module": "tokenpak.protocol.compression_contract",
+      "name": "CompressionPolicy"
+    },
+    {
+      "module": "tokenpak.protocol.compression_contract",
+      "name": "ProtectedSpanType"
+    },
+    {
+      "module": "tokenpak.protocol.context_package",
+      "name": "AnchorBlockPosition"
+    },
+    {
+      "module": "tokenpak.protocol.context_package",
+      "name": "ContextLevel"
+    },
+    {
+      "module": "tokenpak.protocol.context_package",
+      "name": "ContextPackage"
+    },
+    {
+      "module": "tokenpak.protocol.context_package",
+      "name": "ContextScope"
+    },
+    {
+      "module": "tokenpak.protocol.context_package",
+      "name": "CoverageConfidence"
+    },
+    {
+      "module": "tokenpak.protocol.context_package",
+      "name": "CoverageReport"
+    },
+    {
+      "module": "tokenpak.protocol.context_package",
+      "name": "CoverageState"
+    },
+    {
+      "module": "tokenpak.protocol.context_package",
+      "name": "OrderingHints"
+    },
+    {
+      "module": "tokenpak.protocol.context_package",
+      "name": "PolicyDecision"
+    },
+    {
+      "module": "tokenpak.protocol.context_package",
+      "name": "context_level_label"
+    },
+    {
+      "module": "tokenpak.protocol.context_package",
+      "name": "parse_context_level"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "CacheInvalidationReason"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "ERR_SESSION_REROUTE_RECOMMENDED"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "ERR_SPEND_GUARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "ERR_SPEND_GUARD_HARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "ERR_TOKENPAK_GUARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "ERR_TOKENPAK_GUARD_HARD_BLOCKED"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "LEGACY_TIP_VERSION_HEADER"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "PROTOCOL_VERSION"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "PROTOCOL_VERSION_HEADER"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "REROUTE_HEADER_NAMES"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "RerouteHeaderContract"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "SessionReroutePayload"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "SpendGuardBlockPayload"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "TIP_CONTROL_PLANE_VERSION"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "TIP_DIRECTIVE_KEYS"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "TPK_CONTROL_PLANE_VERSION"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "TPK_DIRECTIVE_KEYS"
+    },
+    {
+      "module": "tokenpak.protocol.control_plane_contract",
+      "name": "TokenPakGuardBlockPayload"
+    },
+    {
+      "module": "tokenpak.protocol.fidelity_contract",
+      "name": "FidelityPolicy"
+    },
+    {
+      "module": "tokenpak.protocol.fidelity_contract",
+      "name": "default_policy_for_route"
+    },
+    {
+      "module": "tokenpak.protocol.handoff_evidence",
+      "name": "Pak"
+    },
+    {
+      "module": "tokenpak.protocol.handoff_evidence",
+      "name": "digest"
+    },
+    {
+      "module": "tokenpak.protocol.handoff_evidence",
+      "name": "parse_json"
+    },
+    {
+      "module": "tokenpak.protocol.handoff_evidence",
+      "name": "verify_handoff"
+    },
+    {
+      "module": "tokenpak.protocol.manifest_trust",
+      "name": "authenticated_manifest"
+    },
+    {
+      "module": "tokenpak.protocol.manifest_trust",
+      "name": "parse_json"
+    },
+    {
+      "module": "tokenpak.protocol.optimization_contract",
+      "name": "OptimizationContract"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "Pak"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakAnchor"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakAuthority"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakConfidence"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakPrivacy"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakPrivacyClass"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakRelationships"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakRetention"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakRetentionPolicy"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakScope"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakSource"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakSourceType"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakStatus"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "PakSubtype"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "all_subtypes"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "default_retention_for"
+    },
+    {
+      "module": "tokenpak.protocol.pak",
+      "name": "is_legacy_subtype"
+    },
+    {
+      "module": "tokenpak.protocol.route_contract",
+      "name": "OptimizationRouteClass"
+    },
+    {
+      "module": "tokenpak.protocol.telemetry_contract",
+      "name": "SavingsSource"
+    },
+    {
+      "module": "tokenpak.protocol.telemetry_contract",
+      "name": "TelemetryPolicy"
+    },
+    {
+      "module": "tokenpak.protocol.trace_contract",
+      "name": "CacheTrace"
+    },
+    {
+      "module": "tokenpak.protocol.trace_contract",
+      "name": "CompressionTrace"
+    },
+    {
+      "module": "tokenpak.protocol.trace_contract",
+      "name": "OptimizationTrace"
+    },
+    {
+      "module": "tokenpak.protocol.trace_contract",
+      "name": "Recommendation"
+    },
+    {
+      "module": "tokenpak.protocol.trace_contract",
+      "name": "SavingsAttribution"
+    },
+    {
+      "module": "tokenpak.protocol.trace_contract",
+      "name": "StageTrace"
+    },
+    {
       "module": "tokenpak.prove.adapter",
       "name": "ArmConfig"
     },
@@ -12488,6 +13488,34 @@
       "name": "TIPDirective"
     },
     {
+      "module": "tokenpak.proxy.spend_guard.directive",
+      "name": "DIRECTIVE_REGISTRY"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.directive",
+      "name": "parse_and_strip_directive"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.directive",
+      "name": "parse_and_strip_tip_header"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.directive",
+      "name": "parse_directive"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.directive",
+      "name": "parse_tip_header"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.directive",
+      "name": "strip_directive"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.directive",
+      "name": "strip_tip_header"
+    },
+    {
       "module": "tokenpak.proxy.spend_guard.estimator",
       "name": "RiskEstimate"
     },
@@ -13201,11 +14229,43 @@
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.contracts",
+      "name": "ProtocolDirective"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.contracts",
       "name": "RiskEstimate"
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.contracts",
       "name": "TIPDirective"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.directive",
+      "name": "DIRECTIVE_REGISTRY"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.directive",
+      "name": "parse_and_strip_directive"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.directive",
+      "name": "parse_and_strip_tip_header"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.directive",
+      "name": "parse_directive"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.directive",
+      "name": "parse_tip_header"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.directive",
+      "name": "strip_directive"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.directive",
+      "name": "strip_tip_header"
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.estimator",
@@ -13569,11 +14629,23 @@
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.tip_header",
+      "name": "parse_and_strip_directive"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.tip_header",
       "name": "parse_and_strip_tip_header"
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.tip_header",
+      "name": "parse_directive"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.tip_header",
       "name": "parse_tip_header"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.tip_header",
+      "name": "strip_directive"
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.tip_header",
@@ -19445,6 +20517,10 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "LEGACY_TIP_VERSION_HEADER"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "MULTIPAK_CAPABILITIES"
     },
     {
@@ -19466,6 +20542,14 @@
     {
       "module": "tokenpak.tip",
       "name": "PAK_RECALL_CAPABILITIES"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "PROTOCOL_VERSION"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "PROTOCOL_VERSION_HEADER"
     },
     {
       "module": "tokenpak.tip",
@@ -19681,6 +20765,118 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "TPK_CACHE_AUDIT_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CACHE_PROMPT_KEY_PRESERVED"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CACHE_PROVIDER_AWARE"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CACHE_PROXY_MANAGED"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CACHE_SEMANTIC_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CACHE_TTL_ORDERING"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CAPSULES_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_COMPRESSION_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CONTEXT_COVERAGE"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CONTEXT_HANDOFF"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CONTEXT_PACKAGE"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CONTEXT_POLICY"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CONTEXT_RESUME"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_CONTROL_PLANE_VERSION"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_DIRECTIVE_KEYS"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_FIDELITY_POLICY_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_INTENT_CLASSIFICATION_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_INTENT_SUGGESTION_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_PAK_CAPTURE"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_PAK_HYDRATE"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_PAK_INDEX"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_PAK_PROMOTE"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_PAK_RECALL"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_ROUTE_CLASS_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_SESSION_REROUTE_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_TELEMETRY_ATTRIBUTION_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_TOKENPAK_GUARD_V1"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "TPK_TOOL_SCHEMA_STABILITY_V1"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "TelemetryPolicy"
     },
     {
@@ -19840,6 +21036,110 @@
       "name": "TIP_TOOL_SCHEMA_STABILITY_V1"
     },
     {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CACHE_AUDIT_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CACHE_PROMPT_KEY_PRESERVED"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CACHE_PROVIDER_AWARE"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CACHE_PROXY_MANAGED"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CACHE_SEMANTIC_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CACHE_TTL_ORDERING"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CAPSULES_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_COMPRESSION_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CONTEXT_COVERAGE"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CONTEXT_HANDOFF"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CONTEXT_PACKAGE"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CONTEXT_POLICY"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_CONTEXT_RESUME"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_FIDELITY_POLICY_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_INTENT_CLASSIFICATION_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_INTENT_SUGGESTION_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_PAK_CAPTURE"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_PAK_HYDRATE"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_PAK_INDEX"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_PAK_PROMOTE"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_PAK_RECALL"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_ROUTE_CLASS_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_SESSION_REROUTE_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_TELEMETRY_ATTRIBUTION_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_TOKENPAK_GUARD_V1"
+    },
+    {
+      "module": "tokenpak.tip.capabilities",
+      "name": "TPK_TOOL_SCHEMA_STABILITY_V1"
+    },
+    {
       "module": "tokenpak.tip.compression_contract",
       "name": "CompressionPolicy"
     },
@@ -19917,6 +21217,18 @@
     },
     {
       "module": "tokenpak.tip.control_plane_contract",
+      "name": "LEGACY_TIP_VERSION_HEADER"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "PROTOCOL_VERSION"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "PROTOCOL_VERSION_HEADER"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
       "name": "REROUTE_HEADER_NAMES"
     },
     {
@@ -19938,6 +21250,14 @@
     {
       "module": "tokenpak.tip.control_plane_contract",
       "name": "TIP_DIRECTIVE_KEYS"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "TPK_CONTROL_PLANE_VERSION"
+    },
+    {
+      "module": "tokenpak.tip.control_plane_contract",
+      "name": "TPK_DIRECTIVE_KEYS"
     },
     {
       "module": "tokenpak.tip.control_plane_contract",

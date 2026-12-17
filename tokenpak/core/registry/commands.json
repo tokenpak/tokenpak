@@ -643,13 +643,15 @@
       ]
     },
     {
-      "command": "tip",
+      "command": "protocol",
       "tier": "oss",
       "category": "Configuration",
-      "description": "TokenPak Integrity Protocol — validate, inspect, conformance",
-      "aliases": [],
-      "usage": "/tokenpak tip [validate|inspect|conformance|doctor|observe|sources|scaffold-adapter]",
-      "detail": "Work with the TokenPak Integrity Protocol (TIP): validate and inspect adapters, run conformance checks, and scaffold new integrations.",
+      "description": "TokenPak Protocol (TPK-1.0) — validate, inspect, conformance",
+      "aliases": [
+        "tip"
+      ],
+      "usage": "/tokenpak protocol [validate|inspect|conformance|doctor|scaffold-adapter]",
+      "detail": "Work with the TokenPak Protocol (TPK-1.0): validate and inspect adapters, run conformance checks, and scaffold new integrations.",
       "related": [
         "config",
         "doctor"
