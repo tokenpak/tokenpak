@@ -152,11 +152,8 @@ PAK_RECALL_CAPABILITIES: frozenset[str] = frozenset(
 MULTIPAK_CAPABILITIES: frozenset[str] = PAK_RECALL_CAPABILITIES
 
 # --- Control Plane (TIP-1.1 additive capabilities) ---
-TIP_TOKENPAK_GUARD_V1: str = "tip.spend-guard.v1"
-"""Component supports pre-send TokenPakGuard risk estimation and HTTP 402 pause/hard-block."""
-
-# Deprecated alias for TIP_TOKENPAK_GUARD_V1.
-TIP_SPEND_GUARD_V1: str = TIP_TOKENPAK_GUARD_V1
+TIP_SPEND_GUARD_V1: str = "tip.spend-guard.v1"
+"""Component supports pre-send Spend Guard risk estimation and HTTP 402 pause/hard-block."""
 
 TIP_SESSION_REROUTE_V1: str = "tip.reroute.v1"
 """Component supports continue-vs-cold-start Session Reroute forecasting and Handoff Pak generation."""
@@ -221,7 +218,6 @@ __all__ = [
     "PAK_RECALL_CAPABILITIES",
     "MULTIPAK_CAPABILITIES",
     # Control Plane:
-    "TIP_TOKENPAK_GUARD_V1",
     "TIP_SPEND_GUARD_V1",
     "TIP_SESSION_REROUTE_V1",
     "TIP_CACHE_AUDIT_V1",

@@ -59,7 +59,7 @@ def test_audit_sql_conversion_contract(
     path = str(tmp_path / "audit.db")
     cfg = SimpleNamespace(audit_db_path=path)
     _audit(cfg, "allow", "kept", projected_tokens=7, projected_cost=0.5)
-    with caplog.at_level(logging.DEBUG, logger="tokenpak.proxy.tokenpak_guard.audit"):
+    with caplog.at_level(logging.DEBUG, logger="tokenpak.proxy.spend_guard.audit"):
         _audit(
             cfg,
             "block",
