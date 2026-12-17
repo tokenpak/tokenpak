@@ -36,10 +36,11 @@ BYPASS_FLAGS = {
 }
 
 
-class _WindowsOs:
-    """Delegate to ``os`` but report a native Windows platform."""
+class _PlatformOs:
+    """Select process options without changing the host pathlib implementation."""
 
-    name = "nt"
+    def __init__(self, name="nt"):
+        self.name = name
 
     def __getattr__(self, attr: str):
         return getattr(os, attr)
@@ -103,7 +104,7 @@ def test_tokenpak_claude_success_exit_is_zero(monkeypatch):
 def test_windows_claude_launch_waits_for_child_and_propagates_exit(profile, monkeypatch):
     home, state, _run = profile
     captured = {}
-    monkeypatch.setattr(launcher, "os", _WindowsOs())
+    monkeypatch.setattr(launcher, "os", _PlatformOs())
     monkeypatch.setattr(launcher, "_launcher_mode_state", lambda: ("inherit", None))
     monkeypatch.setattr(windows_claude, "prepare_environment", lambda: None)
     monkeypatch.setattr(launcher, "_proxy_healthy", lambda url, timeout: True)
@@ -131,7 +132,7 @@ def test_windows_claude_launch_waits_for_child_and_propagates_exit(profile, monk
 @pytest.mark.parametrize("flag", ["--help", "-h", "--version", "-v"])
 def test_windows_claude_fast_paths_forward_and_propagate_exit(profile, monkeypatch, flag):
     captured = []
-    monkeypatch.setattr(launcher, "os", _WindowsOs())
+    monkeypatch.setattr(launcher, "os", _PlatformOs())
     monkeypatch.setattr(windows_claude, "prepare_environment", lambda: None)
     monkeypatch.setattr(launcher.subprocess, "call", lambda args, **kw: captured.append(args) or 3)
     assert launcher.main([flag]) == 3
@@ -441,8 +442,8 @@ def test_background_flush_process_flags(tmp_path, monkeypatch, windows):
     from tokenpak.companion import _sqlite
 
     monkeypatch.setenv("TOKENPAK_COMPANION_ASYNC_FLUSH", "1")
+    monkeypatch.setattr(_sqlite, "os", _PlatformOs("nt" if windows else "posix"))
     if windows:
-        monkeypatch.setattr(_sqlite, "os", _WindowsOs())
         monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     seen = {}
     monkeypatch.setattr(subprocess, "Popen", lambda args, **kw: seen.update(kw))
