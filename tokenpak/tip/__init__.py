@@ -33,6 +33,7 @@ from tokenpak.tip.capabilities import (
     ALL_OPTIMIZATION_CAPABILITIES,
     CONTROL_PLANE_CAPABILITIES,
     MULTIPAK_CAPABILITIES,
+    PAK_RECALL_CAPABILITIES,
     TIP_CACHE_AUDIT_V1,
     TIP_CACHE_PROMPT_KEY_PRESERVED,
     TIP_CACHE_PROVIDER_AWARE,
@@ -133,7 +134,7 @@ __all__ = [
     "TIP_TOOL_SCHEMA_STABILITY_V1",
     "TIP_CAPSULES_V1",
     "ALL_OPTIMIZATION_CAPABILITIES",
-    # MultiPak:
+    # PakRecall:
     "TIP_PAK_CAPTURE",
     "TIP_PAK_INDEX",
     "TIP_PAK_RECALL",
@@ -144,6 +145,7 @@ __all__ = [
     "TIP_CONTEXT_RESUME",
     "TIP_CONTEXT_COVERAGE",
     "TIP_CONTEXT_POLICY",
+    "PAK_RECALL_CAPABILITIES",
     "MULTIPAK_CAPABILITIES",
     # Control Plane:
     "TIP_SPEND_GUARD_V1",
@@ -166,7 +168,7 @@ __all__ = [
     "CacheMissReason",
     "ProtectedSpanType",
     "SavingsSource",
-    # MultiPak enums:
+    # PakRecall enums:
     "PakSubtype",
     "PakAuthority",
     "PakStatus",
@@ -189,7 +191,7 @@ __all__ = [
     "CompressionTrace",
     "Recommendation",
     "OptimizationTrace",
-    # MultiPak dataclasses:
+    # PakRecall dataclasses:
     "Pak",
     "PakAnchor",
     "PakPrivacy",
@@ -202,7 +204,7 @@ __all__ = [
     "CoverageReport",
     "OrderingHints",
     "PolicyDecision",
-    # MultiPak helpers:
+    # PakRecall helpers:
     "all_subtypes",
     "default_retention_for",
     "context_level_label",

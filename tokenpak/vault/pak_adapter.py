@@ -8,12 +8,12 @@ to produce :class:`tokenpak.tip.pak.Pak` instances with subtype
 This is a **read-only** adapter — no writes to the vault, no daemon
 contact, no encryption (Vault Paks are derived from user-controlled
 project sources whose source-of-truth is the file on disk; per the
-MultiPak architecture authority is ``file_source`` and retention is
+PakRecall architecture authority is ``file_source`` and retention is
 ``source_lifetime``).
 
 Hard rule: nothing in this module touches the license-validation egress
 path; Pak content stays local. Privacy contract tests in
-``tests/tip/test_multipak_contracts.py`` assert this structurally.
+``tests/tip/test_pak_recall_contracts.py`` assert this structurally.
 """
 
 from __future__ import annotations

@@ -12,7 +12,7 @@ no ranking, no CLI. See ``schema.py`` for the DDL and ``migrations.py``
 for the runner contract.
 
 Notes:
-    - Recall storage foundation is OSS Phase 1 (MultiPak Pro architecture).
+    - Recall storage foundation is OSS Phase 1 (PakRecall architecture).
     - TIP capabilities must land in OSS before the Pro daemon can use them
       (Pro tier architecture).
 """

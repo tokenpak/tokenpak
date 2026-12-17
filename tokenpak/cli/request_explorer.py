@@ -3,16 +3,27 @@
 from __future__ import annotations
 
 import json
-from codecs import BOM_UTF8
+import math
+import sys
+from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from io import TextIOWrapper
 from pathlib import Path
 from typing import Any, Optional
 
 from tokenpak import _paths
 
-REQUESTS_PATH = _paths.write_home() / "requests.jsonl"
+REQUESTS_PATH = _paths.resolve_existing("requests.jsonl") or _paths.write_home() / "requests.jsonl"
+
+# Journal entries name the same fields in more than one way. The first key
+# with a recorded (non-null) value wins, as in the request receipt.
+_ID_KEYS = ("id", "request_id")
+_INPUT_KEYS = ("input_tokens", "tokens_in")
+_OUTPUT_KEYS = ("output_tokens", "tokens_out")
+_CACHE_READ_KEYS = ("cache_read", "cache_read_tokens")
+# The widest count a TokenPak store records (a signed 64-bit SQLite integer).
+_MAX_COUNT = 2**63 - 1
 
 
 @dataclass
@@ -38,62 +49,107 @@ def _parse_iso(ts: str) -> Optional[datetime]:
 
 
 def _safe_int(value: Any) -> int:
+    """Read a count. Booleans, negatives and counts beyond 64 bits read as 0."""
+    if isinstance(value, bool):
+        return 0
     try:
-        return int(value)
+        count = int(value)
     except Exception:
         return 0
+    return count if 0 <= count <= _MAX_COUNT else 0
 
 
 def _safe_float(value: Any) -> float:
+    if isinstance(value, bool):
+        return 0.0
     try:
-        return float(value)
+        amount = float(value)
+        return amount if math.isfinite(amount) else 0.0
     except Exception:
         return 0.0
 
 
+def _recorded(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        value = row.get(key)
+        if value is not None:
+            return value
+    return None
+
+
+def _request_rows(path: Path) -> Iterator[dict[str, Any]]:
+    """Read one JSON object per line. Only a leading file signature is special."""
+    if not path.exists():
+        return
+    with path.open("r", encoding="utf-8-sig", errors="replace") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(row, dict):
+                yield row
+
+
 def load_requests(path: Optional[Path] = None, limit: Optional[int] = None) -> list[dict[str, Any]]:
-    p = path or REQUESTS_PATH
-    if not p.exists():
-        return []
-    rows: list[dict[str, Any]] = []
-    with p.open("rb") as raw:
-        # Consume only the file signature and retain the default text decoder.
-        if raw.peek(len(BOM_UTF8)).startswith(BOM_UTF8):
-            raw.read(len(BOM_UTF8))
-        with TextIOWrapper(raw) as stream:
-            lines = stream.read().splitlines()
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    if limit:
-        return rows[-limit:]
-    return rows
+    rows = _request_rows(path or REQUESTS_PATH)
+    if limit and limit > 0:
+        return list(deque(rows, maxlen=min(limit, sys.maxsize)))
+    return list(rows)[-limit:] if limit else list(rows)
 
 
 def get_request_by_id(request_id: str, path: Optional[Path] = None) -> Optional[dict[str, Any]]:
-    for row in load_requests(path=path):
-        if row.get("id") == request_id:
+    """Find the first entry whose displayed ID equals ``request_id``."""
+    wanted = str(request_id)
+    if not wanted:
+        return None
+    for row in _request_rows(path or REQUESTS_PATH):
+        if _label(_recorded(row, _ID_KEYS)) == wanted:
             return row
     return None
 
 
+def _label(value: object) -> str:
+    """Show text or a whole number. Other types, and digits past Python's limit, are blank."""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, int) or isinstance(value, bool):
+        return ""
+    try:
+        return str(value)
+    except ValueError:
+        return ""
+
+
 def to_view(row: dict[str, Any]) -> RequestView:
     return RequestView(
-        request_id=str(row.get("id", "")),
-        model=str(row.get("model", "")),
-        input_tokens=_safe_int(row.get("input_tokens")),
-        output_tokens=_safe_int(row.get("output_tokens")),
-        cache_read=_safe_int(row.get("cache_read")),
+        request_id=_label(_recorded(row, _ID_KEYS)),
+        model=_label(row.get("model", "")),
+        input_tokens=_safe_int(_recorded(row, _INPUT_KEYS)),
+        output_tokens=_safe_int(_recorded(row, _OUTPUT_KEYS)),
+        cache_read=_safe_int(_recorded(row, _CACHE_READ_KEYS)),
         saved_cost=_safe_float(row.get("saved_cost")),
-        status=str(row.get("status", "")),
-        timestamp=str(row.get("timestamp", "")),
-        session_id=str(row.get("session_id", "")),
+        status=_label(row.get("status", "")),
+        timestamp=_label(row.get("timestamp", "")),
+        session_id=_label(row.get("session_id", "")),
     )
+
+
+def request_metadata(row: dict[str, Any]) -> dict[str, object]:
+    """Export only display metadata, even when the journal includes payloads."""
+    view = to_view(row)
+    return {
+        "request_id": view.request_id,
+        "model": view.model,
+        "timestamp": view.timestamp,
+        "input_tokens": view.input_tokens,
+        "output_tokens": view.output_tokens,
+        "cache_read": view.cache_read,
+        "saved_cost": view.saved_cost,
+        "status": view.status,
+    }
 
 
 def cache_pct(view: RequestView) -> float:

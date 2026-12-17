@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CLI tests for `tokenpak ica` subcommands (isolated, zero live-home writes)."""
+"""CLI tests for `tokenpak context` toolkit subcommands (isolated, zero live-home writes)."""
 
 from __future__ import annotations
 
@@ -9,22 +9,22 @@ from pathlib import Path
 from tokenpak._cli_core import build_parser
 
 
-def test_cli_ica_status_and_packcheck(capsys) -> None:
+def test_cli_context_status_and_packcheck(capsys) -> None:
     parser = build_parser()
-    args = parser.parse_args(["ica", "status", "--json"])
+    args = parser.parse_args(["context", "status", "--json"])
     assert args.func(args) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["ctp_version"] == "0.1"
-    assert "hybrid_pack" in out["capabilities"]
+    assert out["codec_version"] == "0.1"
+    assert "hybrid_pak" in out["capabilities"]
 
-    args2 = parser.parse_args(["ica", "packcheck", "--json"])
+    args2 = parser.parse_args(["context", "packcheck", "--json"])
     assert args2.func(args2) == 0
     out2 = json.loads(capsys.readouterr().out)
     assert out2["ok"] is True
     assert len(out2["samples"]) == 4
 
 
-def test_cli_ica_ctx_put_and_resolve(tmp_path: Path, capsys) -> None:
+def test_cli_context_store_put_and_resolve(tmp_path: Path, capsys) -> None:
     parser = build_parser()
     store_path = tmp_path / "ctx.db"
     blob_file = tmp_path / "sample.txt"
@@ -32,8 +32,8 @@ def test_cli_ica_ctx_put_and_resolve(tmp_path: Path, capsys) -> None:
 
     put_args = parser.parse_args(
         [
-            "ica",
-            "ctx",
+            "context",
+            "store",
             "put",
             "--store",
             str(store_path),
@@ -54,8 +54,8 @@ def test_cli_ica_ctx_put_and_resolve(tmp_path: Path, capsys) -> None:
 
     res_args = parser.parse_args(
         [
-            "ica",
-            "ctx",
+            "context",
+            "store",
             "resolve",
             "--store",
             str(store_path),
@@ -68,7 +68,7 @@ def test_cli_ica_ctx_put_and_resolve(tmp_path: Path, capsys) -> None:
     assert res_args.func(res_args) == 0
 
 
-def test_cli_ica_eval_and_route_eval(tmp_path: Path, capsys) -> None:
+def test_cli_context_eval_and_route_eval(tmp_path: Path, capsys) -> None:
     parser = build_parser()
     eval_file = tmp_path / "eval.json"
     items = []
@@ -92,7 +92,7 @@ def test_cli_ica_eval_and_route_eval(tmp_path: Path, capsys) -> None:
 
     eval_args = parser.parse_args(
         [
-            "ica",
+            "context",
             "eval",
             "--input",
             str(eval_file),
@@ -125,14 +125,14 @@ def test_cli_ica_eval_and_route_eval(tmp_path: Path, capsys) -> None:
         encoding="utf-8",
     )
     r_args = parser.parse_args(
-        ["ica", "route-eval", "--input", str(route_file), "--max-ratio", "1.0", "--json"]
+        ["context", "route-eval", "--input", str(route_file), "--max-ratio", "1.0", "--json"]
     )
     assert r_args.func(r_args) == 0
     ro = json.loads(capsys.readouterr().out)
     assert ro["routed_accuracy"] == 100.0
 
 
-def test_cli_ica_hook(tmp_path: Path, capsys) -> None:
+def test_cli_context_hook(tmp_path: Path, capsys) -> None:
     parser = build_parser()
     store_db = tmp_path / "hook_ctx.db"
     prompt_file = tmp_path / "handoff.json"
@@ -151,7 +151,7 @@ def test_cli_ica_hook(tmp_path: Path, capsys) -> None:
     )
     h_args = parser.parse_args(
         [
-            "ica",
+            "context",
             "hook",
             "--store",
             str(store_db),
