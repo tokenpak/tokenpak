@@ -25,6 +25,11 @@ the endpoints the companion MCP server calls — and that external tooling
  `127.0.0.1`, `localhost` or `[::1]` with an optional port (otherwise `403`).
  A request with an `Origin` header is refused with `403` unless the origin is
  `http://<the same Host>` or is listed in `TOKENPAK_PROXY_CORS_ORIGINS`.
+- **Reads need a loopback `Host` too.** Every `GET` under `/tpk/v1/*` and
+ `/pak/v1/*` with any other `Host`, or none, returns `403` with
+ `forbidden_host`, so a page on a DNS-rebinding name cannot read journal
+ entries, capsules or vault blocks. `GET` has no `Origin` or `Content-Type`
+ check.
 - No CORS today; this is a dev-host API. For remote use, put a reverse proxy
  in front of it that handles TLS + auth.
 

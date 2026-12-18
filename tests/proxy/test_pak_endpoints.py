@@ -158,7 +158,8 @@ def _get(path: str, *, client_ip: str = "127.0.0.1") -> _StubHandler:
     """Drive a GET through the dispatcher and return the populated handler."""
     from tokenpak.proxy.app_endpoints import try_handle_get
 
-    h = _StubHandler(path, client_address=(client_ip, 12345))
+    # A local client sends a loopback Host; GETs refuse any other Host.
+    h = _StubHandler(path, client_address=(client_ip, 12345), headers={"Host": "127.0.0.1:8766"})
     handled = try_handle_get(h)
     assert handled is True, f"dispatcher did not handle GET {path}"
     return h
@@ -930,7 +931,9 @@ def test_tpk_v1_health_still_works():
 
     from tokenpak.proxy.app_endpoints import try_handle_get
 
-    h = _NoServerHandler("/tpk/v1/health", client_address=("127.0.0.1", 12345))
+    h = _NoServerHandler(
+        "/tpk/v1/health", client_address=("127.0.0.1", 12345), headers={"Host": "127.0.0.1:8766"}
+    )
     handled = try_handle_get(h)
     assert handled is True
     assert h.response_status() == 200

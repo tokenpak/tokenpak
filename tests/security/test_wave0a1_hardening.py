@@ -319,6 +319,71 @@ def test_journal_get_and_capsule_get_reject_unsafe_session_ids(journal_env, sess
         assert json.loads(handler.wfile.getvalue())["error"] == "invalid_session_id"
 
 
+_GET_PATHS = [
+    "/tpk/v1/health",
+    "/tpk/v1/journal/s1",
+    "/tpk/v1/journal/sessions",
+    "/tpk/v1/capsules/active",
+    "/tpk/v1/vault/block/x",
+    "/pak/v1/status",
+]
+
+
+def _get_status(path: str, headers: dict) -> tuple[int, dict]:
+    handler = _fake_handler(path)
+    handler.headers = headers
+    proxy_server._ProxyHandler.do_GET(handler)
+    raw = handler.wfile.getvalue()
+    return handler._status, json.loads(raw) if raw else {}
+
+
+@pytest.mark.parametrize("path", _GET_PATHS)
+@pytest.mark.parametrize(
+    "host",
+    [
+        None,
+        "",
+        "evil.example",
+        "evil.example:8766",
+        "127.0.0.1.evil.example",
+        "localhost.",
+        "0.0.0.0:8766",
+        "127.0.0.1:",
+        "127.0.0.1:x",
+        "[::1",
+        LONE_SURROGATE,
+        b"127.0.0.1",
+        8766,
+    ],
+)
+def test_get_refuses_foreign_host(journal_env, path, host):
+    headers = {} if host is None else {"Host": host}
+    before = _files(journal_env)
+    status, body = _get_status(path, headers)
+    assert (status, body.get("error")) == (403, "forbidden_host")
+    assert _files(journal_env) == before
+
+
+@pytest.mark.parametrize("path", _GET_PATHS)
+@pytest.mark.parametrize(
+    "host",
+    ["127.0.0.1", "127.0.0.1:8766", "localhost", "LocalHost:8766", "[::1]", "[::1]:8766"],
+)
+def test_get_serves_loopback_host(journal_env, path, host):
+    status, body = _get_status(path, {"Host": host})
+    assert status != 403 and body.get("error") != "forbidden_host"
+    if path in ("/tpk/v1/health", "/pak/v1/status", "/tpk/v1/journal/sessions"):
+        assert status == 200
+
+
+def test_get_host_check_runs_after_auth(journal_env):
+    handler = _fake_handler("/tpk/v1/health")
+    handler.headers = {"Host": "evil.example"}
+    handler.client_address = ("10.0.0.5", 4321)
+    proxy_server._ProxyHandler.do_GET(handler)
+    assert handler._status == 401
+
+
 @pytest.mark.parametrize("alias", ["active", " Active ", "latest"])
 def test_capsule_aliases_still_resolve(journal_env, alias):
     assert _post("/tpk/v1/journal/s1/entry", _HANDOFF_BODY, _GOOD_HEADERS)[0] == 200
@@ -326,6 +391,22 @@ def test_capsule_aliases_still_resolve(journal_env, alias):
     proxy_server._ProxyHandler.do_GET(handler)
     if alias.strip().lower() in app_endpoints._CAPSULE_LATEST_ALIASES:
         assert handler._status == 200
+
+
+class _EqualsEverything:
+    """A client address object that compares equal to any value."""
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    __hash__ = object.__hash__
+
+
+@pytest.mark.parametrize("client_ip", [_EqualsEverything(), b"127.0.0.1", ["127.0.0.1"]])
+def test_is_authorized_refuses_non_text_client_address(client_ip, monkeypatch):
+    monkeypatch.delenv("TOKENPAK_PROXY_KEY", raising=False)
+    handler = SimpleNamespace(headers={}, client_address=(client_ip, 4321))
+    assert app_endpoints._is_authorized(handler) is False
 
 
 @pytest.mark.parametrize(
@@ -369,6 +450,23 @@ def test_record_handoff_refuses_unsafe_ids_before_writing(journal_env, session_i
     before = _files(journal_env)
     with pytest.raises(ValueError):
         app_endpoints._record_handoff(session_id, "HANDOFF_MARKER: m")
+    assert _files(journal_env) == before
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="needs symlinks")
+def test_record_handoff_refuses_capsule_symlink_out_of_capsule_dir(journal_env, tmp_path):
+    outside = tmp_path / "outside.md"
+    outside.write_text("KEEP")
+    capdir = app_endpoints._companion_dir() / "capsules"
+    capdir.mkdir(parents=True, exist_ok=True)
+    try:
+        (capdir / "s1.md").symlink_to(outside)
+    except OSError as exc:  # pragma: no cover - platform without symlink rights
+        pytest.skip(f"cannot create symlink: {exc}")
+    before = _files(journal_env)
+    with pytest.raises(ValueError):
+        app_endpoints._record_handoff("s1", "HANDOFF_MARKER: m")
+    assert outside.read_text() == "KEEP"
     assert _files(journal_env) == before
 
 

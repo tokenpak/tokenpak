@@ -115,6 +115,32 @@ def _host_name(host: str) -> Optional[str]:
     return name
 
 
+def _host_guard(handler: Any) -> Optional[tuple[int, str, str]]:
+    """Refuse a request whose ``Host`` is not a loopback host.
+
+    Returns ``None`` when ``Host`` names ``127.0.0.1``, ``localhost`` or
+    ``[::1]`` (with an optional numeric port), else ``(403, code, detail)``.
+    A page on a DNS-rebinding name reaches the proxy with its own name in
+    ``Host``, so this keeps such a page from reading or changing local state.
+    """
+    headers = getattr(handler, "headers", None)
+    host = headers.get("Host", "") if headers is not None else ""
+    host_name = _host_name(host) if isinstance(host, str) else None
+    if host_name not in _LOOPBACK_HOSTS:
+        return (403, "forbidden_host", "Host must be 127.0.0.1, localhost or [::1]")
+    return None
+
+
+def _refuse_foreign_host(handler: Any) -> bool:
+    """Send the Host-guard error and return True when the request is refused."""
+    refused = _host_guard(handler)
+    if refused is None:
+        return False
+    status, code, detail = refused
+    _send_error(handler, status, code, detail)
+    return True
+
+
 def _browser_guard(handler: Any) -> Optional[tuple[int, str, str]]:
     """Refuse a state-changing request that a web page could have sent.
 
@@ -138,10 +164,10 @@ def _browser_guard(handler: Any) -> Optional[tuple[int, str, str]]:
         value = headers.get(name, "") if headers is not None else ""
         return value if isinstance(value, str) else ""
 
+    refused_host = _host_guard(handler)
+    if refused_host is not None:
+        return refused_host
     host = _header("Host")
-    host_name = _host_name(host)
-    if host_name is None or host_name not in _LOOPBACK_HOSTS:
-        return (403, "forbidden_host", "Host must be 127.0.0.1, localhost or [::1]")
 
     origin = _header("Origin").strip()
     if origin:
@@ -285,6 +311,9 @@ def try_handle_get(handler: Any) -> bool:
             "unauthorized",
             "localhost-only; set X-TPK-Key if TOKENPAK_PROXY_KEY is configured",
         )
+        return True
+    # A DNS-rebound page must not read journal entries, capsules or blocks.
+    if _refuse_foreign_host(handler):
         return True
 
     qs = parse_qs(parsed.query or "")
@@ -1302,6 +1331,9 @@ def _try_handle_pak_get(handler: Any, path: str, parsed: Any) -> bool:
             "unauthorized",
             "localhost-only; set X-TPK-Key if TOKENPAK_PROXY_KEY is configured",
         )
+        return True
+    # A DNS-rebound page must not read journal entries, capsules or blocks.
+    if _refuse_foreign_host(handler):
         return True
 
     qs = parse_qs(parsed.query or "")
