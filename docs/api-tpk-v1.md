@@ -110,7 +110,7 @@ Returns proxy version + uptime + vault status.
 
 ```json
 {
-  "version": "1.32.0",
+  "version": "1.36.0",
  "uptime_s": 336.5,
  "vault": { "available": true, "blocks": 13443, "ready": true }
 }
@@ -177,6 +177,9 @@ Recent companion sessions with basic counts.
 
 Entries for a specific session. `entry_type` optionally filters to e.g.
 `auto`, `user`, `companion_savings`.
+
+An entry with an unreadable field includes an `unavailable` object mapping field names to reason codes.
+`metadata` becomes `{}` (`not_json`, `not_object`, `not_finite`, `invalid_text`, or `too_deep`). `content` and `entry_type` become `""` for `invalid_text`.
 
 ```json
 {
@@ -249,7 +252,7 @@ MCP tool to merge with local companion state.
 
 ```json
 {
-  "version": "1.32.0",
+  "version": "1.36.0",
  "uptime_s": 71.4,
  "mode": "hybrid",
  "profile": "balanced",

@@ -536,15 +536,15 @@ spend_guard:
   pending_ttl_seconds: 600            # held requests expire after 10 min
   audit_db_path: ~/.tokenpak/spend_guard.db
 
-# MultiPak Pro — local-first cross-platform AI context continuity.
+# PakRecall — local-first cross-platform AI context continuity.
 # Phase 1 OSS surface: Vault Pak adapter, companion Pak-aware journal,
 # tokenpak pak CLI, /pak/v1/* proxy stubs. Pro daemon (closed source)
 # ships separately.
-# multipak.enabled defaults to false until a 1-week soak completes.
+# pak_recall.enabled defaults to false (legacy key `multipak.enabled` is still read).
 # The OSS surface (read-only Vault Pak inspection,
 # /pak/v1/status diagnostic) works regardless of this flag.
 pro:
-  multipak:
+  pak_recall:
     enabled: false                    # opt-in until soak completes
 
 # Custom providers — register any OpenAI/Anthropic/Google-compatible endpoint.

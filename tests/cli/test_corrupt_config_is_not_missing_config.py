@@ -32,15 +32,19 @@ BROKEN_YAML = "proxy:\n  port: [this is: not valid\n   yaml at all ]]]\n"
 def _run(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = {
         "HOME": str(home),
+        "USERPROFILE": str(home),
+        "PYTHONUTF8": "1",
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "NO_COLOR": "1",
         "TERM": "dumb",
         "TOKENPAK_PORT": "8899",  # nothing listens here
     }
+    if "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
     return subprocess.run(
         [sys.executable, "-m", "tokenpak.cli", *args],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         cwd=str(REPO_ROOT),
         env=env,
         timeout=180,

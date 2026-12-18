@@ -71,7 +71,7 @@
       "type": "string"
     },
     "risk_flags": {
-      "description": "registry-bound (PAKPlan risk_flag registry)",
+      "description": "registry-bound (PakRecall risk_flag registry)",
       "items": {
         "type": "string"
       },

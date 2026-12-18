@@ -1,5 +1,5 @@
 ---
-title: "TokenPak Architecture v2 — Universal Content Compiler"
+title: "TokenPak Architecture v2 — Local Proxy & Context Layer"
 type: spec
 created: 2026-02-20
 status: active
@@ -8,7 +8,7 @@ tags:
   - domain/protocol
 ---
 
-# TokenPak Architecture v2 — Universal Content Compiler
+# TokenPak Architecture v2 — Local Proxy & Context Layer
 
 ## Vision
 
@@ -18,7 +18,7 @@ tags:
 tokenpak index ~/company-data --budget 8000
 ```
 
-TokenPak is not a text compressor. It's a **universal content compiler** that processes any file type — documents, code, images, audio, video, datasets — into a versioned, compressed, budget-aware knowledge index that any LLM can consume.
+TokenPak is not just a text compressor. It is a **local proxy and context layer** that processes files — documents, code, images, audio, video, datasets — into a versioned, budget-aware knowledge index that any LLM can consume.
 
 ---
 

@@ -684,11 +684,12 @@ def test_close_returns_within_configured_bound_when_client_close_hangs():
             release.wait(timeout=5.0)
             blocking_done.set()
 
-    class _FastCloseClient:
-        closed = False
+    fast_done = threading.Event()
+    probe_done = threading.Event()
 
+    class _FastCloseClient:
         def close(self):
-            self.closed = True
+            fast_done.set()
 
     pool = ConnectionPool(PoolConfig(http2=False, close_timeout_seconds=0.05))
     pool._clients[NETLOC] = _BlockingCloseClient()  # type: ignore[assignment]
@@ -702,6 +703,7 @@ def test_close_returns_within_configured_bound_when_client_close_hangs():
             session_lock_acquired.append(acquired)
             if acquired:
                 pool._session_lock.release()
+            probe_done.set()
 
     probe = _SessionLockProbeClient()
     pool._session_clients[(NETLOC, "probe")] = (probe, time.monotonic())  # type: ignore[assignment]
@@ -711,9 +713,17 @@ def test_close_returns_within_configured_bound_when_client_close_hangs():
         pool.close()
         elapsed = time.monotonic() - started
 
-        assert entered.is_set()
         assert elapsed < 0.5
-        assert fast.closed is True, "one stuck client must not starve other closes"
+        # close() can return at its 50ms deadline while the independent
+        # cleanup workers are still running. Allow them the remainder of
+        # the existing 500ms bound, keeping the first client blocked.
+        deadline = started + 0.5
+        assert entered.wait(max(0.0, deadline - time.monotonic()))
+        assert fast_done.wait(max(0.0, deadline - time.monotonic())), (
+            "one stuck client must not starve other closes"
+        )
+        assert probe_done.wait(max(0.0, deadline - time.monotonic()))
+        assert not blocking_done.is_set()
         assert blocking_close_was_daemon == [True]
         assert session_lock_acquired == [True]
         assert pool._clients == {}

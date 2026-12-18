@@ -58,7 +58,7 @@ class TestObsidianConnectorInit:
 
 class TestObsidianConnectorListFiles:
     def test_only_yields_markdown_files_by_default(self, tmp_path):
-        # Files must be in a subdirectory — "**/*.md" requires at least one slash
+        # "**/*.md" matches notes at the root and below; this case uses a subdirectory.
         notes = tmp_path / "notes"
         notes.mkdir()
         (notes / "note.md").write_text("# Note")
