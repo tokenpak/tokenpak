@@ -177,7 +177,11 @@ def forward_to_daemon(
     OSS stores nothing — this only forwards.
     """
     try:
-        from tokenpak.licensing.daemon_probe import detect_daemon_state, sock_info_path
+        from tokenpak.licensing.daemon_probe import (
+            daemon_auth_headers,
+            detect_daemon_state,
+            sock_info_path,
+        )
     except Exception:
         return None
     try:
@@ -192,14 +196,18 @@ def forward_to_daemon(
     try:
         body = json.dumps(dict(payload)).encode("utf-8")
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-        # The daemon is loopback-only and requires no auth on /pak/v1/*; we do
-        # NOT forward the caller's auth headers (mirrors the existing
+        # We authenticate with the daemon's own per-run token and do NOT
+        # forward the caller's auth headers (mirrors the existing
         # _handle_pak_promote_forward defensive contract).
         conn.request(
             "POST",
             "/pak/v1/promote",
             body=body,
-            headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+                **daemon_auth_headers(info),
+            },
         )
         resp = conn.getresponse()
         raw = resp.read()
