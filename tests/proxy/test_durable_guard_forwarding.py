@@ -170,6 +170,7 @@ def _send(
     text="synthetic accounting check",
     endpoint="/v1/messages",
     cache_ttl=None,
+    with_headers=False,
 ):
     proxy, upstream, *_ = domain
     request = {
@@ -196,6 +197,8 @@ def _send(
             combined,
         )
         response = conn.getresponse()
+        if with_headers:
+            return response.status, response.read(), dict(response.getheaders())
         return response.status, response.read()
     finally:
         conn.close()
@@ -295,11 +298,15 @@ def test_busy_accounting_store_returns_local_state_refusal_before_provider_send(
     store.finish_request(setup)
     with sqlite3.connect(store.path) as writer:
         writer.execute("BEGIN EXCLUSIVE")
-        status, raw = _send(domain)
+        status, raw, headers = _send(domain, with_headers=True)
         writer.rollback()
-    assert status == 402
+    # A held lock is transient: still refused before provider send, but as a
+    # retryable 503 with Retry-After rather than a final 402.
+    assert status == 503, raw
     error = json.loads(raw)["error"]
-    assert error["reason"] == "spend_guard_state_unavailable"
+    assert error["type"] == "tokenpak_spend_guard_unavailable"
+    assert error["retryable"] is True
+    assert int(headers["Retry-After"]) == error["retry_after_seconds"] > 0
     assert error["approval_prompt_available"] is False
     assert not received
     with sqlite3.connect(store.path) as reader:
