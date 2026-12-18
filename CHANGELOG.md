@@ -52,7 +52,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - **Proxy control-plane read endpoints** — added `GET /v1/cache-audit` (`?hours=24&model=&session_id=`) backed by `tokenpak.proxy.cache_audit.run_cache_audit` and `GET /v1/paks/handoffs` (`?limit=20&session_id=`) to query prompt-cache forensics and saved TIP-1.x Session Reroute Handoff Paks over HTTP. ([#731](https://github.com/tokenpak/tokenpak/pull/731))
 
-- **Companion MCP control-plane tools & Handoff Pak resume** — added `check_reroute`, `cache_audit`, and `resolve_ctx` (Tier-1 selective pull from `tokenpak.ica.ContextStore`) with `core=False` for zero lean-profile prompt overhead, and upgraded `load_pak` to list and resume saved TIP-1.x reroute Handoff Paks (including `session_id="latest"`). ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+- **Companion MCP control-plane tools & Handoff Pak resume** — added `check_reroute`, `cache_audit`, and `resolve_ctx` (Tier-1 selective pull from `tokenpak.context.ContextStore`) with `core=False` for zero lean-profile prompt overhead, and upgraded `load_pak` to list and resume saved TIP-1.x reroute Handoff Paks (including `session_id="latest"`). ([#731](https://github.com/tokenpak/tokenpak/pull/731))
 
 - **Formal TIP-1.x control-plane wire contracts & TypeScript SDK parity** — added `tokenpak.tip.control_plane_contract` (`SpendGuardBlockPayload`, `SessionReroutePayload`, `RerouteHeaderContract`, `CacheInvalidationReason`, `TIP_DIRECTIVE_KEYS`), registered `tip.spend-guard.v1` / `tip.reroute.v1` / `tip.cache.audit.v1`, officially registered `reroute` (`[TIP: reroute=skip]`) in `DIRECTIVE_REGISTRY`, and added `TokenPakControlClient` targeting `127.0.0.1:8766` to the TypeScript SDK (`sdk/`). ([#731](https://github.com/tokenpak/tokenpak/pull/731))
 
@@ -69,9 +69,9 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - **TIP Session Reroute (`tokenpak reroute`, `POST /v1/messages/reroute`)** — automatic continue-vs-cold-start forecasting across warm prompt-cache reads, expired 5-minute TTL `1.25x` rewrite penalties, cold uncached routes, and off-topic topic pivots; generates validated local-only TIP-1.x Handoff Paks (`PakSubtype.HANDOFF`), emits `X-TokenPak-Reroute*` headers in `advise` mode, and supports opt-in `enforce` HTTP 402 circuit breaking with `[TIP: reroute=skip]` bypass. Reframed public documentation and CLI help around the TIP control plane. ([#720](https://github.com/tokenpak/tokenpak/pull/720))
 
-- **Calibrated per-request spend & time forecasting, `tokenpak cache-audit`, and `tokenpak ica hook`** — empirical-Bayes p50/p90 output token, cost, TTFB, and duration estimates blended from local session and model history (`/v1/messages/forecast`), read-only prompt-cache forensics (`tokenpak cache-audit`), and cache-stable lazy `ctx://` hook prompts. ([#719](https://github.com/tokenpak/tokenpak/pull/719))
+- **Calibrated per-request spend & time forecasting, `tokenpak cache-audit`, and `tokenpak context hook`** — empirical-Bayes p50/p90 output token, cost, TTFB, and duration estimates blended from local session and model history (`/v1/messages/forecast`), read-only prompt-cache forensics (`tokenpak cache-audit`), and cache-stable lazy `ctx://` hook prompts. ([#719](https://github.com/tokenpak/tokenpak/pull/719))
 
-- The `tokenpak.ica` module and `tokenpak ica` CLI subcommand for hybrid structured context packs, lazy content-addressed context resolution, calibrated model-tier routing, and multi-arm fidelity gating. ([#716](https://github.com/tokenpak/tokenpak/pull/716))
+- The `tokenpak.context` module and `tokenpak context` CLI subcommand for hybrid structured context packs, lazy content-addressed context resolution, calibrated model-tier routing, and multi-arm fidelity gating. ([#716](https://github.com/tokenpak/tokenpak/pull/716))
 
 - Public token-counting and cache helpers are available from `tokenpak.core.tokens`; existing telemetry paths share the same callables and cache. ([#513](https://github.com/tokenpak/tokenpak/pull/513), [#533](https://github.com/tokenpak/tokenpak/pull/533))
 

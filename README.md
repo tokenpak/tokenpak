@@ -1,4 +1,4 @@
-# TokenPak — The TIP Control Plane for Coding Agents
+# TokenPak — The TPK Control Plane for Coding Agents
 
 [![PyPI version](https://img.shields.io/pypi/v/tokenpak.svg)](https://pypi.org/project/tokenpak/)
 [![Python 3.10+](https://img.shields.io/pypi/pyversions/tokenpak.svg)](https://pypi.org/project/tokenpak/)
@@ -131,7 +131,7 @@ and string content.
   estimate output size, cost, time to first token and duration. With little
   history, estimates rely on defaults. Compare the forecast against your
   next receipt.
-- **Check spending before sending.** [Spend Guard](docs/spend-guard.md)
+- **Check spending before sending.** [TokenPakGuard](docs/tokenpak-guard.md)
   can pause a request with HTTP 402 before the provider receives it.
   Inspect the reason and the expected cost before deciding whether to
   continue.
@@ -140,8 +140,8 @@ and string content.
   in response headers. Enforcement is opt-in. A Handoff Pak carries a
   compact summary and next task to the new conversation.
 - **Reuse project context.** Index local notes and source files for search.
-  [Portable Paks](docs/multipak.md) use the TokenPak Integrity Protocol
-  (TIP) to carry context between tools. Include the revision, key decisions
+  [Knowledge Paks](docs/pak-recall.md) use the TokenPak Protocol
+  (TPK) to carry context between tools. Include the revision, key decisions
   and verification steps so a teammate can pick up the task.
 - **Explore Dispatch.** The [Dispatch preview](docs/guides/dispatch.md)
   documents the optional `dispatch` extra and its current limitations.
@@ -161,7 +161,7 @@ prompts. Check their contents before sharing them. Review the
 exposing a listener beyond `127.0.0.1`.
 
 <details>
-<summary>Offline TIP Control-Plane demo (<code>tokenpak demo</code>)</summary>
+<summary>Offline TPK Control-Plane demo (<code>tokenpak demo</code>)</summary>
 
 `tokenpak demo` shows the estimated cost of each option on the same fixture.
 The optional compaction section compares the size of the text before and
@@ -205,7 +205,7 @@ See [examples/README.md](examples/README.md) for setup details and more examples
 
 ## Support
 
-- **Docs:** [docs/quickstart.md](docs/quickstart.md) · [Session Reroute](docs/reroute.md) · [Spend Guard](docs/spend-guard.md) · [API reference](docs/api-tpk-v1.md)
+- **Docs:** [docs/quickstart.md](docs/quickstart.md) · [Session Reroute](docs/reroute.md) · [TokenPakGuard](docs/tokenpak-guard.md) · [API reference](docs/api-tpk-v1.md)
 - **Issues:** [github.com/tokenpak/tokenpak/issues](https://github.com/tokenpak/tokenpak/issues)
 - **Discussions:** [github.com/tokenpak/tokenpak/discussions](https://github.com/tokenpak/tokenpak/discussions)
 - **Email:** hello@tokenpak.ai
