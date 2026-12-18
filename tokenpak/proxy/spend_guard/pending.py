@@ -317,15 +317,20 @@ class PendingStore:
         decides that without taking the write lock; it reads the database,
         so it also sees holds that another process stored.
         """
-        where = (
-            "session_id = ? AND status IN ('pending', 'expired') "
-            "AND expires_at <= ? AND pending_id != ?"
-        )
         params = (session_id, time.time(), keep_id)
-        if not self._query(f"SELECT 1 FROM pending_requests WHERE {where} LIMIT 1", params):
+        if not self._query(
+            "SELECT 1 FROM pending_requests WHERE session_id = ? "
+            "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ? "
+            "LIMIT 1",
+            params,
+        ):
             return
         with self._write() as conn:
-            conn.execute(f"UPDATE pending_requests SET status='discarded' WHERE {where}", params)
+            conn.execute(
+                "UPDATE pending_requests SET status='discarded' WHERE session_id = ? "
+                "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ?",
+                params,
+            )
 
     # -- lookup ------------------------------------------------------------
     def get_by_session(self, session_id: str) -> Optional[PendingRequest]:
