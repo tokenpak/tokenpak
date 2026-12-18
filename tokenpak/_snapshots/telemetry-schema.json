@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-18T22:04:05Z",
+  "generated_at": "2026-12-18T22:30:54Z",
   "stores": [
     {
       "path": "~/.tpk/telemetry.db",
@@ -250,11 +250,6 @@
             "type": "index",
             "name": "idx_provider_events_ts",
             "sql": "CREATE INDEX idx_provider_events_ts ON provider_events(timestamp)"
-          },
-          {
-            "type": "index",
-            "name": "idx_requests_model",
-            "sql": "CREATE INDEX idx_requests_model ON requests(model)"
           },
           {
             "type": "index",

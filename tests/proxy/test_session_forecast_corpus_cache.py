@@ -194,3 +194,30 @@ def test_cached_signature_keeps_sessions_equal():
     used = cal.HistorySession("m", "high", START, costs)
     assert used.signature == ("m", "high", START.isoformat(), 4, 10.0, costs)
     assert used == cal.HistorySession("m", "high", START, costs)
+
+
+def test_session_that_moves_back_in_time_brings_back_the_dropped_one(tmp_path, monkeypatch, parses):
+    """Rows sort by their text, so another time zone can end a session earlier."""
+    monkeypatch.setattr(cal, "MAX_SESSIONS", 1)
+    db = tmp_path / "monitor.db"
+    conn = _ledger(db)
+    _add(conn, "s1", 600, turns=4)
+    _add(conn, "s2", 660, turns=4)
+    assert [e.session_id for e in cal._corpus_for(str(db))] == ["s2"]
+
+    _add(conn, "s2", "2026-12-01T23:00:00+14:00")  # 09:00 UTC, before s1 ended
+    assert cal._corpus_for(str(db)) == _full_parse(db)
+    assert [e.session_id for e in cal._corpus_for(str(db))] == ["s1"]
+    assert len(parses) == 2
+    conn.close()
+
+
+def test_readers_do_not_queue_behind_a_blocked_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(cal, "_READ_WAIT_SECONDS", 0.05)
+    db = tmp_path / "monitor.db"
+    conn = _ledger(db)
+    _add(conn, "s1", 0, turns=4)
+    conn.close()
+    with cal._CORPUS_READ_LOCK:
+        assert cal._corpus_for(str(db)) == ()
+    assert len(cal._corpus_for(str(db))) == 1

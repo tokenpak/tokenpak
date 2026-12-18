@@ -282,7 +282,9 @@ _ReadinessCacheKey = tuple[
 _READINESS_CACHE: dict[_ReadinessCacheKey, CellReadiness] = {}
 _CORPUS_CACHE_MAX = 4
 #: Above this many changed sessions, one full parse replaces the per-session reads.
-_MAX_EXTENDED_SESSIONS = 64
+_MAX_EXTENDED_SESSIONS = 16
+#: Longest wait for another reader, equal to the wait for a locked database.
+_READ_WAIT_SECONDS = 5.0
 _READINESS_CACHE_MAX = 32
 
 
@@ -450,18 +452,15 @@ def _extend_corpus(conn: sqlite3.Connection, cached: _Corpus, after_id: int) -> 
         for entry in _corpus_entries(conn.execute(query, (sid,)).fetchall())
     }
     if not cached.complete:
-        # A session that leaves its cell, or that ends earlier than before,
-        # makes room for one that a cap dropped. The cache does not have it.
+        # A session that is no longer eligible, or that ends earlier than
+        # before, makes room for one that a cap dropped. The cache does not
+        # have that one. New rows cannot move a session to another cell: it
+        # then spans two models or efforts and is not eligible.
         for old in cached.entries:
             if old.session_id not in changed:
                 continue
             new = fresh.get(old.session_id)
-            if (
-                new is None
-                or (new.session.model, new.session.effort)
-                != (old.session.model, old.session.effort)
-                or new.session.ended_at < old.session.ended_at
-            ):
+            if new is None or new.session.ended_at < old.session.ended_at:
                 return None
     kept = [entry for entry in cached.entries if entry.session_id not in changed]
     return _retained_corpus([*kept, *fresh.values()], complete=cached.complete, exact_ids=True)
@@ -476,8 +475,13 @@ def _corpus_for(monitor_db_path: str) -> tuple[_CorpusEntry, ...]:
     with new rows are read again. Any other change to the ledger, such as
     deleted rows or a replaced file, causes a full parse.
     """
-    with _CORPUS_READ_LOCK:
+    if not _CORPUS_READ_LOCK.acquire(timeout=_READ_WAIT_SECONDS):
+        logger.debug("calibration history read is busy")
+        return ()
+    try:
         return _read_corpus(monitor_db_path)
+    finally:
+        _CORPUS_READ_LOCK.release()
 
 
 def _read_corpus(monitor_db_path: str) -> tuple[_CorpusEntry, ...]:

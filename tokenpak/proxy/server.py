@@ -5236,7 +5236,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         SUM(estimated_cost)         AS cost,
                         COUNT(*)                    AS request_count,
                         MAX(attribution_source)     AS platform
-                    FROM requests
+                    FROM requests NOT INDEXED
                     WHERE session_id IS NOT NULL AND session_id != ''
                     GROUP BY session_id
                     ORDER BY request_count DESC
