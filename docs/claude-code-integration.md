@@ -499,7 +499,7 @@ Run `tokenpak status` or check the proxy log. The active profile is logged on ev
 Yes: `TOKENPAK_PROFILE=claude-code-tui claude "..."`. The env var override takes precedence over all auto-detection.
 
 **Q: Will TokenPak work in a Docker container?**
-Yes. Run `tokenpak serve` as a sidecar and set `ANTHROPIC_BASE_URL=http://tokenpak:8766` in your app container. On the TokenPak container, set `TOKENPAK_ALLOWED_HOSTS=tokenpak`, or the proxy refuses that name with HTTP 403. See [Docker deployment](DOCKER.md) for compose examples.
+Yes. Run `tokenpak serve` as a sidecar and set `ANTHROPIC_BASE_URL=http://tokenpak:8766` in your app container. On the TokenPak container, set `TOKENPAK_BIND_ADDRESS=0.0.0.0`, `TOKENPAK_ALLOWED_HOSTS=tokenpak` and `TOKENPAK_PROXY_AUTH_TOKEN`, and send that token from the app container (see [Proxy authentication](configuration/proxy-auth.md)). Without the name in `TOKENPAK_ALLOWED_HOSTS`, the proxy answers HTTP 403. See [Docker deployment](DOCKER.md) for compose examples.
 
 **Q: Does vault injection affect my privacy?**
 Vault content is injected client-side (in the proxy, before the request leaves your machine) and sent to Anthropic as part of the normal request payload. No vault content is stored by Anthropic beyond the normal request logging policies.
