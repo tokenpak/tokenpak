@@ -1310,7 +1310,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._send_json(ps.session_stats())
             return
         if path == "/cache-stats":
+            from tokenpak.proxy.token_cache import cache_stats as local_counts
+
             payload = _get_cache_collector().summary()
+            payload.update(local_counts())
             # Additive: merge the DB-backed, cache_origin-attributed 24h window
             # alongside the existing in-memory session summary. The in-memory
             # collector above tracks provider cache hits only (no origin
@@ -1319,6 +1322,284 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             db_path = str(ps.monitor.db_path) if ps.monitor is not None else None
             payload["window_24h"] = _get_cache_stats_by_window(hours=24, db_path=db_path)
             self._send_json(payload)
+            return
+        if path == "/v1/cache-audit" or path.startswith("/v1/cache-audit?"):
+            from urllib.parse import parse_qs as _pqs_ca
+            from urllib.parse import urlparse as _up_ca
+
+            from tokenpak.proxy.cache_audit import run_cache_audit as _run_ca
+            from tokenpak.proxy.config import MONITOR_DB as _CA_DB
+
+            qs = _pqs_ca(_up_ca(path).query)
+            hours_raw = qs.get("hours", ["24"])[0]
+            try:
+                hours_v = (
+                    None
+                    if str(hours_raw).lower() in ("all", "none", "0")
+                    else max(1, int(hours_raw))
+                )
+            except (ValueError, TypeError):
+                hours_v = 24
+            model_q = str(qs.get("model", [""])[0] or "").strip()
+            sess_q = str(qs.get("session_id", [""])[0] or "").strip()
+            db_target = str(ps.monitor.db_path) if ps.monitor is not None else str(_CA_DB)
+            try:
+                audit_report = _run_ca(
+                    db_target,
+                    hours=hours_v,
+                    model=model_q,
+                    session_id=sess_q,
+                )
+                self._send_json(audit_report)
+            except Exception as exc:
+                self._send_json({"error": str(exc)})
+            return
+        if path == "/v1/paks/handoffs" or path.startswith("/v1/paks/handoffs?"):
+            from urllib.parse import parse_qs as _pqs_hf
+            from urllib.parse import urlparse as _up_hf
+
+            from tokenpak.proxy.reroute import load_reroute_config as _rr_cfg_load
+
+            qs = _pqs_hf(_up_hf(path).query)
+            try:
+                limit_v = max(1, min(100, int(qs.get("limit", ["20"])[0])))
+            except (ValueError, TypeError):
+                limit_v = 20
+            sess_filter = str(qs.get("session_id", [""])[0] or "").strip()
+            hdir = _rr_cfg_load().resolved_handoff_dir()
+            items: list[dict[str, Any]] = []
+            if hdir.is_dir():
+                files = sorted(
+                    hdir.glob("reroute_*.pak.json"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for fp in files:
+                    try:
+                        raw_obj = json.loads(fp.read_text(encoding="utf-8"))
+                        pak_obj = raw_obj.get("pak") if isinstance(raw_obj, dict) else None
+                        if not isinstance(pak_obj, dict):
+                            continue
+                        meta = pak_obj.get("reroute_metadata") or {}
+                        src_sid = str(meta.get("source_session_id") or "")
+                        if sess_filter and sess_filter not in (
+                            src_sid,
+                            fp.stem,
+                            str(pak_obj.get("pak_id") or ""),
+                        ):
+                            continue
+                        items.append(
+                            {
+                                "path": str(fp),
+                                "pak_id": pak_obj.get("pak_id"),
+                                "pak_type": pak_obj.get("pak_type"),
+                                "title": pak_obj.get("title"),
+                                "source_session_id": src_sid,
+                                "created_at": (pak_obj.get("source") or {}).get("created_at"),
+                                "seed_prompt": raw_obj.get("seed_prompt", ""),
+                                "pak": pak_obj,
+                            }
+                        )
+                        if len(items) >= limit_v:
+                            break
+                    except Exception:
+                        continue
+            self._send_json({"handoffs": items, "count": len(items), "handoff_dir": str(hdir)})
+            return
+        if path == "/v1/reroute/scan" or path.startswith("/v1/reroute/scan?"):
+            from urllib.parse import parse_qs as _pqs_rr
+            from urllib.parse import urlparse as _up_rr
+
+            from tokenpak.proxy.config import MONITOR_DB as _RR_DB
+            from tokenpak.proxy.reroute import (
+                load_reroute_config as _rr_cfg_load2,
+            )
+            from tokenpak.proxy.reroute import (
+                scan_recent_reroute_opportunities as _rr_scan,
+            )
+
+            qs = _pqs_rr(_up_rr(path).query)
+            hours_raw = qs.get("hours", ["24"])[0]
+            try:
+                hours_rr = (
+                    0 if str(hours_raw).lower() in ("all", "none", "0") else max(1, int(hours_raw))
+                )
+            except (ValueError, TypeError):
+                hours_rr = 24
+            cfg = _rr_cfg_load2()
+            db_target = str(ps.monitor.db_path) if ps.monitor is not None else str(_RR_DB)
+            try:
+                scan = _rr_scan(db_target, hours=hours_rr, config=cfg)
+            except Exception as exc:
+                scan = {
+                    "db_path": db_target,
+                    "sessions_scanned": 0,
+                    "reroute_candidates": 0,
+                    "estimated_saveable_usd": 0.0,
+                    "sessions": [],
+                    "error": str(exc),
+                }
+            self._send_json(
+                {
+                    "config": {
+                        "enabled": cfg.enabled,
+                        "mode": cfg.mode,
+                        "horizon_turns": cfg.horizon_turns,
+                        "min_history_tokens": cfg.min_history_tokens,
+                        "min_savings_usd": cfg.min_savings_usd,
+                        "min_savings_pct": cfg.min_savings_pct,
+                        "drift_threshold": cfg.drift_threshold,
+                        "cache_ttl_seconds": cfg.cache_ttl_seconds,
+                    },
+                    "scan": scan,
+                }
+            )
+            return
+        if path == "/v1/spend-guard/summary" or path.startswith("/v1/spend-guard/summary?"):
+            import sqlite3 as _sq_sg
+            from contextlib import closing as _closing_sg
+            from datetime import datetime as _dt_sg
+            from datetime import timedelta as _td_sg
+            from urllib.parse import parse_qs as _pqs_sg
+            from urllib.parse import urlparse as _up_sg
+
+            from tokenpak.proxy.config import MONITOR_DB as _SG_MON_DB
+            from tokenpak.proxy.spend_guard.policy import load_config as _sg_load_cfg
+
+            qs = _pqs_sg(_up_sg(path).query)
+            hours_raw = qs.get("hours", ["24"])[0]
+            try:
+                hours_sg = (
+                    None
+                    if str(hours_raw).lower() in ("all", "none", "0")
+                    else max(1, int(hours_raw))
+                )
+            except (ValueError, TypeError):
+                hours_sg = 24
+
+            try:
+                sg_cfg = _sg_load_cfg()
+                cfg_out: dict[str, Any] = {
+                    "enabled": bool(getattr(sg_cfg, "enabled", True)),
+                    "default_basis": str(
+                        getattr(sg_cfg, "default_basis", "context_window_percent")
+                    ),
+                    "soft_context_pct": int(getattr(sg_cfg, "default_context_window_percent", 90)),
+                    "hard_context_pct": int(
+                        getattr(sg_cfg, "hard_stop_context_window_percent", 100)
+                    ),
+                    "warn_tokens": int(getattr(sg_cfg, "warn_tokens", 100_000)),
+                    "block_tokens": int(getattr(sg_cfg, "block_tokens", 500_000)),
+                    "hard_block_tokens": int(getattr(sg_cfg, "hard_block_tokens", 1_000_000)),
+                    "warn_cost_usd": float(getattr(sg_cfg, "warn_cost_usd", 2.0)),
+                    "block_cost_usd": float(getattr(sg_cfg, "block_cost_usd", 0.0)),
+                    "hard_block_cost_usd": float(getattr(sg_cfg, "hard_block_cost_usd", 0.0)),
+                    "session_block_cost_usd": float(getattr(sg_cfg, "session_block_cost_usd", 0.0)),
+                }
+                audit_path = Path(os.path.expanduser(str(getattr(sg_cfg, "audit_db_path", ""))))
+            except Exception:
+                cfg_out = {"enabled": True, "default_basis": "context_window_percent"}
+                audit_path = Path(_paths.write_home() / "spend_guard.db")
+
+            # Read Spend Guard audit rows strictly read-only if DB exists.
+            counts = {
+                "blocks": 0,
+                "hard_blocks": 0,
+                "warns": 0,
+                "approvals": 0,
+                "cancels": 0,
+                "total": 0,
+            }
+            recent_events: list[dict[str, Any]] = []
+            cutoff_ts = (time.time() - hours_sg * 3600.0) if hours_sg else 0.0
+            if audit_path.is_file():
+                try:
+                    with _closing_sg(_sq_sg.connect(str(audit_path), timeout=2.0)) as aconn:
+                        aconn.execute("PRAGMA query_only = ON")
+                        aconn.row_factory = _sq_sg.Row
+                        tbls = {
+                            str(r[0])
+                            for r in aconn.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            ).fetchall()
+                        }
+                        if "spend_guard_audit" in tbls:
+                            arows = aconn.execute(
+                                "SELECT ts, session_id, event_type, decision, reason, "
+                                "projected_tokens, projected_cost_usd "
+                                "FROM spend_guard_audit WHERE ts >= ? ORDER BY ts DESC LIMIT 200",
+                                (cutoff_ts,),
+                            ).fetchall()
+                            for r in arows:
+                                et = str(r["event_type"] or "")
+                                counts["total"] += 1
+                                if et == "block":
+                                    counts["blocks"] += 1
+                                elif et == "hard_block":
+                                    counts["hard_blocks"] += 1
+                                elif et == "warn":
+                                    counts["warns"] += 1
+                                elif et in ("approve_yes", "tip_bypass", "replay"):
+                                    counts["approvals"] += 1
+                                elif et in ("cancel", "cancel_no"):
+                                    counts["cancels"] += 1
+                                if len(recent_events) < 20:
+                                    recent_events.append(dict(r))
+                except Exception:
+                    pass
+
+            # Window spend & burn rate from monitor.db (read-only, single query).
+            win_reqs = 0
+            win_spend = 0.0
+            win_errors = 0
+            mon_target = Path(
+                str(ps.monitor.db_path) if ps.monitor is not None else str(_SG_MON_DB)
+            )
+            if mon_target.is_file():
+                try:
+                    with _closing_sg(_sq_sg.connect(str(mon_target), timeout=2.0)) as mconn:
+                        mconn.execute("PRAGMA query_only = ON")
+                        if hours_sg:
+                            cutoff_local = (_dt_sg.now() - _td_sg(hours=hours_sg)).strftime(
+                                "%Y-%m-%d %H:%M:%S"
+                            )
+                            row = mconn.execute(
+                                "SELECT COUNT(*), COALESCE(SUM(estimated_cost), 0.0), "
+                                "SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) "
+                                "FROM requests WHERE REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= ?",
+                                (cutoff_local,),
+                            ).fetchone()
+                        else:
+                            row = mconn.execute(
+                                "SELECT COUNT(*), COALESCE(SUM(estimated_cost), 0.0), "
+                                "SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) FROM requests"
+                            ).fetchone()
+                        if row:
+                            win_reqs = int(row[0] or 0)
+                            win_spend = float(row[1] or 0.0)
+                            win_errors = int(row[2] or 0)
+                except Exception:
+                    pass
+
+            eff_hours = (
+                float(hours_sg)
+                if hours_sg
+                else max(1.0, (time.time() - getattr(ps, "start_time", time.time())) / 3600.0)
+            )
+            self._send_json(
+                {
+                    "config": cfg_out,
+                    "window_hours": hours_sg,
+                    "window": {
+                        "requests": win_reqs,
+                        "spend_usd": round(win_spend, 4),
+                        "burn_usd_per_hr": round(win_spend / max(1.0, eff_hours), 4),
+                        "errors": win_errors,
+                    },
+                    "counts": counts,
+                    "recent_events": recent_events,
+                }
+            )
             return
         if path == "/savings" or path.startswith("/savings?"):
             from datetime import date as _date
@@ -3867,18 +4148,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _handle_count_tokens(self) -> None:
         """Handle POST /v1/messages/count_tokens — compute token count locally.
 
-        Parses the Anthropic Messages body, sums token counts across system/messages/tools
+        Accepts Messages, Chat Completions and Responses JSON. Estimates text tokens
         via the local count_tokens() helper, and returns {"input_tokens": N}.
         No upstream round-trip. Honors anthropic-version and anthropic-beta headers
         (they do not affect local computation).
         """
-        from tokenpak.proxy.token_cache import count_tokens as _count_tokens
+        from tokenpak.proxy._request_text import has_request_content
+        from tokenpak.proxy.forecast_endpoint import count_request_tokens
+        from tokenpak.proxy.token_cache import counter_name
 
-        content_length = int(self.headers.get("Content-Length", 0))
         try:
+            content_length = int(self.headers.get("Content-Length", 0))
             body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
             payload = json.loads(body_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        except (ValueError, OverflowError, RecursionError) as exc:
             err = json.dumps(
                 {
                     "error": {
@@ -3894,12 +4177,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(err)
             return
 
-        if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+        if not isinstance(payload, dict) or not has_request_content(payload):
             err = json.dumps(
                 {
                     "error": {
                         "type": "invalid_request_error",
-                        "message": "Request body must include a 'messages' array",
+                        "message": "Request body must include a 'messages' array or an 'input' string or array",
                     }
                 }
             ).encode()
@@ -3910,51 +4193,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(err)
             return
 
-        total = 0
-
-        # system — string or list of content blocks
-        system = payload.get("system", "")
-        if isinstance(system, str):
-            total += _count_tokens(system)
-        elif isinstance(system, list):
-            for block in system:
-                if isinstance(block, dict):
-                    text = block.get("text", "")
-                    if isinstance(text, str):
-                        total += _count_tokens(text)
-                elif isinstance(block, str):
-                    total += _count_tokens(block)
-
-        # messages[].content — string or list of content blocks
-        for msg in payload["messages"]:
-            if not isinstance(msg, dict):
-                continue
-            content = msg.get("content", "")
-            if isinstance(content, str):
-                total += _count_tokens(content)
-            elif isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict):
-                        text = block.get("text", "")
-                        if isinstance(text, str):
-                            total += _count_tokens(text)
-                    elif isinstance(block, str):
-                        total += _count_tokens(block)
-
-        # tools[] — name, description, and input_schema
-        for tool in payload.get("tools", []):
-            if not isinstance(tool, dict):
-                continue
-            total += _count_tokens(tool.get("name", ""))
-            total += _count_tokens(tool.get("description", ""))
-            schema = tool.get("input_schema", {})
-            if isinstance(schema, dict):
-                total += _count_tokens(json.dumps(schema, separators=(",", ":")))
-
+        total = count_request_tokens(payload)
         resp = json.dumps({"input_tokens": total}, separators=(",", ":")).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
+        self.send_header("X-TokenPak-Token-Counter", counter_name())
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(resp)
@@ -3962,7 +4206,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _handle_cost_forecast(self) -> None:
         """Handle POST /v1/messages/forecast — local cost forecast, no upstream call.
 
-        Accepts the same body shape as /v1/messages, runs count_tokens locally,
+        Accepts Messages, Chat Completions and Responses JSON, estimates tokens locally,
         applies the model pricing config, and returns an estimated cost breakdown.
         No API key required; no upstream round-trip.
 
@@ -3977,8 +4221,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             breakdown: { ... }   # backward-compat nested form
           }
         """
+        from tokenpak.proxy._request_text import has_request_content
         from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.forecast_endpoint import build_forecast_response
+        from tokenpak.proxy.token_cache import counter_name
 
         def _send_err(msg: str) -> None:
             body = json.dumps({"error": {"type": "invalid_request_error", "message": msg}}).encode()
@@ -3988,16 +4234,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
 
-        content_length = int(self.headers.get("Content-Length", 0))
         try:
+            content_length = int(self.headers.get("Content-Length", 0))
             body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
             payload = json.loads(body_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        except (ValueError, OverflowError, RecursionError) as exc:
             _send_err(f"Request body is not valid JSON: {exc}")
             return
 
-        if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
-            _send_err("Request body must include a 'messages' array")
+        if not isinstance(payload, dict) or not has_request_content(payload):
+            _send_err("Request body must include a 'messages' array or an 'input' string or array")
             return
 
         try:
@@ -4011,6 +4257,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp_body)))
+        self.send_header("X-TokenPak-Token-Counter", counter_name())
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(resp_body)
@@ -4018,13 +4265,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _handle_session_reroute(self) -> None:
         """Handle POST /v1/messages/reroute — local continue-vs-cold-start evaluation.
 
-        Accepts the same body shape as /v1/messages (plus optional override fields:
+        Accepts Messages, Chat Completions and Responses JSON (plus optional override fields:
         ``horizon_turns``, ``cache_state``, ``drift``, ``history_tokens``,
-        ``system_tokens``, ``include_handoff``). Zero upstream calls; no API key required.
+        ``system_tokens``, ``include_handoff``). No upstream calls or API key required.
         """
+        from tokenpak.proxy._request_text import has_request_content
         from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.request_pipeline import _resolve_session_id
         from tokenpak.proxy.reroute import evaluate_reroute
+        from tokenpak.proxy.token_cache import counter_name
 
         def _send_err(msg: str) -> None:
             body = json.dumps({"error": {"type": "invalid_request_error", "message": msg}}).encode()
@@ -4034,18 +4283,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
 
-        content_length = int(self.headers.get("Content-Length", 0))
         try:
+            content_length = int(self.headers.get("Content-Length", 0))
             body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
             payload = json.loads(body_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        except (ValueError, OverflowError, RecursionError) as exc:
             _send_err(f"Request body is not valid JSON: {exc}")
             return
 
         if not isinstance(payload, dict) or (
-            not isinstance(payload.get("messages"), list) and payload.get("history_tokens") is None
+            not has_request_content(payload) and payload.get("history_tokens") is None
         ):
-            _send_err("Request body must include a 'messages' array (or 'history_tokens')")
+            _send_err(
+                "Request body must include a 'messages' array or an 'input' string or array (or 'history_tokens')"
+            )
             return
 
         try:
@@ -4084,6 +4335,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp_body)))
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-TokenPak-Token-Counter", counter_name())
         for rk, rv in decision.response_headers().items():
             self.send_header(rk, rv)
         self.end_headers()
@@ -4433,6 +4685,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         sessions: list[dict[str, object]] = []
         try:
             with closing(_sqlite3.connect(str(db_path), timeout=3.0)) as conn:
+                conn.execute("PRAGMA query_only = ON")
                 conn.row_factory = _sqlite3.Row
                 # Top 20 sessions by request count, with aggregated token/cost columns.
                 rows = conn.execute("""
@@ -4452,17 +4705,22 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     LIMIT 20
                 """).fetchall()
 
+                # Single batched latency scan instead of 20 separate per-session scans.
+                sids = [str(r["session_id"]) for r in rows]
+                lat_by_sid: dict[str, list[int]] = {sid: [] for sid in sids}
+                if sids:
+                    for lr in conn.execute(
+                        "SELECT session_id, latency_ms FROM requests "
+                        "WHERE session_id IS NOT NULL AND latency_ms IS NOT NULL"
+                    ).fetchall():
+                        sid_k = str(lr[0])
+                        if sid_k in lat_by_sid:
+                            lat_by_sid[sid_k].append(int(lr[1]))
+
                 for row in rows:
-                    sid = row["session_id"]
-                    # p50 latency: fetch ordered latencies and pick median.
-                    lat_rows = conn.execute(
-                        "SELECT latency_ms FROM requests "
-                        "WHERE session_id=? AND latency_ms IS NOT NULL "
-                        "ORDER BY latency_ms",
-                        (sid,),
-                    ).fetchall()
-                    if lat_rows:
-                        vals = [r[0] for r in lat_rows]
+                    sid = str(row["session_id"])
+                    vals = sorted(lat_by_sid.get(sid, []))
+                    if vals:
                         n = len(vals)
                         mid = n // 2
                         p50 = vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) // 2

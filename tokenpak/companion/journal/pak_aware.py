@@ -2,7 +2,7 @@
 """Pak-aware journal extension (Phase 1).
 
 The companion journal continues auto-capturing every session unchanged —
-local-only, no upload. Promotion of a journal entry to a MultiPak
+local-only, no upload. Promotion of a journal entry to a PakRecall
 Interaction Pak is the **opt-in** step performed by the Pro daemon. This
 module ships the OSS-side surface for that opt-in:
 

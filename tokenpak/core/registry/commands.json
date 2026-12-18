@@ -257,10 +257,10 @@
       "command": "stats",
       "tier": "oss",
       "category": "Visibility",
-      "description": "Show registry stats",
+      "description": "Show recent compression and proxy statistics",
       "aliases": [],
-      "usage": "/tokenpak stats",
-      "detail": "Shows token compression registry statistics: hit rates, model counts, cache size.",
+      "usage": "/tokenpak stats [--raw]",
+      "detail": "Show request and error counts, average compression, latency and uptime. Use --raw for JSON.",
       "related": [
         "cost",
         "metrics"
@@ -325,12 +325,12 @@
       "command": "optimize",
       "tier": "pro",
       "category": "Optimization",
-      "description": "Analyze cost and compression efficiency",
+      "description": "Suggest prompt edits or review session efficiency",
       "aliases": [
         "auto-optimize"
       ],
-      "usage": "/tokenpak optimize [--verbose]",
-      "detail": "Profiles your recent request history and suggests routing and compression improvements to reduce cost.",
+      "usage": "/tokenpak optimize [--file PATH] [--strategy conservative|balanced|aggressive] [--show-diff] [--json]",
+      "detail": "Read a prompt from a file or pipe for local suggestions and estimated token counts. Without prompt input in an interactive terminal, review the current session.",
       "related": [
         "route",
         "benchmark",
@@ -472,13 +472,13 @@
       "command": "last",
       "tier": "pro",
       "category": "Visibility",
-      "description": "Show the last request summary",
+      "description": "Inspect recent request receipts offline",
       "aliases": [],
-      "usage": "/tokenpak last",
-      "detail": "Quick summary of the most recent proxied request: model, tokens, cost, latency.",
+      "usage": "/tokenpak last [--limit N] [--model M] [--session S] [--db PATH] [--json | --line] [-v]",
+      "detail": "Read local request metadata, newest first. Show token counts, cache reads and writes, explicit compression, latency and estimated cost. Add -v for session IDs and provider details.",
       "related": [
-        "replay",
-        "metrics"
+        "cache-audit",
+        "status"
       ]
     },
     {
@@ -594,7 +594,7 @@
       "description": "Show model usage and token stats from the monitor DB",
       "aliases": [],
       "usage": "/tokenpak models [MODEL] [--raw]",
-      "detail": "Per-model breakdown of request count, token usage, cache hit rate, compression savings, cost, and average latency. Optionally filter by model name (partial match).",
+      "detail": "Compare token usage, input reuse, explicit compression, estimated cost and latency by model. Filter by a partial model name. Use --raw for JSON.",
       "related": [
         "cost",
         "savings",
@@ -633,28 +633,13 @@
       "command": "pak",
       "tier": "oss",
       "category": "Optimization",
-      "description": "Inspect, export, and import Pak context files",
+      "description": "Inspect, export, import, and plan Pak context files",
       "aliases": [],
-      "usage": "/tokenpak pak [create|inspect|export|import|status]",
-      "detail": "Manage portable Pak context files: create, inspect, export, import, and check status (MultiPak Phase 1).",
+      "usage": "/tokenpak pak [create|inspect|export|import|migrate|plan|status]",
+      "detail": "Manage Pak context files and inspect the PakRecall foundation: create, inspect, export, import, migrate, plan (preview/explain/report), and check status.",
       "related": [
-        "pakplan",
         "optimize",
         "index"
-      ]
-    },
-    {
-      "command": "pakplan",
-      "tier": "oss",
-      "category": "Optimization",
-      "description": "Inspect the recall foundation; preview, explain, report",
-      "aliases": [],
-      "usage": "/tokenpak pakplan [preview|explain|report]",
-      "detail": "Preview, explain, and report on the recall foundation that drives Pak context selection.",
-      "related": [
-        "pak",
-        "index",
-        "optimize"
       ]
     },
     {
@@ -708,6 +693,23 @@
       "detail": "Launch Codex with the TokenPak companion active so requests route through the proxy.",
       "related": [
         "claude",
+        "gemini",
+        "start",
+        "status"
+      ]
+    },
+    {
+      "command": "gemini",
+      "tier": "oss",
+      "category": "Control",
+      "description": "Launch Antigravity or Gemini CLI with the companion active",
+      "aliases": [],
+      "usage": "/tokenpak gemini [--client auto|antigravity|gemini] [--install-only|doctor|uninstall]",
+      "detail": "Launch Google Antigravity CLI (agy) or Google Gemini CLI (gemini) with the TokenPak companion (MCP server, lifecycle hooks, GEMINI.md, skills, and Gemini proxy routing) active.",
+      "related": [
+        "claude",
+        "codex",
+        "integrate",
         "start",
         "status"
       ]
@@ -757,9 +759,9 @@
       "category": "Optimization",
       "description": "Compress text/JSON/code content",
       "aliases": [],
-      "usage": "/tokenpak compress [--file PATH]",
-      "detail": "Compress text, JSON or code content and report the measured result.",
-      "related": []
+      "usage": "/tokenpak compress [--file PATH] [--json | --raw] [--verbose]",
+      "detail": "Compact text, JSON or code locally. Show estimated token counts, emit a JSON report, or pipe only the UTF-8 result with --raw.",
+      "related": ["preview"]
     },
     {
       "command": "features",
@@ -832,20 +834,6 @@
       "related": []
     },
     {
-      "command": "ica",
-      "tier": "oss",
-      "category": "TIP Spine",
-      "description": "TIP handoff protocol (CTP), lazy ctx:// store, calibrated router, and fidelity gates (alias)",
-      "aliases": [],
-      "usage": "/tokenpak ica {status,packcheck,ctx,eval,route-eval,hook}",
-      "detail": "TIP handoff and lazy-context toolkit: validate CTP codebooks and schemas, manage content-addressed ctx:// chunks, evaluate multi-arm fidelity and cost gates, run calibrated deferral routing, and emit cache-stable hook prompts.",
-      "related": [
-        "reroute",
-        "pak",
-        "cache-audit"
-      ]
-    },
-    {
       "command": "cache-audit",
       "tier": "oss",
       "category": "Analytics",
@@ -859,6 +847,16 @@
         "savings",
         "cost"
       ]
+    },
+    {
+      "command": "context",
+      "tier": "oss",
+      "category": "TIP Spine",
+      "description": "Handoff codec, lazy ctx:// store, calibrated router, and verified local context views",
+      "aliases": [],
+      "usage": "/tokenpak context {status,packcheck,store,eval,route-eval,hook,view,recover,verify,advise,forecast} [options]",
+      "detail": "Validate handoff codebooks and schemas, manage content-addressed ctx:// chunks, evaluate multi-arm fidelity gates, run calibrated deferral routing, emit cache-stable hook prompts, and verify local context views and projections.",
+      "related": ["reroute", "pak", "cache-audit"]
     },
     {
       "command": "reroute",

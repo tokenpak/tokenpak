@@ -16,6 +16,11 @@ from tokenpak.proxy.spend_guard import evaluate
 from tokenpak.proxy.spend_guard.audit import query_recent
 from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
 
+# This fixture uses the same character estimator as the model's text-only
+# input path. Opus 4.7 has a 1M context window and the soft band starts at
+# 90%. The older 740,000-character sample is only about 185,000 tokens.
+_SOFT_BLOCK_CHARS = 3_800_000
+
 
 @pytest.fixture
 def tmp_db(tmp_path, monkeypatch):
@@ -53,8 +58,7 @@ class TestSmallRequestForwards:
 class TestRunawayBlocks:
     def test_runaway_blocks_then_replay(self, tmp_db):
         cfg, _ = tmp_db
-        # 600K-token user message → blocks
-        runaway = _opus_body(740_000, max_tokens=4000)
+        runaway = _opus_body(_SOFT_BLOCK_CHARS, max_tokens=4000)
         out_block = evaluate(runaway, "claude-opus-4-7", "sess-replay", {}, config=cfg)
         assert out_block.kind == "block"
         # Approve
@@ -66,7 +70,7 @@ class TestRunawayBlocks:
 
     def test_runaway_blocks_then_cancel(self, tmp_db):
         cfg, _ = tmp_db
-        runaway = _opus_body(740_000, max_tokens=4000)
+        runaway = _opus_body(_SOFT_BLOCK_CHARS, max_tokens=4000)
         out_block = evaluate(runaway, "claude-opus-4-7", "sess-cancel", {}, config=cfg)
         assert out_block.kind == "block"
         no = _opus_body("no")
@@ -78,8 +82,9 @@ class TestRunawayBlocks:
 
     def test_ambiguous_re_prompts(self, tmp_db):
         cfg, _ = tmp_db
-        runaway = _opus_body(740_000, max_tokens=4000)
-        evaluate(runaway, "claude-opus-4-7", "sess-amb", {}, config=cfg)
+        runaway = _opus_body(_SOFT_BLOCK_CHARS, max_tokens=4000)
+        blocked = evaluate(runaway, "claude-opus-4-7", "sess-amb", {}, config=cfg)
+        assert blocked.kind == "block"
         out = evaluate(
             _opus_body("I'm thinking about it"), "claude-opus-4-7", "sess-amb", {}, config=cfg
         )
@@ -89,15 +94,16 @@ class TestRunawayBlocks:
 class TestTIPDirectivesE2E:
     def test_tip_allow_once_bypasses(self, tmp_db):
         cfg, _ = tmp_db
-        # 740K chars / 4 ≈ 185K tokens → in [180K, 200K) → soft block
-        # under v1.5.2 defaults (90% ≤ projected_input < 100%). TIP
-        # allow=once with sufficient ceiling clears the soft block.
-        body = _opus_body("[TIP: allow=once max=$15] " + "x" * 740_000, max_tokens=4000)
+        # The same input without a directive must actually require approval.
+        original = _opus_body(_SOFT_BLOCK_CHARS)
+        blocked = evaluate(original, "claude-opus-4-7", "sess-tip-control", {}, config=cfg)
+        assert blocked.kind == "block"
+        body = _opus_body("[TIP: allow=once max=$15] " + "x" * _SOFT_BLOCK_CHARS, max_tokens=4000)
         out = evaluate(body, "claude-opus-4-7", "sess-tip-allow", {}, config=cfg)
         assert out.kind == "forward_modified"
         # Forwarded body has [TIP:...] stripped
         forwarded = json.loads(out.body.decode("utf-8"))
-        assert "[TIP:" not in forwarded["messages"][0]["content"]
+        assert forwarded["messages"][0]["content"] == "x" * _SOFT_BLOCK_CHARS
 
     def test_tip_estimate_returns_riskestimate(self, tmp_db):
         cfg, _ = tmp_db
@@ -111,8 +117,9 @@ class TestTIPDirectivesE2E:
 
     def test_tip_cancel_discards_pending(self, tmp_db):
         cfg, _ = tmp_db
-        runaway = _opus_body(740_000)
-        evaluate(runaway, "claude-opus-4-7", "sess-tip-cancel", {}, config=cfg)
+        runaway = _opus_body(_SOFT_BLOCK_CHARS)
+        blocked = evaluate(runaway, "claude-opus-4-7", "sess-tip-cancel", {}, config=cfg)
+        assert blocked.kind == "block"
         out = evaluate(
             _opus_body("[TIP: cancel] never mind"),
             "claude-opus-4-7",
@@ -137,27 +144,47 @@ class TestHardBlock:
 
 class TestAntiLoop:
     def test_repeated_blocked_request_anti_loops(self, tmp_db):
-        cfg, _ = tmp_db
-        # Use a different session for each iteration's first block; same
-        # request_hash should hit the anti-loop cache. We verify by
-        # checking the audit log for 'anti_loop_hit' events.
-        runaway = _opus_body(740_000, max_tokens=4000)
-        # First call — blocks normally, stores pending.
-        evaluate(runaway, "claude-opus-4-7", "sess-loop-A", {}, config=cfg)
-        # Different session, same body — anti-loop kicks in.
+        cfg, db = tmp_db
+        session = "sess-loop-A"
+        runaway = _opus_body(_SOFT_BLOCK_CHARS)
+        blocked = evaluate(runaway, "claude-opus-4-7", session, {}, config=cfg)
+        assert blocked.kind == "block" and blocked.pending_id
+        # While a hold is active, another message gets intent handling. A
+        # canceled request can reach the recent-block lookup on retry.
+        canceled = evaluate(_opus_body("no"), "claude-opus-4-7", session, {}, config=cfg)
+        assert canceled.kind == "cancel"
         for _ in range(3):
-            out = evaluate(runaway, "claude-opus-4-7", f"sess-loop-{_}", {}, config=cfg)
-            assert out.kind == "block"
-        rows = query_recent(cfg.audit_db_path, limit=20)
-        events = [r["event_type"] for r in rows]
-        assert "anti_loop_hit" in events
+            retry = evaluate(runaway, "claude-opus-4-7", session, {}, config=cfg)
+            assert retry.kind == "block"
+            assert retry.audit_event == "anti_loop_hit"
+            assert retry.pending_id == blocked.pending_id
+            assert retry.body is None
+        events = [row["event_type"] for row in query_recent(db, session_id=session, limit=20)]
+        assert events.count("anti_loop_hit") == 3
+        assert events.count("block") == 1
+
+    def test_identical_requests_in_separate_sessions_get_independent_holds(self, tmp_db):
+        cfg, db = tmp_db
+        request = _opus_body(_SOFT_BLOCK_CHARS)
+        holds = set()
+        for session in ("one", "two"):
+            result = evaluate(request, "claude-opus-4-7", session, {}, config=cfg)
+            assert result.kind == "block" and result.pending_id
+            holds.add(result.pending_id)
+            events = [row["event_type"] for row in query_recent(db, session_id=session)]
+            assert "block" in events and "anti_loop_hit" not in events
+        assert len(holds) == 2
+        assert evaluate(_opus_body("no"), "claude-opus-4-7", "one", {}, config=cfg).kind == "cancel"
+        replay = evaluate(_opus_body("yes"), "claude-opus-4-7", "two", {}, config=cfg)
+        assert replay.kind == "replay" and replay.body == request
 
 
 class TestConcurrentSessions:
     def test_session_a_blocked_does_not_affect_session_b(self, tmp_db):
         cfg, _ = tmp_db
-        runaway = _opus_body(740_000, max_tokens=4000)
-        evaluate(runaway, "claude-opus-4-7", "sess-A", {}, config=cfg)
+        runaway = _opus_body(_SOFT_BLOCK_CHARS, max_tokens=4000)
+        blocked = evaluate(runaway, "claude-opus-4-7", "sess-A", {}, config=cfg)
+        assert blocked.kind == "block"
         # Session B small request — must still pass.
         out = evaluate(_opus_body("hi"), "claude-opus-4-7", "sess-B", {}, config=cfg)
         assert out.kind == "forward"
@@ -176,16 +203,19 @@ class TestDisabled:
 class TestAuditTrail:
     def test_block_writes_audit_row(self, tmp_db):
         cfg, db = tmp_db
-        runaway = _opus_body(740_000)
-        evaluate(runaway, "claude-opus-4-7", "sess-audit", {}, config=cfg)
+        runaway = _opus_body(_SOFT_BLOCK_CHARS)
+        blocked = evaluate(runaway, "claude-opus-4-7", "sess-audit", {}, config=cfg)
+        assert blocked.kind == "block"
         rows = query_recent(db, session_id="sess-audit", limit=10)
         assert any(r["event_type"] == "block" for r in rows)
 
     def test_replay_writes_audit_row(self, tmp_db):
         cfg, db = tmp_db
-        runaway = _opus_body(740_000)
-        evaluate(runaway, "claude-opus-4-7", "sess-audit2", {}, config=cfg)
-        evaluate(_opus_body("yes"), "claude-opus-4-7", "sess-audit2", {}, config=cfg)
+        runaway = _opus_body(_SOFT_BLOCK_CHARS)
+        blocked = evaluate(runaway, "claude-opus-4-7", "sess-audit2", {}, config=cfg)
+        assert blocked.kind == "block"
+        replay = evaluate(_opus_body("yes"), "claude-opus-4-7", "sess-audit2", {}, config=cfg)
+        assert replay.kind == "replay" and replay.body == runaway
         rows = query_recent(db, session_id="sess-audit2", limit=10)
         events = [r["event_type"] for r in rows]
         assert "block" in events
@@ -204,8 +234,9 @@ class TestAuditTrail:
         million-token context window.
         """
         cfg, db = tmp_db
-        runaway = _opus_body(3_800_000)
-        evaluate(runaway, "claude-opus-4-7", "sess-audit-fields", {}, config=cfg)
+        runaway = _opus_body(_SOFT_BLOCK_CHARS)
+        blocked = evaluate(runaway, "claude-opus-4-7", "sess-audit-fields", {}, config=cfg)
+        assert blocked.kind == "block"
         rows = query_recent(db, session_id="sess-audit-fields", limit=10)
         block_rows = [r for r in rows if r["event_type"] == "block"]
         assert block_rows

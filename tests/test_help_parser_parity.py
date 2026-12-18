@@ -29,7 +29,6 @@ REGISTRY_PATH = (
 # its verb family, and the eight previously-invisible-but-invokable commands.
 P0_4_ADDED = {
     "pak",
-    "pakplan",
     "tip",
     "creds",
     "claude",
