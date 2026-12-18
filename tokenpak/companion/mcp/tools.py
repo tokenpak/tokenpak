@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -97,6 +98,48 @@ class ToolDef:
     core: bool = True
 
 
+#: Largest file ``estimate_tokens`` reads for ``file_path``.
+_ESTIMATE_FILE_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _read_estimate_file(file_path: str) -> str | dict[str, str]:
+    """Read a regular file of at most :data:`_ESTIMATE_FILE_MAX_BYTES` as text.
+
+    Returns the text, or an error dict: ``file_not_found``, ``not_a_file``
+    for a directory, FIFO or device (opened without blocking, so a FIFO with
+    no writer does not hang the companion), ``file_too_large``, or
+    ``file_read_failed``.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(file_path, flags)
+    except FileNotFoundError:
+        return {"error": "file_not_found", "detail": file_path}
+    except (OSError, ValueError) as exc:
+        return {"error": "file_read_failed", "detail": type(exc).__name__}
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return {"error": "not_a_file", "detail": "file_path must name a regular file"}
+        chunks: list[bytes] = []
+        size = 0
+        while size <= _ESTIMATE_FILE_MAX_BYTES:
+            chunk = os.read(fd, min(1 << 20, _ESTIMATE_FILE_MAX_BYTES + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError as exc:
+        return {"error": "file_read_failed", "detail": type(exc).__name__}
+    finally:
+        os.close(fd)
+    if size > _ESTIMATE_FILE_MAX_BYTES:
+        return {
+            "error": "file_too_large",
+            "detail": f"file_path must be at most {_ESTIMATE_FILE_MAX_BYTES} bytes",
+        }
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def _handle_estimate_tokens(state: CompanionState, args: dict[str, Any]) -> str:
     """Estimate tokens via proxy /tpk/v1/tokens/estimate.
 
@@ -112,13 +155,10 @@ def _handle_estimate_tokens(state: CompanionState, args: dict[str, Any]) -> str:
             return json.dumps(
                 {"error": "invalid_file_path", "detail": "file_path must be a string"}
             )
-        p = Path(file_path)
-        try:
-            body["text"] = p.read_text(encoding="utf-8", errors="replace")
-        except FileNotFoundError:
-            return json.dumps({"error": "file_not_found", "detail": file_path})
-        except (OSError, ValueError) as exc:
-            return json.dumps({"error": "file_read_failed", "detail": type(exc).__name__})
+        read = _read_estimate_file(file_path)
+        if isinstance(read, dict):
+            return json.dumps(read)
+        body["text"] = read
         if not body["text"]:
             return json.dumps({"error": "missing_text", "detail": "the file is empty"})
     elif text:

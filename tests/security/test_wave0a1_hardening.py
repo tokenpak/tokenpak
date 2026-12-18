@@ -561,6 +561,48 @@ def test_estimate_tokens_tool_reads_file_locally(tmp_path, monkeypatch):
         assert res["error"] == error
 
 
+@pytest.mark.timeout(20)
+def test_estimate_tokens_tool_refuses_unsafe_files_without_hanging(tmp_path, monkeypatch):
+    from tokenpak.companion.mcp import tools
+
+    sent: list[dict] = []
+
+    def fake_post(path, body=None, params=None):
+        sent.append(body)
+        return 200, {"tokens": 1, "chars": len(body["text"])}
+
+    monkeypatch.setattr(tools, "_proxy_post", fake_post)
+    monkeypatch.setattr(tools, "_ESTIMATE_FILE_MAX_BYTES", 10)
+
+    def run(value):
+        return json.loads(tools._handle_estimate_tokens(_state("s1"), {"file_path": value}))
+
+    cases = [
+        (str(tmp_path), "not_a_file"),
+        (str(tmp_path / "missing"), "file_not_found"),
+        (str(tmp_path / "x") + LONE_SURROGATE, "file_read_failed"),
+        (str(tmp_path / "x\x00y"), "file_read_failed"),
+    ]
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "fifo"
+        os.mkfifo(fifo)
+        cases.append((str(fifo), "not_a_file"))
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"x" * 11)
+    cases.append((str(big), "file_too_large"))
+    empty = tmp_path / "empty.txt"
+    empty.write_bytes(b"")
+    cases.append((str(empty), "missing_text"))
+    for value, error in cases:
+        assert run(value)["error"] == error, value
+    assert sent == []
+
+    exact = tmp_path / "exact.txt"
+    exact.write_bytes(b"ab\xffcdefghi")  # 10 bytes, one not valid UTF-8
+    assert run(str(exact))["chars"] == 10
+    assert sent == [{"text": "ab\ufffdcdefghi"}]
+
+
 # ---------------------------------------------------------------------------
 # TPK-007: auto-reindex needs injection and an explicit vault source root
 # ---------------------------------------------------------------------------
@@ -728,6 +770,20 @@ def test_injection_off_starts_no_reindex_and_creates_no_index(tmp_path):
     assert report["tp_index_exists"] is False
 
 
+def test_injection_off_with_source_root_says_why(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    report = _run_init_singletons(tmp_path, "0", str(vault))
+    assert "_vault_auto_reindex_timer" not in report["timers"]
+    assert "Auto-reindex off: vault injection is off" in report["stdout"]
+    assert not (vault / ".tokenpak").exists()
+
+
+def test_injection_off_without_source_root_prints_nothing_about_reindex(tmp_path):
+    report = _run_init_singletons(tmp_path, "0")
+    assert "Auto-reindex" not in report["stdout"]
+
+
 def test_injection_on_without_source_root_starts_no_reindex(tmp_path):
     report = _run_init_singletons(tmp_path, "1")
     assert "_vault_auto_reindex_timer" not in report["timers"]
@@ -781,18 +837,27 @@ def _import_pak(tmp_path: Path, payload: dict) -> tuple[int, str]:
         "../../escape",
         "pak:../../escape",
         "pak:..\\..\\escape",
-        "/tmp/escape",
-        "C:/tmp/x",
-        "C:escape",
-        "vault://block/x",
-        "pak:pak:x",
-        "pak:",
+        "pak:..",
+        "a\\b",
         ".hidden",
+        "-x",
         "a..b",
-        "a b",
-        "é",
+        "x.",
+        "x ",
+        "a<b",
+        "a|b",
+        'a"b',
+        "a?b",
+        "a*b",
+        "a\x00b",
+        "a\nb",
+        "\u0301a",
+        "con",
+        "CON.txt",
+        "lpt1",
         "pak:ok" + LONE_SURROGATE,
-        "a" * 129,
+        "a" * 201,
+        "é" * 121,
         7,
         1.5,
         True,
@@ -817,7 +882,18 @@ def test_pak_import_refuses_unsafe_ids(pak_home, pak_id):
         ("pak:good-1", "pak_good-1.pak.json"),
         ("pak:0123456789abcdef", "pak_0123456789abcdef.pak.json"),
         ("pak_reroute_001", "pak_reroute_001.pak.json"),
-        ("a" * 128, "a" * 128 + ".pak.json"),
+        ("a" * 200, "a" * 200 + ".pak.json"),
+        # Ids TokenPak generates for vault and journal Paks, which earlier
+        # versions stored under the same names.
+        ("vault:notes/a.md#abc12345", "vault_notes_a.md#abc12345.pak.json"),
+        ("journal:sess-1:42", "journal_sess-1_42.pak.json"),
+        ("pak:abc/def", "pak_abc_def.pak.json"),
+        ("C:/tmp/x", "C__tmp_x.pak.json"),
+        ("/tmp/escape", "_tmp_escape.pak.json"),
+        ("vault://block/x", "vault___block_x.pak.json"),
+        ("My Notes (2).md", "My Notes (2).md.pak.json"),
+        ("é", "é.pak.json"),
+        ("e\u0301", "e\u0301.pak.json"),
     ],
 )
 def test_pak_import_accepts_store_ids(pak_home, pak_id, filename):
@@ -854,7 +930,8 @@ def test_pak_import_refuses_symlink_out_of_store(pak_home):
 
 
 @pytest.mark.parametrize(
-    "ref", ["pak:../../etc/x", "pak:..\\..\\x", "pak:C:/x", "pak:" + LONE_SURROGATE]
+    "ref",
+    ["pak:../../etc/x", "pak:..\\..\\x", "pak:..", "pak:x.", "pak:a<b", "pak:" + LONE_SURROGATE],
 )
 def test_pak_inspect_and_export_refuse_unsafe_refs(pak_home, ref):
     from tokenpak.cli.commands import pak
@@ -997,3 +1074,137 @@ def test_contained_block_file_accepts_nested_ids(tmp_path):
             blocks / "docs" / "guide.md#abcd1234.txt"
         )
         assert check(blocks, "sub/../ok") == (blocks / "ok.txt")
+
+
+def _reference_contained(blocks: Path, block_id: str):
+    resolved = Path(os.path.realpath(blocks / f"{block_id}.txt"))
+    root = Path(os.path.realpath(blocks))
+    if resolved == root or not resolved.is_relative_to(root):
+        return None
+    return resolved
+
+
+@pytest.mark.parametrize(
+    "block_id",
+    [
+        "plain",
+        "docs/guide.md#abcd1234",
+        "docs//guide.md#abcd1234",
+        "./docs/./guide.md#abcd1234",
+        "missing/deeper/x",
+        "inlink/guide.md#abcd1234",
+        "outlink/secret",
+        "filelink_in",
+        "filelink_out",
+        "dangling",
+        "docs/../plain",
+        "docs/../../outside/secret",
+        "a\\b",
+        "plain/",
+    ],
+)
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_contained_block_file_matches_full_resolution(tmp_path, block_id):
+    """The per-part lstat path gives the same answer as a full realpath check."""
+    from tokenpak.proxy.vault_bridge import _blocks_root as bridge_root
+    from tokenpak.proxy.vault_bridge import _contained_block_file as bridge_check
+    from tokenpak.vault.retrieval.vault_index import _blocks_root as retrieval_root
+    from tokenpak.vault.retrieval.vault_index import _contained_block_file as retrieval_check
+
+    real_parent = tmp_path / "real"
+    blocks = real_parent / "blocks"
+    (blocks / "docs").mkdir(parents=True)
+    (blocks / "plain.txt").write_text("x")
+    (blocks / "docs" / "guide.md#abcd1234.txt").write_text("x")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("s")
+    (blocks / "inlink").symlink_to(blocks / "docs")
+    (blocks / "outlink").symlink_to(outside)
+    (blocks / "filelink_in.txt").symlink_to(blocks / "plain.txt")
+    (blocks / "filelink_out.txt").symlink_to(outside / "secret.txt")
+    (blocks / "dangling.txt").symlink_to(tmp_path / "nowhere" / "x.txt")
+    # Reach blocks/ through a symlinked parent, so the root itself needs resolving.
+    (tmp_path / "via").symlink_to(real_parent)
+    via_blocks = tmp_path / "via" / "blocks"
+
+    expected = _reference_contained(via_blocks, block_id)
+    for check, root_of in ((bridge_check, bridge_root), (retrieval_check, retrieval_root)):
+        assert check(via_blocks, block_id) == expected
+        assert check(via_blocks, block_id, root=root_of(via_blocks)) == expected
+    if block_id in {"outlink/secret", "filelink_out", "dangling", "docs/../../outside/secret"}:
+        assert expected is None
+
+
+def test_sqlite_backend_skips_and_purges_escaping_block_ids(crafted_vault):
+    import sqlite3
+
+    from tokenpak.vault.sqlite_backend import SQLiteRetrievalBackend
+
+    backend = SQLiteRetrievalBackend(str(crafted_vault.tp_dir))
+    backend.maybe_reload()
+    db = crafted_vault.tp_dir / "retrieval.db"
+
+    def rows():
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            return dict(conn.execute("SELECT block_id, content FROM blocks").fetchall())
+
+    assert set(rows()) == {"good.md#1"}
+    # A row that an earlier version stored for an escaping id is deleted on
+    # the next rebuild.
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "INSERT INTO blocks (block_id, source_path, risk_class, must_keep, raw_tokens,"
+            " content, term_count) VALUES (?, 'x', 'narrative', 0, 4, ?, 1)",
+            ("../../secret", "TOPSECRET words here"),
+        )
+        conn.execute(
+            "INSERT INTO block_terms (block_id, term, tf) VALUES (?, 'topsecret', 1)",
+            ("../../secret",),
+        )
+        conn.commit()
+    index = crafted_vault.tp_dir / "index.json"
+    later = index.stat().st_mtime + 10
+    os.utime(index, (later, later))
+    backend._last_checked = 0.0
+    backend.maybe_reload()
+    stored = rows()
+    assert set(stored) == {"good.md#1"}
+    assert not any("TOPSECRET" in str(v) for v in stored.values())
+    assert backend.search("TOPSECRET") == []
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        terms = {r[0] for r in conn.execute("SELECT DISTINCT block_id FROM block_terms")}
+    assert terms <= {"good.md#1"}
+
+
+def test_bm25_retriever_skips_escaping_block_ids(crafted_vault):
+    import asyncio
+
+    from tokenpak.vault.retrieval.base import RetrievalQuery
+    from tokenpak.vault.retrieval.bm25 import BM25Retriever
+
+    retriever = BM25Retriever(str(crafted_vault.tp_dir))
+    secret = asyncio.run(retriever.search(RetrievalQuery(text="TOPSECRET", top_k=10)))
+    assert secret == []
+    found = asyncio.run(retriever.search(RetrievalQuery(text="normal", top_k=10)))
+    assert [r.content for r in found] == ["normal block words here\n"]
+
+
+def test_precompute_recompute_all_skips_escaping_block_ids(crafted_vault, monkeypatch):
+    from tokenpak.compression import precompute
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_precompute(block_id, content, **kwargs):
+        calls.append((block_id, content))
+        return ["artifact"]
+
+    monkeypatch.setattr(precompute, "precompute_for_block", fake_precompute)
+    index = json.loads((crafted_vault.tp_dir / "index.json").read_text(encoding="utf-8"))
+    stats = precompute.recompute_all(
+        index["blocks"],
+        crafted_vault.tp_dir / "blocks",
+        artifacts_dir=crafted_vault.tmp / "artifacts",
+    )
+    assert calls == [("good.md#1", "normal block words here\n")]
+    assert stats == {"generated": 1, "skipped": len(crafted_vault.crafted), "errors": 0}
