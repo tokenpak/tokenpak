@@ -72,6 +72,8 @@ __all__ = [
 # idempotent, so re-running the full evaluation is safe. Sleeps are short —
 # the client is holding an open request while we wait.
 _LOCK_RETRY_BACKOFF_SEC = (0.5, 1.5)
+# Retry-After for the 503 returned when the lock outlasts the retries.
+_STATE_BUSY_RETRY_AFTER_SEC = 5
 
 
 def _is_transient_lock_error(exc: BaseException) -> bool:
@@ -109,7 +111,7 @@ def _state_busy_outcome(exc: Exception, retries: int) -> "GuardOutcome":
             "continuum_auto_proceed_available": False,
             "continuum_status": "not_active",
             "retryable": True,
-            "retry_after_seconds": 5,
+            "retry_after_seconds": _STATE_BUSY_RETRY_AFTER_SEC,
             "recovery_status": "retry_safe",
             "recovery_actions": [
                 "retry the same request after retry_after_seconds",
@@ -125,8 +127,12 @@ def _state_busy_outcome(exc: Exception, retries: int) -> "GuardOutcome":
     return GuardOutcome(
         kind="block",
         response_body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-        http_status=402,
+        # Fail closed, but as a retryable 503 with Retry-After: lock
+        # contention is a transient local fault, not a spend decision, and
+        # clients treat 402 as final.
+        http_status=503,
         audit_event="fail_closed_state_busy",
+        retry_after_seconds=_STATE_BUSY_RETRY_AFTER_SEC,
     )
 
 
@@ -190,7 +196,9 @@ def evaluate(
     Imported lazily by ``proxy/server.py`` to keep startup cheap and avoid
     circular imports. Internal guard failures fail closed with a structured
     402, so store corruption or other evaluator faults cannot silently forward
-    provider-bound traffic while Spend Guard is enabled.
+    provider-bound traffic while Spend Guard is enabled. Lock contention
+    that outlasts the in-request retries also fails closed, as a retryable
+    503 with ``Retry-After``.
     """
     if config is not None and getattr(config, "enabled", True) is False:
         return GuardOutcome.passthrough(body)

@@ -7,9 +7,9 @@ import hashlib
 import json
 import sqlite3
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
+from . import _sqlite
 from .contracts import RiskEstimate, TIPDirective
 
 __all__: list[str] = []
@@ -29,23 +29,36 @@ def scope_key(session: str, model: str, headers: dict[str, str]) -> str:
     ).hexdigest()
 
 
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    """Create the approval tables. Runs once per shared writer connection."""
+    # The statement text is stored in sqlite_master and pinned by the
+    # telemetry-schema snapshot, so its whitespace is kept as released.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS context_approvals (\n"
+        "                scope_key TEXT PRIMARY KEY, expires_at REAL,\n"
+        "                max_tokens INTEGER, remaining_cost REAL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS expired_approval_uses (\n"
+        "                scope_key TEXT NOT NULL, reply_hash TEXT NOT NULL,\n"
+        "                used_at REAL NOT NULL, PRIMARY KEY(scope_key, reply_hash))"
+    )
+
+
 class ContextApprovals:
-    """State in the existing guard DB, keyed by session/model/deployment/principal."""
+    """State in the existing guard DB, keyed by session/model/deployment/principal.
+
+    Construction creates the tables once per shared writer connection;
+    later constructions, one per request, run no DDL.
+    """
 
     def __init__(self, path: Path):
         self.path = path
-        with self._connect() as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS context_approvals (
-                scope_key TEXT PRIMARY KEY, expires_at REAL,
-                max_tokens INTEGER, remaining_cost REAL)""")
-            conn.execute("""CREATE TABLE IF NOT EXISTS expired_approval_uses (
-                scope_key TEXT NOT NULL, reply_hash TEXT NOT NULL,
-                used_at REAL NOT NULL, PRIMARY KEY(scope_key, reply_hash))""")
+        _sqlite.ensure_schema(path, (_ensure_schema,))
 
     def _connect(self):
-        # Explicit closing matters: sqlite connection context managers only
-        # commit/rollback. Return a closing context through the helper below.
-        return _connection(self.path)
+        """One ``BEGIN IMMEDIATE`` transaction on the shared writer."""
+        return _sqlite.writer(self.path, (_ensure_schema,))
 
     def create(self, key: str, tip: TIPDirective, risk: RiskEstimate) -> None:
         if tip.allow_scope not in ("15m", "session"):
@@ -68,7 +81,6 @@ class ContextApprovals:
 
     def redeem(self, key: str, risk: RiskEstimate) -> bool:
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT expires_at, max_tokens, remaining_cost FROM context_approvals WHERE scope_key = ?",
                 (key,),
@@ -94,14 +106,15 @@ class ContextApprovals:
             return True
 
     def reply_used(self, key: str, reply_hash: str) -> bool:
-        with self._connect() as conn:
-            return (
-                conn.execute(
-                    "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = ?",
-                    (key, reply_hash),
-                ).fetchone()
-                is not None
+        return (
+            _sqlite.query_one(
+                self.path,
+                "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = ?",
+                (key, reply_hash),
+                (_ensure_schema,),
             )
+            is not None
+        )
 
     def remember_reply(self, key: str, reply_hash: str) -> None:
         """A rejected late reply cannot approve the replacement hold."""
@@ -111,10 +124,20 @@ class ContextApprovals:
                 (key, reply_hash, time.time()),
             )
 
+    def claim_reply(self, key: str, reply_hash: str) -> bool:
+        """Record ``reply_hash`` as used. False when another request already did."""
+        with self._connect() as conn:
+            return (
+                conn.execute(
+                    "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                    (key, reply_hash, time.time()),
+                ).rowcount
+                == 1
+            )
+
     def consume_expired(self, key: str, pending_id: str, reply_hash: str) -> bool:
         """Consume an expired hold and its approval together, once across processes."""
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
             if conn.execute(
                 "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = ?",
                 (key, reply_hash),
@@ -130,13 +153,3 @@ class ContextApprovals:
                 "INSERT INTO expired_approval_uses VALUES (?, ?, ?)", (key, reply_hash, time.time())
             )
             return True
-
-
-@contextmanager
-def _connection(path: Path):
-    conn = sqlite3.connect(str(path), timeout=20)
-    try:
-        with conn:
-            yield conn
-    finally:
-        conn.close()

@@ -226,6 +226,54 @@ def evaluate(
     scope_replay = None
     late_reply_hash = ""
     earlier_hold_expired = False
+    # ── A one-request TIP directive authorizes one send for its user turn.
+    #    OpenAI Chat (``role: "tool"``) and Responses (``function_call_output``)
+    #    tool loops resend the same user turn with tool results appended, so
+    #    the directive is parsed again on every loop request. The turn's
+    #    fingerprint ignores trailing tool items; once it has authorized a
+    #    send, later requests of that turn are evaluated without it.
+    tip_turn = ""
+    tip_stripped_body = forward_body
+    if _one_request_tip(tip_directive):
+        tip_turn = approval_fingerprint(forward_body)
+        if approvals.reply_used(approval_key, tip_turn):
+            tip_directive = None
+            tip_turn = ""
+    # ── Anti-loop runs before any pending reply is matched: a byte-identical
+    #    retry of a blocked request (for example a blocked "continue" turn)
+    #    is the held request again, not a reply approving it. Return the
+    #    cached block without re-running the estimator.
+    h = hash_request(forward_body, model)
+    recent = store.recent_block_by_hash(
+        h,
+        within_seconds=30.0,
+        session_id=session_id,
+    )
+    if (
+        recent is not None
+        and recent.status in ("pending", "expired", "discarded")
+        and recent.expires_at > time.time()
+        and scope_key(session_id, recent.model, recent.raw_request_headers) == approval_key
+        and tip_directive is None
+    ):
+        _audit(
+            cfg,
+            "anti_loop_hit",
+            session_id,
+            decision_str="block",
+            reason="anti_loop_cache_hit:recent_block_same_request_hash",
+            pending_id=recent.pending_id,
+            projected_tokens=recent.projected_tokens,
+            tip=tip_directive,
+        )
+        return GuardOutcome(
+            kind="block",
+            response_body=build_block(_synthetic_decision(recent), recent),
+            http_status=402,
+            pending_id=recent.pending_id,
+            audit_event="anti_loop_hit",
+        )
+
     if existing_pending is not None:
         try:
             from .replay import resolve_pending
@@ -240,6 +288,19 @@ def evaluate(
                 and intent != Intent.NEGATIVE
             )
             expired = existing_pending.expires_at <= time.time()
+            if tip_directive is None and (
+                existing_pending.request_hash == h
+                or approval_fingerprint(existing_pending.raw_request_blob) == reply_hash
+            ):
+                # The held request itself, resent byte for byte after the
+                # anti-loop window, or a later request of the same user turn
+                # (a tool loop appending results), is not a reply to the
+                # hold: a held "continue" turn never approves itself. An
+                # expired copy is evaluated as a new request. Only an
+                # explicit TIP directive added to the turn approves it.
+                if not expired:
+                    return _held_response(existing_pending)
+                approving = False
             if approving and approvals.reply_used(approval_key, reply_hash):
                 if not expired:
                     return _held_response(existing_pending)
@@ -319,41 +380,6 @@ def evaluate(
                 pending_id=existing_pending.pending_id,
                 audit_event="pending_waiting",
             )
-
-    # ── Anti-loop: if the same request_hash was blocked very recently,
-    #    return the cached block without re-running the estimator.
-    h = hash_request(forward_body, model)
-    recent = store.recent_block_by_hash(
-        h,
-        within_seconds=30.0,
-        session_id=session_id,
-    )
-    if (
-        recent is not None
-        and recent.status in ("pending", "expired", "discarded")
-        and recent.expires_at > time.time()
-        and scope_key(session_id, recent.model, recent.raw_request_headers) == approval_key
-        and tip_directive is None
-        and late_pending is None
-        and scope_replay is None
-    ):
-        _audit(
-            cfg,
-            "anti_loop_hit",
-            session_id,
-            decision_str="block",
-            reason="anti_loop_cache_hit:recent_block_same_request_hash",
-            pending_id=recent.pending_id,
-            projected_tokens=recent.projected_tokens,
-            tip=tip_directive,
-        )
-        return GuardOutcome(
-            kind="block",
-            response_body=build_block(_synthetic_decision(recent), recent),
-            http_status=402,
-            pending_id=recent.pending_id,
-            audit_event="anti_loop_hit",
-        )
 
     # ── Estimate + decide
     try:
@@ -570,6 +596,27 @@ def evaluate(
 
     # ── Allow / warn → forward
     if decision.decision in ("allow", "warn"):
+        if (
+            tip_turn
+            and tip_directive is not None
+            and not (late_pending is not None and late_reply_hash == tip_turn)
+        ):
+            # Claimed before any hold is consumed: a failed write then leaves
+            # the hold in place rather than losing it. (An expired hold's
+            # approval records the same turn in ``consume_expired``.) A
+            # concurrent request of the same turn that claimed it first wins;
+            # this one is evaluated again from its stripped body, which no
+            # longer carries the directive.
+            if not approvals.claim_reply(approval_key, tip_turn):
+                _cancel_admission()
+                return evaluate(
+                    tip_stripped_body,
+                    model,
+                    session_id,
+                    headers,
+                    config=cfg,
+                    target_url=target_url,
+                )
         if late_pending is not None and not approvals.consume_expired(
             approval_key, late_pending.pending_id, late_reply_hash
         ):
@@ -601,10 +648,12 @@ def evaluate(
                 audit_event="replay",
             )
         if decision.decision == "warn":
+            # Advisory only: queued so the forwarded request does not wait.
             _audit(
                 cfg,
                 "warn",
                 session_id,
+                background=True,
                 decision_str="warn",
                 reason=decision.reason,
                 projected_cost=est.projected_cost_usd,
@@ -762,6 +811,23 @@ def evaluate(
     )
 
 
+def _one_request_tip(tip: Optional[TIPDirective]) -> bool:
+    """True for a directive that authorizes a single request.
+
+    ``allow=15m`` and ``allow=session`` grant persistent approvals and keep
+    their own expiry. ``allow=once``, ``bypass`` and a bare ``max=`` ceiling
+    authorize one send.
+    """
+    if tip is None or tip.allow_scope in ("15m", "session"):
+        return False
+    return bool(
+        tip.allow_scope == "once"
+        or tip.bypass
+        or tip.max_cost_usd is not None
+        or tip.max_tokens is not None
+    )
+
+
 def _synthetic_decision(recent: PendingRequest) -> PreflightDecision:
     """Reconstruct a minimal PreflightDecision for anti-loop block responses."""
     from .contracts import PreflightDecision, RiskEstimate
@@ -785,12 +851,23 @@ def _synthetic_decision(recent: PendingRequest) -> PreflightDecision:
     )
 
 
-def _audit(cfg: SpendGuardConfig, event_type: str, session_id: str, **fields: Any) -> None:
-    """Best-effort audit-log write. Never raises into the hot path."""
-    try:
-        from .audit import write_audit
+def _audit(
+    cfg: SpendGuardConfig,
+    event_type: str,
+    session_id: str,
+    *,
+    background: bool = False,
+    **fields: Any,
+) -> None:
+    """Best-effort audit-log write. Never raises into the hot path.
 
-        write_audit(cfg.audit_db_path, event_type=event_type, session_id=session_id, **fields)
+    ``background=True`` queues the row for the audit writer thread.
+    """
+    try:
+        from .audit import write_audit, write_audit_async
+
+        writer = write_audit_async if background else write_audit
+        writer(cfg.audit_db_path, event_type=event_type, session_id=session_id, **fields)
     except ImportError:
         # audit module not yet landed
         pass

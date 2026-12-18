@@ -123,6 +123,17 @@ _ROLLING_CAPS_SCOPE_KNOWN_KEYS: frozenset[str] = frozenset(
 )
 
 
+# Keys that earlier TokenPak releases wrote themselves. The key is still
+# refused; the hint tells the operator where it came from and how to clear it.
+_STALE_KEY_HINTS: dict[str, str] = {
+    "daily_budget_usd": (
+        ". This key was written by `tokenpak setup --budget-daily` in earlier "
+        "releases and was never enforced: the local proxy has no daily budget "
+        "cap. Remove the key, or run `tokenpak setup --yes` again."
+    ),
+}
+
+
 def _reject_unknown_keys(section: object, alias: str) -> None:
     """Fail loudly on any unrecognized key under a spend-guard config section.
 
@@ -151,6 +162,7 @@ def _reject_unknown_keys(section: object, alias: str) -> None:
                 "implemented in this version (for example, non-context-"
                 "window budget bases are not implemented yet). "
                 f"Valid {alias} keys: {', '.join(sorted(_KNOWN_SPEND_GUARD_KEYS))}"
+                + _STALE_KEY_HINTS.get(key, "")
             )
     rolling_caps = section.get("rolling_caps")
     if isinstance(rolling_caps, dict):
@@ -223,6 +235,13 @@ def derive_block_threshold(
     return derived
 
 
+# Advisory warn band: the fixed fallback, and the share of a known context
+# window used when the fallback was not configured explicitly.
+_DEFAULT_WARN_TOKENS = 100_000
+# Three quarters, kept as integers so a huge window never meets float math.
+_WARN_CONTEXT_RATIO = (3, 4)
+
+
 @dataclass
 class SpendGuardConfig:
     """Resolved threshold + behavior config.
@@ -285,7 +304,12 @@ class SpendGuardConfig:
     # unknown to the registry (see ``_context_window.get_model_max_context``).
     # When the model's context window IS known, these bands are NOT the
     # canonical defense — the context-window-% basis is.
-    warn_tokens: int = 100_000
+    # ``warn_tokens`` is also the fallback for the advisory warn band. When
+    # it is left at this default and the model's context window is known,
+    # :func:`decide` warns at ``_WARN_CONTEXT_RATIO`` of that window instead,
+    # so an ordinary large-context session does not trigger a warn audit on
+    # every request. An explicit value from config or env is used as given.
+    warn_tokens: int = _DEFAULT_WARN_TOKENS
     warn_cost_usd: float = 2.0
     block_tokens: int = 500_000
     hard_block_tokens: int = 1_000_000
@@ -306,6 +330,10 @@ class SpendGuardConfig:
     # large-context spike patterns. Set explicitly to re-enable.
     session_block_cost_usd: float = 0.0
     session_window_seconds: int = 3600
+
+    # True when ``warn_tokens`` came from config or an env override, so
+    # :func:`decide` uses it as given even when it equals the default.
+    warn_tokens_explicit: bool = field(default=False, repr=False)
 
     # ── Operational knobs ──
     pending_ttl_seconds: int = 600
@@ -482,6 +510,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
         if k in sg:
             try:
                 setattr(cfg, k, int(sg[k]))
+                if k == "warn_tokens":
+                    cfg.warn_tokens_explicit = True
             except (TypeError, ValueError):
                 pass
 
@@ -635,6 +665,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
         if env_key in env:
             try:
                 setattr(cfg, attr, env_caster(env[env_key]))
+                if attr == "warn_tokens":
+                    cfg.warn_tokens_explicit = True
                 if attr in _LEGACY_DOLLAR_FIELDS:
                     # Env override of a legacy dollar field also engages
                     # the dollar plane and emits the deprecation warning.
@@ -726,6 +758,23 @@ def validate_accounting_basis(cfg: SpendGuardConfig) -> None:
 # ---------------------------------------------------------------------------
 # Decision engine
 # ---------------------------------------------------------------------------
+
+
+def _effective_warn_tokens(cfg: SpendGuardConfig, model_max_context_tokens: Optional[int]) -> int:
+    """Token threshold of the advisory warn band for this request.
+
+    An explicitly configured ``warn_tokens`` (or any value other than the
+    default) is used as given. Otherwise a known, positive integer context
+    window scales the band to ``_WARN_CONTEXT_RATIO`` of that window; an
+    unknown or malformed window keeps the fixed default.
+    """
+    configured = cfg.warn_tokens
+    if cfg.warn_tokens_explicit is True or configured != _DEFAULT_WARN_TOKENS:
+        return configured
+    if type(model_max_context_tokens) is not int or model_max_context_tokens <= 0:
+        return configured
+    numerator, denominator = _WARN_CONTEXT_RATIO
+    return model_max_context_tokens * numerator // denominator
 
 
 def decide(
@@ -939,7 +988,9 @@ def decide(
         )
 
     # 6. Warn band — advisory only.
-    if (cfg.warn_cost_usd > 0 and cost >= cfg.warn_cost_usd) or tokens >= cfg.warn_tokens:
+    if (cfg.warn_cost_usd > 0 and cost >= cfg.warn_cost_usd) or tokens >= _effective_warn_tokens(
+        cfg, model_max_context_tokens
+    ):
         return PreflightDecision(
             decision="warn",
             reason="projected_in_warn_band",

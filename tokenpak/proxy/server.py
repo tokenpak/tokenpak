@@ -1338,6 +1338,13 @@ def _record_injection_in_session(
 # ---------------------------------------------------------------------------
 
 
+def _send_retry_after(handler: BaseHTTPRequestHandler, outcome: object) -> None:
+    """Send ``Retry-After`` for a retryable Spend Guard refusal (HTTP 503)."""
+    seconds = getattr(outcome, "retry_after_seconds", None)
+    if type(seconds) is int and seconds >= 0:
+        handler.send_header("Retry-After", str(seconds))
+
+
 def _filter_allowlisted_forward_headers(
     raw_headers: Mapping[str, str], allowlist: Collection[str]
 ) -> dict[str, str]:
@@ -2351,6 +2358,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("X-TokenPak-Spend-Guard", outcome.kind)
+        _send_retry_after(self, outcome)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -2498,6 +2506,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             headers=dict(self.headers),
         )
         _tip_plan_id = extract_tip_plan_id(dict(self.headers), body, _req_id)
+        # The plan id can come from the client, so the exit safety net below
+        # only fails a plan this request began and did not complete.
+        _tip_plan_begun = False
+        _tip_plan_completed = False
 
         # Durable-ledger ingress check: if a previous proxy process died
         # mid-request for this exact tip_plan_id, the startup recovery pass
@@ -2689,6 +2701,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(_sg_resp)))
                         self.send_header("X-TokenPak-Spend-Guard", _sg_outcome.kind)
+                        _send_retry_after(self, _sg_outcome)
                         self.end_headers()
                         self.wfile.write(_sg_resp)
                     except Exception as _sg_wexc:
@@ -3509,6 +3522,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # this line and the completion/failure calls further down
                 # leaves a detectable orphaned "in_flight" row for the next
                 # process's startup recovery pass (ProxyServer.start()).
+                _tip_plan_begun = True
                 _execution_ledger_begin_plan(
                     _tip_plan_id,
                     request_id=_req_id,
@@ -4054,6 +4068,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # Durable ledger: this plan reached a known outcome in this
                 # process, so it is no longer a restart-recovery candidate.
                 _execution_ledger_complete_plan(_tip_plan_id)
+                _tip_plan_completed = True
 
                 # Cache attribution: who placed the cache_control markers that
                 # produced these cache_read_tokens. Byte-preserved → client did;
@@ -4620,18 +4635,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass  # Observation must not interfere with cleanup or routing.
             # Durable-ledger safety net: mark this plan failed on every exit
-            # path that did not already reach the success-path
+            # path that began a plan and did not reach the success-path
             # complete_plan() call above (exceptions, client disconnects,
-            # pre-send blocks, early returns). fail_plan()'s UPDATE is
-            # guarded on status='in_flight', so this is a harmless no-op
-            # whenever complete_plan() already ran, and a harmless no-op
-            # when begin_plan() was never called for this plan id (e.g.
-            # non-model requests) — it only ever changes rows this exact
-            # request wrote.
-            try:
-                _execution_ledger_fail_plan(_tip_plan_id, reason="handler_exit_unrecorded")
-            except Exception:
-                pass
+            # early returns). A completed plan needs no second ledger write,
+            # and a request that never began a plan must not touch a row:
+            # a client-supplied plan id could name another request's plan.
+            if _tip_plan_begun and not _tip_plan_completed:
+                try:
+                    _execution_ledger_fail_plan(_tip_plan_id, reason="handler_exit_unrecorded")
+                except Exception:
+                    pass
             # Registration is facts-only and finish() is idempotent. Keep the
             # normal-path finish above for prompt disappearance, while this
             # safety net covers upstream exceptions and client disconnects.
