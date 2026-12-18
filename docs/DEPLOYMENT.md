@@ -442,6 +442,10 @@ server {
 }
 ```
 
+This configuration passes on the client's `Host`. Set
+`TOKENPAK_ALLOWED_HOSTS=tokenpak.example` on each TokenPak instance, or it
+answers HTTP 403 `host_not_allowed`.
+
 ### Database Scaling
 
 | Setup | Database | When to use |
