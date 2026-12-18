@@ -17,7 +17,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Optional
+from typing import Any, Optional, cast
 
 from .. import _sqlite as _db
 
@@ -30,7 +30,8 @@ class JournalEntry:
     entry_type: str  # "auto", "user", "milestone", "cost", "capsule"
     content: str
     metadata: dict[str, Any] = field(default_factory=dict)
-    _unavailable: ClassVar[dict[str, str] | None] = None
+    # Keep the per-entry read status outside the dataclass fields.
+    _unavailable = cast("dict[str, str] | None", None)
 
 
 @dataclass
@@ -256,7 +257,7 @@ class JournalStore:
                    typeof(metadata_json) AS metadata_kind
             FROM entries WHERE session_id = ?
         """
-        params = (session_id, limit)
+        params: tuple[str, int] | tuple[str, str, int] = (session_id, limit)
         if entry_type:
             query += " AND entry_type = ?"
             params = (session_id, entry_type, limit)
