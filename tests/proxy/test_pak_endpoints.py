@@ -158,10 +158,16 @@ def _get(path: str, *, client_ip: str = "127.0.0.1") -> _StubHandler:
     """Drive a GET through the dispatcher and return the populated handler."""
     from tokenpak.proxy.app_endpoints import try_handle_get
 
-    h = _StubHandler(path, client_address=(client_ip, 12345))
+    # A local client sends a loopback Host; GETs refuse any other Host.
+    h = _StubHandler(path, client_address=(client_ip, 12345), headers={"Host": "127.0.0.1:8766"})
     handled = try_handle_get(h)
     assert handled is True, f"dispatcher did not handle GET {path}"
     return h
+
+
+# The headers a local JSON client sends; state-changing /pak/v1 POSTs refuse
+# requests without a loopback Host and a JSON Content-Type.
+_LOCAL_JSON_HEADERS = {"Host": "127.0.0.1:8766", "Content-Type": "application/json"}
 
 
 def _post(path: str, body: bytes = b"{}", *, client_ip: str = "127.0.0.1") -> _StubHandler:
@@ -171,7 +177,7 @@ def _post(path: str, body: bytes = b"{}", *, client_ip: str = "127.0.0.1") -> _S
         path,
         client_address=(client_ip, 12345),
         body=body,
-        headers={"Content-Length": str(len(body))},
+        headers={**_LOCAL_JSON_HEADERS, "Content-Length": str(len(body))},
     )
     handled = try_handle_post(h)
     assert handled is True, f"dispatcher did not handle POST {path}"
@@ -897,7 +903,7 @@ def test_promote_does_not_forward_auth_headers(tmp_path, monkeypatch):
             "/pak/v1/promote",
             client_address=("127.0.0.1", 0),
             body=b"{}",
-            headers={"Content-Length": "2", "X-TPK-Key": "secret-key-value"},
+            headers={**_LOCAL_JSON_HEADERS, "Content-Length": "2", "X-TPK-Key": "secret-key-value"},
         )
         with patch.object(daemon_probe, "_SOCK_INFO_PATH", sock_path):
             try_handle_post(h)
@@ -925,7 +931,9 @@ def test_tpk_v1_health_still_works():
 
     from tokenpak.proxy.app_endpoints import try_handle_get
 
-    h = _NoServerHandler("/tpk/v1/health", client_address=("127.0.0.1", 12345))
+    h = _NoServerHandler(
+        "/tpk/v1/health", client_address=("127.0.0.1", 12345), headers={"Host": "127.0.0.1:8766"}
+    )
     handled = try_handle_get(h)
     assert handled is True
     assert h.response_status() == 200

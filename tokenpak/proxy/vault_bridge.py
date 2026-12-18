@@ -18,6 +18,7 @@ import os
 import platform
 import queue
 import re
+import stat
 import sys
 import threading
 import time
@@ -53,6 +54,8 @@ from .config import (
     VAULT_AUTO_REINDEX_INTERVAL,
     VAULT_INDEX_PATH,
     VAULT_INDEX_RELOAD_INTERVAL,
+    VAULT_INJECTION_ENABLED,
+    VAULT_SOURCE_ROOT,
 )
 from .config import (
     VAULT_CACHE_MAX_BYTES as _VAULT_CACHE_MAX_BYTES,
@@ -63,6 +66,75 @@ from .config import (
 from .token_cache import count_tokens
 
 logger = logging.getLogger(__name__)
+
+
+def _blocks_root(blocks_dir: Path | str) -> str | None:
+    """Return the real path of ``blocks_dir``, or ``None`` if it cannot be resolved.
+
+    Callers that check many block IDs resolve the root once and pass it to
+    :func:`_contained_block_file` as ``root``.
+    """
+    try:
+        return os.path.realpath(os.fspath(blocks_dir))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _contained_block_file(
+    blocks_dir: Path | str, block_id: object, *, root: str | None = None
+) -> Path | None:
+    """Return the resolved ``<blocks_dir>/<block_id>.txt`` path, or ``None``.
+
+    Block IDs come from ``index.json`` and legitimately contain ``/`` (they
+    are ``<relpath>#<hash>``), so the check resolves the candidate (following
+    symlinks) and accepts it only when it stays inside the resolved blocks
+    directory. A non-string or empty ID, an ID with a NUL byte, text the file
+    system cannot encode (such as a lone surrogate) and a path that cannot be
+    resolved return ``None``. ``root`` is the real path of ``blocks_dir``
+    from :func:`_blocks_root`, for callers that check many IDs. Same rule as
+    ``tokenpak.vault.retrieval.vault_index._contained_block_file``; it is
+    repeated here because importing that package costs seconds at startup.
+    """
+    if not isinstance(block_id, str) or not block_id or "\x00" in block_id:
+        return None
+    if root is None:
+        root = _blocks_root(blocks_dir)
+        if root is None:
+            return None
+    name = f"{block_id}.txt"
+    candidate = os.path.join(root, name)
+    try:
+        os.fsencode(candidate)
+    except (UnicodeError, ValueError):
+        return None
+    parts = name.split("/")
+    if os.name != "nt" and not name.startswith("/") and ".." not in parts:
+        # Fast path: ``root`` is already real, so only the parts below it can
+        # be symlinks. lstat each one; any link, or an error other than a
+        # missing part, falls through to the full check below.
+        current = root
+        try:
+            for part in parts:
+                if part in ("", "."):
+                    continue
+                current = os.path.join(current, part)
+                if stat.S_ISLNK(os.lstat(current).st_mode):
+                    break
+            else:
+                return Path(current)
+        except FileNotFoundError:
+            # The rest does not exist, so it holds no symlink and no ``..``.
+            return Path(os.path.normpath(candidate))
+        except OSError:
+            pass
+    try:
+        resolved = os.path.realpath(candidate)
+        if resolved == root or os.path.commonpath([root, resolved]) != root:
+            return None
+    except (OSError, ValueError):
+        return None
+    return Path(resolved)
+
 
 Block = dict[str, object]
 SearchResult = tuple[Block, float]
@@ -565,6 +637,7 @@ class VaultIndex:
         stale_content_hashes = 0
         unreadable_blocks = 0
         oversized_blocks = 0
+        escaping_blocks = 0
 
         raw_blocks = data.get("blocks", {})
         if isinstance(raw_blocks, dict):
@@ -579,6 +652,7 @@ class VaultIndex:
             )
             return  # unexpected format
 
+        blocks_root = _blocks_root(blocks_dir)
         for bid, bdata in items:
             if not isinstance(bid, str) or not isinstance(bdata, dict):
                 _record_vault_index_load_failure(
@@ -588,7 +662,19 @@ class VaultIndex:
                 )
                 return
 
-            content_file = blocks_dir / f"{bid}.txt"
+            contained = (
+                _contained_block_file(blocks_dir, bid, root=blocks_root)
+                if blocks_root is not None
+                else None
+            )
+            if contained is None:
+                # A block ID that leaves blocks/ (``..``, an absolute path, a
+                # symlink out) is skipped and reported; the rest still load.
+                escaping_blocks += 1
+                unreadable_blocks += 1
+                logger.warning("vault index: skipped block id outside blocks/: %r", bid)
+                continue
+            content_file = contained
             raw_expected_hash = bdata.get("content_hash")
             expected_hash = (
                 raw_expected_hash
@@ -707,6 +793,8 @@ class VaultIndex:
             )
         if unreadable_blocks:
             print(f"  ⚠️ Vault index skipped {unreadable_blocks} unreadable or missing block(s)")
+        if escaping_blocks:
+            print(f"  ⚠️ Vault index refused {escaping_blocks} block id(s) outside blocks/")
         if oversized_blocks:
             print(
                 f"  ⚠️ Vault index skipped {oversized_blocks} block(s) over "
@@ -1230,6 +1318,46 @@ def _build_vault_index() -> _VaultIndexBackend:
     return json_index
 
 
+def _auto_reindex_root() -> tuple[Path | None, str]:
+    """Return the vault source root the auto-reindex may crawl, or a reason.
+
+    The reindex walks a directory tree and writes ``<root>/.tokenpak``. It
+    runs only when vault injection is on and ``vault.source_root``
+    (``TOKENPAK_VAULT_SOURCE_ROOT``) names an existing absolute directory
+    whose ``.tokenpak`` is the configured ``VAULT_INDEX_PATH``. The root is
+    never guessed from the index path. A root that is or contains the home
+    directory, or that is, contains or sits inside a TokenPak home
+    (``TOKENPAK_HOME``, ``~/.tpk``, ``~/.tokenpak``), is refused.
+    """
+    if VAULT_INJECTION_ENABLED is not True:
+        return None, "vault injection is off"
+    raw = VAULT_SOURCE_ROOT
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "no vault source root is configured (vault.source_root)"
+    try:
+        configured = Path(raw.strip()).expanduser()
+        if not configured.is_absolute():
+            return None, "vault source root must be an absolute path"
+        root = configured.resolve(strict=True)
+        if not root.is_dir():
+            return None, "vault source root is not a directory"
+        user_home = Path.home().resolve()
+        if root == user_home or user_home.is_relative_to(root):
+            return None, "vault source root must not be or contain the home directory"
+        from tokenpak import _paths
+
+        for candidate in _paths.read_candidates():
+            tp_home = candidate.expanduser().resolve()
+            if root == tp_home or root.is_relative_to(tp_home) or tp_home.is_relative_to(root):
+                return None, "vault source root must not overlap a TokenPak home"
+        index_dir = Path(str(VAULT_INDEX_PATH)).expanduser().resolve()
+        if index_dir != (root / ".tokenpak").resolve():
+            return None, "vault.index_path is not <vault source root>/.tokenpak"
+    except (OSError, ValueError, RuntimeError):
+        return None, "vault source root cannot be resolved"
+    return root, ""
+
+
 def _init_singletons() -> None:
     """Initialize VAULT_INDEX, TERM_RESOLVER, and CAPSULE_BUILDER on first use."""
     global _VAULT_INDEX, _TERM_RESOLVER, _CAPSULE_BUILDER, _SINGLETONS_INITIALIZED
@@ -1258,16 +1386,22 @@ def _init_singletons() -> None:
 
         _vault_index_reload_timer()
 
-        # Start background auto-reindex timer (rebuilds index from source files)
+        # Start background auto-reindex timer (rebuilds index from source files).
+        # It crawls a directory tree, so it runs only for an explicitly
+        # configured vault source root while vault injection is on.
+        reindex_root: Path | None = None
         if VAULT_AUTO_REINDEX_INTERVAL > 0:
+            reindex_root, reindex_reason = _auto_reindex_root()
+            # Say why when the user turned on injection or set a source root.
+            if reindex_root is None and (VAULT_INJECTION_ENABLED or VAULT_SOURCE_ROOT):
+                print(f"  ⏸ Auto-reindex off: {reindex_reason}", flush=True)
+        if reindex_root is not None:
+            vault_dir = reindex_root
 
             def _vault_auto_reindex_timer() -> None:
                 try:
                     from tokenpak.vault.vault_health import VaultHealth
 
-                    # VAULT_INDEX_PATH points to the .tokenpak dir inside vault
-                    # VaultHealth expects the vault root (parent of .tokenpak)
-                    vault_dir = Path(VAULT_INDEX_PATH).parent
                     checker = VaultHealth(vault_dir=vault_dir)
                     result = checker.repair()
                     if result.success and result.log_entry and "Rebuilt" in str(result.log_entry):

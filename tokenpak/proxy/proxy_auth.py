@@ -20,6 +20,13 @@ non-localhost      set                             wrong         401 (mode=missi
 non-localhost      set                             correct       allow (mode=bearer)
 ================== ============================== ============= ====================
 
+Setting ``TOKENPAK_PROXY_AUTH_REQUIRE_LOCALHOST`` turns the gate into a
+loopback-only gate: every non-localhost request gets 403 (mode=forbidden),
+even with a correct Bearer token. ``1``, ``true``, ``yes`` and ``on`` turn it
+on; unset, empty, ``0``, ``false``, ``no`` and ``off`` leave it off (case and
+surrounding spaces are ignored). Any other value turns it on, so a mistyped
+value never opens the proxy to the network.
+
 Bearer comparison uses :func:`hmac.compare_digest` to be timing-safe.
 
 Identity
@@ -56,6 +63,9 @@ from typing import Any, Mapping, Optional
 
 PROXY_AUTH_ENV_VAR: str = "TOKENPAK_PROXY_AUTH_TOKEN"
 """Environment variable that, when set, activates the proxy-level auth gate."""
+
+_REQUIRE_LOCALHOST_ENV_VAR: str = "TOKENPAK_PROXY_AUTH_REQUIRE_LOCALHOST"
+_REQUIRE_LOCALHOST_OFF: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
 
 LOCAL_IPS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 """Client addresses that bypass the auth gate (single-user dev workflow)."""
@@ -112,6 +122,20 @@ def _is_localhost(client_ip: str) -> bool:
     if ip.startswith("::ffff:") and ip.split("::ffff:", 1)[1] in LOCAL_IPS:
         return True
     return False
+
+
+def _require_localhost(env: Mapping[str, str]) -> bool:
+    """Return True unless ``TOKENPAK_PROXY_AUTH_REQUIRE_LOCALHOST`` is off.
+
+    Unset and the listed off values leave the gate as it was. Every other
+    value, including a value that is not text, requires loopback.
+    """
+    raw = env.get(_REQUIRE_LOCALHOST_ENV_VAR)
+    if raw is None:
+        return False
+    if not isinstance(raw, str):
+        return True
+    return raw.strip().lower() not in _REQUIRE_LOCALHOST_OFF
 
 
 def _extract_authorization(headers: object) -> Optional[str]:
@@ -177,6 +201,18 @@ def check_proxy_auth(
             error_body=b"",
             user_id_hash=None,
             mode=_DECISION_LOCALHOST,
+        )
+
+    if _require_localhost(env):
+        return ProxyAuthDecision(
+            allowed=False,
+            status_code=403,
+            error_body=_err(
+                "forbidden",
+                "non-localhost access is disabled by TOKENPAK_PROXY_AUTH_REQUIRE_LOCALHOST",
+            ),
+            user_id_hash=None,
+            mode=_DECISION_FORBIDDEN,
         )
 
     expected = env.get(PROXY_AUTH_ENV_VAR, "").strip()

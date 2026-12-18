@@ -14,6 +14,22 @@ the endpoints the companion MCP server calls — and that external tooling
  `X-TPK-Key: <same-value>`.
 - **Guard snapshots require this key.** The session guard snapshot route
  rejects access when the key is unconfigured, including loopback requests.
+- **Loopback-only proxy.** Setting `TOKENPAK_PROXY_AUTH_REQUIRE_LOCALHOST=1`
+ makes the proxy refuse every request from another host with `403`, even one
+ with a correct `TOKENPAK_PROXY_AUTH_TOKEN`. `0`, `false`, `no`, `off` or an
+ empty value leave it off; any other value turns it on.
+- **State-changing requests must come from a local tool, not a web page.**
+ Every `POST` under `/tpk/v1/*` and `/pak/v1/*` (except the guard snapshot
+ routes below, which have their own checks) must send
+ `Content-Type: application/json` (otherwise `415`) and a `Host` of
+ `127.0.0.1`, `localhost` or `[::1]` with an optional port (otherwise `403`).
+ A request with an `Origin` header is refused with `403` unless the origin is
+ `http://<the same Host>` or is listed in `TOKENPAK_PROXY_CORS_ORIGINS`.
+- **Reads need a loopback `Host` too.** Every `GET` under `/tpk/v1/*` and
+ `/pak/v1/*` with any other `Host`, or none, returns `403` with
+ `forbidden_host`, so a page on a DNS-rebinding name cannot read journal
+ entries, capsules or vault blocks. `GET` has no `Origin` or `Content-Type`
+ check.
 - No CORS today; this is a dev-host API. For remote use, put a reverse proxy
  in front of it that handles TLS + auth.
 
@@ -200,6 +216,10 @@ Add a journal entry. Body:
 
 Returns: `{"status":"ok", "session_id":"...", "entry_type":"user"}`.
 
+A session ID is 1 to 200 ASCII letters, digits, `.`, `_` or `-`, starts with
+a letter or digit and does not contain `..`. Other IDs, including
+percent-encoded ones, return `400` with `invalid_session_id` and write nothing.
+
 ### `GET /tpk/v1/capsules?limit=<N>` / `GET /tpk/v1/capsules/{session_id}`
 
 List available memory capsules / fetch a specific capsule's content. When
@@ -235,12 +255,16 @@ phrases, verbose phrasings) and estimated savings.
 
 ### `POST /tpk/v1/tokens/estimate`
 
-Token count for inline text or a readable file on the proxy host. Body:
+Token count for inline text. Body:
 
 ```json
 { "text": "..." }
-{ "file_path": "/abs/path/to/file.md" }
 ```
+
+The proxy does not read files. A body with a `file_path` field returns `400`
+with `file_path_unsupported`; read the file in the client and send its text.
+The companion's `estimate_tokens` tool still accepts `file_path` and reads the
+file itself.
 
 Returns `{"chars": N, "tokens": M, "chars_per_token": R}`.
 
