@@ -295,6 +295,8 @@ class ConnectionPool:
         self._session_lock = threading.RLock()
         # Network stream of each client's latest connection, as httpx reports it.
         self._network_streams: WeakKeyDictionary[httpx.Client, object] = WeakKeyDictionary()
+        # Wall-clock time at which each session client became idle.
+        self._idle_since: WeakKeyDictionary[httpx.Client, float] = WeakKeyDictionary()
         # Clients evicted after a transport error. They are not closed
         # immediately — other threads may still be mid-request on them —
         # but retired here and closed once the grace period has passed.
@@ -545,12 +547,15 @@ class ConnectionPool:
         assert result is not None
         return result
 
-    def _checkout_session_client(self, netloc: str, session_key: str) -> tuple[httpx.Client, str]:
+    def _checkout_session_client(
+        self, netloc: str, session_key: str, new_connection: bool = False
+    ) -> tuple[httpx.Client, str]:
         """Lease a client of *session_key* that no other request is using.
 
         Returns the client and the key it is pooled under, which the caller
         passes to :meth:`_release_session_client`. A session's first client is
         pooled under *session_key* itself, later ones under ``<key>#2``, ``<key>#3``.
+        With *new_connection*, a new client replaces the idle one.
         """
         with self._session_lock:
             unused: Optional[str] = None
@@ -563,7 +568,9 @@ class ConnectionPool:
                     unused = unused or pool_key
                 elif self._session_client_refs.get(entry[0], 0) > 0:
                     continue
-                elif self._provider_hung_up(entry[0]) and self._schedule_close(entry[0]):
+                elif (new_connection or self._connection_ended(entry[0])) and self._schedule_close(
+                    entry[0]
+                ):
                     del self._session_clients[(netloc, pool_key)]
                     unused = unused or pool_key
                 else:
@@ -578,13 +585,19 @@ class ConnectionPool:
             with self._session_lock:
                 self._network_streams[client] = stream
 
-    def _provider_hung_up(self, client: httpx.Client) -> bool:
-        """Whether an idle client's connection has unread data.
+    def _connection_ended(self, client: httpx.Client) -> bool:
+        """Whether an idle client's connection is too old or has unread data.
+
+        ``httpcore`` measures the age with a clock that stops while a Linux or
+        macOS computer sleeps, so a dead connection can look recent.
 
         A provider sends nothing on an idle connection except its end.
         ``httpcore`` makes this check for HTTP/1.1 but not for HTTP/2, where
         the next request would fail. Caller holds ``_session_lock``.
         """
+        idle_since = self._idle_since.get(client)
+        if idle_since is not None and time.time() - idle_since > self._config.keepalive_expiry:
+            return True
         stream = self._network_streams.get(client)
         get_info = getattr(stream, "get_extra_info", None)
         return get_info is not None and get_info("is_readable") is True
@@ -614,6 +627,7 @@ class ConnectionPool:
             entry = self._session_clients.get(key)
             if entry is not None and entry[0] is client:
                 self._session_clients[key] = (client, time.monotonic())
+                self._idle_since[client] = time.time()
             elif refs <= 0 and client in self._overflow_clients:
                 if self._schedule_close(client):
                     self._overflow_clients.discard(client)
@@ -862,6 +876,7 @@ class ConnectionPool:
         content: Optional[bytes] = None,
         headers: Optional[Mapping[str, str]] = None,
         session_key: Optional[str] = None,
+        new_connection: bool = False,
     ) -> httpx.Response:
         """
         Send a non-streaming HTTP request via the pool.
@@ -879,6 +894,10 @@ class ConnectionPool:
             Request body.
         headers : dict, optional
             Request headers.  **Must** include ``Host`` and auth headers.
+        session_key : str, optional
+            Groups the requests of a session, which reuse its connections.
+        new_connection : bool
+            Do not reuse an idle connection of the session.
 
         Returns
         -------
@@ -888,7 +907,7 @@ class ConnectionPool:
         parsed = httpx.URL(url)
         netloc = parsed.host
         if session_key:
-            client, session_key = self._checkout_session_client(netloc, session_key)
+            client, session_key = self._checkout_session_client(netloc, session_key, new_connection)
         else:
             client = self._get_client(netloc, checkout=True)
         trace = _ConnectTrace()
@@ -937,6 +956,7 @@ class ConnectionPool:
         content: Optional[bytes] = None,
         headers: Optional[Mapping[str, str]] = None,
         session_key: Optional[str] = None,
+        new_connection: bool = False,
     ) -> _StreamingContext:
         """
         Send a streaming HTTP request via the pool.
@@ -950,14 +970,14 @@ class ConnectionPool:
 
         Parameters
         ----------
-        method, url, content, headers
+        method, url, content, headers, session_key, new_connection
             Same as :meth:`request`.
         """
         parsed = httpx.URL(url)
         netloc = parsed.host
         pool_key = session_key
         if session_key:
-            client, pool_key = self._checkout_session_client(netloc, session_key)
+            client, pool_key = self._checkout_session_client(netloc, session_key, new_connection)
             leased_key = pool_key
 
             def on_release() -> None:

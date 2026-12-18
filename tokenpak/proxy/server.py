@@ -3459,6 +3459,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # next turn reuses one instead of making a new TLS handshake. Requests
         # that run at the same time never share a connection.
         _session_key = _upstream_session_key(self.headers)
+        # A provider can end an idle connection at the moment a request is sent
+        # on it. A retry hides that, so a request that is sent only once gets a
+        # new connection.
+        _new_connection = (
+            _retry_policy.sends_once
+            or self._guard_accounting.config.accounting_basis == "provider_tokens"
+        )
 
         # ── Outbound concurrency gate ────────────────────────────────────
         # Bounded semaphore per (provider, session). When a session has
@@ -3484,6 +3491,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _upstream_inflight_delta(_sem_provider, +1, _session_key)
         else:
             # Saturated — fail fast rather than piling on upstream
+            from tokenpak.proxy.spend_guard.rolling_caps import settle_pending_spend
+
+            settle_pending_spend(_sg_admission_ticket)  # nothing was sent
             err_body = json.dumps(
                 {
                     "error": {
@@ -3576,6 +3586,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             content=body,
                             headers=fwd_headers,
                             session_key=_session_key,
+                            new_connection=_new_connection,
                         ) as resp:
                             _stream_response = resp
                             _final_upstream_status = resp.status_code
@@ -3789,6 +3800,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             content=body,
                             headers=fwd_headers,
                             session_key=_session_key,
+                            new_connection=_new_connection,
                         )
                         _retry_decision = _retry_policy.retry_for_response(
                             resp.status_code,
