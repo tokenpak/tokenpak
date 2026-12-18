@@ -6,6 +6,44 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.36.1] — 2026-12-18
+
+### Fixed
+
+- CLI Doctor skips malformed circuit provider entries and preserves valid circuit results. ([#679](https://github.com/tokenpak/tokenpak/pull/679))
+- Codex session-home provisioning handles unreadable credential JSON without propagating decoder errors. ([#725](https://github.com/tokenpak/tokenpak/pull/725))
+- Shell scripts are checked out with LF line ends on every platform, so a wheel built from a fresh Windows checkout ships hook scripts that bash can run. ([#730](https://github.com/tokenpak/tokenpak/pull/730))
+- Session forecast history counts cache reads and writes once when the provider includes them in input tokens. ([#744](https://github.com/tokenpak/tokenpak/pull/744))
+- Proxy hardening from the audit: the proxy checks the Host header of every direct request, the claude-code backend returns 410 unless opted in with the proxy token, cache-invalidator events store digests written in the background, and DLP and reroute scans run in linear time. ([#795](https://github.com/tokenpak/tokenpak/pull/795))
+- POST endpoints under `/tpk/v1/*` and `/pak/v1/*` now refuse cross-site and non-JSON requests, journal and capsule paths refuse unsafe session ids, GET endpoints there refuse a non-loopback Host, `resolve_ctx` reads only the default context store for the bound session, Pak import and vault block reads stay inside their store folders, auto-reindex runs only for a configured vault root, and a working-directory `tokenpak.config.json` no longer loads plugins. ([#796](https://github.com/tokenpak/tokenpak/pull/796))
+- Spend Guard no longer runs schema setup on every request or contends for its local database under concurrent requests, which could stall proxied requests for minutes. ([#797](https://github.com/tokenpak/tokenpak/pull/797))
+- When Spend Guard's local database stays locked after its retries, the proxy answers HTTP 503 with Retry-After instead of 402, and the request is still not sent upstream. ([#797](https://github.com/tokenpak/tokenpak/pull/797))
+- `tokenpak setup --budget-daily` no longer writes a config key that made Spend Guard refuse every request; the flag is accepted and reports that no daily cap is applied. ([#797](https://github.com/tokenpak/tokenpak/pull/797))
+- A byte-identical retry of a blocked "continue" stays blocked instead of approving itself, and `[TIP: allow=once]` approves one request, not the later tool-loop requests of the same turn. ([#797](https://github.com/tokenpak/tokenpak/pull/797))
+- Opted-in response capture and `POST /pak/v1/promote` work with TokenPak Pro 0.7.2, which requires its daemon token. ([#798](https://github.com/tokenpak/tokenpak/pull/798))
+- The proxy prints one message for each HTTP status when the Pro daemon refuses a response capture, instead of dropping the capture silently. ([#800](https://github.com/tokenpak/tokenpak/pull/800))
+
+### Changed
+
+- The paired upgrade gate's `check-artifacts` command fails when a `.sh` member of a pinned wheel holds a carriage return, and names each such member. ([#730](https://github.com/tokenpak/tokenpak/pull/730))
+- bypass=on and a bare max= now apply to one request per user turn, like allow=once; later requests in the same turn meet the soft bands. ([#797](https://github.com/tokenpak/tokenpak/pull/797))
+- The default Spend Guard warn threshold is three quarters of the model's context window when the window is known; an explicit `warn_tokens` is used as given. ([#797](https://github.com/tokenpak/tokenpak/pull/797))
+
+### Compatibility
+
+- Requests whose Host is not an IP address, localhost, the computer's own name, the bind host, a provider host or a name in `TOKENPAK_ALLOWED_HOSTS` get HTTP 403, including model requests through a Docker service name, `host.docker.internal` or a reverse proxy. ([#795](https://github.com/tokenpak/tokenpak/pull/795))
+- DLP email detection in warn and block modes is off unless `TOKENPAK_DLP_PII_EMAIL=1`, and the `X-TokenPak-Backend: claude-code` backend needs `TOKENPAK_CLAUDE_CODE_BACKEND=1` plus the proxy auth token. ([#795](https://github.com/tokenpak/tokenpak/pull/795))
+- With `TOKENPAK_CREDS_ROUTER_ENABLED` set, a credential without `scope_hosts` reaches only the default hosts of Anthropic, OpenAI, Google and xAI; credentials for other platforms need `scope_hosts`. ([#795](https://github.com/tokenpak/tokenpak/pull/795))
+- DLP redact mode no longer changes `thinking` and `redacted_thinking` blocks or `encrypted_content`, and the proxy's own endpoints no longer send `Access-Control-Allow-Origin: *`. ([#795](https://github.com/tokenpak/tokenpak/pull/795))
+
+### Known issues
+
+- The proxy sends the Pro daemon token for any program on the same computer that calls `POST /pak/v1/promote`. On a computer with more than one user account, set `TOKENPAK_PROXY_KEY` so that other accounts cannot save Paks to your store. ([#798](https://github.com/tokenpak/tokenpak/pull/798))
+
+### Security
+
+- The proxy forwards and tunnels only to provider hosts, configured routes and custom providers, and hosts in `TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS`, on their allowed ports. It always refuses cloud metadata and link-local addresses, and injects the Codex login and credential router keys only over https to hosts of that provider. ([#795](https://github.com/tokenpak/tokenpak/pull/795))
+
 ## [1.36.0] — 2026-12-17
 
 ### Added

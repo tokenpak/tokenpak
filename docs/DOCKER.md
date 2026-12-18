@@ -83,6 +83,11 @@ docker images tokenpak
 | `TOKENPAK_PORT` | 8766 | Port to listen on |
 | `TOKENPAK_LOG_LEVEL` | info | Log level: debug, info, warn, error |
 | `TOKENPAK_ENABLE_METRICS` | true | Enable metrics collection |
+| `TOKENPAK_ALLOWED_HOSTS` | (none) | Extra names that clients may use to reach the proxy, such as `tokenpak,host.docker.internal` |
+
+With Docker Compose, also add
+`TOKENPAK_ALLOWED_HOSTS: "${TOKENPAK_ALLOWED_HOSTS:-}"` under `environment:` in
+`docker-compose.yml`. The file passes on only the variables that it lists.
 
 ### Config Volume
 
@@ -143,6 +148,10 @@ docker run -e TOKENPAK_CONFIG=/app/config/config.yaml \
 ## Running Behind Nginx
 
 ### Nginx Reverse Proxy Setup
+
+TokenPak answers HTTP 403 `host_not_allowed` when the `Host` is a name that it
+does not know. This configuration passes on the client's `Host`, so start
+TokenPak with `TOKENPAK_ALLOWED_HOSTS=api.example.com`.
 
 ```nginx
 upstream tokenpak {
@@ -210,7 +219,7 @@ curl http://localhost:8766/health
 ```json
 {
  "status": "healthy",
- "version": "1.36.0",
+ "version": "1.36.1",
  "uptime_seconds": 3600,
  "request_count": 15000,
  "last_request": "2026-03-10T06:30:00Z"
