@@ -120,6 +120,7 @@ class _StandInDaemon:
     def __init__(self):
         self.received: list[dict] = []
         self.requests: list[dict] = []  # full metadata: path + headers + body
+        self.status = 201
         srv_self = self
 
         class H(BaseHTTPRequestHandler):
@@ -144,7 +145,7 @@ class _StandInDaemon:
                 payload = json.dumps(
                     {"promoted": True, "pak_id": "test-pak", "path": self.path}
                 ).encode()
-                self.send_response(201)
+                self.send_response(srv_self.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
@@ -269,6 +270,43 @@ def test_no_license_channel_egress(monkeypatch, active_daemon):
     # Positive control: the captured content reached the capture channel.
     assert req["body"]["content"] == "secret answer"
     assert req["body"]["source"] == "llm_response"
+
+
+def test_refused_capture_is_reported_once_per_status(monkeypatch, tmp_path, capfd, active_daemon):
+    import tokenpak.licensing.daemon_probe as probe
+
+    info = tmp_path / "token.sock-info"
+    info.write_text(json.dumps({"port": active_daemon.port, "auth_token": "run-token_1"}))
+    monkeypatch.setattr(probe, "sock_info_path", lambda *a, **k: info)
+    monkeypatch.setattr(ci, "_reported_refusals", set())
+    monkeypatch.setenv(ci.ENABLE_ENV, "1")
+    body = json.dumps({"content": [{"type": "text", "text": "secret answer"}]}).encode()
+
+    def capture(status):
+        active_daemon.status = status
+        result = ci._run_capture(_Hdrs({ci.OPTIN_HEADER: "opt-in"}), body, "claude-x")
+        assert result is not None and result["status"] == status
+        return capfd.readouterr()
+
+    assert capture(201) == ("", "")
+    assert capture(200) == ("", "")
+    first = capture(401)
+    assert first.out == ""
+    assert first.err.count("\n") == 1 and "HTTP 401" in first.err
+    for private in ("secret answer", "run-token_1", "test-pak"):
+        assert private not in first.err
+    assert capture(401) == ("", "")
+    assert "HTTP 503" in capture(503).err
+
+
+def test_refused_capture_never_raises_without_stderr(monkeypatch, active_daemon):
+    monkeypatch.setattr(ci, "_reported_refusals", set())
+    monkeypatch.setattr(ci.sys, "stderr", None)
+    monkeypatch.setenv(ci.ENABLE_ENV, "1")
+    active_daemon.status = 401
+    body = json.dumps({"content": [{"type": "text", "text": "answer"}]}).encode()
+    result = ci._run_capture(_Hdrs({ci.OPTIN_HEADER: "opt-in"}), body, "claude-x")
+    assert result is not None and result["status"] == 401
 
 
 def test_run_capture_inert_when_disabled(monkeypatch, active_daemon):
