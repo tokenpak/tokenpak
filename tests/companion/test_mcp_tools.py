@@ -94,13 +94,10 @@ def fake_proxy(monkeypatch):
     ):
         body = body or {}
         if path == "/tpk/v1/tokens/estimate":
+            # The proxy no longer reads files; the companion sends the text.
             if "file_path" in body:
-                file_path = Path(str(body["file_path"]))
-                if not file_path.exists():
-                    return 404, {"error": "file_not_found", "detail": str(file_path)}
-                text = file_path.read_text(encoding="utf-8")
-            else:
-                text = str(body.get("text", ""))
+                return 400, {"error": "file_path_unsupported"}
+            text = str(body.get("text", ""))
             chars = len(text)
             return 200, {
                 "tokens": max(1, chars // 4),
@@ -114,7 +111,11 @@ def fake_proxy(monkeypatch):
             handler = Mock(
                 path=path,
                 client_address=("127.0.0.1", 12345),
-                headers={"Content-Length": str(len(raw))},
+                headers={
+                    "Host": "127.0.0.1:8766",
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(raw)),
+                },
                 rfile=io.BytesIO(raw),
                 wfile=io.BytesIO(),
             )
@@ -648,7 +649,7 @@ def test_cache_audit_calls_proxy_endpoint(tmp_path):
     assert result["hit_rate"] == pytest.approx(0.75)
 
 
-def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path):
+def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path, monkeypatch):
     from tokenpak.context.store import ContextStore
 
     db_path = tmp_path / "ctx_store.db"
@@ -660,12 +661,14 @@ def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path):
         kind="plan",
         summary="Refactor plan",
     )
+    # The store is operator configuration, not a tool argument.
+    monkeypatch.setenv("TOKENPAK_CTX_STORE", str(db_path))
 
     state = _make_state(tmp_path, session_id="worker-a")
     res = json.loads(
         _handle_resolve_ctx(
             state,
-            {"sha256": f"ctx://{entry.sha256}", "store_path": str(db_path)},
+            {"sha256": f"ctx://{entry.sha256}"},
         )
     )
     assert res["sha256"] == entry.sha256
@@ -676,7 +679,7 @@ def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path):
     denied = json.loads(
         _handle_resolve_ctx(
             _make_state(tmp_path, session_id="worker-b"),
-            {"sha256": entry.sha256, "store_path": str(db_path)},
+            {"sha256": entry.sha256},
         )
     )
     assert denied["error"] == "not_resolvable"

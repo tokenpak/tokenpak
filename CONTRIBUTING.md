@@ -383,17 +383,20 @@ Multiple plugins are comma-separated:
 export TOKENPAK_PLUGINS=my_pkg.pluginA.PluginA,my_pkg.pluginB.PluginB
 ```
 
-**Option 2 — Config file** (`tokenpak.config.json` in the working directory):
+**Option 2 — Config file** (`config.yaml` in the TokenPak home, such as `~/.tpk/config.yaml`):
 
-```json
-{
-  "plugins": [
-    "my_package.my_module.MyPlugin"
-  ]
-}
+```yaml
+plugins:
+  enabled:
+    - my_package.my_module.MyPlugin
 ```
 
 Both sources are loaded at startup; env var plugins are registered first.
+
+A `tokenpak.config.json` in the working directory is not used to load
+plugins. If it still has a `plugins` list, TokenPak logs a warning and
+imports nothing from it, because a file in whatever directory the proxy
+starts from must not choose code to run.
 
 ### Plugin Execution Order
 

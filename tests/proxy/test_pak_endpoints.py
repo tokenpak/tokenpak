@@ -164,6 +164,11 @@ def _get(path: str, *, client_ip: str = "127.0.0.1") -> _StubHandler:
     return h
 
 
+# The headers a local JSON client sends; state-changing /pak/v1 POSTs refuse
+# requests without a loopback Host and a JSON Content-Type.
+_LOCAL_JSON_HEADERS = {"Host": "127.0.0.1:8766", "Content-Type": "application/json"}
+
+
 def _post(path: str, body: bytes = b"{}", *, client_ip: str = "127.0.0.1") -> _StubHandler:
     from tokenpak.proxy.app_endpoints import try_handle_post
 
@@ -171,7 +176,7 @@ def _post(path: str, body: bytes = b"{}", *, client_ip: str = "127.0.0.1") -> _S
         path,
         client_address=(client_ip, 12345),
         body=body,
-        headers={"Content-Length": str(len(body))},
+        headers={**_LOCAL_JSON_HEADERS, "Content-Length": str(len(body))},
     )
     handled = try_handle_post(h)
     assert handled is True, f"dispatcher did not handle POST {path}"
@@ -897,7 +902,7 @@ def test_promote_does_not_forward_auth_headers(tmp_path, monkeypatch):
             "/pak/v1/promote",
             client_address=("127.0.0.1", 0),
             body=b"{}",
-            headers={"Content-Length": "2", "X-TPK-Key": "secret-key-value"},
+            headers={**_LOCAL_JSON_HEADERS, "Content-Length": "2", "X-TPK-Key": "secret-key-value"},
         )
         with patch.object(daemon_probe, "_SOCK_INFO_PATH", sock_path):
             try_handle_post(h)

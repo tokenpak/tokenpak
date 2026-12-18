@@ -33,9 +33,33 @@ from collections import OrderedDict
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, List, Tuple, TypedDict, cast
+from typing import Dict, List, Optional, Tuple, TypedDict, cast
 
 from tokenpak.vault._atomic import _atomic_write, _read_published_text
+
+
+def _contained_block_file(blocks_dir: Path | str, block_id: object) -> Optional[Path]:
+    """Return the resolved ``<blocks_dir>/<block_id>.txt`` path, or ``None``.
+
+    Block IDs come from ``index.json``, ``blocks.db`` or the BM25 cache, so a
+    crafted ID such as ``../../etc/passwd`` or an absolute path must not reach
+    a file read. Block IDs legitimately contain ``/`` (they are
+    ``<relpath>#<hash>``), so the check resolves the candidate (following
+    symlinks) and accepts it only when it stays inside the resolved blocks
+    directory. A non-string or empty ID, an ID with a NUL byte, text the file
+    system cannot encode (such as a lone surrogate) and a path that cannot be
+    resolved all return ``None``.
+    """
+    if not isinstance(block_id, str) or not block_id or "\x00" in block_id:
+        return None
+    try:
+        root = Path(blocks_dir).resolve()
+        resolved = (Path(blocks_dir) / f"{block_id}.txt").resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if resolved == root or not resolved.is_relative_to(root):
+        return None
+    return resolved
 
 
 def _fallback_count_tokens(text: str) -> int:
@@ -172,7 +196,9 @@ class VaultIndex:
             if preload_n > 0:
                 candidates = []
                 for bid in self.blocks:
-                    cf = blocks_dir / f"{bid}.txt"
+                    cf = _contained_block_file(blocks_dir, bid)
+                    if cf is None:
+                        continue
                     try:
                         mt = cf.stat().st_mtime
                         candidates.append((bid, cf, mt))
@@ -259,7 +285,9 @@ class VaultIndex:
                 "risk_class": "narrative",
                 "must_keep": False,
                 "raw_tokens": count_tokens(content),
-                "_content_file": str(Path(self.tokenpak_dir) / "blocks" / f"{block_id}.txt"),
+                "_content_file": str(
+                    _contained_block_file(Path(self.tokenpak_dir) / "blocks", block_id) or ""
+                ),
             }
             # BM25 stats
             terms = _bm25_tokenize(content)
@@ -353,7 +381,9 @@ class VaultIndex:
                 return None
             bid = str(raw_bid)
             bdata = cast(dict[str, object], raw_bdata)
-            cf = blocks_dir / f"{bid}.txt"
+            cf = _contained_block_file(blocks_dir, bid)
+            if cf is None:
+                return None
             try:
                 content = _read_published_text(cf, errors="replace")
                 mtime = cf.stat().st_mtime
@@ -385,6 +415,7 @@ class VaultIndex:
                 "must_keep": bool(bdata.get("must_keep", False)),
                 "raw_tokens": raw_tokens,
                 # NOTE: content NOT stored here — fetched on demand via _get_content()
+                # _read_one_block already refused IDs that leave blocks/.
                 "_content_file": str(blocks_dir / f"{bid}.txt"),
             }
 
@@ -481,7 +512,17 @@ class VaultIndex:
         block = self.blocks.get(block_id)
         if not block:
             return ""
-        content_file = Path(block.get("_content_file", ""))
+        # The stored path may come from a BM25 cache file on disk, so it is
+        # trusted only when it is this block's own file inside blocks/.
+        content_file = _contained_block_file(self.tokenpak_dir / "blocks", block_id)
+        stored = block.get("_content_file", "")
+        if content_file is None or not isinstance(stored, str) or not stored:
+            return ""
+        try:
+            if Path(stored).resolve() != content_file:
+                return ""
+        except (OSError, ValueError, RuntimeError):
+            return ""
         try:
             content = _read_published_text(content_file, errors="replace")
         except OSError:

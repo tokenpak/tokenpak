@@ -696,6 +696,10 @@ VAULT_INDEX_RELOAD_INTERVAL = 300
 VAULT_AUTO_REINDEX_INTERVAL: int = _cfg(
     "vault.auto_reindex_interval", 3600, "TOKENPAK_VAULT_AUTO_REINDEX", int
 )
+# Vault source root the auto-reindex may crawl. Empty (the default) keeps the
+# auto-reindex off: it is never guessed from VAULT_INDEX_PATH. The reindex also
+# needs VAULT_INJECTION_ENABLED, and VAULT_INDEX_PATH must be <root>/.tokenpak.
+VAULT_SOURCE_ROOT: str = _cfg("vault.source_root", "", "TOKENPAK_VAULT_SOURCE_ROOT", str)
 # Tiered vault memory — LRU content cache config
 VAULT_CACHE_MAX_BYTES: int = _cfg(
     "vault.cache_max_bytes", 256 * 1024 * 1024, "TOKENPAK_VAULT_MEMORY_MAX", int

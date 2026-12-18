@@ -305,19 +305,21 @@ class TestDiscoverFromConfigYaml:
 
 
 class TestDiscoverFromConfigLegacyJson:
-    def test_legacy_json_loads_plugins(self, tmp_path, monkeypatch):
+    def test_legacy_json_is_not_loaded(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         cfg = {"plugins": ["tokenpak.plugins.examples.passthrough.PassthroughPlugin"]}
         (tmp_path / "tokenpak.config.json").write_text(json.dumps(cfg))
 
         reg = PluginRegistry()
         with patch("tokenpak.core.config_loader.get") as mock_get:
-            mock_get.return_value = []  # canonical list is empty → fall to legacy
-            reg._discover_from_config()
+            mock_get.return_value = []  # canonical list is empty
+            with patch.object(reg, "_load_plugin_path") as load:
+                reg._discover_from_config()
 
-        assert len(reg.get_plugins()) == 1
+        load.assert_not_called()
+        assert reg.get_plugins() == []
 
-    def test_legacy_json_emits_deprecation_warning(self, tmp_path, monkeypatch, caplog):
+    def test_legacy_json_emits_ignored_warning(self, tmp_path, monkeypatch, caplog):
         monkeypatch.chdir(tmp_path)
         cfg = {"plugins": ["tokenpak.plugins.examples.passthrough.PassthroughPlugin"]}
         (tmp_path / "tokenpak.config.json").write_text(json.dumps(cfg))
@@ -328,7 +330,8 @@ class TestDiscoverFromConfigLegacyJson:
             with caplog.at_level(logging.WARNING, logger="tokenpak.plugins.registry"):
                 reg._discover_from_config()
 
-        assert "deprecated" in caplog.text.lower()
+        assert "Ignoring the plugins list" in caplog.text
+        assert "TOKENPAK_PLUGINS" in caplog.text
 
     def test_legacy_json_missing_plugins_key_noop(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)

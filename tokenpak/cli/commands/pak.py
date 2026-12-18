@@ -42,6 +42,7 @@ fleet automation and dashboards see one canonical shape.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -308,8 +309,14 @@ def cmd_pak_inspect(args: Any) -> int:
     if pak_ref.startswith("pak:"):
         from tokenpak import _paths
 
-        safe_id = pak_ref.replace(":", "_").replace("/", "_")
-        candidate = _paths.under("paks") / f"{safe_id}.pak.json"
+        candidate = _store_pak_file(_paths.under("paks"), pak_ref)
+        if candidate is None:
+            msg = f"invalid pak id {pak_ref!r}: {_STORE_PAK_ID_RULE}"
+            if as_json:
+                print(json.dumps({"error": "invalid_pak_id", "detail": msg}))
+            else:
+                print(f"✗ tokenpak pak inspect — {msg}", file=sys.stderr)
+            return 1
         if candidate.exists():
             return _inspect_from_file(str(candidate), as_json=as_json)
         msg = f"pak not installed: {pak_ref} (looked under {candidate})"
@@ -340,6 +347,19 @@ def cmd_pak_export(args: Any) -> int:
     pak_ref: str = args.pak_ref
     output: str = args.output
 
+    # A local-store id is checked before the output directory is created.
+    store_candidate: Optional[Path] = None
+    if pak_ref.startswith("pak:"):
+        from tokenpak import _paths
+
+        store_candidate = _store_pak_file(_paths.under("paks"), pak_ref)
+        if store_candidate is None:
+            print(
+                f"✗ tokenpak pak export — invalid pak id {pak_ref!r}: {_STORE_PAK_ID_RULE}",
+                file=sys.stderr,
+            )
+            return 1
+
     out_dir = Path(output)
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -369,18 +389,14 @@ def cmd_pak_export(args: Any) -> int:
         return 0
 
     # Local-store id form → resolve to file
-    if pak_ref.startswith("pak:"):
-        from tokenpak import _paths
-
-        safe_id = pak_ref.replace(":", "_").replace("/", "_")
-        candidate = _paths.under("paks") / f"{safe_id}.pak.json"
-        if not candidate.exists():
+    if store_candidate is not None:
+        if not store_candidate.exists():
             print(
                 f"✗ tokenpak pak export — pak not installed: {pak_ref}",
                 file=sys.stderr,
             )
             return 1
-        return _export_file_pak(str(candidate), out_dir)
+        return _export_file_pak(str(store_candidate), out_dir)
 
     # Path form — file-on-disk Pak
     if "/" in pak_ref or pak_ref.endswith(".pak") or pak_ref.endswith(".json"):
@@ -390,6 +406,41 @@ def cmd_pak_export(args: Any) -> int:
         f"Exporting Pak {pak_ref!r} requires the Pro daemon.",
         as_json=False,
     )
+
+
+#: A local-store Pak id: an optional ``pak:`` prefix, then an ASCII letter or
+#: digit and up to 127 ASCII letters, digits, ``.``, ``_`` or ``-``.
+_STORE_PAK_ID_RE = re.compile(r"(pak:)?([A-Za-z0-9][A-Za-z0-9._-]{0,127})")
+
+_STORE_PAK_ID_RULE = (
+    "a local Pak id is up to 128 ASCII letters, digits, '.', '_' or '-' "
+    "(starting with a letter or digit, without '..'), optionally after 'pak:'"
+)
+
+
+def _store_pak_file(store_dir: Path, pak_id: object) -> Optional[Path]:
+    """Return the store file for a valid Pak id, or ``None``.
+
+    ``pak:<name>`` maps to ``<store_dir>/pak_<name>.pak.json`` and a bare
+    ``<name>`` to ``<store_dir>/<name>.pak.json``, the names earlier versions
+    wrote for the same ids. Returns ``None`` for anything else: a non-string,
+    an empty id, a name with ``/``, ``\\``, ``:`` (other than the prefix),
+    ``..``, whitespace, NUL or non-ASCII text, and a path that would resolve
+    outside ``store_dir``.
+    """
+    if not isinstance(pak_id, str) or ".." in pak_id:
+        return None
+    match = _STORE_PAK_ID_RE.fullmatch(pak_id)
+    if match is None:
+        return None
+    stem = f"pak_{match.group(2)}" if match.group(1) else match.group(2)
+    candidate = store_dir / f"{stem}.pak.json"
+    try:
+        if not candidate.resolve().is_relative_to(store_dir.resolve()):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return candidate
 
 
 def _within_dir(base: Path, rel: str) -> bool:
@@ -652,6 +703,12 @@ def cmd_pak_import(args: Any) -> int:
         return 1
 
     declared = payload.get("checksum", "")
+    if declared and not isinstance(declared, str):
+        print(
+            "✗ tokenpak pak import — the Pak's checksum is not a string",
+            file=sys.stderr,
+        )
+        return 1
     actual = _compute_checksum(payload)
     if declared and declared != actual:
         print(
@@ -663,9 +720,16 @@ def cmd_pak_import(args: Any) -> int:
 
     pak_id = payload.get("pak_id") or _derive_pak_id(actual)
     store_dir = _paths.write_under("paks")
+    # The id names the installed file, so it is checked before anything is
+    # created: a crafted id must not leave the store (``../``, ``..\\``, ``C:``).
+    target = _store_pak_file(store_dir, pak_id)
+    if target is None:
+        print(
+            f"✗ tokenpak pak import — invalid pak_id {pak_id!r}: {_STORE_PAK_ID_RULE}",
+            file=sys.stderr,
+        )
+        return 1
     store_dir.mkdir(parents=True, exist_ok=True)
-    safe_id = pak_id.replace(":", "_").replace("/", "_")
-    target = store_dir / f"{safe_id}.pak.json"
 
     if target.exists() and not getattr(args, "force", False):
         print(
