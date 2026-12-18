@@ -48,8 +48,16 @@ class PluginRegistry:
 
     def _load_plugin_path(self, dotted_path: str) -> None:
         """Import *dotted_path* (``module.ClassName``) and register it."""
+        if not isinstance(dotted_path, str):
+            logger.debug("Ignoring non-string plugin path: %r", dotted_path)
+            return
         dotted_path = dotted_path.strip()
         if not dotted_path:
+            return
+        if "." not in dotted_path:
+            logger.debug(
+                "Ignoring malformed plugin path '%s' (expected 'module.ClassName')", dotted_path
+            )
             return
         try:
             module_path, cls_name = dotted_path.rsplit(".", 1)
@@ -101,7 +109,7 @@ class PluginRegistry:
             try:
                 data = json.loads(legacy_path.read_text())
                 plugin_list = data.get("plugins", [])
-                if plugin_list:
+                if isinstance(plugin_list, list) and plugin_list:
                     logger.warning(
                         "tokenpak.config.json is deprecated — move plugins list to "
                         "config.yaml under 'plugins.enabled' key"

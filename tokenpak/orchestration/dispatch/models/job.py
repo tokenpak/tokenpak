@@ -34,7 +34,7 @@ class DispatchJob(DispatchBaseModel):
     missing_info: list[str] = Field(default_factory=list)
     risk_flags: list[str] = Field(
         default_factory=list,
-        description="registry-bound (PAKPlan risk_flag registry)",
+        description="registry-bound (PakRecall risk_flag registry)",
     )
 
     autonomy_mode: AutonomyMode

@@ -21,9 +21,13 @@ from pathlib import Path
 
 import pytest
 
-from tokenpak.proxy import session_forecast_calibration, time_forecast_calibration
+from tokenpak.proxy import (
+    forecast_endpoint,
+    session_forecast_calibration,
+    time_forecast_calibration,
+)
 
-READERS = [session_forecast_calibration, time_forecast_calibration]
+READERS = [session_forecast_calibration, time_forecast_calibration, forecast_endpoint]
 PROC_FDS = Path("/proc/self/fd")
 
 

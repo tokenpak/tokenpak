@@ -202,6 +202,51 @@ def test_create_export_round_trip(tmp_path):
     assert (restored / "nested" / "b.md").read_text(encoding="utf-8") == "# title\n"
 
 
+def test_portable_nested_names_and_exact_embedded_bytes(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+    source = tmp_path / "source"
+    folder = source / "nested" / "café"
+    folder.mkdir(parents=True)
+    samples = {
+        "line.txt": b"first\nsecond\n",
+        "script.cmd": b"@echo off\r\necho hello\r\n",
+        "mixed.md": "\ufeff東京\r\nsecond\nthird\rlast".encode(),
+        "empty": b"",
+        "blob.bin": b"\x00\xff\r\n\x80\n",
+    }
+    for name, content in samples.items():
+        (folder / name).write_bytes(content)
+    bundle = tmp_path / "example.pak.json"
+    assert cmd_pak_create(_create_args(source, bundle)) == 0
+    payload = json.loads(bundle.read_bytes())
+    assert payload["checksum"] == _checksum_for(payload)
+    anchors = {a["path"]: a for a in payload["anchors"]}
+    assert set(anchors) == {f"nested/café/{name}" for name in samples}
+    assert cmd_pak_import(SimpleNamespace(pak_file=str(bundle), force=False)) == 0
+    for ref, dest in [
+        (str(bundle), tmp_path / "file"),
+        (payload["pak_id"], tmp_path / "installed"),
+    ]:
+        assert cmd_pak_export(SimpleNamespace(pak_ref=ref, output=str(dest))) == 0
+        for rel, anchor in anchors.items():
+            restored = (dest / rel).read_bytes()
+            assert restored == (source / rel).read_bytes()
+            assert len(restored) == anchor["bytes"]
+            assert hashlib.sha256(restored).hexdigest() == anchor["source_hash"]
+
+
+def test_reference_only_anchors_keep_portable_names(tmp_path):
+    source = _make_src(tmp_path)
+    bundle = tmp_path / "example.pak.json"
+    assert cmd_pak_create(_create_args(source, bundle, max_bytes=1)) == 0
+    payload = json.loads(bundle.read_bytes())
+    assert {a["path"] for a in payload["anchors"]} == {"a.txt", "nested/b.md"}
+    assert {a["path"] for a in payload["skipped"]} == {"a.txt", "nested/b.md"}
+    dest = tmp_path / "restored"
+    assert cmd_pak_export(SimpleNamespace(pak_ref=str(bundle), output=str(dest))) == 0
+    assert list(dest.iterdir()) == [dest / "pak.json"]
+
+
 # ---------------------------------------------------------------------------
 # legacy v1 files — read-compat must not break
 # ---------------------------------------------------------------------------

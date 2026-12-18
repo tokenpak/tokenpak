@@ -275,10 +275,13 @@ class TestCliSurfacesRealMonitorData:
         return subprocess.run(
             [sys.executable, "-m", "tokenpak.cli", *args],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             cwd=str(REPO_ROOT),
             env={
+                **{k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ},
                 "HOME": str(home),
+                "USERPROFILE": str(home),
+                "PYTHONUTF8": "1",
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "NO_COLOR": "1",
                 "TERM": "dumb",

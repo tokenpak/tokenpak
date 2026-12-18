@@ -13,22 +13,23 @@ Guided first-run configuration. Prompts interactively when stdin is a terminal. 
 
 **Flags:**
 
-- `--profile` — Compression profile to use, instead of prompting — choices: `minimal`, `balanced`, `aggressive`
+- `--profile` — TIP Control-Plane profile to use, instead of prompting — choices: `minimal`, `balanced`, `aggressive`
 - `--port` — Proxy port to configure (default 8766)
+- `--reroute-mode` — TIP Session Reroute mode to write into config.yaml (off, advise, enforce) — choices: `off`, `advise`, `enforce`
+- `--budget-daily` — Optional daily Spend Guard budget cap in USD
 - `--yes` — Overwrite an existing config without confirming
 - `--start` — Also start the proxy after writing config (default: config only)
 
 ### `tokenpak start`
 
-Start the TokenPak proxy server, which routes LLM API requests through
-Prompt Packing. The proxy listens on localhost:PORT and forwards
-compressed requests to your configured LLM providers.
+Start the TokenPak local TIP Control-Plane proxy on localhost:PORT.
+Provides pre-send Spend Guard, automatic Session Reroute, prompt-cache
+forensics, calibrated forecasting, and optional context compaction.
 
 Example:
-  tokenpak start --port 8888 --workers 4
+  tokenpak start --port 8766
 
-(See also `tokenpak serve` for telemetry/ingest variants.)
-The proxy reads config from tokenpak.yaml or ~/.tokenpak/config.yaml
+(See also `tokenpak serve` for foreground execution.)
 
 **Flags:**
 
@@ -65,8 +66,9 @@ View API spend
 
 **Flags:**
 
-- `--week` — Show weekly totals
-- `--month` — Show monthly totals
+- `--week` — Show the last seven calendar days
+- `--month` — Show this month through today
+- `--local` — Skip the live proxy session lookup
 - `--by-model` — Break down by model
 - `--export-csv` — Export as CSV
 - `--json` — Emit machine-readable JSON output
@@ -74,7 +76,8 @@ View API spend
 **Subcommands:**
 
 - `show-budget`
-  - `--config` — Path to tokenpak config file
+  - `--config` — Inspect legacy cost_budget limits in a JSON file
+  - `--json` — Emit one JSON report
 
 ### `tokenpak status`
 
@@ -89,9 +92,12 @@ Check proxy health
 - `--by-source` — Breakdown by request source (Claude Code, Codex, API, etc.)
 - `--by-provider` — Breakdown by provider (Anthropic, OpenAI, Google, etc.)
 - `--tip-cache` — Show compact TIP cache attribution only
+- `--watch` — Live split-pane TIP Control-Plane HUD (refreshes every 2s)
+- `--interval` — Refresh interval in seconds for --watch (default: 2.0) (default: 2.0)
+- `--once` — ==SUPPRESS==
 - `--minimal` — One-line savings summary
 - `--json` — Full JSON data dump
-- `--no-meme` — Suppress tagline
+- `--no-meme` — ==SUPPRESS==
 - `--days` — Filter to last N days (combinable with --hours)
 - `--hours` — Filter to last N hours (combinable with --days)
 - `--fleet` — Fleet rollup view — reads rollup_daily
@@ -412,7 +418,7 @@ Per-model breakdown
 **Flags:**
 
 - `MODEL` — Show details for a specific model (partial match, e.g. 'sonnet', 'gpt-4')
-- `--raw` — Output as JSON
+- `--raw` — Output a JSON list, empty if no models match
 
 ---
 
@@ -460,6 +466,35 @@ Examples:
 - `--run-id` — Stable run identifier to include in the accounting receipt
 - `ARGS` — Arguments forwarded verbatim to codex (or `doctor` / `uninstall`)
 
+### `tokenpak gemini`
+
+Launch Google Antigravity CLI (`agy`) or Google Gemini CLI (`gemini`)
+with the TokenPak companion active.
+
+Auto-detects installed clients (preferring Antigravity `agy` over
+Gemini CLI `gemini` when both are installed), registers the companion
+MCP server, installs lifecycle hooks, updates GEMINI.md, installs
+companion skills, routes Gemini CLI traffic through the local proxy
+when healthy, and forwards all other arguments verbatim. Arguments
+after `--` always go to the client, never to TokenPak.
+
+Examples:
+  tokenpak gemini                              # auto-detect (agy -> gemini)
+  tokenpak gemini --client antigravity         # launch Antigravity CLI
+  tokenpak gemini --client gemini              # launch Gemini CLI
+  tokenpak gemini --install-only               # provision without launching
+  tokenpak gemini doctor                       # verify installation
+  tokenpak gemini uninstall                    # remove TokenPak config
+  tokenpak gemini --budget 5.00 -p "Review PR"
+  tokenpak gemini -- doctor                    # pass `doctor` to the client
+
+**Flags:**
+
+- `--client` — Target client: auto (default: antigravity then gemini), antigravity|agy, gemini|gemini-cli, or all (for --install-only/doctor/uninstall)
+- `--budget` — Daily spend cap in USD; sets TOKENPAK_COMPANION_BUDGET env var
+- `--install-only` — Provision MCP, hooks, GEMINI.md, and skills without launching a client
+- `ARGS` — Arguments forwarded verbatim to `agy` or `gemini` (or `doctor` / `uninstall` as the first argument before `--`)
+
 ---
 
 ## Group: Advanced
@@ -486,7 +521,13 @@ Show context changes
 
 ### `tokenpak stats`
 
-Registry stats
+Show live proxy statistics. If the proxy is offline, read up to 100 local receipts.
+
+**Flags:**
+
+- `--local` — Read saved receipts without contacting the proxy
+- `--db` — Read a specific monitor database (implies --local)
+- `--raw`, `--json` — Output as JSON
 
 ### `tokenpak serve`
 
@@ -517,7 +558,8 @@ Start proxy server
 ### `tokenpak compress`
 
 Compress a piece of text, JSON, or code using TokenPak's compression.
-Shows token savings and compressed output.
+Shows estimated token savings. Use --raw to pipe just the UTF-8 result.
+JSON requests retain all fields. Simple message arrays can lose exact duplicates.
 
 The default HTTP proxy does not invoke this body-compaction path.
 Use this command explicitly to compress arbitrary content.
@@ -529,8 +571,118 @@ Example:
 **Flags:**
 
 - `--file`, `-f` — Input file path (reads from stdin if omitted)
-- `--verbose`, `-v` — Show compression blocks
+- `--verbose`, `-v` — Preview compressed content
 - `--json` — Output as machine-readable JSON
+- `--raw` — Write only compressed UTF-8 content to stdout
+
+### `tokenpak context`
+
+TokenPak Context Toolkit: validate handoff codebooks/schemas, manage content-addressed ctx:// chunks, evaluate multi-arm fidelity gates, test calibrated deferral routing, and verify local context views and advisory projections.
+
+**Subcommands:**
+
+- `pilot`
+  - `--csv` — One comparison, anonymized numeric receipts
+  - `--header` — Print a blank CSV header
+  - `--example` — Print a complete synthetic CSV example
+  - `--read-weight` — Model a cached input price relative to fresh input
+  - `--output-weight` — Model an output price relative to fresh input
+  - `--billed` — Include measured charges in the header or require them when scoring
+- `view`
+  - `SOURCE`
+  - `--sha256` — Require this source digest before selecting
+  - `--mode` — default: auto — choices: `auto`, `select`, `errors`, `build`, `changes`
+  - `--contract` — JSON file with id, field and keys for select
+  - `--patterns` — Consider byte-verified templates for recurring text in auto mode
+  - `--cache` — Cache cost assumptions for auto mode with --cl100k
+  - `--store` — Opt in to keeping the full source locally for bounded lookup
+  - `--scope` — Recipient and workspace scope file
+  - `--ttl` — Snapshot lifetime in seconds (default 3600)
+  - `--cl100k` — Use optional tiktoken (may fetch vocabulary)
+  - `--body-only` — Write only the verified UTF-8 payload to stdout
+- `recall`
+  - `--store`
+  - `--scope`
+  - `--ref`
+  - `--lines` — Inclusive one-based range, e.g. 5:9
+  - `--match` — Literal present in the requested lines
+  - `--pointer` — Single JSON value, e.g. /3/version
+  - `--contract` — JSON or CSV selector file
+  - `--limit` — Maximum returned UTF-8 bytes (default: 16384)
+  - `--body-only` — Write only the verified UTF-8 payload to stdout
+- `recover`
+  - `SOURCE`
+  - `--sha256`
+  - `--body-only` — Write only the verified UTF-8 payload to stdout
+- `forecast`
+  - `INPUT` — JSON file containing current and history
+- `history`
+  - `--log`
+  - `--role`
+- `evaluate`
+  - `--history` — Numeric history file. Repeat for additional files
+  - `--at-call` — Score once per ongoing task at this call number
+  - `--minimum-calls` — Future calls needed to justify a handoff
+  - `--since-ms` — Freeze training before this Unix millisecond and evaluate tasks started since
+  - `--adaptive` — Compare forecast methods on earlier sessions
+- `progress`
+  - `--log` — Native Codex session JSONL
+  - `--history` — Earlier task activity from context history. Repeat for additional files
+  - `--role`
+  - `--plan` — Request-bound output criteria
+  - `--adaptive` — Compare forecast methods on earlier sessions
+- `verify`
+  - `--pak`
+  - `--manifest`
+  - `--workspace`
+  - `--revision`
+  - `--session`
+  - `--records` — Optional scoped recovery file
+  - `--fact-store` — Resolve missing signed facts from this local ctx store
+  - `--signature` — Base64 detached Ed25519 signature file
+  - `--trust` — Receiver-controlled issuer registry file
+  - `--recipient` — Expected receiving client
+  - `--receipt-only` — Return a local verification summary without fact text or labels
+- `advise`
+  - `INPUT` — JSON assumptions file
+  - `--log` — Native Codex session JSONL
+  - `--history` — Earlier task activity from context history. Repeat for additional files
+  - `--role`
+  - `--plan` — Request-bound output criteria
+  - `--adaptive` — Include an adaptive token estimate without changing routing
+  - `--pak`
+  - `--manifest`
+  - `--workspace`
+  - `--revision`
+  - `--session`
+  - `--records` — Optional scoped recovery file
+  - `--fact-store` — Resolve missing signed facts from this local ctx store
+  - `--signature` — Base64 detached Ed25519 signature file
+  - `--trust` — Receiver-controlled issuer registry file
+  - `--recipient` — Expected receiving client
+- `status`
+  - `--json` — Emit JSON output
+- `packcheck`
+  - `--json` — Emit JSON output
+- `store`
+- `eval`
+  - `--input` — JSON file with reference, repeat, and candidates arms
+  - `--draws` — Bootstrap draws (default 2000) (default: 2000)
+  - `--seed` — Bootstrap RNG seed (default: 57001)
+  - `--delta` — Non-inferiority margin in percentage points (default: 10.0)
+  - `--max-cost-ratio` — Optional G-b max candidate/reference token ratio
+  - `--json` — Emit JSON output
+- `route-eval`
+  - `--input` — JSON file with dev/test features and local/peer correctness
+  - `--max-ratio` — Causal per-session escalation cap (default: 0.25)
+  - `--json` — Emit JSON output
+- `hook`
+  - `--store` — SQLite ContextStore DB path
+  - `--recipient` — Recipient agent/session ID for ACL
+  - `--prompt-json` — JSON file (or '-' for stdin) with static_prefix, task, and chunks[]
+  - `--writer` — Writer ID recorded in ctx store (default: hook)
+  - `--ttl` — Chunk TTL in seconds (default: 3600.0)
+  - `--json` — Emit JSON output
 
 ### `tokenpak deactivate`
 
@@ -579,36 +731,6 @@ Inspect, validate, and migrate the TokenPak home directory. All paths resolve th
   - `--dry-run` — Print the plan without writing (this is the default)
   - `--json` — Machine-readable output
 
-### `tokenpak ica`
-
-TIP Handoff & Lazy-Context Toolkit (backwards-compatible `ica` alias): validate CTP codebooks/schemas, manage content-addressed ctx:// chunks, evaluate multi-arm fidelity gates, and test calibrated signed-effect routing.
-
-**Subcommands:**
-
-- `status`
-  - `--json` — Emit JSON output
-- `packcheck`
-  - `--json` — Emit JSON output
-- `ctx`
-- `eval`
-  - `--input` — JSON file with reference, repeat, and candidates arms
-  - `--draws` — Bootstrap draws (default 2000) (default: 2000)
-  - `--seed` — Bootstrap RNG seed (default: 57001)
-  - `--delta` — Non-inferiority margin in percentage points (default: 10.0)
-  - `--max-cost-ratio` — Optional G-b max candidate/reference token ratio
-  - `--json` — Emit JSON output
-- `route-eval`
-  - `--input` — JSON file with dev/test features and local/peer correctness
-  - `--max-ratio` — Causal per-session escalation cap (default: 0.25)
-  - `--json` — Emit JSON output
-- `hook`
-  - `--store` — SQLite ContextStore DB path
-  - `--recipient` — Recipient agent/session ID for ACL
-  - `--prompt-json` — JSON file (or '-' for stdin) with static_prefix, task, and chunks[]
-  - `--writer` — Writer ID recorded in ctx store (default: hook)
-  - `--ttl` — Chunk TTL in seconds (default: 3600.0)
-  - `--json` — Emit JSON output
-
 ### `tokenpak init`
 
 Guided first-run setup wizard: API key, port, vault path.
@@ -625,13 +747,27 @@ Examples:
 
 **Flags:**
 
-- `CLIENT` — Client key: claude-code | cursor | cline | continue | aider | codex | openai-sdk | anthropic-sdk | litellm
+- `CLIENT` — Client key: claude-code | cursor | cline | continue | aider | codex | antigravity | gemini | openai-sdk | anthropic-sdk | litellm
 - `--all` — Show instructions for every supported client
 - `--proxy-url` — Override the printed proxy URL (default: $TOKENPAK_PROXY_URL or http://localhost:8766)
 - `--apply` — Auto-write config files for the given client (headless / scripted path)
 - `--revert` — Restore the most recent backup for the given client (undoes --apply)
 - `--tier` — Permission tier to apply with --apply (claude-code / codex only; default: standard). 'fleet' is the legacy full-bypass alias for both TokenPak launchers and never persists into client config. — choices: `strict`, `standard`, `auto`, `fleet`
 - `--yes` — Confirm dangerous choices non-interactively (required for legacy --tier fleet)
+
+### `tokenpak last`
+
+Read request metadata from monitor.db, newest first. Works offline. Provider cache reuse and explicit compression are reported separately.
+
+**Flags:**
+
+- `--limit` — Show 1 to 100 requests (default: 1)
+- `--db` — Read a specific monitor.db file
+- `--session` — Filter by exact session ID
+- `--model` — Filter by exact model ID
+- `--json` — Output as JSON
+- `--line`, `--oneline` — One line per request
+- `--verbose`, `-v` — Include session ID, provider and cost basis
 
 ### `tokenpak license`
 

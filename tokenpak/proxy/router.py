@@ -8,7 +8,7 @@ Handles provider detection, cost estimation, and URL construction.
 import json
 import posixpath
 from dataclasses import dataclass
-from typing import Collection, Dict, Mapping, Optional, cast
+from typing import Collection, Dict, Mapping, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 # Provider base URLs
@@ -463,28 +463,36 @@ class ProviderRouter:
         """Detect provider from path, headers, and body.
 
         Detection priority:
-        1. Path patterns (/v1/messages → anthropic, /v1/responses → openai-codex)
+        1. Path patterns (/v1/messages → anthropic, /v1/responses → openai-codex,
+           a Gemini operation such as ``/models/<model>:countTokens`` → google).
+           Every path pattern is read from the path, never from the query.
         2. Anthropic-specific headers (x-api-key, anthropic-version)
         3. Body model name (claude → anthropic, codex → openai-codex, gpt → openai)
         4. Bearer token presence (non-Google Bearer → openai)
-        5. Default: anthropic
+        5. Google-only signals (an x-goog-api-key header or a ``/v1beta/models/``
+           path) → google, so that they never override 1 to 4
+        6. Default: anthropic
         """
-        # Path-based detection (highest priority)
-        if "/v1/messages" in path:
+        # Path-based detection (highest priority). The query is not the path:
+        # text after ``?`` never selects a provider.
+        route_path = path.split("?", 1)[0]
+        if "/v1/messages" in route_path:
             return "anthropic"
-        if "/codex/responses" in path or "/v1/codex/responses" in path:
+        if "/codex/responses" in route_path or "/v1/codex/responses" in route_path:
             # ChatGPT Codex backend path (OpenClaw's tokenpak-openai-codex
             # provider posts here). Proxy injects the JWT from
             # ~/.codex/auth.json and rewrites to chatgpt.com/backend-api.
             return "openai-codex"
-        if "/v1/responses" in path:
+        if "/v1/responses" in route_path:
             # The same Responses path is used by both OpenAI API-key clients
             # and Codex subscription clients.  Preserve API-key traffic on
             # api.openai.com; only an OAuth bearer selects the ChatGPT backend.
             return "openai-codex" if _is_codex_oauth_authorization(headers) else "openai"
-        if "/chat/completions" in path:
+        if "/chat/completions" in route_path:
             return "openai"
-        if "/models/" in path and "generateContent" in path:
+        if "/models/" in route_path and (
+            "generateContent" in route_path or _gemini_operation(route_path) in _GEMINI_OPERATIONS
+        ):
             return "google"
 
         # Anthropic-specific header detection
@@ -507,25 +515,48 @@ class ProviderRouter:
         # Header-based detection (lower priority than path/body)
         auth = lower_headers.get("authorization", "")
         if auth.lower().startswith("bearer "):
-            if "google" in path.lower():
+            if "google" in route_path.lower():
                 return "google"
-            if path.split("?", 1)[0] == "/v1/models" and _is_codex_oauth_authorization(headers):
+            if route_path == "/v1/models" and _is_codex_oauth_authorization(headers):
                 # Model-catalog listing with a subscription OAuth bearer.
                 # The API-platform models endpoint rejects subscription
                 # scope, so list from the ChatGPT backend catalog instead.
                 return "openai-codex"
             return "openai"
 
+        # Google-only signals decide only when nothing above did.
+        if lower_headers.get("x-goog-api-key") or "/v1beta/models/" in route_path:
+            return "google"
+
         # Default to Anthropic (most common reverse-proxy use case)
         return "anthropic"
 
     def _extract_model(self, body: bytes) -> str:
-        """Extract model name from request body."""
+        """Extract model name from request body.
+
+        Only a text ``model`` in a JSON object counts; any other body reads
+        as ``"unknown"``.
+        """
         try:
             data = json.loads(body)
-            return cast(str, data.get("model", "unknown"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return "unknown"
+        model = data.get("model", "unknown") if isinstance(data, dict) else "unknown"
+        return model if isinstance(model, str) else "unknown"
+
+
+#: Gemini model operations, read after the last ``:`` of a ``/models/`` path.
+#: ``generateContent`` and ``streamGenerateContent`` are also matched anywhere
+#: in the path, as before.
+_GEMINI_OPERATIONS = frozenset(
+    {"streamGenerateContent", "countTokens", "embedContent", "batchEmbedContents"}
+)
+
+
+def _gemini_operation(route_path: str) -> str:
+    """The operation of a ``/models/<model>:<operation>`` path, else ``""``."""
+    segment = route_path.rsplit("/", 1)[-1]
+    return segment.rsplit(":", 1)[1] if ":" in segment else ""
 
 
 def estimate_cost(
