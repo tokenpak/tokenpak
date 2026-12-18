@@ -8,8 +8,8 @@ Exception note: direct env-file write is a local-only administrative operation
 (no proxy request, no pipeline involvement). Calling proxy.client is not
 applicable here.
 
-Settings take effect after the proxy is reloaded. A SIGHUP is attempted
-automatically; some settings require a full service restart.
+Settings take effect after the proxy is reloaded. Supported platforms
+attempt a SIGHUP for live changes. Other platforms require a restart.
 """
 
 from __future__ import annotations
@@ -84,7 +84,7 @@ _LEGACY_PROFILES = frozenset(
 )
 
 
-def _valid_profiles() -> frozenset:
+def _valid_profiles() -> frozenset[str]:
     """Profile names accepted for TOKENPAK_ACTIVE_PROFILE writes.
 
     Unions the proxy's canonical preset names with the legacy consumption-mode
@@ -275,16 +275,17 @@ def write_settings(
 
 def _try_sighup_proxy(updates: dict[str, str]) -> None:
     """Send SIGHUP to the proxy if at least one updated key is hot-reloadable."""
-    if not any(k in _SIGHUP_RELOADABLE for k in updates):
-        return
-    pid_path = _proxy_pid_path()
-    if not pid_path.exists():
+    hup = getattr(signal, "SIGHUP", None)
+    if hup is None or not any(k in _SIGHUP_RELOADABLE for k in updates):
         return
     try:
-        pid = int(pid_path.read_text().strip())
-        os.kill(pid, signal.SIGHUP)
-    except (ValueError, ProcessLookupError, PermissionError):
-        pass
+        pid = int(_proxy_pid_path().read_text().strip())
+        # A PID file should identify one process. Zero and negative values
+        # select process groups on POSIX.
+        if 0 < pid <= 2**31 - 1:
+            os.kill(pid, hup)
+    except (OSError, ValueError, OverflowError):
+        pass  # The proxy may have exited since the settings were saved.
 
 
 # ---------------------------------------------------------------------------

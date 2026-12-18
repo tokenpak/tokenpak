@@ -1,6 +1,7 @@
 """Tests for tiered help system (essential, intermediate, all commands)."""
 
 import subprocess
+import sys
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -21,7 +22,7 @@ class TestQuickHelp:
     def test_top_level_help_shows_setup(self):
         """tokenpak --help should surface setup in the beginner quick start."""
         result = subprocess.run(
-            ["python3", "-m", "tokenpak.cli", "--help"],
+            [sys.executable, "-m", "tokenpak.cli", "--help"],
             capture_output=True,
             text=True,
             cwd=str(Path(__file__).parent.parent),
@@ -269,7 +270,7 @@ class TestCLIIntegration:
     def test_help_default_via_cli(self):
         """tokenpak help should show essential commands."""
         result = subprocess.run(
-            ["python3", "-m", "tokenpak.cli", "help"],
+            [sys.executable, "-m", "tokenpak.cli", "help"],
             capture_output=True,
             text=True,
             cwd=str(Path(__file__).parent.parent),
@@ -281,7 +282,7 @@ class TestCLIIntegration:
     def test_help_more_via_cli(self):
         """tokenpak help --more should show intermediate commands."""
         result = subprocess.run(
-            ["python3", "-m", "tokenpak.cli", "help", "--more"],
+            [sys.executable, "-m", "tokenpak.cli", "help", "--more"],
             capture_output=True,
             text=True,
             cwd=str(Path(__file__).parent.parent),
@@ -292,7 +293,7 @@ class TestCLIIntegration:
     def test_help_all_via_cli(self):
         """tokenpak help --all should show full command list."""
         result = subprocess.run(
-            ["python3", "-m", "tokenpak.cli", "help", "--all"],
+            [sys.executable, "-m", "tokenpak.cli", "help", "--all"],
             capture_output=True,
             text=True,
             cwd=str(Path(__file__).parent.parent),
@@ -303,7 +304,7 @@ class TestCLIIntegration:
     def test_help_specific_command_via_cli(self):
         """tokenpak help start should show start command help."""
         result = subprocess.run(
-            ["python3", "-m", "tokenpak.cli", "help", "start"],
+            [sys.executable, "-m", "tokenpak.cli", "help", "start"],
             capture_output=True,
             text=True,
             cwd=str(Path(__file__).parent.parent),

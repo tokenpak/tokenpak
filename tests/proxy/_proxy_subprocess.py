@@ -74,6 +74,8 @@ class ProxyProc:
         env = {
             "PATH": os.environ.get("PATH", ""),
             "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
+            "PYTHONIOENCODING": "utf-8",
             "PYTHONPATH": str(REPO_ROOT),
             "TOKENPAK_TEST_STUB_UPSTREAM": stub_url,
             "TOKENPAK_PORT": str(self.port),
@@ -81,6 +83,8 @@ class ProxyProc:
             # Keep the data path focused: no spend-guard veto, no capture.
             "TOKENPAK_SPEND_GUARD_ENABLED": "0",
         }
+        if "SYSTEMROOT" in os.environ:
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
         if extra_env:
             env.update(extra_env)
         self._env = env
@@ -88,6 +92,11 @@ class ProxyProc:
 
     def _launch(self) -> None:
         """(Re)start the subprocess with the current env/home/db."""
+        # Windows venv executables can spawn a second interpreter. Have
+        # that interpreter identify itself before accepting its health.
+        self._pid_path = self.home / "launcher.pid"
+        self._pid_path.unlink(missing_ok=True)
+        self._env["TOKENPAK_TEST_PID_PATH"] = str(self._pid_path)
         self._stdout_f = open(self.stdout_path, "ab")
         self._stderr_f = open(self.stderr_path, "ab")
         self.proc = subprocess.Popen(
@@ -112,21 +121,35 @@ class ProxyProc:
     # -- lifecycle ---------------------------------------------------------
 
     def wait_ready(self, timeout: float = STARTUP_TIMEOUT) -> None:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        # A successful TCP connect can race a previous listener on Windows
+        # when restart() reuses the port. Wait for the new process itself.
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(
                     f"proxy subprocess exited rc={self.proc.returncode} during startup; "
                     f"stderr:\n{self.stderr()}"
                 )
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=0.5)
             try:
-                s = socket.create_connection(("127.0.0.1", self.port), timeout=0.5)
-                s.close()
-                return
-            except OSError:
-                time.sleep(0.1)
+                expected_pid = int(self._pid_path.read_text(encoding="ascii"))
+                conn.request("GET", "/health", headers={"Connection": "close"})
+                response = conn.getresponse()
+                health = json.loads(response.read())
+                if (
+                    response.status == 200
+                    and isinstance(health, dict)
+                    and health.get("pid") == expected_pid
+                ):
+                    return
+            except (OSError, http.client.HTTPException, ValueError):
+                pass
+            finally:
+                conn.close()
+            time.sleep(0.1)
         raise RuntimeError(
-            f"proxy did not open port {self.port} within {timeout}s; stderr:\n{self.stderr()}"
+            f"proxy launched by pid {self.proc.pid} did not answer on port {self.port} "
+            f"within {timeout}s; stderr:\n{self.stderr()}"
         )
 
     def sigkill(self) -> None:
@@ -152,7 +175,7 @@ class ProxyProc:
 
     def stderr(self) -> str:
         self._stderr_f.flush()
-        return self.stderr_path.read_text(errors="replace")
+        return self.stderr_path.read_text(encoding="utf-8", errors="replace")
 
     def post_message(
         self,

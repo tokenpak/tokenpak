@@ -90,9 +90,9 @@ TIP_CAPSULES_V1: str = "tip.capsules.v1"
 Note: ``capsule`` is the legacy term superseded by ``Pak`` per the glossary
 (ratified 2026-05-06). This capability label is preserved for backward
 compatibility; new Pak-related capabilities use the ``tip.pak.*`` and
-``tip.context.*`` prefixes (see MultiPak block below)."""
+``tip.context.*`` prefixes (see PakRecall block below)."""
 
-# --- MultiPak (ratified 2026-05-07) ---
+# --- PakRecall ---
 # Cross-platform AI context continuity. Pak capture, recall, packaging,
 # handoff, and anchor hydration. OSS-side schema + capability declarations;
 # the engines that consume them live in the tokenpak-paid daemon.
@@ -132,8 +132,8 @@ TIP_CONTEXT_POLICY: str = "tip.context.policy"
 before it is delivered. Cross-project leakage gate, sensitive-Pak block list,
 hydration budget all enforced here."""
 
-# Convenience set for adapters that implement the full MultiPak surface.
-MULTIPAK_CAPABILITIES: frozenset[str] = frozenset(
+# Convenience set for adapters that implement the full PakRecall surface.
+PAK_RECALL_CAPABILITIES: frozenset[str] = frozenset(
     {
         TIP_PAK_CAPTURE,
         TIP_PAK_INDEX,
@@ -145,6 +145,27 @@ MULTIPAK_CAPABILITIES: frozenset[str] = frozenset(
         TIP_CONTEXT_RESUME,
         TIP_CONTEXT_COVERAGE,
         TIP_CONTEXT_POLICY,
+    }
+)
+
+# Backwards-compatible deprecated alias for PAK_RECALL_CAPABILITIES.
+MULTIPAK_CAPABILITIES: frozenset[str] = PAK_RECALL_CAPABILITIES
+
+# --- Control Plane (TIP-1.1 additive capabilities) ---
+TIP_SPEND_GUARD_V1: str = "tip.spend-guard.v1"
+"""Component supports pre-send Spend Guard risk estimation and HTTP 402 pause/hard-block."""
+
+TIP_SESSION_REROUTE_V1: str = "tip.reroute.v1"
+"""Component supports continue-vs-cold-start Session Reroute forecasting and Handoff Pak generation."""
+
+TIP_CACHE_AUDIT_V1: str = "tip.cache.audit.v1"
+"""Component supports prompt-cache hit-rate attribution and invalidation forensics."""
+
+CONTROL_PLANE_CAPABILITIES: frozenset[str] = frozenset(
+    {
+        TIP_SPEND_GUARD_V1,
+        TIP_SESSION_REROUTE_V1,
+        TIP_CACHE_AUDIT_V1,
     }
 )
 
@@ -164,7 +185,8 @@ ALL_OPTIMIZATION_CAPABILITIES: frozenset[str] = frozenset(
         TIP_INTENT_SUGGESTION_V1,
         TIP_TOOL_SCHEMA_STABILITY_V1,
         TIP_CAPSULES_V1,
-        *MULTIPAK_CAPABILITIES,
+        *PAK_RECALL_CAPABILITIES,
+        *CONTROL_PLANE_CAPABILITIES,
     }
 )
 
@@ -182,7 +204,7 @@ __all__ = [
     "TIP_INTENT_SUGGESTION_V1",
     "TIP_TOOL_SCHEMA_STABILITY_V1",
     "TIP_CAPSULES_V1",
-    # MultiPak:
+    # PakRecall:
     "TIP_PAK_CAPTURE",
     "TIP_PAK_INDEX",
     "TIP_PAK_RECALL",
@@ -193,6 +215,12 @@ __all__ = [
     "TIP_CONTEXT_RESUME",
     "TIP_CONTEXT_COVERAGE",
     "TIP_CONTEXT_POLICY",
+    "PAK_RECALL_CAPABILITIES",
     "MULTIPAK_CAPABILITIES",
+    # Control Plane:
+    "TIP_SPEND_GUARD_V1",
+    "TIP_SESSION_REROUTE_V1",
+    "TIP_CACHE_AUDIT_V1",
+    "CONTROL_PLANE_CAPABILITIES",
     "ALL_OPTIMIZATION_CAPABILITIES",
 ]

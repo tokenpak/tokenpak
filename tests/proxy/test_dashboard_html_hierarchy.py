@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Structural tests for the served dashboard HTML (tokenpak/dashboard/index.html).
+"""Structural and contract tests for the TIP Control-Plane Mission Control dashboard
+(`tokenpak/dashboard/index.html`).
 
-Asserts the seven-block information hierarchy, the four verbatim empty-state
-strings, hero placement/rank, and that the cache strip is wired to real
-cache-token data rather than a proxy-uptime proxy value. No live proxy or
-network access is required — the file is read directly from disk.
+Asserts the Mission Control information hierarchy, four executive KPIs, OAuth-aware
+status strip, live cache forensics & invalidation wiring, reroute radar + handoff Paks,
+flight recorder tabs, non-blocking per-panel refresh budget (5s), and zero external URLs.
+No live proxy or network access is required — the file is read directly from disk.
 """
 
 from __future__ import annotations
@@ -17,18 +18,11 @@ from tokenpak.dashboard import DASHBOARD_DIR
 
 INDEX_HTML = DASHBOARD_DIR / "index.html"
 
-EMPTY_STATES = {
-    "no_requests": "Send a request through TokenPak to see savings here. Run `tokenpak demo` to try it now.",
-    "no_creds": "No provider credentials discovered. Run `tokenpak creds doctor` to see what TokenPak found.",
-    "proxy_down": "Proxy is not running. Start it with `tokenpak serve`.",
-    "disconnected": "Can't reach `127.0.0.1:8766`. Check the proxy, or your firewall.",
-}
-
 
 @pytest.fixture(scope="module")
 def html() -> str:
     assert INDEX_HTML.exists(), f"dashboard index.html not found at {INDEX_HTML}"
-    return INDEX_HTML.read_text()
+    return INDEX_HTML.read_text(encoding="utf-8")
 
 
 class TestFileExists:
@@ -36,19 +30,18 @@ class TestFileExists:
         assert INDEX_HTML.exists()
 
 
-class TestSevenBlockOrder:
-    """Block order must match the amended §2 hierarchy: hero, status strip,
-    compression chart, cache strip, recent requests, mode/session
-    breakdown, quick actions."""
+class TestMissionControlHierarchy:
+    """Top-to-bottom order matches the TIP Control-Plane Mission Control layout."""
 
     def test_blocks_appear_in_order(self, html):
         markers = [
-            ("hero", 'id="hero-section"'),
+            ("topbar", 'id="topbar"'),
             ("status_strip", 'id="status-strip"'),
-            ("compression_chart", 'id="compression-section"'),
-            ("cache_strip", 'id="cache-strip"'),
-            ("recent_requests", 'id="recent-requests-section"'),
-            ("mode_session", 'id="mode-selector"'),
+            ("kpi_strip", 'id="kpi-strip"'),
+            ("workspace", 'id="control-plane-workspace"'),
+            ("cache_forensics", 'id="cache-forensics-panel"'),
+            ("reroute_panel", 'id="reroute-panel"'),
+            ("flight_recorder", 'id="flight-recorder-panel"'),
             ("quick_actions", 'id="quick-actions"'),
         ]
         positions = []
@@ -60,27 +53,34 @@ class TestSevenBlockOrder:
         sorted_by_position = [name for name, _ in sorted(positions, key=lambda p: p[1])]
         assert ordered == sorted_by_position, f"blocks out of order: {ordered}"
 
+    def test_time_window_selector_present(self, html):
+        assert 'id="window-selector"' in html
+        for win in ("1", "24", "168", "all"):
+            assert f'data-hours="{win}"' in html
 
-class TestHeroMetric:
-    def test_hero_has_no_sibling_of_equal_rank(self, html):
-        # Only one element uses the hero-value class treatment for the
-        # top-level savings figure (the dollars line reuses the class
-        # deliberately as part of the same metric, not a competing one).
-        assert html.count('class="hero-value hero-dollars"') == 1
 
-    def test_hero_precedes_status_strip(self, html):
-        assert html.find('id="hero-section"') < html.find('id="status-strip"')
+class TestExecutiveKPIs:
+    def test_four_executive_kpi_cards_present(self, html):
+        for card_id in (
+            "kpi-spend-card",
+            "kpi-cache-card",
+            "kpi-guard-card",
+            "kpi-reroute-card",
+        ):
+            assert f'id="{card_id}"' in html
 
-    def test_hero_shows_tokens_and_dollars(self, html):
-        assert 'id="hero-tokens"' in html
-        assert 'id="hero-dollars"' in html
-
-    def test_hero_uses_signal_value_color_token(self, html):
+    def test_brand_signal_value_and_accent_tokens_present(self, html):
         assert "--tp-signal-value" in html
         assert "#EDE085" in html
+        assert "--tp-accent" in html
+        assert "#00B4AA" in html
+
+    def test_no_bare_em_dash_placeholders_in_kpi_strip(self, html):
+        kpi_block = html[html.find('id="kpi-strip"') : html.find('id="control-plane-workspace"')]
+        assert "—</div>" not in kpi_block
 
 
-class TestStatusStripFourStates:
+class TestStatusStripOAuthAware:
     def test_all_four_signal_states_styled(self, html):
         for state in ("healthy", "idle", "degraded", "error"):
             assert f".status-dot.{state}" in html
@@ -88,68 +88,105 @@ class TestStatusStripFourStates:
     def test_status_strip_is_single_combined_element(self, html):
         assert html.count('id="status-strip"') == 1
 
-    def test_status_strip_carries_all_four_facts(self, html):
-        assert 'id="status-creds"' in html
-        assert 'id="status-last-request"' in html
-        assert 'id="status-queue"' in html
-        assert 'id="status-label"' in html
+    def test_status_strip_carries_live_runtime_facts(self, html):
+        for elem_id in (
+            "status-dot",
+            "status-label",
+            "status-auth",
+            "status-last-request",
+            "status-inflight",
+            "status-uptime",
+        ):
+            assert f'id="{elem_id}"' in html
+
+    def test_oauth_passthrough_recognized_as_healthy_when_traffic_flows(self, html):
+        # Active Claude Code / Codex proxies authenticate via client OAuth headers
+        # rather than static env API keys — must not raise a false-alarm Error badge.
+        assert "client OAuth" in html
+        assert "routing active" in html
 
 
-class TestEmptyStatesVerbatim:
-    @pytest.mark.parametrize("key,text", list(EMPTY_STATES.items()))
-    def test_string_present_verbatim(self, html, key, text):
-        assert text in html, f"missing verbatim §10 string for {key}"
+class TestCacheForensicsTruth:
+    def test_wired_to_cache_audit_and_cache_stats(self, html):
+        assert "/v1/cache-audit" in html
+        assert "/cache-stats" in html
 
-    def test_no_bare_em_dash_placeholders_in_hero_or_recent_table(self, html):
-        # The old first-run state rendered a bare "—"; the new hero/empty
-        # markup must use the real copy strings instead.
-        hero_block = html[html.find('id="hero-section"') : html.find('id="status-strip"')]
-        assert "—</div>" not in hero_block
-
-
-class TestCacheStripTruth:
-    def test_cache_strip_not_labeled_from_uptime(self, html):
-        cache_block = html[
-            html.find('id="cache-strip"') : html.find('id="recent-requests-section"')
-        ]
-        assert "uptime_hours" not in cache_block
-        assert "uptime" not in cache_block.lower()
-
-    def test_cache_strip_uses_window_24h_cache_data(self, html):
-        assert "cacheData.window_24h" in html or "cache_read_by_origin" in html
-
-    def test_cache_strip_distinguishes_tokenpak_vs_provider(self, html):
-        assert 'id="tokenpak-cache-hit-rate"' in html
-        assert 'id="provider-cache-hit-rate"' in html
+    def test_token_mix_bar_and_breakdown_containers_present(self, html):
+        for elem_id in (
+            "mix-read",
+            "mix-write",
+            "mix-uncached",
+            "cache-models-wrap",
+            "cache-invalidations-wrap",
+            "cache-findings-wrap",
+        ):
+            assert f'id="{elem_id}"' in html
 
     def test_no_stray_uptime_derived_cache_hit_rate_formula(self, html):
-        # The known truth violation was `Math.min(uptime_hours/24, 1)`
-        # rendered as a cache hit rate. It must not reappear anywhere.
         assert not re.search(r"uptime_hours\s*\|\|\s*0\s*\)\s*/\s*24", html)
 
 
-class TestRecentRequestsTable:
-    def test_seven_columns_present(self, html):
-        table_block = html[html.find('id="recentTable"') : html.find('id="recentTable"') + 1200]
-        for column in ("Time", "Client", "Model", "Tokens in", "Tokens out", "Savings", "Origin"):
-            assert f">{column}<" in table_block
+class TestRerouteAndHandoffsPanel:
+    def test_wired_to_reroute_scan_and_handoff_endpoints(self, html):
+        assert "/v1/reroute/scan" in html
+        assert "/v1/paks/handoffs" in html
 
-    def test_recent_table_reads_from_recent_endpoint(self, html):
+    def test_radar_and_paks_tabs_with_copy_actions(self, html):
+        assert 'id="rr-tab-radar"' in html
+        assert 'id="rr-tab-paks"' in html
+        assert "__copySeed" in html
+        assert "__copyRrCmd" in html
+
+
+class TestFlightRecorderTabs:
+    def test_recent_table_columns_and_endpoint(self, html):
+        table_block = html[html.find('id="recentTable"') : html.find('id="recentTable"') + 1600]
+        for column in (
+            "Time",
+            "Model",
+            "Uncached In",
+            "Cache Read",
+            "Cache Write",
+            "Out",
+            "Cost",
+            "Latency",
+            "Origin",
+            "Session",
+        ):
+            assert f">{column}<" in table_block
         assert "/recent?limit=20" in html
 
+    def test_sessions_guard_and_compaction_tabs_present(self, html):
+        assert 'id="sessionsTable"' in html
+        assert 'id="guard-policy-grid"' in html
+        assert 'id="compaction-grid"' in html
+        assert "/metrics/dashboard" in html
+        assert "/v1/spend-guard/summary" in html
 
-class TestPerformanceBudget:
-    def test_refresh_interval_is_5s_not_30s(self, html):
+    def test_tip_directive_chips_present(self, html):
+        for directive in (
+            "[TIP: allow=once]",
+            "[TIP: reroute=skip]",
+            "[TIP: max=$5]",
+            "[TIP: estimate=on]",
+            "[TIP: cancel]",
+        ):
+            assert directive in html
+
+
+class TestPerformanceAndIsolation:
+    def test_refresh_interval_is_5s_and_pauses_when_hidden(self, html):
         match = re.search(r"REFRESH_INTERVAL\s*=\s*(\d+)", html)
         assert match, "REFRESH_INTERVAL not found"
         assert int(match.group(1)) == 5000
+        assert "document.hidden" in html
+
+    def test_non_blocking_fetches_with_abort_timeout(self, html):
+        assert "AbortController" in html
+        # Heavy /metrics/dashboard fetch must stay isolated from KPI/audit/reroute renders
+        assert "pDash.then(" in html
+        assert "Promise.all([pHealth, pStatus, pStats, pCacheStats, pDash" not in html
 
     def test_no_external_resource_references(self, html):
         assert "http://" not in html
         assert "https://" not in html
-
-
-class TestModeSessionBreakdownRetained:
-    def test_mode_panel_still_present(self, html):
-        assert 'id="mode-panel"' in html
-        assert 'id="sessionsTable"' in html

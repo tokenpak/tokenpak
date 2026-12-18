@@ -3,9 +3,10 @@
 
 import json
 import math
+from typing import Any, TextIO
 
 
-def finite_or_none(value):
+def finite_or_none(value: object) -> object:
     """Copy JSON containers, replacing non-finite float values with None."""
     if isinstance(value, float) and not math.isfinite(value):
         return None
@@ -16,9 +17,9 @@ def finite_or_none(value):
     return value
 
 
-def dumps(value, **kwargs):
+def dumps(value: object, **kwargs: Any) -> str:
     return json.dumps(finite_or_none(value), allow_nan=False, **kwargs)
 
 
-def dump(value, fp, **kwargs):
-    return json.dump(finite_or_none(value), fp, allow_nan=False, **kwargs)
+def dump(value: object, fp: TextIO, **kwargs: Any) -> None:
+    json.dump(finite_or_none(value), fp, allow_nan=False, **kwargs)
