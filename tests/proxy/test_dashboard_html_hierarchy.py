@@ -161,15 +161,15 @@ class TestFlightRecorderTabs:
         assert 'id="guard-policy-grid"' in html
         assert 'id="compaction-grid"' in html
         assert "/metrics/dashboard" in html
-        assert "/v1/guard/summary" in html
+        assert "/v1/spend-guard/summary" in html
 
-    def test_tpk_directive_chips_present(self, html):
+    def test_tip_directive_chips_present(self, html):
         for directive in (
-            "[TPK: allow=once]",
-            "[TPK: reroute=skip]",
-            "[TPK: max=$5]",
-            "[TPK: estimate=on]",
-            "[TPK: cancel]",
+            "[TIP: allow=once]",
+            "[TIP: reroute=skip]",
+            "[TIP: max=$5]",
+            "[TIP: estimate=on]",
+            "[TIP: cancel]",
         ):
             assert directive in html
 
