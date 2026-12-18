@@ -334,15 +334,16 @@ except ValueError:
 # ---------------------------------------------------------------------------
 # Per-(provider, session) outbound concurrency limiter.
 #
-# With session-isolated upstream clients, each session holds its own HTTP/2
-# connection to the provider, so each session gets its own independent
-# concurrency slot. This semaphore now caps parallelism *within* each
-# session (mirroring the native-CLI topology where one CLI process talks
-# on one connection, which typically allows a small number of multiplexed
-# streams). Keying by (provider, session_key) prevents session A's burst
-# from blocking session B.
+# This semaphore caps parallelism *within* each session. Keying by
+# (provider, session_key) prevents session A's burst from blocking session B.
+# Requests without a session header share one entry per provider.
+#
+# The default equals the connection pool's own hard cap (64 clients), so it
+# does not slow a session that runs many subagents at once: one coding session
+# can have more than 20 requests in flight. Set TOKENPAK_UPSTREAM_CONCURRENCY
+# to apply a lower limit to each session.
 # ---------------------------------------------------------------------------
-_UPSTREAM_CONCURRENCY: int = int(os.environ.get("TOKENPAK_UPSTREAM_CONCURRENCY", "3"))
+_UPSTREAM_CONCURRENCY: int = int(os.environ.get("TOKENPAK_UPSTREAM_CONCURRENCY", "64"))
 _UPSTREAM_ACQUIRE_TIMEOUT: float = float(os.environ.get("TOKENPAK_UPSTREAM_ACQUIRE_TIMEOUT", "30"))
 
 import threading as _threading
@@ -362,11 +363,34 @@ _upstream_sem_last_activity: dict[tuple[str, str], float] = {}
 # allowing up to 2x the per-(provider, session) concurrency cap. Deferring
 # eviction until the entry has been idle far longer than any fetch→acquire
 # window (bounded by the acquire timeout) removes the race in practice while
-# still bounding memory growth from high-churn ip:port-derived session keys.
+# still bounding memory growth from short-lived session keys.
 _UPSTREAM_SEM_IDLE_EVICT_SECONDS: float = max(
     float(os.environ.get("TOKENPAK_UPSTREAM_SEM_IDLE_EVICT_SECS", "600")),
     2.0 * _UPSTREAM_ACQUIRE_TIMEOUT,
 )
+
+
+# Session key of requests that carry no session header.
+_SHARED_SESSION_KEY = "_shared"
+
+
+def _upstream_session_key(headers: Any) -> str:
+    """Return the key that groups a request with the rest of its session.
+
+    An explicit proxy session header wins, then the session headers that
+    clients send (Claude Code, Codex), then a correlation ID. The client's
+    address is not used: each request arrives on its own TCP connection, so
+    its port names the request and not the session.
+    """
+    from .request_pipeline import _resolve_session_id
+
+    candidates = (
+        headers.get("x-tokenpak-session-id"),
+        headers.get("x-session-id"),
+        _resolve_session_id(headers, ""),
+        headers.get("x-correlation-id"),
+    )
+    return next((c.strip() for c in candidates if c and c.strip()), _SHARED_SESSION_KEY)
 
 
 def _get_upstream_semaphore(
@@ -378,7 +402,7 @@ def _get_upstream_semaphore(
     provider (legacy behavior) — used for callers that haven't opted into
     session isolation.
     """
-    key = (provider or "_unknown", session_key or "_shared")
+    key = (provider or "_unknown", session_key or _SHARED_SESSION_KEY)
     with _upstream_sem_lock:
         sem = _upstream_semaphores.get(key)
         if sem is None:
@@ -412,11 +436,11 @@ def _upstream_inflight_delta(provider: str, delta: int, session_key: str | None 
     returns to zero — that raced with acquisition (see the eviction-window
     comment above) and allowed 2x the concurrency cap. Instead, zero-count
     entries are swept only after _UPSTREAM_SEM_IDLE_EVICT_SECONDS without
-    activity, which still reclaims the memory that high-churn ip:port session
+    activity, which still reclaims the memory that short-lived session
     keys would otherwise leak (entries are recreated lazily on the next
     request for the same key).
     """
-    key = (provider or "_unknown", session_key or "_shared")
+    key = (provider or "_unknown", session_key or _SHARED_SESSION_KEY)
     now = time.monotonic()
     with _upstream_sem_lock:
         count = max(0, _upstream_inflight.get(key, 0) + delta)
@@ -3426,31 +3450,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _client_headers_sent = False
 
         # ── Per-session upstream client key ──────────────────────────────
-        # Derive a stable identifier for this incoming connection so the
-        # connection pool can hand us a dedicated httpx.Client (and thus a
-        # dedicated HTTP/2 connection to upstream) for this session. This
-        # mirrors the native Claude CLI topology, where each CLI process
-        # maintains its own persistent upstream connection — so N concurrent
-        # companion sessions get N independent concurrency slots at the
-        # provider instead of multiplexing into one. Prefer an explicit
-        # session header if the client sent one; else fall back to the
-        # (ip, port) tuple of the incoming TCP connection, which is unique
-        # per TCP connection from each CLI process.
-        _session_key: str | None = None
-        for _h in ("x-tokenpak-session-id", "x-session-id", "x-correlation-id"):
-            _val = self.headers.get(_h)
-            if _val:
-                _session_key = _val.strip()
-                break
-        if not _session_key and self.client_address:
-            _session_key = f"{self.client_address[0]}:{self.client_address[1]}"
+        # The connection pool keeps upstream connections per session, so the
+        # next turn reuses one instead of making a new TLS handshake. Requests
+        # that run at the same time never share a connection.
+        _session_key = _upstream_session_key(self.headers)
 
         # ── Outbound concurrency gate ────────────────────────────────────
-        # Bounded semaphore per upstream provider. When the limit is
-        # saturated (e.g. 5 companion sessions all firing at once and
-        # TOKENPAK_UPSTREAM_CONCURRENCY=3), extra requests wait briefly
-        # here instead of piling onto Anthropic simultaneously. Blocks
-        # for up to TOKENPAK_UPSTREAM_ACQUIRE_TIMEOUT seconds, then 503s.
+        # Bounded semaphore per (provider, session). When a session has
+        # TOKENPAK_UPSTREAM_CONCURRENCY requests in flight, its next request
+        # waits here for up to TOKENPAK_UPSTREAM_ACQUIRE_TIMEOUT seconds,
+        # then gets a 503.
         _sem_provider = _upstream_provider or provider_from_url(target_url)
         if should_log and is_model_request and body and self._guard_accounting.store is not None:
             try:
@@ -3479,8 +3488,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             f"(>{_UPSTREAM_CONCURRENCY} in flight). Retry shortly."
                         ),
                         "hint": (
-                            "Raise TOKENPAK_UPSTREAM_CONCURRENCY or reduce the "
-                            "number of concurrent companion sessions."
+                            "Raise TOKENPAK_UPSTREAM_CONCURRENCY or run fewer "
+                            "requests at the same time in this session."
                         ),
                     }
                 }

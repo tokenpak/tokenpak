@@ -35,6 +35,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import cached_property
 from typing import Sequence, TypeVar
 
 from tokenpak.core.contracts.session_economics import (
@@ -172,6 +173,18 @@ class HistorySession:
     def turns(self) -> int:
         return len(self.turn_costs)
 
+    @cached_property
+    def signature(self) -> tuple[str, str, str, int, float, tuple[float, ...]]:
+        """Content key for the readiness cache; every forecast reads it."""
+        return (
+            self.model,
+            self.effort,
+            self.ended_at.isoformat(),
+            self.turns,
+            round(self.total, 3),
+            tuple(round(c, 3) for c in self.turn_costs),
+        )
+
 
 @dataclass(frozen=True)
 class CellReadiness:
@@ -239,9 +252,27 @@ class _CorpusEntry:
     session: HistorySession
 
 
+@dataclass(frozen=True)
+class _Corpus:
+    """Parsed ledger history, with what a later append needs to extend it."""
+
+    entries: tuple[_CorpusEntry, ...]
+    #: Every eligible session is in ``entries``; none was dropped by a cap.
+    complete: bool
+    #: Every stored session ID equals its trimmed form, so an exact match on
+    #: the column finds all rows of a session.
+    exact_ids: bool
+
+
+#: (newest row id, row count, newest row's session ID, newest row's timestamp)
+_LedgerFingerprint = tuple[int, int, str, str]
+
 _CACHE_LOCK = threading.Lock()
-#: db_path -> (fingerprint, corpus entries). Bounded small; process-local.
-_CORPUS_CACHE: dict[str, tuple[tuple[int, int], tuple[_CorpusEntry, ...]]] = {}
+#: Held for a whole corpus read: concurrent callers wait for one parse instead
+#: of each running their own.
+_CORPUS_READ_LOCK = threading.Lock()
+#: db_path -> (fingerprint, corpus). Bounded small; process-local.
+_CORPUS_CACHE: dict[str, tuple[_LedgerFingerprint, _Corpus]] = {}
 #: One participant's (model, effort, ended_at, turns, total, turn_costs) tuple.
 _ParticipantSignature = tuple[tuple[str, str, str, int, float, tuple[float, ...]], ...]
 #: (db_path, cell key, cell signature, pool signature) -> readiness.
@@ -250,12 +281,32 @@ _ReadinessCacheKey = tuple[
 ]
 _READINESS_CACHE: dict[_ReadinessCacheKey, CellReadiness] = {}
 _CORPUS_CACHE_MAX = 4
+#: Above this many changed sessions, one full parse replaces the per-session reads.
+_MAX_EXTENDED_SESSIONS = 64
 _READINESS_CACHE_MAX = 32
 
 
-def _ledger_fingerprint(conn: sqlite3.Connection) -> tuple[int, int]:
-    row = conn.execute("SELECT COALESCE(MAX(id), 0), COUNT(*) FROM requests").fetchone()
-    return int(row[0] or 0), int(row[1] or 0)
+def _ledger_fingerprint(conn: sqlite3.Connection) -> _LedgerFingerprint:
+    count = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+    newest = conn.execute(
+        "SELECT id, session_id, timestamp FROM requests ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if newest is None:
+        return 0, 0, "", ""
+    return int(newest[0] or 0), int(count), str(newest[1]), str(newest[2])
+
+
+def _only_appended(
+    conn: sqlite3.Connection, before: _LedgerFingerprint, after: _LedgerFingerprint
+) -> bool:
+    """Whether *after* is the *before* ledger plus rows with newer ids."""
+    old = conn.execute(
+        "SELECT session_id, timestamp FROM requests WHERE id = ?", (before[0],)
+    ).fetchone()
+    if old is None or (str(old[0]), str(old[1])) != before[2:]:
+        return False
+    added = conn.execute("SELECT COUNT(*) FROM requests WHERE id > ?", (before[0],)).fetchone()[0]
+    return after[1] == before[1] + int(added)
 
 
 def _connect_ro(path: str) -> sqlite3.Connection:
@@ -279,7 +330,8 @@ def _connect_ro(path: str) -> sqlite3.Connection:
     return conn
 
 
-def _parse_corpus(conn: sqlite3.Connection) -> tuple[_CorpusEntry, ...]:
+def _corpus_query(conn: sqlite3.Connection, *, one_session: bool = False) -> str:
+    """Pick the static corpus query that matches this ledger's columns."""
     available = {str(row[1]) for row in conn.execute("PRAGMA table_info(requests)").fetchall()}
     projections = (
         _CORPUS_QUERY_WITH_PROVIDER
@@ -292,7 +344,13 @@ def _parse_corpus(conn: sqlite3.Connection) -> tuple[_CorpusEntry, ...]:
             "reasoning_effort_raw" in available,
         )
     ]
-    rows = conn.execute(query).fetchall()
+    if one_session:
+        query = query.replace(" ORDER BY ", " AND session_id = ? ORDER BY ")
+    return query
+
+
+def _corpus_entries(rows: list[sqlite3.Row]) -> list[_CorpusEntry]:
+    """Build one entry per eligible session from rows in ledger time order."""
     grouped: dict[str, list[sqlite3.Row]] = {}
     for row in rows:
         sid = str(row["session_id"]).strip()
@@ -335,7 +393,17 @@ def _parse_corpus(conn: sqlite3.Connection) -> tuple[_CorpusEntry, ...]:
                 ),
             )
         )
-    entries.sort(key=lambda e: e.session.ended_at)
+    return entries
+
+
+def _ended_order(entry: _CorpusEntry) -> tuple[datetime, str]:
+    # The ID settles equal end times, so the order does not depend on whether
+    # an entry came from a full parse or from a later append.
+    return entry.session.ended_at, entry.session_id
+
+
+def _retained_corpus(entries: list[_CorpusEntry], *, complete: bool, exact_ids: bool) -> _Corpus:
+    entries = sorted(entries, key=_ended_order)
     # Retain newest MAX_SESSIONS per (model, effort) cell so one high-volume
     # model cannot starve lower-volume models out of calibration, while still
     # bounding total memory deterministically.
@@ -345,17 +413,75 @@ def _parse_corpus(conn: sqlite3.Connection) -> tuple[_CorpusEntry, ...]:
     retained: list[_CorpusEntry] = []
     for cell_entries in by_cell.values():
         retained.extend(cell_entries[-MAX_SESSIONS:])
-    retained.sort(key=lambda e: e.session.ended_at)
-    return tuple(retained[-(MAX_SESSIONS * 4) :])
+    retained.sort(key=_ended_order)
+    kept = tuple(retained[-(MAX_SESSIONS * 4) :])
+    return _Corpus(kept, complete and len(kept) == len(entries), exact_ids)
+
+
+def _parse_corpus(conn: sqlite3.Connection) -> _Corpus:
+    rows = conn.execute(_corpus_query(conn)).fetchall()
+    exact_ids = all(raw == str(raw).strip() for raw in {row["session_id"] for row in rows})
+    return _retained_corpus(_corpus_entries(rows), complete=True, exact_ids=exact_ids)
+
+
+def _extend_corpus(conn: sqlite3.Connection, cached: _Corpus, after_id: int) -> _Corpus | None:
+    """Re-read only the sessions that have rows newer than *after_id*.
+
+    Returns what a full parse would return, or None when only a full parse can.
+    """
+    changed = {
+        row[0]
+        for row in conn.execute(
+            "SELECT DISTINCT session_id FROM requests WHERE id > ? "
+            "AND session_id IS NOT NULL AND TRIM(session_id) != ''",
+            (after_id,),
+        )
+    }
+    if (
+        not cached.exact_ids
+        or len(changed) > _MAX_EXTENDED_SESSIONS
+        or any(raw != str(raw).strip() for raw in changed)
+    ):
+        return None
+    query = _corpus_query(conn, one_session=True)
+    fresh = {
+        entry.session_id: entry
+        for sid in changed
+        for entry in _corpus_entries(conn.execute(query, (sid,)).fetchall())
+    }
+    if not cached.complete:
+        # A session that leaves its cell, or that ends earlier than before,
+        # makes room for one that a cap dropped. The cache does not have it.
+        for old in cached.entries:
+            if old.session_id not in changed:
+                continue
+            new = fresh.get(old.session_id)
+            if (
+                new is None
+                or (new.session.model, new.session.effort)
+                != (old.session.model, old.session.effort)
+                or new.session.ended_at < old.session.ended_at
+            ):
+                return None
+    kept = [entry for entry in cached.entries if entry.session_id not in changed]
+    return _retained_corpus([*kept, *fresh.values()], complete=cached.complete, exact_ids=True)
 
 
 def _corpus_for(monitor_db_path: str) -> tuple[_CorpusEntry, ...]:
     """Fingerprint-cached parsed corpus; identical to an uncached parse.
 
-    The fingerprint (max id, row count) changes on any ledger append, so a
-    hit can only serve data equal to what a fresh parse would produce —
-    determinism and the non-self-metering claims are unaffected.
+    The fingerprint changes on any ledger append, so a hit can only serve data
+    equal to what a fresh parse would produce — determinism and the
+    non-self-metering claims are unaffected. After an append only the sessions
+    with new rows are read again. Any other change to the ledger, such as
+    deleted rows or a replaced file, causes a full parse.
     """
+    with _CORPUS_READ_LOCK:
+        return _read_corpus(monitor_db_path)
+
+
+def _read_corpus(monitor_db_path: str) -> tuple[_CorpusEntry, ...]:
+    """Body of :func:`_corpus_for`. Caller holds ``_CORPUS_READ_LOCK``."""
     try:
         conn = _connect_ro(monitor_db_path)
         conn.row_factory = sqlite3.Row
@@ -376,9 +502,13 @@ def _corpus_for(monitor_db_path: str) -> tuple[_CorpusEntry, ...]:
                 fingerprint = _ledger_fingerprint(conn)
                 with _CACHE_LOCK:
                     cached = _CORPUS_CACHE.get(monitor_db_path)
-                    if cached is not None and cached[0] == fingerprint:
-                        return cached[1]
-                corpus = _parse_corpus(conn)
+                if cached is not None and cached[0] == fingerprint:
+                    return cached[1].entries
+                corpus = None
+                if cached is not None and _only_appended(conn, cached[0], fingerprint):
+                    corpus = _extend_corpus(conn, cached[1], cached[0][0])
+                if corpus is None:
+                    corpus = _parse_corpus(conn)
             finally:
                 try:
                     conn.execute("ROLLBACK")
@@ -393,7 +523,7 @@ def _corpus_for(monitor_db_path: str) -> tuple[_CorpusEntry, ...]:
         if len(_CORPUS_CACHE) >= _CORPUS_CACHE_MAX and monitor_db_path not in _CORPUS_CACHE:
             _CORPUS_CACHE.pop(next(iter(_CORPUS_CACHE)))
         _CORPUS_CACHE[monitor_db_path] = (fingerprint, corpus)
-    return corpus
+    return corpus.entries
 
 
 def read_history(
@@ -433,11 +563,10 @@ def _session_kys(s: HistorySession) -> tuple[tuple[int, float], ...]:
     out: list[tuple[int, float]] = []
     total = s.total
     spent = 0.0
-    for k, cost in enumerate(s.turn_costs, start=1):
+    # Stop before the final turn: nothing remains there, a degenerate sample.
+    for k, cost in enumerate(s.turn_costs[: min(s.turns - 1, KMAX)], start=1):
         spent += cost
-        if k >= s.turns:
-            break  # at the final turn nothing remains — degenerate sample
-        if k > KMAX or spent <= 0:
+        if spent <= 0:
             continue
         out.append((k, math.log(max(total / spent, 1.0))))
     return tuple(out)
@@ -759,17 +888,7 @@ def _source(readiness: CellReadiness) -> str:
 
 
 def _participants_signature(sessions: Sequence[HistorySession]) -> _ParticipantSignature:
-    return tuple(
-        (
-            s.model,
-            s.effort,
-            s.ended_at.isoformat(),
-            s.turns,
-            round(s.total, 3),
-            tuple(round(c, 3) for c in s.turn_costs),
-        )
-        for s in sessions
-    )
+    return tuple(s.signature for s in sessions)
 
 
 def _cached_readiness(
