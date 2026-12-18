@@ -8,6 +8,9 @@ from collections import Counter
 from contextlib import ExitStack
 
 import pytest
+
+pytest.importorskip("fastapi", exc_type=ModuleNotFoundError)
+
 from fastapi import Request
 from fastapi import routing as fastapi_routing
 from fastapi.testclient import TestClient
