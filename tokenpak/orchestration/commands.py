@@ -99,7 +99,6 @@ TOKENPAK_SUBCOMMANDS: frozenset[str] = frozenset(
         "openclaw",
         "optimize",
         "pak",
-        "pakplan",
         "permissions",
         "plan",
         "preview",

@@ -275,6 +275,13 @@ def _start_child(
         import os
         import tempfile
 
+        # Windows console scripts and virtual environments can start Python
+        # through one or two launchers. Report the interpreter PID independently
+        # over the subprocess pipe to validate the JSON file that it produced.
+        def pytest_terminal_summary(terminalreporter):
+            terminalreporter.write_line(f"temp-root interpreter pid={{os.getpid()}}")
+
+
         _root_lstat = os.lstat
         _roots_report = {str(roots_report)!r}
         try:
@@ -347,7 +354,9 @@ def _finish_child(proc: subprocess.Popen, report: Path) -> dict:
     assert "Exception ignored in atexit callback" not in err, err
     assert "1 passed" in out, out
     result = json.loads(report.read_text(encoding="utf-8"))
-    assert result["pid"] == proc.pid
+    assert f"temp-root interpreter pid={result['pid']}" in out.splitlines(), out
+    if os.name != "nt":
+        assert result["pid"] == proc.pid
     return result
 
 

@@ -119,8 +119,9 @@ def test_cli_receipt_raw_toggles_redaction(monkeypatch, tmp_path, capsys):
     assert redacted_payload["debug_pointer"]["present"] is True
     assert "path" not in redacted_payload["debug_pointer"]
     assert str(dest) not in redacted
+    assert json.dumps(str(dest)) not in redacted
 
     # --raw: surfaces the unredacted path.
     _run_cli(["debug", "receipt", rid, "--raw"])
     raw = capsys.readouterr().out
-    assert str(dest) in raw
+    assert json.loads(raw)["debug_pointer"]["path"] == str(dest)

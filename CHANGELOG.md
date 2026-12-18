@@ -6,6 +6,141 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.36.0] — 2026-12-17
+
+### Added
+
+- Unified `tokenpak gemini` companion launcher supporting Google Antigravity CLI (`agy`) and Google Gemini CLI (`gemini`), including MCP registration, cross-platform lifecycle hooks, `GEMINI.md`, bundled skills, `doctor`, `uninstall`, and `tokenpak integrate antigravity|gemini`. ([#736](https://github.com/tokenpak/tokenpak/pull/736))
+- Export model usage, cost forecasts and request journal snapshots with --json. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Use Messages, Chat Completions and Responses payloads with the local count, forecast and reroute endpoints and with tokenpak reroute check. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- `tokenpak budget clear` removes a limit without deleting spend history, `tokenpak budget alert` reads or changes the alert percentage, and `--json` reports are available on `budget status`, `budget show`, `budget history` and `cost show-budget`. `tokenpak cost --local` skips the live proxy session lookup. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- Inspect recent request receipts offline with tokenpak last and pipe compressed UTF-8 content with tokenpak compress --raw. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+
+### Fixed
+
+- File Paks created on Windows use portable paths and restore the original line endings and file bytes. ([#752](https://github.com/tokenpak/tokenpak/pull/752))
+- Saving two decisions for the same question at the same instant preserves both records. ([#760](https://github.com/tokenpak/tokenpak/pull/760))
+- Source installs and Windows builds use the bundled pricing catalog even when Git stores a symbolic link as text. ([#747](https://github.com/tokenpak/tokenpak/pull/747))
+- Embedding routing and dashboard settings work on systems without SIGHUP, including Windows. ([#753](https://github.com/tokenpak/tokenpak/pull/753))
+- Swap monitoring works on Windows, respects configured host labels and reports failed notification delivery accurately. ([#758](https://github.com/tokenpak/tokenpak/pull/758))
+- Python prompt builders include separators and truncation markers in the returned text budget, keep Unicode intact and report a single outcome per input block. ([#765](https://github.com/tokenpak/tokenpak/pull/765))
+- The server extra installs the Memory Guard probe on Windows and macOS. Minimal installs explain how to enable missing measurements. ([#778](https://github.com/tokenpak/tokenpak/pull/778))
+- Provider router detection for Gemini CLI streaming (`:streamGenerateContent`), token-counting (`:countTokens`), embedding (`:embedContent`), and `x-goog-api-key` requests. ([#736](https://github.com/tokenpak/tokenpak/pull/736))
+- `tokenpak claude` reads `--budget` only before `--`, forwards every other argument to Claude Code unchanged, and refuses a budget that is not a finite number of 0 or more. ([#736](https://github.com/tokenpak/tokenpak/pull/736))
+- `tokenpak -h <command>` and `tokenpak --help <command>` print help for that command instead of running it. ([#736](https://github.com/tokenpak/tokenpak/pull/736))
+- Vault indexing now handles short Windows file locks, reads multilingual blocks consistently and preserves the existing index when transcript import cannot read it. ([#779](https://github.com/tokenpak/tokenpak/pull/779))
+- The proxy retires idle session clients at their configured deadline even when consecutive requests share one clock tick. Active streams remain open. ([#764](https://github.com/tokenpak/tokenpak/pull/764))
+- Forecasts include complete spend windows beyond 10,000 transactions and read old budget databases without modifying them. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Usage, savings, leaderboard, daily report and telemetry API reports count the same local calendar days, so one day means today, and exclude future records. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Usage and leaderboard count requests in older monitor databases that have no latency or compression columns. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Request journal lookups and exports read request_id, tokens_in and tokens_out entries and find numeric IDs. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Local reports open databases on Windows extended-length and network paths and on paths that contain # or %. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Forecasts report spend too large to show instead of printing infinity, and show an overage under one cent as <$0.01. ([#757](https://github.com/tokenpak/tokenpak/pull/757))
+- Windows agent registries save repeated registrations, heartbeats and removals without losing the previous snapshot on a failed write. ([#756](https://github.com/tokenpak/tokenpak/pull/756))
+- Agent registry updates from several processes no longer lose registrations or heartbeats, and a damaged registry is left unchanged instead of being rewritten or pruned. ([#756](https://github.com/tokenpak/tokenpak/pull/756))
+- Local and Obsidian sync discover root notes, return portable paths, handle UTC cutoffs and preserve the order of links and embeds. ([#772](https://github.com/tokenpak/tokenpak/pull/772))
+- Index status and search read the active vault without creating a missing database or migrating an older one, including an index on a Windows share or an extended-length path. ([#766](https://github.com/tokenpak/tokenpak/pull/766))
+- Local keyword search retains only the leading matches, preserves citations for undecodable file names and keeps returned content within its token budget. ([#766](https://github.com/tokenpak/tokenpak/pull/766))
+- Local Messages counts and forecasts include tool conversations consistently, disclose the estimator and leave missing history databases untouched. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- With reroute enforce mode, a leading [TIP: reroute=skip] or [TIP: allow=once] continues a Responses request, as it does for Messages and Chat Completions. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- Cost totals, breakdowns, budgets and CSV exports reconcile recorded requests, flag incomplete prices and protect existing limits during updates. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- Budget alerts include spend exactly at the alert percentage, such as $4.52 of a $5.65 limit at 80% or records of $0.70 and $0.10 against a $1.00 limit. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- Cache reports account for provider input semantics and read a row whose total is the recorded input (rows from before 1.19.0, and rows whose provider usage source is unavailable or whose provider declares no cache semantics) as full input when its cache counts fit inside it, else as separate counts, and savings reports use provider cache-read counts, exclude client-managed cache hits where origin is recorded and leave requests without an estimated price out of dollar totals. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- Local prompt tools preserve provider request fields, respect optimization strategies and avoid counting overlapping savings twice. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- tokenpak stats reads recent local receipts when the proxy is offline and reports how many requests contributed to each average. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- tokenpak savings shows dollar figures as n/a in text and null in JSON when no request in the window has an estimated price, such as subscription traffic, and no longer reports a history with requests as empty. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- Request forecasts use provider cache totals, reject a model or session ID that UTF-8 cannot encode, and reroute reports show context utilization without reading stored prompt bodies. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- TokenPak Pro 0.7.1 PAK recall and plan preview keep working with this release, through a private module at the old `tokenpak.cli.commands.pakplan` path. The `tokenpak pakplan` command stays removed. ([#791](https://github.com/tokenpak/tokenpak/pull/791))
+- tokenpak context store with no action shows the toolkit status and exits 0, as tokenpak ica ctx did. ([#791](https://github.com/tokenpak/tokenpak/pull/791))
+
+### Changed
+
+- A blank TOKENPAK_OLLAMA_URL disables Ollama embedding discovery. Leave it unset to discover a server on the default local port. ([#753](https://github.com/tokenpak/tokenpak/pull/753))
+- Reroute forecasts now count tool inputs (including server and MCP tool calls and Chat `tool_calls` arguments), Chat function tool definitions, Responses `function_call_output`, thinking text, text documents, text from content-source documents, and search result sources and titles. In enforce mode, a request with large content of these kinds can pause with HTTP 402 where 1.35.0 continued. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- Reroute and local counts read the text inside tool, MCP and search results that hold block lists, and no longer count image or file data inside them as text. In enforce mode, a session with screenshots in tool results can continue where 1.35.0 paused with HTTP 402. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- Reroute also finds cache markers in nested positions, such as blocks inside tool results. In enforce mode, such a session counts as warm and can continue where 1.35.0 paused with HTTP 402. ([#775](https://github.com/tokenpak/tokenpak/pull/775))
+- The budget burn rate averages spend over the last seven days, including days with no spend, so the projection and the depletion date can be lower than in 1.35.0. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- MultiPak is now named PakRecall. The `pro.pak_recall.enabled` setting replaces `pro.multipak.enabled`, which is still read as a fallback, the PAK status reports `pak_recall_enabled` with `multipak_enabled` kept as an alias, and `MULTIPAK_CAPABILITIES` remains an alias of `PAK_RECALL_CAPABILITIES`. ([#787](https://github.com/tokenpak/tokenpak/pull/787))
+- tokenpak savings prices cache savings at each model's cache-read rate instead of the average request rate, so reported cache savings can be lower than in 1.35.0. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- tokenpak models counts today and the 29 earlier local dates, 30 instead of 31, and leaves out records dated after today, like the other local reports. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- Reroute reads each model's context window through the model registry, so context use of 70% or more now counts toward the decision, and in enforce mode it can turn a warn_reroute into a reroute that pauses the request with HTTP 402. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+
+### Compatibility
+
+- New decision IDs use the dec_ prefix and 32 hexadecimal characters. Existing shorter IDs remain valid. ([#760](https://github.com/tokenpak/tokenpak/pull/760))
+- Blocks with equal priority now keep insertion order. Compile report totals count the joined prompt, so they can differ from the sum of isolated block counts. ([#765](https://github.com/tokenpak/tokenpak/pull/765))
+- An agent registry with a malformed record, a duplicate key or a missing, boolean, negative or non-finite timestamp is now treated as damaged; updates refuse it and `tokenpak agent list` and `tokenpak agent match` exit 1 and name the problem instead of listing no agents. ([#756](https://github.com/tokenpak/tokenpak/pull/756))
+- On Windows, local and Obsidian sources report relative paths with "/" instead of "\"; update stored or compared paths. ([#772](https://github.com/tokenpak/tokenpak/pull/772))
+- When TOKENPAK_HOME is set, the registry no longer falls back to `.tokenpak/registry.db` in the working directory; pass that file with `--db` or move it to `<TOKENPAK_HOME>/registry.db`. ([#766](https://github.com/tokenpak/tokenpak/pull/766))
+- `tokenpak ica` is now `tokenpak context`: `tokenpak ica status`, `packcheck`, `eval`, `route-eval` and `hook` moved under `tokenpak context`, and `tokenpak ica ctx put` and `ctx resolve` became `tokenpak context store put` and `store resolve`. The `tokenpak.ica` package is now `tokenpak.context` (`ctp` became `codec`, `ctx` became `store`, `router` became `deferral_router`, `fidelity` kept its name). Renamed names include `CTPError` (now `HandoffCodecError`), `HybridPack` (`HybridPak`), `PulseGuard` (`EnvelopeGuard`) and `cognitive_induction_ratio` (`token_efficiency_gain`), and `tokenpak context status --json` reports `codec_version` instead of `ctp_version`. Signed envelopes made by 1.35.0 fail verification. The old command and package names are removed. ([#785](https://github.com/tokenpak/tokenpak/pull/785))
+- `BudgetTracker.get_status` raises `BudgetSettingsError` for a limit or alert percentage that `budget_config.yaml` would refuse, such as zero, NaN or infinity. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- `BudgetTracker.record_spend` raises `ValueError` for a negative, non-finite or boolean amount, which 1.35.0 stored. `BudgetConfig.from_dict` and `load_budget_config` raise `BudgetSettingsError` for invalid settings. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
+- `tokenpak pakplan preview`, `explain` and `report` are now `tokenpak pak plan preview`, `explain` and `report`. The `tokenpak pakplan` command is removed, and the `tokenpak tip conformance --json` check `capabilities.multipak_subset` is now `capabilities.pak_recall_subset`. ([#787](https://github.com/tokenpak/tokenpak/pull/787))
+- The savings cache_hit_rate field now counts successful requests with a cache read. Use cache-audit for token-weighted input reuse. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- tokenpak models --raw reports cost as null when no request for a model has an estimated price, and tokenpak stats --raw reports requests_errors as null when the proxy does not report an error count, where 1.35.0 reported 0. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- stats, models and cache-audit exit 1 with a read error when monitor.db exists but cannot be read, and cache-audit does the same when --db names a missing file, instead of reporting no data. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+
+### Known issues
+
+- TokenPak Pro 0.7.1 reads only pro.multipak.enabled. To turn on PakRecall in Pro, keep that key set until a Pro release reads pro.pak_recall.enabled. ([#791](https://github.com/tokenpak/tokenpak/pull/791))
+
+## [1.35.0] — 2026-12-16
+
+### Added
+
+- Opt-in context recovery, signed TIP checks, session progress estimates, advisory routing scenarios, forecast selection and paired cost evaluation. ([#746](https://github.com/tokenpak/tokenpak/pull/746))
+
+### Changed
+
+- The redesigned local dashboard lets you select time ranges, search recent requests, review Spend Guard warnings and blocks, and estimate savings from rerouting a session. ([#735](https://github.com/tokenpak/tokenpak/pull/735))
+- Raised the minimum Axios version for the source-only TypeScript SDK from 1.21.1 to 1.22.0. ([#737](https://github.com/tokenpak/tokenpak/pull/737))
+- The README and bundled documentation explain when TokenPak can help developers and teams. ([#743](https://github.com/tokenpak/tokenpak/pull/743))
+
+### Fixed
+
+- Reroute estimates and copied commands keep distinct session IDs separate. The dashboard explains when it cannot offer an exact command. ([#741](https://github.com/tokenpak/tokenpak/pull/741))
+- Compile latency checks now measure both commits on the same runner for every pull request. ([#694](https://github.com/tokenpak/tokenpak/pull/694))
+- Dashboard totals stay on the selected time window when responses arrive out of order, and missing summaries are marked unavailable. ([#748](https://github.com/tokenpak/tokenpak/pull/748))
+
+## [1.34.0] — 2026-12-11
+
+### Added
+
+- **Live split-pane TIP Control-Plane HUD (`tokenpak status --watch`)** and shared stdlib CLI visual helpers (`tokenpak/cli/_ui.py`) with `NO_COLOR`, `TERM=dumb`, non-TTY, and Windows cp1252-safe badges, aligned tables, thousands-formatted USD, and actionable next-step footers. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- **TIP Control-Plane web dashboard panels (`tokenpak/dashboard/index.html`)** — live **Spend Guard & Session Runway** (`POST /v1/messages/session-economics`), **Prompt-Cache Forensics (24h)** (`GET /v1/cache-audit?hours=24`), and **Session Reroute Handoff Paks** (`GET /v1/paks/handoffs`) with one-click **Copy seed** buttons; replaced placeholder zeros in `CLI`, `IDE`, and `cron` mode tabs with real live telemetry. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- **Estimated USD rewrite impact on cache invalidations** — `tokenpak cache-audit` and `GET /v1/cache-audit` estimate USD rewrite cost per invalidation cause when raw event rows do not record an explicit loss (`lost_savings_source: "estimated"`). ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- **`tokenpak setup` TIP Control-Plane options** — added `--reroute-mode {off,advise,enforce}` and `--budget-daily USD` flags and reframed onboarding around Spend Guard, Session Reroute, and Prompt-Cache Forensics. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+
+### Changed
+
+- Rebuilt `tokenpak demo` (and synced `README.md`) around the 3-pillar TIP Control-Plane offline fixture (Session Reroute break-even + Handoff Pak, Spend Guard HTTP `402`, Cache Audit, and optional compaction). ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- Upgraded `tokenpak reroute status` / `check` and `tokenpak cache-audit` terminal output with aligned tables, semantic status pills, and copy-pasteable next steps. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- Updated `docs/cli-reference.md` and `tokenpak/dashboard/README.md` to match the TIP Control-Plane CLI and dashboard. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+
+### Fixed
+
+- Fixed stale `OPENAI_PROXY_URL` default port (`8767` → `8766`) in `tokenpak/cli/commands/setup.py`. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+- Silenced stray `Could not load plugin` warnings for malformed non-dotted plugin entries in `tokenpak/plugins/registry.py`. ([#733](https://github.com/tokenpak/tokenpak/pull/733))
+
+## [1.33.0] — 2026-12-11
+
+### Added
+
+- **TIP Control-Plane Python SDK & 1-line drop-in wrappers (`tokenpak.sdk`)** — added `TokenPakClient` and `AsyncTokenPakClient` (`http://127.0.0.1:8766`), typed HTTP `402` exceptions (`SpendGuardBlockedError`, `SessionRerouteError`), `parse_control_plane_error()`, `parse_reroute_headers()`, `tip_directive()`, `prepend_tip_directive()`, and 1-line wrappers `wrap_anthropic()` / `wrap_openai()` (sync, async, streaming, and OpenAI Responses API). Upgraded `AnthropicAdapter` and `OpenAIAdapter` with typed `402` decoding, `X-TokenPak-Reroute*` header capture, optional `session_id`/`agent_id` headers, and `OpenAIAdapter.call_responses()`. ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+- **Proxy control-plane read endpoints** — added `GET /v1/cache-audit` (`?hours=24&model=&session_id=`) backed by `tokenpak.proxy.cache_audit.run_cache_audit` and `GET /v1/paks/handoffs` (`?limit=20&session_id=`) to query prompt-cache forensics and saved TIP-1.x Session Reroute Handoff Paks over HTTP. ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+- **Companion MCP control-plane tools & Handoff Pak resume** — added `check_reroute`, `cache_audit`, and `resolve_ctx` (Tier-1 selective pull from `tokenpak.ica.ContextStore`) with `core=False` for zero lean-profile prompt overhead, and upgraded `load_pak` to list and resume saved TIP-1.x reroute Handoff Paks (including `session_id="latest"`). ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+- **Formal TIP-1.x control-plane wire contracts & TypeScript SDK parity** — added `tokenpak.tip.control_plane_contract` (`SpendGuardBlockPayload`, `SessionReroutePayload`, `RerouteHeaderContract`, `CacheInvalidationReason`, `TIP_DIRECTIVE_KEYS`), registered `tip.spend-guard.v1` / `tip.reroute.v1` / `tip.cache.audit.v1`, officially registered `reroute` (`[TIP: reroute=skip]`) in `DIRECTIVE_REGISTRY`, and added `TokenPakControlClient` targeting `127.0.0.1:8766` to the TypeScript SDK (`sdk/`). ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
+### Fixed
+
+- Render shared CLI headings safely on legacy terminal encodings. ([#726](https://github.com/tokenpak/tokenpak/pull/726))
+- Keep readable entries intact in journal responses. ([#698](https://github.com/tokenpak/tokenpak/pull/698))
+- Run upstream retry policy tests in Windows CI. ([#723](https://github.com/tokenpak/tokenpak/pull/723))
+- Remove hardcoded agent names from `tokenpak.orchestration.handoff` (open by default with optional `allowed_agents` / `TOKENPAK_REGISTERED_AGENTS`) and align `packages/README.md`. ([#731](https://github.com/tokenpak/tokenpak/pull/731))
+
 ## [1.32.0] — 2026-12-10
 
 ### Added
