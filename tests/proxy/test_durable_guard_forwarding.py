@@ -502,3 +502,36 @@ def test_connect_tunnel_records_unmeasurable_coverage(domain):
         time.sleep(0.02)
     assert row[0] == 1 and row[1] is not None
     assert "forward_usage_unresolved" in _snapshot(domain)[1]["reason_codes"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_lost_idle_connection_does_not_block_later_requests(domain, monkeypatch, tmp_path, stream):
+    """A resend makes the row incomplete, and the guard then refuses all requests."""
+    path = tmp_path / "config.json"
+    config = json.loads(path.read_text())
+    config["spend_guard"].update(
+        rolling_caps_per_fleet_max_cost_usd=0,
+        rolling_caps_per_fleet_max_tokens_total=10_000_000,
+        rolling_caps_per_agent_max_tokens_total=0,
+    )
+    path.write_text(json.dumps(config))
+    proxy, upstream, *_ = domain
+    handler = upstream.RequestHandlerClass
+    answer = handler.do_POST
+
+    def do_POST(self):
+        self.requests = getattr(self, "requests", 0) + 1
+        if self.requests > 1:
+            self.close_connection = True  # the idle connection ends at the send
+            return
+        answer(self)
+
+    monkeypatch.setattr(handler, "protocol_version", "HTTP/1.1")
+    monkeypatch.setattr(handler, "do_POST", do_POST)
+    for _ in range(4):
+        status, body = _send(domain, stream=stream)
+        assert status == 200, body
+        assert proxy.monitor.flush(timeout=3)
+    with sqlite3.connect(proxy.monitor.db_path) as ledger:
+        rows = ledger.execute("SELECT guard_usage_complete FROM requests").fetchall()
+    assert rows == [(1,)] * 4
