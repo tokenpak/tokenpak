@@ -1,6 +1,7 @@
 import json
 import socket
 import threading
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
@@ -214,3 +215,18 @@ def test_admission_recovers_after_capacity_is_released():
     proxy._admission.release()
     assert proxy._admission.acquire(False)
     proxy._admission.release()
+
+
+def test_burst_of_connections_waits_in_the_listen_queue():
+    """Regression: past 5 waiting connections, each connect took 0.5 s or more."""
+    server = _ThreadedHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    clients = []
+    try:
+        # Nothing accepts, so every connection stays in the queue.
+        for _ in range(32):
+            clients.append(socket.create_connection(server.server_address, timeout=0.4))
+    finally:
+        for client in clients:
+            client.close()
+        server.server_close()
+    assert len(clients) == 32

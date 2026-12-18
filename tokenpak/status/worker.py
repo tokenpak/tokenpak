@@ -213,7 +213,7 @@ def main() -> int:
                 # A read that timed out still costs the proxy a full
                 # evaluation, so new activity must not start another one
                 # before the deadline.
-                retrying = not refresh(directory, proxy, routing)
+                retrying = refresh(directory, proxy, routing) is False
         except Exception as exc:
             # This process is a disposable display boundary. Never let an
             # unexpected observation error create a busy retry loop, and never

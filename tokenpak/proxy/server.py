@@ -1104,6 +1104,11 @@ class _ThreadedHTTPServer(HTTPServer):
 
     proxy_server: "ProxyServer"  # injected after construction
 
+    # Connections that wait to be accepted. The default of 5 is full when one
+    # session starts several agents at once; the operating system then retries
+    # each further connection after 0.5 to 1 second.
+    request_queue_size = 128
+
     def _peek_request_head(self, request: socket.socket) -> bytes:
         """Peek the request head without consuming bytes, under explicit bounds.
 
