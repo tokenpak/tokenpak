@@ -617,3 +617,344 @@ def test_reply_used_by_another_request_rolls_back_the_hold(cfg, monkeypatch):
     assert out.kind == "block" and out.http_status == 402
     # The hold was not consumed by the losing request.
     assert PendingStore(cfg.audit_db_path).get_by_id(held.pending_id).status == "pending"
+
+
+# ---------------------------------------------------------------------------
+# Shared writer and reader: each refusal path raises and leaves no bad state
+# ---------------------------------------------------------------------------
+
+
+def _fail_statements(monkeypatch, match) -> list[sqlite3.Connection]:
+    """Make ``execute`` raise ``match(sql)`` when it returns an exception.
+
+    Returns every connection opened while the patch is active, so a test can
+    check which ones were closed.
+    """
+    opened: list[sqlite3.Connection] = []
+
+    class FailingConnection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            exc = match(sql)
+            if exc is not None:
+                raise exc
+            return super().execute(sql, *args)
+
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        conn = real_connect(*args, factory=FailingConnection, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    return opened
+
+
+def _is_closed(conn: sqlite3.Connection) -> bool:
+    try:
+        conn.total_changes  # noqa: B018 - raises on a closed connection
+    except sqlite3.ProgrammingError:
+        return True
+    return False
+
+
+def _once(exc: BaseException, needle: str):
+    fired: list[str] = []
+
+    def match(sql: str):
+        if needle in sql and not fired:
+            fired.append(sql)
+            return exc
+        return None
+
+    return match, fired
+
+
+def _table_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE TABLE IF NOT EXISTS t (v INTEGER)")
+
+
+def test_transient_lock_while_enabling_wal_closes_the_writer_and_raises(cfg, monkeypatch):
+    match, fired = _once(sqlite3.OperationalError("database is locked"), "journal_mode")
+    opened = _fail_statements(monkeypatch, match)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked") as info:
+        with _sqlite.writer(cfg.audit_db_path, (_table_schema,)):
+            pytest.fail("the block ran on a writer that failed to open")
+    assert fired and _sqlite._is_transient(info.value)
+    assert len(opened) == 1 and _is_closed(opened[0])
+    # The next call opens a new writer and succeeds.
+    with _sqlite.writer(cfg.audit_db_path, (_table_schema,)) as conn:
+        conn.execute("INSERT INTO t VALUES (1)")
+    assert [r["v"] for r in _sqlite.query(cfg.audit_db_path, "SELECT v FROM t")] == [1]
+
+
+def test_wal_that_the_file_system_refuses_keeps_the_rollback_journal(cfg, monkeypatch):
+    match, fired = _once(sqlite3.OperationalError("not supported"), "journal_mode")
+    _fail_statements(monkeypatch, match)
+    with _sqlite.writer(cfg.audit_db_path, (_table_schema,)) as conn:
+        conn.execute("INSERT INTO t VALUES (1)")
+    assert fired
+    assert [r["v"] for r in _sqlite.query(cfg.audit_db_path, "SELECT v FROM t")] == [1]
+
+
+def test_writer_runs_each_schema_once_per_connection(cfg):
+    runs: list[int] = []
+
+    def schema(conn):
+        runs.append(1)
+        _table_schema(conn)
+
+    _sqlite.ensure_schema(cfg.audit_db_path, (schema,))
+    for value in range(3):
+        with _sqlite.writer(cfg.audit_db_path, (schema,)) as conn:
+            conn.execute("INSERT INTO t VALUES (?)", (value,))
+    assert len(runs) == 1
+
+
+def test_failed_schema_raises_rolls_back_and_runs_again_next_time(cfg):
+    runs: list[int] = []
+
+    def schema(conn):
+        runs.append(1)
+        conn.execute("BEGIN")
+        conn.execute("CREATE TABLE IF NOT EXISTS partial (v INTEGER)")
+        if len(runs) == 1:
+            raise RuntimeError("schema failed")
+        conn.execute("COMMIT")
+
+    with pytest.raises(RuntimeError, match="schema failed"):
+        with _sqlite.writer(cfg.audit_db_path, (schema,)):
+            pytest.fail("the block ran after its schema failed")
+    with sqlite3.connect(cfg.audit_db_path) as db:
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='partial'").fetchall() == []
+    db.close()
+    with _sqlite.writer(cfg.audit_db_path, (schema,)) as conn:
+        conn.execute("INSERT INTO partial VALUES (1)")
+    assert len(runs) == 2
+
+
+@pytest.mark.parametrize(
+    "error, keeps_writer",
+    [
+        (sqlite3.OperationalError("database is locked"), True),
+        (sqlite3.DatabaseError("database disk image is malformed"), False),
+    ],
+)
+def test_failed_begin_raises_without_running_the_block(cfg, monkeypatch, error, keeps_writer):
+    match, fired = _once(error, "BEGIN IMMEDIATE")
+    _fail_statements(monkeypatch, match)
+    _sqlite.ensure_schema(cfg.audit_db_path, (_table_schema,))
+    handle = _sqlite._handle(_sqlite._key(cfg.audit_db_path))
+    writer_before = handle.conn
+    ran: list[int] = []
+    with pytest.raises(type(error), match=str(error)):
+        with _sqlite.writer(cfg.audit_db_path, (_table_schema,)) as conn:
+            ran.append(1)
+            conn.execute("INSERT INTO t VALUES (1)")
+    assert fired and ran == []
+    assert (handle.conn is writer_before) is keeps_writer
+    assert _sqlite.query(cfg.audit_db_path, "SELECT v FROM t") == []
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        sqlite3.OperationalError("database is locked"),
+        sqlite3.DatabaseError("database disk image is malformed"),
+    ],
+)
+def test_ensure_schema_raises_a_database_error(cfg, error):
+    def schema(conn):
+        raise error
+
+    with pytest.raises(type(error), match=str(error)):
+        _sqlite.ensure_schema(cfg.audit_db_path, (schema,))
+    with pytest.raises(type(error), match=str(error)):
+        _sqlite.query(cfg.audit_db_path, "SELECT 1", (), (schema,))
+
+
+def test_ensure_schema_on_a_file_that_is_not_a_database_raises(tmp_path):
+    _sqlite.reset_for_testing()
+    path = tmp_path / "spend_guard.db"
+    path.write_bytes(b"not a database" * 100)
+    try:
+        with pytest.raises(sqlite3.DatabaseError):
+            _sqlite.ensure_schema(path, (_table_schema,))
+    finally:
+        _sqlite.reset_for_testing()
+
+
+def test_reader_that_fails_to_open_is_closed_and_not_reused(cfg, monkeypatch):
+    _sqlite.ensure_schema(cfg.audit_db_path, (_table_schema,))
+    match, fired = _once(sqlite3.OperationalError("disk I/O error"), "PRAGMA busy_timeout")
+    opened = _fail_statements(monkeypatch, match)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        _sqlite.query(cfg.audit_db_path, "SELECT v FROM t")
+    assert fired and len(opened) == 1 and _is_closed(opened[0])
+    assert _sqlite.query(cfg.audit_db_path, "SELECT v FROM t") == []
+
+
+def test_query_raises_a_failed_statement_and_drops_the_reader(cfg):
+    _sqlite.ensure_schema(cfg.audit_db_path, (_table_schema,))
+    assert _sqlite.query(cfg.audit_db_path, "SELECT v FROM t") == []
+    key = _sqlite._key(cfg.audit_db_path)
+    reader = _sqlite._LOCAL.readers[key][0]
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        _sqlite.query(cfg.audit_db_path, "SELECT v FROM missing")
+    assert key not in _sqlite._LOCAL.readers and _is_closed(reader)
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        _sqlite.query_one(cfg.audit_db_path, "SELECT v FROM missing")
+
+
+# ---------------------------------------------------------------------------
+# consume_held: a hold and its approval are used together, once
+# ---------------------------------------------------------------------------
+
+
+def _held_scope(cfg):
+    held = run(_continue_turn(), cfg)
+    assert held.kind == "block"
+    from tokenpak.proxy.spend_guard.approvals import scope_key
+
+    return held, ContextApprovals(cfg.audit_db_path), scope_key("session", MODEL, HEADERS)
+
+
+def test_consume_held_refuses_a_hold_that_is_no_longer_pending(cfg):
+    held, approvals, key = _held_scope(cfg)
+    assert approvals.consume_held(key, "first", held.pending_id) is True
+    assert approvals.consume_held(key, "second", held.pending_id) is False
+    # The refused call recorded nothing: its reply is still unused.
+    assert approvals.reply_used(key, "second") is False
+    assert approvals.consume_held(key, "third", "no-such-hold") is False
+    assert approvals.reply_used(key, "third") is False
+
+
+def test_consume_held_with_a_used_reply_raises_and_keeps_the_hold(cfg):
+    from tokenpak.proxy.spend_guard.approvals import ReplyClaimLost
+
+    held, approvals, key = _held_scope(cfg)
+    assert approvals.claim_reply(key, "used")
+    with pytest.raises(ReplyClaimLost):
+        approvals.consume_held(key, "used", held.pending_id)
+    assert PendingStore(cfg.audit_db_path).get_by_id(held.pending_id).status == "pending"
+
+
+# ---------------------------------------------------------------------------
+# One-request directives exclude persistent grants
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tip", ["[TIP: allow=15m max=$5] ", "[TIP: allow=session bypass=on] "])
+def test_persistent_grant_with_a_one_request_key_is_not_marked_spent(cfg, tip):
+    from tokenpak.proxy.spend_guard.tip_header import parse_tip_header
+
+    directive, _rest = parse_tip_header(f"{tip}hi")
+    assert directive is not None and orchestrator._one_request_tip(directive) is False
+    for turns in (1, 2, 3):
+        assert run(_small_chat_loop(turns, tip), cfg).tip_spent is False
+
+
+# ---------------------------------------------------------------------------
+# Advisory audit worker
+# ---------------------------------------------------------------------------
+
+
+class _LiveThread:
+    """A started thread that idles until ``stop``."""
+
+    def __init__(self) -> None:
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.stop.wait, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.stop.set()
+        self.thread.join(5)
+
+
+def _warn_row(path: str) -> None:
+    audit.write_audit_async(
+        path, event_type="warn", session_id="s", decision_str="warn", reason="r"
+    )
+
+
+def test_audit_worker_starts_when_none_is_running(cfg, monkeypatch):
+    import queue
+
+    monkeypatch.setattr(audit, "_QUEUE", queue.Queue(maxsize=audit._QUEUE_MAX))
+    monkeypatch.setattr(audit, "_WORKER", None)
+    _warn_row(cfg.audit_db_path)
+    assert audit._WORKER is not None and audit._WORKER.is_alive()
+    assert audit.flush_audit_queue(5.0) is True
+    rows = audit.query_recent(cfg.audit_db_path, limit=10)
+    assert [r["event_type"] for r in rows] == ["warn"]
+
+
+def test_dead_audit_worker_is_replaced(cfg, monkeypatch):
+    import queue
+
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join()
+    monkeypatch.setattr(audit, "_QUEUE", queue.Queue(maxsize=audit._QUEUE_MAX))
+    monkeypatch.setattr(audit, "_WORKER", dead)
+    _warn_row(cfg.audit_db_path)
+    assert audit._WORKER is not dead and audit._WORKER.is_alive()
+    assert audit.flush_audit_queue(5.0) is True
+    rows = audit.query_recent(cfg.audit_db_path, limit=10)
+    assert [r["event_type"] for r in rows] == ["warn"]
+
+
+def test_live_audit_worker_is_reused_without_taking_the_lock(monkeypatch):
+    live = _LiveThread()
+    try:
+
+        class NoLock:
+            def __enter__(self):
+                raise AssertionError("the start lock was taken for a live worker")
+
+            def __exit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(audit, "_WORKER", live.thread)
+        monkeypatch.setattr(audit, "_WORKER_LOCK", NoLock())
+        audit._ensure_worker()
+        assert audit._WORKER is live.thread
+    finally:
+        live.close()
+
+
+def test_worker_started_while_waiting_for_the_lock_is_not_started_again(monkeypatch):
+    live = _LiveThread()
+    real_lock = threading.Lock()
+    try:
+
+        class OtherThreadStartsIt:
+            """Another thread starts the worker while this one waits."""
+
+            def __enter__(self):
+                real_lock.acquire()
+                audit._WORKER = live.thread
+
+            def __exit__(self, *exc):
+                real_lock.release()
+                return False
+
+        monkeypatch.setattr(audit, "_WORKER", None)
+        monkeypatch.setattr(audit, "_WORKER_LOCK", OtherThreadStartsIt())
+        audit._ensure_worker()
+        assert audit._WORKER is live.thread
+    finally:
+        live.close()
+
+
+@pytest.mark.timeout(10)
+def test_flush_audit_queue_returns_false_at_its_timeout(monkeypatch):
+    import queue
+
+    stuck = queue.Queue(maxsize=audit._QUEUE_MAX)
+    stuck.put_nowait(("unused", {}))  # queued, never marked done
+    monkeypatch.setattr(audit, "_QUEUE", stuck)
+    started = time.monotonic()
+    assert audit.flush_audit_queue(0.05) is False
+    assert time.monotonic() - started < 5
