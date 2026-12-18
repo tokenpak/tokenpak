@@ -158,11 +158,11 @@ _WORD_RE = re.compile(r"[a-z0-9_]+")
 
 
 # ---------------------------------------------------------------------------
-# Risk-flag registry (PAKPlan-style, simple registered set for alpha)
+# Risk-flag registry (PakRecall-style, simple registered set for alpha)
 # ---------------------------------------------------------------------------
 
-# ``risk_flags`` is "registry-bound (PAKPlan risk_flag
-# registry)". The full PAKPlan registry is a later concern; for v0.1-alpha a
+# ``risk_flags`` is "registry-bound (PakRecall risk_flag
+# registry)". The full PakRecall registry is a later concern; for v0.1-alpha a
 # simple registered set is sufficient (this module's docstring + the packet say
 # so). Each flag maps to a severity; HIGH/CRITICAL flags are the ones that make a
 # corresponding missing-info gap *material* enough to block (Front Dock Rule).

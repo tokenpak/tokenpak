@@ -8,14 +8,12 @@ Covers:
   - Stats accuracy: token counts, savings %, compile time
 """
 
-import pytest
-
-pytest.importorskip("tokenpak.report", reason="module not available in current build")
 import json
 
 import pytest
-from tokenpak.pack import ContextPack, PackBlock
-from tokenpak.report import Action, CompileReport, Decision
+
+from tokenpak.compression.pack import ContextPack, PackBlock
+from tokenpak.compression.report import Action, CompileReport, Decision
 
 # ── Helpers ───────────────────────────────────────────────────────────────
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """TIP Context Package contract — packaged context for the current AI session.
 
-A ``ContextPackage`` is the bundle MultiPak hands to the current AI tool: it
+A ``ContextPackage`` is the bundle PakRecall hands to the current AI tool: it
 references one or more :class:`tokenpak.tip.pak.Pak` instances and declares
 the *delivery level* (how much of each Pak's content is included), the
 *coverage state* (whether the package fully satisfies the user's intent),

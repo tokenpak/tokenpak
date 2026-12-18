@@ -104,11 +104,11 @@ class RequiredFix(DispatchBaseModel):
 class ReviewerRiskFlag(DispatchBaseModel):
     """A risk surfaced by the reviewer.
 
-    ``id`` is registry-bound to the PAKPlan risk_flag registry (kept as a free
+    ``id`` is registry-bound to the PakRecall risk_flag registry (kept as a free
     string at v0.1-alpha; the registry itself is a separate concern).
     """
 
-    id: str = Field(description="PAKPlan risk_flag registry id")
+    id: str = Field(description="PakRecall risk_flag registry id")
     severity: RiskLevel
     notes: str = ""
 

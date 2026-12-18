@@ -5,8 +5,78 @@
 ```bash
 pip install tokenpak         # or: pip install -e .
 tokenpak claude              # launches Claude Code with companion active
+tokenpak codex               # launches Codex CLI with companion active
+tokenpak gemini              # launches Antigravity (agy) or Gemini CLI (gemini)
 tokenpak claude --print "Fix the auth bug in server.py"   # non-interactive
 ```
+
+### Antigravity & Gemini CLI (`tokenpak gemini`)
+
+`tokenpak gemini` integrates both **Google Antigravity CLI (`agy`)** and
+**Google Gemini CLI (`gemini`)** into the TokenPak companion:
+
+```bash
+tokenpak gemini                              # auto-detect: prefers agy, falls back to gemini
+tokenpak gemini --client antigravity         # explicitly launch Antigravity CLI (agy)
+tokenpak gemini --client gemini              # explicitly launch Gemini CLI (gemini)
+tokenpak gemini --install-only               # provision MCP, hooks, GEMINI.md, and skills
+tokenpak gemini doctor                       # verify installation for detected client(s)
+tokenpak gemini uninstall                    # cleanly remove TokenPak config (keeps user data)
+tokenpak gemini --budget 5.00 -p "Review PR" # daily budget cap + passthrough flags
+```
+
+What `tokenpak gemini` configures per client:
+
+| Surface | Antigravity (`agy` / Desktop / IDE) | Gemini CLI (`gemini`) |
+|---|---|---|
+| MCP server | `~/.gemini/config/mcp_config.json` (`tokenpak-companion`) | `~/.gemini/settings.json` (`mcpServers.tokenpak-companion`) |
+| Lifecycle hooks | `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) | `~/.gemini/settings.json` (`SessionStart`, `BeforeAgent`, `AfterAgent`) |
+| Global rules | `~/.gemini/GEMINI.md` (TokenPak block between `tokenpak-companion:begin`/`end` markers) | `~/.gemini/GEMINI.md` (same shared block) |
+| Bundled skills | `~/.gemini/config/skills/` | `~/.gemini/skills/` |
+| Proxy routing | `TOKENPAK_PROXY_URL` passed to MCP tools (`check_reroute`, `cache_audit`, etc.) | `GOOGLE_GEMINI_BASE_URL` routed to healthy local proxy (preserves inherited overrides) |
+
+Set `TOKENPAK_GEMINI_CLIENT=antigravity|gemini|auto` to pin a default client, or
+`TOKENPAK_ANTIGRAVITY_BINARY` / `TOKENPAK_GEMINI_BINARY` for non-PATH executables.
+
+TokenPak changes only what it can prove it wrote:
+
+- In `GEMINI.md` it owns only the block between its
+  `<!-- tokenpak-companion:begin sha256=... -->` and `<!-- tokenpak-companion:end -->`
+  marker lines, and only while the block's text still matches the digest in the
+  begin marker. Text around the block, line endings, examples in code fences,
+  and a block you edited are left as they are. When the file ends inside an
+  unclosed code fence or HTML comment, TokenPak adds no block (it would not be
+  read as rules) and `tokenpak gemini doctor` says why. Uninstall gives your
+  file back as it was and deletes `GEMINI.md` only when TokenPak created it.
+- In `settings.json`, `mcp_config.json` and `hooks.json` it records the digest of
+  each value it writes in `.tpk-companion/<file>.owned.json` beside the file.
+  A same-name MCP server or hook that TokenPak did not write, or one you edited
+  after install, is never replaced or removed; `tokenpak gemini doctor` reports
+  it as a warning. Uninstall removes an emptied `mcpServers`, `hooks` or event
+  list, or the whole file, only when TokenPak created it and it is still exactly
+  as TokenPak last wrote it; anything you wrote again, restored from a backup or
+  left after a failed write is kept.
+- Each update holds a lock (`.tpk-companion/<file>.lock`) across read,
+  merge and write, so two TokenPak processes never undo each other's change.
+  Lock files stay after `tokenpak gemini uninstall`, because removing a lock
+  file that another process waits on would break the lock.
+
+Arguments after `--` always go to the client: `tokenpak gemini -- doctor` runs
+the client with `doctor`, and `tokenpak gemini -- --install-only` launches it
+with `--install-only`. Startup output and `tokenpak gemini doctor` show proxy
+and gateway URLs with user info, path, query and fragment redacted; the client
+still receives the configured value.
+
+On Windows, TokenPak uses the same home folder as Gemini CLI (`USERPROFILE`).
+npm installs Gemini CLI as `gemini.cmd`, which runs through `cmd.exe`; `cmd.exe`
+would change or run arguments that hold `"`, `%`, `!`, `^`, `&`, `|`, `<`, `>`,
+`(`, `)` or a line break, so `tokenpak gemini` refuses to launch such a client
+with them (exit code 2) and sets nothing up.
+
+Checked on Windows 11 with Python 3.13.9 and stand-in `agy` and `gemini`
+executables; CI runs the tests on Ubuntu with Python 3.10 to 3.13. It was also
+run against Antigravity CLI 1.5.28. It has not been run against a real
+Gemini CLI.
 
 The companion starts, prints a startup banner to stderr, then execs into the
 `claude` binary with MCP tools, a settings overlay, and a system prompt
@@ -239,10 +309,10 @@ cost estimation and budget enforcement out-of-band in all profiles.
 | `vault_retrieve` | Fetch full vault block content and metadata by exact `block_id` or by path substring. |
 | `check_reroute` | Evaluate continue-vs-cold-start session economics (cache warmth, TTL cliff, topic drift) via `/v1/messages/reroute` and optionally emit a TIP Handoff Pak. |
 | `cache_audit` | Run read-only prompt-cache forensics over recent proxy traffic (`/v1/cache-audit`): hit rate, net savings, and top invalidation causes. |
-| `resolve_ctx` | Tier-1 selective pull for a content-addressed `ctx://<sha256>` artifact from the local ICA `ContextStore` with recipient ACL and SHA-256 verification. |
+| `resolve_ctx` | Tier-1 selective pull for a content-addressed `ctx://<sha256>` artifact from the local TokenPak `ContextStore` with recipient ACL and SHA-256 verification. |
 
 `vault_search` and `vault_retrieve` are relevance-ranked BM25 search/retrieval
-over indexed vault blocks. They are not structured Pak or MultiPak recall.
+over indexed vault blocks. They are not structured Pak or PakRecall recall.
 
 ### Tool parameters
 
