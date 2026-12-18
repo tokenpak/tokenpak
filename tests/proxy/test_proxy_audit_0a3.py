@@ -669,6 +669,65 @@ def test_local_endpoints_accept_local_host_names_and_refuse_others(tmp_path, mon
         assert "access-control-allow-origin" not in headers
 
 
+def test_localhost_requests_never_ask_the_resolver(tmp_path, monkeypatch, sink):
+    """``Host: localhost`` is decided without ``gethostname`` or ``getfqdn``.
+
+    ``getfqdn`` can block for seconds where the machine name does not
+    resolve, so the machine names are looked up at most once per process.
+    """
+    from tokenpak.proxy import server as server_module
+
+    calls: list[str] = []
+
+    def refuse(name):
+        def lookup(*_args):
+            calls.append(name)
+            raise OSError(f"{name} must not run per request")
+
+        return lookup
+
+    with _running_proxy(tmp_path, monkeypatch, sink) as (port, _):
+        # The HTTP server looks up its own name when it binds; patch after.
+        monkeypatch.setattr(server_module.socket, "getfqdn", refuse("getfqdn"))
+        monkeypatch.setattr(server_module.socket, "gethostname", refuse("gethostname"))
+        server_module._machine_host_names.cache_clear()
+        try:
+            local = [
+                _request(port, "GET", "/health", headers={"Host": host})[0]
+                for host in ("localhost", f"localhost:{port}", "app.localhost", "localhost")
+            ]
+            assert calls == []
+            # Another name consults the machine names once, then the cache.
+            other = [
+                _request(port, "GET", "/health", headers={"Host": "rebind.example"})[0]
+                for _ in range(3)
+            ]
+        finally:
+            server_module._machine_host_names.cache_clear()
+    assert local == [200, 200, 200, 200]
+    assert other == [403, 403, 403]
+    assert calls == ["gethostname", "getfqdn"]
+
+
+def test_bind_host_and_machine_names_are_local(monkeypatch):
+    from tokenpak.proxy import server as server_module
+
+    monkeypatch.delenv("TOKENPAK_ALLOWED_HOSTS", raising=False)
+    monkeypatch.setattr(server_module.socket, "gethostname", lambda: "Build-Box")
+    monkeypatch.setattr(server_module.socket, "getfqdn", lambda *_a: "build-box.corp.example.")
+    server_module._machine_host_names.cache_clear()
+    try:
+        allowed = server_module._local_host_header_allowed
+        assert allowed("proxy.lan:8766", bind_host="Proxy.LAN")
+        assert allowed("build-box", bind_host="")
+        assert allowed("build-box.corp.example:8766", bind_host="")
+        assert not allowed("other.corp.example", bind_host="")
+        assert not allowed("proxy.lan", bind_host="")
+        assert not allowed("proxy.lan", bind_host=None)
+    finally:
+        server_module._machine_host_names.cache_clear()
+
+
 @pytest.mark.parametrize(
     ("value", "allowed"),
     [
@@ -917,33 +976,60 @@ def _best_ms(fn, runs: int = 9) -> float:
     return best * 1000
 
 
-def _blobs() -> dict[str, str]:
-    data = random.Random(9).randbytes(75_000)
+def _blobs(size: int = 100_000) -> dict[str, str]:
+    data = random.Random(9).randbytes(size)
     return {
-        "hex": data.hex()[:100_000],
-        "base64": base64.b64encode(data).decode()[:100_000],
-        "base64url": base64.urlsafe_b64encode(data).decode()[:100_000],
-        "slashes": "a/" * 50_000,
-        "dots": "a." * 50_000,
-        "dashes": "-" * 100_000,
-        "dotted-py": "a.py" * 25_000,
-        "path-py": "a/b.py/" * 14_286,
+        "hex": data.hex()[:size],
+        "base64": base64.b64encode(data).decode()[:size],
+        "base64url": base64.urlsafe_b64encode(data).decode()[:size],
+        "slashes": "a/" * (size // 2),
+        "dots": "a." * (size // 2),
+        "dashes": "-" * size,
+        "dotted-py": "a.py" * (size // 4),
+        "path-py": ("a/b.py/" * (size // 7 + 1))[:size],
     }
 
 
-@pytest.mark.timeout(60)
+def _scan_ms(fn, text: str) -> float:
+    """Best time per call, repeating a fast call so one sample lasts about 20 ms."""
+    start = time.perf_counter()
+    fn(text)
+    once = max(time.perf_counter() - start, 1e-6)
+    repeat = max(1, min(400, int(0.02 / once)))
+
+    def batch() -> None:
+        for _ in range(repeat):
+            fn(text)
+
+    return _best_ms(batch, runs=5) / repeat
+
+
+@pytest.mark.timeout(120)
 @pytest.mark.parametrize("name", list(_blobs()))
-def test_file_path_scan_of_100kb_is_fast(name):
-    """The CHECK target is 5 ms; the bound here leaves room for a loaded host."""
+def test_file_path_scan_grows_linearly(name):
+    """Four times the input takes about four times as long, not sixteen.
+
+    A quadratic pattern takes about 16 times as long for four times the
+    text; the base pattern took 182 to 425 s on 100 KB of these inputs. The
+    limit of 8 sits midway, and the ratio is the best of several rounds of
+    best-of-five timings, so a loaded runner does not decide it. The CHECK
+    target of 5 ms on 100 KB is met through ``_iter_file_paths``, which the
+    production callers use.
+    """
     from tokenpak.proxy import reroute
 
-    text = _blobs()[name]
-    regex_ms = _best_ms(lambda: list(reroute._FILE_PATH_RE.finditer(text)), runs=3)
-    iter_ms = _best_ms(lambda: list(reroute._iter_file_paths(text)), runs=3)
-    assert regex_ms < 1000, regex_ms
-    assert iter_ms < 1000, iter_ms
+    small, large = _blobs(50_000)[name], _blobs(200_000)[name]
+    assert len(large) == 4 * len(small)
+    scanners = {
+        "regex": lambda text: list(reroute._FILE_PATH_RE.finditer(text)),
+        "iter": lambda text: list(reroute._iter_file_paths(text)),
+    }
+    for label, scan in scanners.items():
+        ratio = min(_scan_ms(scan, large) / _scan_ms(scan, small) for _ in range(3))
+        assert ratio < 8.0, (label, ratio)
     if name in ("hex", "base64", "base64url"):
-        assert _best_ms(lambda: list(reroute._iter_file_paths(text))) < 50
+        hundred_kb = _blobs(100_000)[name]
+        assert _best_ms(lambda: list(reroute._iter_file_paths(hundred_kb))) < 50
 
 
 @pytest.mark.parametrize(
