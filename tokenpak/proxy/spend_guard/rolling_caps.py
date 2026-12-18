@@ -368,7 +368,7 @@ def _query_recorded_usage(
         placeholders = ",".join("?" for _ in sessions)
         agent = conn.execute(
             f"SELECT {columns} FROM requests WHERE timestamp >= ? "
-            f"AND session_id IN ({placeholders})",
+            f"AND +session_id IN ({placeholders})",
             (cutoff_iso, *sessions),
         ).fetchone()
     return {
