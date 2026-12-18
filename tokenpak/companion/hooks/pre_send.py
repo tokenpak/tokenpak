@@ -64,6 +64,12 @@ def main() -> int:
     session_id = hook_input.get("session_id", "")
     transcript_path = hook_input.get("transcript_path", "")
     prompt_text = hook_input.get("prompt", "") or ""
+    raw_model = hook_input.get("model", "")
+    model_name = (
+        raw_model.encode("utf-8", errors="replace").decode("utf-8").strip()
+        if isinstance(raw_model, str)
+        else ""
+    )
 
     # Check if companion is enabled
     if os.environ.get("TOKENPAK_COMPANION_ENABLED", "1").lower() in ("0", "false", "no"):
@@ -144,7 +150,7 @@ def main() -> int:
     # detached singleton worker materialises it into both SQLite stores; the
     # budget reader includes pending intents, so there is no under-count gap.
     # Recorded AFTER the gate read above, so this cycle is counted exactly once.
-    _queue_pre_send(session_id, tokens_est, cost_est)
+    _queue_pre_send(session_id, tokens_est, cost_est, model=model_name)
 
     # Cost estimate to stderr (visible in TUI)
     if tokens_est > 0 and os.environ.get("TOKENPAK_COMPANION_SHOW_COST", "1") != "0":
@@ -234,7 +240,13 @@ def _journal_savings(
         _db.note_dropped_write(db_path, "journal_savings", exc)  # never fails the hook
 
 
-def _queue_pre_send(session_id: str, tokens_est: int, cost_est: float) -> None:
+def _queue_pre_send(
+    session_id: str,
+    tokens_est: int,
+    cost_est: float,
+    *,
+    model: str = "",
+) -> None:
     """Queue one replayable journal + cost intent; never fail the hook.
 
     SQLite is intentionally absent from this function.  The atomic intent is
@@ -260,6 +272,7 @@ def _queue_pre_send(session_id: str, tokens_est: int, cost_est: float) -> None:
             metadata_json=metadata_json,
             tokens_est=tokens_est,
             cost_est=cost_est,
+            model=model,
         )
         _db.request_async_pre_send_flush(base_dir)
     except Exception as exc:

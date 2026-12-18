@@ -292,19 +292,24 @@ def test_estimate_upsert_cannot_regress_to_older_event(tmp_path):
             _sqlite.ensure_costs_schema(conn)
             conn.execute(
                 _sqlite.COSTS_ESTIMATE_UPSERT_SQL,
-                (200.0, "2026-08-05", "ordered", 200, 0.02),
+                (200.0, "2026-08-05", "ordered", "gemini-4-neon", 200, 0.02),
             )
             conn.execute(
                 _sqlite.COSTS_ESTIMATE_UPSERT_SQL,
-                (100.0, "2026-08-05", "ordered", 100, 0.01),
+                (100.0, "2026-08-05", "ordered", "older-model", 100, 0.01),
+            )
+            # Newer event with empty model preserves existing recorded model.
+            conn.execute(
+                _sqlite.COSTS_ESTIMATE_UPSERT_SQL,
+                (300.0, "2026-08-05", "ordered", "", 300, 0.03),
             )
         row = conn.execute(
-            "SELECT timestamp, input_tokens, estimated_cost FROM companion_costs "
+            "SELECT timestamp, model, input_tokens, estimated_cost FROM companion_costs "
             "WHERE session_id = 'ordered'"
         ).fetchone()
     finally:
         conn.close()
-    assert row == (200.0, 200, 0.02)
+    assert row == (300.0, "gemini-4-neon", 300, 0.03)
 
 
 def test_journal_store_db_is_wal(tmp_path):

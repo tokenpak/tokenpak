@@ -49,7 +49,12 @@ def fake_proxy(monkeypatch):
     monkeypatch.delenv("TOKENPAK_PROXY_KEY", raising=False)
     monkeypatch.setattr(app_endpoints, "_get_journal_store", Mock())
 
-    def fake_get(path: str, params: dict[str, Any] | None = None):
+    def fake_get(
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 5.0,
+    ):
         params = params or {}
         if path == "/tpk/v1/budget":
             return 200, {
