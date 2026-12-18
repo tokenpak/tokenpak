@@ -14,6 +14,25 @@ Prompt caching reduces repeated prefix reads by up to 90%, so continuing a warm 
 
 ---
 
+## Session Reroute vs. `/compact` and Auto-Compaction
+
+Client-side compaction (`/compact` or automatic compaction) and TokenPak **Session Reroute** share the goal of shrinking a bloated prompt prefix, but they solve different problems and trigger at different points:
+
+| Mechanism | Scope & Trigger | Prompt Cache Impact | Best Fit |
+|-----------|-----------------|---------------------|----------|
+| **Manual `/compact`** | Summarizes prior turns **in-place** inside the current session when you choose. | One-time prefix reset (single cache miss/rewrite), then cache warms back up on the smaller summary. | Staying on the **same task/thread** at a clean milestone boundary before hitting auto-compaction. |
+| **Auto-compaction** | Summarizes prior turns **in-place** automatically once the client nears its context-window ceiling (e.g., 90%+). | Same one-time prefix reset, but triggered reactively — often mid-edit and only after dragging a huge prefix for many turns. | Safety net when you don't compact manually. |
+| **TokenPak Session Reroute** | Cold-starts a **fresh session** seeded with a structured **TIP Handoff Pak** when expired cache TTL, topic drift, or deep history makes continuing more expensive. | One-time fresh prefix write on a minimal seed prompt, with **zero residual summary noise** from prior unrelated tasks. | **Topic pivots**, **expired-cache rewrites**, **cross-model / cross-client handoffs**, or starting a clean follow-up task with only durable decisions carried forward. |
+
+### Key benefits of Reroute over compaction alone
+
+- **Acts before context-ceiling bloat:** Auto-compaction waits until the window is nearly full; Session Reroute evaluates continue-vs-cold-start economics on every proxied turn and catches expired-cache rewrite penalties and off-topic pivots early.
+- **No residual topic noise:** Compaction compresses everything in the current thread into one rolling summary, which still carries stale context after a task pivot. A cold-start Handoff Pak keeps only the active goal, decisions, and references.
+- **Portable across models and clients:** Because a TIP Handoff Pak is stored locally (`<home>/paks/handoffs/`), you can resume in a different session, model tier, or agent client rather than staying tied to the original conversation.
+- **Predictable cache tradeoffs:** Both `/compact` (manual or automatic) and Session Reroute invalidate the old prefix once — the win is paying a small cache write on a compact prefix instead of paying repeated reads or a full `1.25×` expired-cache rewrite on a 90%-full history.
+
+---
+
 ## Modes (mirrors TIP Spend Guard)
 
 | Mode | Behavior |
