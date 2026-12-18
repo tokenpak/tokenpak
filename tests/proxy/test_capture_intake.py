@@ -188,6 +188,36 @@ def test_forward_to_daemon_round_trip(active_daemon):
     assert got["content"] == "captured text"
 
 
+def test_forward_to_daemon_sends_the_daemon_token(monkeypatch, tmp_path, active_daemon):
+    import tokenpak.licensing.daemon_probe as probe
+
+    info = tmp_path / "token.sock-info"
+    info.write_text(json.dumps({"port": active_daemon.port, "auth_token": "run-token_1"}))
+    monkeypatch.setattr(probe, "sock_info_path", lambda *a, **k: info)
+    monkeypatch.setenv(ci.ENABLE_ENV, "1")
+    body = json.dumps({"content": [{"type": "text", "text": "answer"}]}).encode()
+    hdrs = _Hdrs(
+        {
+            ci.OPTIN_HEADER: "opt-in",
+            "Authorization": "Bearer should-not-leak",
+            "X-TokenPak-Daemon-Token": "callers-own-value",
+        }
+    )
+
+    result = ci._run_capture(hdrs, body, "claude-x")
+
+    assert result is not None and result["status"] == 201
+    sent = active_daemon.requests[0]["headers"]
+    assert sent["x-tokenpak-daemon-token"] == "run-token_1"
+    assert "authorization" not in sent
+
+
+def test_forward_to_daemon_sends_no_token_to_a_daemon_without_one(active_daemon):
+    result = ci.forward_to_daemon(ci.build_capture_payload("text"))
+    assert result is not None and result["status"] == 201
+    assert "x-tokenpak-daemon-token" not in active_daemon.requests[0]["headers"]
+
+
 @pytest.mark.parametrize("state", ["unavailable", "tip_mismatch"])
 def test_forward_noop_when_daemon_is_not_active(monkeypatch, state):
     import tokenpak.licensing.daemon_probe as probe

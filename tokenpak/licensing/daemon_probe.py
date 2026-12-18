@@ -43,6 +43,9 @@ _PROBE_TIMEOUT_SEC = 0.5
 _MAX_HEALTH_BODY_BYTES = 65_536
 _MAX_SOCK_INFO_BYTES = 8_192
 _SERVICE_IDENTITY = "tokenpak-paid-daemon"
+_SOCK_INFO_TOKEN_KEY = "auth_token"
+#: Request header that carries the daemon's per-run token.
+DAEMON_TOKEN_HEADER = "X-TokenPak-Daemon-Token"
 
 
 class _DeadlineSocket(socket.socket):
@@ -84,6 +87,22 @@ def sock_info_path() -> Path:
     from tokenpak import _paths
 
     return _paths.under("pro", "daemon.sock-info")
+
+
+def daemon_auth_headers(info: Any) -> dict[str, str]:
+    """Headers that authenticate a local caller to the Pro daemon.
+
+    A daemon that protects its mutating endpoints publishes a per-run token
+    under ``auth_token`` in sock-info, a file only the daemon's user can read.
+    Returns no header when there is no usable token: an older daemon publishes
+    none and needs none, and a value that cannot be sent as an HTTP header is
+    left out so the daemon, not this process, refuses the request.
+    """
+
+    token = info.get(_SOCK_INFO_TOKEN_KEY) if isinstance(info, dict) else None
+    if not isinstance(token, str) or not token or not token.isascii() or not token.isprintable():
+        return {}
+    return {DAEMON_TOKEN_HEADER: token}
 
 
 def _read_sock_info(path: Path) -> dict[str, Any] | None:
@@ -256,9 +275,11 @@ def is_daemon_reachable(*, sock_info_override: Optional[Path] = None) -> bool:
 
 
 __all__ = [
+    "DAEMON_TOKEN_HEADER",
     "DaemonProbeResult",
     "DaemonState",
     "DaemonStateReason",
+    "daemon_auth_headers",
     "detect_daemon_state",
     "is_daemon_reachable",
     "probe_daemon",

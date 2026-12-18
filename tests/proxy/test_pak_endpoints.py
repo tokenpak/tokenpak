@@ -170,14 +170,20 @@ def _get(path: str, *, client_ip: str = "127.0.0.1") -> _StubHandler:
 _LOCAL_JSON_HEADERS = {"Host": "127.0.0.1:8766", "Content-Type": "application/json"}
 
 
-def _post(path: str, body: bytes = b"{}", *, client_ip: str = "127.0.0.1") -> _StubHandler:
+def _post(
+    path: str,
+    body: bytes = b"{}",
+    *,
+    client_ip: str = "127.0.0.1",
+    headers: dict[str, str] | None = None,
+) -> _StubHandler:
     from tokenpak.proxy.app_endpoints import try_handle_post
 
     h = _StubHandler(
         path,
         client_address=(client_ip, 12345),
         body=body,
-        headers={**_LOCAL_JSON_HEADERS, "Content-Length": str(len(body))},
+        headers={**_LOCAL_JSON_HEADERS, "Content-Length": str(len(body)), **(headers or {})},
     )
     handled = try_handle_post(h)
     assert handled is True, f"dispatcher did not handle POST {path}"
@@ -827,6 +833,47 @@ def test_promote_forwards_to_daemon_when_active(tmp_path):
     # Confirm the body actually reached the daemon stub
     assert stub.received_path == "/pak/v1/promote"
     assert stub.received_body == payload
+
+
+@pytest.mark.parametrize(
+    ("token_fields", "expected"),
+    [
+        ({"auth_token": "run-token_1"}, "run-token_1"),
+        ({}, None),
+        ({"auth_token": None}, None),
+        ({"auth_token": ""}, None),
+        ({"auth_token": 7}, None),
+        ({"auth_token": ["run-token_1"]}, None),
+        ({"auth_token": "a\r\nX-Injected: 1"}, None),
+        ({"auth_token": "tok\u00e9n"}, None),
+    ],
+)
+def test_promote_authenticates_with_the_daemon_token(tmp_path, token_fields, expected):
+    """The proxy sends the token from sock-info, never the caller's headers."""
+
+    sock_path = tmp_path / "daemon.sock-info"
+    with _DaemonStub() as stub:
+        sock_path.write_text(json.dumps({"port": stub.port, **token_fields}))
+        with patch.object(daemon_probe, "_SOCK_INFO_PATH", sock_path):
+            h = _post(
+                "/pak/v1/promote",
+                body=b"{}",
+                headers={
+                    "Authorization": "Bearer should-not-leak",
+                    "X-TokenPak-Daemon-Token": "callers-own-value",
+                },
+            )
+
+    assert h.response_status() == 201
+    sent = {name.lower(): value for name, value in stub.received_headers.items()}
+    assert sent.get("x-tokenpak-daemon-token") == expected
+    assert "authorization" not in sent
+    assert "x-injected" not in sent
+
+
+@pytest.mark.parametrize("info", [None, [], "run-token_1", 7])
+def test_daemon_auth_headers_ignores_sock_info_that_is_not_an_object(info):
+    assert daemon_probe.daemon_auth_headers(info) == {}
 
 
 def test_promote_forwards_skip_response_intact(tmp_path):
