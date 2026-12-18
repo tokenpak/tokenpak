@@ -16,6 +16,10 @@ Three-layer decision chain (first match wins):
 3. **Platform default** — pick the first healthy credential whose
    platform matches the destination host.
 
+A credential chosen by layer 1 or 2 must still cover the destination
+host through its ``scope_hosts`` (or its platform's default hosts when
+it has none); otherwise :class:`NoRoute` is raised.
+
 Ambiguity at any layer = :class:`AmbiguousRoute`. Fail loudly per
 the 2026-04-16 scope decision — never silently route to the
 wrong account.
@@ -191,6 +195,7 @@ def select(
             raise AmbiguousRoute(
                 f"explicit tag {ctx.explicit_tag!r} matches {len(matched)} credentials ({sources})"
             )
+        _require_scope(matched[0], ctx, "explicit tag")
         return RouteDecision(matched[0], f"explicit tag {ctx.explicit_tag!r}", "explicit")
 
     # Layer 2: route rule (first match wins — rules are ordered)
@@ -204,6 +209,7 @@ def select(
                 f"routes.toml rule points at {rule.cred_id!r} but no provider "
                 f"has discovered that id"
             )
+        _require_scope(cred, ctx, "routes.toml rule")
         return RouteDecision(
             cred,
             f"rule matched (callers={rule.callers or '*'}, dests={rule.destinations or '*'})",
@@ -237,6 +243,64 @@ def select(
         chosen,
         f"platform default for {ctx.destination_host}{stale_tag}",
         "platform-default",
+    )
+
+
+# Hosts a credential may reach when its provider recorded no scope_hosts.
+_PLATFORM_DEFAULT_SCOPES: dict[str, tuple[str, ...]] = {
+    "anthropic": ("api.anthropic.com",),
+    "openai": ("api.openai.com", "chatgpt.com"),
+    "google": ("generativelanguage.googleapis.com",),
+    "xai": ("api.x.ai",),
+}
+
+
+def _normalize_host(value: object) -> str:
+    """Return the lower-case hostname of a host, ``host:port`` or URL value.
+
+    Userinfo, the port and a trailing dot are removed. Values that are not
+    text, cannot be encoded as UTF-8 or carry no hostname return ``""``.
+    """
+    from urllib.parse import urlsplit
+
+    if not isinstance(value, str):
+        return ""
+    candidate = value.strip()
+    if not candidate:
+        return ""
+    try:
+        candidate.encode("utf-8")
+        parsed = urlsplit(candidate if "://" in candidate else f"//{candidate}")
+        hostname = parsed.hostname or ""
+    except (UnicodeError, ValueError):
+        return ""
+    return hostname.rstrip(".").lower()
+
+
+def _effective_scope(cred: Credential) -> tuple[str, ...]:
+    scope = tuple(h for h in cred.scope_hosts if isinstance(h, str) and h)
+    if scope:
+        return scope
+    return _PLATFORM_DEFAULT_SCOPES.get(cred.platform, ())
+
+
+def _require_scope(cred: Credential, ctx: RouteContext, layer: str) -> None:
+    """Raise :class:`NoRoute` unless *cred*'s scope covers the destination.
+
+    An explicit tag or a routes.toml rule chooses which credential to use;
+    it never sends a credential to a host outside that credential's scope
+    (TPK-001). A credential with no ``scope_hosts`` uses its platform's
+    default hosts, and a credential with neither reaches no host.
+    """
+    host = _normalize_host(ctx.destination_host)
+    scope = _effective_scope(cred)
+    if host and any(
+        _host_matches(host, entry.strip().rstrip(".").lower()) for entry in scope if entry.strip()
+    ):
+        return
+    raise NoRoute(
+        f"{layer} selected credential {cred.id!r}, but its scope does not cover host "
+        f"{ctx.destination_host!r}; add the host to the credential's scope_hosts"
     )
 
 

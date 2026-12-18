@@ -45,6 +45,16 @@ from tokenpak.proxy.server import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _allow_loopback_upstream(monkeypatch):
+    """These tests forward to a stub upstream on 127.0.0.1.
+
+    The forward proxy refuses hosts outside its allowlist (TPK-001), so the
+    stub's host is added to it the way an operator would add one.
+    """
+    monkeypatch.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "127.0.0.1")
+
+
 @pytest.fixture(scope="module", autouse=True)
 def isolated_legacy_monitor_db(tmp_path_factory):
     """Keep real legacy-proxy requests off the process default monitor DB."""
