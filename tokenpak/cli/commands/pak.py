@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, TypedDict, cast
 
@@ -308,8 +309,14 @@ def cmd_pak_inspect(args: Any) -> int:
     if pak_ref.startswith("pak:"):
         from tokenpak import _paths
 
-        safe_id = pak_ref.replace(":", "_").replace("/", "_")
-        candidate = _paths.under("paks") / f"{safe_id}.pak.json"
+        candidate = _store_pak_file(_paths.under("paks"), pak_ref)
+        if candidate is None:
+            msg = f"invalid pak id {pak_ref!r}: {_STORE_PAK_ID_RULE}"
+            if as_json:
+                print(json.dumps({"error": "invalid_pak_id", "detail": msg}))
+            else:
+                print(f"✗ tokenpak pak inspect — {msg}", file=sys.stderr)
+            return 1
         if candidate.exists():
             return _inspect_from_file(str(candidate), as_json=as_json)
         msg = f"pak not installed: {pak_ref} (looked under {candidate})"
@@ -340,6 +347,19 @@ def cmd_pak_export(args: Any) -> int:
     pak_ref: str = args.pak_ref
     output: str = args.output
 
+    # A local-store id is checked before the output directory is created.
+    store_candidate: Optional[Path] = None
+    if pak_ref.startswith("pak:"):
+        from tokenpak import _paths
+
+        store_candidate = _store_pak_file(_paths.under("paks"), pak_ref)
+        if store_candidate is None:
+            print(
+                f"✗ tokenpak pak export — invalid pak id {pak_ref!r}: {_STORE_PAK_ID_RULE}",
+                file=sys.stderr,
+            )
+            return 1
+
     out_dir = Path(output)
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -369,18 +389,14 @@ def cmd_pak_export(args: Any) -> int:
         return 0
 
     # Local-store id form → resolve to file
-    if pak_ref.startswith("pak:"):
-        from tokenpak import _paths
-
-        safe_id = pak_ref.replace(":", "_").replace("/", "_")
-        candidate = _paths.under("paks") / f"{safe_id}.pak.json"
-        if not candidate.exists():
+    if store_candidate is not None:
+        if not store_candidate.exists():
             print(
                 f"✗ tokenpak pak export — pak not installed: {pak_ref}",
                 file=sys.stderr,
             )
             return 1
-        return _export_file_pak(str(candidate), out_dir)
+        return _export_file_pak(str(store_candidate), out_dir)
 
     # Path form — file-on-disk Pak
     if "/" in pak_ref or pak_ref.endswith(".pak") or pak_ref.endswith(".json"):
@@ -390,6 +406,76 @@ def cmd_pak_export(args: Any) -> int:
         f"Exporting Pak {pak_ref!r} requires the Pro daemon.",
         as_json=False,
     )
+
+
+#: Longest store file stem, in characters, before ``.pak.json``.
+_STORE_PAK_STEM_MAX = 200
+
+#: Characters other than letters, digits and combining marks that a store
+#: file stem may contain. Vault Pak ids (``vault:<relpath>#<hash8>``) need
+#: ``#``, ``.``, spaces and the punctuation found in note file names.
+_STORE_PAK_STEM_EXTRA = frozenset(" ._-#@+,=()[]'&!~")
+
+#: File names that Windows reserves for devices, with or without an extension.
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(10)} | {f"lpt{i}" for i in range(10)}
+)
+
+_STORE_PAK_ID_RULE = (
+    "a Pak id is stored as <id>.pak.json with ':' and '/' replaced by '_'; that "
+    f"name must be 1 to {_STORE_PAK_STEM_MAX} letters, digits, spaces or "
+    "\"._-#@+,=()[]'&!~\", start with a letter, digit or '_', not end in '.' or "
+    "a space, not contain '..', and not be a device name such as 'con'"
+)
+
+
+def _store_pak_stem(pak_id: object) -> Optional[str]:
+    """Return the store file stem for ``pak_id``, or ``None`` if it is unsafe.
+
+    The stem replaces ``:`` and ``/`` with ``_``, the names earlier versions
+    wrote: ``pak:x`` is ``pak_x``, ``vault:notes/a.md#abc12345`` is
+    ``vault_notes_a.md#abc12345`` and ``journal:s:42`` is ``journal_s_42``.
+    The stem may hold only Unicode letters, digits and combining marks plus
+    :data:`_STORE_PAK_STEM_EXTRA`, so a backslash, a drive colon, a control
+    character, a lone surrogate and the characters Windows forbids are refused.
+    """
+    if not isinstance(pak_id, str):
+        return None
+    stem = pak_id.replace(":", "_").replace("/", "_")
+    if not stem or len(stem) > _STORE_PAK_STEM_MAX or ".." in stem:
+        return None
+    first = stem[0]
+    if not (first == "_" or unicodedata.category(first)[0] in "LN"):
+        return None
+    if stem[-1] in ". ":
+        return None
+    for ch in stem:
+        if ch not in _STORE_PAK_STEM_EXTRA and unicodedata.category(ch)[0] not in "LNM":
+            return None
+    if stem.split(".", 1)[0].rstrip(" ").lower() in _WINDOWS_RESERVED_STEMS:
+        return None
+    if len(stem.encode("utf-8")) > 240:
+        return None
+    return stem
+
+
+def _store_pak_file(store_dir: Path, pak_id: object) -> Optional[Path]:
+    """Return ``<store_dir>/<stem>.pak.json`` for a safe Pak id, or ``None``.
+
+    See :func:`_store_pak_stem` for the id rule. The file must also resolve
+    inside ``store_dir``, so a store file that is a symlink to another
+    location is refused.
+    """
+    stem = _store_pak_stem(pak_id)
+    if stem is None:
+        return None
+    candidate = store_dir / f"{stem}.pak.json"
+    try:
+        if not candidate.resolve().is_relative_to(store_dir.resolve()):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return candidate
 
 
 def _within_dir(base: Path, rel: str) -> bool:
@@ -652,6 +738,12 @@ def cmd_pak_import(args: Any) -> int:
         return 1
 
     declared = payload.get("checksum", "")
+    if declared and not isinstance(declared, str):
+        print(
+            "✗ tokenpak pak import — the Pak's checksum is not a string",
+            file=sys.stderr,
+        )
+        return 1
     actual = _compute_checksum(payload)
     if declared and declared != actual:
         print(
@@ -663,9 +755,16 @@ def cmd_pak_import(args: Any) -> int:
 
     pak_id = payload.get("pak_id") or _derive_pak_id(actual)
     store_dir = _paths.write_under("paks")
+    # The id names the installed file, so it is checked before anything is
+    # created: a crafted id must not leave the store (``../``, ``..\\``, ``C:``).
+    target = _store_pak_file(store_dir, pak_id)
+    if target is None:
+        print(
+            f"✗ tokenpak pak import — invalid pak_id {pak_id!r}: {_STORE_PAK_ID_RULE}",
+            file=sys.stderr,
+        )
+        return 1
     store_dir.mkdir(parents=True, exist_ok=True)
-    safe_id = pak_id.replace(":", "_").replace("/", "_")
-    target = store_dir / f"{safe_id}.pak.json"
 
     if target.exists() and not getattr(args, "force", False):
         print(

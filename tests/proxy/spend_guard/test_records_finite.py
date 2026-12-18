@@ -379,7 +379,11 @@ def test_journal_rejects_invalid_utf8(tmp_path, monkeypatch, field):
 def _journal_request(method, path, body=None):
     handler = _fake_handler(path)
     if body is not None:
-        handler.headers = {"Content-Length": str(len(body))}
+        handler.headers = {
+            "Host": "127.0.0.1:8766",
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+        }
         handler.rfile = io.BytesIO(body)
     getattr(proxy_server._ProxyHandler, f"do_{method}")(handler)
     return handler._status, loads_strict(handler.wfile.getvalue())

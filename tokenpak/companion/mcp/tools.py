@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -97,13 +98,69 @@ class ToolDef:
     core: bool = True
 
 
+#: Largest file ``estimate_tokens`` reads for ``file_path``.
+_ESTIMATE_FILE_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _read_estimate_file(file_path: str) -> str | dict[str, str]:
+    """Read a regular file of at most :data:`_ESTIMATE_FILE_MAX_BYTES` as text.
+
+    Returns the text, or an error dict: ``file_not_found``, ``not_a_file``
+    for a directory, FIFO or device (opened without blocking, so a FIFO with
+    no writer does not hang the companion), ``file_too_large``, or
+    ``file_read_failed``.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(file_path, flags)
+    except FileNotFoundError:
+        return {"error": "file_not_found", "detail": file_path}
+    except (OSError, ValueError) as exc:
+        return {"error": "file_read_failed", "detail": type(exc).__name__}
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return {"error": "not_a_file", "detail": "file_path must name a regular file"}
+        chunks: list[bytes] = []
+        size = 0
+        while size <= _ESTIMATE_FILE_MAX_BYTES:
+            chunk = os.read(fd, min(1 << 20, _ESTIMATE_FILE_MAX_BYTES + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError as exc:
+        return {"error": "file_read_failed", "detail": type(exc).__name__}
+    finally:
+        os.close(fd)
+    if size > _ESTIMATE_FILE_MAX_BYTES:
+        return {
+            "error": "file_too_large",
+            "detail": f"file_path must be at most {_ESTIMATE_FILE_MAX_BYTES} bytes",
+        }
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def _handle_estimate_tokens(state: CompanionState, args: dict[str, Any]) -> str:
-    """Estimate tokens via proxy /tpk/v1/tokens/estimate."""
+    """Estimate tokens via proxy /tpk/v1/tokens/estimate.
+
+    A ``file_path`` is read here, in the companion process that the agent
+    already runs as, and its text is sent. The proxy endpoint does not read
+    files named by a request.
+    """
     text = args.get("text", "")
     file_path = args.get("file_path", "")
     body: dict[str, Any] = {}
     if file_path:
-        body["file_path"] = file_path
+        if not isinstance(file_path, str):
+            return json.dumps(
+                {"error": "invalid_file_path", "detail": "file_path must be a string"}
+            )
+        read = _read_estimate_file(file_path)
+        if isinstance(read, dict):
+            return json.dumps(read)
+        body["text"] = read
+        if not body["text"]:
+            return json.dumps({"error": "missing_text", "detail": "the file is empty"})
     elif text:
         body["text"] = text
     else:
@@ -740,8 +797,29 @@ def _handle_cache_audit(state: CompanionState, args: dict[str, Any]) -> str:
 
 
 def _handle_resolve_ctx(state: CompanionState, args: dict[str, Any]) -> str:
-    """Tier-1 selective pull for a content-addressed ``ctx://`` artifact from ContextStore."""
+    """Tier-1 selective pull for a content-addressed ``ctx://`` artifact from ContextStore.
+
+    The store and the recipient are not tool arguments: the store comes from
+    the operator (``TOKENPAK_CTX_STORE`` or ``<TokenPak home>/ctx_store.db``)
+    and the recipient is the bound session. A call that passes ``store_path``
+    or ``recipient`` is refused before any store is opened, and a call without
+    a valid bound session fails closed.
+    """
     import base64
+
+    from tokenpak.status.binding import valid_session
+
+    if "store_path" in args:
+        return json.dumps(
+            {"error": "invalid_store_path", "detail": "storage is configured by the operator"}
+        )
+    if "recipient" in args:
+        return json.dumps(
+            {
+                "error": "invalid_recipient",
+                "detail": "the recipient is the bound session and cannot be passed",
+            }
+        )
 
     raw_ref = str(args.get("sha256") or args.get("uri") or "").strip()
     if raw_ref.startswith("ctx://"):
@@ -752,28 +830,42 @@ def _handle_resolve_ctx(state: CompanionState, args: dict[str, Any]) -> str:
             {"error": "invalid_sha256", "detail": "provide a 64-hex sha256 or ctx://<sha256>"}
         )
 
-    recipient = str(args.get("recipient") or state.session_id or "agent").strip()
+    recipient = state.session_id
+    if not valid_session(recipient):
+        return json.dumps(
+            {"error": "session_unavailable", "detail": "a bound session identity is required"}
+        )
     try:
         max_bytes = max(1, min(262_144, int(args.get("max_bytes", 16_384))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         max_bytes = 16_384
 
-    store_arg = str(args.get("store_path") or _os.environ.get("TOKENPAK_CTX_STORE") or "").strip()
+    store_arg = str(_os.environ.get("TOKENPAK_CTX_STORE") or "").strip()
     if store_arg:
         db_path = Path(store_arg)
     else:
         from tokenpak import _paths
 
-        db_path = _paths.data_dir() / "ctx_store.db"
+        db_path = _paths.under("ctx_store.db")
+
+    import sqlite3
 
     from tokenpak.context.codec import HandoffCodecError
     from tokenpak.context.store import ContextStore
 
-    store = ContextStore(db_path)
+    # A lookup never creates a store: a missing store holds no artifacts, so
+    # it gets the same uniform refusal as a digest the store does not hold.
+    if not db_path.is_file():
+        return json.dumps(
+            {"error": "not_resolvable", "detail": "artifact unavailable or unauthorized"}
+        )
     try:
+        store = ContextStore(db_path)
         blob = store.resolve_chunk(digest, recipient=recipient, max_bytes=max_bytes)
     except HandoffCodecError as exc:
         return json.dumps({"error": exc.code, "detail": str(exc)})
+    except (OSError, sqlite3.Error) as exc:
+        return json.dumps({"error": "store_unavailable", "detail": type(exc).__name__})
 
     try:
         text = blob.decode("utf-8")
@@ -1073,7 +1165,8 @@ TOOLS: list[ToolDef] = [
         name="resolve_ctx",
         description=(
             "Tier-1 selective pull for a content-addressed ctx://<sha256> artifact from the "
-            "local TokenPak ContextStore with recipient ACL and SHA-256 verification."
+            "operator-configured local TokenPak ContextStore with session ACL and SHA-256 "
+            "verification. Requires a bound session; the recipient is that session."
         ),
         input_schema={
             "type": "object",
@@ -1082,18 +1175,10 @@ TOOLS: list[ToolDef] = [
                     "type": "string",
                     "description": "64-hex SHA-256 digest or ctx://<sha256> reference",
                 },
-                "recipient": {
-                    "type": "string",
-                    "description": "Recipient identity for ACL check (default: current session or agent)",
-                },
                 "max_bytes": {
                     "type": "integer",
                     "default": 16384,
                     "description": "Maximum byte ceiling for selective pull (default 16384)",
-                },
-                "store_path": {
-                    "type": "string",
-                    "description": "Optional explicit SQLite ContextStore path",
                 },
             },
             "required": ["sha256"],

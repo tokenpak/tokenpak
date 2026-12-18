@@ -16,7 +16,9 @@ from tokenpak.proxy import server as proxy_server
 def _fake_handler(path: str):
     handler = object.__new__(proxy_server._ProxyHandler)
     handler.path = path
-    handler.headers = {}
+    # A local JSON client: state-changing /tpk/v1 POSTs need a loopback Host
+    # and a JSON Content-Type.
+    handler.headers = {"Host": "127.0.0.1:8766", "Content-Type": "application/json"}
     handler.rfile = io.BytesIO()
     handler.wfile = io.BytesIO()
     handler.client_address = ("127.0.0.1", 12345)

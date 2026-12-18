@@ -33,6 +33,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import re
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -55,15 +56,140 @@ if TYPE_CHECKING:  # noqa: F401 — types only used in string-quoted hints
 
 def _is_authorized(handler: Any) -> bool:
     """Check localhost + optional X-TPK-Key header."""
-    # Localhost gate — reject non-loopback by default
-    client_ip = getattr(handler, "client_address", ("", 0))[0] or ""
-    if client_ip not in ("127.0.0.1", "::1", "localhost", ""):
+    # Localhost gate — reject non-loopback by default. A missing or empty
+    # client address is not evidence of a loopback peer, so it is refused.
+    client_address = getattr(handler, "client_address", None)
+    client_ip = client_address[0] if isinstance(client_address, tuple) and client_address else ""
+    if not isinstance(client_ip, str) or client_ip not in ("127.0.0.1", "::1", "localhost"):
         return False
 
     key = os.environ.get("TOKENPAK_PROXY_KEY", "").strip()
     if not key:
         return True
     return bool(handler.headers.get("X-TPK-Key", "") == key)
+
+
+# ---------------------------------------------------------------------------
+# Path segments and browser-request guard
+# ---------------------------------------------------------------------------
+
+#: A session ID that may name a file or a row: an ASCII letter or digit, then
+#: up to 199 ASCII letters, digits, ``.``, ``_`` or ``-``.
+_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
+
+#: Host header names (without the port) that a loopback client sends.
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
+
+
+def validate_path_segment(segment: object) -> bool:
+    """Return whether *segment* is safe to use as one path segment.
+
+    Accepts only a string that matches ``[A-Za-z0-9][A-Za-z0-9._-]{0,199}``
+    and contains no ``..``. Everything else is refused: a non-string, an empty
+    string, ``/``, ``\\``, ``:``, ``%`` (so a percent-encoded ``%2e%2e%2f`` is
+    refused, not decoded), a leading ``//`` or ``.``, a drive prefix such as
+    ``C:/``, whitespace, NUL, non-ASCII text and lone surrogates.
+    """
+    if not isinstance(segment, str):
+        return False
+    return _PATH_SEGMENT_RE.fullmatch(segment) is not None and ".." not in segment
+
+
+def _host_name(host: str) -> Optional[str]:
+    """Return the lower-cased host name of a ``Host`` value without its port."""
+    host = host.strip().lower()
+    if not host:
+        return None
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return None
+        name, rest = host[: end + 1], host[end + 1 :]
+    else:
+        name, sep, port = host.partition(":")
+        rest = sep + port
+    if rest:
+        port = rest[1:]
+        if not rest.startswith(":") or not (port.isascii() and port.isdigit()):
+            return None
+    return name
+
+
+def _host_guard(handler: Any) -> Optional[tuple[int, str, str]]:
+    """Refuse a request whose ``Host`` is not a loopback host.
+
+    Returns ``None`` when ``Host`` names ``127.0.0.1``, ``localhost`` or
+    ``[::1]`` (with an optional numeric port), else ``(403, code, detail)``.
+    A page on a DNS-rebinding name reaches the proxy with its own name in
+    ``Host``, so this keeps such a page from reading or changing local state.
+    """
+    headers = getattr(handler, "headers", None)
+    host = headers.get("Host", "") if headers is not None else ""
+    host_name = _host_name(host) if isinstance(host, str) else None
+    if host_name not in _LOOPBACK_HOSTS:
+        return (403, "forbidden_host", "Host must be 127.0.0.1, localhost or [::1]")
+    return None
+
+
+def _refuse_foreign_host(handler: Any) -> bool:
+    """Send the Host-guard error and return True when the request is refused."""
+    refused = _host_guard(handler)
+    if refused is None:
+        return False
+    status, code, detail = refused
+    _send_error(handler, status, code, detail)
+    return True
+
+
+def _browser_guard(handler: Any) -> Optional[tuple[int, str, str]]:
+    """Refuse a state-changing request that a web page could have sent.
+
+    Applies to POST routes under ``/tpk/v1/*`` and ``/pak/v1/*`` (other than
+    the guard-snapshot routes, which have their own checks). Returns ``None``
+    when the request may proceed, or ``(status, code, detail)``:
+
+    - ``Host`` must be present and name a loopback host (``127.0.0.1``,
+      ``localhost`` or ``[::1]``, with an optional numeric port), so a DNS
+      rebinding name is refused (403).
+    - ``Origin``, when present, must be the same origin as ``Host`` over
+      ``http``, or an exact origin listed in ``TOKENPAK_PROXY_CORS_ORIGINS``.
+      ``Origin: null`` and any other origin are refused (403).
+    - ``Content-Type`` must be ``application/json`` (parameters such as
+      ``charset`` are allowed). A form or ``text/plain`` body, which a page can
+      send without a CORS preflight, is refused (415).
+    """
+    headers = getattr(handler, "headers", None)
+
+    def _header(name: str) -> str:
+        value = headers.get(name, "") if headers is not None else ""
+        return value if isinstance(value, str) else ""
+
+    refused_host = _host_guard(handler)
+    if refused_host is not None:
+        return refused_host
+    host = _header("Host")
+
+    origin = _header("Origin").strip()
+    if origin:
+        allowlist = os.environ.get("TOKENPAK_PROXY_CORS_ORIGINS", "")
+        allowed = {o.strip() for o in allowlist.split(",") if o.strip()}
+        if origin.lower() != f"http://{host.strip().lower()}" and origin not in allowed:
+            return (403, "forbidden_origin", "cross-origin requests are refused")
+
+    media_type = _header("Content-Type").split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        return (415, "unsupported_media_type", "Content-Type must be application/json")
+    return None
+
+
+def _refuse_browser_request(handler: Any) -> bool:
+    """Send the browser-guard error and return True when the request is refused."""
+    refused = _browser_guard(handler)
+    if refused is None:
+        return False
+    status, code, detail = refused
+    _send_error(handler, status, code, detail)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +245,12 @@ def _send_json(handler: Any, status: int, payload: dict[str, Any]) -> None:
 
 def _send_error(handler: Any, status: int, code: str, detail: str = "") -> None:
     _send_json(handler, status, {"error": code, "detail": detail})
+
+
+_INVALID_SESSION_ID_DETAIL = (
+    "session_id must be 1-200 ASCII letters, digits, '.', '_' or '-', "
+    "start with a letter or digit, and not contain '..'"
+)
 
 
 def _vault_info_lightweight() -> dict[str, Any]:
@@ -179,6 +311,9 @@ def try_handle_get(handler: Any) -> bool:
             "unauthorized",
             "localhost-only; set X-TPK-Key if TOKENPAK_PROXY_KEY is configured",
         )
+        return True
+    # A DNS-rebound page must not read journal entries, capsules or blocks.
+    if _refuse_foreign_host(handler):
         return True
 
     qs = parse_qs(parsed.query or "")
@@ -265,6 +400,8 @@ def try_handle_post(handler: Any) -> bool:
 
     if not _is_authorized(handler):
         _send_error(handler, 401, "unauthorized")
+        return True
+    if _refuse_browser_request(handler):
         return True
 
     # ── POST /tpk/v1/journal/{session_id}/entry ──────────────────────────
@@ -434,8 +571,14 @@ def _handle_vault_block(handler: Any, block_id: str) -> None:
     tokenpak_dir = getattr(vi, "tokenpak_dir", None)
     content = ""
     if tokenpak_dir:
+        from tokenpak.proxy.vault_bridge import _contained_block_file
+
+        content_path = _contained_block_file(Path(tokenpak_dir) / "blocks", block_id)
+        if content_path is None:
+            # The ID is indexed but its file would leave blocks/.
+            _send_error(handler, 404, "block_not_found", "block content is outside the index")
+            return
         try:
-            content_path = Path(tokenpak_dir) / "blocks" / f"{block_id}.txt"
             if content_path.exists():
                 content = content_path.read_text(errors="replace")
         except Exception:
@@ -562,11 +705,18 @@ def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
     """
     import hashlib
 
-    _require_utf8(session_id, "session_id")
+    # Checked before anything is written, even if a caller skipped the
+    # segment check: the ID names the capsule file.
+    if not validate_path_segment(session_id):
+        raise ValueError("session_id must be one safe path segment")
     _require_utf8(content, "content")
     source_tool = os.environ.get("TOKENPAK_TOOL", "") or "unknown"
     _require_utf8(source_tool, "source_tool")
     cdir = _companion_dir()
+    capdir = cdir / "capsules"
+    capsule_path = capdir / f"{session_id}.md"
+    if not capsule_path.resolve().is_relative_to(capdir.resolve()):
+        raise ValueError("the capsule file must stay inside the capsule directory")
     marker = _extract_field(content, "HANDOFF_MARKER") or ""
     secret = _extract_field(content, "SECRET_DECISION") or ""
     now = time.time()
@@ -596,7 +746,6 @@ def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
         fh.write(_json_output.dumps(record, ensure_ascii=False) + "\n")
 
     # Readable current-session capsule (newest mtime → resolves `active`)
-    capdir = cdir / "capsules"
     capdir.mkdir(parents=True, exist_ok=True)
     cap_body = (
         f"# Handoff capsule — session {session_id}\n\n"
@@ -607,7 +756,7 @@ def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
         f"## Secret decision\n{secret or '(none)'}\n\n"
         f"## Summary\n{content[:4000]}\n"
     )
-    (capdir / f"{session_id}.md").write_text(cap_body, encoding="utf-8")
+    capsule_path.write_text(cap_body, encoding="utf-8")
 
     return record
 
@@ -676,6 +825,9 @@ def _handle_journal_get(handler: Any, session_id: str, qs: dict[str, list[str]])
     if not session_id:
         _send_error(handler, 400, "missing_session_id")
         return
+    if not validate_path_segment(session_id):
+        _send_error(handler, 400, "invalid_session_id", _INVALID_SESSION_ID_DETAIL)
+        return
     entry_type = qs.get("entry_type", [None])[0]
     try:
         limit = int(qs.get("limit", ["20"])[0])
@@ -711,6 +863,9 @@ def _handle_journal_get(handler: Any, session_id: str, qs: dict[str, list[str]])
 def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) -> None:
     if not session_id:
         _send_error(handler, 400, "missing_session_id")
+        return
+    if not validate_path_segment(session_id):
+        _send_error(handler, 400, "invalid_session_id", _INVALID_SESSION_ID_DETAIL)
         return
     content = str(body.get("content", "")).strip()
     if not content:
@@ -903,6 +1058,10 @@ def _handle_capsule_get(handler: Any, session_id: str, qs: dict[str, list[str]])
     if not session_id:
         _send_error(handler, 400, "missing_session_id")
         return
+    is_alias = session_id.strip().lower() in _CAPSULE_LATEST_ALIASES
+    if not is_alias and not validate_path_segment(session_id):
+        _send_error(handler, 400, "invalid_session_id", _INVALID_SESSION_ID_DETAIL)
+        return
     capsule_dir = _companion_dir() / "capsules"
     if not capsule_dir.exists():
         _send_error(handler, 404, "capsule_not_found", session_id)
@@ -913,7 +1072,7 @@ def _handle_capsule_get(handler: Any, session_id: str, qs: dict[str, list[str]])
         _send_error(handler, 500, "capsule_module_unavailable", str(exc))
         return
     match = None
-    if session_id.strip().lower() in _CAPSULE_LATEST_ALIASES:
+    if is_alias:
         # Reserved aliases resolve to the NEWEST real capsule by mtime, not an
         # on-disk alias file (a frozen symlink keeps its target's mtime and can
         # silently serve a stale handoff). Skip the alias files themselves so
@@ -1101,18 +1260,17 @@ def _handle_session_info_get(handler: Any) -> None:
 
 
 def _handle_tokens_estimate(handler: Any, body: dict[str, Any]) -> None:
+    # The proxy never reads a file named by the request: a ``file_path`` field
+    # is refused, so the caller reads the file and sends its text.
+    if "file_path" in body:
+        _send_error(
+            handler,
+            400,
+            "file_path_unsupported",
+            "send the text to estimate in 'text'; the proxy does not read files",
+        )
+        return
     text = str(body.get("text", ""))
-    file_path = str(body.get("file_path", "")).strip()
-    if file_path:
-        p = Path(file_path)
-        if not p.exists():
-            _send_error(handler, 404, "file_not_found", file_path)
-            return
-        try:
-            text = p.read_text(errors="replace")
-        except Exception as exc:
-            _send_error(handler, 500, "file_read_failed", str(exc))
-            return
     if not text:
         _send_error(handler, 400, "missing_text")
         return
@@ -1174,6 +1332,9 @@ def _try_handle_pak_get(handler: Any, path: str, parsed: Any) -> bool:
             "localhost-only; set X-TPK-Key if TOKENPAK_PROXY_KEY is configured",
         )
         return True
+    # A DNS-rebound page must not read journal entries, capsules or blocks.
+    if _refuse_foreign_host(handler):
+        return True
 
     qs = parse_qs(parsed.query or "")
 
@@ -1219,6 +1380,8 @@ def _try_handle_pak_post(handler: Any, path: str) -> bool:
     """Dispatch POST requests under /pak/v1/*."""
     if not _is_authorized(handler):
         _send_error(handler, 401, "unauthorized")
+        return True
+    if _refuse_browser_request(handler):
         return True
 
     # ── POST /pak/v1/promote ────────────────────────────────────────────

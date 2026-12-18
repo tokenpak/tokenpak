@@ -623,11 +623,19 @@ def recompute_all(
     Returns:
         Stats dict: {generated, skipped, errors}.
     """
+    from tokenpak.vault.retrieval.vault_index import _blocks_root, _contained_block_file
+
     stats = {"generated": 0, "skipped": 0, "errors": 0}
 
+    blocks_root = _blocks_root(blocks_dir)
     for block_id, meta in blocks.items():
-        block_file = blocks_dir / f"{block_id}.txt"
-        if not block_file.exists():
+        # A block id that leaves blocks/ is skipped, not read.
+        block_file = (
+            _contained_block_file(blocks_dir, block_id, root=blocks_root)
+            if blocks_root is not None
+            else None
+        )
+        if block_file is None or not block_file.exists():
             stats["skipped"] += 1
             continue
         try:

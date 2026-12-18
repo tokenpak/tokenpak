@@ -308,7 +308,24 @@ class SQLiteRetrievalBackend:
                 existing_ids = {
                     r[0] for r in conn.execute("SELECT block_id FROM blocks").fetchall()
                 }
-                new_ids = {str(block_id) for block_id in typed_blocks}
+                # A block id that leaves blocks/ (``..``, an absolute path, a
+                # symlink out) is skipped, not read, and counts as removed so
+                # that a row stored for it earlier is deleted.
+                from tokenpak.vault.retrieval.vault_index import (
+                    _blocks_root,
+                    _contained_block_file,
+                )
+
+                blocks_root = _blocks_root(blocks_dir)
+                content_files: Dict[str, Path] = {}
+                if blocks_root is not None:
+                    for block_id in typed_blocks:
+                        contained = _contained_block_file(
+                            blocks_dir, str(block_id), root=blocks_root
+                        )
+                        if contained is not None:
+                            content_files[str(block_id)] = contained
+                new_ids = set(content_files)
 
                 # Blocks to delete (removed from index)
                 deleted = existing_ids - new_ids
@@ -330,7 +347,9 @@ class SQLiteRetrievalBackend:
                     if not isinstance(raw_bdata, dict):
                         continue
                     bdata = cast(dict[str, object], raw_bdata)
-                    content_file = blocks_dir / f"{bid}.txt"
+                    content_file = content_files.get(bid)
+                    if content_file is None:
+                        continue
                     try:
                         content = (
                             content_file.read_text(errors="replace")
