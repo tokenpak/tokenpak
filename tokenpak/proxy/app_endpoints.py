@@ -1427,10 +1427,10 @@ def _handle_pak_promote_forward(handler: Any) -> None:
 
     Defensive details:
 
-    - The auth headers from the caller are NOT forwarded to the daemon.
-      The daemon is loopback-only by construction, so it requires no auth
-      on /pak/v1/*; passing the OSS caller's auth headers through would
-      leak them into the daemon's logs needlessly.
+    - The auth headers from the caller are NOT forwarded to the daemon;
+      passing them through would leak them into the daemon's logs
+      needlessly. The proxy authenticates itself with the per-run token
+      from sock-info (``daemon_probe.daemon_auth_headers``).
     - Short timeout (5s). The daemon is local; if it's not responding
       within that, we treat it as TOCTOU race (probe said active,
       daemon stopped between probe and forward) and return 503.
@@ -1440,6 +1440,7 @@ def _handle_pak_promote_forward(handler: Any) -> None:
     import http.client
 
     from tokenpak.licensing.daemon_probe import (
+        daemon_auth_headers,
         probe_daemon,
         sock_info_path,
     )
@@ -1480,7 +1481,8 @@ def _handle_pak_promote_forward(handler: Any) -> None:
         length = 0
     body = handler.rfile.read(length) if length > 0 else b""
 
-    # Forward to daemon. Auth headers are intentionally NOT propagated.
+    # Forward to daemon. The caller's auth headers are intentionally NOT
+    # propagated; only the daemon's own token is sent.
     conn = http.client.HTTPConnection("127.0.0.1", daemon_port, timeout=5.0)
     try:
         conn.request(
@@ -1490,6 +1492,7 @@ def _handle_pak_promote_forward(handler: Any) -> None:
             headers={
                 "Content-Type": handler.headers.get("Content-Type", "application/json"),
                 "Content-Length": str(len(body)),
+                **daemon_auth_headers(info),
             },
         )
         resp = conn.getresponse()
