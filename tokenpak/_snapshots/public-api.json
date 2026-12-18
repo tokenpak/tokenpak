@@ -1,7 +1,7 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-17T22:34:34Z",
-  "package_version": "1.36.0",
+  "generated_at": "2026-12-18T16:10:07Z",
+  "package_version": "1.36.1",
   "symbols": [
     {
       "module": "tokenpak",
@@ -7345,6 +7345,10 @@
     },
     {
       "module": "tokenpak.licensing.daemon_probe",
+      "name": "DAEMON_TOKEN_HEADER"
+    },
+    {
+      "module": "tokenpak.licensing.daemon_probe",
       "name": "DaemonProbeResult"
     },
     {
@@ -7354,6 +7358,10 @@
     {
       "module": "tokenpak.licensing.daemon_probe",
       "name": "DaemonStateReason"
+    },
+    {
+      "module": "tokenpak.licensing.daemon_probe",
+      "name": "daemon_auth_headers"
     },
     {
       "module": "tokenpak.licensing.daemon_probe",
@@ -9706,6 +9714,10 @@
     {
       "module": "tokenpak.proxy.app_endpoints",
       "name": "try_handle_post"
+    },
+    {
+      "module": "tokenpak.proxy.app_endpoints",
+      "name": "validate_path_segment"
     },
     {
       "module": "tokenpak.proxy.bootstrap",
@@ -13210,6 +13222,14 @@
     {
       "module": "tokenpak.proxy.vault_bridge",
       "name": "VAULT_INDEX_RELOAD_INTERVAL"
+    },
+    {
+      "module": "tokenpak.proxy.vault_bridge",
+      "name": "VAULT_INJECTION_ENABLED"
+    },
+    {
+      "module": "tokenpak.proxy.vault_bridge",
+      "name": "VAULT_SOURCE_ROOT"
     },
     {
       "module": "tokenpak.proxy.vault_bridge",
