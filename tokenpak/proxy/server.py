@@ -4069,8 +4069,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                 # Durable ledger: this plan reached a known outcome in this
                 # process, so it is no longer a restart-recovery candidate.
-                _execution_ledger_complete_plan(_tip_plan_id)
-                _tip_plan_completed = True
+                # A failed completion write leaves the plan to the exit
+                # safety net below, which records it as failed.
+                _tip_plan_completed = _execution_ledger_complete_plan(_tip_plan_id) is not False
 
                 # Cache attribution: who placed the cache_control markers that
                 # produced these cache_read_tokens. Byte-preserved → client did;

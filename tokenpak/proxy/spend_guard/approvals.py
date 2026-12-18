@@ -45,6 +45,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+class ReplyClaimLost(Exception):
+    """Another request already used this reply; the transaction rolled back."""
+
+
 class ContextApprovals:
     """State in the existing guard DB, keyed by session/model/deployment/principal.
 
@@ -134,6 +138,32 @@ class ContextApprovals:
                 ).rowcount
                 == 1
             )
+
+    def consume_held(self, key: str, reply_hash: str, pending_id: str) -> bool:
+        """Consume a live hold and record ``reply_hash`` as used, together.
+
+        Both writes share one transaction, so a failure (such as a transient
+        lock) leaves neither: a retry can still use the approval. False when
+        the hold is no longer pending. Raises :class:`ReplyClaimLost` (after
+        rolling back) when another request already used ``reply_hash``.
+        """
+        with self._connect() as conn:
+            changed = conn.execute(
+                "UPDATE pending_requests SET status='consumed' "
+                "WHERE pending_id = ? AND status = 'pending'",
+                (pending_id,),
+            ).rowcount
+            if changed != 1:
+                return False
+            if (
+                conn.execute(
+                    "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                    (key, reply_hash, time.time()),
+                ).rowcount
+                != 1
+            ):
+                raise ReplyClaimLost(reply_hash)
+            return True
 
     def consume_expired(self, key: str, pending_id: str, reply_hash: str) -> bool:
         """Consume an expired hold and its approval together, once across processes."""

@@ -461,3 +461,159 @@ def test_tip_once_on_a_small_request_is_still_single_use(cfg):
     }
     assert run(small, cfg).kind in ("forward", "forward_modified")
     assert run(small, cfg).kind in ("forward", "forward_modified")  # under every cap anyway
+
+
+# ---------------------------------------------------------------------------
+# TPK-015: a directive that does nothing cannot make a retry approve itself
+# ---------------------------------------------------------------------------
+
+_NO_OP_TIPS = ["[TIP: reroute=skip] ", "[TIP: reason=x] ", "[TIP: frobnicate=1] "]
+
+
+def _continue_with(prefix: str) -> dict:
+    body = _continue_turn()
+    body["messages"][-1]["content"] = f"{prefix}continue"
+    return body
+
+
+@pytest.mark.parametrize("tip", _NO_OP_TIPS)
+def test_no_op_tip_on_a_retry_of_a_blocked_continue_stays_blocked(cfg, tip):
+    held = run(_continue_turn(), cfg)
+    assert held.kind == "block" and held.http_status == 402
+
+    # Inside the anti-loop window.
+    retry = run(_continue_with(tip), cfg)
+    assert retry.kind == "block" and retry.http_status == 402
+    assert retry.pending_id == held.pending_id
+    # After it, while the hold is live (the same-turn guard).
+    age_holds(cfg, 60)
+    retry = run(_continue_with(tip), cfg)
+    assert retry.kind == "block" and retry.http_status == 402
+    assert PendingStore(cfg.audit_db_path).get_by_id(held.pending_id).status == "pending"
+
+
+@pytest.mark.parametrize("tip", _NO_OP_TIPS)
+def test_no_op_tip_on_a_blocked_continue_is_held_like_no_tip(cfg, tip):
+    held = run(_continue_with(tip), cfg)
+    assert held.kind == "block" and held.http_status == 402
+    for prefix in ("", tip):
+        retry = run(_continue_with(prefix), cfg)
+        assert retry.kind == "block" and retry.http_status == 402
+        assert retry.pending_id == held.pending_id
+
+
+@pytest.mark.parametrize("tip", ["[TIP: allow=once] ", "[TIP: bypass=on] "])
+def test_acting_tip_on_the_held_turn_still_approves_it(cfg, tip):
+    held = run(_continue_turn(), cfg)
+    assert held.kind == "block"
+    age_holds(cfg, 60)
+    assert run(_continue_with(tip), cfg).kind == "replay"
+
+
+@pytest.mark.parametrize("tip", _NO_OP_TIPS)
+def test_separate_yes_with_a_no_op_tip_still_approves(cfg, tip):
+    held = run(_continue_turn(), cfg)
+    assert held.kind == "block"
+    approval = _continue_turn()
+    approval["messages"] += [
+        {"role": "assistant", "content": "approval required"},
+        {"role": "user", "content": f"{tip}yes"},
+    ]
+    assert run(approval, cfg).kind == "replay"
+
+
+# ---------------------------------------------------------------------------
+# TPK-015: a transient lock never burns a one-request approval
+# ---------------------------------------------------------------------------
+
+
+def _fail_once_on(monkeypatch, statement_prefix: str) -> list[str]:
+    """Make the first matching write raise ``database is locked``."""
+    from contextlib import contextmanager
+
+    real_writer = _sqlite.writer
+    fired: list[str] = []
+
+    class _Conn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, *args):
+            if not fired and sql.lstrip().startswith(statement_prefix):
+                fired.append(sql)
+                raise sqlite3.OperationalError("database is locked")
+            return self._conn.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    @contextmanager
+    def flaky_writer(path, schemas=()):
+        with real_writer(path, schemas) as conn:
+            yield _Conn(conn)
+
+    monkeypatch.setattr(_sqlite, "writer", flaky_writer)
+    monkeypatch.setattr(spend_guard.time, "sleep", lambda _s: None)
+    return fired
+
+
+def _tip_reply(tip: str = "[TIP: allow=once] ") -> dict:
+    body = _continue_turn()
+    body["messages"] += [
+        {"role": "assistant", "content": "approval required"},
+        {"role": "user", "content": f"{tip}yes"},
+    ]
+    return body
+
+
+@pytest.mark.parametrize("tip", ["[TIP: allow=once] ", "[TIP: bypass=on] "])
+def test_lock_while_consuming_the_hold_keeps_the_tip_approval(cfg, monkeypatch, tip):
+    held = run(_continue_turn(), cfg)
+    assert held.kind == "block"
+    fired = _fail_once_on(monkeypatch, "UPDATE pending_requests SET status='consumed'")
+    # The fail-closed wrapper retries the transient lock; the retry must
+    # still find both the hold and the unused approval.
+    out = spend_guard.evaluate(wire(_tip_reply(tip)), MODEL, "session", HEADERS, config=cfg)
+    assert fired, "the fault was not injected"
+    assert out.kind == "replay"
+    assert out.body == wire(_continue_turn())
+    assert PendingStore(cfg.audit_db_path).get_by_id(held.pending_id).status == "consumed"
+    # Used once: the same reply cannot replay anything again.
+    assert run(_tip_reply(tip), cfg).kind != "replay"
+
+
+def test_lock_while_claiming_a_plain_forward_keeps_the_tip_approval(cfg, monkeypatch):
+    fired = _fail_once_on(monkeypatch, "INSERT OR IGNORE INTO expired_approval_uses")
+    out = spend_guard.evaluate(wire(_chat_loop(1)), MODEL, "session", HEADERS, config=cfg)
+    assert fired
+    assert out.kind in ("forward", "forward_modified")
+    assert run(_chat_loop(2), cfg).kind == "block"
+
+
+def test_reply_used_by_another_request_rolls_back_the_hold(cfg, monkeypatch):
+    held = run(_continue_turn(), cfg)
+    assert held.kind == "block"
+    reply = _tip_reply()
+    approvals = ContextApprovals(cfg.audit_db_path)
+    from tokenpak.proxy.spend_guard.approvals import scope_key
+    from tokenpak.proxy.spend_guard.intent import approval_fingerprint
+    from tokenpak.proxy.spend_guard.tip_header import parse_and_strip_tip_header
+
+    _tip, stripped = parse_and_strip_tip_header(wire(reply))
+    turn = approval_fingerprint(stripped)
+    key = scope_key("session", MODEL, HEADERS)
+    # Another request claimed this turn between this one's first check and
+    # its write: the first check reads the turn as unused.
+    real_reply_used = ContextApprovals.reply_used
+    calls: list[str] = []
+
+    def stale_first_read(self, k, h):
+        calls.append(h)
+        return False if len(calls) == 1 else real_reply_used(self, k, h)
+
+    monkeypatch.setattr(ContextApprovals, "reply_used", stale_first_read)
+    assert approvals.claim_reply(key, turn)
+    out = run(reply, cfg)
+    assert out.kind == "block" and out.http_status == 402
+    # The hold was not consumed by the losing request.
+    assert PendingStore(cfg.audit_db_path).get_by_id(held.pending_id).status == "pending"

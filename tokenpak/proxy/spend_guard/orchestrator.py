@@ -258,10 +258,25 @@ def _evaluate(
     store.discard_expired(
         session_id, keep_id=existing_pending.pending_id if existing_pending else ""
     )
-    from .approvals import ContextApprovals, scope_key
+    from .approvals import ContextApprovals, ReplyClaimLost, scope_key
 
     approvals = ContextApprovals(store.path)
     approval_key = scope_key(session_id, model, headers)
+
+    def _evaluate_after_lost_claim() -> GuardOutcome:
+        # Another request of this turn claimed its one-request directive
+        # first. Evaluate this one again from the start with no directive.
+        return _evaluate(
+            body,
+            model,
+            session_id,
+            headers,
+            config=cfg,
+            target_url=target_url,
+            _spent=_spent,
+            _tip_claimed=True,
+        )
+
     late_pending = None
     scope_replay = None
     late_reply_hash = ""
@@ -282,7 +297,9 @@ def _evaluate(
     # ── Anti-loop runs before any pending reply is matched: a byte-identical
     #    retry of a blocked request (for example a blocked "continue" turn)
     #    is the held request again, not a reply approving it. Return the
-    #    cached block without re-running the estimator.
+    #    cached block without re-running the estimator. A TIP that approves,
+    #    caps or asks for an estimate skips it; a TIP that does none of
+    #    these (``reroute=skip``, ``reason=``, an unknown key) does not.
     h = hash_request(forward_body, model)
     recent = store.recent_block_by_hash(
         h,
@@ -294,7 +311,7 @@ def _evaluate(
         and recent.status in ("pending", "expired", "discarded")
         and recent.expires_at > time.time()
         and scope_key(session_id, recent.model, recent.raw_request_headers) == approval_key
-        and tip_directive is None
+        and not _tip_acts(tip_directive)
     ):
         _audit(
             cfg,
@@ -319,7 +336,7 @@ def _evaluate(
             from .replay import resolve_pending
 
             intent = parse_intent(forward_body)
-            if not has_human_text(forward_body) and tip_directive is None:
+            if not has_human_text(forward_body) and not _tip_acts(tip_directive):
                 return _held_response(existing_pending)
             reply_hash = approval_fingerprint(forward_body)
             approving = intent == Intent.POSITIVE or (
@@ -328,7 +345,7 @@ def _evaluate(
                 and intent != Intent.NEGATIVE
             )
             expired = existing_pending.expires_at <= time.time()
-            if tip_directive is None and (
+            if not _tip_acts(tip_directive) and (
                 existing_pending.request_hash == h
                 or approval_fingerprint(existing_pending.raw_request_blob) == reply_hash
             ):
@@ -336,8 +353,9 @@ def _evaluate(
                 # anti-loop window, or a later request of the same user turn
                 # (a tool loop appending results), is not a reply to the
                 # hold: a held "continue" turn never approves itself. An
-                # expired copy is evaluated as a new request. Only an
-                # explicit TIP directive added to the turn approves it.
+                # expired copy is evaluated as a new request. Only a TIP
+                # directive that acts (see ``_tip_acts``) added to the turn
+                # approves it.
                 if not expired:
                     return _held_response(existing_pending)
                 approving = False
@@ -636,35 +654,40 @@ def _evaluate(
 
     # ── Allow / warn → forward
     if decision.decision in ("allow", "warn"):
-        if (
+        # A one-request directive is recorded as used for its user turn in
+        # the same transaction as the write that acts on it: alone for a
+        # plain forward, with the hold for a replay. (An expired hold's
+        # approval records the same turn in ``consume_expired``.) A failed
+        # write then leaves neither the claim nor the consumed hold, so a
+        # retry after a transient lock can still use the approval. A
+        # concurrent request of the same turn that claimed it first wins;
+        # this one is evaluated again with no directive applied.
+        claim_turn = bool(
             tip_turn
             and tip_directive is not None
             and not (late_pending is not None and late_reply_hash == tip_turn)
-        ):
-            # Claimed before any hold is consumed: a failed write then leaves
-            # the hold in place rather than losing it. (An expired hold's
-            # approval records the same turn in ``consume_expired``.) A
-            # concurrent request of the same turn that claimed it first wins;
-            # this one is evaluated again with no directive applied.
+        )
+        if claim_turn and scope_replay is None:
             if not approvals.claim_reply(approval_key, tip_turn):
                 _cancel_admission()
-                return _evaluate(
-                    body,
-                    model,
-                    session_id,
-                    headers,
-                    config=cfg,
-                    target_url=target_url,
-                    _spent=_spent,
-                    _tip_claimed=True,
-                )
+                return _evaluate_after_lost_claim()
         if late_pending is not None and not approvals.consume_expired(
             approval_key, late_pending.pending_id, late_reply_hash
         ):
             _cancel_admission()
             return _held_response(late_pending)
         if scope_replay is not None:
-            consumed = store.consume(scope_replay.pending_id)
+            if claim_turn:
+                try:
+                    claimed = approvals.consume_held(
+                        approval_key, tip_turn, scope_replay.pending_id
+                    )
+                except ReplyClaimLost:
+                    _cancel_admission()
+                    return _evaluate_after_lost_claim()
+                consumed = store.get_by_id(scope_replay.pending_id) if claimed else None
+            else:
+                consumed = store.consume(scope_replay.pending_id)
             if consumed is None:
                 _cancel_admission()
                 return _held_response(scope_replay)
@@ -849,6 +872,26 @@ def _evaluate(
         decision=decision,
         pending_id=pending.pending_id,
         audit_event="block",
+    )
+
+
+def _tip_acts(tip: Optional[TIPDirective]) -> bool:
+    """True for a directive that approves, caps or asks for an estimate.
+
+    Only such a directive changes how a resent copy of a held request is
+    handled. A directive that sets none of these (``reroute=skip``,
+    ``reason=``, only unknown keys) is treated like no directive by the
+    anti-loop check and the same-turn guard, so adding it to a byte-identical
+    retry cannot turn the held request into a reply approving itself.
+    """
+    if tip is None:
+        return False
+    return bool(
+        tip.allow_scope
+        or tip.bypass
+        or tip.max_cost_usd is not None
+        or tip.max_tokens is not None
+        or tip.estimate_only
     )
 
 

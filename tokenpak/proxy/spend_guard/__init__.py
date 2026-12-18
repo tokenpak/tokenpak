@@ -92,7 +92,8 @@ def _state_busy_outcome(exc: Exception, retries: int) -> "GuardOutcome":
             "type": "tokenpak_spend_guard_unavailable",
             "message": (
                 "Spend Guard state store is temporarily busy (lock contention "
-                f"persisted through {retries + 1} evaluation attempts). This "
+                f"persisted through {retries + 1} evaluation "
+                f"{'attempt' if retries == 0 else 'attempts'}). This "
                 "is a local infrastructure fault, NOT a spend or budget "
                 "block — no spend threshold was evaluated or exceeded. The "
                 "request was blocked before provider send and is safe to "
@@ -137,7 +138,14 @@ def _state_busy_outcome(exc: Exception, retries: int) -> "GuardOutcome":
 
 
 def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
-    """Return a structured block when the guard cannot safely evaluate."""
+    """Return a structured block when the guard cannot safely evaluate.
+
+    Transient lock contention is the retryable 503 of
+    :func:`_state_busy_outcome`; any other fault is a 402 that needs an
+    operator.
+    """
+    if _is_transient_lock_error(exc):
+        return _state_busy_outcome(exc, retries=0)
     payload = {
         "error": {
             "type": "tokenpak_spend_guard_blocked",
