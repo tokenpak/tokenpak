@@ -42,9 +42,9 @@ fleet automation and dashboards see one canonical shape.
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 import sys
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, TypedDict, cast
 
@@ -408,32 +408,67 @@ def cmd_pak_export(args: Any) -> int:
     )
 
 
-#: A local-store Pak id: an optional ``pak:`` prefix, then an ASCII letter or
-#: digit and up to 127 ASCII letters, digits, ``.``, ``_`` or ``-``.
-_STORE_PAK_ID_RE = re.compile(r"(pak:)?([A-Za-z0-9][A-Za-z0-9._-]{0,127})")
+#: Longest store file stem, in characters, before ``.pak.json``.
+_STORE_PAK_STEM_MAX = 200
+
+#: Characters other than letters, digits and combining marks that a store
+#: file stem may contain. Vault Pak ids (``vault:<relpath>#<hash8>``) need
+#: ``#``, ``.``, spaces and the punctuation found in note file names.
+_STORE_PAK_STEM_EXTRA = frozenset(" ._-#@+,=()[]'&!~")
+
+#: File names that Windows reserves for devices, with or without an extension.
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(10)} | {f"lpt{i}" for i in range(10)}
+)
 
 _STORE_PAK_ID_RULE = (
-    "a local Pak id is up to 128 ASCII letters, digits, '.', '_' or '-' "
-    "(starting with a letter or digit, without '..'), optionally after 'pak:'"
+    "a Pak id is stored as <id>.pak.json with ':' and '/' replaced by '_'; that "
+    f"name must be 1 to {_STORE_PAK_STEM_MAX} letters, digits, spaces or "
+    "\"._-#@+,=()[]'&!~\", start with a letter, digit or '_', not end in '.' or "
+    "a space, not contain '..', and not be a device name such as 'con'"
 )
 
 
-def _store_pak_file(store_dir: Path, pak_id: object) -> Optional[Path]:
-    """Return the store file for a valid Pak id, or ``None``.
+def _store_pak_stem(pak_id: object) -> Optional[str]:
+    """Return the store file stem for ``pak_id``, or ``None`` if it is unsafe.
 
-    ``pak:<name>`` maps to ``<store_dir>/pak_<name>.pak.json`` and a bare
-    ``<name>`` to ``<store_dir>/<name>.pak.json``, the names earlier versions
-    wrote for the same ids. Returns ``None`` for anything else: a non-string,
-    an empty id, a name with ``/``, ``\\``, ``:`` (other than the prefix),
-    ``..``, whitespace, NUL or non-ASCII text, and a path that would resolve
-    outside ``store_dir``.
+    The stem replaces ``:`` and ``/`` with ``_``, the names earlier versions
+    wrote: ``pak:x`` is ``pak_x``, ``vault:notes/a.md#abc12345`` is
+    ``vault_notes_a.md#abc12345`` and ``journal:s:42`` is ``journal_s_42``.
+    The stem may hold only Unicode letters, digits and combining marks plus
+    :data:`_STORE_PAK_STEM_EXTRA`, so a backslash, a drive colon, a control
+    character, a lone surrogate and the characters Windows forbids are refused.
     """
-    if not isinstance(pak_id, str) or ".." in pak_id:
+    if not isinstance(pak_id, str):
         return None
-    match = _STORE_PAK_ID_RE.fullmatch(pak_id)
-    if match is None:
+    stem = pak_id.replace(":", "_").replace("/", "_")
+    if not stem or len(stem) > _STORE_PAK_STEM_MAX or ".." in stem:
         return None
-    stem = f"pak_{match.group(2)}" if match.group(1) else match.group(2)
+    first = stem[0]
+    if not (first == "_" or unicodedata.category(first)[0] in "LN"):
+        return None
+    if stem[-1] in ". ":
+        return None
+    for ch in stem:
+        if ch not in _STORE_PAK_STEM_EXTRA and unicodedata.category(ch)[0] not in "LNM":
+            return None
+    if stem.split(".", 1)[0].rstrip(" ").lower() in _WINDOWS_RESERVED_STEMS:
+        return None
+    if len(stem.encode("utf-8")) > 240:
+        return None
+    return stem
+
+
+def _store_pak_file(store_dir: Path, pak_id: object) -> Optional[Path]:
+    """Return ``<store_dir>/<stem>.pak.json`` for a safe Pak id, or ``None``.
+
+    See :func:`_store_pak_stem` for the id rule. The file must also resolve
+    inside ``store_dir``, so a store file that is a symlink to another
+    location is refused.
+    """
+    stem = _store_pak_stem(pak_id)
+    if stem is None:
+        return None
     candidate = store_dir / f"{stem}.pak.json"
     try:
         if not candidate.resolve().is_relative_to(store_dir.resolve()):

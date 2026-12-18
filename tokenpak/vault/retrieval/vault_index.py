@@ -27,6 +27,7 @@ import json
 import math
 import os
 import re
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -38,7 +39,21 @@ from typing import Dict, List, Optional, Tuple, TypedDict, cast
 from tokenpak.vault._atomic import _atomic_write, _read_published_text
 
 
-def _contained_block_file(blocks_dir: Path | str, block_id: object) -> Optional[Path]:
+def _blocks_root(blocks_dir: Path | str) -> str | None:
+    """Return the real path of ``blocks_dir``, or ``None`` if it cannot be resolved.
+
+    Callers that check many block IDs resolve the root once and pass it to
+    :func:`_contained_block_file` as ``root``.
+    """
+    try:
+        return os.path.realpath(os.fspath(blocks_dir))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _contained_block_file(
+    blocks_dir: Path | str, block_id: object, *, root: str | None = None
+) -> Optional[Path]:
     """Return the resolved ``<blocks_dir>/<block_id>.txt`` path, or ``None``.
 
     Block IDs come from ``index.json``, ``blocks.db`` or the BM25 cache, so a
@@ -48,18 +63,48 @@ def _contained_block_file(blocks_dir: Path | str, block_id: object) -> Optional[
     symlinks) and accepts it only when it stays inside the resolved blocks
     directory. A non-string or empty ID, an ID with a NUL byte, text the file
     system cannot encode (such as a lone surrogate) and a path that cannot be
-    resolved all return ``None``.
+    resolved all return ``None``. ``root`` is the real path of ``blocks_dir``
+    from :func:`_blocks_root`, for callers that check many IDs.
     """
     if not isinstance(block_id, str) or not block_id or "\x00" in block_id:
         return None
+    if root is None:
+        root = _blocks_root(blocks_dir)
+        if root is None:
+            return None
+    name = f"{block_id}.txt"
+    candidate = os.path.join(root, name)
     try:
-        root = Path(blocks_dir).resolve()
-        resolved = (Path(blocks_dir) / f"{block_id}.txt").resolve()
-    except (OSError, ValueError, RuntimeError):
+        os.fsencode(candidate)
+    except (UnicodeError, ValueError):
         return None
-    if resolved == root or not resolved.is_relative_to(root):
+    parts = name.split("/")
+    if os.name != "nt" and not name.startswith("/") and ".." not in parts:
+        # Fast path: ``root`` is already real, so only the parts below it can
+        # be symlinks. lstat each one; any link, or an error other than a
+        # missing part, falls through to the full check below.
+        current = root
+        try:
+            for part in parts:
+                if part in ("", "."):
+                    continue
+                current = os.path.join(current, part)
+                if stat.S_ISLNK(os.lstat(current).st_mode):
+                    break
+            else:
+                return Path(current)
+        except FileNotFoundError:
+            # The rest does not exist, so it holds no symlink and no ``..``.
+            return Path(os.path.normpath(candidate))
+        except OSError:
+            pass
+    try:
+        resolved = os.path.realpath(candidate)
+        if resolved == root or os.path.commonpath([root, resolved]) != root:
+            return None
+    except (OSError, ValueError):
         return None
-    return resolved
+    return Path(resolved)
 
 
 def _fallback_count_tokens(text: str) -> int:
@@ -195,8 +240,9 @@ class VaultIndex:
             new_cache_bytes = 0
             if preload_n > 0:
                 candidates = []
-                for bid in self.blocks:
-                    cf = _contained_block_file(blocks_dir, bid)
+                blocks_root = _blocks_root(blocks_dir)
+                for bid in self.blocks if blocks_root is not None else ():
+                    cf = _contained_block_file(blocks_dir, bid, root=blocks_root)
                     if cf is None:
                         continue
                     try:
@@ -276,6 +322,8 @@ class VaultIndex:
         new_cache: OrderedDict[str, str] = OrderedDict()
         new_cache_bytes = 0
 
+        sqlite_blocks_dir = Path(self.tokenpak_dir) / "blocks"
+        sqlite_blocks_root = _blocks_root(sqlite_blocks_dir)
         for block_id, content in rows:
             block_id = str(block_id)
             content = str(content) if content is not None else ""
@@ -286,7 +334,12 @@ class VaultIndex:
                 "must_keep": False,
                 "raw_tokens": count_tokens(content),
                 "_content_file": str(
-                    _contained_block_file(Path(self.tokenpak_dir) / "blocks", block_id) or ""
+                    (
+                        _contained_block_file(sqlite_blocks_dir, block_id, root=sqlite_blocks_root)
+                        if sqlite_blocks_root is not None
+                        else None
+                    )
+                    or ""
                 ),
             }
             # BM25 stats
@@ -373,21 +426,25 @@ class VaultIndex:
         # (serial reads: ~70s cold; parallel: ~15-20s cold)
         _PARALLEL_READ_WORKERS = 16
 
+        blocks_root = _blocks_root(blocks_dir)
+
         def _read_one_block(
             bid_bdata: tuple[object, object],
-        ) -> tuple[str, dict[str, object], str, float] | None:
+        ) -> tuple[str, dict[str, object], str, float, Path] | None:
             raw_bid, raw_bdata = bid_bdata
             if not isinstance(raw_bdata, dict):
                 return None
             bid = str(raw_bid)
             bdata = cast(dict[str, object], raw_bdata)
-            cf = _contained_block_file(blocks_dir, bid)
+            if blocks_root is None:
+                return None
+            cf = _contained_block_file(blocks_dir, bid, root=blocks_root)
             if cf is None:
                 return None
             try:
                 content = _read_published_text(cf, errors="replace")
                 mtime = cf.stat().st_mtime
-                return (bid, bdata, content, mtime)
+                return (bid, bdata, content, mtime, cf)
             except OSError:
                 return None
 
@@ -399,7 +456,7 @@ class VaultIndex:
         for _result in _read_results:
             if _result is None:
                 continue
-            bid, bdata, content, _mtime = _result
+            bid, bdata, content, _mtime, content_path = _result
 
             source_value = bdata.get("source_path", bid)
             risk_value = bdata.get("risk_class", "narrative")
@@ -415,8 +472,8 @@ class VaultIndex:
                 "must_keep": bool(bdata.get("must_keep", False)),
                 "raw_tokens": raw_tokens,
                 # NOTE: content NOT stored here — fetched on demand via _get_content()
-                # _read_one_block already refused IDs that leave blocks/.
-                "_content_file": str(blocks_dir / f"{bid}.txt"),
+                # The contained path _read_one_block checked and read.
+                "_content_file": str(content_path),
             }
 
             # Collect for BM25 (content used here then discarded)
@@ -518,11 +575,12 @@ class VaultIndex:
         stored = block.get("_content_file", "")
         if content_file is None or not isinstance(stored, str) or not stored:
             return ""
-        try:
-            if Path(stored).resolve() != content_file:
+        if stored != str(content_file):
+            try:
+                if Path(os.path.realpath(stored)) != content_file:
+                    return ""
+            except (OSError, ValueError):
                 return ""
-        except (OSError, ValueError, RuntimeError):
-            return ""
         try:
             content = _read_published_text(content_file, errors="replace")
         except OSError:

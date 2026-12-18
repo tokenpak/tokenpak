@@ -18,6 +18,7 @@ import os
 import platform
 import queue
 import re
+import stat
 import sys
 import threading
 import time
@@ -67,7 +68,21 @@ from .token_cache import count_tokens
 logger = logging.getLogger(__name__)
 
 
-def _contained_block_file(blocks_dir: Path | str, block_id: object) -> Path | None:
+def _blocks_root(blocks_dir: Path | str) -> str | None:
+    """Return the real path of ``blocks_dir``, or ``None`` if it cannot be resolved.
+
+    Callers that check many block IDs resolve the root once and pass it to
+    :func:`_contained_block_file` as ``root``.
+    """
+    try:
+        return os.path.realpath(os.fspath(blocks_dir))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _contained_block_file(
+    blocks_dir: Path | str, block_id: object, *, root: str | None = None
+) -> Path | None:
     """Return the resolved ``<blocks_dir>/<block_id>.txt`` path, or ``None``.
 
     Block IDs come from ``index.json`` and legitimately contain ``/`` (they
@@ -75,20 +90,50 @@ def _contained_block_file(blocks_dir: Path | str, block_id: object) -> Path | No
     symlinks) and accepts it only when it stays inside the resolved blocks
     directory. A non-string or empty ID, an ID with a NUL byte, text the file
     system cannot encode (such as a lone surrogate) and a path that cannot be
-    resolved return ``None``. Same rule as
+    resolved return ``None``. ``root`` is the real path of ``blocks_dir``
+    from :func:`_blocks_root`, for callers that check many IDs. Same rule as
     ``tokenpak.vault.retrieval.vault_index._contained_block_file``; it is
     repeated here because importing that package costs seconds at startup.
     """
     if not isinstance(block_id, str) or not block_id or "\x00" in block_id:
         return None
+    if root is None:
+        root = _blocks_root(blocks_dir)
+        if root is None:
+            return None
+    name = f"{block_id}.txt"
+    candidate = os.path.join(root, name)
     try:
-        root = Path(blocks_dir).resolve()
-        resolved = (Path(blocks_dir) / f"{block_id}.txt").resolve()
-    except (OSError, ValueError, RuntimeError):
+        os.fsencode(candidate)
+    except (UnicodeError, ValueError):
         return None
-    if resolved == root or not resolved.is_relative_to(root):
+    parts = name.split("/")
+    if os.name != "nt" and not name.startswith("/") and ".." not in parts:
+        # Fast path: ``root`` is already real, so only the parts below it can
+        # be symlinks. lstat each one; any link, or an error other than a
+        # missing part, falls through to the full check below.
+        current = root
+        try:
+            for part in parts:
+                if part in ("", "."):
+                    continue
+                current = os.path.join(current, part)
+                if stat.S_ISLNK(os.lstat(current).st_mode):
+                    break
+            else:
+                return Path(current)
+        except FileNotFoundError:
+            # The rest does not exist, so it holds no symlink and no ``..``.
+            return Path(os.path.normpath(candidate))
+        except OSError:
+            pass
+    try:
+        resolved = os.path.realpath(candidate)
+        if resolved == root or os.path.commonpath([root, resolved]) != root:
+            return None
+    except (OSError, ValueError):
         return None
-    return resolved
+    return Path(resolved)
 
 
 Block = dict[str, object]
@@ -607,6 +652,7 @@ class VaultIndex:
             )
             return  # unexpected format
 
+        blocks_root = _blocks_root(blocks_dir)
         for bid, bdata in items:
             if not isinstance(bid, str) or not isinstance(bdata, dict):
                 _record_vault_index_load_failure(
@@ -616,7 +662,11 @@ class VaultIndex:
                 )
                 return
 
-            contained = _contained_block_file(blocks_dir, bid)
+            contained = (
+                _contained_block_file(blocks_dir, bid, root=blocks_root)
+                if blocks_root is not None
+                else None
+            )
             if contained is None:
                 # A block ID that leaves blocks/ (``..``, an absolute path, a
                 # symlink out) is skipped and reported; the rest still load.
@@ -1342,7 +1392,8 @@ def _init_singletons() -> None:
         reindex_root: Path | None = None
         if VAULT_AUTO_REINDEX_INTERVAL > 0:
             reindex_root, reindex_reason = _auto_reindex_root()
-            if reindex_root is None and VAULT_INJECTION_ENABLED:
+            # Say why when the user turned on injection or set a source root.
+            if reindex_root is None and (VAULT_INJECTION_ENABLED or VAULT_SOURCE_ROOT):
                 print(f"  ⏸ Auto-reindex off: {reindex_reason}", flush=True)
         if reindex_root is not None:
             vault_dir = reindex_root

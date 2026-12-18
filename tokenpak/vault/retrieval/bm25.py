@@ -143,10 +143,16 @@ class BM25Retriever(Retriever):
         if not isinstance(raw_blocks, dict):
             return
 
+        from .vault_index import _blocks_root, _contained_block_file
+
         documents = []
+        blocks_root = _blocks_root(blocks_dir)
         for bid, bdata in raw_blocks.items():
-            content_file = blocks_dir / f"{bid}.txt"
-            if not content_file.exists():
+            # A block id that leaves blocks/ is skipped, not read.
+            if blocks_root is None:
+                break
+            content_file = _contained_block_file(blocks_dir, bid, root=blocks_root)
+            if content_file is None or not content_file.exists():
                 continue
             try:
                 content = content_file.read_text(errors="replace")
