@@ -29,6 +29,7 @@ def test_internal_guard_error_blocks_before_provider_send(monkeypatch, caplog):
     assert outcome.kind == "block"
     assert outcome.body is None
     assert outcome.http_status == 402
+    assert outcome.retry_after_seconds is None
     assert outcome.audit_event == "fail_closed_internal_error"
 
     payload = json.loads(outcome.response_body.decode("utf-8"))
@@ -93,7 +94,11 @@ def test_lock_error_exhausted_returns_retryable_state_busy(monkeypatch, caplog):
         )
 
     assert outcome.kind == "block"
-    assert outcome.http_status == 402
+    assert outcome.body is None
+    # Still fail closed (nothing forwarded), but as a retryable 503 with a
+    # Retry-After value: lock contention is not a spend decision.
+    assert outcome.http_status == 503
+    assert outcome.retry_after_seconds == 5
     assert outcome.audit_event == "fail_closed_state_busy"
 
     payload = json.loads(outcome.response_body.decode("utf-8"))
@@ -127,6 +132,9 @@ def test_non_lock_operational_error_fails_closed_without_retry(monkeypatch):
     )
 
     assert calls["n"] == 1
+    # A non-transient store fault stays a final 402 with no Retry-After.
+    assert outcome.http_status == 402
+    assert outcome.retry_after_seconds is None
     payload = json.loads(outcome.response_body.decode("utf-8"))
     assert payload["error"]["reason"] == "spend_guard_state_unavailable"
     assert payload["error"]["retryable"] is False

@@ -1189,9 +1189,22 @@ def cmd_setup(args: CommandArgs) -> int:
     reroute_mode = getattr(args, "reroute_mode", None)
     if reroute_mode in ("off", "advise", "enforce"):
         config["reroute"] = {"mode": reroute_mode}
+    # The local proxy has no daily budget cap. Spend Guard refuses unknown
+    # keys and fails closed, so writing ``daily_budget_usd`` made every
+    # proxied request return 402. Record nothing and say so instead.
     budget_daily = getattr(args, "budget_daily", None)
-    if budget_daily is not None and float(budget_daily) > 0:
-        config["spend_guard"] = {"daily_budget_usd": float(budget_daily)}
+    budget_daily_requested = budget_daily is not None
+
+    # Check the result with the loader the proxy uses before saving, so
+    # setup never writes a configuration that Spend Guard would refuse.
+    try:
+        from tokenpak.proxy.spend_guard.policy import load_config as _spend_guard_load_config
+
+        _spend_guard_load_config(config)
+    except ValueError as exc:
+        print(f"Error: Spend Guard would refuse this configuration: {exc}")
+        print("No configuration was written.")
+        return 2
 
     # Create config directory (0700) and write config (0600). The config can
     # carry provider settings, so it must not be group/world readable.
@@ -1205,8 +1218,10 @@ def cmd_setup(args: CommandArgs) -> int:
     print(f"   Profile: {profile_name} — {profile['description']}")
     if reroute_mode in ("off", "advise", "enforce"):
         print(f"   Session Reroute: {reroute_mode}")
-    if budget_daily is not None and float(budget_daily) > 0:
-        print(f"   Spend Guard daily cap: ${float(budget_daily):,.2f}")
+    if budget_daily_requested:
+        print("   --budget-daily was not applied: the local proxy has no daily budget cap.")
+        print("   Spend Guard still blocks single requests that are too large; per-agent")
+        print("   rolling caps apply to requests tagged with an X-Tokenpak-Agent header.")
 
     # Starting a background daemon is opt-in. Setup used to spawn one
     # unasked and then tell the user, in its own next-steps, to stop it
@@ -4333,7 +4348,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="budget_daily",
         type=float,
         default=None,
-        help="Optional daily Spend Guard budget cap in USD",
+        help=(
+            "Accepted for compatibility and not applied: the local proxy has no daily budget cap"
+        ),
     )
     p_setup.add_argument(
         "--yes",

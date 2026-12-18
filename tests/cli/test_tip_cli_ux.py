@@ -12,6 +12,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from tokenpak import _cli_core
@@ -143,7 +144,7 @@ def test_cache_audit_estimates_invalidation_usd_when_zero(tmp_path: Path):
     assert inv["lost_savings_source"] == "estimated"
 
 
-def test_setup_writes_reroute_mode_and_daily_budget(tmp_path: Path, monkeypatch):
+def test_setup_writes_reroute_mode_and_daily_budget(tmp_path: Path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("TOKENPAK_HOME", raising=False)
@@ -163,7 +164,17 @@ def test_setup_writes_reroute_mode_and_daily_budget(tmp_path: Path, monkeypatch)
     assert rc == 0
     cfg = yaml.safe_load((tmp_path / ".tpk" / "config.yaml").read_text(encoding="utf-8"))
     assert cfg["reroute"]["mode"] == "enforce"
-    assert cfg["spend_guard"]["daily_budget_usd"] == 25.0
+    # TPK-013: the proxy has no daily budget cap. Spend Guard refuses the
+    # unknown ``daily_budget_usd`` key and fails closed on every request, so
+    # setup must not write it, and must say the flag was not applied.
+    assert "spend_guard" not in cfg
+    assert "tip_spend_guard" not in cfg
+    from tokenpak.proxy.spend_guard.policy import load_config
+
+    assert load_config(cfg).enabled is True
+    out = capsys.readouterr().out
+    assert "--budget-daily was not applied" in out
+    assert "daily cap: $" not in out
 
 
 def test_dashboard_exposes_tip_control_plane_panels():
@@ -177,3 +188,98 @@ def test_dashboard_exposes_tip_control_plane_panels():
     assert "/v1/paks/handoffs" in html
     assert "/v1/spend-guard/summary" in html
     assert "__copySeed" in html
+
+
+def _setup_args(**overrides) -> Namespace:
+    values = dict(
+        profile="balanced",
+        yes=True,
+        port=8766,
+        start=False,
+        reroute_mode=None,
+        budget_daily=None,
+    )
+    values.update(overrides)
+    return Namespace(**values)
+
+
+def _isolated_home(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def test_setup_budget_daily_config_lets_a_normal_request_forward(tmp_path: Path, monkeypatch):
+    """TPK-013: `setup --budget-daily 20` must not leave the proxy refusing
+    every request. The written config loads, and a normal request forwards."""
+    _isolated_home(tmp_path, monkeypatch)
+    assert _cli_core.cmd_setup(_setup_args(budget_daily=20.0)) == 0
+    cfg_yaml = yaml.safe_load((tmp_path / ".tpk" / "config.yaml").read_text(encoding="utf-8"))
+
+    from tokenpak.proxy import spend_guard
+    from tokenpak.proxy.spend_guard import _sqlite
+    from tokenpak.proxy.spend_guard.policy import load_config
+
+    sg_cfg = load_config(cfg_yaml)
+    sg_cfg.audit_db_path = str(tmp_path / "spend_guard.db")
+    body = (
+        b'{"model":"claude-opus-4-7","max_tokens":16,'
+        b'"messages":[{"role":"user","content":"hello"}]}'
+    )
+    try:
+        out = spend_guard.evaluate(body, "claude-opus-4-7", "setup-session", {}, config=sg_cfg)
+    finally:
+        _sqlite.reset_for_testing()
+    assert out.kind == "forward"
+    assert out.http_status == 200
+
+
+@pytest.mark.parametrize("budget", [0.0, -5.0, float("nan"), float("inf"), 1e308])
+def test_setup_budget_daily_any_value_is_not_written(tmp_path: Path, monkeypatch, capsys, budget):
+    _isolated_home(tmp_path, monkeypatch)
+    assert _cli_core.cmd_setup(_setup_args(budget_daily=budget)) == 0
+    cfg = yaml.safe_load((tmp_path / ".tpk" / "config.yaml").read_text(encoding="utf-8"))
+    assert "spend_guard" not in cfg
+    assert "--budget-daily was not applied" in capsys.readouterr().out
+
+
+def test_setup_without_budget_daily_prints_no_budget_note(tmp_path: Path, monkeypatch, capsys):
+    _isolated_home(tmp_path, monkeypatch)
+    assert _cli_core.cmd_setup(_setup_args()) == 0
+    assert "--budget-daily" not in capsys.readouterr().out
+
+
+def test_setup_writes_nothing_when_spend_guard_would_refuse_it(tmp_path: Path, monkeypatch, capsys):
+    _isolated_home(tmp_path, monkeypatch)
+
+    def refuse(_config):
+        raise ValueError("Unknown spend_guard.example config key")
+
+    monkeypatch.setattr("tokenpak.proxy.spend_guard.policy.load_config", refuse)
+    assert _cli_core.cmd_setup(_setup_args()) == 2
+    out = capsys.readouterr().out
+    assert "Spend Guard would refuse this configuration" in out
+    assert "No configuration was written." in out
+    assert not (tmp_path / ".tpk" / "config.yaml").exists()
+
+
+def test_setup_overwrite_clears_a_stale_daily_budget_key(tmp_path: Path, monkeypatch):
+    """A config written by an earlier setup (which Spend Guard refuses) is
+    replaced by `setup --yes`, and the replacement loads."""
+    _isolated_home(tmp_path, monkeypatch)
+    cfg_dir = tmp_path / ".tpk"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text(
+        "proxy: {port: 8766}\nspend_guard: {daily_budget_usd: 25.0}\n", encoding="utf-8"
+    )
+    from tokenpak.proxy.spend_guard.policy import load_config
+
+    stale = yaml.safe_load((cfg_dir / "config.yaml").read_text(encoding="utf-8"))
+    with pytest.raises(ValueError, match="tokenpak setup --budget-daily"):
+        load_config(stale)
+    assert _cli_core.cmd_setup(_setup_args(budget_daily=25.0)) == 0
+    fresh = yaml.safe_load((cfg_dir / "config.yaml").read_text(encoding="utf-8"))
+    assert "spend_guard" not in fresh
+    assert load_config(fresh).enabled is True
