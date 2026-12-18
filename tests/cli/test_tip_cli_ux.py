@@ -175,5 +175,5 @@ def test_dashboard_exposes_tip_control_plane_panels():
     assert "/v1/cache-audit" in html
     assert "/v1/reroute/scan" in html
     assert "/v1/paks/handoffs" in html
-    assert "/v1/spend-guard/summary" in html
+    assert "/v1/guard/summary" in html
     assert "__copySeed" in html
