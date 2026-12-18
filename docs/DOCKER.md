@@ -85,6 +85,10 @@ docker images tokenpak
 | `TOKENPAK_ENABLE_METRICS` | true | Enable metrics collection |
 | `TOKENPAK_ALLOWED_HOSTS` | (none) | Extra names that clients may use to reach the proxy, such as `tokenpak,host.docker.internal` |
 
+With Docker Compose, also add
+`TOKENPAK_ALLOWED_HOSTS: "${TOKENPAK_ALLOWED_HOSTS:-}"` under `environment:` in
+`docker-compose.yml`. The file passes on only the variables that it lists.
+
 ### Config Volume
 
 Mount configuration at container startup:
