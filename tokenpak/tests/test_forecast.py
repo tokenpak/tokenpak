@@ -180,7 +180,7 @@ def test_burn_rate_analysis_with_breakdown() -> None:
 
 def test_get_burn_rate_7days(mock_budget_tracker, spend_records_7days) -> None:
     """Test 1: get_burn_rate with 7-day window calculates burn correctly."""
-    mock_budget_tracker.list_spend.return_value = spend_records_7days
+    mock_budget_tracker.iter_spend_window.return_value = spend_records_7days
 
     analysis = get_burn_rate(mock_budget_tracker, window_days=7)
 
@@ -204,7 +204,7 @@ def test_get_burn_rate_7days(mock_budget_tracker, spend_records_7days) -> None:
 
 def test_get_burn_rate_empty_data(mock_budget_tracker, empty_spend_records) -> None:
     """Test 2: get_burn_rate handles empty spend records gracefully."""
-    mock_budget_tracker.list_spend.return_value = empty_spend_records
+    mock_budget_tracker.iter_spend_window.return_value = empty_spend_records
 
     analysis = get_burn_rate(mock_budget_tracker, window_days=7)
 
@@ -225,7 +225,7 @@ def test_get_burn_rate_empty_data(mock_budget_tracker, empty_spend_records) -> N
 
 def test_get_burn_rate_single_day(mock_budget_tracker, single_day_record) -> None:
     """Test 3: get_burn_rate with only one day of data."""
-    mock_budget_tracker.list_spend.return_value = single_day_record
+    mock_budget_tracker.iter_spend_window.return_value = single_day_record
 
     analysis = get_burn_rate(mock_budget_tracker, window_days=1)
 
@@ -244,7 +244,7 @@ def test_get_burn_rate_single_day(mock_budget_tracker, single_day_record) -> Non
 
 def test_get_burn_rate_30days(mock_budget_tracker, spend_records_30days) -> None:
     """Test 4: get_burn_rate with 30-day window for monthly projection."""
-    mock_budget_tracker.list_spend.return_value = spend_records_30days
+    mock_budget_tracker.iter_spend_window.return_value = spend_records_30days
 
     analysis = get_burn_rate(mock_budget_tracker, window_days=30)
 
@@ -302,7 +302,7 @@ def test_calculate_wow_trend_positive(mock_budget_tracker) -> None:
     ]
 
     all_records = current_records + prev_records
-    mock_budget_tracker.list_spend.return_value = all_records
+    mock_budget_tracker.iter_spend_window.return_value = all_records
 
     trend = _calculate_wow_trend(mock_budget_tracker, current_window=7)
 
@@ -351,7 +351,7 @@ def test_calculate_wow_trend_negative(mock_budget_tracker) -> None:
     ]
 
     all_records = current_records + prev_records
-    mock_budget_tracker.list_spend.return_value = all_records
+    mock_budget_tracker.iter_spend_window.return_value = all_records
 
     trend = _calculate_wow_trend(mock_budget_tracker, current_window=7)
 
@@ -367,7 +367,7 @@ def test_calculate_wow_trend_negative(mock_budget_tracker) -> None:
 
 def test_calculate_wow_trend_insufficient_window(mock_budget_tracker, single_day_record) -> None:
     """Test 7: _calculate_wow_trend returns None for window < 7 days."""
-    mock_budget_tracker.list_spend.return_value = single_day_record
+    mock_budget_tracker.iter_spend_window.return_value = single_day_record
 
     trend = _calculate_wow_trend(mock_budget_tracker, current_window=3)
 
@@ -450,7 +450,7 @@ def test_format_burn_rate_display_empty_data() -> None:
     output = format_burn_rate_display(analysis)
 
     assert "No spend data available" in output
-    assert "< 1 day history" in output
+    assert "last 7 days" in output
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +484,7 @@ def test_get_burn_rate_model_breakdown(mock_budget_tracker) -> None:
         },
     ]
 
-    mock_budget_tracker.list_spend.return_value = records
+    mock_budget_tracker.iter_spend_window.return_value = records
     analysis = get_burn_rate(mock_budget_tracker, window_days=1)
 
     assert analysis.by_model["claude-3-sonnet"] == 20.0
@@ -524,7 +524,7 @@ def test_get_burn_rate_activity_breakdown(mock_budget_tracker) -> None:
         },
     ]
 
-    mock_budget_tracker.list_spend.return_value = records
+    mock_budget_tracker.iter_spend_window.return_value = records
     analysis = get_burn_rate(mock_budget_tracker, window_days=1)
 
     assert analysis.by_activity["Agent tasks"] == 50.0
@@ -557,7 +557,7 @@ def test_get_burn_rate_empty_agent_field(mock_budget_tracker) -> None:
         },
     ]
 
-    mock_budget_tracker.list_spend.return_value = records
+    mock_budget_tracker.iter_spend_window.return_value = records
     analysis = get_burn_rate(mock_budget_tracker, window_days=1)
 
     assert "other" in analysis.by_activity

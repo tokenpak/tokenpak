@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._profile_env import isolated_profile
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _MODULES = [
@@ -39,7 +41,7 @@ def _import_in_subprocess(home: Path, module: str) -> subprocess.CompletedProces
         capture_output=True,
         text=True,
         cwd=str(REPO_ROOT),
-        env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+        env=isolated_profile(home),
         timeout=180,
     )
 

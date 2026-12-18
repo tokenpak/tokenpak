@@ -376,6 +376,11 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
     return checks, (4 if has_fail else 0)
 
 
+def _display_text(text: str) -> str:
+    """Escape lone surrogates only at the human-readable output boundary."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def render_doctor(
     checks: list[Check],
     *,
@@ -404,16 +409,16 @@ def render_doctor(
             (c for c in checks if c.status == "warn"), None
         )
         if worst is not None:
-            print(f"{_STATUS_GLYPH[worst.status]} {worst.message}")
+            print(_display_text(f"{_STATUS_GLYPH[worst.status]} {worst.message}"))
         return
 
     print("TokenPak — config doctor")
     print("─" * 40)
     for c in checks:
         glyph = _STATUS_GLYPH.get(c.status, "·")
-        print(f"  {glyph} [{c.id}] {c.message}")
+        print(_display_text(f"  {glyph} [{c.id}] {c.message}"))
         if verbose and c.detail:
-            print(f"        {c.detail}")
+            print(_display_text(f"        {c.detail}"))
 
 
 # ---------------------------------------------------------------------------

@@ -24,7 +24,9 @@ All external dependencies (tiktoken, deep_health checker) are mocked.
 from __future__ import annotations
 
 import os
+import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -100,28 +102,24 @@ class TestEstimateTokens(unittest.TestCase):
         self.fn = _estimate_tokens
 
     def test_fallback_no_tiktoken(self):
-        # When tiktoken raises an exception, falls back to len/4
-        with patch("tiktoken.encoding_for_model", side_effect=Exception("no tiktoken")):
-            result = self.fn("a" * 400)
-        self.assertEqual(result, 100)
+        with patch.dict(sys.modules, {"tiktoken": None}):
+            self.assertEqual(self.fn("a" * 400), 100)
 
     def test_fallback_minimum_is_1(self):
-        with patch("tiktoken.encoding_for_model", side_effect=Exception("no tiktoken")):
-            result = self.fn("a")  # 1 char / 4 = 0 → max(1, ...)
-        self.assertEqual(result, 1)
+        with patch.dict(sys.modules, {"tiktoken": None}):
+            self.assertEqual(self.fn("a"), 1)
 
     def test_fallback_proportional(self):
-        with patch("tiktoken.encoding_for_model", side_effect=Exception("no tiktoken")):
-            r1 = self.fn("a" * 100)
-            r2 = self.fn("a" * 200)
-        self.assertEqual(r2, r1 * 2)
+        unavailable = SimpleNamespace(encoding_for_model=MagicMock(side_effect=OSError("offline")))
+        with patch.dict(sys.modules, {"tiktoken": unavailable}):
+            self.assertEqual(self.fn("a" * 200), self.fn("a" * 100) * 2)
 
     def test_tiktoken_path(self):
-        mock_enc = MagicMock()
-        mock_enc.encode.return_value = [1, 2, 3, 4, 5]  # 5 tokens
-        with patch("tiktoken.encoding_for_model", return_value=mock_enc):
-            result = self.fn("hello world foo")
-        self.assertEqual(result, 5)
+        encoder = SimpleNamespace(encode=MagicMock(return_value=[1, 2, 3, 4, 5]))
+        tokenizer = SimpleNamespace(encoding_for_model=MagicMock(return_value=encoder))
+        with patch.dict(sys.modules, {"tiktoken": tokenizer}):
+            self.assertEqual(self.fn("hello world foo"), 5)
+        tokenizer.encoding_for_model.assert_called_once_with("gpt-4o")
 
 
 # ---------------------------------------------------------------------------

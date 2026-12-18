@@ -251,7 +251,7 @@ def _connect_ro(path: str) -> sqlite3.Connection:
     """
     from urllib.parse import quote
 
-    conn = sqlite3.connect(f"file:{quote(path)}?mode=rw", uri=True, timeout=5.0)
+    conn = sqlite3.connect(f"file:{quote(str(path))}?mode=rw", uri=True, timeout=5.0)
     try:
         conn.execute("PRAGMA query_only = ON")
     except BaseException:
@@ -312,10 +312,17 @@ def _parse_corpus(conn: sqlite3.Connection) -> tuple[_CorpusEntry, ...]:
             )
         )
     entries.sort(key=lambda e: e.session.ended_at)
-    # Bound memory ahead of the per-call finished filter; newest win. This is
-    # a semantics choice, not a cache artifact: cached and fresh parses share
-    # this exact truncation, so they can never diverge from each other.
-    return tuple(entries[-(MAX_SESSIONS * 3) :])
+    # Retain newest MAX_SESSIONS per (model, effort) cell so one high-volume
+    # model cannot starve lower-volume models out of calibration, while still
+    # bounding total memory deterministically.
+    by_cell: dict[tuple[str, str], list[_CorpusEntry]] = {}
+    for entry in entries:
+        by_cell.setdefault((entry.session.model, entry.session.effort), []).append(entry)
+    retained: list[_CorpusEntry] = []
+    for cell_entries in by_cell.values():
+        retained.extend(cell_entries[-MAX_SESSIONS:])
+    retained.sort(key=lambda e: e.session.ended_at)
+    return tuple(retained[-(MAX_SESSIONS * 4) :])
 
 
 def _corpus_for(monitor_db_path: str) -> tuple[_CorpusEntry, ...]:
@@ -382,12 +389,15 @@ def read_history(
     if not monitor_db_path:
         return []
     horizon = now - timedelta(seconds=COMPLETION_IDLE_SECONDS)
-    sessions = [
-        e.session
-        for e in _corpus_for(monitor_db_path)
-        if e.session_id != exclude_session and e.session.ended_at <= horizon
-    ]
-    return sessions[-MAX_SESSIONS:]
+    by_cell: dict[tuple[str, str], list[HistorySession]] = {}
+    for e in _corpus_for(str(monitor_db_path)):
+        if e.session_id != exclude_session and e.session.ended_at <= horizon:
+            by_cell.setdefault((e.session.model, e.session.effort), []).append(e.session)
+    retained: list[HistorySession] = []
+    for cell_sessions in by_cell.values():
+        retained.extend(cell_sessions[-MAX_SESSIONS:])
+    retained.sort(key=lambda s: s.ended_at)
+    return retained[-(MAX_SESSIONS * 4) :]
 
 
 def _cell_key(model: str, effort: str) -> tuple[str, str]:

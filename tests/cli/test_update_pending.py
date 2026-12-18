@@ -33,7 +33,7 @@ def _write_marker(version="1.30.3", **extra):
     body = {
         "schema": up.MARKER_SCHEMA,
         "release": {"oss": version, "paid": "0.6.0"},
-        "stack_units": ["tokenpak-proxy.service", "tokenpak-pro-daemon.service"],
+        "stack_units": ["tokenpak-proxy.service", "tokenpak-paid-daemon.service"],
     }
     body.update(extra)
     path.write_text(json.dumps(body))
@@ -220,7 +220,7 @@ def test_apply_check_is_a_dry_run(capsys, monkeypatch):
     monkeypatch.setattr(update_apply, "_systemctl", lambda *a: pytest.fail("must not restart"))
     assert update_apply.run(_args(check=True)) == EXIT_OK
     out = capsys.readouterr().out
-    assert "Dry run" in out and "tokenpak-pro-daemon.service" in out
+    assert "Dry run" in out and "tokenpak-paid-daemon.service" in out
 
 
 def test_apply_no_service_manager_prints_manual_step(capsys, monkeypatch):
@@ -229,7 +229,7 @@ def test_apply_no_service_manager_prints_manual_step(capsys, monkeypatch):
     monkeypatch.setattr(update_apply, "_units_loaded", lambda units: False)
     assert update_apply.run(_args()) == EXIT_MISSING_PREREQUISITE
     out = capsys.readouterr().out
-    assert "systemctl --user stop tokenpak-proxy.service tokenpak-pro-daemon.service" in out
+    assert "systemctl --user stop tokenpak-proxy.service tokenpak-paid-daemon.service" in out
 
 
 def test_apply_staged_stops_then_starts_whole_stack(capsys, monkeypatch):
@@ -240,7 +240,7 @@ def test_apply_staged_stops_then_starts_whole_stack(capsys, monkeypatch):
     monkeypatch.setattr(update_apply, "_systemctl", lambda *a: calls.append(a) or _Run())
     monkeypatch.setattr(update_apply, "_wait_for_version", lambda target: "1.30.3")
     assert update_apply.run(_args()) == EXIT_OK
-    units = ("tokenpak-proxy.service", "tokenpak-pro-daemon.service")
+    units = ("tokenpak-proxy.service", "tokenpak-paid-daemon.service")
     assert calls == [("stop", *units), ("start", *units)]
     assert "TokenPak 1.30.3 is running" in capsys.readouterr().out
 

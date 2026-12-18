@@ -1,7 +1,8 @@
 """Versioned pricing catalog and cost computation for TokenPak telemetry.
 
-The catalog is loaded from ``data/pricing_catalog.json`` (co-located with
-this package).  All pricing is expressed in USD per 1,000,000 tokens.
+The default catalog is shared with the model registry in
+``tokenpak/models/data/seed_catalog.json``. All pricing is expressed in USD
+per 1,000,000 tokens.
 
 Usage::
 
@@ -47,7 +48,9 @@ logger = logging.getLogger(__name__)
 _ANTHROPIC_CACHE_READ_MULT: float = 0.10
 _ANTHROPIC_CACHE_WRITE_MULT: float = 1.25
 
-_CATALOG_PATH = Path(__file__).parent / "data" / "pricing_catalog.json"
+# Some Windows checkouts and Git archives store the legacy telemetry
+# symlink as text. Read the canonical catalog for default lookups.
+_CATALOG_PATH = Path(__file__).parent.parent / "models" / "data" / "seed_catalog.json"
 _STALENESS_DAYS = 90  # warn if catalog is older than this
 
 
@@ -254,8 +257,7 @@ class PricingCatalog:
     def load(cls, path: Optional[os.PathLike[str]] = None) -> "PricingCatalog":
         """Load and parse the pricing catalog from *path*.
 
-        If *path* is ``None`` the bundled ``data/pricing_catalog.json`` is
-        used.
+        If *path* is ``None``, use the bundled model registry catalog.
 
         Raises
         ------
@@ -310,7 +312,7 @@ class PricingCatalog:
                 logger.warning(
                     "Pricing catalog last updated %s (%d days ago). "
                     "Cost estimates may be inaccurate. Update "
-                    "tokenpak/telemetry/data/pricing_catalog.json and bump "
+                    "tokenpak/models/data/seed_catalog.json and bump "
                     "_meta.updated.",
                     self.updated,
                     age_days,

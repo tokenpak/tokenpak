@@ -8,8 +8,8 @@ wiring the proxy into their workflow.
 What it does:
     - Read content from --file or stdin.
     - Run HeuristicEngine (rule-based, no ML deps) with sensible defaults.
-    - If input is a JSON list of Anthropic-style messages, also run
-      `dedup_messages` to strip exact/near-duplicate turns.
+    - Minify JSON without dropping provider fields or editing tool calls.
+    - Deduplicate exact repeats in simple role/content arrays only.
     - Report original vs compressed size + token delta.
     - --verbose prints the compressed output itself.
     - --json emits a structured report for downstream tooling.
@@ -24,10 +24,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Optional, cast
+from typing import Any
+
+from tokenpak.cli._prompt_input import read_prompt
+from tokenpak.cli._ui import console_text
+
+__all__ = ["CompressReport", "compress", "run_compress"]
 
 
 @dataclass
@@ -67,65 +73,78 @@ def _estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
-def _try_parse_messages(text: str) -> Optional[list[dict[str, Any]]]:
-    """Return a messages list if the input is a JSON list of {role,content}."""
-    s = text.strip()
-    if not s or s[0] not in "[{":
-        return None
+# The JSON decoder checks the grammar. Work on the original lexemes so a
+# numeric argument, duplicate object key or escape spelling survives a pipe.
+_JSON_PARTS = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[ \t\r\n]+')
+
+
+def _compact_json(text: str, report: CompressReport) -> str:
+    def check_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("repeated object key")
+        return obj
+
+    def invalid_number(value: str) -> None:
+        raise ValueError("non-JSON numeric constant")
+
     try:
-        data = json.loads(s)
-    except Exception:
-        return None
-    if isinstance(data, list) and all(
-        isinstance(m, dict) and "role" in m and "content" in m for m in data
+        data = json.loads(text, object_pairs_hook=check_keys, parse_constant=invalid_number)
+    except (ValueError, RecursionError):
+        # This could also be JSONL, an incomplete document, or a log excerpt.
+        # A prose heuristic could silently change its meaning.
+        report.engine = "passthrough"
+        return text
+
+    report.engine = "json"
+    if (
+        isinstance(data, list)
+        and data
+        and all(
+            isinstance(m, dict)
+            and set(m) == {"role", "content"}
+            and m["role"] in ("user", "assistant", "system")
+            and isinstance(m["content"], str)
+            and m["content"].strip()
+            for m in data
+        )
     ):
-        return cast(list[dict[str, Any]], data)
-    if isinstance(data, dict) and isinstance(data.get("messages"), list):
-        msgs = data["messages"]
-        if all(isinstance(m, dict) and "role" in m and "content" in m for m in msgs):
-            return cast(list[dict[str, Any]], msgs)
-    return None
+        from tokenpak.compression.dedup import dedup_messages
 
+        # Escaped lone surrogates must stay escaped. Hashing them with
+        # replacement characters can also conflate distinct messages.
+        if any(re.search(r"[\ud800-\udfff]", m["content"]) for m in data):
+            return text
+        deduped = dedup_messages(data, threshold=1.0)
+        if len(deduped) < len(data):
+            report.dedup_turns_removed = len(data) - len(deduped)
+            report.engine = "json+dedup"
+            return json.dumps(deduped, ensure_ascii=False, separators=(",", ":"))
 
-def _messages_to_text(messages: list[dict[str, Any]]) -> str:
-    """Flatten messages back to plain text for token/char counting."""
-    return json.dumps(messages, ensure_ascii=False, indent=2)
+    return _JSON_PARTS.sub(lambda m: m[0] if m[0].startswith('"') else "", text)
 
 
 def compress(text: str, source: str = "<stdin>") -> CompressReport:
-    """Run the compression pipeline on arbitrary content.
-
-    Chooses between two paths based on the input shape:
-      - JSON messages list → dedup then heuristic compact (conservative)
-      - plain text         → heuristic compact only
-    """
-    report = CompressReport(source=source)
-    report.original_chars = len(text)
-    report.original_tokens = _estimate_tokens(text)
-
-    # Lazy import so --help stays fast on cold starts.
-    from tokenpak.compression.engines.heuristic import HeuristicEngine
-
-    messages = _try_parse_messages(text)
-    if messages is not None:
-        try:
-            from tokenpak.compression.dedup import dedup_messages
-
-            deduped = dedup_messages(messages)
-            report.dedup_turns_removed = max(0, len(messages) - len(deduped))
-        except Exception:
-            deduped = messages
-        report.compressed = _messages_to_text(deduped)
+    """Compact content locally. Keep the original if the candidate grows."""
+    report = CompressReport(
+        source=source, original_chars=len(text), original_tokens=_estimate_tokens(text)
+    )
+    if text.lstrip().startswith(("[", "{")):
+        report.compressed = _compact_json(text, report)
     else:
+        from tokenpak.compression.engines.heuristic import HeuristicEngine
+
         engine = HeuristicEngine()
         try:
             report.compressed = engine.compact(text)
             report.engine = engine.name
         except Exception as exc:
-            # Fail-soft: show the original so the caller doesn't get a stack trace.
             report.compressed = text
             report.engine = f"heuristic (error: {exc})"
 
+    if not report.compressed.strip() or len(report.compressed) > len(text):
+        report.compressed = text
+        report.dedup_turns_removed = 0
     report.compressed_chars = len(report.compressed)
     report.compressed_tokens = _estimate_tokens(report.compressed)
     return report
@@ -160,31 +179,34 @@ def _render_text(report: CompressReport, verbose: bool) -> str:
         if len(report.compressed.splitlines()) > 200:
             lines.append("    … (truncated — full output available via --json)")
         lines.append("")
-    return "\n".join(lines)
+    return console_text("\n".join(lines))
 
 
 def run_compress(args: argparse.Namespace) -> int:
     """CLI handler."""
-    # Read input
-    if getattr(args, "file", None):
-        try:
-            text = Path(args.file).read_text(encoding="utf-8")
-            source = str(Path(args.file))
-        except FileNotFoundError as e:
-            print(f"compress: file not found: {e}", file=sys.stderr)
-            return 2
-    else:
-        text = sys.stdin.read()
-        source = "<stdin>"
-
-    if not text.strip():
-        print("compress: empty input — nothing to compress", file=sys.stderr)
-        return 1
+    as_json = getattr(args, "json", False) or getattr(args, "as_json", False)
+    try:
+        path = getattr(args, "file", None)
+        source = str(Path(path)) if path else "<stdin>"
+        text = read_prompt(path)
+        if not text.strip():
+            raise ValueError("empty input — nothing to compress")
+    except (OSError, ValueError) as exc:
+        if as_json:
+            print(json.dumps({"state": "error", "message": str(exc)}))
+        else:
+            print(f"compress: {exc}", file=sys.stderr)
+        return 2 if isinstance(exc, FileNotFoundError) else 1
 
     report = compress(text, source=source)
-
-    if getattr(args, "json", False) or getattr(args, "as_json", False):
+    if as_json:
         print(json.dumps(report.to_dict(), indent=2))
+    elif getattr(args, "raw", False):
+        # Avoid implicit newlines, platform newline conversion and code pages.
+        if hasattr(sys.stdout, "buffer"):
+            sys.stdout.buffer.write(report.compressed.encode("utf-8"))
+        else:
+            sys.stdout.write(report.compressed)
     else:
         print(_render_text(report, verbose=getattr(args, "verbose", False)))
     return 0

@@ -1,5 +1,6 @@
 """Tests for tokenpak replay store (Phase 1 — task 1.9)."""
 
+from contextlib import closing
 from datetime import datetime
 
 from tokenpak.telemetry.replay import ReplayEntry, ReplayStore, get_replay_store
@@ -154,22 +155,14 @@ class TestReplayStore:
         assert self.store.count() == 1
         assert self.store.get(e.replay_id).model == "claude-3-opus"
 
-    def test_close_and_reopen(self):
-        import os
-        import tempfile
-
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
-            path = f.name
-        try:
-            s1 = ReplayStore(path)
-            e = make_entry()
-            s1.capture(e)
-            s1.close()
-            s2 = ReplayStore(path)
-            assert s2.count() == 1
-            s2.close()
-        finally:
-            os.unlink(path)
+    def test_close_and_reopen(self, tmp_path):
+        path = str(tmp_path / "replay.db")
+        with closing(ReplayStore(path)) as first:
+            entry = make_entry()
+            first.capture(entry)
+        with closing(ReplayStore(path)) as second:
+            assert second.count() == 1
+            assert second.get(entry.replay_id) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -183,23 +176,18 @@ class TestGetReplayStore:
         s2 = get_replay_store()
         assert s1 is s2
 
-    def test_new_path_replaces_singleton(self):
-        import os
-        import tempfile
+    def test_new_path_replaces_singleton(self, tmp_path, monkeypatch):
+        from tokenpak.telemetry import replay
 
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
-            path = f.name
-        try:
-            s1 = get_replay_store(path)
-            s2 = get_replay_store(path)
-            assert s1 is s2
-        finally:
-            # reset singleton back to memory
-            from tokenpak.telemetry import replay as _r
-
-            _r._store = None
-            _r._store_path = ":memory:"
-            os.unlink(path)
+        monkeypatch.setattr(replay, "_store", None)
+        monkeypatch.setattr(replay, "_store_path", ":memory:")
+        path = str(tmp_path / "replay.db")
+        first = get_replay_store()
+        with closing(get_replay_store(path)) as current:
+            assert current is not first
+            assert current is get_replay_store(path)
+        # A closed file-backed store should be removable on Windows too.
+        (tmp_path / "replay.db").unlink()
 
 
 # ---------------------------------------------------------------------------
