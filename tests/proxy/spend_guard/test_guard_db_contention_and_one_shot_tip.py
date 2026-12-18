@@ -415,6 +415,44 @@ def test_tip_once_lost_race_is_evaluated_without_the_directive(cfg, monkeypatch)
     assert out.kind == "block" and out.http_status == 402
 
 
+def test_tip_once_lost_race_ignores_a_second_stacked_directive(cfg, monkeypatch):
+    stacked = "[TIP: allow=once] [TIP: allow=once] "
+    assert run(_chat_loop(1, stacked), cfg).kind in ("forward", "forward_modified")
+    monkeypatch.setattr(ContextApprovals, "reply_used", lambda self, key, h: False)
+    # The re-evaluation after a lost claim must not read the second prefix
+    # as a fresh directive for a different turn fingerprint.
+    out = run(_chat_loop(1, stacked), cfg)
+    assert out.kind == "block" and out.http_status == 402
+
+
+def _small_chat_loop(turns: int, tip: str) -> dict:
+    body = _chat_loop(turns, tip)
+    body["messages"][0]["content"] = f"{tip}hi"
+    return body
+
+
+@pytest.mark.parametrize("tip", ["[TIP: allow=once] ", "[TIP: bypass=on] ", "[TIP: max=$5] "])
+def test_forwarded_request_marks_a_spent_one_request_tip(cfg, tip):
+    first = run(_small_chat_loop(1, tip), cfg)
+    assert first.kind in ("forward", "forward_modified") and first.tip_spent is False
+    for turns in (2, 3):
+        later = run(_small_chat_loop(turns, tip), cfg)
+        assert later.kind in ("forward", "forward_modified") and later.tip_spent is True
+
+
+@pytest.mark.parametrize("tip", ["", "[TIP: allow=15m] ", "[TIP: allow=session] "])
+def test_requests_without_a_one_request_tip_are_never_marked_spent(cfg, tip):
+    for turns in (1, 2):
+        assert run(_small_chat_loop(turns, tip), cfg).tip_spent is False
+
+
+def test_lost_race_forward_is_marked_spent(cfg, monkeypatch):
+    assert run(_small_chat_loop(1, "[TIP: allow=once] "), cfg).tip_spent is False
+    monkeypatch.setattr(ContextApprovals, "reply_used", lambda self, key, h: False)
+    out = run(_small_chat_loop(1, "[TIP: allow=once] "), cfg)
+    assert out.kind in ("forward", "forward_modified") and out.tip_spent is True
+
+
 def test_tip_once_on_a_small_request_is_still_single_use(cfg):
     small = {
         "model": MODEL,
