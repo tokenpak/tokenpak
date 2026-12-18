@@ -22,6 +22,8 @@ is to **forward** an opt-in-flagged model response to the loopback Pro daemon's
   and returns immediately. The client already has its response by the time this
   runs (the proxy writes the response to the client *before* the post-response
   hook). Any error is swallowed — capture intake must never break a request.
+  A capture that the daemon refuses is named once per HTTP status on stderr,
+  without the content or the daemon's reply.
 
 Wire contract (kept in sync with the Pro daemon's capture-event JSON shape; the
 OSS proxy intentionally does NOT import any Pro types — it constructs the
@@ -67,6 +69,9 @@ _FORWARD_TIMEOUT_S = 2.0
 _MAX_CONTENT_CHARS = 256_000
 
 _TRUTHY = {"1", "true", "yes", "on"}
+
+# HTTP statuses of refused captures already reported by this process.
+_reported_refusals: set[int] = set()
 
 
 def _enabled() -> bool:
@@ -228,6 +233,22 @@ def forward_to_daemon(
             pass
 
 
+def _report_refusal(result: Optional[dict[str, object]]) -> None:
+    """Write one stderr line the first time the daemon refuses with a status.
+
+    The line holds only the status: neither the captured text, the daemon's
+    reply nor its token may reach the proxy's output.
+    """
+    status = result.get("status") if result else None
+    if not isinstance(status, int) or status < 400 or status in _reported_refusals:
+        return
+    _reported_refusals.add(status)
+    sys.stderr.write(
+        f"tokenpak: the Pro daemon refused a response capture (HTTP {status}); "
+        "it was not saved. Further refusals with this status are not shown.\n"
+    )
+
+
 def _run_capture(
     headers: Any,
     response_body: Any,
@@ -248,9 +269,14 @@ def _run_capture(
         if not text:
             return None
         payload = build_capture_payload(text, model=model, session_id=session_id, platform=platform)
-        return forward_to_daemon(payload)
+        result = forward_to_daemon(payload)
     except Exception:
         return None
+    try:
+        _report_refusal(result)
+    except Exception:
+        pass
+    return result
 
 
 def maybe_forward_capture(

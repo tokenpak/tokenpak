@@ -93,7 +93,7 @@ def daemon_auth_headers(info: Any) -> dict[str, str]:
     """Headers that authenticate a local caller to the Pro daemon.
 
     A daemon that protects its mutating endpoints publishes a per-run token
-    under ``auth_token`` in sock-info, a file only the daemon's user can read.
+    under ``auth_token`` in sock-info, which it writes for its own user only.
     Returns no header when there is no usable token: an older daemon publishes
     none and needs none, and a value that cannot be sent as an HTTP header is
     left out so the daemon, not this process, refuses the request.
