@@ -1,0 +1,4 @@
+# bash cannot run a script whose lines end in CRLF. Check shell scripts out
+# with LF on every platform, including Windows with core.autocrlf=true, so a
+# wheel built from any checkout ships hook scripts that run on Linux and macOS.
+*.sh text eol=lf
