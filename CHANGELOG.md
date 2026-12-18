@@ -50,6 +50,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 - tokenpak stats reads recent local receipts when the proxy is offline and reports how many requests contributed to each average. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
 - tokenpak savings shows dollar figures as n/a in text and null in JSON when no request in the window has an estimated price, such as subscription traffic, and no longer reports a history with requests as empty. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
 - Request forecasts use provider cache totals, reject a model or session ID that UTF-8 cannot encode, and reroute reports show context utilization without reading stored prompt bodies. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+- TokenPak Pro 0.7.1 PAK recall and plan preview keep working with this release, through a private module at the old `tokenpak.cli.commands.pakplan` path. The `tokenpak pakplan` command stays removed. ([#791](https://github.com/tokenpak/tokenpak/pull/791))
+- tokenpak context store with no action shows the toolkit status and exits 0, as tokenpak ica ctx did. ([#791](https://github.com/tokenpak/tokenpak/pull/791))
 
 ### Changed
 
@@ -70,13 +72,17 @@ This project follows [Semantic Versioning](https://semver.org/).
 - An agent registry with a malformed record, a duplicate key or a missing, boolean, negative or non-finite timestamp is now treated as damaged; updates refuse it and `tokenpak agent list` and `tokenpak agent match` exit 1 and name the problem instead of listing no agents. ([#756](https://github.com/tokenpak/tokenpak/pull/756))
 - On Windows, local and Obsidian sources report relative paths with "/" instead of "\"; update stored or compared paths. ([#772](https://github.com/tokenpak/tokenpak/pull/772))
 - When TOKENPAK_HOME is set, the registry no longer falls back to `.tokenpak/registry.db` in the working directory; pass that file with `--db` or move it to `<TOKENPAK_HOME>/registry.db`. ([#766](https://github.com/tokenpak/tokenpak/pull/766))
-- `tokenpak ica` is now `tokenpak context`: `tokenpak ica status`, `packcheck`, `eval`, `route-eval` and `hook` moved under `tokenpak context`, and `tokenpak ica ctx put` and `ctx resolve` became `tokenpak context store put` and `store resolve`. The `tokenpak.ica` package is now `tokenpak.context` (`ctp` became `codec`, `ctx` became `store`, `router` became `deferral_router`, `fidelity` kept its name). The old command and package names are removed. ([#785](https://github.com/tokenpak/tokenpak/pull/785))
+- `tokenpak ica` is now `tokenpak context`: `tokenpak ica status`, `packcheck`, `eval`, `route-eval` and `hook` moved under `tokenpak context`, and `tokenpak ica ctx put` and `ctx resolve` became `tokenpak context store put` and `store resolve`. The `tokenpak.ica` package is now `tokenpak.context` (`ctp` became `codec`, `ctx` became `store`, `router` became `deferral_router`, `fidelity` kept its name). Renamed names include `CTPError` (now `HandoffCodecError`), `HybridPack` (`HybridPak`), `PulseGuard` (`EnvelopeGuard`) and `cognitive_induction_ratio` (`token_efficiency_gain`), and `tokenpak context status --json` reports `codec_version` instead of `ctp_version`. Signed envelopes made by 1.35.0 fail verification. The old command and package names are removed. ([#785](https://github.com/tokenpak/tokenpak/pull/785))
 - `BudgetTracker.get_status` raises `BudgetSettingsError` for a limit or alert percentage that `budget_config.yaml` would refuse, such as zero, NaN or infinity. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
 - `BudgetTracker.record_spend` raises `ValueError` for a negative, non-finite or boolean amount, which 1.35.0 stored. `BudgetConfig.from_dict` and `load_budget_config` raise `BudgetSettingsError` for invalid settings. ([#768](https://github.com/tokenpak/tokenpak/pull/768))
-- `tokenpak pakplan preview`, `explain` and `report` are now `tokenpak pak plan preview`, `explain` and `report`. The `tokenpak pakplan` command and the `tokenpak.cli.commands.pakplan` module are removed. ([#787](https://github.com/tokenpak/tokenpak/pull/787))
+- `tokenpak pakplan preview`, `explain` and `report` are now `tokenpak pak plan preview`, `explain` and `report`. The `tokenpak pakplan` command is removed, and the `tokenpak tip conformance --json` check `capabilities.multipak_subset` is now `capabilities.pak_recall_subset`. ([#787](https://github.com/tokenpak/tokenpak/pull/787))
 - The savings cache_hit_rate field now counts successful requests with a cache read. Use cache-audit for token-weighted input reuse. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
 - tokenpak models --raw reports cost as null when no request for a model has an estimated price, and tokenpak stats --raw reports requests_errors as null when the proxy does not report an error count, where 1.35.0 reported 0. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
 - stats, models and cache-audit exit 1 with a read error when monitor.db exists but cannot be read, and cache-audit does the same when --db names a missing file, instead of reporting no data. ([#754](https://github.com/tokenpak/tokenpak/pull/754))
+
+### Known issues
+
+- TokenPak Pro 0.7.1 reads only pro.multipak.enabled. To turn on PakRecall in Pro, keep that key set until a Pro release reads pro.pak_recall.enabled. ([#791](https://github.com/tokenpak/tokenpak/pull/791))
 
 ## [1.35.0] — 2026-12-16
 
