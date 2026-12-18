@@ -1,0 +1,576 @@
+/**
+ * TokenPak TIP Control-Plane TypeScript Client.
+ *
+ * Targets the live local TokenPak proxy (default: http://127.0.0.1:8766):
+ *   - POST /v1/messages/forecast           (calibrated spend & latency bands)
+ *   - POST /v1/messages/reroute            (continue-vs-cold-start + TIP Handoff Pak)
+ *   - POST /v1/messages/session-economics  (deterministic session runway)
+ *   - POST /v1/messages/count_tokens       (local token count)
+ *   - GET  /v1/cache-audit                 (prompt-cache hit rate & invalidation forensics)
+ *   - GET  /v1/paks/handoffs               (saved TIP-1.x Handoff Paks)
+ *   - GET  /health, /status, /stats, /savings
+ *
+ * Also exports typed HTTP 402 control-plane errors (SpendGuardBlockedError,
+ * SessionRerouteError), X-TokenPak-Reroute* header parsing, and [TIP: ...]
+ * directive formatting helpers.
+ */
+
+import axios, { AxiosError, AxiosInstance } from 'axios';
+import {
+  HealthStatus,
+  TokenPakConnectionError,
+  TokenPakError,
+  TokenPakTimeoutError,
+} from './types';
+
+export const DEFAULT_PROXY_URL = 'http://127.0.0.1:8766';
+const DEFAULT_CONTROL_TIMEOUT_MS = 10_000;
+
+export interface ControlClientConfig {
+  /** Base URL of the local TokenPak proxy (default: http://127.0.0.1:8766). */
+  baseUrl?: string;
+  /** Request timeout in milliseconds (default: 10000). */
+  timeout?: number;
+  /** Optional Bearer token for proxy authentication. */
+  authToken?: string;
+  /** Optional default X-TokenPak-Session header value. */
+  sessionId?: string;
+  /** Optional default X-TokenPak-Agent header value. */
+  agentId?: string;
+  /** Additional HTTP headers to include on every request. */
+  headers?: Record<string, string>;
+}
+
+export interface ChatMessage {
+  role: string;
+  content: unknown;
+}
+
+export interface ForecastRequest {
+  model: string;
+  messages: ChatMessage[];
+  system?: unknown;
+  tools?: unknown[];
+  maxTokens?: number;
+  sessionId?: string;
+  extra?: Record<string, unknown>;
+}
+
+export interface RerouteRequest {
+  model: string;
+  messages: ChatMessage[];
+  system?: unknown;
+  tools?: unknown[];
+  sessionId?: string;
+  horizonTurns?: number;
+  emitHandoffPak?: boolean;
+  cacheWarmth?: 'warm' | 'expired' | 'cold';
+  extra?: Record<string, unknown>;
+}
+
+export interface SessionEconomicsRequest {
+  sessionId?: string;
+}
+
+export interface CacheAuditOptions {
+  hours?: number | null;
+  model?: string;
+  sessionId?: string;
+}
+
+export interface HandoffListOptions {
+  limit?: number;
+  sessionId?: string;
+}
+
+export interface RerouteHeaderSummary {
+  action: string;
+  savingsUsd: number | null;
+  savingsPct: number | null;
+  cacheState: string | null;
+  topicDrift: string | null;
+  handoffPakPath: string | null;
+}
+
+export interface TipDirectiveOptions {
+  allow?: 'once' | '15m' | 'session';
+  bypass?: boolean;
+  maxCostUsd?: number;
+  maxTokens?: number;
+  estimate?: boolean;
+  cancel?: boolean;
+  reroute?: 'skip' | 'on';
+  reason?: string;
+}
+
+export interface SpendGuardErrorDetails {
+  errorType: string;
+  reason: string;
+  thresholdHit?: string | null;
+  projectedInputTokens?: number | null;
+  projectedOutputTokens?: number | null;
+  projectedCostUsd?: number | null;
+  pendingId?: string | null;
+  approvalPrompt?: string | null;
+  retryable: boolean;
+  raw?: unknown;
+}
+
+export class SpendGuardBlockedError extends TokenPakError {
+  readonly errorType: string;
+  readonly reason: string;
+  readonly thresholdHit: string | null;
+  readonly projectedInputTokens: number | null;
+  readonly projectedOutputTokens: number | null;
+  readonly projectedCostUsd: number | null;
+  readonly pendingId: string | null;
+  readonly approvalPrompt: string | null;
+  readonly retryable: boolean;
+
+  constructor(message: string, details: SpendGuardErrorDetails) {
+    super(message, 402, details.raw);
+    this.name = 'SpendGuardBlockedError';
+    this.errorType = details.errorType;
+    this.reason = details.reason;
+    this.thresholdHit = details.thresholdHit ?? null;
+    this.projectedInputTokens = details.projectedInputTokens ?? null;
+    this.projectedOutputTokens = details.projectedOutputTokens ?? null;
+    this.projectedCostUsd = details.projectedCostUsd ?? null;
+    this.pendingId = details.pendingId ?? null;
+    this.approvalPrompt = details.approvalPrompt ?? null;
+    this.retryable = details.retryable;
+  }
+
+  get isHardStop(): boolean {
+    return this.errorType === 'tokenpak_spend_guard_hard_blocked' || !this.retryable;
+  }
+}
+
+export interface SessionRerouteErrorDetails {
+  action: string;
+  cacheState: string;
+  continueHorizonUsd: number;
+  coldStartHorizonUsd: number;
+  savingsUsd: number;
+  savingsPct: number;
+  breakEvenTurns?: number | null;
+  tokensShed: number;
+  topicDrift?: Record<string, unknown>;
+  reasons: string[];
+  handoffPakPath?: string | null;
+  seedPrompt?: string | null;
+  bypassDirective: string;
+  raw?: unknown;
+}
+
+export class SessionRerouteError extends TokenPakError {
+  readonly errorType = 'tokenpak_reroute_recommended';
+  readonly action: string;
+  readonly cacheState: string;
+  readonly continueHorizonUsd: number;
+  readonly coldStartHorizonUsd: number;
+  readonly savingsUsd: number;
+  readonly savingsPct: number;
+  readonly breakEvenTurns: number | null;
+  readonly tokensShed: number;
+  readonly topicDrift: Record<string, unknown>;
+  readonly reasons: string[];
+  readonly handoffPakPath: string | null;
+  readonly seedPrompt: string | null;
+  readonly bypassDirective: string;
+  readonly retryable = true;
+
+  constructor(message: string, details: SessionRerouteErrorDetails) {
+    super(message, 402, details.raw);
+    this.name = 'SessionRerouteError';
+    this.action = details.action;
+    this.cacheState = details.cacheState;
+    this.continueHorizonUsd = details.continueHorizonUsd;
+    this.coldStartHorizonUsd = details.coldStartHorizonUsd;
+    this.savingsUsd = details.savingsUsd;
+    this.savingsPct = details.savingsPct;
+    this.breakEvenTurns = details.breakEvenTurns ?? null;
+    this.tokensShed = details.tokensShed;
+    this.topicDrift = details.topicDrift ?? {};
+    this.reasons = details.reasons;
+    this.handoffPakPath = details.handoffPakPath ?? null;
+    this.seedPrompt = details.seedPrompt ?? null;
+    this.bypassDirective = details.bypassDirective;
+  }
+}
+
+/**
+ * Translate a TokenPak HTTP 402 JSON body into a typed SpendGuardBlockedError
+ * or SessionRerouteError, or return null if the payload is not a TIP 402 error.
+ */
+export function parseControlPlaneError(
+  statusCode: number | undefined,
+  body: unknown
+): SpendGuardBlockedError | SessionRerouteError | null {
+  if (statusCode !== 402 || !body || typeof body !== 'object') {
+    return null;
+  }
+  const obj = body as Record<string, unknown>;
+  const err =
+    obj.error && typeof obj.error === 'object'
+      ? (obj.error as Record<string, unknown>)
+      : obj;
+  const errType = String(err.type ?? '');
+  const message = String(err.message ?? 'TokenPak control-plane intervention (HTTP 402)');
+
+  if (errType === 'tokenpak_reroute_recommended') {
+    const reasons = Array.isArray(err.reasons) ? err.reasons.map(String) : [];
+    const topicDrift =
+      err.topic_drift && typeof err.topic_drift === 'object'
+        ? (err.topic_drift as Record<string, unknown>)
+        : {};
+    return new SessionRerouteError(message, {
+      action: String(err.action ?? 'reroute'),
+      cacheState: String(err.cache_state ?? 'unknown'),
+      continueHorizonUsd: Number(err.continue_horizon_usd ?? 0),
+      coldStartHorizonUsd: Number(err.cold_start_horizon_usd ?? 0),
+      savingsUsd: Number(err.savings_usd ?? 0),
+      savingsPct: Number(err.savings_pct ?? 0),
+      breakEvenTurns:
+        typeof err.break_even_turns === 'number' ? err.break_even_turns : null,
+      tokensShed: Number(err.tokens_shed ?? 0),
+      topicDrift,
+      reasons,
+      handoffPakPath:
+        typeof err.handoff_pak_path === 'string' ? err.handoff_pak_path : null,
+      seedPrompt: typeof err.seed_prompt === 'string' ? err.seed_prompt : null,
+      bypassDirective: String(err.bypass_directive ?? '[TIP: reroute=skip]'),
+      raw: body,
+    });
+  }
+
+  if (
+    errType === 'tokenpak_spend_guard_blocked' ||
+    errType === 'tokenpak_spend_guard_hard_blocked'
+  ) {
+    return new SpendGuardBlockedError(message, {
+      errorType: errType,
+      reason: String(err.reason ?? ''),
+      thresholdHit: typeof err.threshold_hit === 'string' ? err.threshold_hit : null,
+      projectedInputTokens:
+        typeof err.projected_input_tokens === 'number'
+          ? err.projected_input_tokens
+          : null,
+      projectedOutputTokens:
+        typeof err.projected_output_tokens === 'number'
+          ? err.projected_output_tokens
+          : null,
+      projectedCostUsd:
+        typeof err.projected_cost_usd === 'number' ? err.projected_cost_usd : null,
+      pendingId: typeof err.pending_id === 'string' ? err.pending_id : null,
+      approvalPrompt:
+        typeof err.approval_prompt === 'string' ? err.approval_prompt : null,
+      retryable: Boolean(
+        err.retryable ?? errType !== 'tokenpak_spend_guard_hard_blocked'
+      ),
+      raw: body,
+    });
+  }
+
+  return null;
+}
+
+/**
+ * Parse ``X-TokenPak-Reroute*`` headers from a proxy response.
+ */
+export function parseRerouteHeaders(
+  headers: Record<string, string | string[] | undefined>
+): RerouteHeaderSummary | null {
+  const lowered: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (v === undefined) continue;
+    lowered[k.toLowerCase()] = Array.isArray(v) ? v[0] ?? '' : String(v);
+  }
+  const action = lowered['x-tokenpak-reroute'];
+  if (!action) {
+    return null;
+  }
+  const parseNum = (raw: string | undefined): number | null => {
+    if (raw === undefined || raw === '') return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  };
+  return {
+    action,
+    savingsUsd: parseNum(lowered['x-tokenpak-reroute-savings-usd']),
+    savingsPct: parseNum(lowered['x-tokenpak-reroute-savings-pct']),
+    cacheState:
+      lowered['x-tokenpak-reroute-cache-state'] ??
+      lowered['x-tokenpak-reroute-cache'] ??
+      null,
+    topicDrift:
+      lowered['x-tokenpak-reroute-drift'] ??
+      lowered['x-tokenpak-reroute-topic-drift'] ??
+      null,
+    handoffPakPath:
+      lowered['x-tokenpak-reroute-handoff-path'] ??
+      lowered['x-tokenpak-reroute-handoff-pak'] ??
+      null,
+  };
+}
+
+/**
+ * Format a canonical ``[TIP: ...]`` inline directive prefix.
+ */
+export function tipDirective(options: TipDirectiveOptions): string {
+  const parts: string[] = [];
+  if (options.allow) {
+    parts.push(`allow=${options.allow}`);
+  }
+  if (options.bypass) {
+    parts.push('bypass=on');
+  }
+  if (options.maxCostUsd !== undefined) {
+    parts.push(`max=$${options.maxCostUsd.toFixed(2).replace(/\.?0+$/, '')}`);
+  }
+  if (options.maxTokens !== undefined) {
+    parts.push(`max=${Math.trunc(options.maxTokens)}_tokens`);
+  }
+  if (options.estimate) {
+    parts.push('estimate=on');
+  }
+  if (options.cancel) {
+    parts.push('cancel=on');
+  }
+  if (options.reroute) {
+    parts.push(`reroute=${options.reroute}`);
+  }
+  if (options.reason) {
+    const safe = options.reason.replace(/"/g, "'");
+    parts.push(`reason="${safe}"`);
+  }
+  if (parts.length === 0) {
+    throw new Error('tipDirective() requires at least one directive option.');
+  }
+  return `[TIP: ${parts.join(' ')}]`;
+}
+
+/**
+ * Prepend a canonical ``[TIP: ...]`` directive to a user prompt string.
+ */
+export function prependTipDirective(
+  text: string,
+  options: TipDirectiveOptions
+): string {
+  const prefix = tipDirective(options);
+  return text ? `${prefix} ${text}` : prefix;
+}
+
+function isSameOrigin(requestUrl: string, redirectUrl: string): boolean {
+  try {
+    return new URL(requestUrl).origin === new URL(redirectUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
+export class TokenPakControlClient {
+  private readonly http: AxiosInstance;
+  private readonly timeoutMs: number;
+  readonly baseUrl: string;
+  readonly sessionId?: string;
+  readonly agentId?: string;
+
+  constructor(config: ControlClientConfig = {}) {
+    this.baseUrl = (config.baseUrl ?? DEFAULT_PROXY_URL).replace(/\/+$/, '');
+    this.timeoutMs = config.timeout ?? DEFAULT_CONTROL_TIMEOUT_MS;
+    this.sessionId = config.sessionId;
+    this.agentId = config.agentId;
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(config.authToken ? { Authorization: `Bearer ${config.authToken}` } : {}),
+      ...(config.sessionId ? { 'X-TokenPak-Session': config.sessionId } : {}),
+      ...(config.agentId ? { 'X-TokenPak-Agent': config.agentId } : {}),
+      ...config.headers,
+    };
+
+    this.http = axios.create({
+      adapter: 'http',
+      baseURL: this.baseUrl,
+      timeout: this.timeoutMs,
+      headers,
+    });
+
+    // Strip Authorization header on cross-origin redirects.
+    this.http.interceptors.request.use((request) => {
+      const requestUrl = this.http.getUri(request);
+      request.beforeRedirect = (options) => {
+        if (!isSameOrigin(requestUrl, options.href)) {
+          for (const name of Object.keys(options.headers)) {
+            if (name.toLowerCase() === 'authorization') {
+              delete options.headers[name];
+            }
+          }
+        }
+      };
+      return request;
+    });
+  }
+
+  private wrapError(err: unknown): TokenPakError {
+    if (axios.isAxiosError(err)) {
+      const axiosErr = err as AxiosError;
+      if (axiosErr.code === 'ECONNREFUSED' || axiosErr.code === 'ENOTFOUND') {
+        return new TokenPakConnectionError(this.baseUrl, err);
+      }
+      if (axiosErr.code === 'ECONNABORTED' || axiosErr.message?.includes('timeout')) {
+        return new TokenPakTimeoutError(this.timeoutMs);
+      }
+      const typed402 = parseControlPlaneError(
+        axiosErr.response?.status,
+        axiosErr.response?.data
+      );
+      if (typed402) {
+        return typed402;
+      }
+      return new TokenPakError(axiosErr.message, axiosErr.response?.status, err);
+    }
+    return new TokenPakError(String(err), undefined, err);
+  }
+
+  private async get<T>(
+    path: string,
+    params?: Record<string, string | number | undefined>
+  ): Promise<T> {
+    try {
+      const cleanParams: Record<string, string | number> = {};
+      if (params) {
+        for (const [k, v] of Object.entries(params)) {
+          if (v !== undefined && v !== '') {
+            cleanParams[k] = v;
+          }
+        }
+      }
+      const resp = await this.http.get<T>(path, {
+        params: Object.keys(cleanParams).length > 0 ? cleanParams : undefined,
+      });
+      return resp.data;
+    } catch (err) {
+      throw this.wrapError(err);
+    }
+  }
+
+  private async post<T>(
+    path: string,
+    body: Record<string, unknown>,
+    extraHeaders?: Record<string, string>
+  ): Promise<T> {
+    try {
+      const resp = await this.http.post<T>(path, body, {
+        headers: extraHeaders,
+      });
+      return resp.data;
+    } catch (err) {
+      throw this.wrapError(err);
+    }
+  }
+
+  async health(deep = false): Promise<HealthStatus> {
+    return this.get<HealthStatus>('/health', deep ? { deep: 'true' } : undefined);
+  }
+
+  async status(): Promise<Record<string, unknown>> {
+    return this.get<Record<string, unknown>>('/status');
+  }
+
+  async stats(): Promise<Record<string, unknown>> {
+    return this.get<Record<string, unknown>>('/stats');
+  }
+
+  async savings(): Promise<Record<string, unknown>> {
+    return this.get<Record<string, unknown>>('/savings');
+  }
+
+  async forecast(req: ForecastRequest): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = {
+      model: req.model,
+      messages: req.messages,
+      ...(req.system !== undefined ? { system: req.system } : {}),
+      ...(req.tools !== undefined ? { tools: req.tools } : {}),
+      ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
+      ...(req.extra ?? {}),
+    };
+    const sid = req.sessionId ?? this.sessionId;
+    return this.post<Record<string, unknown>>(
+      '/v1/messages/forecast',
+      payload,
+      sid ? { 'X-TokenPak-Session': sid } : undefined
+    );
+  }
+
+  async reroute(req: RerouteRequest): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = {
+      model: req.model,
+      messages: req.messages,
+      ...(req.system !== undefined ? { system: req.system } : {}),
+      ...(req.tools !== undefined ? { tools: req.tools } : {}),
+      ...(req.horizonTurns !== undefined ? { horizon_turns: req.horizonTurns } : {}),
+      ...(req.emitHandoffPak !== undefined
+        ? { emit_handoff_pak: req.emitHandoffPak }
+        : {}),
+      ...(req.cacheWarmth !== undefined ? { cache_warmth: req.cacheWarmth } : {}),
+      ...(req.extra ?? {}),
+    };
+    const sid = req.sessionId ?? this.sessionId;
+    if (sid) {
+      payload.session_id = sid;
+    }
+    return this.post<Record<string, unknown>>(
+      '/v1/messages/reroute',
+      payload,
+      sid ? { 'X-TokenPak-Session': sid } : undefined
+    );
+  }
+
+  async sessionEconomics(
+    req: SessionEconomicsRequest = {}
+  ): Promise<Record<string, unknown>> {
+    const sid = req.sessionId ?? this.sessionId;
+    const payload: Record<string, unknown> = sid ? { session_id: sid } : {};
+    return this.post<Record<string, unknown>>(
+      '/v1/messages/session-economics',
+      payload
+    );
+  }
+
+  async countTokens(req: {
+    model: string;
+    messages: ChatMessage[];
+    system?: unknown;
+    tools?: unknown[];
+  }): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = {
+      model: req.model,
+      messages: req.messages,
+      ...(req.system !== undefined ? { system: req.system } : {}),
+      ...(req.tools !== undefined ? { tools: req.tools } : {}),
+    };
+    return this.post<Record<string, unknown>>('/v1/messages/count_tokens', payload);
+  }
+
+  async cacheAudit(
+    options: CacheAuditOptions = {}
+  ): Promise<Record<string, unknown>> {
+    const params: Record<string, string | number | undefined> = {
+      hours: options.hours === null ? 'all' : options.hours ?? 24,
+      model: options.model,
+      session_id: options.sessionId,
+    };
+    return this.get<Record<string, unknown>>('/v1/cache-audit', params);
+  }
+
+  async handoffs(
+    options: HandoffListOptions = {}
+  ): Promise<Record<string, unknown>> {
+    return this.get<Record<string, unknown>>('/v1/paks/handoffs', {
+      limit: options.limit ?? 20,
+      session_id: options.sessionId,
+    });
+  }
+}

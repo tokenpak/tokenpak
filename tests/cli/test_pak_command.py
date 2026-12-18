@@ -66,7 +66,7 @@ def test_parser_registers_pak_subcommand():
 
 def test_parser_registers_all_actions():
     parser = _make_parser()
-    for action in ("inspect", "export", "create", "import", "status"):
+    for action in ("inspect", "export", "create", "import", "plan", "status"):
         # Each action requires a positional or option, so we provide enough
         # to make argparse happy and still validate registration.
         if action == "inspect":
@@ -78,9 +78,28 @@ def test_parser_registers_all_actions():
         elif action == "import":
             # Beta 1: import now takes a pak file (not a directory).
             args = parser.parse_args(["pak", action, "/tmp/in.pak.json"])
+        elif action == "plan":
+            args = parser.parse_args(["pak", "plan", "preview", "--json"])
+            assert args.pak_plan_action == "preview"
         else:  # status
             args = parser.parse_args(["pak", action])
         assert args.pak_action == action
+
+
+def test_parser_registers_pak_plan_subactions():
+    parser = _make_parser()
+    args_preview = parser.parse_args(["pak", "plan", "preview", "--limit", "5", "--json"])
+    assert args_preview.pak_action == "plan"
+    assert args_preview.pak_plan_action == "preview"
+    assert args_preview.limit == 5
+    assert args_preview.as_json is True
+
+    args_explain = parser.parse_args(["pak", "plan", "explain", "pak:abc123", "--json"])
+    assert args_explain.pak_plan_action == "explain"
+    assert args_explain.pak_id == "pak:abc123"
+
+    args_report = parser.parse_args(["pak", "plan", "report", "--json"])
+    assert args_report.pak_plan_action == "report"
 
 
 def test_parser_inspect_requires_pak_ref():
@@ -104,7 +123,7 @@ def test_status_text_exits_0():
     args = SimpleNamespace(json=False)
     rc, out = _capture_stdout(cmd_pak_status, args)
     assert rc == 0
-    assert "MultiPak Pro Phase 1 status" in out
+    assert "PakRecall status" in out
     assert "Daemon state" in out
 
 
@@ -116,6 +135,7 @@ def test_status_json_emits_canonical_payload():
     for key in (
         "daemon_state",
         "daemon_state_reason",
+        "pak_recall_enabled",
         "multipak_enabled",
         "pak_store_present",
         "vault_paks_indexed",
@@ -331,4 +351,5 @@ def test_e2e_pak_status_via_module_entry():
     payload = json.loads(result.stdout[json_start:])
     assert "daemon_state" in payload
     assert "daemon_state_reason" in payload
+    assert "pak_recall_enabled" in payload
     assert "multipak_enabled" in payload

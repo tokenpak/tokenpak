@@ -94,7 +94,6 @@ ignore_imports =
     tokenpak.cli.commands.menu -> tokenpak._cli_core
     ; Group 8 — direct entrypoint-sibling edges (IMP-061..IMP-071)
     tokenpak.cli.commands.pak -> tokenpak.companion.journal.pak_aware
-    tokenpak.cli.commands.pakplan -> tokenpak.companion.recall
     tokenpak.cli.commands.uninstall -> tokenpak.companion.codex.uninstall
     tokenpak.cli.commands.doctor -> tokenpak.companion.stream
     tokenpak.cli.commands.install -> tokenpak.sdk.openclaw

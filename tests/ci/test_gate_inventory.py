@@ -12,6 +12,7 @@ import pytest
 import yaml
 
 from scripts.ci.verify_selected_jobs import JOB_NAMES
+from tests.ci._bash import workflow_bash
 
 if sys.version_info < (3, 11):
     import tomli as tomllib
@@ -22,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 GITHUB = ROOT / ".github"
 INVENTORY = GITHUB / "gate-inventory"
 WORKFLOWS = GITHUB / "workflows"
-BASH = shutil.which("bash")
+BASH = workflow_bash()
 
 
 def keep_workflow(workflow: Path, entry: Path) -> None:
