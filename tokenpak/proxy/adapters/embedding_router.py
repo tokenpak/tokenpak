@@ -24,7 +24,8 @@ class EmbeddingRouter:
 
     Priority order (highest first): Voyage > OpenAI > Gemini > Jina > Ollama.
     Provider availability is determined at startup by checking env vars via
-    each adapter's is_available() method.  Re-discovery is triggered on SIGHUP.
+    each adapter's is_available() method. SIGHUP refreshes discovery where
+    supported. Call discover_providers() to refresh on any platform.
     """
 
     def __init__(self) -> None:
@@ -40,10 +41,12 @@ class EmbeddingRouter:
         self.discover_providers()
 
         # Re-discover on SIGHUP (proxy reload) — skip on platforms that lack it
-        try:
-            signal.signal(signal.SIGHUP, self._handle_sighup)
-        except (OSError, ValueError):
-            pass
+        hup = getattr(signal, "SIGHUP", None)
+        if hup is not None:
+            try:
+                signal.signal(hup, self._handle_sighup)
+            except (OSError, ValueError):
+                pass  # e.g. a router initialized outside the main thread
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -74,7 +77,7 @@ class EmbeddingRouter:
             logger.warning(
                 "EmbeddingRouter: no embedding providers available — "
                 "set VOYAGE_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, "
-                "JINA_API_KEY, or OLLAMA_HOST to enable a provider"
+                "JINA_API_KEY, or TOKENPAK_OLLAMA_URL to enable a provider"
             )
         return available
 
@@ -95,7 +98,7 @@ class EmbeddingRouter:
             raise RuntimeError(
                 "No embedding providers are available. "
                 "Set at least one of VOYAGE_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, "
-                "JINA_API_KEY, or OLLAMA_HOST."
+                "JINA_API_KEY, or TOKENPAK_OLLAMA_URL."
             )
 
         if requested_model == "auto":

@@ -355,3 +355,31 @@ def test_proxy_search_response_labels_source(monkeypatch, tokenpak_dir, fake_pro
     # And the filesystem-default fallback path
     fs_row_source = "filesystem"
     assert fs_row_source != "claude_transcript"
+
+
+@pytest.mark.parametrize("original", [b"{", b"[]", b'{"blocks":[]}', b'{"meta":null}', b"\xff"])
+def test_merge_preserves_malformed_shared_index(tokenpak_dir, fake_projects_root, original):
+    path = tokenpak_dir / "index.json"
+    path.write_bytes(original)
+    result = ct.index_claude_transcripts(tokenpak_dir, projects_root=fake_projects_root, force=True)
+    assert result["error"].startswith("read_failed:")
+    assert path.read_bytes() == original
+    assert not list((tokenpak_dir / "blocks").iterdir())
+
+
+def test_unreadable_shared_index_never_becomes_an_empty_merge(
+    tokenpak_dir, fake_projects_root, monkeypatch
+):
+    path = tokenpak_dir / "index.json"
+    original = b'{"blocks":{"previous":{"source_type":"filesystem"}}}'
+    path.write_bytes(original)
+
+    def denied(target):
+        assert target == path
+        raise PermissionError("index is busy")
+
+    monkeypatch.setattr(ct, "_read_published_text", denied)
+    result = ct.index_claude_transcripts(tokenpak_dir, projects_root=fake_projects_root, force=True)
+    assert result["error"] == "read_failed: index is busy"
+    assert path.read_bytes() == original
+    assert not list((tokenpak_dir / "blocks").iterdir())

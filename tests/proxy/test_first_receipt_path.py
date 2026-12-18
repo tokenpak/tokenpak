@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -147,5 +149,20 @@ def test_documented_conversation_produces_truthful_zero_savings_receipt(
         stderr = proxy.stderr()
         assert "⚡ TokenPak: 0 tokens saved" in stderr
         assert "⚡ TokenPak: -" not in stderr
+
+        proxy.stop()
+        result = subprocess.run(
+            [sys.executable, "-m", "tokenpak", "last", "--json"],
+            env=proxy._env,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        receipt = json.loads(result.stdout)["requests"][0]
+        assert receipt["status_code"] == 200
+        assert receipt["model"] == "claude-sonnet-4-5"
+        assert receipt["compressed_tokens"] == 0
+        assert b"README.md" not in result.stdout
     finally:
         proxy.cleanup()

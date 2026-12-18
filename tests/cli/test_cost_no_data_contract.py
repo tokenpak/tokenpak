@@ -26,14 +26,18 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def _run_cost(home: Path) -> str:
     env = dict(os.environ)
-    env["HOME"] = str(home)
+    env["HOME"] = env["USERPROFILE"] = str(home)
+    env["TOKENPAK_NO_UPDATE_CHECK"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env.pop("TOKENPAK_BUDGET_DB", None)
     env.pop("TOKENPAK_HOME", None)
     env.pop("TOKENPAK_DB", None)
+    env.pop("TOKENPAK_MONITOR_DB", None)
     env["TOKENPAK_PORT"] = "8899"  # nothing listens here
     result = subprocess.run(
         [sys.executable, "-m", "tokenpak.cli", "cost"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         cwd=str(REPO_ROOT),
         env=env,
         timeout=90,

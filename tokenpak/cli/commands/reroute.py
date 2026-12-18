@@ -12,12 +12,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from tokenpak.proxy.reroute import CacheWarmth, RerouteDecision
+
+
+_HIDDEN_CATEGORIES = {"Cc", "Cf", "Cs", "Zl", "Zp"}
+
+
+def _clean_status_text(value: object) -> str:
+    return "".join(c for c in str(value) if unicodedata.category(c) not in _HIDDEN_CATEGORIES)
 
 
 def _default_monitor_db() -> Path:
@@ -183,9 +192,9 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
         print()
         rows: list[list[str]] = []
         for s in scan["sessions"][:10]:
-            sid = str(s["session_id"])
+            sid = _clean_status_text(s["session_id"])
             sid_disp = sid if len(sid) <= 18 else sid[:15] + "..."
-            mod = str(s["model"] or "default")[:22]
+            mod = _clean_status_text(s["model"] or "default")[:22]
             cstate = str(s["cache_state"])
             c_role = "ok" if cstate == "warm" else ("warn" if cstate == "expired" else "dim")
             act = str(s["action"])
@@ -206,13 +215,20 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
             alignments=["l", "l", "r", "l", "l", "r"],
         ):
             print(line)
-        top_sid = str(scan["sessions"][0]["session_id"])
+        # Display cleanup can change an ID. Never recommend a different session.
+        top_sid = scan["sessions"][0]["session_id"]
+        # Older argparse versions consume a literal "--" even with --session=.
+        if isinstance(top_sid, str) and top_sid != "--" and _clean_status_text(top_sid) == top_sid:
+            separator = "=" if top_sid.startswith("-") else " "
+            hint = (
+                f"tokenpak reroute check --session{separator}{shlex.quote(top_sid)}",
+                "inspect turn-by-turn break-even curve",
+            )
+        else:
+            hint = ("tokenpak reroute status --json", "session ID cannot be shown as a command")
         for line in next_steps(
             [
-                (
-                    f"tokenpak reroute check --session {top_sid}",
-                    "inspect turn-by-turn break-even curve",
-                ),
+                hint,
                 ("TOKENPAK_REROUTE_MODE=enforce", "auto-pause with HTTP 402 + TIP Handoff Pak"),
                 ("tokenpak cache-audit", "inspect prompt-cache hit rate & invalidations"),
             ]
@@ -247,9 +263,17 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
     elif "model" not in payload:
         payload["model"] = "claude-sonnet-4-6"
 
-    if getattr(args, "prompt", None):
+    prompt = getattr(args, "prompt", None)
+    inputs = payload.get("input")
+    if "messages" not in payload and isinstance(inputs, (str, list)):
+        # A Responses request keeps its turns in ``input``; adding ``messages``
+        # would hide them, including a leading [TIP: reroute=skip].
+        if prompt:
+            turns = [{"role": "user", "content": inputs}] if isinstance(inputs, str) else inputs
+            payload["input"] = [*turns, {"role": "user", "content": prompt}]
+    elif prompt:
         msgs = list(payload.get("messages") or [])
-        msgs.append({"role": "user", "content": args.prompt})
+        msgs.append({"role": "user", "content": prompt})
         payload["messages"] = msgs
     elif "messages" not in payload:
         payload["messages"] = []

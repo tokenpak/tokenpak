@@ -238,17 +238,20 @@ def test_index_status_escapes_paths(monkeypatch, capsys, exists, path):
 
     from tokenpak._cli_core import cmd_index
 
-    class Registry:
-        def __init__(self, db_path):
-            assert db_path == path
+    original_stat = Path.stat
 
-        def get_stats(self):
-            return {"total_files": 0}
+    def fake_stat(self, *args, **kwargs):
+        if str(self) == path:
+            if not exists:
+                raise FileNotFoundError(2, "Missing index", path)
+            return original_stat(Path(__file__))
+        return original_stat(self, *args, **kwargs)
 
-    monkeypatch.setattr(os.path, "exists", lambda value: exists)
-    monkeypatch.setattr("tokenpak.core.registry.BlockRegistry", Registry)
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(BlockRegistry, "get_stats", lambda self: {"total_files": 0})
     cmd_index(Namespace(status=True, db=path))
     output = capsys.readouterr().out
+    assert ("Vault Index Status" in output) is exists
     output.encode("utf-8", "strict")
     assert path.encode("utf-8", "backslashreplace").decode("utf-8") in output
 

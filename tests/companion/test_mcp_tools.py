@@ -649,7 +649,7 @@ def test_cache_audit_calls_proxy_endpoint(tmp_path):
 
 
 def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path):
-    from tokenpak.ica.ctx import ContextStore
+    from tokenpak.context.store import ContextStore
 
     db_path = tmp_path / "ctx_store.db"
     store = ContextStore(db_path)

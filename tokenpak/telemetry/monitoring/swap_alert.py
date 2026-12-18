@@ -15,6 +15,7 @@ Usage:
 import json
 import logging
 import os
+import socket
 import time
 import urllib.error
 import urllib.request
@@ -29,7 +30,19 @@ logger = logging.getLogger(__name__)
 SWAP_ALERT_THRESHOLD_MB: int = int(os.environ.get("TOKENPAK_SWAP_ALERT_THRESHOLD_MB", "1024"))
 SWAP_ALERT_COOLDOWN_S: int = int(os.environ.get("TOKENPAK_SWAP_ALERT_COOLDOWN_S", "1800"))  # 30 min
 TELEGRAM_CHAT_ID: str = os.environ.get("TOKENPAK_ALERT_CHAT_ID", "")
-HOSTNAME: str = os.environ.get("TOKENPAK_ALERT_HOSTNAME", os.uname().nodename)
+
+
+def _alert_hostname() -> str:
+    override = os.environ.get("TOKENPAK_ALERT_HOSTNAME")
+    if override is not None:
+        return override
+    try:
+        return socket.gethostname()
+    except OSError:
+        return "unknown"
+
+
+HOSTNAME: str = _alert_hostname()
 
 # ── Additional thresholds — transferred from monolith ──
 # TOKENPAK_SWAP_WARN_MB: lower warn threshold (process-level swap pressure check)
@@ -120,9 +133,9 @@ def _send_telegram(message: str) -> bool:
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             result = json.loads(resp.read())
-            return result.get("ok", False)
-    except (urllib.error.URLError, OSError) as e:
-        logger.warning(f"[swap_alert] Telegram send failed: {e}")
+            return isinstance(result, dict) and result.get("ok") is True
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        logger.warning("[swap_alert] Telegram send failed (%s)", type(e).__name__)
         return False
 
 
@@ -171,7 +184,7 @@ def check_swap_pressure(
     return success
 
 
-def get_swap_stats() -> dict:
+def get_swap_stats() -> dict[str, float | int | None]:
     """Return current swap stats as a dict (for /stats endpoint)."""
     used_mb, total_mb, pct = _get_swap_mb()
     return {

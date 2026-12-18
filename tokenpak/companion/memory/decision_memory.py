@@ -24,6 +24,7 @@ Example usage:
 
 import hashlib
 import sqlite3
+import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -126,8 +127,9 @@ class DecisionMemoryDB:
         # Hash the query for deduplication
         query_hash = hashlib.sha256(query.lower().encode()).hexdigest()
 
-        # Generate record ID
-        record_id = f"dec_{hashlib.md5(f'{query_hash}_{datetime.now(timezone.utc).isoformat()}'.encode()).hexdigest()[:8]}"
+        # Concurrent writers can see the same query and clock tick. The query
+        # hash groups related decisions, while each record needs its own ID.
+        record_id = f"dec_{uuid.uuid4().hex}"
 
         timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
