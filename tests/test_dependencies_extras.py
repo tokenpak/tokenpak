@@ -152,6 +152,23 @@ def test_dashboard_extras_cover_runtime_imports(extra: str):
     )
 
 
+@pytest.mark.parametrize(
+    "platform, expected", [("darwin", True), ("win32", True), ("linux", False)]
+)
+def test_server_memory_probe_dependency(platform: str, expected: bool) -> None:
+    """The server needs psutil on desktop platforms, while Linux reads procfs."""
+    from packaging.requirements import Requirement
+
+    project = _load()["project"]
+    assert "psutil" not in _dep_names(project["dependencies"])
+    serve = project["optional-dependencies"]["serve"]
+    probes = [req for req in map(Requirement, serve) if req.name == "psutil"]
+    assert len(probes) == 1
+    marker = probes[0].marker
+    assert marker is not None
+    assert marker.evaluate({"sys_platform": platform}) is expected
+
+
 def test_core_imports_under_slim_install():
     """The slim top-level package and canonical proxy surfaces import cleanly.
 

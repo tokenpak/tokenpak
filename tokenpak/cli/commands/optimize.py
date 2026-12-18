@@ -13,12 +13,16 @@ import sqlite3
 import urllib.request
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional
+
+from tokenpak._proxy_url import proxy_base_url as _proxy_base_url
+from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
+# Retained for import compatibility. Requests resolve the current install at call time.
 PROXY_BASE = os.environ.get("TOKENPAK_PROXY_URL", "http://127.0.0.1:8766")
 
 
@@ -72,8 +76,9 @@ COMPRESSION_MODES = {
 
 def _proxy_get(path: str, timeout: int = 5) -> Optional[Dict[str, Any]]:
     try:
-        with urllib.request.urlopen(f"{PROXY_BASE}{path}", timeout=timeout) as r:
-            return cast(Dict[str, Any], json.loads(r.read()))
+        with urllib.request.urlopen(f"{_proxy_base_url()}{path}", timeout=timeout) as r:
+            data = json.loads(r.read())
+            return data if isinstance(data, dict) else None
     except Exception:
         return None
 
@@ -82,7 +87,7 @@ def _db_connect() -> Optional[sqlite3.Connection]:
     db = Path(_monitor_db())
     if not db.exists():
         return None
-    conn = sqlite3.connect(str(db))
+    conn = sqlite3.connect(readonly_uri(db), uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 

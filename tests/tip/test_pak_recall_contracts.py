@@ -1,19 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Contract tests for MultiPak Pro Phase 0 OSS surface.
+"""Contract tests for PakRecall OSS surface.
 
 Covers the schema contract that the closed-source Pro daemon will consume:
 
-- ``tokenpak.tip.capabilities`` — the 10 new MultiPak capability constants.
+- ``tokenpak.tip.capabilities`` — the 10 PakRecall capability constants.
 - ``tokenpak.tip.pak`` — Pak schema, subtype taxonomy, deprecation aliases.
 - ``tokenpak.tip.context_package`` — Context Package, levels, coverage states.
 
-Standards:
-- ``32-multipak-pro-architecture.md §1.3`` — OSS/Pro boundary.
-- ``32-multipak-pro-architecture.md §2`` — Pak taxonomy.
-- ``32-multipak-pro-architecture.md §3`` — capability set.
-- ``32-multipak-pro-architecture.md §6`` — context delivery levels.
-- ``31-tip-versioning-strategy.md §2`` — additive capability rule.
-- ``08-naming-glossary.md`` (Pak entry) — canonical taxonomy.
 """
 
 from __future__ import annotations
@@ -27,6 +20,7 @@ import pytest
 from tokenpak.tip import (
     ALL_OPTIMIZATION_CAPABILITIES,
     MULTIPAK_CAPABILITIES,
+    PAK_RECALL_CAPABILITIES,
     TIP_CONTEXT_COVERAGE,
     TIP_CONTEXT_HANDOFF,
     TIP_CONTEXT_PACKAGE,
@@ -67,12 +61,12 @@ from tokenpak.tip import (
 )
 
 # ---------------------------------------------------------------------------
-# Capability constants (Std 32 §3 + Std 31 §2)
+# Capability constants
 # ---------------------------------------------------------------------------
 
 
 class TestCapabilityConstants:
-    """The 10 MultiPak capability labels are unique, well-formed, and additive."""
+    """The 10 PakRecall capability labels are unique, well-formed, and additive."""
 
     def test_pak_capability_string_values(self):
         assert TIP_PAK_CAPTURE == "tip.pak.capture"
@@ -88,43 +82,44 @@ class TestCapabilityConstants:
         assert TIP_CONTEXT_COVERAGE == "tip.context.coverage"
         assert TIP_CONTEXT_POLICY == "tip.context.policy"
 
-    def test_multipak_set_size_is_10(self):
+    def test_pak_recall_set_size_is_10(self):
         # If this fails, either (a) a capability was added/removed without a
         # paired update to the registry catalog, or (b) the count drifted
-        # from Std 32 §3. Fix both, not just this assertion.
-        assert len(MULTIPAK_CAPABILITIES) == 10
+        # from the capability spec. Fix both, not just this assertion.
+        assert len(PAK_RECALL_CAPABILITIES) == 10
+        assert MULTIPAK_CAPABILITIES is PAK_RECALL_CAPABILITIES
 
-    def test_multipak_capabilities_are_unique(self):
+    def test_pak_recall_capabilities_are_unique(self):
         # Sanity check against accidental duplicates in the convenience set.
-        assert len(MULTIPAK_CAPABILITIES) == len(set(MULTIPAK_CAPABILITIES))
+        assert len(PAK_RECALL_CAPABILITIES) == len(set(PAK_RECALL_CAPABILITIES))
 
-    def test_multipak_subset_of_all_optimization_capabilities(self):
-        # Std 31 §2 additive rule: new capabilities land in the aggregated
+    def test_pak_recall_subset_of_all_optimization_capabilities(self):
+        # Additive rule: new capabilities land in the aggregated
         # set without disturbing existing entries.
-        assert MULTIPAK_CAPABILITIES.issubset(ALL_OPTIMIZATION_CAPABILITIES)
+        assert PAK_RECALL_CAPABILITIES.issubset(ALL_OPTIMIZATION_CAPABILITIES)
 
     def test_no_capability_clash_with_existing(self):
-        # The MultiPak labels use the tip.pak.* / tip.context.* prefixes
-        # which must not collide with any pre-MultiPak capability.
-        non_multipak = ALL_OPTIMIZATION_CAPABILITIES - MULTIPAK_CAPABILITIES
-        for cap in non_multipak:
+        # The PakRecall labels use the tip.pak.* / tip.context.* prefixes
+        # which must not collide with any other capability.
+        non_pak_recall = ALL_OPTIMIZATION_CAPABILITIES - PAK_RECALL_CAPABILITIES
+        for cap in non_pak_recall:
             assert not cap.startswith("tip.pak.")
             assert not cap.startswith("tip.context.")
 
     def test_label_format_is_dot_separated(self):
-        for cap in MULTIPAK_CAPABILITIES:
+        for cap in PAK_RECALL_CAPABILITIES:
             parts = cap.split(".")
             assert parts[0] == "tip"
             assert len(parts) >= 3
 
 
 # ---------------------------------------------------------------------------
-# Pak subtype taxonomy (Std 32 §2)
+# Pak subtype taxonomy
 # ---------------------------------------------------------------------------
 
 
 class TestPakSubtype:
-    """The 5 canonical subtypes per Decision #2=A (ratified 2026-05-07)."""
+    """The 5 canonical subtypes per canonical taxonomy)."""
 
     def test_canonical_subtype_count(self):
         # Exactly 5 — Vault / Interaction / Decision / Recall / Handoff.
@@ -153,7 +148,7 @@ class TestPakSubtype:
         ],
     )
     def test_legacy_alias_resolves_with_warning(self, alias, canonical):
-        # Decision #2=A: legacy 4-subtype names map to canonical 5; emit
+        #  legacy 4-subtype names map to canonical 5; emit
         # DeprecationWarning until v3.0.0.
         with warnings.catch_warnings(record=True) as records:
             warnings.simplefilter("always")
@@ -193,7 +188,7 @@ class TestDefaultRetention:
 
 
 # ---------------------------------------------------------------------------
-# Pak round-trip + immutability (Std 32 §2)
+# Pak round-trip + immutability
 # ---------------------------------------------------------------------------
 
 
@@ -203,7 +198,7 @@ def _make_decision_pak() -> Pak:
         pak_type=PakSubtype.DECISION,
         title="Test Decision",
         summary="A ratified test decision.",
-        scope=PakScope(user="alice", project="tokenpak", topic="multipak"),
+        scope=PakScope(user="alice", project="tokenpak", topic="pak-recall"),
         source=PakSource(
             platform="vscode",
             source_type=PakSourceType.MANUAL,
@@ -262,7 +257,7 @@ class TestPakRoundTrip:
 class TestPakSubtypeParseInFromDict:
     def test_legacy_subtype_in_wire_form_resolves(self):
         # A Pak written with the legacy ``project`` subtype string should
-        # round-trip as a ``vault`` Pak (Decision #2=A migration path).
+        # round-trip as a ``vault`` Pak (.
         d = _make_decision_pak().to_dict()
         d["pak_type"] = "project"
         with warnings.catch_warnings(record=True):
@@ -284,13 +279,13 @@ class TestPakPrivacy:
 
 
 # ---------------------------------------------------------------------------
-# Context delivery levels (Std 32 §6)
+# Context delivery levels
 # ---------------------------------------------------------------------------
 
 
 class TestContextLevel:
     def test_six_levels(self):
-        # Std 32 §6: levels 0-5 inclusive.
+        # levels 0-5 inclusive.
         assert {l.value for l in ContextLevel} == {0, 1, 2, 3, 4, 5}
 
     def test_ordering(self):
@@ -324,13 +319,13 @@ class TestContextLevel:
 
 
 # ---------------------------------------------------------------------------
-# Coverage states (Std 32 §10)
+# Coverage states
 # ---------------------------------------------------------------------------
 
 
 class TestCoverageState:
     def test_six_states(self):
-        # Std 32 §10 + PRD §28: six coverage states.
+        # + six coverage states.
         assert {s.value for s in CoverageState} == {
             "complete",
             "partial",
@@ -355,7 +350,7 @@ def _make_context_package() -> ContextPackage:
             target_platform="vscode",
             target_task="implement",
         ),
-        recall_query="proposal about MultiPak from last month",
+        recall_query="proposal about PakRecall from last month",
         context_level=ContextLevel.HYDRATED_HANDOFF_PAK,
         included_pak_ids=("pak_a", "pak_b", "pak_c"),
         hydrated_anchor_ids=("anchor_1", "anchor_2"),
@@ -445,7 +440,7 @@ class TestPolicyDecision:
 
 
 # ---------------------------------------------------------------------------
-# Privacy contract (Std 32 §7.1)
+# Privacy contract
 # ---------------------------------------------------------------------------
 
 
@@ -454,7 +449,7 @@ class TestPrivacyContract:
     surfaces that ``25 §4.4`` forbids on the license-validation egress.
 
     The full enforcement test lives in the Pro daemon's privacy contract
-    suite (per Std 32 §10). The OSS-side check here is a structural one:
+    suite (per the protocol specification. The OSS-side check here is a structural one:
     the Pak schema MUST NOT carry any field literally named like a license
     payload field, so a reviewer scanning the schema can verify that no
     accidental coupling exists.
@@ -482,14 +477,14 @@ class TestPrivacyContract:
 
 
 # ---------------------------------------------------------------------------
-# OrderingHints (Std 32 §5.6 addendum) — additive within TIP-1.x
+# OrderingHints  — additive within TIP-1.x
 # ---------------------------------------------------------------------------
 
 
 class TestOrderingHintsDefaultsAndRoundTrip:
     """``ordering_hints`` is optional and additive on ``ContextPackage``.
 
-    Std 32 §5.6 + Std 31 §2: receivers that don't recognise this field
+    receivers that don't recognise this field
     ignore it and produce a valid (just unoptimised) package — so the
     pre-addendum byte shape must be preserved when ``ordering_hints``
     is ``None``.
@@ -501,7 +496,7 @@ class TestOrderingHintsDefaultsAndRoundTrip:
         d = pkg.to_dict()
         assert "ordering_hints" not in d, (
             "to_dict must omit the field entirely when None — preserves the "
-            "pre-addendum byte shape per Std 31 §2 additive-receiver rule."
+            "pre-addendum byte shape per the protocol specification."
         )
 
     def test_round_trip_with_default_hints(self):
@@ -552,7 +547,7 @@ class TestOrderingHintsDefaultsAndRoundTrip:
         """Field set is additive — unrecognised siblings of ``ordering_hints``
         in the wire form are silently ignored (just dropped by ``from_dict``).
 
-        This pins the Std 31 §2 promise: future addendums that add new
+        This pins the promise: future addendums that add new
         optional fields to ``ContextPackage`` will not break consumers
         on the current TIP minor.
         """
@@ -569,6 +564,6 @@ class TestOrderingHintsDefaultsAndRoundTrip:
             h.stable_first = False  # type: ignore[misc]
 
     def test_anchor_block_position_string_enum_is_closed(self):
-        """The enum is closed within a TIP minor (Std 32 §5.6)."""
+        """The enum is closed within a TIP minor ."""
         values = {v.value for v in AnchorBlockPosition}
         assert values == {"end", "inline", "omit"}

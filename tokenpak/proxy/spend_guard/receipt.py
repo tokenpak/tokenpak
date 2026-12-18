@@ -299,10 +299,13 @@ def _conservative_savings_field(record: Mapping[str, Any]) -> ProofField:
         return field
     if not isinstance(field.value, (str, bytes, bytearray, int, float)):
         return field  # non-numeric recorded value: surface as-is, never reinterpret
-    try:
-        positive = float(field.value) > 0
-    except ValueError:
-        return field
+    if isinstance(field.value, int):
+        positive = field.value > 0
+    else:
+        try:
+            positive = float(field.value) > 0
+        except ValueError:
+            return field
     if not positive:
         return field  # 0 / negative carries no saving claim — proven, not over-claim
     origin = record.get("cache_origin")

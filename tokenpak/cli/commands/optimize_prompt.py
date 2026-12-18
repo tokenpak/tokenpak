@@ -29,6 +29,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tokenpak.cli._prompt_input import read_prompt
+
+__all__ = ["Finding", "OptimizationReport", "analyze", "run_optimize_prompt"]
+
 # Verbose-phrase replacements — conservative, widely-agreed redundancies.
 _VERBOSE_PATTERNS: list[tuple[str, str, str]] = [
     # (human_label, regex_pattern, replacement)
@@ -66,6 +70,7 @@ class OptimizationReport:
     original_chars: int = 0
     original_tokens: int = 0
     findings: list[Finding] = field(default_factory=list)
+    strategy: str = "balanced"
 
     @property
     def est_chars_saved(self) -> int:
@@ -84,6 +89,8 @@ class OptimizationReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "source": self.source,
+            "strategy": self.strategy,
+            "est_tokens_after": self.original_tokens - self.est_tokens_saved,
             "original_chars": self.original_chars,
             "original_tokens": self.original_tokens,
             "est_chars_saved": self.est_chars_saved,
@@ -103,63 +110,72 @@ class OptimizationReport:
         }
 
 
-def _analyze_whitespace(text: str) -> list[Finding]:
+def _analyze_whitespace(text: str) -> tuple[list[Finding], str]:
     findings: list[Finding] = []
 
-    blank_runs = re.findall(r"\n{3,}", text)
-    if blank_runs:
-        wasted = sum(len(r) - 2 for r in blank_runs)  # keep 1 blank line per run
-        findings.append(
-            Finding(
-                kind="whitespace",
-                summary="Consecutive blank-line runs",
-                count=len(blank_runs),
-                est_chars_saved=wasted,
-                suggestion="Collapse runs of 3+ newlines to a single blank line.",
-            )
-        )
-
-    trailing = re.findall(r"[ \t]+\n", text)
+    # Anchor each run at its start, including long indentation in code.
+    stripped, trailing = re.subn(r"(?<![ \t])[ \t]+(?=\r?\n|\Z)", "", text)
     if trailing:
-        wasted = sum(len(t) - 1 for t in trailing)
         findings.append(
             Finding(
                 kind="whitespace",
                 summary="Trailing whitespace on lines",
-                count=len(trailing),
-                est_chars_saved=wasted,
+                count=trailing,
+                est_chars_saved=len(text) - len(stripped),
                 suggestion="Strip trailing spaces/tabs from line endings.",
             )
         )
 
-    return findings
+    shorter, blank_runs = re.subn(r"((?:\r?\n){2})(?:\r?\n)+", r"\1", stripped)
+    if blank_runs:
+        findings.append(
+            Finding(
+                kind="whitespace",
+                summary="Consecutive blank-line runs",
+                count=blank_runs,
+                est_chars_saved=len(stripped) - len(shorter),
+                suggestion="Collapse runs of 3+ newlines to a single blank line.",
+            )
+        )
+
+    return findings, shorter
 
 
 def _analyze_repeated_phrases(
     text: str, min_words: int = 4, min_occurrences: int = 3
 ) -> list[Finding]:
     """Find collocations of min_words+ that appear min_occurrences+ times."""
-    words = re.findall(r"\b\S+\b", text.lower())
+    words = text.split()
     if len(words) < min_words * min_occurrences:
         return []
 
-    counter: Counter[str] = Counter()
+    # Repeated n-grams overlap heavily. A single repeated instruction used to
+    # produce ten suggestions whose combined "savings" exceeded the input.
+    counts: Counter[tuple[str, ...]] = Counter()
     for n in (min_words, min_words + 2):
-        for i in range(len(words) - n + 1):
-            phrase = " ".join(words[i : i + n])
-            if len(phrase) < 15:
-                continue
-            counter[phrase] += 1
+        counts.update(tuple(words[i : i + n]) for i in range(len(words) - n + 1))
 
     findings: list[Finding] = []
-    for phrase, count in counter.most_common(10):
-        if count < min_occurrences:
+    used = bytearray(len(words))
+    for parts, occurrences in counts.most_common(10):
+        if occurrences < min_occurrences:
             break
-        # Conservative savings estimate: name the concept once (~20 chars) and
-        # reference N-1 more times.
-        est = max(0, (len(phrase) - 20) * (count - 1))
-        if est < 30:
+        phrase = " ".join(parts)
+        if len(phrase) <= 20:
             continue
+        n = len(parts)
+        starts: list[int] = []
+        for i, word in enumerate(words):
+            if word != parts[0] or (starts and i < starts[-1] + n):
+                continue
+            if not any(used[i : i + n]) and tuple(words[i : i + n]) == parts:
+                starts.append(i)
+        count = len(starts)
+        est = (len(phrase) - 20) * (count - 1)
+        if count < min_occurrences or est < 30:
+            continue
+        for start in starts:
+            used[start : start + n] = b"\x01" * n
         findings.append(
             Finding(
                 kind="repeated_phrase",
@@ -173,7 +189,7 @@ def _analyze_repeated_phrases(
     return findings
 
 
-def _analyze_verbose_patterns(text: str) -> list[Finding]:
+def _analyze_verbose_patterns(text: str) -> tuple[list[Finding], str]:
     findings: list[Finding] = []
     for label, pat, repl in _VERBOSE_PATTERNS:
         matches = list(re.finditer(pat, text, flags=re.IGNORECASE))
@@ -184,6 +200,7 @@ def _analyze_verbose_patterns(text: str) -> list[Finding]:
         est = max(0, orig_chars - new_chars)
         if est < 5:
             continue
+        text = re.sub(pat, repl, text, flags=re.IGNORECASE)
         findings.append(
             Finding(
                 kind="verbose",
@@ -197,22 +214,32 @@ def _analyze_verbose_patterns(text: str) -> list[Finding]:
                 ),
             )
         )
-    return findings
+    return findings, text
 
 
-def analyze(text: str, source: str = "<stdin>") -> OptimizationReport:
+def analyze(
+    text: str, source: str = "<stdin>", *, strategy: str = "balanced"
+) -> OptimizationReport:
     """Return a structured optimization report for the given text."""
-    report = OptimizationReport(source=source)
+    if strategy not in ("conservative", "balanced", "aggressive"):
+        raise ValueError("strategy must be conservative, balanced or aggressive")
+    report = OptimizationReport(source=source, strategy=strategy)
     report.original_chars = len(text)
     report.original_tokens = max(1, len(text) // 4)
-    report.findings.extend(_analyze_whitespace(text))
-    report.findings.extend(_analyze_repeated_phrases(text))
-    report.findings.extend(_analyze_verbose_patterns(text))
+    whitespace, shorter = _analyze_whitespace(text)
+    report.findings.extend(whitespace)
+    if strategy != "conservative":
+        # Estimate each step against the remaining text, leaving the input intact.
+        verbose, shorter = _analyze_verbose_patterns(shorter)
+        report.findings.extend(verbose)
+        report.findings.extend(
+            _analyze_repeated_phrases(shorter, min_occurrences=2 if strategy == "aggressive" else 3)
+        )
     report.findings.sort(key=lambda f: f.est_chars_saved, reverse=True)
     return report
 
 
-def _render(report: OptimizationReport) -> str:
+def _render(report: OptimizationReport, *, show_diff: bool = False) -> str:
     lines: list[str] = [""]
     lines.append("  TOKENPAK optimize")
     lines.append("  " + "─" * 40)
@@ -220,6 +247,12 @@ def _render(report: OptimizationReport) -> str:
     lines.append(
         f"  Size         {report.original_chars:,} chars  (~{report.original_tokens:,} tokens)"
     )
+    lines.append(f"  Strategy     {report.strategy}")
+    if show_diff:
+        after = report.original_tokens - report.est_tokens_saved
+        lines.append(
+            f"  Est. tokens  {report.original_tokens:,} -> {after:,} if all suggestions apply"
+        )
     lines.append("")
     if not report.findings:
         lines.append("  ✅ No optimization opportunities found.")
@@ -255,25 +288,25 @@ def run_optimize_prompt(args: argparse.Namespace) -> int:
     import sys
 
     try:
-        if getattr(args, "file", None):
-            text = Path(args.file).read_text(encoding="utf-8")
-            source = str(Path(args.file))
+        path = getattr(args, "file", None)
+        source = str(Path(path)) if path else "<stdin>"
+        text = read_prompt(path)
+        if not text.strip():
+            raise ValueError("empty input — nothing to analyze")
+    except (OSError, ValueError) as e:
+        if getattr(args, "as_json", False) or getattr(args, "json", False):
+            print(_json.dumps({"state": "error", "message": str(e)}))
         else:
-            text = sys.stdin.read()
-            source = "<stdin>"
-    except FileNotFoundError as e:
-        print(f"optimize: file not found: {e}", file=sys.stderr)
-        return 2
+            print(f"optimize: {e}", file=sys.stderr)
+        return 2 if isinstance(e, FileNotFoundError) else 1
 
-    if not text.strip():
-        print("optimize: empty input — nothing to analyze", file=sys.stderr)
-        return 1
-
-    report = analyze(text, source=source)
+    report = analyze(text, source=source, strategy=getattr(args, "strategy", "balanced"))
 
     if getattr(args, "as_json", False) or getattr(args, "json", False):
         print(_json.dumps(report.to_dict(), indent=2))
     else:
-        print(_render(report))
+        from tokenpak.cli._ui import console_text
+
+        print(console_text(_render(report, show_diff=getattr(args, "show_diff", False))))
 
     return 0

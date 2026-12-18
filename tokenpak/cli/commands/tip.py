@@ -194,37 +194,37 @@ def run_conformance_checks() -> list[CheckResult]:
             )
         )
 
-    # 3. Multipak capability set is a subset of the global set
+    # 3. PakRecall capability set is a subset of the global set
     try:
         from tokenpak.tip.capabilities import (
             ALL_OPTIMIZATION_CAPABILITIES,
-            MULTIPAK_CAPABILITIES,
+            PAK_RECALL_CAPABILITIES,
         )
 
-        leaked = MULTIPAK_CAPABILITIES - ALL_OPTIMIZATION_CAPABILITIES
+        leaked = PAK_RECALL_CAPABILITIES - ALL_OPTIMIZATION_CAPABILITIES
         if leaked:
             results.append(
                 CheckResult(
-                    name="capabilities.multipak_subset",
+                    name="capabilities.pak_recall_subset",
                     status="FAIL",
-                    summary=f"{len(leaked)} multipak labels missing from ALL set",
+                    summary=f"{len(leaked)} pak_recall labels missing from ALL set",
                     details=", ".join(sorted(leaked)[:10]),
                 )
             )
         else:
             results.append(
                 CheckResult(
-                    name="capabilities.multipak_subset",
+                    name="capabilities.pak_recall_subset",
                     status="PASS",
-                    summary="multipak capabilities ⊆ ALL_OPTIMIZATION_CAPABILITIES",
+                    summary="pak_recall capabilities ⊆ ALL_OPTIMIZATION_CAPABILITIES",
                 )
             )
     except Exception as exc:
         results.append(
             CheckResult(
-                name="capabilities.multipak_subset",
+                name="capabilities.pak_recall_subset",
                 status="WARN",
-                summary="cannot check multipak subset",
+                summary="cannot check pak_recall subset",
                 details=str(exc),
             )
         )

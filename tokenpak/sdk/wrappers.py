@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Drop-in wrappers for official Anthropic and OpenAI Python SDK clients.
+
+Routes an existing ``anthropic.Anthropic`` / ``AsyncAnthropic`` or
+``openai.OpenAI`` / ``AsyncOpenAI`` instance through the local TokenPak TIP
+proxy (``http://127.0.0.1:8766``) with one line of code:
+
+    from tokenpak.sdk import wrap_anthropic, wrap_openai
+
+    client = wrap_anthropic(anthropic.Anthropic(), session_id="auth-refactor")
+    # Every call now:
+    #   - routes through TokenPak with X-TokenPak-Session / X-TokenPak-Agent headers
+    #   - parses X-TokenPak-Reroute* response headers onto the ``tokenpak_last_reroute`` attribute
+    #   - translates HTTP 402 Spend Guard & Session Reroute blocks into typed
+    #     SpendGuardBlockedError / SessionRerouteError exceptions
+    #   - attaches a ``tokenpak`` (TokenPakClient) control-plane attribute for forecast/reroute/cache_audit
+"""
+
+from __future__ import annotations
+
+import inspect
+from typing import Any, Callable, Mapping, Optional
+
+from tokenpak.sdk.client import (
+    RerouteHeaderSummary,
+    TokenPakClient,
+    _resolve_proxy_url,
+    parse_control_plane_error,
+    parse_reroute_headers,
+)
+
+
+def _extract_error_payload(exc: BaseException) -> tuple[Optional[int], Any]:
+    """Best-effort extraction of (status_code, json_body) from provider SDK exceptions."""
+    status = getattr(exc, "status_code", None)
+    body = getattr(exc, "body", None)
+    resp = getattr(exc, "response", None)
+    if status is None and resp is not None:
+        status = getattr(resp, "status_code", None)
+    if body is None and resp is not None:
+        try:
+            body = resp.json()
+        except Exception:
+            body = None
+    return (int(status) if status is not None else None), body
+
+
+def _inject_default_headers(client: Any, headers: Mapping[str, str]) -> None:
+    """Attach TokenPak session/agent/auth headers to an Anthropic or OpenAI SDK client."""
+    if not headers:
+        return
+    # Official anthropic/openai SDK clients expose _custom_headers and _client.headers
+    custom = getattr(client, "_custom_headers", None)
+    if isinstance(custom, dict):
+        custom.update(headers)
+    http_client = getattr(client, "_client", None)
+    if http_client is not None and hasattr(http_client, "headers"):
+        try:
+            http_client.headers.update(headers)
+        except Exception:
+            pass
+    default_hdrs = getattr(client, "default_headers", None)
+    if isinstance(default_hdrs, dict):
+        default_hdrs.update(headers)
+
+
+def _attach_response_hook(
+    client: Any,
+    on_headers: Callable[[Mapping[str, Any]], None],
+) -> None:
+    """Attach an httpx response event hook (sync or async) to capture X-TokenPak-Reroute* headers."""
+    http_client = getattr(client, "_client", None)
+    hooks = getattr(http_client, "event_hooks", None)
+    if not isinstance(hooks, dict) or "response" not in hooks:
+        return
+
+    is_async = hasattr(http_client, "aclose")
+    if is_async:
+
+        async def _async_hook(response: Any) -> None:
+            try:
+                on_headers(response.headers)
+            except Exception:
+                pass
+
+        hooks["response"].append(_async_hook)
+    else:
+
+        def _sync_hook(response: Any) -> None:
+            try:
+                on_headers(response.headers)
+            except Exception:
+                pass
+
+        hooks["response"].append(_sync_hook)
+
+
+def _wrap_callable(
+    fn: Callable[..., Any],
+    *,
+    capture_headers: Callable[[Mapping[str, Any]], None],
+) -> Callable[..., Any]:
+    """Wrap a sync or async SDK method to translate HTTP 402s into typed TIP exceptions."""
+    if inspect.iscoroutinefunction(fn):
+
+        async def _async_wrapped(*args: Any, **kwargs: Any) -> Any:
+            try:
+                result = await fn(*args, **kwargs)
+            except Exception as exc:
+                status, body = _extract_error_payload(exc)
+                typed = parse_control_plane_error(status or 0, body)
+                if typed is not None:
+                    raise typed from exc
+                raise
+            hdrs = getattr(result, "headers", None)
+            if isinstance(hdrs, Mapping):
+                capture_headers(hdrs)
+            return result
+
+        return _async_wrapped
+
+    def _sync_wrapped(*args: Any, **kwargs: Any) -> Any:
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as exc:
+            status, body = _extract_error_payload(exc)
+            typed = parse_control_plane_error(status or 0, body)
+            if typed is not None:
+                raise typed from exc
+            raise
+        hdrs = getattr(result, "headers", None)
+        if isinstance(hdrs, Mapping):
+            capture_headers(hdrs)
+        return result
+
+    return _sync_wrapped
+
+
+def _wrap_client_common(
+    client: Any,
+    *,
+    base_url: Optional[str],
+    path_suffix: str,
+    session_id: str,
+    agent_id: str,
+    auth_token: Optional[str],
+    on_reroute: Optional[Callable[[RerouteHeaderSummary], None]],
+) -> Any:
+    proxy_root = _resolve_proxy_url(base_url)
+    target_base = f"{proxy_root}{path_suffix}"
+
+    # Configure base_url on the underlying SDK client (supports anthropic, openai, duck-typed)
+    if hasattr(client, "base_url"):
+        try:
+            client.base_url = target_base
+        except Exception:
+            pass
+    http_client = getattr(client, "_client", None)
+    if http_client is not None and hasattr(http_client, "base_url"):
+        try:
+            http_client.base_url = target_base
+        except Exception:
+            pass
+
+    hdrs: dict[str, str] = {}
+    if session_id:
+        hdrs["X-TokenPak-Session"] = session_id
+    if agent_id:
+        hdrs["X-TokenPak-Agent"] = agent_id
+    if auth_token:
+        hdrs["X-TokenPak-Auth"] = auth_token
+    _inject_default_headers(client, hdrs)
+
+    client.tokenpak_last_reroute = None
+    client.tokenpak = TokenPakClient(
+        base_url=proxy_root,
+        auth_token=auth_token,
+        session_id=session_id,
+        agent_id=agent_id,
+    )
+
+    def _capture(resp_headers: Mapping[str, Any]) -> None:
+        summary = parse_reroute_headers(resp_headers)
+        if summary is not None:
+            client.tokenpak_last_reroute = summary
+            if on_reroute is not None and summary.should_reroute:
+                on_reroute(summary)
+
+    _attach_response_hook(client, _capture)
+    return _capture
+
+
+def wrap_anthropic(
+    client: Any,
+    *,
+    base_url: Optional[str] = None,
+    session_id: str = "",
+    agent_id: str = "",
+    auth_token: Optional[str] = None,
+    on_reroute: Optional[Callable[[RerouteHeaderSummary], None]] = None,
+) -> Any:
+    """Wrap an ``anthropic.Anthropic`` or ``anthropic.AsyncAnthropic`` client for TokenPak TIP."""
+    capture = _wrap_client_common(
+        client,
+        base_url=base_url,
+        path_suffix="",
+        session_id=session_id,
+        agent_id=agent_id,
+        auth_token=auth_token,
+        on_reroute=on_reroute,
+    )
+    messages = getattr(client, "messages", None)
+    if messages is not None:
+        if hasattr(messages, "create"):
+            messages.create = _wrap_callable(messages.create, capture_headers=capture)
+        if hasattr(messages, "stream"):
+            messages.stream = _wrap_callable(messages.stream, capture_headers=capture)
+    return client
+
+
+def wrap_openai(
+    client: Any,
+    *,
+    base_url: Optional[str] = None,
+    session_id: str = "",
+    agent_id: str = "",
+    auth_token: Optional[str] = None,
+    on_reroute: Optional[Callable[[RerouteHeaderSummary], None]] = None,
+) -> Any:
+    """Wrap an ``openai.OpenAI`` or ``openai.AsyncOpenAI`` client for TokenPak TIP.
+
+    Supports both ``chat.completions.create`` and OpenAI's ``responses.create``.
+    """
+    capture = _wrap_client_common(
+        client,
+        base_url=base_url,
+        path_suffix="/v1",
+        session_id=session_id,
+        agent_id=agent_id,
+        auth_token=auth_token,
+        on_reroute=on_reroute,
+    )
+    chat = getattr(client, "chat", None)
+    completions = getattr(chat, "completions", None) if chat is not None else None
+    if completions is not None and hasattr(completions, "create"):
+        completions.create = _wrap_callable(completions.create, capture_headers=capture)
+
+    responses = getattr(client, "responses", None)
+    if responses is not None and hasattr(responses, "create"):
+        responses.create = _wrap_callable(responses.create, capture_headers=capture)
+    return client
+
+
+__all__ = ["wrap_anthropic", "wrap_openai"]

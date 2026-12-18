@@ -17,9 +17,73 @@ store flush), ``vault/indexer.py`` (stats snapshot),
 from __future__ import annotations
 
 import os
+import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Union
+
+# A Windows reader without delete sharing can briefly prevent replacement.
+# Yield for short reads first. Cap the total requested delay at 351 ms
+# even for permanent access-denied errors. Never remove the destination.
+_REPLACE_DELAYS = (0.0,) * 12 + (0.001, 0.002, 0.004, 0.008, 0.016) + (0.020, 0.0, 0.0) * 16
+
+_READ_DELAYS = (0.0,) * 5 + (0.001, 0.002, 0.004, 0.008, 0.016)
+
+# On Windows, prevent a busy in-process reader starving the rename. Use
+# a bounded set of locks so distinct blocks can load in parallel. External
+# readers still require bounded retry. Never hold a lock during backoff.
+_FILE_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
+def _read_once(path: Path, *, errors: str) -> str:
+    if sys.platform != "win32":
+        return path.read_text(encoding="utf-8", errors=errors)
+    with _FILE_LOCKS[hash(path) % len(_FILE_LOCKS)]:
+        data = path.read_bytes()
+    # Release the handle before decoding. Preserve read_text's universal newlines.
+    return data.decode("utf-8", errors=errors).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _read_published_text(path: Path, *, errors: str = "strict") -> str:
+    """Read a UTF-8 vault file published by _atomic_write.
+
+    On Windows the CRT may surface the brief rename window as EACCES
+    or ENOENT without a winerror. Only yield for a missing file, since
+    absence is also normal for a new store. Never retry corrupt content.
+    """
+    if sys.platform == "win32":
+        for delay in _READ_DELAYS:
+            try:
+                return _read_once(path, errors=errors)
+            except FileNotFoundError:
+                if delay:
+                    raise
+            except PermissionError:
+                pass
+            time.sleep(delay)
+    return _read_once(path, errors=errors)
+
+
+def _swap(tmp: Path, target: Path) -> None:
+    if sys.platform == "win32":
+        with _FILE_LOCKS[hash(target) % len(_FILE_LOCKS)]:
+            os.replace(tmp, target)
+    else:
+        os.replace(tmp, target)
+
+
+def _publish(tmp: Path, target: Path) -> None:
+    for delay in _REPLACE_DELAYS:
+        try:
+            _swap(tmp, target)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+        time.sleep(delay)
+    _swap(tmp, target)
 
 
 def _atomic_write(
@@ -39,9 +103,8 @@ def _atomic_write(
         target: Final destination path.
         content: ``str`` or ``bytes``/``bytearray`` payload.
         fsync: When True (default), flush + ``os.fsync`` the tmp file before
-            the swap. Correctness-first default; the same-directory tmp +
-            ``os.replace`` strategy is what makes the swap atomic, fsync
-            additionally ensures durability across power loss.
+            the swap. This flushes file data. Directory durability
+            depends on the filesystem.
 
     Raises:
         OSError: Propagated from open/write/fsync/replace. Caller is
@@ -51,15 +114,23 @@ def _atomic_write(
     tmp = target_path.parent / f"{target_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
 
     is_binary = isinstance(content, (bytes, bytearray))
-    mode = "wb" if is_binary else "w"
+    mode = "xb" if is_binary else "x"
     encoding = None if is_binary else "utf-8"
 
-    f = open(tmp, mode, encoding=encoding)
+    # Open exclusively before the cleanup scope. A pre-existing file
+    # belongs to another writer and must survive a name collision.
+    staged = open(tmp, mode, encoding=encoding)
     try:
-        f.write(content)
-        f.flush()
-        if fsync:
-            os.fsync(f.fileno())
-    finally:
-        f.close()
-    os.replace(tmp, target_path)
+        with staged:
+            staged.write(content)
+            staged.flush()
+            if fsync:
+                os.fsync(staged.fileno())
+        _publish(tmp, target_path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            # Preserve the original write or publish error.
+            pass
+        raise

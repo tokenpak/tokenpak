@@ -66,18 +66,33 @@ def decoy_proxy():
         server.server_close()
 
 
+def test_session_analyzer_uses_the_selected_proxy_at_call_time(monkeypatch, decoy_proxy):
+    from tokenpak.cli.commands.optimize import _proxy_get
+
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
+    monkeypatch.setenv("TOKENPAK_PORT", str(decoy_proxy))
+    assert _proxy_get("/stats/session") == _FakeProxy.payload
+    monkeypatch.setenv("TOKENPAK_PORT", "1")
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", f"http://127.0.0.1:{decoy_proxy}/")
+    assert _proxy_get("/stats/session") == _FakeProxy.payload
+
+
 def _run_stats(home: Path, **env_extra: str) -> str:
     env = {
         "HOME": str(home),
+        "USERPROFILE": str(home),
+        "PYTHONUTF8": "1",
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "NO_COLOR": "1",
         "TERM": "dumb",
     }
+    if "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
     env.update(env_extra)
     result = subprocess.run(
         [sys.executable, "-m", "tokenpak.cli", "stats"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         cwd=str(REPO_ROOT),
         env=env,
         timeout=180,

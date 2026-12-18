@@ -19,6 +19,7 @@ pytest from collecting it).
 """
 
 import os
+from pathlib import Path
 
 
 def main() -> None:
@@ -37,6 +38,8 @@ def main() -> None:
     from tokenpak.proxy.server import ProxyServer
 
     server = ProxyServer(host="127.0.0.1", port=int(os.environ["TOKENPAK_PORT"]))
+    if pid_path := os.environ.get("TOKENPAK_TEST_PID_PATH"):
+        Path(pid_path).write_text(str(os.getpid()), encoding="ascii")
     server.start(blocking=True)
 
 

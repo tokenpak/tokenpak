@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from tokenpak.companion.codex import launcher
 from tokenpak.companion.codex import session_home as sh
 
 
@@ -1822,6 +1823,161 @@ def test_malformed_quarantine_reason_is_preserved_as_invalid_receipt(
     assert quarantine.is_dir()
     assert (quarantine / "keep.txt").read_text(encoding="utf-8") == "preserve"
     assert any("invalid retention receipt" in error for error in result.errors)
+
+
+def test_deeply_nested_quarantine_receipt_is_preserved_as_invalid(
+    homes: tuple[Path, Path],
+) -> None:
+    _source, tokenpak_home = homes
+    opened = sh._open_managed_sessions_root(tokenpak_home, create=True)
+    assert opened is not None
+    root, root_fd = opened
+    os.close(root_fd)
+    quarantine = root / f"{sh._RETENTION_QUARANTINE_PREFIX}{uuid.uuid4().hex}"
+    quarantine.mkdir(mode=0o700)
+    marker = quarantine / "keep.txt"
+    marker.write_text("preserve", encoding="utf-8")
+
+    # Newer CPython decoders can exceed sys.getrecursionlimit() before raising.
+    depth = 100_000
+    line = b'{"extra":' + b"[" * depth + b"0" + b"]" * depth + b"}"
+    with pytest.raises(RecursionError):
+        json.loads(line)
+    receipt = root / sh._RETENTION_RECEIPT_NAME
+    receipt.write_bytes(line + b"\n")
+    receipt.chmod(0o600)
+
+    result = sh.cleanup_isolated_homes(tokenpak_home, remove_all_orphans=True)
+
+    assert result.removed == ()
+    assert marker.read_text(encoding="utf-8") == "preserve"
+    assert receipt.read_bytes() == line + b"\n"
+    assert result.errors[0] == "invalid retention receipt at line 1"
+
+
+_MISSING_RECEIPT_VALUE = object()
+_INVALID_RECEIPT_VALUES = [
+    _MISSING_RECEIPT_VALUE,
+    None,
+    [],
+    {},
+    float("nan"),
+    float("inf"),
+    -1,
+    0.5,
+    True,
+    "\ud800",
+]
+
+
+@pytest.mark.parametrize("through_launcher", [False, True], ids=["cleanup", "launcher"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param(field, value, id=f"{field}-{index}")
+        for field in (
+            "schema",
+            "action",
+            "quarantine",
+            "home",
+            "device",
+            "inode",
+            "size_bytes",
+            "timestamp_ns",
+            "reason",
+        )
+        for index, value in enumerate(_INVALID_RECEIPT_VALUES)
+    ]
+    + [
+        ("schema", "tokenpak.codex.retention.v2"),
+        ("action", "unknown"),
+        ("action", 0),
+        ("quarantine", "../outside"),
+        ("home", ""),
+        ("device", "0"),
+        ("inode", "1"),
+        ("inode", 0),
+        ("size_bytes", "0"),
+        ("timestamp_ns", "1"),
+        ("timestamp_ns", 0),
+        ("reason", ""),
+        (None, b"[]"),
+        (None, b"null"),
+        (None, b"{"),
+        (None, b'{"bad":"\xff"}'),
+        (None, b"\xef\xbb\xbf"),
+        (None, b""),
+        pytest.param(
+            None, b'{"extra":' + b"[" * 100_000 + b"0" + b"]" * 100_000 + b"}", id="recursion"
+        ),
+        ("oversized-integer", None),
+    ],
+)
+def test_invalid_quarantine_receipt_preserves_inventory(
+    homes: tuple[Path, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    field: str | None,
+    value: object,
+    through_launcher: bool,
+) -> None:
+    source, tokenpak_home = homes
+    paths = _retention_home(source, tokenpak_home, tmp_path, "ordinary-orphan")
+    root = sh.sessions_root(tokenpak_home)
+    quarantine = root / f"{sh._RETENTION_QUARANTINE_PREFIX}{uuid.uuid4().hex}"
+    quarantine.mkdir(mode=0o700)
+    marker = quarantine / "keep.txt"
+    marker.write_text("preserve", encoding="utf-8")
+    info = quarantine.stat()
+    record = {
+        "schema": "tokenpak.codex.retention.v1",
+        "action": "planned",
+        "quarantine": quarantine.name,
+        "home": "quarantined-home",
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "size_bytes": 0,
+        "timestamp_ns": 1,
+        "reason": "count",
+    }
+    if field == "oversized-integer":
+        limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if not 0 < limit < sh._RETENTION_MAX_RECEIPT_BYTES - 1024:
+            pytest.skip("no decimal digit limit within the receipt size limit")
+        line = json.dumps(record).encode()[:-1] + b', "extra": ' + b"9" * (limit + 1) + b"}"
+        with pytest.raises(ValueError, match="digit"):
+            json.loads(line)
+    elif field is None:
+        assert isinstance(value, bytes)
+        line = value
+    else:
+        if value is _MISSING_RECEIPT_VALUE:
+            del record[field]
+        else:
+            record[field] = value
+        line = json.dumps(record).encode()
+    raw = b"\n" + line + b"\n" if line else b""
+    receipt = root / sh._RETENTION_RECEIPT_NAME
+    receipt.write_bytes(raw)
+    receipt.chmod(0o600)
+
+    if through_launcher:
+        result = launcher._run_isolated_retention(
+            sh, paths, phase="pre-sweep", preserve_home=None, remove_all_orphans=True
+        )
+    else:
+        result = sh.cleanup_isolated_homes(tokenpak_home, remove_all_orphans=True)
+
+    assert marker.read_text(encoding="utf-8") == "preserve"
+    assert receipt.read_bytes() == raw
+    assert paths.home.is_dir()
+    expected = "invalid retention receipt at line 2" if line else "no planned retention receipt"
+    if through_launcher:
+        assert expected in capsys.readouterr().err
+    assert result is not None
+    assert result.removed == ()
+    assert expected in result.errors[0]
+    assert result.errors[-1] == "isolated-home inventory incomplete; preserving all ordinary homes"
 
 
 def test_incomplete_retention_inventory_preserves_all_ordinary_homes(

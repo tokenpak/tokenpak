@@ -2,7 +2,7 @@
 
 The **TIP Spend Guard** is TokenPak's proxy-side circuit breaker. It blocks risky requests *before* they reach the upstream LLM provider — preventing runaway tool loops, accidental large prompts, and the death-by-1000-cuts pattern that killed two real-world sessions in early May 2026 ($101 and $99 in 88 minutes each, on what looked like normal coding traffic).
 
-This is the canonical defense; the older companion-side **advisory budget** is fail-open and stays as a soft hint.
+This is the canonical pre-send budget defense. Pair it with **[TIP Session Reroute](reroute.md)** (`tokenpak reroute`) to automatically detect when continuing a bloated or off-topic session costs more than cold-starting fresh with a compact TIP Handoff Pak.
 
 > **Status:** Available since TokenPak v1.5.1.
 > **Authoritative contract:** [Standard 29 — TIP Spend Guard Agent Contract](https://github.com/tokenpak/docs/blob/main/standards/29-spend-guard-agent-contract.md)
@@ -169,11 +169,12 @@ Prefix any provider-bound prompt with `[TIP: ...]` at the very front of the firs
 | `max` | `$N` (cost USD) / `Nk_tokens` / `Nm_tokens` | Additional approval ceiling; it cannot raise a configured cap. |
 | `estimate` | `on` (default if bare) | Return RiskEstimate JSON, no provider call. |
 | `cancel` | `on` (default if bare) | Discard any pending request for this session. |
-| `reason` | `"free text"` | Annotation written to the audit log. |
+| `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. |
+| `reason` | `"text"` | Annotation written to the audit log. |
 
 Mid-sentence `[TIP: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
 
-Unknown directives are gracefully ignored (warning row in the audit log) — a future Pro version may add directives that OSS clients should pass through harmlessly.
+Unknown directives are gracefully ignored (warning row in the audit log) so future TIP revisions remain backwards-compatible.
 
 ### Examples
 

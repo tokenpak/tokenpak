@@ -12,7 +12,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Optional
 
-from tokenpak import _paths
+from tokenpak import _json_output, _paths
 
 DEFAULT_PORT = 8767
 PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", "http://127.0.0.1:8766")
@@ -105,7 +105,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
         self._json_response({"errors": entries, "count": len(entries)})
 
     def _json_response(self, data: object, status: int = 200) -> None:
-        body = json.dumps(data, default=str).encode()
+        body = _json_output.dumps(data, default=str).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

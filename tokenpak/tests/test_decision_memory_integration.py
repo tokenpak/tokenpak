@@ -13,6 +13,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+from contextlib import closing
 
 import pytest
 
@@ -48,7 +49,7 @@ class TestDecisionMemoryIntegration:
         db = DecisionMemoryDB(db_path=temp_db)
 
         # Verify schema exists
-        with sqlite3.connect(temp_db) as conn:
+        with closing(sqlite3.connect(temp_db)) as conn, conn:
             cursor = conn.cursor()
 
             # Check decisions table exists
@@ -192,7 +193,7 @@ class TestDecisionMemoryIntegration:
         assert len(errors) == 0, f"No errors during concurrent writes: {errors}"
 
         # Verify all records were written
-        with sqlite3.connect(temp_db) as conn:
+        with closing(sqlite3.connect(temp_db)) as conn, conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM decisions")
             count = cursor.fetchone()[0]
@@ -225,7 +226,7 @@ class TestDecisionMemoryIntegration:
             db.record(query=f"Query {i}", decision=f"Decision {i}", confidence=conf)
 
         # Verify count by querying database
-        with sqlite3.connect(temp_db) as conn:
+        with closing(sqlite3.connect(temp_db)) as conn, conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM decisions")
             total = cursor.fetchone()[0]
