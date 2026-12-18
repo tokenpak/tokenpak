@@ -56,8 +56,9 @@ DB layout follows the ``spend_guard.db`` convention (see
 ``proxy/spend_guard/pending.py``): one SQLite file under the TokenPak home
 directory, lazy ``CREATE TABLE IF NOT EXISTS``, a fresh ``sqlite3.connect``
 per call (no pool — this is a low-volume write-ahead log, not a hot
-telemetry path), WAL + busy_timeout so a concurrent reader/writer never
-raises "database is locked" into the request path.
+telemetry path), WAL + busy_timeout so a concurrent reader/writer rarely
+sees "database is locked"; when it does, the call fails open after a short
+wait.
 
 Fails open, always. Every public function swallows ``sqlite3.Error`` and
 ``OSError`` and returns a harmless default — a ledger outage must never turn
@@ -89,7 +90,9 @@ RESTART_FAILURE_REASON = "proxy_restart_detected"
 # the cost of deleting one a legitimate slow retry still needed.
 _DEFAULT_RETENTION_SECONDS = 7 * 24 * 3600.0
 
-_BUSY_WAIT_SEC = 20.0
+# A request thread waits at most this long for another writer. The ledger
+# fails open, so a short wait keeps a held lock from stalling the request.
+_BUSY_WAIT_SEC = 3.0
 
 
 def _enabled() -> bool:
@@ -117,6 +120,9 @@ def _connect(path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     try:
         conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_WAIT_SEC * 1000)}")
+        # WAL (set once per path below) keeps the file consistent after a
+        # crash with NORMAL; FULL adds an fsync to every request's commit.
+        conn.execute("PRAGMA synchronous=NORMAL")
     except sqlite3.Error:
         pass
     try:
@@ -198,9 +204,10 @@ def begin_plan(
         return
     now = time.time()
     try:
-        conn = _connect(_db_path())
+        path = _db_path()
+        conn = _connect(path)
         try:
-            _ensure_schema_once(conn, _db_path())
+            _ensure_schema_once(conn, path)
             conn.execute(
                 """INSERT INTO execution_plans
                        (tip_plan_id, request_id, request_hash, target_url,
@@ -242,9 +249,10 @@ def complete_plan(tip_plan_id: str) -> None:
     if not _enabled() or not tip_plan_id:
         return
     try:
-        conn = _connect(_db_path())
+        path = _db_path()
+        conn = _connect(path)
         try:
-            _ensure_schema_once(conn, _db_path())
+            _ensure_schema_once(conn, path)
             conn.execute(
                 "UPDATE execution_plans SET status='completed', updated_at=? "
                 "WHERE tip_plan_id=? AND status='in_flight'",
@@ -267,9 +275,10 @@ def fail_plan(tip_plan_id: str, *, reason: str) -> None:
     if not _enabled() or not tip_plan_id:
         return
     try:
-        conn = _connect(_db_path())
+        path = _db_path()
+        conn = _connect(path)
         try:
-            _ensure_schema_once(conn, _db_path())
+            _ensure_schema_once(conn, path)
             conn.execute(
                 "UPDATE execution_plans SET status='failed', failure_reason=?, "
                 "updated_at=? WHERE tip_plan_id=? AND status='in_flight'",
@@ -310,9 +319,10 @@ def recover_orphaned_plans(
         return []
     recovered: list[dict[str, Any]] = []
     try:
-        conn = _connect(_db_path())
+        path = _db_path()
+        conn = _connect(path)
         try:
-            _ensure_schema_once(conn, _db_path())
+            _ensure_schema_once(conn, path)
             now = time.time()
             rows = conn.execute("SELECT * FROM execution_plans WHERE status='in_flight'").fetchall()
             for row in rows:
@@ -364,9 +374,10 @@ def check_restart_recovered_failure(tip_plan_id: str) -> Optional[dict[str, Any]
     if not _enabled() or not tip_plan_id:
         return None
     try:
-        conn = _connect(_db_path())
+        path = _db_path()
+        conn = _connect(path)
         try:
-            _ensure_schema_once(conn, _db_path())
+            _ensure_schema_once(conn, path)
             row = conn.execute(
                 "SELECT * FROM execution_plans WHERE tip_plan_id=? AND status='failed' "
                 "AND failure_reason=? AND acknowledged=0",
@@ -403,9 +414,10 @@ def lookup_plan(tip_plan_id: str) -> Optional[dict[str, Any]]:
     if not tip_plan_id:
         return None
     try:
-        conn = _connect(_db_path())
+        path = _db_path()
+        conn = _connect(path)
         try:
-            _ensure_schema_once(conn, _db_path())
+            _ensure_schema_once(conn, path)
             row = conn.execute(
                 "SELECT * FROM execution_plans WHERE tip_plan_id=?",
                 (tip_plan_id,),

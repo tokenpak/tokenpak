@@ -9,10 +9,11 @@ or expires after ``pending_ttl_seconds``.
 
 DB layout follows the ``monitor.db`` / ``budget.db`` convention:
 - One file at ``~/.tokenpak/spend_guard.db`` (configurable).
-- Lazy CREATE TABLE IF NOT EXISTS (ensured once per process per path).
-- Per-call ``sqlite3.connect`` — no pool. WAL + busy_timeout are enabled so
-  concurrent readers/writers (exactly the runaway-event case) do not hit
-  'database is locked' errors that would escape into the proxy hot path.
+- Lazy CREATE TABLE IF NOT EXISTS, run once per writer connection.
+- One lock-serialized writer per path and read-only per-thread readers
+  (see ``_sqlite``). WAL, ``synchronous=NORMAL`` and a busy timeout keep
+  concurrent requests (exactly the runaway-event case) from queuing behind
+  one another's fsyncs and schema DDL.
 """
 
 from __future__ import annotations
@@ -23,13 +24,13 @@ import json
 import os
 import secrets
 import sqlite3
-import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 from tokenpak import _json_output, _paths
 
+from . import _sqlite
 from .contracts import PendingRequest
 
 # Credential-bearing request headers are NEVER persisted to spend_guard.db.
@@ -63,72 +64,31 @@ def redact_headers(headers: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in headers.items() if str(k).lower() not in _SENSITIVE_HEADERS}
 
 
+# Parent directories this process has created or tightened. A request then
+# pays one ``stat`` instead of ``mkdir`` + ``chmod``; a directory removed
+# while the proxy runs is created again.
+_READY_PARENTS: set[str] = set()
+
+
 def _db_path(audit_db_path: str) -> Path:
     """Expand and ensure parent dir exists (owner-only)."""
     p = Path(os.path.expanduser(audit_db_path))
+    parent = os.fspath(p.parent)
+    if parent in _READY_PARENTS and os.path.isdir(parent):
+        return p
     p.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(p.parent, 0o700)
     except OSError:
         pass
+    _READY_PARENTS.add(parent)
     return p
 
 
-# How long a connection queues on a held lock before raising 'database is
-# locked'. Sized for hosts under heavy IO pressure (slow disks, swap churn),
-# where commit fsyncs can stall well past the sqlite default — the guard
-# should wait out a stall rather than fail a request over it. The client is
-# holding an open request, so this stays bounded rather than infinite.
-_BUSY_WAIT_SEC = 20.0
-
-
-def _connect(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path), timeout=_BUSY_WAIT_SEC)
-    conn.row_factory = sqlite3.Row
-    # Wait out lock contention instead of raising 'database is locked'
-    # (the sqlite3 ``timeout`` arg covers most cases; the PRAGMA makes the
-    # behavior explicit and applies to statements issued via executescript).
-    try:
-        conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_WAIT_SEC * 1000)}")
-    except sqlite3.Error:
-        pass
-    # The db holds request metadata — keep it owner-only (0600), like
-    # credentials.toml. Best-effort; never fail a connect over perms.
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    return conn
-
-
-# Schema is ensured once per process per DB path — re-running the full
-# CREATE TABLE / index / migration block on every call (including reads)
-# serializes writers behind schema DDL exactly when the store is busiest.
-_SCHEMA_READY_LOCK = threading.Lock()
-_SCHEMA_READY: set[str] = set()
-
-
-def _ensure_schema_once(conn: sqlite3.Connection, path: Path) -> None:
-    key = str(path)
-    if key in _SCHEMA_READY:
-        return
-    with _SCHEMA_READY_LOCK:
-        if key in _SCHEMA_READY:
-            return
-        # WAL lets concurrent readers proceed while one writer commits —
-        # persistent per-database, so setting it at first touch is enough.
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.Error:
-            pass
-        _ensure_schema(conn)
-        _SCHEMA_READY.add(key)
-
-
 def reset_schema_cache_for_testing() -> None:
-    """Test-only — forget which DB paths already had schema setup."""
-    with _SCHEMA_READY_LOCK:
-        _SCHEMA_READY.clear()
+    """Test-only: close the shared connections so schema setup runs again."""
+    _READY_PARENTS.clear()
+    _sqlite.reset_for_testing()
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -167,8 +127,18 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # exposure). Gated by PRAGMA user_version so it runs exactly once per db;
     # no rows are deleted, so held requests stay replayable.
     if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         _redact_existing_rows(conn)
         conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+        # The shared writer stays open, so SQLite would leave the redacted
+        # pages in the WAL and the old bytes in the main file until a later
+        # automatic checkpoint. Copy them into the main file now.
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        except sqlite3.Error:
+            pass
     conn.commit()
 
 
@@ -211,12 +181,23 @@ def hash_request(body: bytes, model: str) -> str:
 class PendingStore:
     """SQLite-backed pending-request store.
 
-    Instances are cheap — they hold only a path. Each method opens a fresh
-    connection to keep the proxy thread-safe (BaseHTTPServer is per-request).
+    Instances are cheap — they hold only a path. Writes go through the
+    shared lock-serialized writer and reads through this thread's read-only
+    connection (see ``_sqlite``), so the proxy's request threads never share
+    an unsynchronized connection.
     """
 
     def __init__(self, audit_db_path: Optional[str] = None):
         self.path = _db_path(audit_db_path or str(_paths.write_home() / "spend_guard.db"))
+
+    def _write(self):
+        return _sqlite.writer(self.path, (_ensure_schema,))
+
+    def _query(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+        return _sqlite.query(self.path, sql, params, (_ensure_schema,))
+
+    def _query_one(self, sql: str, params: tuple[Any, ...] = ()) -> Optional[sqlite3.Row]:
+        return _sqlite.query_one(self.path, sql, params, (_ensure_schema,))
 
     # -- store -------------------------------------------------------------
     def store(
@@ -245,9 +226,7 @@ class PendingStore:
         safe_headers = redact_headers(headers)
         headers_json = _json_output.dumps(safe_headers, default=str)
 
-        conn = _connect(self.path)
-        try:
-            _ensure_schema_once(conn, self.path)
+        with self._write() as conn:
             # NB: expired rows are filtered out at SELECT time
             # (``expires_at > now`` predicate). Explicit cleanup is via
             # :meth:`expire_old` — keep store() free of side effects so
@@ -275,9 +254,6 @@ class PendingStore:
                     projected_input_tokens,
                 ),
             )
-            conn.commit()
-        finally:
-            conn.close()
 
         return PendingRequest(
             pending_id=pending_id,
@@ -297,16 +273,11 @@ class PendingStore:
         )
 
     def remember_block_response(self, pending_id: str, response: bytes) -> None:
-        conn = _connect(self.path)
-        try:
-            _ensure_schema_once(conn, self.path)
+        with self._write() as conn:
             conn.execute(
                 "UPDATE pending_requests SET block_response = ? WHERE pending_id = ?",
                 (response, pending_id),
             )
-            conn.commit()
-        finally:
-            conn.close()
 
     def latest_hold(
         self,
@@ -321,71 +292,59 @@ class PendingStore:
         from .approvals import scope_key
 
         key = scope_key(session_id, model, headers or {}) if model is not None else None
-        conn = _connect(self.path)
-        try:
-            _ensure_schema_once(conn, self.path)
-            rows = conn.execute(
-                "SELECT * FROM pending_requests WHERE session_id = ? "
-                "ORDER BY created_at DESC, rowid DESC",
-                (session_id,),
-            )
-            for row in rows:
-                if (
-                    key is not None
-                    and scope_key(session_id, row["model"], json.loads(row["raw_request_headers"]))
-                    != key
-                ):
-                    continue
-                # A settled row fences older holds in this scope.
-                if row["status"] not in ("pending", "expired"):
-                    return None
-                return _row_to_pending(row)
-        finally:
-            conn.close()
+        rows = self._query(
+            "SELECT * FROM pending_requests WHERE session_id = ? "
+            "ORDER BY created_at DESC, rowid DESC",
+            (session_id,),
+        )
+        for row in rows:
+            if (
+                key is not None
+                and scope_key(session_id, row["model"], json.loads(row["raw_request_headers"]))
+                != key
+            ):
+                continue
+            # A settled row fences older holds in this scope.
+            if row["status"] not in ("pending", "expired"):
+                return None
+            return _row_to_pending(row)
         return None
 
     def discard_expired(self, session_id: str, *, keep_id: str = "") -> None:
-        """Supersede expired holds without touching another session or active hold."""
-        conn = _connect(self.path)
-        try:
-            _ensure_schema_once(conn, self.path)
-            conn.execute(
-                "UPDATE pending_requests SET status='discarded' WHERE session_id = ? "
-                "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ?",
-                (session_id, time.time(), keep_id),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        """Supersede expired holds without touching another session or active hold.
+
+        Most requests have nothing to discard. A read on the session index
+        decides that without taking the write lock; it reads the database,
+        so it also sees holds that another process stored.
+        """
+        where = (
+            "session_id = ? AND status IN ('pending', 'expired') "
+            "AND expires_at <= ? AND pending_id != ?"
+        )
+        params = (session_id, time.time(), keep_id)
+        if not self._query(f"SELECT 1 FROM pending_requests WHERE {where} LIMIT 1", params):
+            return
+        with self._write() as conn:
+            conn.execute(f"UPDATE pending_requests SET status='discarded' WHERE {where}", params)
 
     # -- lookup ------------------------------------------------------------
     def get_by_session(self, session_id: str) -> Optional[PendingRequest]:
         """Most recent pending request for the given session, or None."""
         if not session_id:
             return None
-        conn = _connect(self.path)
-        try:
-            _ensure_schema_once(conn, self.path)
-            row = conn.execute(
-                """SELECT * FROM pending_requests
-                   WHERE session_id = ? AND status = 'pending' AND expires_at > ?
-                   ORDER BY created_at DESC LIMIT 1""",
-                (session_id, time.time()),
-            ).fetchone()
-        finally:
-            conn.close()
+        row = self._query_one(
+            """SELECT * FROM pending_requests
+               WHERE session_id = ? AND status = 'pending' AND expires_at > ?
+               ORDER BY created_at DESC LIMIT 1""",
+            (session_id, time.time()),
+        )
         return _row_to_pending(row) if row else None
 
     def get_by_id(self, pending_id: str) -> Optional[PendingRequest]:
-        conn = _connect(self.path)
-        try:
-            _ensure_schema_once(conn, self.path)
-            row = conn.execute(
-                "SELECT * FROM pending_requests WHERE pending_id = ?",
-                (pending_id,),
-            ).fetchone()
-        finally:
-            conn.close()
+        row = self._query_one(
+            "SELECT * FROM pending_requests WHERE pending_id = ?",
+            (pending_id,),
+        )
         return _row_to_pending(row) if row else None
 
     def recent_block_by_hash(
@@ -402,17 +361,12 @@ class PendingStore:
         """
         if not session_id:
             return None
-        conn = _connect(self.path)
-        try:
-            _ensure_schema_once(conn, self.path)
-            row = conn.execute(
-                """SELECT * FROM pending_requests
-                   WHERE request_hash = ? AND session_id = ? AND created_at > ?
-                   ORDER BY created_at DESC LIMIT 1""",
-                (request_hash, session_id, time.time() - within_seconds),
-            ).fetchone()
-        finally:
-            conn.close()
+        row = self._query_one(
+            """SELECT * FROM pending_requests
+               WHERE request_hash = ? AND session_id = ? AND created_at > ?
+               ORDER BY created_at DESC LIMIT 1""",
+            (request_hash, session_id, time.time() - within_seconds),
+        )
         return _row_to_pending(row) if row else None
 
     # -- consume / discard -------------------------------------------------
@@ -425,53 +379,38 @@ class PendingStore:
         the rest (and all subsequent calls) return None. This is what
         prevents a held request from being replayed to the provider twice.
         """
-        conn = _connect(self.path)
-        try:
-            _ensure_schema_once(conn, self.path)
+        with self._write() as conn:
             cur = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
                 "WHERE pending_id = ? AND status = 'pending'",
                 (pending_id,),
             )
-            conn.commit()
             if cur.rowcount != 1:
                 return None
             row = conn.execute(
                 "SELECT * FROM pending_requests WHERE pending_id = ?",
                 (pending_id,),
             ).fetchone()
-        finally:
-            conn.close()
         return _row_to_pending(row) if row else None
 
     def discard(self, pending_id: str) -> bool:
-        conn = _connect(self.path)
-        try:
-            _ensure_schema_once(conn, self.path)
+        with self._write() as conn:
             cur = conn.execute(
                 "UPDATE pending_requests SET status='discarded' "
                 "WHERE pending_id = ? AND status IN ('pending', 'expired')",
                 (pending_id,),
             )
-            conn.commit()
             return cur.rowcount > 0
-        finally:
-            conn.close()
 
     def expire_old(self) -> int:
         """Mark all pending rows past their expires_at as expired. Returns count."""
-        conn = _connect(self.path)
-        try:
-            _ensure_schema_once(conn, self.path)
+        with self._write() as conn:
             cur = conn.execute(
                 "UPDATE pending_requests SET status='expired' "
                 "WHERE status='pending' AND expires_at < ?",
                 (time.time(),),
             )
-            conn.commit()
             return cur.rowcount
-        finally:
-            conn.close()
 
 
 def _row_to_pending(row: sqlite3.Row) -> PendingRequest:

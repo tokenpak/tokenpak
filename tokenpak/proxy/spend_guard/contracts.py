@@ -143,6 +143,9 @@ class GuardOutcome:
     # forward outcomes that were admitted past the rolling caps; the proxy
     # settles it once the request's actual cost is recorded (or it fails).
     admission_ticket: Optional[str] = None
+    # Seconds for a ``Retry-After`` header on a retryable refusal (HTTP 503
+    # when the local guard state store stays locked). None sends no header.
+    retry_after_seconds: Optional[int] = None
 
     @classmethod
     def passthrough(cls, body: bytes) -> "GuardOutcome":

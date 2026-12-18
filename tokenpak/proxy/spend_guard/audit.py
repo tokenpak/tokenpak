@@ -5,21 +5,29 @@ One row per decision point. Lives in the same SQLite DB as the pending
 store (``~/.tokenpak/spend_guard.db``) so a single ``sqlite3`` query can
 slice the full history.
 
-The writer is best-effort and non-blocking: the orchestrator never waits
-on the audit row, and any IO error is swallowed (logged at DEBUG).
+The writer is best-effort: any IO error is swallowed (logged at DEBUG).
+Rows go through the shared Spend Guard writer (see ``_sqlite``), whose
+schema setup runs once per connection rather than on every row. Advisory
+rows (``warn``) go to a background queue through :func:`write_audit_async`,
+so a forwarded request does not wait for them.
 """
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
+import queue
 import sqlite3
+import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Optional
 
 from tokenpak import _json_output
+
+from . import _sqlite
 
 _log = logging.getLogger(__name__)
 
@@ -77,7 +85,6 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_audit_event_ts ON spend_guard_audit(event_type, ts)"
     )
-    conn.commit()
 
 
 def write_audit(
@@ -93,18 +100,18 @@ def write_audit(
     request_hash: Optional[str] = None,
     tip: Any = None,  # TIPDirective | None
     extra: Optional[dict[str, Any]] = None,
+    ts: Optional[float] = None,
 ) -> None:
     """Insert one audit row. Best-effort — never raises into caller.
 
     Strict JSON normalization applies to the TIP and extra payloads only.
     Projected SQL values retain their existing conversions and insert refusal;
     a failed insert is logged and does not write a substitute accounting row.
+    ``ts`` defaults to now; a queued row passes the time it was queued.
     """
     try:
         path = _db_path(audit_db_path)
-        conn = sqlite3.connect(str(path), timeout=5.0)
-        try:
-            _ensure_schema(conn)
+        with _sqlite.writer(path, (_ensure_schema,)) as conn:
             tip_json = ""
             if tip is not None:
                 try:
@@ -126,7 +133,7 @@ def write_audit(
                         pending_id, request_hash, tip_directive_json, extra_json)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    time.time(),
+                    time.time() if ts is None else ts,
                     session_id or "",
                     event_type,
                     decision_str or "",
@@ -139,11 +146,70 @@ def write_audit(
                     extra_json,
                 ),
             )
-            conn.commit()
-        finally:
-            conn.close()
     except Exception as e:
         _log.debug("spend_guard.audit: write failed: %s: %s", type(e).__name__, e)
+
+
+# ---------------------------------------------------------------------------
+# Background writer for advisory rows
+# ---------------------------------------------------------------------------
+
+_QUEUE_MAX = 4096
+_QUEUE: "queue.Queue[tuple[str, dict[str, Any]]]" = queue.Queue(maxsize=_QUEUE_MAX)
+_WORKER_LOCK = threading.Lock()
+_WORKER: Optional[threading.Thread] = None
+
+
+def _drain() -> None:
+    while True:
+        path, fields = _QUEUE.get()
+        try:
+            write_audit(path, **fields)
+        except Exception:  # write_audit already swallows; belt and braces
+            pass
+        finally:
+            _QUEUE.task_done()
+
+
+def _ensure_worker() -> None:
+    global _WORKER
+    if _WORKER is not None and _WORKER.is_alive():
+        return
+    with _WORKER_LOCK:
+        if _WORKER is not None and _WORKER.is_alive():
+            return
+        _WORKER = threading.Thread(target=_drain, name="tokenpak-spend-guard-audit", daemon=True)
+        _WORKER.start()
+
+
+def write_audit_async(audit_db_path: str, **fields: Any) -> None:
+    """Queue one advisory audit row for the background writer.
+
+    Takes the same keyword arguments as :func:`write_audit`. The row keeps
+    the time it was queued. When the queue is full the row is written
+    synchronously rather than dropped.
+    """
+    fields.setdefault("ts", time.time())
+    try:
+        _ensure_worker()
+        _QUEUE.put_nowait((audit_db_path, fields))
+    except (queue.Full, RuntimeError):
+        write_audit(audit_db_path, **fields)
+
+
+def flush_audit_queue(timeout: float = 5.0) -> bool:
+    """Wait until every queued row is written. Returns False on timeout."""
+    deadline = time.monotonic() + timeout
+    with _QUEUE.all_tasks_done:
+        while _QUEUE.unfinished_tasks:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _QUEUE.all_tasks_done.wait(remaining)
+    return True
+
+
+atexit.register(flush_audit_queue, 2.0)
 
 
 def query_recent(
@@ -152,25 +218,29 @@ def query_recent(
     session_id: Optional[str] = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-    """Read the most recent audit rows. Used by tests and `tokenpak doctor`."""
+    """Read the most recent audit rows. Used by tests and `tokenpak doctor`.
+
+    Rows still in the background queue are written first.
+    """
+    flush_audit_queue()
     path = _db_path(audit_db_path)
-    conn = sqlite3.connect(str(path), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    try:
-        _ensure_schema(conn)
-        if session_id:
-            rows = conn.execute(
-                "SELECT * FROM spend_guard_audit WHERE session_id = ? ORDER BY ts DESC LIMIT ?",
-                (session_id, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM spend_guard_audit ORDER BY ts DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-    finally:
-        conn.close()
+    schemas = (_ensure_schema,)
+    if session_id:
+        rows = _sqlite.query(
+            path,
+            "SELECT * FROM spend_guard_audit WHERE session_id = ? ORDER BY ts DESC LIMIT ?",
+            (session_id, limit),
+            schemas,
+        )
+    else:
+        rows = _sqlite.query(
+            path, "SELECT * FROM spend_guard_audit ORDER BY ts DESC LIMIT ?", (limit,), schemas
+        )
     return [dict(r) for r in rows]
 
 
-__all__ = ["EVENT_TYPES", "write_audit", "query_recent"]
+__all__ = [
+    "EVENT_TYPES",
+    "query_recent",
+    "write_audit",
+]
