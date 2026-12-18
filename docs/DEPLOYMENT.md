@@ -179,6 +179,7 @@ All env vars override config file values. **Env vars take priority.**
 | `GOOGLE_API_KEY` | — | Google Gemini API key |
 | `TOKENPAK_PORT` | `8766` | Proxy listen port |
 | `TOKENPAK_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` for all interfaces) |
+| `TOKENPAK_ALLOWED_HOSTS` | — | Extra `Host` names that clients may use, such as the DNS name of a load balancer |
 | `TOKENPAK_MODE` | `hybrid` | Policy mode for eligible request stages and explicit compaction callers: `strict`, `hybrid`, `aggressive` |
 | `TOKENPAK_PROFILE` | `balanced` | Workflow profile: `safe`, `balanced`, `aggressive`, `agentic`, `transparent` |
 | `TOKENPAK_COMPACT` | `1` | Legacy compatibility value; no default-HTTP effect |
@@ -441,6 +442,10 @@ server {
  }
 }
 ```
+
+This configuration passes on the client's `Host`. Set
+`TOKENPAK_ALLOWED_HOSTS=tokenpak.example` on each TokenPak instance, or it
+answers HTTP 403 `host_not_allowed`.
 
 ### Database Scaling
 

@@ -52,6 +52,9 @@ request:
 2. ``x-api-key: <provider-key>`` — the upstream provider's own API key (or
    server-side credential injection via the creds router).
 
+If clients use a DNS name, set ``TOKENPAK_ALLOWED_HOSTS`` to that name on the
+proxy. Otherwise it answers HTTP 403 ``host_not_allowed``.
+
 Example (Anthropic via curl):
 
 ```sh
