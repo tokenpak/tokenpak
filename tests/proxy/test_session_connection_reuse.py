@@ -17,6 +17,8 @@ import pytest
 from tests.proxy._proxy_subprocess import free_port
 from tokenpak.proxy import server as proxy_server
 from tokenpak.proxy.connection_pool import ConnectionPool, PoolConfig
+from tokenpak.proxy.spend_guard import rolling_caps
+from tokenpak.proxy.upstream_retry import UpstreamRetryPolicy
 
 REPLY = b'data: {"type":"message_stop"}\n\n'
 
@@ -33,6 +35,8 @@ class _Provider(ThreadingHTTPServer):
         self.cookies: list[str | None] = []
         # While this is set, each request waits until `parties` are in flight.
         self.barrier: threading.Barrier | None = None
+        # End each connection when its second request arrives.
+        self.hangs_up = False
 
     @property
     def url(self) -> str:
@@ -50,10 +54,15 @@ class _ProviderHandler(BaseHTTPRequestHandler):
         super().setup()
         self.server.connections += 1
         self.server.sockets.append(self.connection)
+        self.requests = 0
 
     def do_POST(self) -> None:
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.server.cookies.append(self.headers.get("Cookie"))
+        self.requests += 1
+        if self.server.hangs_up and self.requests > 1:
+            self.close_connection = True
+            return
         if self.server.barrier is not None:
             self.server.barrier.wait(timeout=10)
         self.send_response(200)
@@ -321,49 +330,126 @@ def test_session_key_names_the_session(headers, expected):
     assert proxy_server._upstream_session_key(message) == expected
 
 
-@pytest.mark.needs_proxy
+def test_idle_time_counts_while_the_computer_sleeps(pool, provider):
+    """The monotonic clock stops during sleep on Linux and macOS."""
+    _turn(pool, provider.url, "session-a")
+    client = pool._session_clients[("127.0.0.1", "session-a")][0]
+    pool._idle_since[client] -= pool._config.keepalive_expiry + 1
+    _turn(pool, provider.url, "session-a")
+    assert provider.connections == 2
+    assert pool._session_clients[("127.0.0.1", "session-a")][0] is not client
+
+
+def test_new_connection_replaces_the_idle_one(pool, provider):
+    for _ in range(3):
+        pool.request("POST", provider.url, session_key="session-a", new_connection=True)
+    assert provider.connections == 3
+    assert len(pool._session_clients) == 1
+    _turn(pool, provider.url, "session-a")
+    assert provider.connections == 3
+
+
 @pytest.mark.parametrize(
-    "header", [{"X-Claude-Code-Session-Id": "claude-session"}, {"session-id": "codex"}, {}]
+    ("policy", "once"),
+    [
+        (UpstreamRetryPolicy(), False),
+        (UpstreamRetryPolicy(max_attempts=1), True),
+        (UpstreamRetryPolicy(retry_enabled=False), True),
+        (UpstreamRetryPolicy(deterministic=True), True),
+        (UpstreamRetryPolicy(local_request_valid=False), True),
+    ],
 )
-@pytest.mark.parametrize("stream", [True, False])
-def test_proxy_reuses_the_provider_connection_between_turns(provider, monkeypatch, header, stream):
-    """Regression: the key was the client's port, so every turn made a handshake."""
+def test_policy_knows_which_requests_are_sent_once(policy, once):
+    assert policy.sends_once is once
+
+
+@pytest.fixture
+def proxy(monkeypatch) -> Iterator[proxy_server.ProxyServer]:
     monkeypatch.setattr(
         proxy_server, "INTERCEPT_HOSTS", set(proxy_server.INTERCEPT_HOSTS) | {"127.0.0.1"}
     )
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
     proxy = proxy_server.ProxyServer(host="127.0.0.1", port=free_port())
     proxy.start(blocking=False)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", proxy.port), timeout=0.5).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    yield proxy
+    proxy.stop()
+
+
+def _client_turn(proxy, provider, *, stream: bool, **headers: str) -> tuple[int, bytes]:
+    """Send one request as a client does, on its own TCP connection."""
+    body = json.dumps(
+        {
+            "model": "claude-sonnet-4-8",
+            "max_tokens": 16,
+            "stream": stream,
+            "messages": [{"role": "user", "content": "turn"}],
+        }
+    )
+    client = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=15)
     try:
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            try:
-                socket.create_connection(("127.0.0.1", proxy.port), timeout=0.5).close()
-                break
-            except OSError:
-                time.sleep(0.05)
-        for turn in range(4):
-            body = json.dumps(
-                {
-                    "model": "claude-sonnet-4-8",
-                    "max_tokens": 16,
-                    "stream": stream,
-                    "messages": [{"role": "user", "content": f"turn {turn}"}],
-                }
-            )
-            # Each client request arrives on its own TCP connection.
-            client = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=15)
-            client.request(
-                "POST",
-                provider.url,
-                body=body,
-                headers={"Content-Type": "application/json", "x-api-key": "test-key", **header},
-            )
-            reply = client.getresponse()
-            assert (reply.status, reply.read()) == (200, REPLY)
-            client.close()
-        assert provider.connections == 1
-        assert provider.cookies == [None] * 4
-        assert proxy._connection_pool.metrics()["reused_connections"] == 3
+        client.request(
+            "POST",
+            provider.url,
+            body=body,
+            headers={"Content-Type": "application/json", "x-api-key": "test-key", **headers},
+        )
+        reply = client.getresponse()
+        return reply.status, reply.read()
     finally:
-        proxy.stop()
+        client.close()
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.parametrize(
+    "header", [{"X-Claude-Code-Session-Id": "claude-session"}, {"session-id": "codex"}, {}]
+)
+@pytest.mark.parametrize("stream", [True, False])
+def test_proxy_reuses_the_provider_connection_between_turns(proxy, provider, header, stream):
+    """Regression: the key was the client's port, so every turn made a handshake."""
+    for _ in range(4):
+        assert _client_turn(proxy, provider, stream=stream, **header) == (200, REPLY)
+    assert provider.connections == 1
+    assert provider.cookies == [None] * 4
+    assert proxy._connection_pool.metrics()["reused_connections"] == 3
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("header", [{}, {"x-tokenpak-deterministic": "true"}])
+def test_no_turn_fails_when_the_provider_ends_connections(proxy, provider, header, stream):
+    """A retry hides the lost connection; a request that has none gets a new one."""
+    provider.hangs_up = True
+    for _ in range(3):
+        assert _client_turn(proxy, provider, stream=stream, **header) == (200, REPLY)
+    assert provider.connections == 3
+
+
+@pytest.mark.needs_proxy
+def test_request_refused_at_the_limit_returns_its_projected_spend(proxy, provider, monkeypatch):
+    settled = []
+    monkeypatch.setattr(rolling_caps, "settle_pending_spend", settled.append)
+    monkeypatch.setattr(proxy_server, "_UPSTREAM_CONCURRENCY", 1)
+    monkeypatch.setattr(proxy_server, "_UPSTREAM_ACQUIRE_TIMEOUT", 0.05)
+    provider.barrier = threading.Barrier(2)  # holds the first request
+    request = {"stream": True, "x-session-id": "session-at-the-limit"}
+    first = threading.Thread(
+        target=_client_turn, args=(proxy, provider), kwargs=request, daemon=True
+    )
+    first.start()
+    deadline = time.monotonic() + 10
+    while not provider.cookies and time.monotonic() < deadline:
+        time.sleep(0.01)
+    status, body = _client_turn(proxy, provider, **request)
+    assert status == 503
+    assert b"upstream_concurrency_exhausted" in body
+    assert len(settled) == 1
+    provider.barrier.wait(timeout=10)
+    first.join(timeout=10)
+    assert provider.connections == 1
