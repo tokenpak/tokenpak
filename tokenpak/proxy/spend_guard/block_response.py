@@ -37,9 +37,10 @@ __all__ = (
 )
 
 
-import json
 from dataclasses import asdict
 from typing import TYPE_CHECKING
+
+from tokenpak import _json_output
 
 from .contracts import PendingRequest, PreflightDecision, RiskEstimate
 
@@ -101,7 +102,7 @@ def block(decision: PreflightDecision, pending: PendingRequest | None = None) ->
             else "operator_action_required",
         }
     }
-    return json.dumps(payload).encode()
+    return _json_output.dumps(payload).encode()
 
 
 def hard_block(decision: PreflightDecision) -> bytes:
@@ -125,7 +126,7 @@ def hard_block(decision: PreflightDecision) -> bytes:
             "recovery_status": "terminally_blocked",
         }
     }
-    return json.dumps(payload).encode()
+    return _json_output.dumps(payload).encode()
 
 
 def block_store_unavailable(decision: PreflightDecision) -> bytes:
@@ -160,7 +161,7 @@ def block_store_unavailable(decision: PreflightDecision) -> bytes:
             "recovery_status": "operator_action_required",
         }
     }
-    return json.dumps(payload).encode()
+    return _json_output.dumps(payload).encode()
 
 
 def block_session_identity_unavailable(decision: PreflightDecision) -> bytes:
@@ -195,7 +196,7 @@ def block_session_identity_unavailable(decision: PreflightDecision) -> bytes:
             "recovery_status": "client_action_required",
         }
     }
-    return json.dumps(payload).encode()
+    return _json_output.dumps(payload).encode()
 
 
 def pending_waiting(pending: PendingRequest) -> bytes:
@@ -216,7 +217,7 @@ def pending_waiting(pending: PendingRequest) -> bytes:
             "recovery_status": "user_action_required",
         }
     }
-    return json.dumps(payload).encode()
+    return _json_output.dumps(payload).encode()
 
 
 def cancelled(pending: PendingRequest) -> bytes:
@@ -229,7 +230,7 @@ def cancelled(pending: PendingRequest) -> bytes:
             "projected_cost_avoided_usd": pending.projected_cost_usd,
         }
     }
-    return json.dumps(payload).encode()
+    return _json_output.dumps(payload).encode()
 
 
 def reprompt(pending: PendingRequest) -> bytes:
@@ -244,7 +245,7 @@ def reprompt(pending: PendingRequest) -> bytes:
             "recovery_status": "user_action_required",
         }
     }
-    return json.dumps(payload).encode()
+    return _json_output.dumps(payload).encode()
 
 
 def estimate_only(risk: RiskEstimate) -> bytes:
@@ -256,7 +257,7 @@ def estimate_only(risk: RiskEstimate) -> bytes:
             "estimate": asdict(risk),
         }
     }
-    return json.dumps(payload).encode()
+    return _json_output.dumps(payload).encode()
 
 
 def build_rolling_cap_block(breach: CapBreach) -> bytes:
@@ -341,4 +342,4 @@ def build_rolling_cap_block(breach: CapBreach) -> bytes:
     contributing = getattr(breach, "contributing_agents", None)
     if contributing:
         payload["error"]["contributing_agents"] = contributing
-    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return _json_output.dumps(payload, separators=(",", ":")).encode("utf-8")

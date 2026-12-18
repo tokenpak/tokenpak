@@ -1,173 +1,211 @@
-# TokenPak — Local LLM proxy — guided setup
+# TokenPak — The TIP Control Plane for Coding Agents
 
 [![PyPI version](https://img.shields.io/pypi/v/tokenpak.svg)](https://pypi.org/project/tokenpak/)
 [![Python 3.10+](https://img.shields.io/pypi/pyversions/tokenpak.svg)](https://pypi.org/project/tokenpak/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
-<!-- CI badge: pending repo transfer to tokenpak/tokenpak — add after transfer is confirmed -->
 
-> **The open logistics layer for AI context.**
+**See what your coding agent sends, how much context it reuses, and when
+starting a fresh session could cost less.**
 
-TokenPak is a local proxy for coding agents that records each request and shows how far the session can go: measured usage, estimated cost, burn and runway.
+TokenPak is an open logistics layer for AI context. Its local proxy sits
+between your client and its model provider and records a receipt for each
+monitored request. Inspect the last turn, compare models and estimate the
+cost of continuing a long conversation from the terminal. Claude Code,
+Codex and SDK clients keep their own authentication and model selection.
 
-**Know how far your agent can go.** Today, the open-source core ships the session trip computer (on by default in the Claude Code footer, the Codex pane and `tokenpak status`) and Spend Guard limits. Forecasts are estimates shown as ranges, not guarantees, and appear only for a model and effort combination with enough local history; the rest show `learning`. Calibrated forecasts for more model and effort combinations, and Pro reroute recommendations once calibration evidence exists, are planned.
+| What you want to know | Start here |
+| --- | --- |
+| Did that request go through? | `tokenpak last` shows the model, status, tokens, latency and estimated cost. |
+| Why was this turn expensive? | `tokenpak cache-audit --hours 24` separates request hits from the share of input the provider reused. |
+| Should I continue this thread? | `tokenpak reroute status --hours 24` estimates the tradeoff between continuing and starting with a handoff. |
+| What happened while I was away? | `tokenpak stats --local` summarizes the latest 100 receipts, even after you stop the proxy. |
+| Can I shorten my prompt before sending it? | `tokenpak optimize --file prompt.txt --show-diff` previews edits locally and leaves the file intact. |
 
-**Who it's for:** Developers and tech leads running long coding-agent sessions in Claude Code or Codex who want to see what a session has used, what finishing will likely cost, and how far it can go.
+## Try it without a provider account
 
-The default proxy preserves conversation turns; a forwarded request can correctly report zero tokens saved. Explicit compression operations can reduce eligible content. Provider-bound requests still go to your chosen provider, with no TokenPak cloud relay.
-
----
-
-## First measured request receipt in three commands
-
-Prerequisites: Python 3.10+ and an already authenticated supported client. The
-reference path below uses Codex and reuses its existing OAuth login and normal
-default model. An API key or explicit model override is optional, not required.
-Run it from a real project; provider usage may count against your subscription
-or incur provider charges.
-
-```bash
-python -m pip install tokenpak
-tokenpak serve --profile aggressive --stats-footer  # terminal 1; leave running
-tokenpak codex  # terminal 2; use your existing login and selected/default model
-```
-
-In Codex, make a normal context-bearing request. The proxy prints a measured
-receipt in terminal 1. In this unmodified reference setup, the built-in Pak
-builder leaves every system, user, and assistant conversation turn intact, so
-the receipt truthfully reports `0 tokens saved`. This verifies routing and
-accounting without claiming savings that did not occur. The session-only
-`--stats-footer` receipt line is off by default and does not alter the
-provider response.
-
-See the [first receipt guide](docs/first-receipt.md) for prerequisites,
-the expected zero-savings output, the five-minute reference target, and the
-separate explicit compression surfaces.
-
-## Offline fixture demo
-
-To inspect compression without credentials or provider spend:
+Install with Python 3.10 or newer. Use `uv` to install the CLI in its own
+environment. For a project that imports
+TokenPak, use `python -m pip install tokenpak` in its virtual environment.
 
 ```bash
+uv tool install tokenpak
 tokenpak demo
 ```
 
-```
-┌──────────────────────────────────────────────────────┐
-│  TokenPak — Offline Fixture Demo                     │
-├──────────────────────────────────────────────────────┤
-│  Scenario              DevOps agent (config + logs)  │
-│  Data source                built-in sample fixture  │
-│  Savings drivers                      dedup + alias  │
-├──────────────────────────────────────────────────────┤
-│  Original                                747 tokens  │
-│  Compressed                              502 tokens  │
-│  Fixture delta                  245 tokens  (32.8%)  │
-│  Fixture cost delta            $0.00073 per fixture  │
-│  Receipt status               not a savings receipt  │
-├──────────────────────────────────────────────────────┤
-│  Stages: dedup, alias, segmentize, directives        │
-└──────────────────────────────────────────────────────┘
-```
-
-> This is an illustrative fixture, not a measured first-request receipt. Token
-> counts vary by route and workload. Measure your own with `tokenpak savings`;
-> inspect provider-cache vs. TokenPak attribution with
-> `tokenpak status --tip-cache`.
-
----
-
-## Works with
-
-- **Tested SDK adapters:** OpenAI SDK, Anthropic SDK and LiteLLM.
-- **First-class integrations:** Claude Code and Codex.
-- **Compatibility targets, not yet independently verified:** Cursor, Cline,
-  Continue.dev and Aider.
-
-Run `tokenpak integrate` to see the full client list with setup guides for each.
-
----
-
-## Install
+The demo uses a built-in fixture. Try changing the size and cache state of
+a hypothetical conversation to see how that affects the recommendation.
+These simulations make no provider request.
 
 ```bash
-uv tool install tokenpak      # or: pipx install tokenpak
+tokenpak reroute simulate --history-tokens 80000 --cache expired
+tokenpak reroute simulate --history-tokens 95000 --cache warm --drift 0.85
 ```
 
-Either one installs the `tokenpak` command into its own isolated environment.
-To use TokenPak as a library inside a project, `pip install tokenpak` into an
-activated virtual environment instead.
+The break-even turn is the point where the estimated savings from carrying
+less history cover the cost of starting over. For a final small edit, you
+might finish before that point. For another hour of work, a shorter handoff
+may pay for itself.
 
-See [docs/install-guide.md](docs/install-guide.md) for per-installer detail,
-optional extras, and the `externally-managed-environment` (PEP 668) error.
-See [docs/quickstart.md](docs/quickstart.md) for per-client configuration.
+## Get your first real receipt
 
-Requirements: Python 3.10+.
+Use a coding client you already have signed in. Real turns use your existing
+subscription or API account and can incur charges. Start the proxy in one
+terminal and leave it running.
 
-Exposing the proxy beyond `127.0.0.1`? Set `TOKENPAK_PROXY_AUTH_TOKEN` to a
-shared secret to require `Authorization: Bearer <token>` on remote requests
-(see [docs/configuration/proxy-auth.md](docs/configuration/proxy-auth.md)).
+```bash
+tokenpak serve --profile balanced --stats-footer
+```
 
----
+In your project, open a second terminal and launch your client. Use
+`tokenpak claude` for Claude Code or the following for Codex.
 
-## Runnable examples
+```bash
+tokenpak codex
+```
 
-The PyPI wheel keeps the install slim and does not bundle the repository's
-top-level examples. To run them after a normal package install, clone or
-download the source tree for the example files:
+Ask the client to explain a change in your project, then ask a follow-up
+about the same files. Look for a receipt in the proxy terminal after each
+turn. From a shell, compare the most recent requests.
+
+```bash
+tokenpak last --limit 5 --line
+tokenpak cache-audit --hours 24
+```
+
+**Seeing zero tokens saved can be correct.** The default passthrough path
+preserves the conversation. A provider can reuse most of a prompt even when
+TokenPak removes nothing. To test explicit compression, run
+`tokenpak compress --file prompt.txt` on a local example and review the
+result separately.
+
+If there is no receipt, check `tokenpak status` and the client launch message.
+For example, Codex can continue on its usual upstream when the proxy is
+unavailable. Check that your terminal and the server use the same profile
+and monitor database. The [first receipt guide](docs/first-receipt.md)
+walks through a complete session, including what the numbers mean.
+
+## Read a cache report
+
+Imagine two successful requests. The first sends 1,000 input tokens and
+gets no cache read. The next sends 9,000 input tokens, of which the provider
+reuses 8,000. Two different measurements describe that session.
+
+| Measurement | Calculation | Result |
+| --- | --- | --- |
+| Request hit rate | One of two requests had a cache read | 50% |
+| Input reuse | 8,000 of 10,000 input tokens came from cache | 80% |
+
+Check the number of complete observations alongside the percentages.
+Some providers include cache reads in their input total. Others report
+uncached input, reads and writes separately. TokenPak accounts for these
+conventions when provider usage is available.
+
+A client can arrange cache reuse on its own. On databases with cache origin
+information, `tokenpak savings` credits the proxy only for the requests it
+managed. Cost estimates depend on pricing and recorded usage. If the individual request has no recorded price, `tokenpak last` shows
+`n/a` in text and `null` in JSON.
+
+## Use the records in a script
+
+```bash
+tokenpak last --limit 5 --json
+tokenpak stats --local --json
+tokenpak models --raw
+```
+
+`last --json` returns `state`, `requests` and `message`. Its exit code is
+0 for matching receipts, 5 for no matching data and 1 when it cannot read
+the selected database. Inspect each record's `status_code` to tell whether
+the provider request succeeded. Use `--db PATH` with `last`, `stats` or
+`cache-audit` to examine a specific monitor database.
+
+For prompt pipelines, `tokenpak compress --file request.json --raw` writes
+only the result to standard output. Review the resulting request before
+using it. Structured request objects keep their fields, tool arguments
+and string content.
+
+## More ways to use TokenPak
+
+- **Estimate a request.** Send a Messages payload to the local
+  `POST /v1/messages/forecast` endpoint. It uses available history to
+  estimate output size, cost, time to first token and duration. With little
+  history, estimates rely on defaults. Compare the forecast against your
+  next receipt.
+- **Check spending before sending.** [Spend Guard](docs/spend-guard.md)
+  can pause a request with HTTP 402 before the provider receives it.
+  Inspect the reason and the expected cost before deciding whether to
+  continue.
+- **Move a task into a new session.** [Session Reroute](docs/reroute.md)
+  compares continuing with starting over. The default advice is delivered
+  in response headers. Enforcement is opt-in. A Handoff Pak carries a
+  compact summary and next task to the new conversation.
+- **Reuse project context.** Index local notes and source files for search.
+  [Portable Paks](docs/multipak.md) use the TokenPak Integrity Protocol
+  (TIP) to carry context between tools. Include the revision, key decisions
+  and verification steps so a teammate can pick up the task.
+- **Explore Dispatch.** The [Dispatch preview](docs/guides/dispatch.md)
+  documents the optional `dispatch` extra and its current limitations.
+
+## Clients and configuration
+
+Claude Code and Codex have dedicated launch commands. Anthropic SDK,
+OpenAI SDK and LiteLLM have tested adapters. Cursor, Cline, Continue.dev
+and Aider are compatibility targets. Run `tokenpak integrate` for setup
+guidance and see the [installation guide](docs/install-guide.md) and
+[quickstart](docs/quickstart.md) for client-specific instructions.
+
+The proxy listens on loopback by default. Provider requests still travel
+to your configured upstream. Local databases, indexes and exported Paks can contain source code or
+prompts. Check their contents before sharing them. Review the
+[proxy authentication guide](docs/configuration/proxy-auth.md) before
+exposing a listener beyond `127.0.0.1`.
+
+<details>
+<summary>Offline TIP Control-Plane demo (<code>tokenpak demo</code>)</summary>
+
+`tokenpak demo` shows the estimated cost of each option on the same fixture.
+The optional compaction section compares the size of the text before and
+after compression.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  TokenPak — TIP Control Plane (Offline Fixture Demo)         │
+├──────────────────────────────────────────────────────────────┤
+│  Data source                        built-in sample fixture  │
+│  Receipt status                       not a savings receipt  │
+├──────────────────────────────────────────────────────────────┤
+│  Session Reroute        80k stale history, 5m cache expired  │
+│    Verdict                     REROUTE (break-even: turn 1)  │
+│    6-turn cost            $0.51 vs $0.10 (save $0.42 / 81%)  │
+│    Handoff Pak                      ~250 tok (sheds 79,750)  │
+├──────────────────────────────────────────────────────────────┤
+│  Spend Guard    HTTP 402 pre-send pause + [TIP: allow=once]  │
+│  Cache Audit           tracks hit rate & tools/system busts  │
+├──────────────────────────────────────────────────────────────┤
+│  Optional compaction                      747 -> 502 tokens  │
+│  Fixture delta                          245 tokens  (32.8%)  │
+│  Fixture cost delta                    $0.00073 per fixture  │
+└──────────────────────────────────────────────────────────────┘
+```
+
+The example scripts are not bundled in the PyPI wheel. To try one in an
+environment where `python -m pip install tokenpak` has completed, run the following from a new directory.
 
 ```bash
 git clone https://github.com/tokenpak/tokenpak.git
 cd tokenpak
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -U tokenpak
 python examples/basic_compression.py
 ```
 
-`examples/basic_compression.py` is local-first and does not require provider
-credentials. See [examples/README.md](examples/README.md) for the full examples
-index and developer editable-install path.
+See [examples/README.md](examples/README.md) for setup details and more examples.
 
----
-
-## What's included (Free)
-
-> **Dispatch (v0.1-alpha preview):** a scoped, resumable, reviewable workflow-control surface. Released packages include the CLI and runtime modules; runtime commands require the optional `[dispatch]` dependencies. Live station execution and delivery receipts are not wired yet. See the [Dispatch guide](docs/guides/dispatch.md).
-
-- **Session trip computer** — measured usage, estimated cost, burn and runway for each session, on by default in the Claude Code footer and the Codex pane. Forecasts are estimates shown as ranges, not guarantees, and appear only for a model and effort combination with enough local history; the rest show `learning`.
-- **Context tools and truthful receipts** — explicit compression operations can
-  reduce eligible content. The built-in Pak builder preserves role-bearing
-  conversation turns; byte-preserved routes report zero product-attributed
-  reduction. Inspect recorded usage with `tokenpak savings` and cache attribution
-  with `tokenpak status --tip-cache`. `make benchmark-headline` exercises a fixed
-  fixture; its result is not a default-proxy savings receipt.
-- **Client integration** — setup guides and helpers for the compatibility tiers above
-- **Routing policy** — configuration and observe-mode records; automatic model
-  changes and fallback enforcement are not active by default
-- **Cost tracking** — per model, per session, per agent; local SQLite, adds no cloud service
-- **TIP Spend Guard** — pre-send circuit breaker; blocks runaway requests before provider call. Yes/No release or `[TIP: allow=once max=$X]` directive. Catches both single-request spikes and the death-by-1000-cuts pattern via session-cumulative tracking. See [docs/spend-guard.md](docs/spend-guard.md).
-- **Vault indexing + semantic search** — index your codebase; search without an LLM call
-- **MultiPak Pro Phase 1 OSS surface** — read-only Vault Pak adapter, companion journal promotion-candidate marking, `tokenpak pak` CLI, `/pak/v1/*` proxy stubs. Full MultiPak (capture pipeline, recall ranking, Handoff Paks, anchor hydration) requires `tokenpak-paid` (Pro). See [docs/multipak.md](docs/multipak.md).
-- **CLI + proxy server** — `tokenpak serve`, `tokenpak cost`, `tokenpak savings`
-- **Value proof** — `tokenpak prove run` benchmarks direct API vs. TokenPak on your own prompt workload and prints a side-by-side cost/token report. See the [value proof guide](docs/guides/value-proof.md).
-- **A/B testing and replay/debug** — compare compression configs, replay past requests
-- **57 built-in compression recipes** — YAML, customizable
-
-Provider cache reuse is distinct from TokenPak context reduction. A provider cache hit does not mean the proxy omitted that context from the request. See [docs/quickstart.md](docs/quickstart.md) and [docs/api-tpk-v1.md](docs/api-tpk-v1.md) to get started.
-
----
-
-## Open source & editions
-
-TokenPak's core is Apache-2.0 open source. TokenPak Pro is the proprietary
-`tokenpak-paid` package, distributed separately with license requirements.
-Hosted services remain deferred.
+</details>
 
 ---
 
 ## Support
 
-- **Docs:** [docs/quickstart.md](docs/quickstart.md) · [API reference](docs/api-tpk-v1.md) · [examples/README.md](examples/README.md)
+- **Docs:** [docs/quickstart.md](docs/quickstart.md) · [Session Reroute](docs/reroute.md) · [Spend Guard](docs/spend-guard.md) · [API reference](docs/api-tpk-v1.md)
 - **Issues:** [github.com/tokenpak/tokenpak/issues](https://github.com/tokenpak/tokenpak/issues)
 - **Discussions:** [github.com/tokenpak/tokenpak/discussions](https://github.com/tokenpak/tokenpak/discussions)
 - **Email:** hello@tokenpak.ai
@@ -176,7 +214,7 @@ Hosted services remain deferred.
 
 ## License
 
-The TokenPak open-source core is licensed under the Apache License 2.0 — see [LICENSE](LICENSE). TokenPak Pro is proprietary; hosted services remain deferred.
+TokenPak is licensed under the Apache License 2.0 — see [LICENSE](LICENSE).
 
 ### Trademark
 

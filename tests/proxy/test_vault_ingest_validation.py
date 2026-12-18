@@ -5,7 +5,10 @@ from contextlib import ExitStack
 from unittest.mock import Mock
 
 import pytest
-from fastapi.testclient import TestClient
+
+pytest.importorskip("fastapi", reason="fastapi optional extra required")
+
+from fastapi.testclient import TestClient  # noqa: E402
 
 BASE_ENTRY = b'{"model":"m","tokens":1,"cost":0.5}'
 

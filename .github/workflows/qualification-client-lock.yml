@@ -1,0 +1,44 @@
+name: Qualification client lock
+
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - .github/workflows/qualification-client-lock.yml
+      - pyproject.toml
+      - scripts/release/cli_qualification/requirements-client.lock.txt
+  push:
+    branches: [main, develop]
+    paths:
+      - .github/workflows/qualification-client-lock.yml
+      - pyproject.toml
+      - scripts/release/cli_qualification/requirements-client.lock.txt
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualification_client_lock:
+    name: Qualification client lock (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install and exercise the locked qualification client
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/qualification-client"
+          client_python="$RUNNER_TEMP/qualification-client/bin/python"
+          "$client_python" -m pip install --require-hashes --only-binary=:all: --no-deps -r scripts/release/cli_qualification/requirements-client.lock.txt
+          "$client_python" -m pip install --no-deps .
+          "$client_python" -m pip check
+          cd "$RUNNER_TEMP"
+          "$client_python" -m tokenpak --version

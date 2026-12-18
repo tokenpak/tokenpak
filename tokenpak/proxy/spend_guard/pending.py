@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from tokenpak import _paths
+from tokenpak import _json_output, _paths
 
 from .contracts import PendingRequest
 
@@ -190,7 +190,7 @@ def _redact_existing_rows(conn: sqlite3.Connection) -> None:
         if redacted != hdrs:
             conn.execute(
                 "UPDATE pending_requests SET raw_request_headers = ? WHERE pending_id = ?",
-                (json.dumps(redacted, default=str), row["pending_id"]),
+                (_json_output.dumps(redacted, default=str), row["pending_id"]),
             )
 
 
@@ -243,7 +243,7 @@ class PendingStore:
         blob = gzip.compress(body, compresslevel=3)
         # Credential headers never touch disk — replay re-applies live auth.
         safe_headers = redact_headers(headers)
-        headers_json = json.dumps(safe_headers, default=str)
+        headers_json = _json_output.dumps(safe_headers, default=str)
 
         conn = _connect(self.path)
         try:

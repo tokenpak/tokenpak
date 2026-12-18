@@ -226,6 +226,14 @@ jobs:
           flags: phase2-coverage
           use_oidc: true
 
+      - name: Preserve failed Tier-1 coverage report
+        if: ${{ failure() && !cancelled() && matrix.python-version == '3.11' && hashFiles('coverage-tier1.xml') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-tier1
+          path: coverage-tier1.xml
+          if-no-files-found: ignore
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

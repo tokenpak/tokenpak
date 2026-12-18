@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import parse_qs, urlparse
 
-from tokenpak import _paths
+from tokenpak import _json_output, _paths
 from tokenpak.companion.recall import (
     LIST_LIMIT_DEFAULT,
     PakListFilters,
@@ -93,10 +93,17 @@ def _cors_allow_origin(handler: Any) -> Optional[str]:
     return origin if origin in allowed else None
 
 
+_STRICT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False)
+
+
+def _encode_json(payload: dict[str, Any]) -> bytes:
+    # Calling the encoder directly uses the same stack depth as json.dumps
+    # used inside _send_json, including the frame occupied by this helper.
+    return _STRICT_JSON_ENCODER.encode(payload).encode("utf-8")
+
+
 def _send_json(handler: Any, status: int, payload: dict[str, Any]) -> None:
-    # allow_nan=False → strict JSON; NaN/Infinity raise ValueError. Callers
-    # must sanitize unbounded floats before passing to this helper.
-    body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    body = _encode_json(payload)
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
@@ -154,7 +161,7 @@ def try_handle_get(handler: Any) -> bool:
     - ``/tpk/v1/*`` — the OSS app API (vault, budget, journal, capsules,
       models). This is the canonical proxy-owned read surface per glossary
       ``api-tpk-v1``.
-    - ``/pak/v1/*`` — the MultiPak Pro daemon protocol surface. Stubs return
+    - ``/pak/v1/*`` — the PakRecall Pro daemon protocol surface. Stubs return
       ``not_implemented`` when the Pro daemon is absent; ``status`` always
       works.
     """
@@ -517,6 +524,33 @@ def _extract_field(content: str, field: str) -> str:
     return ""
 
 
+def _require_utf8(value: str, field: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{field} must be valid UTF-8 text") from exc
+
+
+def _require_journal_metadata(metadata: Any) -> str | None:
+    """Return the reason a journal GET response cannot render the metadata.
+
+    Renders metadata inside the same envelope as ``_handle_journal_get``. This
+    call is as deep in the stack as ``_send_json``, so a nesting depth that the
+    GET response cannot encode also fails here.
+    """
+    try:
+        _encode_json({"entries": [{"metadata": metadata}]})
+    except RecursionError:
+        return "too_deep"
+    except UnicodeEncodeError:
+        return "invalid_text"
+    except ValueError:
+        return "not_finite"
+    if not isinstance(metadata, dict):
+        return "not_object"
+    return None
+
+
 def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
     """Write the authoritative shared handoff record and a readable
     current-session capsule. Returns the handoff record dict.
@@ -528,14 +562,17 @@ def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
     """
     import hashlib
 
+    _require_utf8(session_id, "session_id")
+    _require_utf8(content, "content")
+    source_tool = os.environ.get("TOKENPAK_TOOL", "") or "unknown"
+    _require_utf8(source_tool, "source_tool")
     cdir = _companion_dir()
     marker = _extract_field(content, "HANDOFF_MARKER") or ""
     secret = _extract_field(content, "SECRET_DECISION") or ""
-    source_tool = os.environ.get("TOKENPAK_TOOL", "") or "unknown"
     now = time.time()
     iso = _dt.datetime.fromtimestamp(now, _dt.timezone.utc).isoformat()
     basis = marker or content
-    handoff_id = hashlib.sha256(basis.encode("utf-8", "ignore")).hexdigest()[:16]
+    handoff_id = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
 
     record = {
         "handoff_id": handoff_id,
@@ -552,11 +589,11 @@ def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
     hdir.mkdir(parents=True, exist_ok=True)
     # current.json — atomic write
     tmp = hdir / "current.json.tmp"
-    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.write_text(_json_output.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(hdir / "current.json")
     # events.jsonl — append log
     with (hdir / "events.jsonl").open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.write(_json_output.dumps(record, ensure_ascii=False) + "\n")
 
     # Readable current-session capsule (newest mtime → resolves `active`)
     capdir = cdir / "capsules"
@@ -651,22 +688,24 @@ def _handle_journal_get(handler: Any, session_id: str, qs: dict[str, list[str]])
     except Exception as exc:
         _send_error(handler, 500, "journal_unavailable", str(exc))
         return
-    _send_json(
-        handler,
-        200,
-        {
-            "session_id": session_id,
-            "entries": [
-                {
-                    "timestamp": getattr(e, "timestamp", 0),
-                    "type": getattr(e, "entry_type", ""),
-                    "content": getattr(e, "content", ""),
-                    "metadata": getattr(e, "metadata", {}),
-                }
-                for e in entries
-            ],
-        },
-    )
+    out = []
+    for entry in entries:
+        unavailable = dict(getattr(entry, "_unavailable", None) or {})
+        metadata = getattr(entry, "metadata", {})
+        reason = _require_journal_metadata(metadata)
+        if reason is not None:
+            unavailable["metadata"] = reason
+            metadata = {}
+        item = {
+            "timestamp": getattr(entry, "timestamp", 0),
+            "type": getattr(entry, "entry_type", ""),
+            "content": getattr(entry, "content", ""),
+            "metadata": metadata,
+        }
+        if unavailable:
+            item["unavailable"] = unavailable
+        out.append(item)
+    _send_json(handler, 200, {"session_id": session_id, "entries": out})
 
 
 def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) -> None:
@@ -681,6 +720,22 @@ def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) ->
     metadata = body.get("metadata", {})
     if not isinstance(metadata, dict):
         _send_error(handler, 400, "invalid_metadata", "metadata must be an object")
+        return
+    reason = _require_journal_metadata(metadata)
+    if reason is not None:
+        detail = (
+            "metadata is nested too deeply to return"
+            if reason == "too_deep"
+            else "metadata must be valid UTF-8 JSON without NaN or Infinity"
+        )
+        _send_error(handler, 400, "invalid_metadata", detail)
+        return
+    try:
+        _require_utf8(session_id, "session_id")
+        _require_utf8(content, "content")
+        _require_utf8(entry_type, "entry_type")
+    except ValueError as exc:
+        _send_error(handler, 400, "invalid_journal_text", str(exc))
         return
     try:
         store = _get_journal_store()
@@ -1088,7 +1143,7 @@ def _handle_tokens_estimate(handler: Any, body: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# /pak/v1/* — MultiPak Pro daemon protocol surface
+# /pak/v1/* — PakRecall Pro daemon protocol surface
 # ---------------------------------------------------------------------------
 #
 # The /pak/v1/* namespace is distinct from /tpk/v1/* by design:
@@ -1487,14 +1542,16 @@ def _recall_get_pak(pak_id: str) -> Optional["PakRow"]:
 def _handle_pak_status(handler: Any) -> None:
     """GET /pak/v1/status — diagnostic snapshot.
 
-    Always-on: works without daemon, without ``multipak.enabled``, without
-    a configured Pak store. Provides the four signals a CLI / dashboard
+    Always-on: works without daemon, without ``pak_recall.enabled``, without
+    a configured Pak store. Provides the signals a CLI / dashboard
     needs to render Pro readiness:
 
     - ``daemon_state`` — fallback-contract value emitted by the probe.
-    - ``multipak_enabled`` — config flag (``pro.multipak.enabled``).
-    - ``pak_store_present`` — does ``~/.tokenpak/pro/state/multipak/``
-      exist on disk?
+    - ``pak_recall_enabled`` — config flag (``pro.pak_recall.enabled``,
+      with legacy ``pro.multipak.enabled`` fallback).
+    - ``multipak_enabled`` — deprecated alias of ``pak_recall_enabled``.
+    - ``pak_store_present`` — does ``<TOKENPAK_HOME>/pro/state/pak_recall/``
+      (or legacy ``pro/state/multipak/``) exist on disk?
     - ``vault_paks_indexed`` — block count from the OSS vault index.
     - ``promotion_candidates`` — count of journal entries marked ready
       for daemon-side promotion.
@@ -1503,14 +1560,12 @@ def _handle_pak_status(handler: Any) -> None:
 
     state, state_reason = probe_daemon()
 
-    # multipak.enabled config flag — read dynamically per
-    # ``feedback_always_dynamic.md``. The flag lives under ``pro.multipak.
-    # enabled`` in ``~/.tokenpak/config.yaml``. Default false until soak.
-    multipak_enabled = _read_multipak_enabled()
+    pak_recall_enabled = _read_pak_recall_enabled()
 
     # Pak store presence — directory existence is sufficient signal.
-    pak_store_dir = _paths.write_home() / "pro" / "state" / "multipak"
-    pak_store_present = pak_store_dir.is_dir()
+    pak_store_present = (_paths.write_home() / "pro" / "state" / "pak_recall").is_dir() or (
+        _paths.write_home() / "pro" / "state" / "multipak"
+    ).is_dir()
 
     # Vault index block count (best-effort — empty when index unavailable).
     vault_paks_indexed = _vault_block_count()
@@ -1524,7 +1579,8 @@ def _handle_pak_status(handler: Any) -> None:
         {
             "daemon_state": state,
             "daemon_state_reason": state_reason,
-            "multipak_enabled": multipak_enabled,
+            "pak_recall_enabled": pak_recall_enabled,
+            "multipak_enabled": pak_recall_enabled,
             "pak_store_present": pak_store_present,
             "vault_paks_indexed": vault_paks_indexed,
             "promotion_candidates": promotion_candidates,
@@ -1617,17 +1673,18 @@ def _handle_pak_inspect(handler: Any, pak_id: str) -> None:
     _send_json(handler, 200, _pak_row_to_dict(row))
 
 
-def _read_multipak_enabled() -> bool:
-    """Read ``pro.multipak.enabled`` from ``~/.tokenpak/config.yaml``.
+def _read_pak_recall_enabled() -> bool:
+    """Read ``pro.pak_recall.enabled`` from ``config.yaml``.
 
-    Default ``False`` (opt-in until the 1-week soak post-bootstrap
-    completes). Resilient to missing/malformed config — never raises;
-    failures degrade to ``False``.
+    Default ``False`` (opt-in until the soak post-bootstrap completes).
+    Resilient to missing/malformed config — never raises; failures degrade
+    to ``False``.
 
     Lookup order:
-    1. ``pro.multipak.enabled`` (canonical Pro-config layout).
-    2. ``multipak.enabled`` (legacy/unscoped fallback — accepted but not
-       canonical; configs should migrate).
+    1. ``pro.pak_recall.enabled`` (canonical Pro-config layout).
+    2. ``pro.multipak.enabled`` (legacy Pro-config fallback).
+    3. ``pak_recall.enabled`` (top-level fallback).
+    4. ``multipak.enabled`` (legacy top-level fallback).
     """
     try:
         from tokenpak.core.config_loader import load_config
@@ -1641,18 +1698,22 @@ def _read_multipak_enabled() -> bool:
         return False
     pro = cfg.get("pro")
     if isinstance(pro, dict):
-        mp = pro.get("multipak")
-        if isinstance(mp, dict):
-            v = mp.get("enabled")
+        for key in ("pak_recall", "multipak"):
+            section = pro.get(key)
+            if isinstance(section, dict):
+                v = section.get("enabled")
+                if isinstance(v, bool):
+                    return v
+    for key in ("pak_recall", "multipak"):
+        section = cfg.get(key)
+        if isinstance(section, dict):
+            v = section.get("enabled")
             if isinstance(v, bool):
                 return v
-    # Legacy fallback path
-    mp = cfg.get("multipak")
-    if isinstance(mp, dict):
-        v = mp.get("enabled")
-        if isinstance(v, bool):
-            return v
     return False
+
+
+_read_multipak_enabled = _read_pak_recall_enabled
 
 
 def _vault_block_count() -> int:

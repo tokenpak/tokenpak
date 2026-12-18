@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._profile_env import isolated_profile
 from tokenpak.core.contracts.session_economics import (
     DriftState,
     TimeForecastStatus,
@@ -486,8 +487,7 @@ def _run_clean_process(tmp_path: Path, *, config: dict | None) -> dict:
     if config is not None:
         (tmp_path / "config.json").write_text(json.dumps(config))
     env = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": os.environ.get("HOME", ""),
+        **isolated_profile(tmp_path / "user"),
         "TOKENPAK_HOME": str(tmp_path),
     }
     virtual_env = os.environ.get("VIRTUAL_ENV")

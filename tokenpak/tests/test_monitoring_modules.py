@@ -1190,13 +1190,65 @@ class TestCheckSwapPressure(unittest.TestCase):
         self.assertFalse(result)
 
 
+class TestAlertHostname(unittest.TestCase):
+    def test_explicit_label_avoids_hostname_lookup(self):
+        import tokenpak.telemetry.monitoring.swap_alert as sa
+
+        with (
+            mock.patch.dict("os.environ", {"TOKENPAK_ALERT_HOSTNAME": "build-runner"}),
+            mock.patch.object(sa.socket, "gethostname") as lookup,
+        ):
+            self.assertEqual(sa._alert_hostname(), "build-runner")
+            lookup.assert_not_called()
+
+    def test_uses_portable_hostname_or_known_fallback(self):
+        import tokenpak.telemetry.monitoring.swap_alert as sa
+
+        with (
+            mock.patch.dict("os.environ", {}, clear=True),
+            mock.patch.object(sa.socket, "gethostname", side_effect=["worker", OSError()]),
+        ):
+            self.assertEqual(sa._alert_hostname(), "worker")
+            self.assertEqual(sa._alert_hostname(), "unknown")
+
+
+class TestAlertResponse(unittest.TestCase):
+    def test_only_an_explicit_success_acknowledges_delivery(self):
+        import tokenpak.telemetry.monitoring.swap_alert as sa
+
+        with (
+            mock.patch.object(sa, "_get_telegram_token", return_value="fixture"),
+            mock.patch.object(sa.urllib.request, "urlopen") as transport,
+        ):
+            response = transport.return_value.__enter__.return_value
+            for body in (b'{"ok": false}', b'{"ok": "false"}', b"[]", b"not JSON"):
+                response.read.return_value = body
+                self.assertIs(sa._send_telegram("test"), False)
+            response.read.return_value = b'{"ok": true}'
+            self.assertIs(sa._send_telegram("test"), True)
+
+    def test_transport_errors_leave_out_request_details(self):
+        import tokenpak.telemetry.monitoring.swap_alert as sa
+
+        with (
+            mock.patch.object(sa, "_get_telegram_token", return_value="fixture"),
+            mock.patch.object(sa.urllib.request, "urlopen", side_effect=OSError("request-detail")),
+            self.assertLogs(sa.logger, level="WARNING") as captured,
+        ):
+            self.assertIs(sa._send_telegram("test"), False)
+        self.assertNotIn("request-detail", str(captured.output))
+
+
 class TestGetTelegramToken(unittest.TestCase):
     def test_reads_from_config_json(self):
         import tokenpak.telemetry.monitoring.swap_alert as sa
 
         fake_config = {"channels": {"telegram": {"botToken": "bot-from-config"}}}
         mock_open = mock.mock_open(read_data=json.dumps(fake_config))
-        with mock.patch("builtins.open", mock_open), mock.patch.dict("os.environ", {}, clear=True):
+        with (
+            mock.patch("builtins.open", mock_open),
+            mock.patch.dict("os.environ", {"TOKENPAK_HOME": "test-home"}, clear=True),
+        ):
             token = sa._get_telegram_token()
         self.assertEqual(token, "bot-from-config")
 
@@ -1215,7 +1267,7 @@ class TestGetTelegramToken(unittest.TestCase):
 
         with (
             mock.patch("builtins.open", side_effect=FileNotFoundError),
-            mock.patch.dict("os.environ", {}, clear=True),
+            mock.patch.dict("os.environ", {"TOKENPAK_HOME": "test-home"}, clear=True),
         ):
             token = sa._get_telegram_token()
         self.assertIsNone(token)

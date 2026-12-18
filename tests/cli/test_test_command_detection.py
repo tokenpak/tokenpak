@@ -14,6 +14,130 @@ from tokenpak.models import ModelRegistry, _registry
 from tokenpak.prove import adapter
 
 
+@pytest.mark.parametrize(
+    ("status", "health", "visible", "message"),
+    [
+        pytest.param(
+            200,
+            {
+                "circuit_breakers": {
+                    "providers": {
+                        "anthropic": {"state": "closed"},
+                        "openai": {"state": "open"},
+                        "caf\xe9": {"state": "half_open"},
+                    }
+                }
+            },
+            ["anthropic", "openai", "caf\xe9"],
+            None,
+            id="valid",
+        ),
+        pytest.param(
+            200,
+            {
+                "circuit_breakers": {
+                    "enabled": True,
+                    "any_open": True,
+                    "providers": {
+                        "anthropic": {"state": "closed"},
+                        "missing-state": {},
+                        "null-record": None,
+                        "list-record": [],
+                        "scalar-record": "closed",
+                        "bool-record": True,
+                        "number-record": 1,
+                        "null-state": {"state": None},
+                        "list-state": {"state": []},
+                        "object-state": {"state": {}},
+                        "bool-state": {"state": False},
+                        "number-state": {"state": 1},
+                        "unknown-state": {"state": "OPEN"},
+                        "empty-state": {"state": ""},
+                        "": {"state": "closed"},
+                        42: {"state": "closed"},
+                        "\ud800": {"state": "closed"},
+                        "openai": {"state": "open"},
+                    },
+                }
+            },
+            ["anthropic", "openai"],
+            None,
+            id="mixed",
+        ),
+        pytest.param(
+            200,
+            {"circuit_breakers": {"providers": {"invalid": {"state": []}}}},
+            [],
+            "No providers detected.",
+            id="malformed-records-only",
+        ),
+        pytest.param(503, {}, [], "No platforms available.", id="unavailable"),
+        *[
+            pytest.param(200, payload, [], "No platforms available.", id=f"root-{name}")
+            for name, payload in [
+                ("list", []),
+                ("null", None),
+                ("string", ""),
+                ("number", 1),
+                ("bool", True),
+            ]
+        ],
+        pytest.param(200, {}, [], "No providers detected.", id="missing-breakers"),
+        pytest.param(
+            200, {"circuit_breakers": {}}, [], "No providers detected.", id="missing-providers"
+        ),
+        *[
+            pytest.param(200, payload, [], "No providers detected.", id=f"{field}-{name}")
+            for field in ("breakers", "providers")
+            for name, value in [
+                ("list", []),
+                ("null", None),
+                ("string", ""),
+                ("number", 1),
+                ("bool", True),
+            ]
+            for payload in [
+                {"circuit_breakers": value if field == "breakers" else {"providers": value}}
+            ]
+        ],
+    ],
+)
+def test_cli_routed_provider_picker(
+    monkeypatch, tmp_path, capsys, status, health, visible, message
+):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", "http://localhost:8766")
+    for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(test_command, "_proxy_detection_cache", None)
+    monkeypatch.setattr(test_command, "_claude_auth_cache", False)
+    monkeypatch.setattr(test_command, "_codex_auth_cache", False)
+    health_get = Mock(return_value=Mock(status_code=status, json=Mock(return_value=health)))
+    monkeypatch.setattr(test_command.httpx, "get", health_get)
+    selections = {}
+
+    def pick(title, options, subtitle=""):
+        for _, label in options:
+            label.encode("utf-8")
+        selections[title] = options
+        return "proxy" if title == "Select platform:" else None
+
+    monkeypatch.setattr(test_command, "_pick", pick)
+    monkeypatch.setattr(test_command, "_clear_exit", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["tokenpak", "test"])
+    _cli_core.main()
+
+    health_get.assert_called_once_with("http://localhost:8766/health", timeout=2.0)
+    if message:
+        assert message in capsys.readouterr().out
+        assert selections == {}
+    else:
+        assert selections["Select platform:"] == [
+            ("proxy", f"API via TokenPak Proxy  ({', '.join(visible)})")
+        ]
+        assert [name for name, _ in selections["Select provider:"]] == visible
+
+
 def test_detect_proxy_reads_provider_map_not_envelope_metadata() -> None:
     response = Mock(status_code=200)
     response.json.return_value = {

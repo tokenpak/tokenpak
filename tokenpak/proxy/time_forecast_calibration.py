@@ -354,7 +354,7 @@ def _connect_ro(path: str) -> sqlite3.Connection:
     """
     from urllib.parse import quote
 
-    conn = sqlite3.connect(f"file:{quote(path)}?mode=rw", uri=True, timeout=5.0)
+    conn = sqlite3.connect(f"file:{quote(str(path))}?mode=rw", uri=True, timeout=5.0)
     try:
         conn.execute("PRAGMA query_only = ON")
     except BaseException:
@@ -430,7 +430,14 @@ def _parse_time_corpus(
             )
         )
     sessions.sort(key=lambda s: s.ended_at)
-    return sessions[-(MAX_SESSIONS * 3) :]
+    by_cell: dict[tuple[str, str, TimeForecastStreamMode], list[TimeHistorySession]] = {}
+    for s in sessions:
+        by_cell.setdefault((s.model, s.effort, s.stream_mode), []).append(s)
+    retained: list[TimeHistorySession] = []
+    for cell_items in by_cell.values():
+        retained.extend(cell_items[-MAX_SESSIONS:])
+    retained.sort(key=lambda s: s.ended_at)
+    return retained[-(MAX_SESSIONS * 4) :]
 
 
 def read_time_history(
@@ -788,6 +795,100 @@ def build_calibrated_time_forecast(
         return _inert(TimeForecastStatus.UNKNOWN, cell=cell)
 
 
+def fit_local_time_prior(
+    monitor_db_path: str | None,
+    *,
+    now: datetime,
+    exclude_session: str = "",
+) -> dict[tuple[str, str, str], PublishedTimeCellEvidence]:
+    """Fit walk-forward split-conformal time bands directly from local ledger history.
+
+    Returns a mapping keyed by ``(model, effort, stream_mode)`` for every cell
+    clearing ``MIN_CELL_SESSIONS`` and ``MIN_SCORED_POINTS``. Pure read-only
+    function of the local SQLite ledger.
+    """
+    corpus = read_time_history(monitor_db_path, now=now, exclude_session=exclude_session)
+    if not corpus:
+        return {}
+    by_cell: dict[tuple[str, str, str], list[TimeHistorySession]] = {}
+    for s in corpus:
+        by_cell.setdefault(_time_cell_key(s.model, s.effort, s.stream_mode), []).append(s)
+
+    pool_near = _pool_near_table_time(corpus)
+    out: dict[tuple[str, str, str], PublishedTimeCellEvidence] = {}
+    for key, cell_sessions in by_cell.items():
+        readiness = cell_readiness_time(cell_sessions, corpus)
+        if (
+            readiness.sessions < MIN_CELL_SESSIONS
+            or readiness.scored_points < MIN_SCORED_POINTS
+            or readiness.observed_coverage_50 is None
+            or readiness.observed_coverage_90 is None
+        ):
+            continue
+        fit_window = (
+            cell_sessions[-RECENT_WINDOW:]
+            if readiness.drift_state == DriftState.DRIFTING
+            else cell_sessions
+        )
+        step = _TimeStepBands(fit_window, pool_near)
+        b50: dict[int, tuple[float, float]] = {}
+        b90: dict[int, float] = {}
+        for k in range(1, KMAX + 1):
+            band50 = step.band(k, TARGET_50)
+            band90 = step.band(k, TARGET_90, one_sided=True)
+            if band50 is not None:
+                b50[k] = (round(band50[0], 6), round(band50[1], 6))
+            if band90 is not None:
+                b90[k] = round(band90[1], 6)
+        if not b50 or not b90:
+            continue
+        out[key] = PublishedTimeCellEvidence(
+            prior_version="local-ledger-walk-forward/1",
+            band50_y_by_k=b50,
+            band90_hi_y_by_k=b90,
+            coverage_method="walk-forward-split-conformal",
+            observed_coverage_50=readiness.observed_coverage_50,
+            observed_coverage_90=readiness.observed_coverage_90,
+            history_n=readiness.sessions,
+            drift_state=readiness.drift_state,
+            full_confidence=(
+                readiness.drift_state == DriftState.STABLE
+                and readiness.observed_coverage_50 >= (TARGET_50 * 100.0 - DRIFT_TOLERANCE)
+            ),
+        )
+    return out
+
+
+def build_local_time_forecast(
+    *,
+    monitor_db_path: str | None,
+    now: datetime,
+    session_id: str,
+    model: str,
+    effort: str,
+    stream_mode: TimeForecastStreamMode,
+    turn_index: int,
+    elapsed_ms: float,
+) -> TimeForecast:
+    """Build a calibrated remaining-time forecast using local ledger history first,
+    falling back to ``_PUBLISHED_TIME_PRIOR`` for cold cells.
+    """
+    local_prior = fit_local_time_prior(monitor_db_path, now=now, exclude_session=session_id)
+    merged: dict[tuple[str, str, str], PublishedTimeCellEvidence] = dict(_PUBLISHED_TIME_PRIOR)
+    merged.update(local_prior)
+    return build_calibrated_time_forecast(
+        monitor_db_path=monitor_db_path,
+        now=now,
+        session_id=session_id,
+        model=model,
+        effort=effort,
+        stream_mode=stream_mode,
+        turn_index=turn_index,
+        elapsed_ms=elapsed_ms,
+        published_prior=merged,
+    )
+
+
 __all__ = [
     "BASIS",
     "COMPLETION_IDLE_SECONDS",
@@ -798,7 +899,9 @@ __all__ = [
     "PublishedTimeCellEvidence",
     "TimeHistorySession",
     "build_calibrated_time_forecast",
+    "build_local_time_forecast",
     "cell_readiness_time",
+    "fit_local_time_prior",
     "read_time_history",
     "walk_forward_coverage_time",
 ]

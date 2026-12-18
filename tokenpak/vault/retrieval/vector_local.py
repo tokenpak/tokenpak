@@ -13,7 +13,7 @@ import warnings
 from pathlib import Path
 from typing import List, Optional, Protocol, Tuple, cast
 
-from tokenpak.vault._atomic import _atomic_write
+from tokenpak.vault._atomic import _atomic_write, _read_published_text
 
 from .base import RetrievalQuery, RetrievalResult, Retriever, RetrieverType
 
@@ -334,11 +334,11 @@ class LocalVectorRetriever(Retriever):
 
         try:
             self._embeddings = np.load(str(emb_file))
-            self._doc_ids = ids_file.read_text(encoding="utf-8").splitlines()
+            self._doc_ids = _read_published_text(ids_file).splitlines()
 
             contents_file = self._index_path / "contents.txt"
             if contents_file.exists():
-                escaped = contents_file.read_text(encoding="utf-8").splitlines()
+                escaped = _read_published_text(contents_file).splitlines()
                 self._contents = [c.replace("\\n", "\n").replace("\\\\", "\\") for c in escaped]
             else:
                 self._contents = [""] * len(self._doc_ids)
@@ -347,7 +347,7 @@ class LocalVectorRetriever(Retriever):
             if meta_file.exists():
                 raw_meta = cast(
                     object,
-                    json.loads(meta_file.read_text(encoding="utf-8")),
+                    json.loads(_read_published_text(meta_file)),
                 )
                 if not isinstance(raw_meta, list) or not all(
                     isinstance(item, dict) for item in raw_meta

@@ -40,6 +40,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
+from tokenpak import _json_output
 from tokenpak.telemetry.rollups import RollupEngine
 from tokenpak.telemetry.storage import TelemetryDB
 
@@ -684,7 +685,6 @@ def create_dashboard_router(
     async def export_trace(trace_id: str) -> Response:
         """Export single trace as JSON."""
         import asyncio
-        import json
 
         from fastapi.responses import Response
 
@@ -699,7 +699,7 @@ def create_dashboard_router(
             )
 
         trace_data = _format_trace_for_export(trace)
-        json_content = json.dumps(
+        json_content = _json_output.dumps(
             {
                 "export_metadata": _export_metadata({"trace_id": trace_id}, 1),
                 "trace": trace_data,
@@ -1126,10 +1126,8 @@ def _build_json_export(
     traces: Sequence[Mapping[str, object]], filters: Mapping[str, object]
 ) -> str:
     """Generate JSON export with metadata."""
-    import json
-
     data = [_format_trace_for_export(t) for t in traces]
-    return json.dumps(
+    return _json_output.dumps(
         {
             "export_metadata": _export_metadata(filters, len(data)),
             "data": data,

@@ -82,6 +82,13 @@ def _set_cancel(d: TIPDirective, v: Optional[str]) -> None:
         d.cancel = True
 
 
+def _set_reroute(d: TIPDirective, v: Optional[str]) -> None:
+    if v is None or v.lower() in ("skip", "off", "false", "0", "no"):
+        d.reroute_skip = True
+    elif v.lower() in ("on", "true", "1", "yes"):
+        d.reroute_skip = False
+
+
 def _set_reason(d: TIPDirective, v: Optional[str]) -> None:
     if v is not None:
         # Strip surrounding quotes if present.
@@ -97,6 +104,7 @@ DIRECTIVE_REGISTRY: dict[str, tuple[Callable[[TIPDirective, Optional[str]], None
     "max": (_set_max, "Cost ceiling ($N) or token ceiling (Nk_tokens / Nm_tokens)."),
     "estimate": (_set_estimate, "Return RiskEstimate JSON, no provider call."),
     "cancel": (_set_cancel, "Discard any pending request for this session."),
+    "reroute": (_set_reroute, "Control Session Reroute check for this turn: skip / on."),
     "reason": (_set_reason, "Free-text annotation for audit log."),
 }
 

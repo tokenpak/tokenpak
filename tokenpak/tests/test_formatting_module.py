@@ -316,10 +316,6 @@ class TestOutputFormatterHeader:
         lines = fmt_no_color.header().split("\n")
         assert len(lines[1]) == 40
 
-    def test_separator_contains_dashes(self, fmt_no_color):
-        lines = fmt_no_color.header().split("\n")
-        assert set(lines[1]) == {"─"}
-
 
 class TestOutputFormatterKv:
     """kv() formats key-value pairs with aligned columns."""

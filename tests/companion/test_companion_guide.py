@@ -44,7 +44,7 @@ def test_guide_documents_vault_tool_bm25_boundary() -> None:
     assert "`vault_search`" in section
     assert "`vault_retrieve`" in section
     assert "BM25 search/retrieval over indexed vault blocks" in normalized
-    assert "not structured Pak or MultiPak recall" in normalized
+    assert "not structured Pak or PakRecall recall" in normalized
 
 
 def test_guide_documents_vault_tool_shapes() -> None:

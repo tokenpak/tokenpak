@@ -92,6 +92,11 @@ def build_home_parser(sub: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _display_text(text: str) -> str:
+    """Escape lone surrogates only at the human-readable output boundary."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def cmd_home_path(args: Any) -> int:
     from tokenpak import _paths
 
@@ -118,10 +123,10 @@ def cmd_home_path(args: Any) -> int:
     if getattr(args, "as_json", False):
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
-    print(f"TokenPak home : {home}")
-    print(f"Resolved by   : {rule}")
-    print(f"Canonical     : {canonical}  (present: {_paths.has_canonical()})")
-    print(f"Legacy        : {legacy}  (present: {_paths.has_legacy()})")
+    print(_display_text(f"TokenPak home : {home}"))
+    print(_display_text(f"Resolved by   : {rule}"))
+    print(_display_text(f"Canonical     : {canonical}  (present: {_paths.has_canonical()})"))
+    print(_display_text(f"Legacy        : {legacy}  (present: {_paths.has_legacy()})"))
     if _paths.needs_migration():
         print()
         print("⚠️  Legacy ~/.tokenpak/ is in use.")
@@ -253,10 +258,10 @@ def cmd_home_explain(args: Any) -> int:
         )
         return 0
 
-    print(f"Config file : {cfg_path}")
+    print(_display_text(f"Config file : {cfg_path}"))
     print("─" * 60)
     for k, (v, s) in keys.items():
-        print(f"  {k:18s} = {v!r:30s}   ({s})")
+        print(_display_text(f"  {k:18s} = {v!r:30s}   ({s})"))
     return 0
 
 

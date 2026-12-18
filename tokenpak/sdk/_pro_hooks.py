@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """TokenPak pro-hooks stub.
 
-This module provides a lightweight plugin-registration API for the tokenpak-pro
-extension system. Without tokenpak-pro installed all getters return None / empty.
+This module provides a lightweight plugin-registration API for the tokenpak-paid
+extension system. Without tokenpak-paid installed all getters return None / empty.
 """
 
 from __future__ import annotations
@@ -87,18 +87,19 @@ def get_adapters() -> Dict[str, Any]:
 
 
 def _load_plugins() -> None:
-    """Discover and load tokenpak_pro plugins via entry_points."""
-    try:
-        eps = importlib.metadata.entry_points(group="tokenpak_pro")
-        for ep in eps:
-            try:
-                plugin = ep.load()
-                if callable(getattr(plugin, "register", None)):
-                    plugin.register()
-            except Exception:
-                pass  # broken plugins must not crash core
-    except Exception:
-        pass
+    """Discover and load tokenpak-paid plugins via entry_points."""
+    for group in ("tokenpak_paid", "tokenpak_pro"):
+        try:
+            eps = importlib.metadata.entry_points(group=group)
+            for ep in eps:
+                try:
+                    plugin = ep.load()
+                    if callable(getattr(plugin, "register", None)):
+                        plugin.register()
+                except Exception:
+                    pass  # broken plugins must not crash core
+        except Exception:
+            pass
 
 
 # Auto-load on import

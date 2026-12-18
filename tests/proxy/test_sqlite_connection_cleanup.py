@@ -111,3 +111,28 @@ def test_monitor_db_connection_cleanup(monitor_db, connections, operation, check
         for conn in connections:
             with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
                 conn.execute("SELECT 1")
+
+
+def test_metrics_dashboard_closes_connection_after_failed_query(tmp_path, connections, caplog):
+    from types import SimpleNamespace
+
+    from tokenpak.proxy.server import _ProxyHandler
+
+    db = tmp_path / "monitor.db"
+    # The empty database has no requests table, so the first query fails.
+    handler = SimpleNamespace(
+        _ps=SimpleNamespace(
+            monitor=SimpleNamespace(db_path=db, get_stats=lambda **kwargs: {"requests": 1})
+        ),
+        _send_json=lambda payload: responses.append(payload),
+    )
+    responses = []
+
+    _ProxyHandler._handle_metrics_dashboard(handler)
+
+    assert "no such table: requests" in caplog.text
+    assert responses[0]["sessions"] == []
+    assert responses[0]["window_24h"]["requests"] == 1
+    assert len(connections) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        connections[0].execute("SELECT 1")
