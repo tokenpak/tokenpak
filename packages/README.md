@@ -1,47 +1,24 @@
 # TokenPak Adapter Packages
 
-Standalone, publishable packages for TokenPak integration with popular AI frameworks.
+Standalone in-repo adapter packages for integrating TokenPak with external AI frameworks.
 
 ## Packages
 
 | Package | Framework | Status |
 |---------|-----------|--------|
-| **[langchain-tokenpak](./langchain-tokenpak/)** | LangChain RAG pipelines | ✅ Published |
-| **[llamaindex-tokenpak](./llamaindex-tokenpak/)** | LlamaIndex query engines | ✅ Published |
-| **[langfuse-tokenpak](./langfuse-tokenpak/)** | Langfuse observability | ✅ Published |
-| **[crewai-tokenpak](./crewai-tokenpak/)** | CrewAI multi-agent systems | ✅ Published |
-| **[autogen-tokenpak](./autogen-tokenpak/)** | AutoGen conversations | ✅ Published |
+| **[langchain-tokenpak](./langchain-tokenpak/)** | LangChain pipelines | In-repo (not yet published to PyPI) |
+| **[llamaindex-tokenpak](./llamaindex-tokenpak/)** | LlamaIndex query engines | In-repo (not yet published to PyPI) |
+| **[langfuse-tokenpak](./langfuse-tokenpak/)** | Langfuse observability | In-repo (not yet published to PyPI) |
+| **[crewai-tokenpak](./crewai-tokenpak/)** | CrewAI multi-agent systems | In-repo (not yet published to PyPI) |
+| **[autogen-tokenpak](./autogen-tokenpak/)** | AutoGen conversations | In-repo (not yet published to PyPI) |
 
-## Why Separate Packages?
+> Core `tokenpak` is published on PyPI (`pip install tokenpak`). For most Python
+> workloads, use `from tokenpak.sdk import TokenPakClient, wrap_anthropic, wrap_openai`
+> directly rather than installing a separate adapter package.
 
-Each framework has its own conventions, ecosystems, and user bases. Users of LangChain shouldn't need to install CrewAI just to use TokenPak.
+## Local Installation & Development
 
-### Discoverability
-
-```bash
-# Users find us in their ecosystem
-pip install langchain-tokenpak
-pip install llamaindex-tokenpak
-pip install langfuse-tokenpak
-pip install crewai-tokenpak
-pip install autogen-tokenpak
-```
-
-### Independence
-
-- Each package manages its own versioning
-- Each depends on `tokenpak`, not heavier framework bundles
-- Each publishes independently to PyPI
-
-### Quality
-
-- Framework-specific optimizations
-- Best-practice integrations for each framework
-- Documentation tailored to each ecosystem
-
-## Development
-
-Each package is a standalone Python project:
+Each package is a standalone Python project you can install from this repository:
 
 ```bash
 cd packages/langchain-tokenpak
@@ -49,24 +26,14 @@ pip install -e ".[dev]"
 pytest
 ```
 
-## Publishing
-
-Each package publishes independently to PyPI:
-
-```bash
-cd packages/langchain-tokenpak
-pip install build twine
-python -m build
-twine upload dist/*
-```
-
 ## What is TokenPak?
 
-TokenPak is an open-source LLM proxy and context compression protocol. It helps:
+TokenPak is a local **TIP (Token Intelligence Protocol) Control Plane** for coding agents and LLM workflows:
 
-- **Reduce costs**: Compress context before it hits the API
-- **Improve quality**: Keep recent context intact
-- **Scale workflows**: Manage token budgets across agents
+- **Pre-send Spend Guard**: Hard token and cost caps before a request hits the provider API
+- **Automatic Session Reroute**: Continue-vs-cold-start forecasting across cache warmth, TTL cliffs, and topic drift with portable TIP Handoff Paks
+- **Prompt-Cache Forensics**: Cache hit-rate attribution and invalidation root-cause auditing
+- **Portable Knowledge Paks**: Reusable session context and selective `ctx://` resolution across agents
 
 Learn more: https://github.com/tokenpak/tokenpak
 
@@ -74,7 +41,7 @@ Learn more: https://github.com/tokenpak/tokenpak
 
 - Issues: https://github.com/tokenpak/tokenpak/issues
 - Discussions: https://github.com/tokenpak/tokenpak/discussions
-- Email: support@tokenpak.dev
+- Email: hello@tokenpak.ai
 
 ## License
 

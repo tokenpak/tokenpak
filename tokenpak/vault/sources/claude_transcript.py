@@ -10,7 +10,7 @@ OFF BY DEFAULT.  Enable with::
     TOKENPAK_INDEX_CLAUDE_TRANSCRIPTS=1
 
 The adapter is **read-only**: transcripts are never modified.  Output blocks
-land in the same ``~/vault/.tokenpak/{index.json,blocks/}`` store consumed
+land in the same ``<vault-root>/.tokenpak/{index.json,blocks/}`` store consumed
 by :class:`tokenpak.proxy.vault_bridge.VaultIndex`.  Blocks from other
 ``source_type`` values (notably ``filesystem``) are left untouched on merge,
 and ``vault_health.VaultHealth._do_rebuild`` preserves transcript blocks
@@ -19,9 +19,9 @@ across filesystem-vault rebuilds.
 Phase 1 / Pro note
 ------------------
 A downstream miner that extracts decisions, incidents, standards-touches,
-and handoff-worthy facts into PAKPlan-shaped records belongs in
+and handoff-worthy facts into PakRecall-shaped records belongs in
 ``tokenpak-paid``, after the scorer ships.
-**This module emits no PAKPlan records.**
+**This module emits no PakRecall records.**
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from tokenpak.vault._atomic import _atomic_write
+from tokenpak.vault._atomic import _atomic_write, _read_published_text
 
 logger = logging.getLogger(__name__)
 
@@ -282,15 +282,20 @@ def index_claude_transcripts(
     tokenpak_dir.mkdir(parents=True, exist_ok=True)
     blocks_dir.mkdir(parents=True, exist_ok=True)
 
-    if index_path.exists():
-        try:
-            data = json.loads(index_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                data = {"version": "1.0", "meta": {}, "blocks": {}}
-        except (json.JSONDecodeError, OSError):
-            data = {"version": "1.0", "meta": {}, "blocks": {}}
-    else:
+    try:
+        data = json.loads(_read_published_text(index_path))
+    except FileNotFoundError:
         data = {"version": "1.0", "meta": {}, "blocks": {}}
+    except (OSError, ValueError) as exc:
+        # A failed merge must never replace an unreadable shared index
+        # with just this source's blocks.
+        return {"error": f"read_failed: {exc}"}
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("blocks", {}), dict)
+        or not isinstance(data.get("meta", {}), dict)
+    ):
+        return {"error": "read_failed: invalid vault index structure"}
 
     blocks: dict = data.setdefault("blocks", {})
 

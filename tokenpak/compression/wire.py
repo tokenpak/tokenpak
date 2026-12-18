@@ -7,7 +7,7 @@ from typing import Any, Dict, List
 
 def make_slice_id(content: str, ref: str) -> str:
     """Generate a short unique slice_id from content + ref."""
-    digest = hashlib.sha256(f"{ref}:{content}".encode()).hexdigest()[:8]
+    digest = hashlib.sha256(f"{ref}:{content}".encode("utf-8", "surrogatepass")).hexdigest()[:8]
     return f"s_{digest}"
 
 

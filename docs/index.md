@@ -11,6 +11,17 @@ TokenPak is a local proxy for Claude Code, Codex, and SDK-driven coding agents. 
 
 ---
 
+## Is TokenPak a good fit?
+
+| If you often… | Start with… | Check whether it helps |
+| --- | --- | --- |
+| Return to a repository after a break | A handoff Pak with the current revision and open questions | Can you pick up the next step without reopening the same files? |
+| Keep a coding session open for hours | Cache audit and session reroute advice | Does a fresh session cost less once you include rebuilding context? |
+| Leave agents working while you focus elsewhere | Spend Guard and usage forecasts | Do spending alerts arrive early enough to change course? |
+| Hand a task to a teammate or a different client | A portable Pak with links to the source material | Can the next person verify the decisions and run the remaining checks? |
+
+For a short, self-contained task, a pinned note or the current conversation may cover everything you need.
+
 ## Why TokenPak?
 
 LLM APIs charge per token. Install TokenPak, launch your agent through it, and get a measured receipt on the first request, then see your session's usage and runway as you work, without changing your code.

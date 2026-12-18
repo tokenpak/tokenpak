@@ -46,15 +46,20 @@ def test_the_verb_set_is_not_trivially_empty() -> None:
 def _run(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = {
         "HOME": str(home),
+        "USERPROFILE": str(home),
+        "PYTHONUTF8": "1",
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "NO_COLOR": "1",
         "TERM": "dumb",
         "TOKENPAK_PORT": "8899",
     }
+    if "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
     return subprocess.run(
         [sys.executable, "-m", "tokenpak.cli", *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=str(REPO_ROOT),
         env=env,
         timeout=180,

@@ -166,10 +166,10 @@ class TestGitHubConnector:
         c = self._make(auth_token=None)
         assert c.connect() is False
 
-    def test_connect_valid_raises_not_implemented(self):
+    def test_connect_valid_requires_pro(self, capsys):
         c = self._make()
-        with pytest.raises(NotImplementedError):
-            c.connect()
+        assert c.connect() is False
+        assert capsys.readouterr().out == "Pro tier required\n"
 
     def test_list_files_raises_not_implemented(self):
         c = self._make()
@@ -221,14 +221,10 @@ class TestGitHubConnector:
         assert "#" not in result
         assert "(" not in result
 
-    def test_connect_sets_owner_and_repo(self):
+    def test_blocked_connection_does_not_bind_a_repository(self):
         c = self._make(source_path="myorg/myrepo", auth_token="token")
-        try:
-            c.connect()
-        except NotImplementedError:
-            pass
-        assert c._owner == "myorg"
-        assert c._repo == "myrepo"
+        assert c.connect() is False
+        assert c._owner is None and c._repo is None and c._headers is None
 
 
 # ===========================================================================
@@ -249,7 +245,6 @@ class TestGoogleDriveConnector:
         assert "application/vnd.google-apps.document" in GoogleDriveConnector.EXPORT_FORMATS
 
     def test_connect_returns_false(self):
-        # NotImplementedError is caught internally → returns False
         c = self._make()
         result = c.connect()
         assert result is False
@@ -314,20 +309,15 @@ class TestNotionConnector:
         c = self._make(auth_token=None)
         assert c.connect() is False
 
-    def test_connect_with_token_raises_not_implemented(self):
+    def test_connect_with_token_requires_pro(self, capsys):
         c = self._make()
-        with pytest.raises(NotImplementedError):
-            c.connect()
+        assert c.connect() is False
+        assert capsys.readouterr().out == "Pro tier required\n"
 
-    def test_connect_sets_headers(self):
+    def test_blocked_connection_does_not_build_headers(self):
         c = self._make()
-        try:
-            c.connect()
-        except NotImplementedError:
-            pass
-        assert c._headers is not None
-        assert "Authorization" in c._headers
-        assert "Notion-Version" in c._headers
+        assert c.connect() is False
+        assert c._headers is None
 
     def test_list_files_raises_not_implemented(self):
         c = self._make()

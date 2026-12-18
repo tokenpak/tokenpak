@@ -4,9 +4,9 @@
 A ``Pak`` is a portable, AI-ready knowledge bundle that can be injected
 into prompts, handed off across sessions, or shared across agents. This
 module defines the TIP-1.x schema for Paks; it is the OSS-side contract
-that the MultiPak Pro daemon (closed-source) consumes.
+that the PakRecall Pro daemon (closed-source) consumes.
 
-The schema follows the MultiPak Pro architecture (taxonomy) and
+The schema follows the PakRecall architecture (taxonomy) and
 the PRD. It must land in OSS before any Pro implementation can rely on
 it.
 
@@ -27,7 +27,7 @@ defined here; this is enforced by the privacy contract tests.
 
 Naming note: in code we use the title-case form ``Pak`` per the glossary.
 The all-caps form ``PAK`` is reserved for marketing-brand stylization
-within MultiPak Pro copy and for the acronym definition
+within PakRecall product copy and for the acronym definition
 (``PAK = Portable AI Knowledge``).
 """
 
@@ -195,7 +195,8 @@ class PakAnchor:
     """A content-addressed reference to exact source text.
 
     Hydration restores the snippet bytes from the anchor store at
-    ``~/.tokenpak/pro/state/multipak/anchors/<source_hash>``. ``snippet_available``
+    ``<TOKENPAK_HOME>/pro/state/pak_recall/anchors/<source_hash>`` (or legacy
+    ``pro/state/multipak/anchors/<source_hash>``). ``snippet_available``
     is False when the anchor has been pruned or when the daemon is absent.
     """
 

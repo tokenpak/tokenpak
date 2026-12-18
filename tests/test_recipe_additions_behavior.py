@@ -52,9 +52,6 @@ def test_all_declared_ops_are_executable(name: str) -> None:
 def test_category_is_known(name: str) -> None:
     data = _load(name)
     known = set(RECIPE_SCHEMA["known_categories"])
-    # common_patterns predates this wave and is reconciled separately.
-    if data["category"] == "common_patterns":
-        pytest.skip("legacy category, reconciled in its own lane")
     assert data["category"] in known
 
 

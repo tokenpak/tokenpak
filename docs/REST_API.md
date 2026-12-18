@@ -291,7 +291,7 @@ Proxy health and stats.
 ```json
 {
  "status": "ok",
- "version": "1.32.0",
+ "version": "1.36.0",
  "uptime_seconds": 86400,
  "compression": {
  "enabled": true,
@@ -338,7 +338,7 @@ is configured, a missing, malformed, or incorrect Bearer value is rejected with
 {
  "status": "ok",
  "uptime_seconds": 3600,
-  "version": "1.32.0",
+  "version": "1.36.0",
  "requests_total": 42,
  "requests_errors": 0,
  "compression_ratio_avg": 0.72,
@@ -446,6 +446,12 @@ installed and `probe_failed` when an installed probe fails. `disk.reason` is
 `probe_failed` when disk inspection fails. Successful probes set `available`
 to `true`, return a measured number, and omit `reason`.
 
+On Windows and macOS, run `python -m pip install "tokenpak[serve]"`
+in the environment running the proxy to include `psutil`. Restart the
+proxy and check `/health` again. Linux Memory Guard reads `/proc`. The
+`memory` probe above uses `psutil` when available on any platform.
+Installing the probe leaves the Memory Guard policy unchanged.
+
 The importable `ProxyRoutesMixin` retains its deprecated v1.13 compatibility
 payload and one-second route-local cache for one deprecation window. The
 running `ProxyServer` does not use that mixin for `GET /health`; its canonical
@@ -487,7 +493,7 @@ Detailed health check (legacy).
  "database": "ok",
  "index": "ok",
  "compression_pipeline": "ok",
- "version": "1.32.0"
+ "version": "1.36.0"
 }
 ```
 

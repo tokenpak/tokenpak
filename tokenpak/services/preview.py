@@ -281,7 +281,9 @@ def _parse_messages(text: str) -> tuple[List[Dict[str, Any]], str]:
                 if msgs is not None:
                     return msgs, "conversation"
 
-    lines = [ln for ln in stripped.splitlines() if ln.strip()]
+    # JSON strings may contain literal Unicode line separators. Only an LF
+    # (optionally preceded by CR) delimits JSONL records.
+    lines = [ln for ln in stripped.split("\n") if ln.strip()]
     if len(lines) > 1 and all(ln.lstrip().startswith("{") for ln in lines):
         acc: List[Dict[str, Any]] = []
         for ln in lines:
