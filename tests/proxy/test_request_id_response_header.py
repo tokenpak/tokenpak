@@ -43,6 +43,16 @@ _SSE_BODY = (_FIXTURES_DIR / "sse_response_message_delta.txt").read_bytes()
 _JSON_BODY = (_FIXTURES_DIR / "json_response_messages.json").read_bytes()
 
 
+@pytest.fixture(autouse=True)
+def _allow_loopback_upstream(monkeypatch):
+    """These tests forward to a stub upstream on 127.0.0.1.
+
+    The forward proxy refuses hosts outside its allowlist (TPK-001), so the
+    stub's host is added to it the way an operator would add one.
+    """
+    monkeypatch.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "127.0.0.1")
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))

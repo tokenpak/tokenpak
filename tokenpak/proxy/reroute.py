@@ -28,6 +28,7 @@ Modes (mirrors TIP Spend Guard):
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -37,7 +38,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Mapping, Optional, Union
+from typing import Any, Iterator, Literal, Mapping, Optional, Union
 
 from tokenpak import _json_output, _paths
 from tokenpak.proxy._monitor_usage import history_select as _history_select
@@ -138,11 +139,64 @@ _PIVOT_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PATH_EXTENSIONS = (
+    "py|ts|tsx|js|jsx|rs|go|java|cpp|c|h|md|json|yaml|yml|toml|sql|sh|ps1|astro|css|html"
+)
+_NAME_EXTENSIONS = "py|ts|tsx|js|jsx|rs|go|java|cpp|md|json|yaml|yml|toml|sql|sh|ps1|astro"
+# Longest path segment or file name, and most segments, a match may hold.
+_PATH_SEGMENT_MAX = 255
+_PATH_SEGMENTS_MAX = 64
+# A match never spans more characters than this, so a scan window that
+# starts this far before an extension cannot miss a match holding it.
+_PATH_SPAN_MAX = _PATH_SEGMENTS_MAX * (_PATH_SEGMENT_MAX + 1) + _PATH_SEGMENT_MAX + 16
+
+# File paths and file names in prompt text (TPK-009). A path starts only
+# where a run of path characters starts (``(?<![\w.-])``, and not right
+# after ``segment/``), and a name only where a run of name characters starts,
+# so each run is scanned from one place instead of from every character.
+# Segment and token lengths are bounded. Use ``_iter_file_paths`` to read
+# matches: the text is in the ``path`` or ``name`` group.
 _FILE_PATH_RE = re.compile(
-    r"(?:[\w.-]+/)+[\w.-]+\.(?:py|ts|tsx|js|jsx|rs|go|java|cpp|c|h|md|json|yaml|yml|toml|sql|sh|ps1|astro|css|html)\b"
-    r"|\b[\w-]+\.(?:py|ts|tsx|js|jsx|rs|go|java|cpp|md|json|yaml|yml|toml|sql|sh|ps1|astro)\b",
+    r"(?<![\w.-])(?<![\w.-]/)"
+    rf"(?P<path>(?:[\w.-]{{1,{_PATH_SEGMENT_MAX}}}/){{1,{_PATH_SEGMENTS_MAX}}}"
+    rf"[\w.-]{{1,{_PATH_SEGMENT_MAX}}}\.(?:{_PATH_EXTENSIONS})\b)"
+    rf"|(?<![\w-])-{{0,16}}(?P<name>\w[\w-]{{0,{_PATH_SEGMENT_MAX - 1}}}"
+    rf"\.(?:{_NAME_EXTENSIONS})\b)",
     re.IGNORECASE,
 )
+# Every match holds one of these, so text without one is skipped at once.
+_FILE_EXTENSION_RE = re.compile(rf"\.(?:{_PATH_EXTENSIONS})\b", re.IGNORECASE)
+_PATH_RUN_RE = re.compile(r"[\w./-]*")
+
+
+def _iter_file_paths(text: str) -> Iterator[str]:
+    """Yield the file paths and names in *text*, in order, in linear time.
+
+    Only runs of path characters that hold a known extension are scanned,
+    each once, within ``_PATH_SPAN_MAX`` characters of the extension.
+    """
+    if not isinstance(text, str) or not text:
+        return
+    hits = _FILE_EXTENSION_RE.finditer(text)
+    first = next(hits, None)
+    if first is None:
+        return
+    size = len(text)
+    reversed_text = text[::-1]
+    scanned_to = 0
+    for hit in itertools.chain((first,), hits):
+        at = hit.start()
+        if at < scanned_to:
+            continue
+        floor = max(scanned_to, at - _PATH_SPAN_MAX)
+        back = _PATH_RUN_RE.match(reversed_text, size - at, size - floor)
+        start = at - ((back.end() - (size - at)) if back else 0)
+        forward = _PATH_RUN_RE.match(text, hit.end())
+        end = forward.end() if forward else hit.end()
+        for match in _FILE_PATH_RE.finditer(text, start, end):
+            yield match.group(match.lastgroup or 0)
+        scanned_to = end
+
 
 _IDENT_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b")
 _WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{2,}")
@@ -457,7 +511,7 @@ def has_reroute_skip_directive(body: Mapping[str, Any]) -> bool:
 
 
 def _extract_terms_and_files(text: str) -> tuple[set[str], set[str], set[str]]:
-    files = {m.group(0).lower() for m in _FILE_PATH_RE.finditer(text)}
+    files = {path.lower() for path in _iter_file_paths(text)}
     idents = {m.group(0).lower() for m in _IDENT_RE.finditer(text)}
     words = {
         m.group(0).lower() for m in _WORD_RE.finditer(text) if m.group(0).lower() not in _STOPWORDS
@@ -724,8 +778,7 @@ def build_reroute_handoff_pak(
         txt = _message_text(msg).strip()
         if not txt:
             continue
-        for m in _FILE_PATH_RE.finditer(txt):
-            files_seen.add(m.group(0))
+        files_seen.update(_iter_file_paths(txt))
         role = msg.get("role") if isinstance(msg, Mapping) else ""
         if role == "user":
             last_user = txt

@@ -109,13 +109,19 @@ _provider_circuit_lock = threading.Lock()
 
 
 def _provider_for_url(url: str) -> str:
-    """Return the provider name for a given upstream URL."""
-    if "anthropic.com" in url:
-        return "anthropic"
-    if "openai.com" in url:
-        return "openai"
-    if "googleapis.com" in url:
-        return "google"
+    """Return the provider name for a given upstream URL, or ``""``.
+
+    Only the URL's hostname is compared, so a path or query that names a
+    provider domain does not count against that provider's circuit.
+    """
+    hostname = _url_hostname(url) if isinstance(url, str) else ""
+    for domain, provider in (
+        ("anthropic.com", "anthropic"),
+        ("openai.com", "openai"),
+        ("googleapis.com", "google"),
+    ):
+        if _host_matches_domain(hostname, domain):
+            return provider
     return ""
 
 
@@ -652,7 +658,11 @@ class CircuitBreaker:
             self._opened_at = 0.0
 
 
-# Known provider URL substrings → canonical provider names
+# Known provider hostnames → canonical provider names.  Each entry matches
+# the URL's parsed hostname exactly or as a dot-separated suffix, so
+# ``api.openai.com`` and ``chatgpt.com`` match but a path segment such as
+# ``http://127.0.0.1:9/chatgpt.com/backend-api`` or a look-alike host such
+# as ``chatgpt.com.example.net`` does not (TPK-001).
 _PROVIDER_PATTERNS: list[tuple[str, str]] = [
     ("anthropic.com", "anthropic"),
     ("openai.com", "openai"),
@@ -661,28 +671,88 @@ _PROVIDER_PATTERNS: list[tuple[str, str]] = [
     # `_proxy_to_inner`'s codex block triggers on chatgpt.com target URLs.
     ("chatgpt.com", "openai"),
     ("googleapis.com", "google"),
-    ("generativelanguage", "google"),
     ("azure.com", "azure"),
-    ("ollama", "ollama"),
     ("groq.com", "groq"),
     ("together.xyz", "together"),
     ("cohere.com", "cohere"),
 ]
 
 
-def provider_from_url(url: str) -> str:
-    """Infer the canonical provider name from a target URL."""
-    url_lower = url.lower()
-    for pattern, provider in _PROVIDER_PATTERNS:
-        if pattern in url_lower:
-            return provider
-    try:
-        from urllib.parse import urlparse
+def _url_hostname(url: str) -> str:
+    """Return the lower-case hostname of *url* with any trailing dot removed.
 
+    A hostname that UTF-8 cannot encode, such as one holding a lone
+    surrogate, is returned as ``""``.
+    """
+    from urllib.parse import urlparse
+
+    try:
         hostname = urlparse(url).hostname
-        return hostname if hostname else "unknown"
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
+        return ""
+    if not hostname:
+        return ""
+    try:
+        hostname.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    return hostname.rstrip(".").lower()
+
+
+def _host_matches_domain(hostname: str, domain: str) -> bool:
+    """Return True when *hostname* is *domain* or a subdomain of it."""
+    return hostname == domain or hostname.endswith("." + domain)
+
+
+def _url_host_port(url: str) -> tuple[str, int | None]:
+    """Return ``(hostname, port)`` of *url*, using the scheme's default port.
+
+    The port is ``None`` when it is invalid or the scheme has no default.
+    """
+    from urllib.parse import urlparse
+
+    hostname = _url_hostname(url)
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except (ValueError, TypeError, AttributeError):
+        return hostname, None
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parsed.scheme.lower())
+    return hostname, port
+
+
+def _is_ollama_upstream(url: str) -> bool:
+    """Return True when *url* names the configured Ollama upstream's host and port."""
+    host, port = _url_host_port(url)
+    upstream_host, upstream_port = _url_host_port(OLLAMA_UPSTREAM)
+    return bool(host) and port is not None and (host, port) == (upstream_host, upstream_port)
+
+
+def provider_from_url(url: str) -> str:
+    """Infer the canonical provider name from a target URL's hostname.
+
+    Only the parsed hostname and port are compared, never the path, query or
+    userinfo, so a URL cannot claim a provider by naming its domain anywhere
+    else. The configured Ollama upstream (``TOKENPAK_OLLAMA_UPSTREAM``,
+    ``http://localhost:11434`` by default) and hosts with ``ollama`` in a
+    label are ``"ollama"``. Unknown hosts return the hostname itself, or
+    ``"unknown"``.
+    """
+    if not isinstance(url, str):
         return "unknown"
+    hostname = _url_hostname(url)
+    if not hostname:
+        return "unknown"
+    for domain, provider in _PROVIDER_PATTERNS:
+        if _host_matches_domain(hostname, domain):
+            return provider
+    labels = hostname.split(".")
+    if labels[0].startswith("generativelanguage"):
+        return "google"
+    if any("ollama" in label for label in labels) or _is_ollama_upstream(url):
+        return "ollama"
+    return hostname
 
 
 class CircuitBreakerRegistry:

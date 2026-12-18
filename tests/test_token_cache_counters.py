@@ -81,6 +81,7 @@ def test_cache_stats_distinguish_local_and_provider_hits(monkeypatch):
         path="/cache-stats",
         _check_auth=lambda: True,
         _enforce_proxy_auth=lambda: True,
+        _admit_request=lambda: True,
     )
     monkeypatch.setattr(
         server, "_get_cache_collector", lambda: SimpleNamespace(summary=lambda: {"cache_hits": 19})

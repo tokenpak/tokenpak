@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.client
 import json
 import logging
@@ -61,6 +62,22 @@ def test_cache_hit_refreshes_eviction_order() -> None:
     assert cache.get("first") == cache.get("third") == signature
 
 
+MODEL = "claude-opus-4-8"
+# Request streams are keyed by the first 256 bytes of the system prompt
+# (cache_invalidator._tracking_key), so system prompts that are compared share
+# a prefix longer than that.
+SYSTEM_PREFIX = "You are a test assistant. " * 12
+
+
+def _key(session: str, body: bytes, model: str = MODEL) -> tuple:
+    """The session cache key the proxy uses for ``body`` in ``session``."""
+    from tokenpak.proxy.cache_invalidator import _body_signature, _tracking_key
+
+    signature = _body_signature(body)
+    assert signature is not None
+    return _tracking_key(session, model, signature)
+
+
 def _body(
     tools: list[str],
     *,
@@ -73,7 +90,7 @@ def _body(
     if images:
         content.append({"type": "image", "source": {"type": "base64", "data": "AA=="}})
     request: dict[str, object] = {
-        "model": "claude-opus-4-8",
+        "model": MODEL,
         "system": system,
         "tools": [{"name": t, "input_schema": {"type": "object"}} for t in tools],
         "messages": [{"role": "user", "content": content}],
@@ -243,7 +260,7 @@ def test_proxy_caches_a_signature_not_the_request_body(
         for _ in range(3):
             body = _body(["read", "write"], size=256 << 10)
             assert _post_messages(port, body, {"X-Claude-Code-Session-Id": session}) == 200
-    entry = cache_invalidator._get_session_cache().get(session)
+    entry = cache_invalidator._get_session_cache().get(_key(session, _body(["read", "write"])))
     assert entry is not None
     assert entry == cache_invalidator._body_signature(_body(["read", "write"]))
     assert entry.nbytes < 1024
@@ -285,7 +302,7 @@ def test_proxy_session_cache_does_not_keep_large_request_bodies(
                 assert _post_messages(port, body, {session_header: session}) == 200
 
     cache = cache_invalidator._get_session_cache()
-    entries = {session: cache.get(session) for session in sessions}
+    entries = {session: cache.get(_key(session, _body(["read", "write"]))) for session in sessions}
     # Every session stays tracked, so the detector still sees its next turn.
     assert all(entry is not None for entry in entries.values()), entries.keys()
     retained = {session: _retained_size(entry) for session, entry in entries.items()}
@@ -320,6 +337,7 @@ def test_unicode_event_write_preserves_cache_budget(tmp_path) -> None:
         _body_signature,
         _diff_signatures,
         _SessionBodyCache,
+        _stored_event_values,
         _write_cache_invalidator_events,
     )
 
@@ -339,10 +357,17 @@ def test_unicode_event_write_preserves_cache_budget(tmp_path) -> None:
             "CREATE TABLE cache_invalidator_events "
             "(request_id, session_id, timestamp, event_type, before_value, after_value)"
         )
-        _write_cache_invalidator_events(db, None, "first", _diff_signatures(before, after))
-        assert conn.execute(
+        events = _diff_signatures(before, after)
+        assert [(e.before_value, e.after_value) for e in events] == [
+            (f'"{before_text}"', f'"{after_text}"')
+        ]
+        _write_cache_invalidator_events(db, None, "first", events)
+        rows = conn.execute(
             "SELECT event_type, before_value, after_value FROM cache_invalidator_events"
-        ).fetchall() == [("system_changed", f'"{before_text}"', f'"{after_text}"')]
+        ).fetchall()
+        # Only digests are stored, never the system prompt text.
+        assert rows == [("system_changed", *_stored_event_values(events[0]))]
+        assert all(before_text[:1] not in v and after_text[:1] not in v for v in rows[0][1:])
     finally:
         conn.close()
 
@@ -429,6 +454,10 @@ def test_default_session_limit_evicts_the_least_recently_used_session(monkeypatc
 def _events(db: object) -> list[tuple[str, str, str, str]]:
     import sqlite3
 
+    from tokenpak.proxy.cache_invalidator import _flush_cache_invalidator_writes
+
+    # The proxy writes events on a background thread.
+    assert _flush_cache_invalidator_writes(30.0)
     with contextlib.closing(sqlite3.connect(str(db))) as conn:
         return conn.execute(
             "SELECT session_id, event_type, before_value, after_value "
@@ -437,11 +466,16 @@ def _events(db: object) -> list[tuple[str, str, str, str]]:
 
 
 def _expected_events(session: str, prev: bytes, curr: bytes) -> list[tuple[str, str, str, str]]:
-    from tokenpak.proxy.cache_invalidator import _body_signature, _diff_signatures
+    """The rows the proxy stores for ``prev`` then ``curr``: digests, never raw text."""
+    from tokenpak.proxy.cache_invalidator import (
+        _body_signature,
+        _diff_signatures,
+        _stored_event_values,
+    )
 
     p, c = _body_signature(prev), _body_signature(curr)
     assert p is not None and c is not None
-    return [(session, e.event_type, e.before_value, e.after_value) for e in _diff_signatures(p, c)]
+    return [(session, e.event_type, *_stored_event_values(e)) for e in _diff_signatures(p, c)]
 
 
 @pytest.mark.timeout(180)
@@ -452,8 +486,9 @@ def test_proxy_default_session_limit_keeps_the_100_most_recent_sessions(
 
     monkeypatch.delenv("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", raising=False)
     sessions = [f"limit-{i}" for i in range(101)]
-    bodies = [_body([f"tool-{i}"], system=f"system-{i}") for i in range(101)]
-    changed = [_body([f"tool-{i}"], system=f"changed-{i}") for i in range(2)]
+    bodies = [_body([f"tool-{i}"], system=f"{SYSTEM_PREFIX}system-{i}") for i in range(101)]
+    changed = [_body([f"tool-{i}"], system=f"{SYSTEM_PREFIX}changed-{i}") for i in range(2)]
+    keys = [_key(session, body) for session, body in zip(sessions, bodies)]
     with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
         for session, body in zip(sessions[:100], bodies[:100]):
             assert _post_messages(port, body, {"X-Claude-Code-Session-Id": session}) == 200
@@ -464,9 +499,9 @@ def test_proxy_default_session_limit_keeps_the_100_most_recent_sessions(
 
         assert _post_messages(port, bodies[100], {"X-Claude-Code-Session-Id": sessions[100]}) == 200
         assert len(cache) == 100
-        assert cache.get(sessions[0]) is None
+        assert cache.get(keys[0]) is None
         expected = [cache_invalidator._body_signature(body) for body in bodies[1:]]
-        assert _entries(cache, sessions[1:]) == expected
+        assert _entries(cache, keys[1:]) == expected
 
         # The oldest survivor is still compared; the evicted session starts over.
         for session, body in ((sessions[1], changed[1]), (sessions[0], changed[0])):
@@ -475,26 +510,32 @@ def test_proxy_default_session_limit_keeps_the_100_most_recent_sessions(
 
 
 @pytest.mark.timeout(180)
-def test_proxy_body_without_a_signature_still_counts_as_recent_use(
+def test_proxy_body_without_a_signature_leaves_the_cache_unchanged(
     tmp_path, monkeypatch, stub_upstream
 ) -> None:
-    """A session that sends a non-object body is used, so it is not the next to go."""
+    """A non-object body has no system prompt, so it belongs to no request stream.
+
+    Streams are keyed by session, model and system prompt prefix. A body
+    without a signature cannot name its stream, so it neither refreshes nor
+    replaces any entry, and the least recently compared stream is evicted.
+    """
     from tokenpak.proxy import cache_invalidator
 
     monkeypatch.delenv("TOKENPAK_CACHE_INVALIDATOR_MAX_BYTES", raising=False)
     sessions = [f"recent-{i}" for i in range(101)]
     bodies = [_body([f"tool-{i}"], system=f"system-{i}") for i in range(101)]
+    keys = [_key(session, body) for session, body in zip(sessions, bodies)]
     with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
         for session, body in zip(sessions[:100], bodies[:100]):
             assert _post_messages(port, body, {"X-Claude-Code-Session-Id": session}) == 200
         assert _post_messages(port, b"[1]", {"X-Claude-Code-Session-Id": sessions[0]}) == 200
-        assert _post_messages(port, bodies[100], {"X-Claude-Code-Session-Id": sessions[100]}) == 200
         cache = cache_invalidator._get_session_cache()
         assert len(cache) == 100
-        assert cache.get(sessions[1]) is None
-        expected = [cache_invalidator._body_signature(body) for body in bodies[2:]]
-        assert _entries(cache, sessions[2:]) == expected
-        assert cache.get(sessions[0]) == cache_invalidator._body_signature(bodies[0])
+        assert _post_messages(port, bodies[100], {"X-Claude-Code-Session-Id": sessions[100]}) == 200
+        assert len(cache) == 100
+        assert cache.get(keys[0]) is None
+        expected = [cache_invalidator._body_signature(body) for body in bodies[1:]]
+        assert _entries(cache, keys[1:]) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -554,8 +595,8 @@ NO_SIGNATURE_BODIES = {**NON_OBJECT_BODIES, **UNREADABLE_BODIES}
 
 def _request(**fields: object) -> bytes:
     request: dict[str, object] = {
-        "model": "claude-opus-4-8",
-        "system": "before",
+        "model": MODEL,
+        "system": SYSTEM_PREFIX + "before",
         "tools": [{"name": "read", "input_schema": {"type": "object"}}],
         "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
     }
@@ -568,7 +609,7 @@ FIRST = _request()
 EQUIVALENT = _request(messages=[{"role": "user", "content": "another question"}])
 # Every compared field differs from FIRST.
 CHANGED = _request(
-    system="after",
+    system=SYSTEM_PREFIX + "after",
     tools=[
         {"name": "read", "input_schema": {"type": "object"}},
         {"name": "write", "input_schema": {"type": "object"}},
@@ -711,7 +752,7 @@ def test_proxy_compares_across_a_request_that_is_not_a_json_object(
             headers = {"X-Claude-Code-Session-Id": session}
             for body in (FIRST, middle, last):
                 assert _post_messages(port, body, headers) == 200, (session, body[:40])
-            entry = cache_invalidator._get_session_cache().get(session)
+            entry = cache_invalidator._get_session_cache().get(_key(session, last))
             assert entry == cache_invalidator._body_signature(last), session
             expected += _expected_events(session, FIRST, last)
         assert stub_upstream.request_count == 3 * len(NO_SIGNATURE_BODIES)
@@ -744,7 +785,7 @@ def test_proxy_session_routes_compare_across_a_non_object_request(
     if path != "/v1/messages":
         path = f"http://127.0.0.1:{stub_upstream.server_port}{path}"
     model = "claude-route-check"
-    first, changed = _request(model=model), _request(model=model, system="after")
+    first, changed = _request(model=model), _request(model=model, system=SYSTEM_PREFIX + "after")
     headers = {session_header: "route-session"} if session_header else {}
     session = "route-session" if session_header else model
     other_model = "claude-route-other"
@@ -761,14 +802,16 @@ def test_proxy_session_routes_compare_across_a_non_object_request(
     with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
         assert _post_messages(port, first, headers, path=path) == 200
         cache = cache_invalidator._get_session_cache()
+        key = _key(session, first, model)
+        assert key == _key(session, changed, model)
         for body in (b"[1, 2]", b"null"):
             assert _post_messages(port, body, headers, path=path) == 200
-            assert cache.get(session) == first_sig
+            assert cache.get(key) == first_sig
         assert _post_messages(port, changed, headers, path=path) == 200
-        assert cache.get(session) == changed_sig
+        assert cache.get(key) == changed_sig
         assert _post_messages(port, other, other_headers, path=path) == 200
-        assert cache.get(session) is None
-        assert cache.get(other_session) == other_sig
+        assert cache.get(key) is None
+        assert cache.get(_key(other_session, other, other_model)) == other_sig
         assert cache.nbytes == other_sig.nbytes <= budget
     assert _events(tmp_path / "monitor.db") == _expected_events(session, first, changed)
 
@@ -814,7 +857,6 @@ def test_proxy_compares_a_request_sent_in_utf16_or_utf32(
 LONE_SURROGATE = "\ud800"
 # The same six characters as text, which JSON writes with an escaped backslash.
 LITERAL_ESCAPE = "\\ud800"
-STORED_ESCAPE = "\\ud800"
 # Each compared field that reaches an event value, holding a given text.
 TEXT_FIELDS = {
     "tools": (
@@ -823,7 +865,7 @@ TEXT_FIELDS = {
             "tools": [{"name": "read", "description": text, "input_schema": {"type": "object"}}]
         },
     ),
-    "system": ("system_changed", lambda text: {"system": f"after {text}"}),
+    "system": ("system_changed", lambda text: {"system": f"{SYSTEM_PREFIX}after {text}"}),
     "thinking": (
         "thinking_mode_changed",
         lambda text: {"thinking": {"type": "enabled", "budget_tokens": 1024, "note": text}},
@@ -846,6 +888,27 @@ def _cache_invalidator_warnings(caplog) -> list[str]:
     ]
 
 
+DIGEST_KEYS = {"blocks", "bytes", "changed_block_index", "sha256", "tokens_est"}
+
+
+def _digest(value: str | bytes) -> dict[str, object]:
+    raw = value if isinstance(value, bytes) else value.encode("utf-8", "surrogatepass")
+    return {
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+        "tokens_est": (len(raw) + 3) // 4,
+    }
+
+
+def _assert_digest(stored: object, value: str | bytes) -> dict[str, object]:
+    """``stored`` is the digest of ``value``: hash and counts, no request text."""
+    assert isinstance(stored, str)
+    parsed = json.loads(stored)
+    assert set(parsed) == DIGEST_KEYS
+    assert {k: parsed[k] for k in ("sha256", "bytes", "tokens_est")} == _digest(value)
+    return parsed
+
+
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("field", list(TEXT_FIELDS))
 @pytest.mark.parametrize(
@@ -853,16 +916,16 @@ def _cache_invalidator_warnings(caplog) -> list[str]:
     ["X-Claude-Code-Session-Id", "X-TokenPak-Session"],
     ids=["claude-code", "tokenpak"],
 )
-def test_proxy_stores_a_lone_surrogate_value_as_its_json_escape_and_keeps_sibling_events(
+def test_proxy_stores_a_lone_surrogate_value_as_a_digest_and_keeps_sibling_events(
     tmp_path, monkeypatch, stub_upstream, caplog, session_header: str, field: str
 ) -> None:
-    """A lone surrogate in one compared field no longer loses the request's events.
+    """A lone surrogate in one compared field does not lose the request's events.
 
-    SQLite refuses text holding one, and the whole request's events were lost,
-    a clean image change included. The value is now stored with the surrogate
-    written as its JSON escape and reported, naming the event and column. It
-    reads back as the same value and stays apart from the same escape written
-    as text. Requests are served as before.
+    Values are stored as SHA-256 digests of their UTF-8 bytes, with the
+    surrogate encoded as ``surrogatepass`` writes it, so nothing is refused,
+    nothing is reported, and the surrogate's digest stays apart from the digest
+    of the same escape written as text. The clean image event of the same
+    request keeps its labels. Requests are served as before.
     """
     caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
     event_type, fields = TEXT_FIELDS[field]
@@ -873,35 +936,20 @@ def test_proxy_stores_a_lone_surrogate_value_as_its_json_escape_and_keeps_siblin
     with _running_proxy(tmp_path, monkeypatch, stub_upstream) as port:
         for body in (FIRST, b"[1, 2]", malformed, literal):
             assert _post_messages(port, body, {session_header: session}) == 200
-    raw = _expected_events(session, FIRST, malformed) + _expected_events(
+    expected = _expected_events(session, FIRST, malformed) + _expected_events(
         session, malformed, literal
     )
-    assert [row[1] for row in raw] == [event_type, "image_mode_changed", event_type]
-    assert LONE_SURROGATE in raw[0][3] and LONE_SURROGATE in raw[2][2]
-    stored = [
-        (
-            s,
-            kind,
-            before.replace(LONE_SURROGATE, STORED_ESCAPE),
-            after.replace(LONE_SURROGATE, STORED_ESCAPE),
-        )
-        for s, kind, before, after in raw
-    ]
     rows = _events(tmp_path / "monitor.db")
-    assert rows == stored
-    # The clean sibling event of the same request is stored unchanged.
-    assert rows[1] == raw[1] == (session, "image_mode_changed", "no_images", "has_images")
-    # Read back as JSON, the stored value is the request's value, and the
-    # surrogate stays apart from the escape written as text.
-    surrogate_value, literal_value = rows[2][2], rows[2][3]
-    assert surrogate_value == rows[0][3] != literal_value
-    assert json.loads(surrogate_value) == json.loads(raw[0][3])
-    assert json.loads(literal_value) == json.loads(raw[2][3]) != json.loads(surrogate_value)
-    assert LITERAL_ESCAPE in json.dumps(json.loads(literal_value), ensure_ascii=False)
-    warnings = _cache_invalidator_warnings(caplog)
-    assert [w for w in warnings if f"{event_type} after_value holds a lone surrogate" in w]
-    assert [w for w in warnings if f"{event_type} before_value holds a lone surrogate" in w]
-    assert all("stored with JSON escapes" in w for w in warnings)
+    assert rows == expected
+    assert [row[1] for row in rows] == [event_type, "image_mode_changed", event_type]
+    # The clean sibling event of the same request keeps its labels.
+    assert rows[1] == (session, "image_mode_changed", "no_images", "has_images")
+    # The surrogate's digest is the same on both sides and differs from the
+    # digest of the escape written as text.
+    for value in (rows[0][2], rows[0][3], rows[2][2], rows[2][3]):
+        assert set(json.loads(value)) == DIGEST_KEYS
+    assert rows[0][3] == rows[2][2] != rows[2][3]
+    assert _cache_invalidator_warnings(caplog) == []
 
 
 @pytest.mark.timeout(180)
@@ -948,49 +996,40 @@ def _write_and_read(tmp_path, session_id, events) -> list[tuple[str, str, str, s
     return _events(db)
 
 
-def test_value_that_json_escapes_would_change_is_reported_and_siblings_are_written(
+def test_values_with_lone_surrogates_are_stored_as_digests_and_siblings_are_written(
     tmp_path, caplog
 ) -> None:
-    """Two surrogates side by side would read back as one character, so that event is not kept."""
+    """Text UTF-8 cannot encode is hashed as ``surrogatepass`` bytes and not reported.
+
+    Two surrogates side by side hash apart from the character they would
+    join into, and a value too deep to parse has no block count.
+    """
     from tokenpak.proxy.cache_invalidator import CacheInvalidatorEvent
 
     caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
     joined = '"' + chr(0xD83D) + chr(0xDE00) + '"'
+    deep = "[" * 100_000 + json.dumps(LONE_SURROGATE, ensure_ascii=False) + "]" * 100_000
+    nan = '{"budget_tokens": NaN, "note": "' + LONE_SURROGATE + '"}'
     events = [
         CacheInvalidatorEvent("system_changed", '"a"', joined),
         CacheInvalidatorEvent("tool_choice_changed", "null", "not json " + LONE_SURROGATE),
+        CacheInvalidatorEvent("tools_changed", '"a"', deep),
+        CacheInvalidatorEvent("thinking_mode_changed", "null", nan),
         CacheInvalidatorEvent("image_mode_changed", "no_images", "has_images"),
     ]
-    assert _write_and_read(tmp_path, "s", events) == [
-        ("s", "image_mode_changed", "no_images", "has_images")
-    ]
-    assert _cache_invalidator_warnings(caplog) == [
-        f"cache_invalidator_events: {kind} after_value holds a lone surrogate and would not read "
-        "back the same with JSON escapes; event not written"
-        for kind in ("system_changed", "tool_choice_changed")
-    ]
+    rows = _write_and_read(tmp_path, "s", events)
+    assert [row[:2] for row in rows] == [("s", event.event_type) for event in events]
+    for row, event in zip(rows[:4], events[:4]):
+        assert _assert_digest(row[2], event.before_value)["blocks"] is None
+        assert _assert_digest(row[3], event.after_value)["blocks"] is None
+        assert LONE_SURROGATE not in row[3] and "not json" not in row[3]
+    assert _digest(joined) != _digest('"\U0001f600"')
+    assert rows[4] == ("s", "image_mode_changed", "no_images", "has_images")
+    assert _cache_invalidator_warnings(caplog) == []
 
 
-def test_value_too_deep_to_read_back_is_reported_and_siblings_are_written(tmp_path, caplog) -> None:
-    from tokenpak.proxy.cache_invalidator import CacheInvalidatorEvent
-
-    caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
-    deep = "[" * 100_000 + json.dumps(LONE_SURROGATE, ensure_ascii=False) + "]" * 100_000
-    events = [
-        CacheInvalidatorEvent("system_changed", '"a"', deep),
-        CacheInvalidatorEvent("image_mode_changed", "no_images", "has_images"),
-    ]
-    assert _write_and_read(tmp_path, "s", events) == [
-        ("s", "image_mode_changed", "no_images", "has_images")
-    ]
-    assert _cache_invalidator_warnings(caplog) == [
-        "cache_invalidator_events: system_changed after_value holds a lone surrogate and would not "
-        "read back the same with JSON escapes; event not written"
-    ]
-
-
-def test_values_that_are_not_text_are_written_as_before(tmp_path, caplog) -> None:
-    """SQLite binds None, bytes and numbers as it did; no caller passes them, nothing is reported."""
+def test_values_that_are_not_text_are_stored_as_digests(tmp_path, caplog) -> None:
+    """None stays NULL; bytes and numbers are hashed. No caller passes them."""
     from tokenpak.proxy.cache_invalidator import CacheInvalidatorEvent
 
     caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
@@ -999,47 +1038,101 @@ def test_values_that_are_not_text_are_written_as_before(tmp_path, caplog) -> Non
         CacheInvalidatorEvent("thinking_mode_changed", 5, 1.5),  # type: ignore[arg-type]
         CacheInvalidatorEvent("image_mode_changed", "no_images", "has_images"),
     ]
-    assert _write_and_read(tmp_path, "s", events) == [
-        ("s", "system_changed", None, b"x"),
-        # The columns have TEXT affinity, so SQLite stores numbers as text.
-        ("s", "thinking_mode_changed", "5", "1.5"),
-        ("s", "image_mode_changed", "no_images", "has_images"),
-    ]
+    rows = _write_and_read(tmp_path, "s", events)
+    assert rows[0][:3] == ("s", "system_changed", None)
+    _assert_digest(rows[0][3], b"x")
+    _assert_digest(rows[1][2], "5")
+    _assert_digest(rows[1][3], "1.5")
+    assert rows[2] == ("s", "image_mode_changed", "no_images", "has_images")
     assert _cache_invalidator_warnings(caplog) == []
 
 
-def test_ordinary_values_and_a_missing_session_id_are_written_as_before(tmp_path, caplog) -> None:
+def test_ordinary_values_and_a_missing_session_id_are_stored_as_digests(tmp_path, caplog) -> None:
     from tokenpak.proxy.cache_invalidator import CacheInvalidatorEvent
 
     caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
     literal_json = json.dumps(LITERAL_ESCAPE)
+    text = '"caf\u00e9 \U0001d11e"'
     events = [
-        CacheInvalidatorEvent("system_changed", '"caf\u00e9 \U0001d11e"', literal_json),
+        CacheInvalidatorEvent("system_changed", text, literal_json),
         CacheInvalidatorEvent("image_mode_changed", "no_images", "has_images"),
+        # Labels are kept only for image events; elsewhere they are hashed.
+        CacheInvalidatorEvent("system_changed", "no_images", "has_images"),
     ]
-    assert _write_and_read(tmp_path, None, events) == [
-        (None, "system_changed", '"caf\u00e9 \U0001d11e"', '"\\\\ud800"'),
-        (None, "image_mode_changed", "no_images", "has_images"),
-    ]
+    rows = _write_and_read(tmp_path, None, events)
+    assert [row[:2] for row in rows] == [(None, e.event_type) for e in events]
+    _assert_digest(rows[0][2], text)
+    _assert_digest(rows[0][3], literal_json)
+    assert rows[1] == (None, "image_mode_changed", "no_images", "has_images")
+    _assert_digest(rows[2][2], "no_images")
+    _assert_digest(rows[2][3], "has_images")
     assert _cache_invalidator_warnings(caplog) == []
 
 
-def test_value_with_nan_and_a_lone_surrogate_reads_back_the_same(tmp_path, caplog) -> None:
+def test_tool_list_digest_names_the_first_changed_block(tmp_path) -> None:
+    """A JSON list value records its block count and the first block that differs."""
     from tokenpak.proxy.cache_invalidator import CacheInvalidatorEvent
 
-    caplog.set_level(logging.WARNING, logger="tokenpak.proxy.cache_invalidator")
-    value = '{"budget_tokens": NaN, "note": "' + LONE_SURROGATE + '"}'
-    rows = _write_and_read(
-        tmp_path, "s", [CacheInvalidatorEvent("thinking_mode_changed", "null", value)]
+    secret = "tool description that must not be stored"
+    before = json.dumps([{"name": "read"}, {"name": "write", "description": secret}])
+    after = json.dumps(
+        [{"name": "read"}, {"name": "write", "description": secret + "!"}, {"name": "x"}]
     )
-    assert rows == [
-        ("s", "thinking_mode_changed", "null", '{"budget_tokens": NaN, "note": "\\ud800"}')
-    ]
-    assert json.loads(rows[0][3])["note"] == LONE_SURROGATE
-    assert _cache_invalidator_warnings(caplog) == [
-        "cache_invalidator_events: thinking_mode_changed after_value holds a lone surrogate, "
-        "which UTF-8 cannot encode; stored with JSON escapes"
-    ]
+    grown = json.dumps([{"name": "read"}])
+    rows = _write_and_read(
+        tmp_path,
+        "s",
+        [
+            CacheInvalidatorEvent("tools_changed", before, after),
+            CacheInvalidatorEvent("tools_changed", grown, before),
+            CacheInvalidatorEvent("tools_changed", "[]", "[]"),
+        ],
+    )
+    first_before, first_after = (
+        _assert_digest(rows[0][2], before),
+        _assert_digest(rows[0][3], after),
+    )
+    assert (first_before["blocks"], first_after["blocks"]) == (2, 3)
+    assert first_before["changed_block_index"] == first_after["changed_block_index"] == 1
+    assert json.loads(rows[1][3])["changed_block_index"] == 1
+    assert json.loads(rows[2][3])["changed_block_index"] is None
+    assert all(secret not in value for row in rows for value in row[2:])
+
+
+def test_background_writer_writes_off_the_calling_thread(tmp_path, monkeypatch) -> None:
+    """The proxy queues events; a full queue drops the batch without blocking."""
+    import threading
+
+    from tokenpak.proxy import cache_invalidator
+    from tokenpak.proxy.cache_invalidator import CacheInvalidatorEvent
+    from tokenpak.proxy.monitor import Monitor
+
+    db = tmp_path / "monitor.db"
+    Monitor(str(db))
+    threads: list[str] = []
+    real_write = cache_invalidator._write_cache_invalidator_events
+
+    def record(*args: object) -> None:
+        threads.append(threading.current_thread().name)
+        real_write(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cache_invalidator, "_write_cache_invalidator_events", record)
+    event = CacheInvalidatorEvent("system_changed", '"a"', '"b"')
+    assert cache_invalidator._submit_cache_invalidator_events(str(db), None, "s", [event])
+    assert not cache_invalidator._submit_cache_invalidator_events(str(db), None, "s", [])
+    assert cache_invalidator._flush_cache_invalidator_writes(30.0)
+    assert threads == ["tokenpak-cache-invalidator-writer"]
+    assert [row[:2] for row in _events(db)] == [("s", "system_changed")]
+
+    # A full queue drops the batch and returns at once.
+    import queue as queue_module
+
+    full: queue_module.Queue = queue_module.Queue(maxsize=1)
+    full.put(object())
+    monkeypatch.setattr(cache_invalidator, "_writer", lambda: full)
+    dropped = cache_invalidator._dropped_writes
+    assert not cache_invalidator._submit_cache_invalidator_events(str(db), None, "s", [event])
+    assert cache_invalidator._dropped_writes == dropped + 1
 
 
 @pytest.mark.timeout(180)
@@ -1274,7 +1367,7 @@ def test_proxy_uses_the_default_budget_for_invalid_settings(
         for body in (FIRST, CHANGED, FIRST):
             assert _post_messages(port, body, {"X-Claude-Code-Session-Id": "budget"}) == 200
         cache = cache_invalidator._get_session_cache()
-        held = cache.get("budget")
+        held = cache.get(_key("budget", FIRST))
         size = len(cache)
     assert stub_upstream.request_count == 3
     if raw != "1":
