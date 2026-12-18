@@ -2657,6 +2657,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         else {}
                     ),
                 )
+                if _durable_guard:
+                    self._guard_accounting.observe_outcome(_sg_outcome)
                 _sg_admission_ticket = getattr(_sg_outcome, "admission_ticket", None)
                 # Forwarded outcomes update body for downstream pipeline.
                 if _sg_outcome.kind in ("forward", "forward_modified"):

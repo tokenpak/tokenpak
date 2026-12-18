@@ -146,6 +146,40 @@ def evaluate(
 ) -> GuardOutcome:
     """Run the full pre-send pipeline.
 
+    Returns a :class:`GuardOutcome` the proxy hook will interpret. A
+    forwarded outcome whose request carried a one-request TIP directive that
+    an earlier request of its user turn already used has ``tip_spent`` set,
+    so the durable reservation check does not treat the directive as a
+    force override either.
+    """
+    spent: list[bool] = []
+    outcome = _evaluate(
+        body,
+        model,
+        session_id,
+        headers,
+        config=config,
+        target_url=target_url,
+        _spent=spent,
+    )
+    if spent and outcome.kind in ("forward", "forward_modified", "replay"):
+        outcome.tip_spent = True
+    return outcome
+
+
+def _evaluate(
+    body: bytes,
+    model: str,
+    session_id: str,
+    headers: dict[str, str],
+    *,
+    config: Optional[SpendGuardConfig],
+    target_url: str,
+    _spent: list[bool],
+    _tip_claimed: bool = False,
+) -> GuardOutcome:
+    """Run the full pre-send pipeline (see :func:`evaluate`).
+
     Returns a :class:`GuardOutcome` the proxy hook will interpret.
     Failure posture: unmeasurable rolling usage and pending-store write
     failures fail CLOSED (block); anything that still raises out of here
@@ -170,6 +204,12 @@ def evaluate(
         pass
     except Exception as e:
         _log.debug("spend_guard: TIP header parse failed: %s", e)
+    if _tip_claimed:
+        # Re-evaluation after another request of this turn claimed its
+        # one-request directive: the body is forwarded stripped as usual,
+        # and no directive (including a second stacked one) applies.
+        tip_directive = None
+        _spent.append(True)
 
     # TIP cancel — discard any pending and acknowledge.
     if tip_directive is not None and tip_directive.cancel:
@@ -233,12 +273,12 @@ def evaluate(
     #    fingerprint ignores trailing tool items; once it has authorized a
     #    send, later requests of that turn are evaluated without it.
     tip_turn = ""
-    tip_stripped_body = forward_body
     if _one_request_tip(tip_directive):
         tip_turn = approval_fingerprint(forward_body)
         if approvals.reply_used(approval_key, tip_turn):
             tip_directive = None
             tip_turn = ""
+            _spent.append(True)
     # ── Anti-loop runs before any pending reply is matched: a byte-identical
     #    retry of a blocked request (for example a blocked "continue" turn)
     #    is the held request again, not a reply approving it. Return the
@@ -605,17 +645,18 @@ def evaluate(
             # the hold in place rather than losing it. (An expired hold's
             # approval records the same turn in ``consume_expired``.) A
             # concurrent request of the same turn that claimed it first wins;
-            # this one is evaluated again from its stripped body, which no
-            # longer carries the directive.
+            # this one is evaluated again with no directive applied.
             if not approvals.claim_reply(approval_key, tip_turn):
                 _cancel_admission()
-                return evaluate(
-                    tip_stripped_body,
+                return _evaluate(
+                    body,
                     model,
                     session_id,
                     headers,
                     config=cfg,
                     target_url=target_url,
+                    _spent=_spent,
+                    _tip_claimed=True,
                 )
         if late_pending is not None and not approvals.consume_expired(
             approval_key, late_pending.pending_id, late_reply_hash
