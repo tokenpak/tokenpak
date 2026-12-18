@@ -9,21 +9,26 @@ Detects per-session request changes that would invalidate Claude's prompt cache:
   - image_mode_changed
 
 Records events in cache_invalidator_events table. Log-only in Phase 2.
-Phase 3 will consume these events to take corrective action. Event values are
-JSON text, stored as computed. A value holding a lone surrogate (a JSON
-escape such as ``\\ud800`` in the request), which SQLite cannot store, is
-stored with each such surrogate written as its JSON escape and reported with a
-warning naming the event type and column; the request's other events are
-written as usual. A session id holding one is reported and that request's
-events are not written (``_write_cache_invalidator_events``).
+Phase 3 will consume these events to take corrective action. The table never
+holds request text: each before/after value is stored as a JSON object with
+the value's SHA-256, its byte count, an estimated token count, its number of
+top-level blocks and the index of the first changed block
+(``_stored_event_values``); the image labels ``has_images``/``no_images`` are
+stored as they are. Events are written on a background thread
+(``_submit_cache_invalidator_events``), so the request thread never waits on
+SQLite; when its queue is full the batch is dropped. A session id holding a
+lone surrogate is reported and that request's events are not written
+(``_write_cache_invalidator_events``).
 
-Design decision: in-memory LRU keyed on session_id (cap=100 sessions).
+Design decision: in-memory LRU keyed on ``(session_id, model,
+system_hash_prefix)`` (cap=100 keys, ``_tracking_key``), so a subagent that
+shares its parent's session id is not compared with the parent.
 Rationale: storing full request bodies in the requests table would require a
 large schema change (blob column) and add significant storage overhead. The
 in-memory cache is volatile (lost on restart) which is acceptable for Phase 2
 telemetry — the goal is validating the detector against real Claude Code
 traffic, not guaranteeing 100% coverage across every restart edge case. LRU
-cap of 100 sessions prevents unbounded memory growth; oldest session is evicted
+cap of 100 keys prevents unbounded memory growth; oldest key is evicted
 when the cap is reached.
 
 The cache holds a compact signature of each session's last request (the
@@ -61,9 +66,9 @@ bytes that are not valid in the detected encoding, nesting deeper than the
 JSON parser allows, or an integer over the digit limit) has no signature; a
 body that is not a ``str``, ``bytes``, ``bytearray`` or ``memoryview`` raises
 ``TypeError``, as ``json.loads`` does, and the proxy skips the detector. A body
-without a signature leaves the session's last signature in place, so the
-next request is compared with the last request that had one, and it still
-counts as the session's most recent use for eviction. A non-object body has
+without a signature leaves the stored signatures in place, so the next
+request is compared with the last request of its key that had one. A
+non-object body has
 none of the compared fields, so neither it nor an unreadable body is a
 request a provider can serve or one that changed the prompt cache; clearing
 the signature instead would hide a change made by the next request. For an
@@ -76,16 +81,19 @@ negatives are not. An empty body skips the detector.
 
 from __future__ import annotations
 
+import atexit
 import collections
+import hashlib
 import json
 import logging
 import os
+import queue
 import re
 import sqlite3
 import sys
 import threading
 from contextlib import closing
-from typing import Any, List, NamedTuple, Optional, Union
+from typing import Any, Hashable, List, NamedTuple, Optional, Union
 
 logger = logging.getLogger(__name__)
 
@@ -155,10 +163,10 @@ class _SessionBodyCache:
         self._maxsize = max(0, maxsize)
         self._max_bytes = _cache_max_bytes() if max_bytes is None else max(0, max_bytes)
         self._bytes = 0
-        self._cache: collections.OrderedDict[str, _BodySignature] = collections.OrderedDict()
+        self._cache: collections.OrderedDict[Hashable, _BodySignature] = collections.OrderedDict()
         self._lock = threading.Lock()
 
-    def get(self, session_id: str) -> Optional[_BodySignature]:
+    def get(self, session_id: Hashable) -> Optional[_BodySignature]:
         """Return the stored entry for session_id, or None."""
         with self._lock:
             if session_id not in self._cache:
@@ -166,7 +174,7 @@ class _SessionBodyCache:
             self._cache.move_to_end(session_id)
             return self._cache[session_id]
 
-    def put(self, session_id: str, signature: Optional[_BodySignature]) -> None:
+    def put(self, session_id: Hashable, signature: Optional[_BodySignature]) -> None:
         """Replace the last request's signature if it fits the cache."""
         size = signature.nbytes if signature is not None else 0
         with self._lock:
@@ -362,47 +370,87 @@ def _detect_cache_invalidators(
 
 # A UTF-16 surrogate on its own: text that UTF-8, and so SQLite, cannot encode.
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
-# Returned by _storable_event_value for a value that cannot be kept.
-_NOT_STORABLE = object()
+
+# Event types whose values are request text (tools, system prompt, thinking,
+# tool_choice JSON). Only a digest of these is stored.
+_DIGESTED_EVENT_TYPES = frozenset(
+    {"tools_changed", "system_changed", "thinking_mode_changed", "tool_choice_changed"}
+)
+# Values the detector itself produces; they hold no request text.
+_LABEL_VALUES = frozenset({"has_images", "no_images"})
 
 
-def _storable_event_value(event_type: str, column: str, value: Any) -> Any:
-    """Return an event value as SQLite can store it, or ``_NOT_STORABLE``.
+def _value_bytes(value: Any) -> bytes:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    if not isinstance(value, str):
+        value = str(value)
+    return value.encode("utf-8", "surrogatepass")
 
-    The compared values are JSON text (``json.dumps`` with ``sort_keys`` and
-    ``ensure_ascii=False``). A request can carry a lone surrogate through a
-    JSON escape such as ``\\ud800``, and SQLite refuses text holding one. Such
-    a value is stored with each lone surrogate written as its JSON escape and
-    reported, naming the event type and column: ``json.loads`` reads it as the
-    same value, and JSON text writes a literal backslash as ``\\\\``, so a
-    value that spells the escape literally is stored differently. A value
-    that would not read back the same (two surrogates that the escapes would
-    join into one character, or text that is not JSON) is reported and not
-    stored. Any other value, also one that is not a str (SQLite binds it as
-    before), is stored unchanged.
-    """
-    if not isinstance(value, str) or not _LONE_SURROGATE.search(value):
-        return value
-    stored = _LONE_SURROGATE.sub(lambda match: f"\\u{ord(match.group()):04x}", value)
+
+def _json_blocks(value: Any) -> Optional[list]:
+    """The top-level list a compared JSON value holds, or None."""
+    if not isinstance(value, str):
+        return None
     try:
-        same = json.dumps(json.loads(stored), sort_keys=True, ensure_ascii=False) == value
+        parsed = json.loads(value)
     except (ValueError, RecursionError):
-        same = False
-    if same:
-        logger.warning(
-            "cache_invalidator_events: %s %s holds a lone surrogate, which UTF-8 "
-            "cannot encode; stored with JSON escapes",
-            event_type,
-            column,
-        )
-        return stored
-    logger.warning(
-        "cache_invalidator_events: %s %s holds a lone surrogate and would not read "
-        "back the same with JSON escapes; event not written",
-        event_type,
-        column,
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
+def _first_changed_block(before: Optional[list], after: Optional[list]) -> Optional[int]:
+    if before is None or after is None:
+        return None
+    for index, (old, new) in enumerate(zip(before, after)):
+        if old != new:
+            return index
+    return min(len(before), len(after)) if len(before) != len(after) else None
+
+
+def _value_digest(value: Any, blocks: Optional[list], changed: Optional[int]) -> Optional[str]:
+    """Structural metadata for one compared value: no request text.
+
+    The stored JSON object holds the SHA-256 of the value's UTF-8 bytes (a
+    lone surrogate encoded as ``surrogatepass`` writes it), its byte count, an
+    estimated token count (bytes / 4, rounded up), the number of top-level
+    blocks when the value is a JSON list, and the index of the first block
+    that differs from the other side of the event.
+    """
+    if value is None:
+        return None
+    raw = _value_bytes(value)
+    return json.dumps(
+        {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw),
+            "tokens_est": (len(raw) + 3) // 4,
+            "blocks": len(blocks) if blocks is not None else None,
+            "changed_block_index": changed,
+        },
+        sort_keys=True,
     )
-    return _NOT_STORABLE
+
+
+def _stored_event_values(event: CacheInvalidatorEvent) -> tuple:
+    """The before/after columns stored for one event: digests, never raw text.
+
+    The image labels the detector writes are kept as they are; any other value,
+    of any event type, is stored as ``_value_digest``.
+    """
+    before, after = event.before_value, event.after_value
+    if (
+        event.event_type not in _DIGESTED_EVENT_TYPES
+        and before in _LABEL_VALUES
+        and after in _LABEL_VALUES
+    ):
+        return before, after
+    before_blocks, after_blocks = _json_blocks(before), _json_blocks(after)
+    changed = _first_changed_block(before_blocks, after_blocks)
+    return (
+        _value_digest(before, before_blocks, changed),
+        _value_digest(after, after_blocks, changed),
+    )
 
 
 def _write_cache_invalidator_events(
@@ -413,12 +461,15 @@ def _write_cache_invalidator_events(
 ) -> None:
     """Write detected cache invalidator events to the cache_invalidator_events table.
 
-    Fail-open: exceptions are swallowed so a DB write failure never breaks a request.
-    Values holding a lone surrogate go through ``_storable_event_value``, so
-    one such value no longer loses the request's other events. A session id
-    holding one is reported and the request's events are not written: a
-    session id is plain text, and no spelling of the surrogate would stay
-    apart from a session id that spells its escape literally.
+    Each before/after value is stored as ``_stored_event_values`` gives it: a
+    SHA-256 digest with byte, token and block counts, never the request's
+    system prompt, tools or other text. Fail-open: exceptions are swallowed so
+    a DB write failure never breaks a request. A session id holding a lone
+    surrogate is reported and the request's events are not written: a session
+    id is plain text, and no spelling of the surrogate would stay apart from a
+    session id that spells its escape literally. The proxy calls
+    ``_submit_cache_invalidator_events``, which runs this on a background
+    thread.
     """
     if not events:
         return
@@ -430,14 +481,10 @@ def _write_cache_invalidator_events(
         )
         return
     try:
-        rows = []
-        for event in events:
-            before = _storable_event_value(event.event_type, "before_value", event.before_value)
-            after = _storable_event_value(event.event_type, "after_value", event.after_value)
-            if before is not _NOT_STORABLE and after is not _NOT_STORABLE:
-                rows.append((request_id, session_id, event.event_type, before, after))
-        if not rows:
-            return
+        rows = [
+            (request_id, session_id, event.event_type, *_stored_event_values(event))
+            for event in events
+        ]
         with closing(sqlite3.connect(str(db_path))) as conn:
             conn.executemany(
                 "INSERT INTO cache_invalidator_events "
@@ -448,3 +495,111 @@ def _write_cache_invalidator_events(
             conn.commit()
     except Exception:
         pass  # fail-open: never break a request over telemetry writes
+
+
+# ---------------------------------------------------------------------------
+# Background writer
+# ---------------------------------------------------------------------------
+
+# Pending writes beyond this are dropped (and counted) rather than queued.
+_WRITE_QUEUE_MAX = 256
+_writer_lock = threading.Lock()
+_writer_queue: Optional["queue.Queue[Any]"] = None
+_writer_pid: Optional[int] = None
+_dropped_writes = 0
+
+
+def _writer_loop(pending: "queue.Queue[Any]") -> None:
+    while True:
+        item = pending.get()
+        try:
+            if isinstance(item, threading.Event):
+                item.set()
+            else:
+                _write_cache_invalidator_events(*item)
+        except Exception:
+            pass  # fail-open
+        finally:
+            pending.task_done()
+
+
+def _writer() -> "queue.Queue[Any]":
+    """The background writer's queue, started on first use in each process."""
+    global _writer_queue, _writer_pid
+    with _writer_lock:
+        if _writer_queue is None or _writer_pid != os.getpid():
+            pending: "queue.Queue[Any]" = queue.Queue(maxsize=_WRITE_QUEUE_MAX)
+            threading.Thread(
+                target=_writer_loop,
+                args=(pending,),
+                name="tokenpak-cache-invalidator-writer",
+                daemon=True,
+            ).start()
+            _writer_queue, _writer_pid = pending, os.getpid()
+        return _writer_queue
+
+
+def _submit_cache_invalidator_events(
+    db_path: Any,
+    request_id: Any,
+    session_id: Optional[str],
+    events: List[CacheInvalidatorEvent],
+) -> bool:
+    """Queue events for ``_write_cache_invalidator_events`` off the request thread.
+
+    Returns False, without blocking, when there is nothing to write or the
+    queue is full; a full queue drops the batch and counts it.
+    """
+    global _dropped_writes
+    if not events:
+        return False
+    try:
+        _writer().put_nowait((str(db_path), request_id, session_id, list(events)))
+    except queue.Full:
+        with _writer_lock:
+            _dropped_writes += 1
+        logger.debug(
+            "cache_invalidator_events: writer queue full; %d event(s) dropped", len(events)
+        )
+        return False
+    return True
+
+
+def _flush_cache_invalidator_writes(timeout: float = 5.0) -> bool:
+    """Wait until every write queued before this call has run (tests, shutdown)."""
+    with _writer_lock:
+        pending = _writer_queue if _writer_pid == os.getpid() else None
+    if pending is None:
+        return True
+    marker = threading.Event()
+    try:
+        pending.put(marker, timeout=timeout)
+    except queue.Full:
+        return False
+    return marker.wait(timeout)
+
+
+atexit.register(_flush_cache_invalidator_writes, 2.0)
+
+
+# ---------------------------------------------------------------------------
+# Tracking key
+# ---------------------------------------------------------------------------
+
+# Bytes of the canonical system value that identify a request stream.
+_SYSTEM_KEY_PREFIX_BYTES = 256
+
+
+def _tracking_key(session_id: str, model: Any, signature: _BodySignature) -> tuple:
+    """Key a request stream by ``(session_id, model, system_hash_prefix)``.
+
+    A subagent shares its parent's session id but opens with a different
+    system prompt (and often another model), so keying by all three keeps
+    its requests from being compared with the parent's and logged as false
+    invalidations. ``system_hash_prefix`` is the SHA-256 (first 16 hex
+    digits) of the first 256 bytes of the canonical system value. The
+    tradeoff: a change inside those first bytes starts a new stream and is
+    not logged as ``system_changed``; changes after them are.
+    """
+    prefix = hashlib.sha256(signature.system[:_SYSTEM_KEY_PREFIX_BYTES]).hexdigest()[:16]
+    return (session_id, model if isinstance(model, str) else repr(model), prefix)

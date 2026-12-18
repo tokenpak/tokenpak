@@ -2,8 +2,8 @@
 """Tests for tokenpak.security.dlp — DLP gitleaks-pattern scanner.
 
 Covers:
-- All pattern types (AWS keys, API keys, passwords, secrets, SSN, email,
-  phone, private key block, GitHub token, Slack token, Stripe key,
+- All pattern types (AWS keys, API keys, passwords, secrets, SSN, email
+  (opt-in outside redact mode), phone, private key block, GitHub token, Slack token, Stripe key,
   SendGrid key, access token)
 - Three modes: warn, redact, block
 - Redaction format: [REDACTED:<rule_id>]
@@ -80,11 +80,15 @@ class TestPatternDetection:
         rule_ids = [f.rule_id for f in findings]
         assert "ssn" in rule_ids
 
-    def test_email_detected(self, scanner_warn):
+    def test_email_detected_when_opted_in(self):
         text = "Contact us at alice@example.com for help."
-        findings = scanner_warn.scan(text)
+        findings = DLPScanner(mode="warn", pii_email=True).scan(text)
         rule_ids = [f.rule_id for f in findings]
         assert "email" in rule_ids
+
+    def test_email_not_detected_by_default_in_warn_mode(self, scanner_warn):
+        text = "Contact us at alice@example.com for help."
+        assert [f.rule_id for f in scanner_warn.scan(text)] == []
 
     def test_phone_detected(self, scanner_warn):
         text = "Call us at 555-867-5309"
@@ -133,13 +137,13 @@ class TestPatternDetection:
         findings = scanner_warn.scan(text)
         assert findings == []
 
-    def test_multiple_findings_in_one_text(self, scanner_warn):
+    def test_multiple_findings_in_one_text(self):
         text = (
             "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"
             "password = 'supersecret123!'\n"
             "Contact: user@example.com\n"
         )
-        findings = scanner_warn.scan(text)
+        findings = DLPScanner(mode="warn", pii_email=True).scan(text)
         assert len(findings) >= 3
         rule_ids = [f.rule_id for f in findings]
         assert "aws-access-key" in rule_ids
