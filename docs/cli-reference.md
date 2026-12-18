@@ -16,7 +16,7 @@ Guided first-run configuration. Prompts interactively when stdin is a terminal. 
 - `--profile` — TIP Control-Plane profile to use, instead of prompting — choices: `minimal`, `balanced`, `aggressive`
 - `--port` — Proxy port to configure (default 8766)
 - `--reroute-mode` — TIP Session Reroute mode to write into config.yaml (off, advise, enforce) — choices: `off`, `advise`, `enforce`
-- `--budget-daily` — Optional daily Spend Guard budget cap in USD
+- `--budget-daily` — Accepted for compatibility and not applied: the local proxy has no daily budget cap
 - `--yes` — Overwrite an existing config without confirming
 - `--start` — Also start the proxy after writing config (default: config only)
 

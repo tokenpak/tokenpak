@@ -143,6 +143,14 @@ class GuardOutcome:
     # forward outcomes that were admitted past the rolling caps; the proxy
     # settles it once the request's actual cost is recorded (or it fails).
     admission_ticket: Optional[str] = None
+    # Seconds for a ``Retry-After`` header on a retryable refusal (HTTP 503
+    # when the local guard state store stays locked). None sends no header.
+    retry_after_seconds: Optional[int] = None
+    # True when the request carried a one-request TIP directive (``allow=once``,
+    # ``bypass`` or a ``max=`` ceiling) that an earlier request of the same
+    # user turn already used. The directive authorizes nothing further, so the
+    # durable reservation check must not read it as a force override.
+    tip_spent: bool = False
 
     @classmethod
     def passthrough(cls, body: bytes) -> "GuardOutcome":

@@ -111,6 +111,16 @@ class RequestAccounting:
             )
         self.force = bool(directive and (directive.bypass or directive.allow_scope is not None))
 
+    def observe_outcome(self, outcome) -> None:
+        """Drop the force override when preflight found the directive spent.
+
+        A one-request directive is parsed again from every request of its
+        user turn (tool loops resend the turn); once an earlier request used
+        it, it must not skip the durable rolling-cap check either.
+        """
+        if getattr(outcome, "tip_spent", False) is True:
+            self.force = False
+
     def admit(self, body: bytes, model: str, request_id: str, headers) -> GuardOutcome | None:
         if self.store is None:
             return None

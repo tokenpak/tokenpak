@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from tests.proxy._proxy_subprocess import free_port
+from tokenpak.proxy import inflight_registry
 from tokenpak.proxy import server as proxy_server_module
 from tokenpak.proxy.circuit_breaker import CircuitBreakerRegistry
 from tokenpak.proxy.server import ProxyServer
@@ -140,16 +141,34 @@ class _UnrecordedPool:
 @pytest.mark.parametrize("streaming", [True, False])
 @pytest.mark.parametrize("trace_mode", ["enabled", "disabled", "broken_sink"])
 def test_attempt_exit_without_recorded_outcome(monkeypatch, tmp_path, streaming, trace_mode):
+    # The in-flight registry finish() is the last cleanup step on every exit
+    # path, so it signals that the handler's exit safety nets have run.
     cleaned_up = Event()
-    original_fail_plan = proxy_server_module._execution_ledger_fail_plan
+    original_finish = inflight_registry.finish
 
-    def fail_plan(*args, **kwargs):
+    def finish(*args, **kwargs):
         try:
-            return original_fail_plan(*args, **kwargs)
+            return original_finish(*args, **kwargs)
         finally:
             cleaned_up.set()
 
+    monkeypatch.setattr(inflight_registry, "finish", finish)
+    original_fail_plan = proxy_server_module._execution_ledger_fail_plan
+    fail_plan_reasons = []
+
+    def fail_plan(*args, **kwargs):
+        fail_plan_reasons.append(kwargs.get("reason"))
+        return original_fail_plan(*args, **kwargs)
+
     monkeypatch.setattr(proxy_server_module, "_execution_ledger_fail_plan", fail_plan)
+    original_begin_plan = proxy_server_module._execution_ledger_begin_plan
+    begun_plans = []
+
+    def begin_plan(*args, **kwargs):
+        begun_plans.append(args[0] if args else kwargs.get("plan_id"))
+        return original_begin_plan(*args, **kwargs)
+
+    monkeypatch.setattr(proxy_server_module, "_execution_ledger_begin_plan", begin_plan)
     registry = CircuitBreakerRegistry()
     monkeypatch.setattr(proxy_server_module, "get_circuit_breaker_registry", lambda: registry)
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
@@ -186,6 +205,8 @@ def test_attempt_exit_without_recorded_outcome(monkeypatch, tmp_path, streaming,
         response.read()
         assert pool.attempts == 1
         assert cleaned_up.wait(5), "handler cleanup did not run"
+        # The exit safety net fails only a plan this request began.
+        assert fail_plan_reasons == ["handler_exit_unrecorded"] * len(begun_plans)
         conn.request("GET", "/trace/last")
         response = conn.getresponse()
         raw_trace = response.read().decode()
