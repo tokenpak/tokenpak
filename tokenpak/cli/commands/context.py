@@ -171,6 +171,8 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     p_pack.set_defaults(func=cmd_context_packcheck)
 
     p_store = commands.add_parser("store", help="Manage a content-addressed lazy ctx:// store")
+    # With no action, show the toolkit status, as `tokenpak ica ctx` did.
+    p_store.set_defaults(func=cmd_context_status)
     storesub = p_store.add_subparsers(dest="store_action", required=False)
 
     p_put = storesub.add_parser("put", help="Store a file in the content-addressed ctx:// store")
