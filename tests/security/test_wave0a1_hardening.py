@@ -146,6 +146,22 @@ _GOOD_HEADERS = {"Host": "127.0.0.1:8766", "Content-Type": "application/json"}
 _HANDOFF_BODY = json.dumps({"content": "HANDOFF_MARKER: m", "entry_type": "handoff"}).encode()
 
 
+# The server-level Host policy (``server._local_host_header_allowed``) refuses
+# a foreign name before dispatch with ``host_not_allowed``; this PR's check in
+# ``app_endpoints`` refuses every non-loopback Host the server policy lets
+# through (no Host, other IP literals, ``*.localhost``, listed names) with
+# ``forbidden_host``. Either is a 403 that runs no handler.
+_HOST_REFUSALS = {"forbidden_host", "host_not_allowed"}
+
+
+def _error_code(body) -> object:
+    """Return the error code of an app-endpoint or server-policy error body."""
+    if not isinstance(body, dict):
+        return None
+    error = body.get("error")
+    return error.get("type") if isinstance(error, dict) else error
+
+
 def _post(path: str, body: bytes, headers: dict[str, str], client_ip: str = "127.0.0.1"):
     handler = _fake_handler(path)
     handler.headers = {**headers, "Content-Length": str(len(body))}
@@ -240,7 +256,39 @@ def test_journal_post_rejects_unsafe_session_ids(journal_env, session_id):
 def test_journal_post_refuses_browser_requests(journal_env, headers, status, code):
     before = _files(journal_env)
     got_status, body = _post("/tpk/v1/journal/s1/entry", _HANDOFF_BODY, headers)
-    assert (got_status, body["error"]) == (status, code)
+    if code == "forbidden_host":
+        assert (got_status, _error_code(body) in _HOST_REFUSALS) == (status, True), body
+    else:
+        assert (got_status, body["error"]) == (status, code)
+    assert _files(journal_env) == before
+
+
+# Hosts the server-level policy admits that this PR's check still refuses.
+_SERVER_ADMITTED_FOREIGN_HOSTS = [
+    None,
+    "0.0.0.0:8766",
+    "10.0.0.1",
+    "127.0.0.2:8766",
+    "app.localhost",
+    "localhost.",
+    "127.0.0.1:",
+    "listed.example",
+]
+
+
+@pytest.fixture
+def listed_host(monkeypatch):
+    monkeypatch.setenv("TOKENPAK_ALLOWED_HOSTS", "listed.example")
+
+
+@pytest.mark.parametrize("host", _SERVER_ADMITTED_FOREIGN_HOSTS)
+def test_journal_post_refuses_server_admitted_foreign_host(journal_env, listed_host, host):
+    headers = {"Content-Type": "application/json"}
+    if host is not None:
+        headers["Host"] = host
+    before = _files(journal_env)
+    status, body = _post("/tpk/v1/journal/s1/entry", _HANDOFF_BODY, headers)
+    assert (status, _error_code(body)) == (403, "forbidden_host")
     assert _files(journal_env) == before
 
 
@@ -360,7 +408,28 @@ def test_get_refuses_foreign_host(journal_env, path, host):
     headers = {} if host is None else {"Host": host}
     before = _files(journal_env)
     status, body = _get_status(path, headers)
-    assert (status, body.get("error")) == (403, "forbidden_host")
+    assert (status, _error_code(body) in _HOST_REFUSALS) == (403, True), body
+    assert _files(journal_env) == before
+
+    # The same value through the app-endpoint dispatch alone, as a caller that
+    # bypasses the server-level policy would reach it.
+    handler = _fake_handler(path)
+    handler.headers = headers
+    assert app_endpoints.try_handle_get(handler) is True
+    assert (handler._status, _error_code(json.loads(handler.wfile.getvalue()))) == (
+        403,
+        "forbidden_host",
+    )
+    assert _files(journal_env) == before
+
+
+@pytest.mark.parametrize("path", _GET_PATHS)
+@pytest.mark.parametrize("host", _SERVER_ADMITTED_FOREIGN_HOSTS)
+def test_get_refuses_server_admitted_foreign_host(journal_env, listed_host, path, host):
+    headers = {} if host is None else {"Host": host}
+    before = _files(journal_env)
+    status, body = _get_status(path, headers)
+    assert (status, _error_code(body)) == (403, "forbidden_host")
     assert _files(journal_env) == before
 
 
@@ -378,7 +447,7 @@ def test_get_serves_loopback_host(journal_env, path, host):
 
 def test_get_host_check_runs_after_auth(journal_env):
     handler = _fake_handler("/tpk/v1/health")
-    handler.headers = {"Host": "evil.example"}
+    handler.headers = {"Host": "0.0.0.0:8766"}
     handler.client_address = ("10.0.0.5", 4321)
     proxy_server._ProxyHandler.do_GET(handler)
     assert handler._status == 401
