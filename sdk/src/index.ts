@@ -1,17 +1,45 @@
 /**
- * TokenPak — TypeScript client for an HTTP service that serves compression, cache, content-block and telemetry endpoints
+ * TokenPak — TypeScript SDK for the local TokenPak TIP Control Plane (`http://127.0.0.1:8766`)
+ * plus legacy HTTP compression/cache/block/telemetry service clients.
  *
  * @packageDocumentation
  *
  * @example
  * ```typescript
- * import { CompressionEngine } from 'tokenpak';
+ * import { TokenPakControlClient, tipDirective } from 'tokenpak';
  *
- * const engine = new CompressionEngine({ baseUrl: 'http://localhost:8000' });
- * const result = await engine.compress("Very long prompt text...");
- * console.log(`Saved ${result.savingsPct.toFixed(1)}% tokens`);
+ * const tp = new TokenPakControlClient({ sessionId: 'auth-refactor' });
+ * const decision = await tp.reroute({
+ *   model: 'claude-sonnet-4-6',
+ *   messages: [{ role: 'user', content: 'Switch to Kubernetes ingress debugging' }],
+ * });
+ * console.log(decision.action, decision.savings_usd);
  * ```
  */
+
+export {
+  DEFAULT_PROXY_URL,
+  TokenPakControlClient,
+  SpendGuardBlockedError,
+  SessionRerouteError,
+  parseControlPlaneError,
+  parseRerouteHeaders,
+  tipDirective,
+  prependTipDirective,
+} from './ControlClient';
+export type {
+  ControlClientConfig,
+  ChatMessage,
+  ForecastRequest,
+  RerouteRequest,
+  SessionEconomicsRequest,
+  CacheAuditOptions,
+  HandoffListOptions,
+  RerouteHeaderSummary,
+  TipDirectiveOptions,
+  SpendGuardErrorDetails,
+  SessionRerouteErrorDetails,
+} from './ControlClient';
 
 export { CompressionEngine } from './CompressionEngine';
 export { CacheManager } from './CacheManager';

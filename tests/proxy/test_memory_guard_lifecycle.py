@@ -545,13 +545,15 @@ def test_psutil_measurement_paths(platform, expected, monkeypatch):
     assert memory_guard_module.get_rss_mb() == 2
 
 
-def test_psutil_missing_is_explicit_unsupported(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "darwin")
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_psutil_missing_is_explicit_unsupported(platform, monkeypatch):
+    monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(memory_guard_module, "_load_psutil", lambda: None)
     guard = MemoryGuard(target_mb=100, ceiling_mb=200)
 
-    with pytest.raises(MemoryMeasurementUnsupported, match="psutil is required"):
+    with pytest.raises(MemoryMeasurementUnsupported, match="psutil is required") as error:
         guard.start()
+    assert "tokenpak[serve]" in str(error.value)
 
     assert guard.stats["state"] == "unsupported"
     assert guard.stats["measurement"]["supported"] is False

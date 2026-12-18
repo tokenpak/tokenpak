@@ -167,12 +167,14 @@ class ProxyRoutesMixin:
 
         if self.path == "/cache-stats":
             from tokenpak.proxy.cache_stats import _build_cache_stats_payload
+            from tokenpak.proxy.token_cache import cache_stats as local_counts
 
             monitor = self._ps.monitor
             self._send_json(
                 _build_cache_stats_payload(
                     session=dict(self._ps.session),
                     db_path=str(monitor.db_path) if monitor is not None else None,
+                    **local_counts(),
                 )
             )
             return

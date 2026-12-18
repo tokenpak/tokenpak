@@ -54,6 +54,7 @@ def fake_home(tmp_path, monkeypatch):
     homedir = tmp_path / "home"
     homedir.mkdir()
     monkeypatch.setenv("HOME", str(homedir))
+    monkeypatch.setenv("USERPROFILE", str(homedir))
     for var in ("TOKENPAK_HOME", "TOKENPAK_DB", "TOKENPAK_MONITOR_DB"):
         monkeypatch.delenv(var, raising=False)
     return homedir

@@ -76,6 +76,7 @@ def _create_companion_journal(home: Path) -> None:
 def _isolate_tokenpak_home(monkeypatch, home: Path) -> None:
     """Make HOME-based path tests independent of operator runtime overrides."""
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("TOKENPAK_HOME", raising=False)
     monkeypatch.delenv("TOKENPAK_COMPANION_JOURNAL_DIR", raising=False)
 

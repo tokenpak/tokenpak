@@ -161,7 +161,7 @@ def try_handle_get(handler: Any) -> bool:
     - ``/tpk/v1/*`` — the OSS app API (vault, budget, journal, capsules,
       models). This is the canonical proxy-owned read surface per glossary
       ``api-tpk-v1``.
-    - ``/pak/v1/*`` — the MultiPak Pro daemon protocol surface. Stubs return
+    - ``/pak/v1/*`` — the PakRecall Pro daemon protocol surface. Stubs return
       ``not_implemented`` when the Pro daemon is absent; ``status`` always
       works.
     """
@@ -1143,7 +1143,7 @@ def _handle_tokens_estimate(handler: Any, body: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# /pak/v1/* — MultiPak Pro daemon protocol surface
+# /pak/v1/* — PakRecall Pro daemon protocol surface
 # ---------------------------------------------------------------------------
 #
 # The /pak/v1/* namespace is distinct from /tpk/v1/* by design:
@@ -1542,14 +1542,16 @@ def _recall_get_pak(pak_id: str) -> Optional["PakRow"]:
 def _handle_pak_status(handler: Any) -> None:
     """GET /pak/v1/status — diagnostic snapshot.
 
-    Always-on: works without daemon, without ``multipak.enabled``, without
-    a configured Pak store. Provides the four signals a CLI / dashboard
+    Always-on: works without daemon, without ``pak_recall.enabled``, without
+    a configured Pak store. Provides the signals a CLI / dashboard
     needs to render Pro readiness:
 
     - ``daemon_state`` — fallback-contract value emitted by the probe.
-    - ``multipak_enabled`` — config flag (``pro.multipak.enabled``).
-    - ``pak_store_present`` — does ``~/.tokenpak/pro/state/multipak/``
-      exist on disk?
+    - ``pak_recall_enabled`` — config flag (``pro.pak_recall.enabled``,
+      with legacy ``pro.multipak.enabled`` fallback).
+    - ``multipak_enabled`` — deprecated alias of ``pak_recall_enabled``.
+    - ``pak_store_present`` — does ``<TOKENPAK_HOME>/pro/state/pak_recall/``
+      (or legacy ``pro/state/multipak/``) exist on disk?
     - ``vault_paks_indexed`` — block count from the OSS vault index.
     - ``promotion_candidates`` — count of journal entries marked ready
       for daemon-side promotion.
@@ -1558,14 +1560,12 @@ def _handle_pak_status(handler: Any) -> None:
 
     state, state_reason = probe_daemon()
 
-    # multipak.enabled config flag — read dynamically per
-    # ``feedback_always_dynamic.md``. The flag lives under ``pro.multipak.
-    # enabled`` in ``~/.tokenpak/config.yaml``. Default false until soak.
-    multipak_enabled = _read_multipak_enabled()
+    pak_recall_enabled = _read_pak_recall_enabled()
 
     # Pak store presence — directory existence is sufficient signal.
-    pak_store_dir = _paths.write_home() / "pro" / "state" / "multipak"
-    pak_store_present = pak_store_dir.is_dir()
+    pak_store_present = (_paths.write_home() / "pro" / "state" / "pak_recall").is_dir() or (
+        _paths.write_home() / "pro" / "state" / "multipak"
+    ).is_dir()
 
     # Vault index block count (best-effort — empty when index unavailable).
     vault_paks_indexed = _vault_block_count()
@@ -1579,7 +1579,8 @@ def _handle_pak_status(handler: Any) -> None:
         {
             "daemon_state": state,
             "daemon_state_reason": state_reason,
-            "multipak_enabled": multipak_enabled,
+            "pak_recall_enabled": pak_recall_enabled,
+            "multipak_enabled": pak_recall_enabled,
             "pak_store_present": pak_store_present,
             "vault_paks_indexed": vault_paks_indexed,
             "promotion_candidates": promotion_candidates,
@@ -1672,17 +1673,18 @@ def _handle_pak_inspect(handler: Any, pak_id: str) -> None:
     _send_json(handler, 200, _pak_row_to_dict(row))
 
 
-def _read_multipak_enabled() -> bool:
-    """Read ``pro.multipak.enabled`` from ``~/.tokenpak/config.yaml``.
+def _read_pak_recall_enabled() -> bool:
+    """Read ``pro.pak_recall.enabled`` from ``config.yaml``.
 
-    Default ``False`` (opt-in until the 1-week soak post-bootstrap
-    completes). Resilient to missing/malformed config — never raises;
-    failures degrade to ``False``.
+    Default ``False`` (opt-in until the soak post-bootstrap completes).
+    Resilient to missing/malformed config — never raises; failures degrade
+    to ``False``.
 
     Lookup order:
-    1. ``pro.multipak.enabled`` (canonical Pro-config layout).
-    2. ``multipak.enabled`` (legacy/unscoped fallback — accepted but not
-       canonical; configs should migrate).
+    1. ``pro.pak_recall.enabled`` (canonical Pro-config layout).
+    2. ``pro.multipak.enabled`` (legacy Pro-config fallback).
+    3. ``pak_recall.enabled`` (top-level fallback).
+    4. ``multipak.enabled`` (legacy top-level fallback).
     """
     try:
         from tokenpak.core.config_loader import load_config
@@ -1696,18 +1698,22 @@ def _read_multipak_enabled() -> bool:
         return False
     pro = cfg.get("pro")
     if isinstance(pro, dict):
-        mp = pro.get("multipak")
-        if isinstance(mp, dict):
-            v = mp.get("enabled")
+        for key in ("pak_recall", "multipak"):
+            section = pro.get(key)
+            if isinstance(section, dict):
+                v = section.get("enabled")
+                if isinstance(v, bool):
+                    return v
+    for key in ("pak_recall", "multipak"):
+        section = cfg.get(key)
+        if isinstance(section, dict):
+            v = section.get("enabled")
             if isinstance(v, bool):
                 return v
-    # Legacy fallback path
-    mp = cfg.get("multipak")
-    if isinstance(mp, dict):
-        v = mp.get("enabled")
-        if isinstance(v, bool):
-            return v
     return False
+
+
+_read_multipak_enabled = _read_pak_recall_enabled
 
 
 def _vault_block_count() -> int:
