@@ -244,10 +244,15 @@ def begin_plan(
         logger.warning("execution_ledger: begin_plan failed (fail-open)", exc_info=True)
 
 
-def complete_plan(tip_plan_id: str) -> None:
-    """Mark ``tip_plan_id`` as cleanly completed. Idempotent, fail-open."""
+def complete_plan(tip_plan_id: str) -> bool:
+    """Mark ``tip_plan_id`` as cleanly completed. Idempotent, fail-open.
+
+    Returns False when the write failed, so the caller's exit path can still
+    record the plan as failed; True otherwise (including when the ledger is
+    disabled or there is no plan id).
+    """
     if not _enabled() or not tip_plan_id:
-        return
+        return True
     try:
         path = _db_path()
         conn = _connect(path)
@@ -263,6 +268,8 @@ def complete_plan(tip_plan_id: str) -> None:
             conn.close()
     except (sqlite3.Error, OSError):
         logger.warning("execution_ledger: complete_plan failed (fail-open)", exc_info=True)
+        return False
+    return True
 
 
 def fail_plan(tip_plan_id: str, *, reason: str) -> None:

@@ -393,9 +393,12 @@ def test_coverage_writer_contention_refuses_before_upstream(domain):
         blocker.execute("BEGIN IMMEDIATE")
         status, raw = send(domain)
         payload = json.loads(raw)
-        assert status == 402
-        assert payload["error"]["type"] == "tokenpak_spend_guard_blocked"
-        assert payload["error"]["failure_kind"] == "spend_guard_internal_error"
+        # A held lock is transient: still refused before upstream, but as a
+        # retryable 503 rather than a final 402.
+        assert status == 503
+        assert payload["error"]["type"] == "tokenpak_spend_guard_unavailable"
+        assert payload["error"]["failure_kind"] == "spend_guard_state_busy"
+        assert payload["error"]["retryable"] is True
         assert domain[3] == []
         assert blocker.execute("SELECT COUNT(*) FROM budget_reservations").fetchone()[0] == 0
         blocker.rollback()

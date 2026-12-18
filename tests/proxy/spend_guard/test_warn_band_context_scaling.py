@@ -92,17 +92,24 @@ def test_missing_key_is_not_explicit():
     assert cfg.warn_tokens == 100_000
 
 
-@pytest.mark.parametrize("bad", ["abc", None, [], {}])
-def test_malformed_yaml_value_keeps_the_default_and_is_not_explicit(bad):
+@pytest.mark.parametrize("bad", ["abc", None, [], {}, "nan", float("nan"), "", "1.5e3"])
+def test_malformed_yaml_value_keeps_the_fixed_default(bad):
+    # A set but unparsable value keeps the fixed band it had before scaling.
     cfg = load_config({"spend_guard": {"warn_tokens": bad}})
     assert cfg.warn_tokens == 100_000
-    assert cfg.warn_tokens_explicit is False
+    assert cfg.warn_tokens_explicit is True
+    assert _effective_warn_tokens(cfg, 1_000_000) == 100_000
+    cfg.warn_cost_usd = 0.0
+    assert decide(_est(120_000), cfg, model_max_context_tokens=200_000).decision == "warn"
 
 
-def test_malformed_env_value_is_not_explicit(monkeypatch):
-    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_WARN_TOKENS", "lots")
+@pytest.mark.parametrize("bad", ["lots", "", "nan", "1.5"])
+def test_malformed_env_value_keeps_the_fixed_default(monkeypatch, bad):
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_WARN_TOKENS", bad)
     cfg = load_config({})
-    assert cfg.warn_tokens_explicit is False
+    assert cfg.warn_tokens == 100_000
+    assert cfg.warn_tokens_explicit is True
+    assert _effective_warn_tokens(cfg, 1_000_000) == 100_000
 
 
 def test_explicit_flag_is_not_part_of_the_config_repr():

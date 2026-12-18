@@ -508,10 +508,12 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
         "rolling_caps_per_fleet_max_cache_read_tokens",
     ):
         if k in sg:
+            if k == "warn_tokens":
+                # Set, even to a value that does not parse: an unparsable
+                # value keeps the fixed default, as before context scaling.
+                cfg.warn_tokens_explicit = True
             try:
                 setattr(cfg, k, int(sg[k]))
-                if k == "warn_tokens":
-                    cfg.warn_tokens_explicit = True
             except (TypeError, ValueError):
                 pass
 
@@ -663,10 +665,10 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
     )
     for env_key, attr, env_caster in env_overrides:
         if env_key in env:
+            if attr == "warn_tokens":
+                cfg.warn_tokens_explicit = True  # see the config file case above
             try:
                 setattr(cfg, attr, env_caster(env[env_key]))
-                if attr == "warn_tokens":
-                    cfg.warn_tokens_explicit = True
                 if attr in _LEGACY_DOLLAR_FIELDS:
                     # Env override of a legacy dollar field also engages
                     # the dollar plane and emits the deprecation warning.

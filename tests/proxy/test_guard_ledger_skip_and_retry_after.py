@@ -90,8 +90,14 @@ def _post(conn):
     return conn.getresponse()
 
 
-@pytest.mark.parametrize("fail", [False, True], ids=["completed", "failed"])
-def test_fail_plan_runs_only_for_a_plan_that_did_not_complete(monkeypatch, tmp_path, fail):
+@pytest.mark.parametrize(
+    ("fail", "complete_write_fails"),
+    [(False, False), (True, False), (False, True)],
+    ids=["completed", "failed", "completion-write-failed"],
+)
+def test_fail_plan_runs_only_for_a_plan_that_did_not_complete(
+    monkeypatch, tmp_path, fail, complete_write_fails
+):
     calls = {"begin": 0, "complete": 0, "fail": 0}
     for name, key in (
         ("_execution_ledger_begin_plan", "begin"),
@@ -102,6 +108,8 @@ def test_fail_plan_runs_only_for_a_plan_that_did_not_complete(monkeypatch, tmp_p
 
         def wrapped(*args, _original=original, _key=key, **kwargs):
             calls[_key] += 1
+            if _key == "complete" and complete_write_fails:
+                return False  # complete_plan's fail-open path
             return _original(*args, **kwargs)
 
         monkeypatch.setattr(proxy_server_module, name, wrapped)
@@ -124,8 +132,32 @@ def test_fail_plan_runs_only_for_a_plan_that_did_not_complete(monkeypatch, tmp_p
     assert calls["begin"] == 1
     if fail:
         assert calls == {"begin": 1, "complete": 0, "fail": 1}
+    elif complete_write_fails:
+        # The exit safety net records the plan, as it did before the skip.
+        assert calls == {"begin": 1, "complete": 1, "fail": 1}
     else:
         assert calls == {"begin": 1, "complete": 1, "fail": 0}
+
+
+def test_complete_plan_reports_a_failed_write(monkeypatch, tmp_path):
+    import sqlite3
+
+    from tokenpak.proxy import execution_ledger
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setattr(execution_ledger, "_enabled", lambda: True)
+    monkeypatch.setattr(execution_ledger, "_db_path", lambda: tmp_path / "execution_ledger.db")
+    execution_ledger.begin_plan("plan-1", request_id="r")
+    assert execution_ledger.complete_plan("plan-1") is True
+    assert execution_ledger.complete_plan("") is True
+
+    def locked(*_a, **_k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(execution_ledger, "_connect", locked)
+    assert execution_ledger.complete_plan("plan-2") is False
+    monkeypatch.setattr(execution_ledger, "_enabled", lambda: False)
+    assert execution_ledger.complete_plan("plan-2") is True
 
 
 def test_busy_guard_store_returns_503_with_retry_after(monkeypatch, tmp_path):

@@ -8,6 +8,7 @@ must not treat the spent directive as a force override on later requests.
 """
 
 import json
+import sqlite3
 from email.message import Message
 from io import BytesIO
 from types import SimpleNamespace
@@ -93,8 +94,9 @@ def proxy_domain(tmp_path, monkeypatch):
         handler.client_address = ("127.0.0.1", 12345)
         handler.rfile, handler.wfile = BytesIO(raw), BytesIO()
         statuses = []
+        send.headers = []
         handler.send_response = lambda status, *args: statuses.append(status)
-        handler.send_header = lambda *args: None
+        handler.send_header = lambda name, value: send.headers.append((name, value))
         handler.end_headers = lambda: None
         handler._proxy_to(URL, "POST")
         return statuses[-1], handler.wfile.getvalue()
@@ -185,3 +187,40 @@ def test_observe_outcome_never_grants_force():
     accounting = _accounting(False)
     accounting.observe_outcome(GuardOutcome(kind="forward", tip_spent=False))
     assert accounting.force is False
+
+
+@pytest.mark.parametrize("stage", ["admit", "__init__"])
+def test_lock_in_durable_accounting_is_a_retryable_503(proxy_domain, monkeypatch, stage):
+    send, received = proxy_domain
+    real = getattr(RequestAccounting, stage)
+
+    def locked(self, *args, **kwargs):
+        if stage == "__init__":
+            real(self, *args, **kwargs)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(RequestAccounting, stage, locked)
+    status, body = send(_chat_loop(1, tip=""))
+    assert status == 503, body
+    assert ("Retry-After", "5") in send.headers
+    error = json.loads(body)["error"]
+    assert error["retryable"] is True and error["reason"] == "guard_state_busy"
+    assert received == []
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [sqlite3.DatabaseError("database disk image is malformed"), RuntimeError("database is locked")],
+)
+def test_other_durable_accounting_faults_stay_a_final_402(proxy_domain, monkeypatch, exc):
+    send, received = proxy_domain
+
+    def broken(self, *args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(RequestAccounting, "admit", broken)
+    status, body = send(_chat_loop(1, tip=""))
+    assert status == 402, body
+    assert not [h for h in send.headers if h[0].lower() == "retry-after"]
+    assert json.loads(body)["error"]["retryable"] is False
+    assert received == []
