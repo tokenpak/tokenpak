@@ -635,6 +635,7 @@ class Monitor:
             conn,
             "requests",
             (
+                ("session_id", "ALTER TABLE requests ADD COLUMN session_id TEXT DEFAULT ''"),
                 (
                     "guard_reservation_id",
                     "ALTER TABLE requests ADD COLUMN guard_reservation_id TEXT NOT NULL DEFAULT ''",
@@ -791,6 +792,10 @@ class Monitor:
             "ON requests(guard_ledger_key, guard_reservation_id) "
             "WHERE guard_reservation_id != ''"
         )
+        # Session and model reads sort by id. A second index column would hide
+        # the id order and make SQLite sort every matching row.
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_session ON requests(session_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_model ON requests(model)")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS budget_alerts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

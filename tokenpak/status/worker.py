@@ -155,11 +155,12 @@ def pending_version() -> str:
         return ""
 
 
-def refresh(directory: Path, proxy: str, routing_mode: str) -> None:
+def refresh(directory: Path, proxy: str, routing_mode: str) -> bool:
+    """Write the current session's status files; False when the proxy read failed."""
     global _last_written
     session = current_session()
     if not session:
-        return
+        return True
     snapshot = fetch_snapshot(session, proxy, routing_mode=routing_mode)
     pending = pending_version()
     # Cache key is validated by current_session before it reaches any path.
@@ -178,6 +179,7 @@ def refresh(directory: Path, proxy: str, routing_mode: str) -> None:
     if previous and previous[0] == directory and previous[1] != session:
         for suffix in (".line", ".json"):
             (cache / f"{previous[1]}{suffix}").unlink(missing_ok=True)
+    return not snapshot.failed
 
 
 def main() -> int:
@@ -208,8 +210,10 @@ def main() -> int:
                 # their original expiry; sleeping never makes old data fresh.
                 next_refresh = time.monotonic() + IDLE_REFRESH_SECONDS
                 previous = stamp
-                refresh(directory, proxy, routing)
-                retrying = False
+                # A read that timed out still costs the proxy a full
+                # evaluation, so new activity must not start another one
+                # before the deadline.
+                retrying = not refresh(directory, proxy, routing)
         except Exception as exc:
             # This process is a disposable display boundary. Never let an
             # unexpected observation error create a busy retry loop, and never

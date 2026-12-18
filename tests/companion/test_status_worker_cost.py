@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Work-count regressions for the launch-local status writer."""
 
+import socket
 from pathlib import Path
 
 import pytest
 
-from tokenpak.status import binding, worker
+from tokenpak.status import binding, snapshot, worker
 from tokenpak.status.snapshot import StatusSnapshot
 
 
@@ -49,3 +50,57 @@ def test_refresh_removes_only_its_previous_session_pair(bound):
     assert not (cache / "session-one.line").exists()
     assert (cache / "other.json").read_text() == "retained"
     assert (cache / "session-two.line").is_file()
+
+
+@pytest.mark.parametrize("answered, reads", [(False, 1), (True, 6)])
+def test_failed_read_waits_for_the_deadline(bound, monkeypatch, answered, reads):
+    """Regression: a timed-out read started another one at the next activity."""
+    calls = []
+
+    def fetch(session, proxy, **kwargs):
+        calls.append(session)
+        if answered:
+            return StatusSnapshot(session, 100)
+        return snapshot.fetch_snapshot(session, proxy, timeout=0.05)
+
+    polls = iter(range(6))
+    stamps = iter(range(100))
+    monkeypatch.setattr(worker, "fetch_snapshot", fetch)
+    monkeypatch.setattr(worker, "POLL_SECONDS", 0.0)
+    monkeypatch.setattr(worker.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(worker.os, "getppid", lambda: 4242)
+    monkeypatch.setattr(worker.InputWatch, "stamp", lambda self: (next(stamps),))
+    monkeypatch.setattr(worker.SessionLifetime, "alive", lambda self: next(polls, None) is not None)
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        monkeypatch.setenv("TOKENPAK_FORECAST_PROXY", f"http://127.0.0.1:{silent.getsockname()[1]}")
+        assert worker.main() == 0
+    assert len(calls) == reads
+
+
+def test_retry_starts_at_the_deadline(bound, monkeypatch):
+    calls = []
+
+    def fetch(session, *args, **kwargs):
+        calls.append(session)
+        return StatusSnapshot(session, 100, failed=len(calls) == 1)
+
+    polls = iter(range(3))
+    monkeypatch.setattr(worker, "fetch_snapshot", fetch)
+    monkeypatch.setattr(worker, "POLL_SECONDS", 0.0)
+    monkeypatch.setattr(worker, "IDLE_REFRESH_SECONDS", 0.0)
+    monkeypatch.setattr(worker.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(worker.os, "getppid", lambda: 4242)
+    monkeypatch.setattr(worker.SessionLifetime, "alive", lambda self: next(polls, None) is not None)
+    assert worker.main() == 0
+    assert len(calls) == 3
+
+
+def test_unanswered_read_is_marked_failed():
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        proxy = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        result = snapshot.fetch_snapshot("session-one", proxy, timeout=0.05)
+    assert result.failed is True
+    assert result.reason == "unavailable"
+    assert "failed" not in result.to_dict()
+    # Waiting for a session is not a failure: the first one shows at once.
+    assert snapshot.fetch_snapshot("", proxy).failed is False

@@ -46,6 +46,8 @@ class StatusSnapshot:
     routing_mode: str = "unknown"
     economics: SessionEconomics | None = None
     reason: str = "unavailable"
+    #: The proxy gave no usable answer. Not part of the published snapshot.
+    failed: bool = False
 
     def to_dict(self) -> dict:
         observed = self.economics
@@ -82,7 +84,7 @@ def fetch_snapshot(
     timeout: float = 0.5,
 ) -> StatusSnapshot:
     now = now or datetime.now(timezone.utc)
-    missing = StatusSnapshot(session_id, now.timestamp(), routing_mode)
+    missing = StatusSnapshot(session_id, now.timestamp(), routing_mode, failed=True)
     if not valid_session(session_id):
         return StatusSnapshot("", now.timestamp(), routing_mode, reason="waiting for session")
     try:
