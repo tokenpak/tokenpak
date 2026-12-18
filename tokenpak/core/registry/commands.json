@@ -575,18 +575,16 @@
     },
     {
       "command": "vault",
-      "tier": "free",
+      "tier": "enterprise",
       "category": "Governance",
-      "description": "Check vault index health and repair stale entries",
-      "aliases": [
-        "vault-health"
-      ],
-      "usage": "/tokenpak vault repair",
-      "detail": "Checks local vault index health and repairs stale or corrupted entries.",
+      "description": "Vault block management and encryption",
+      "aliases": [],
+      "usage": "/tokenpak vault [status|encrypt|rotate-key]",
+      "detail": "Manages encrypted vault storage, key rotation, and block-level access control.",
       "related": [
         "index",
-        "search",
-        "doctor"
+        "audit",
+        "compliance"
       ]
     },
     {
