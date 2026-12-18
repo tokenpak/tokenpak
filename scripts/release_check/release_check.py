@@ -314,19 +314,15 @@ def load_literal_baseline() -> set:
     return allowed
 
 
-_TOKENPAK_LITERAL_STR_RE = re.compile(r"\.tokenpak(?![A-Za-z0-9_])")
-_TOKENPAK_LITERAL_BYTES_RE = re.compile(rb"\.tokenpak(?![A-Za-z0-9_])")
-
-
 def _tree_has_tokenpak_literal(tree: ast.AST) -> bool:
-    """Return whether parsed Python contains a legacy-home ``.tokenpak`` literal value."""
+    """Return whether parsed Python contains a legacy-home literal value."""
     for node in ast.walk(tree):
         if not isinstance(node, ast.Constant):
             continue
         value = node.value
-        if isinstance(value, str) and _TOKENPAK_LITERAL_STR_RE.search(value):
+        if isinstance(value, str) and ".tokenpak" in value:
             return True
-        if isinstance(value, bytes) and _TOKENPAK_LITERAL_BYTES_RE.search(value):
+        if isinstance(value, bytes) and b".tokenpak" in value:
             return True
     return False
 

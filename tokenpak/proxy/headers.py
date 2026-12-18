@@ -101,7 +101,7 @@ def _is_internal_header(name: str) -> bool:
     Delegates to the single canonical namespace predicate so the forwarding
     boundary and the traffic classifier can never disagree on the strip set.
     """
-    from tokenpak.proxy.tokenpak_guard.classifier import is_internal_header
+    from tokenpak.proxy.spend_guard.classifier import is_internal_header
 
     return is_internal_header(name)
 
