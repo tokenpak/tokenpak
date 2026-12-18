@@ -705,7 +705,7 @@ def _safe_credential_source(src: Path) -> Path | None:
         return None
     try:
         parsed = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
         return None
     if not isinstance(parsed, dict):
         return None
