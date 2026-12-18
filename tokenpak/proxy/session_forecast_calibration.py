@@ -434,7 +434,7 @@ def _extend_corpus(conn: sqlite3.Connection, cached: _Corpus, after_id: int) -> 
     changed = {
         row[0]
         for row in conn.execute(
-            "SELECT DISTINCT session_id FROM requests WHERE id > ? "
+            "SELECT DISTINCT session_id FROM requests NOT INDEXED WHERE id > ? "
             "AND session_id IS NOT NULL AND TRIM(session_id) != ''",
             (after_id,),
         )

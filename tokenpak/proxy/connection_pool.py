@@ -555,7 +555,8 @@ class ConnectionPool:
         Returns the client and the key it is pooled under, which the caller
         passes to :meth:`_release_session_client`. A session's first client is
         pooled under *session_key* itself, later ones under ``<key>#2``, ``<key>#3``.
-        With *new_connection*, a new client replaces the idle one.
+        With *new_connection*, the session's idle clients are closed and the
+        request gets a new one.
         """
         with self._session_lock:
             unused: Optional[str] = None
@@ -897,7 +898,7 @@ class ConnectionPool:
         session_key : str, optional
             Groups the requests of a session, which reuse its connections.
         new_connection : bool
-            Do not reuse an idle connection of the session.
+            Close the session's idle connections and open a new one.
 
         Returns
         -------

@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
@@ -429,6 +430,24 @@ def test_no_turn_fails_when_the_provider_ends_connections(proxy, provider, heade
     for _ in range(3):
         assert _client_turn(proxy, provider, stream=stream, **header) == (200, REPLY)
     assert provider.connections == 3
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.parametrize("stream", [True, False])
+def test_retry_does_not_take_another_dead_connection(proxy, provider, stream):
+    """Connections of parallel requests can end together, as after a VPN change."""
+    count = UpstreamRetryPolicy().max_attempts + 1
+    request = {"stream": stream, "x-session-id": "parallel-session"}
+    provider.barrier = threading.Barrier(count)
+    with ThreadPoolExecutor(count) as clients:
+        turns = [clients.submit(_client_turn, proxy, provider, **request) for _ in range(count)]
+        assert [turn.result(timeout=20)[0] for turn in turns] == [200] * count
+    assert provider.connections == count
+
+    provider.barrier = None
+    provider.hangs_up = True
+    assert _client_turn(proxy, provider, **request) == (200, REPLY)
+    assert provider.connections == count + 1
 
 
 @pytest.mark.needs_proxy
