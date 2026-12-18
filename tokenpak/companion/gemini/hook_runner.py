@@ -139,6 +139,7 @@ def _queue_event(
     metadata: dict[str, Any],
     tokens_est: int | None = None,
     cost_est: float | None = None,
+    model: str = "",
 ) -> None:
     base_dir = _companion_config.journal_write_dir()
     db_path = base_dir / "journal.db"
@@ -154,6 +155,7 @@ def _queue_event(
             metadata_json=json.dumps(metadata, ensure_ascii=True),
             tokens_est=tokens_est,
             cost_est=cost_est,
+            model=model,
         )
         _db.request_async_pre_send_flush(base_dir)
     except Exception as exc:
@@ -221,6 +223,7 @@ def _check_budget_and_journal(
             },
             tokens_est=tokens_est,
             cost_est=cost_est,
+            model=model_name,
         )
         if tokens_est > 0 and os.environ.get("TOKENPAK_COMPANION_SHOW_COST", "1") != "0":
             parts = [f"tokenpak: ~{tokens_est:,} tokens", f"est ${cost_est:.4f}"]

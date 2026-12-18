@@ -86,9 +86,13 @@ class _PreSendJournal(TypedDict):
     metadata_json: str
 
 
-class _PreSendCost(TypedDict):
+class _PreSendCostRequired(TypedDict):
     input_tokens: int
     estimated_cost: float
+
+
+class _PreSendCost(_PreSendCostRequired, total=False):
+    model: str
 
 
 class _QueuedPreSendEvent(TypedDict):
@@ -194,15 +198,16 @@ COSTS_ESTIMATE_INDEX_DDL = (
 #: summing a monotonically growing series (the historical over-count).
 #: SQLite orders TEXT and BLOB above positive infinity (1e999). Those keys,
 #: positive infinity itself, and NULL in older schemas cannot block replay.
-#: Parameters: (timestamp, date, session_id, input_tokens, estimated_cost).
+#: Parameters: (timestamp, date, session_id, model, input_tokens, estimated_cost).
 COSTS_ESTIMATE_UPSERT_SQL = """
     INSERT INTO companion_costs
         (timestamp, date, session_id, model, input_tokens, cached_tokens,
          output_tokens, estimated_cost, kind)
-    VALUES (?, ?, ?, '', ?, 0, 0, ?, 'estimate')
+    VALUES (?, ?, ?, ?, ?, 0, 0, ?, 'estimate')
     ON CONFLICT(session_id, date) WHERE kind = 'estimate'
     DO UPDATE SET
         timestamp = excluded.timestamp,
+        model = CASE WHEN excluded.model != '' THEN excluded.model ELSE companion_costs.model END,
         input_tokens = excluded.input_tokens,
         estimated_cost = excluded.estimated_cost
     WHERE excluded.timestamp >= companion_costs.timestamp
@@ -364,6 +369,17 @@ def _pre_send_timestamp(value: object) -> float:
     return timestamp
 
 
+def _validate_cost_model(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("cost model must be a string")
+    cleaned = value.strip()
+    try:
+        cleaned.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("cost model cannot be encoded as UTF-8") from exc
+    return cleaned
+
+
 def queue_pre_send_event(
     base_dir: Path | str,
     *,
@@ -375,6 +391,7 @@ def queue_pre_send_event(
     metadata_json: str,
     tokens_est: int | None,
     cost_est: float | None,
+    model: str = "",
 ) -> Path:
     """Atomically enqueue one pre-send journal/cost intent.
 
@@ -413,7 +430,17 @@ def queue_pre_send_event(
         cost_est = float(cost_est)
         if tokens_est < 0 or not math.isfinite(cost_est) or cost_est < 0:
             raise ValueError("cost estimate values must be finite and non-negative")
+        clean_model = _validate_cost_model(model)
+        if not clean_model and isinstance(metadata.get("model"), str):
+            raw_meta_model = metadata["model"].strip()
+            try:
+                raw_meta_model.encode("utf-8")
+            except UnicodeEncodeError:
+                raw_meta_model = ""
+            clean_model = raw_meta_model
         cost = {"input_tokens": tokens_est, "estimated_cost": cost_est}
+        if clean_model:
+            cost["model"] = clean_model
 
     pending_dir = _pre_send_pending_dir(base_dir)
     pending_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -519,7 +546,11 @@ def _parse_pre_send_event(path: Path) -> _PreSendEvent:
         cost_est = float(cost.get("estimated_cost", -1))
         if tokens_est < 0 or not math.isfinite(cost_est) or cost_est < 0:
             raise ValueError("pending pre-send event has invalid cost values")
+        raw_cost_model = cost.get("model", "")
+        clean_cost_model = _validate_cost_model(raw_cost_model)
         clean_cost = {"input_tokens": tokens_est, "estimated_cost": cost_est}
+        if clean_cost_model:
+            clean_cost["model"] = clean_cost_model
 
     return {
         "path": path,
@@ -652,6 +683,7 @@ def flush_pre_send_events(base_dir: Path | str) -> int:
                                 event["timestamp"],
                                 event["date"],
                                 event["session_id"],
+                                cost.get("model", ""),
                                 cost["input_tokens"],
                                 round(cost["estimated_cost"], 6),
                             ),

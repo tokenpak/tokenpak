@@ -113,13 +113,20 @@ if [ "$BUDGET" != "0" ] && [ -n "$BUDGET" ]; then
     DAILY_TOTAL="0.0"
 
     # Truthful daily spend: per (session, day) sum actual rows when any
-    # exist (rows with a model are actuals), otherwise take the largest
-    # estimate — counts each message once instead of summing the cumulative
-    # pre-send estimate series plus actuals. Mirrors the python readers
-    # (companion/_sqlite.py DAILY_SPEND_SQL) without referencing the 'kind'
-    # column so it also works on not-yet-migrated databases.
+    # exist, otherwise take the largest estimate — counts each message once
+    # instead of summing the cumulative pre-send estimate series plus actuals.
+    # Mirrors companion/_sqlite.py DAILY_SPEND_SQL, falling back to the legacy
+    # model != '' heuristic on not-yet-migrated databases without a kind column.
     if [ -f "$BUDGET_DB" ] && command -v sqlite3 >/dev/null 2>&1; then
         DAILY_TOTAL=$(sqlite3 -cmd ".timeout 5000" "$BUDGET_DB" \
+            "SELECT COALESCE(SUM(session_spend), 0) FROM (
+                 SELECT CASE
+                     WHEN SUM(CASE WHEN COALESCE(kind, CASE WHEN model = '' THEN 'estimate' ELSE 'actual' END) = 'actual' THEN 1 ELSE 0 END) > 0
+                     THEN SUM(CASE WHEN COALESCE(kind, CASE WHEN model = '' THEN 'estimate' ELSE 'actual' END) = 'actual' THEN estimated_cost ELSE 0 END)
+                     ELSE MAX(estimated_cost)
+                 END AS session_spend
+                 FROM companion_costs WHERE date = '$TODAY' GROUP BY session_id
+             );" 2>/dev/null) || DAILY_TOTAL=$(sqlite3 -cmd ".timeout 5000" "$BUDGET_DB" \
             "SELECT COALESCE(SUM(session_spend), 0) FROM (
                  SELECT CASE
                      WHEN SUM(CASE WHEN model != '' THEN 1 ELSE 0 END) > 0
