@@ -1,7 +1,7 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-16T04:12:27Z",
-  "package_version": "1.35.0",
+  "generated_at": "2026-12-17T22:34:34Z",
+  "package_version": "1.36.0",
   "symbols": [
     {
       "module": "tokenpak",
@@ -713,7 +713,23 @@
     },
     {
       "module": "tokenpak.cli.commands.budget",
+      "name": "BudgetSettingsError"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "PeriodSpend"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
       "name": "SEP"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "SpendView"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "compare_share"
     },
     {
       "module": "tokenpak.cli.commands.budget",
@@ -737,7 +753,35 @@
     },
     {
       "module": "tokenpak.cli.commands.budget",
+      "name": "read_settings"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "report_monitor_path"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
       "name": "run_budget_cmd"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "settings_path"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "share_reached"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "spend_view"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "update_settings"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "validate_settings"
     },
     {
       "module": "tokenpak.cli.commands.cache_audit",
@@ -1237,7 +1281,15 @@
     },
     {
       "module": "tokenpak.cli.commands.last",
+      "name": "last_cmd"
+    },
+    {
+      "module": "tokenpak.cli.commands.last",
       "name": "run"
+    },
+    {
+      "module": "tokenpak.cli.commands.last",
+      "name": "run_last"
     },
     {
       "module": "tokenpak.cli.commands.license_cmd",
@@ -1396,6 +1448,10 @@
       "name": "cmd_sync"
     },
     {
+      "module": "tokenpak.cli.commands.models",
+      "name": "run_models"
+    },
+    {
       "module": "tokenpak.cli.commands.optimize",
       "name": "COMPRESSION_MODES"
     },
@@ -1406,6 +1462,10 @@
     {
       "module": "tokenpak.cli.commands.optimize",
       "name": "SEP"
+    },
+    {
+      "module": "tokenpak.cli.commands.optimize",
+      "name": "readonly_uri"
     },
     {
       "module": "tokenpak.cli.commands.optimize",
@@ -1710,6 +1770,10 @@
     {
       "module": "tokenpak.cli.commands.setup",
       "name": "run_setup_cmd"
+    },
+    {
+      "module": "tokenpak.cli.commands.stats",
+      "name": "run_stats"
     },
     {
       "module": "tokenpak.cli.commands.status",
@@ -10701,6 +10765,14 @@
     },
     {
       "module": "tokenpak.proxy.forecast_endpoint",
+      "name": "output_limit"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_endpoint",
+      "name": "request_parts"
+    },
+    {
+      "module": "tokenpak.proxy.forecast_endpoint",
       "name": "resolve_default_session_id"
     },
     {
@@ -12969,7 +13041,15 @@
     },
     {
       "module": "tokenpak.proxy.token_cache",
+      "name": "cache_stats"
+    },
+    {
+      "module": "tokenpak.proxy.token_cache",
       "name": "count_tokens"
+    },
+    {
+      "module": "tokenpak.proxy.token_cache",
+      "name": "counter_name"
     },
     {
       "module": "tokenpak.proxy.tool_schema_registry",
