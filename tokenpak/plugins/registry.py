@@ -11,6 +11,32 @@ from tokenpak.plugins.base import CompressorPlugin
 
 logger = logging.getLogger(__name__)
 
+#: Largest legacy ``tokenpak.config.json`` read to decide whether to warn.
+_LEGACY_CONFIG_MAX_BYTES = 1_048_576
+
+
+def _warn_ignored_legacy_plugins(legacy_path: Path) -> None:
+    """Warn when a working-directory ``tokenpak.config.json`` lists plugins.
+
+    The file is only read to decide whether to warn: nothing in it is
+    imported. Any read or parse failure is silent, because the file is not
+    used.
+    """
+    try:
+        if not legacy_path.is_file() or legacy_path.stat().st_size > _LEGACY_CONFIG_MAX_BYTES:
+            return
+        data = json.loads(legacy_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return
+    plugin_list = data.get("plugins") if isinstance(data, dict) else None
+    if isinstance(plugin_list, list) and plugin_list:
+        logger.warning(
+            "Ignoring the plugins list in %s: plugins are no longer loaded from a "
+            "tokenpak.config.json in the working directory. Move the list to "
+            "config.yaml under 'plugins.enabled' or set TOKENPAK_PLUGINS.",
+            legacy_path,
+        )
+
 
 class PluginRegistry:
     """Registry for CompressorPlugin subclasses."""
@@ -82,11 +108,13 @@ class PluginRegistry:
             self._load_plugin_path(path)
 
     def _discover_from_config(self) -> None:
-        """Load plugins from config.yaml ``plugins.enabled`` (or legacy ``tokenpak.config.json``).
+        """Load plugins from config.yaml ``plugins.enabled``.
 
-        Resolution order:
-          1. config.yaml ``plugins.enabled`` list (canonical)
-          2. Legacy ``tokenpak.config.json`` ``plugins`` key in CWD (backward compat)
+        A ``tokenpak.config.json`` in the current working directory is never
+        used to import plugins. Importing a module runs its code, and the
+        working directory of a process that imports ``tokenpak.proxy.config``
+        can be any checkout, so a file there must not choose code to run. When
+        such a file still lists plugins, a warning says where to move them.
         """
         from tokenpak.core.config_loader import get as config_get
 
@@ -103,21 +131,8 @@ class PluginRegistry:
         except Exception as exc:
             logger.debug("Could not read plugins.enabled from config.yaml: %s", exc)
 
-        # 2. Legacy fallback: tokenpak.config.json in CWD (migration support)
-        legacy_path = Path("tokenpak.config.json")
-        if legacy_path.exists():
-            try:
-                data = json.loads(legacy_path.read_text())
-                plugin_list = data.get("plugins", [])
-                if isinstance(plugin_list, list) and plugin_list:
-                    logger.warning(
-                        "tokenpak.config.json is deprecated — move plugins list to "
-                        "config.yaml under 'plugins.enabled' key"
-                    )
-                    for path in plugin_list:
-                        self._load_plugin_path(path)
-            except (json.JSONDecodeError, OSError) as exc:
-                logger.warning("Could not read tokenpak.config.json: %s — skipping", exc)
+        # 2. A legacy tokenpak.config.json in the working directory is ignored.
+        _warn_ignored_legacy_plugins(Path("tokenpak.config.json"))
 
     # ------------------------------------------------------------------
     # Retrieval

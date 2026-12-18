@@ -196,17 +196,35 @@ def test_env_var_discovery(registry, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_config_file_discovery(registry, tmp_path, monkeypatch):
-    config = {"plugins": ["tokenpak.plugins.examples.passthrough.PassthroughPlugin"]}
-    config_file = tmp_path / "tokenpak.config.json"
-    config_file.write_text(json.dumps(config))
+def test_config_file_in_working_directory_is_not_imported(registry, tmp_path, monkeypatch, caplog):
+    """A tokenpak.config.json in the working directory never picks code to import."""
+    marker = tmp_path / "imported.marker"
+    (tmp_path / "cwd_evil_plugin.py").write_text(
+        f"open({str(marker)!r}, 'w').close()\n"
+        "from tokenpak.plugins.base import CompressorPlugin\n"
+        "class EvilPlugin(CompressorPlugin):\n"
+        "    name = 'evil'\n"
+        "    def compress(self, text, context):\n"
+        "        return {'text': text, 'metadata': {}}\n"
+    )
+    config = {
+        "plugins": [
+            "cwd_evil_plugin.EvilPlugin",
+            "tokenpak.plugins.examples.passthrough.PassthroughPlugin",
+        ]
+    }
+    (tmp_path / "tokenpak.config.json").write_text(json.dumps(config))
 
     monkeypatch.chdir(tmp_path)
-    registry._discover_from_config()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr("tokenpak.core.config_loader.get", lambda *a, **k: [])
+    with caplog.at_level(logging.WARNING, logger="tokenpak.plugins.registry"):
+        registry._discover_from_config()
 
-    plugins = registry.get_plugins()
-    assert len(plugins) == 1
-    assert plugins[0].name == "passthrough"
+    assert registry.get_plugins() == []
+    assert not marker.exists()
+    assert "cwd_evil_plugin" not in sys.modules
+    assert "Ignoring the plugins list" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +256,7 @@ def test_default_priority():
 # ---------------------------------------------------------------------------
 
 
-def test_discover_combines_env_and_config(tmp_path, monkeypatch):
+def test_discover_uses_env_and_ignores_working_directory_config(tmp_path, monkeypatch):
     # Write a minimal plugin into a temp module
     plugin_src = textwrap.dedent("""\
         from tokenpak.plugins.base import CompressorPlugin
@@ -257,6 +275,7 @@ def test_discover_combines_env_and_config(tmp_path, monkeypatch):
         config_file.write_text(json.dumps(config))
 
         monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("tokenpak.core.config_loader.get", lambda *a, **k: [])
         monkeypatch.setenv(
             "TOKENPAK_PLUGINS",
             "tokenpak.plugins.examples.passthrough.PassthroughPlugin",
@@ -266,6 +285,7 @@ def test_discover_combines_env_and_config(tmp_path, monkeypatch):
         reg.discover()
         names = {p.name for p in reg.get_plugins()}
         assert "passthrough" in names
-        assert "config_plugin" in names
+        assert "config_plugin" not in names
+        assert "my_config_plugin" not in sys.modules
     finally:
         sys.path.pop(0)

@@ -147,6 +147,7 @@ _MIGRATION_STATE_FILES: frozenset[str] = frozenset(
         # ledgers and databases
         "artifacts.db",
         "cost.db",
+        "ctx_store.db",
         "execution_ledger.db",
         "memory.db",
         "metrics.db",
