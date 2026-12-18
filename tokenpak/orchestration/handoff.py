@@ -1,13 +1,13 @@
 """tokenpak.orchestration.handoff — Context handoff between agents.
 
 Allows agents to pass context references, summaries, and next steps
-to each other. Handoffs are stored as JSON in ~/.tokenpak/handoffs/.
+to each other. Handoffs are stored as JSON in ``<tokenpak_home>/handoffs/``.
 
 Public API:
     manager = HandoffManager()
     handoff = manager.create_handoff(
-        from_agent="cali",
-        to_agent="sue",
+        from_agent="planner",
+        to_agent="reviewer",
         context_refs=[ContextRef(type="file", path="/path/to/file")],
         what_was_done="Implemented X",
         whats_next="Review Y",
@@ -15,24 +15,30 @@ Public API:
     handoff = manager.receive_handoff(handoff.id)   # validate refs
     handoff = manager.apply_handoff(handoff.id)     # load context, mark applied
     manager.expire_stale()                          # auto-expire past TTL
-    handoffs = manager.list_handoffs(to_agent="sue")
+    handoffs = manager.list_handoffs(to_agent="reviewer")
 """
 
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import List, Mapping, Optional, TypeAlias, Union, cast
+from typing import Iterable, List, Mapping, Optional, TypeAlias, Union, cast
 
 from tokenpak import _paths
 
 DEFAULT_HANDOFF_DIR = _paths.write_home() / "handoffs"
 DEFAULT_TTL_HOURS = 24
-REGISTERED_AGENTS = {"cali", "sue", "trix", "operator"}
+# Optional allowlist of agent IDs. Empty by default so any non-empty agent name
+# is accepted unless configured via TOKENPAK_REGISTERED_AGENTS or
+# HandoffManager(allowed_agents=...).
+REGISTERED_AGENTS: set[str] = {
+    a.strip() for a in os.environ.get("TOKENPAK_REGISTERED_AGENTS", "").split(",") if a.strip()
+}
 
 JsonValue: TypeAlias = Union[
     None,
@@ -170,9 +176,18 @@ def _generate_summary(what_was_done: str, whats_next: str, relevant_files: List[
 class HandoffManager:
     """Manage context handoffs between agents."""
 
-    def __init__(self, handoff_dir: Optional[Path] = None):
+    def __init__(
+        self,
+        handoff_dir: Optional[Path] = None,
+        allowed_agents: Optional[Iterable[str]] = None,
+    ):
         self.handoff_dir = Path(handoff_dir) if handoff_dir else DEFAULT_HANDOFF_DIR
         self.handoff_dir.mkdir(parents=True, exist_ok=True)
+        self.allowed_agents: Optional[set[str]] = (
+            {str(a).strip() for a in allowed_agents if str(a).strip()}
+            if allowed_agents is not None
+            else None
+        )
 
     def _path_for(self, handoff_id: str) -> Path:
         return self.handoff_dir / f"{handoff_id}.json"
@@ -207,16 +222,22 @@ class HandoffManager:
         """Create a new handoff and persist it to disk.
 
         Raises:
-            ValueError: if from_agent or to_agent are not registered agents.
+            ValueError: if from_agent or to_agent are empty or disallowed by
+                ``allowed_agents`` / ``REGISTERED_AGENTS`` when configured.
         """
-        if from_agent not in REGISTERED_AGENTS:
-            raise ValueError(
-                f"Unknown from_agent '{from_agent}'. Registered: {sorted(REGISTERED_AGENTS)}"
-            )
-        if to_agent not in REGISTERED_AGENTS:
-            raise ValueError(
-                f"Unknown to_agent '{to_agent}'. Registered: {sorted(REGISTERED_AGENTS)}"
-            )
+        if not isinstance(from_agent, str) or not from_agent.strip():
+            raise ValueError("from_agent must be a non-empty string")
+        if not isinstance(to_agent, str) or not to_agent.strip():
+            raise ValueError("to_agent must be a non-empty string")
+
+        allowlist = self.allowed_agents if self.allowed_agents is not None else REGISTERED_AGENTS
+        if allowlist:
+            if from_agent not in allowlist:
+                raise ValueError(
+                    f"Unknown from_agent '{from_agent}'. Registered: {sorted(allowlist)}"
+                )
+            if to_agent not in allowlist:
+                raise ValueError(f"Unknown to_agent '{to_agent}'. Registered: {sorted(allowlist)}")
 
         refs = context_refs or []
         files = relevant_files or []

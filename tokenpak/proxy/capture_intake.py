@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in response-egress capture intake (OSS side of MultiPak Pro capture).
+"""Opt-in response-egress capture intake (OSS side of PakRecall Pro capture).
 
-This is the OSS half of the MultiPak Pro response→Interaction-Pak path
-(the MultiPak Pro capture pipeline; OSS-contract-first — the OSS proxy never
+This is the OSS half of the PakRecall Pro response→Interaction-Pak path
+(the PakRecall Pro capture pipeline; OSS-contract-first — the OSS proxy never
 depends on the Pro daemon and always works without it). Its single job
 is to **forward** an opt-in-flagged model response to the loopback Pro daemon's
 ``POST /pak/v1/promote`` endpoint. It does the absolute minimum so the

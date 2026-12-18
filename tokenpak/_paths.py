@@ -287,7 +287,7 @@ def read_migration_receipt(*, preserve_decimal_text: bool = False) -> Optional[d
             migration_receipt_path().read_text(encoding="utf-8"),
             parse_float=str if preserve_decimal_text else None,
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -302,7 +302,7 @@ def migration_unresolved(receipt: Optional[dict[str, Any]]) -> int:
 
 
 def _migration_unresolved_count(receipt: Optional[dict[str, Any]]) -> Optional[int]:
-    """Return the unresolved count, or None if a malformed count has no list fallback.
+    """Return the unresolved count, or None when completion cannot be verified.
 
     Receipts written before the ``unresolved`` list existed carry only the
     per-action ``summary``; their conflict count is the best record there is.
@@ -328,6 +328,8 @@ def _migration_unresolved_count(receipt: Optional[dict[str, Any]]) -> Optional[i
         return listed_count
     if conflicts < 0:
         return listed_count
+    if conflicts == 0 and listed_count is None and "unresolved" in receipt:
+        return None
     return max(listed_count or 0, conflicts)
 
 

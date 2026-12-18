@@ -437,9 +437,13 @@ class TestWorkerLifecycle:
     def test_supervisor_exits_before_first_inventory(self):
         # The supervisor starts a long-lived worker and exits before readiness
         # is checked or any process list is taken.
+        # A Windows venv redirector remains alive while its Python process
+        # runs. Use the base interpreter for this stdlib-only worker so the
+        # fixture really leaves exactly one live job member.
         supervisor = (
             "import subprocess, sys; "
-            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)', "
+            "python = getattr(sys, '_base_executable', None) or sys.executable; "
+            "subprocess.Popen([python, '-c', 'import time; time.sleep(90)', "
             "'--multiprocessing-fork'])"
         )
         with _windows_server([sys.executable, "-c", supervisor]) as (proc, job):
