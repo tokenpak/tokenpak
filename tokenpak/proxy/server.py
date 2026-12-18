@@ -74,6 +74,7 @@ __all__ = (
 
 
 import asyncio
+import functools
 import gzip
 import hmac
 import json
@@ -762,19 +763,23 @@ def _is_codex_credential_target(url: object) -> bool:
     return scheme == "https" and _host_in_domains(hostname, _CODEX_CREDENTIAL_DOMAINS)
 
 
-def _local_host_names(bind_host: object) -> set[str]:
-    names = {"localhost"}
-    for candidate in (bind_host, socket.gethostname()):
-        normalized = _normalize_policy_host(candidate)
+@functools.lru_cache(maxsize=1)
+def _machine_host_names() -> frozenset[str]:
+    """Return this machine's host name and FQDN, looked up once per process.
+
+    ``socket.getfqdn`` asks the resolver and can block for seconds where the
+    machine name does not resolve, so it never runs per request. A lookup
+    that fails only narrows the set.
+    """
+    names: set[str] = set()
+    for lookup in (socket.gethostname, socket.getfqdn):
+        try:
+            normalized = _normalize_policy_host(lookup())
+        except Exception:  # noqa: BLE001 - resolver failure only narrows the set
+            continue
         if normalized:
             names.add(normalized)
-    try:
-        fqdn = _normalize_policy_host(socket.getfqdn())
-    except Exception:  # noqa: BLE001 - resolver failure only narrows the list
-        fqdn = ""
-    if fqdn:
-        names.add(fqdn)
-    return names
+    return frozenset(names)
 
 
 def _local_host_header_allowed(
@@ -805,10 +810,15 @@ def _local_host_header_allowed(
     host = parts[0]
     if _ip_literal(host) is not None:
         return True
-    if host.endswith(".localhost") or host in _local_host_names(bind_host):
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    bind_name = _normalize_policy_host(bind_host)
+    if bind_name and host == bind_name:
         return True
     env_exact, env_suffixes = _env_host_entries(_HOST_ALLOW_ENV)
     if host in env_exact or _host_in_domains(host, env_suffixes):
+        return True
+    if host in _machine_host_names():
         return True
     return not _is_metadata_target(host) and host in _forward_allowlist(intercept_hosts)
 
