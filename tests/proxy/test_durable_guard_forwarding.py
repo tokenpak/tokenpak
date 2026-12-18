@@ -435,7 +435,15 @@ def test_alternate_backend_is_covered_before_delegation(domain, monkeypatch):
         handler.end_headers()
 
     monkeypatch.setattr(server_module._ProxyHandler, "_handle_claude_code_backend", alternate)
-    assert _send(domain, headers={"X-TokenPak-Backend": "claude-code"})[0] == 200
+    # The backend is off by default (TPK-003); it runs only when opted in
+    # and the request carries the proxy auth token.
+    monkeypatch.setenv("TOKENPAK_CLAUDE_CODE_BACKEND", "1")
+    monkeypatch.setenv("TOKENPAK_PROXY_AUTH_TOKEN", "backend-test-token")
+    headers = {
+        "X-TokenPak-Backend": "claude-code",
+        "Authorization": "Bearer backend-test-token",
+    }
+    assert _send(domain, headers=headers)[0] == 200
     assert called and not domain[3]
     assert "forward_usage_unresolved" in _settled_snapshot(domain)[1]["reason_codes"]
 

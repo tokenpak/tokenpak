@@ -1,3 +1,4 @@
+import hashlib
 import http.client
 import json
 import sqlite3
@@ -10,6 +11,8 @@ from tokenpak.proxy import config, router
 from tokenpak.proxy.server import ProxyServer
 
 pytestmark = pytest.mark.needs_proxy
+
+SHARED_SYSTEM = "You are a test assistant. " * 12
 
 
 def test_proxy_persists_cache_invalidation_on_legacy_db(tmp_path, monkeypatch, stub_upstream):
@@ -49,7 +52,9 @@ def test_proxy_persists_cache_invalidation_on_legacy_db(tmp_path, monkeypatch, s
     )
     proxy.start(blocking=False)
     try:
-        for system in ("before", "after"):
+        # A shared opening keeps both requests on one tracking key
+        # (session, model, system prefix); only the tail changes.
+        for system in (SHARED_SYSTEM + "before", SHARED_SYSTEM + "after"):
             payload = json.dumps(
                 {
                     "model": "claude-sonnet-4-6",
@@ -85,7 +90,18 @@ def test_proxy_persists_cache_invalidation_on_legacy_db(tmp_path, monkeypatch, s
     legacy_query = "SELECT timestamp, model FROM requests WHERE id = 1"
     with closing(sqlite3.connect(db_path)) as conn:
         events = conn.execute(event_query).fetchall()
-        assert events == [(session_id, "system_changed", '"before"', '"after"')]
+        assert [row[:2] for row in events] == [(session_id, "system_changed")]
+        before, after = (json.loads(value) for value in events[0][2:])
+        for value, text in ((before, SHARED_SYSTEM + "before"), (after, SHARED_SYSTEM + "after")):
+            raw = json.dumps(text).encode()
+            assert value == {
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw),
+                "tokens_est": (len(raw) + 3) // 4,
+                "blocks": None,
+                "changed_block_index": None,
+            }
+        assert "before" not in events[0][2] and "after" not in events[0][3]
         legacy = conn.execute(legacy_query).fetchall()
         assert legacy == [("2020-01-01T00:00:00", "legacy-model")]
         indexes = conn.execute("PRAGMA index_list(cache_invalidator_events)").fetchall()

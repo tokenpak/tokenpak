@@ -206,7 +206,9 @@ class TestShutdown:
         server, port = live_proxy
         server.proxy_server.shutdown.begin()
 
-        status, data = _get("http://example.invalid/", port)
+        # A provider host passes the forward-proxy allowlist (TPK-001), so
+        # the shutdown gate answers; nothing is sent upstream.
+        status, data = _get("http://api.anthropic.com/", port)
 
         assert status == 503
         assert data["error"]["type"] == "service_unavailable"

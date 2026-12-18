@@ -74,7 +74,9 @@ __all__ = (
 
 
 import asyncio
+import functools
 import gzip
+import hmac
 import json
 import logging
 import os
@@ -159,6 +161,9 @@ from .passthrough import (
     PassthroughConfig,
     _classify_route,
     validate_auth,
+)
+from .proxy_auth import (
+    PROXY_AUTH_ENV_VAR as _PROXY_AUTH_ENV_VAR,
 )
 from .proxy_auth import (
     check_proxy_auth as _check_proxy_auth,
@@ -480,6 +485,342 @@ def _is_client_disconnect_error(exc: BaseException) -> bool:
     against the provider circuit breaker.
     """
     return isinstance(exc, (BrokenPipeError, ConnectionResetError))
+
+
+# ---------------------------------------------------------------------------
+# Forward-proxy target and Host-header policy (TPK-001)
+# ---------------------------------------------------------------------------
+
+# Cloud metadata endpoints. The forward proxy never reaches them, even when
+# an operator allowlists them. Addresses are compared after canonicalization,
+# so integer, hex, IPv4-mapped and NAT64 spellings are refused as well.
+_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+_METADATA_ADDRESSES = frozenset(
+    {"169.254.169.254", "169.254.170.2", "fd00:ec2::254", "100.100.100.200"}
+)
+# Provider domains whose subdomains may be reached through the forward proxy
+# on the standard ports without being listed one by one. Reaching a host
+# never attaches credentials: those follow each credential's own scope.
+_FORWARD_PROVIDER_DOMAINS = ("anthropic.com", "openai.com", "chatgpt.com", "googleapis.com")
+# Ports a provider host may be reached on when no list names another one.
+_STANDARD_PORTS = frozenset({80, 443})
+# Comma- or space-separated hosts an operator adds to the forward-proxy
+# allowlist. ``host:port`` allows that port only, a bare host allows any
+# port, and an entry starting with "." allows the subdomains of a domain on
+# the standard ports.
+_FORWARD_ALLOW_ENV = "TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS"
+# Comma- or space-separated extra names accepted in the Host header of a
+# request to a local endpoint, such as a DNS name that reaches this proxy.
+_HOST_ALLOW_ENV = "TOKENPAK_ALLOWED_HOSTS"
+# Opt-in flag for the deprecated ``X-TokenPak-Backend: claude-code`` route.
+_CLAUDE_CODE_BACKEND_ENV = "TOKENPAK_CLAUDE_CODE_BACKEND"
+# Codex OAuth credentials are only ever sent over HTTPS to these hosts and
+# their subdomains.
+_CODEX_CREDENTIAL_DOMAINS = ("chatgpt.com", "openai.com")
+
+
+def _normalize_policy_host(value: object) -> str:
+    """Return a lower-case hostname for policy checks, or ``""`` when invalid."""
+    from .router import normalize_hostname
+
+    if not isinstance(value, str):
+        return ""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    text = value.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if ":" in text and "/" not in text and "[" not in text:
+        # A bare IPv6 address; the URL parser would read its last group as a port.
+        address = _ip_literal(text)
+        if address is not None:
+            return str(address)
+    return normalize_hostname(value)
+
+
+def _policy_host_port(value: object) -> tuple[str, int | None]:
+    """Return ``(host, port)`` of a URL or ``host[:port]`` value.
+
+    A URL without an explicit port takes its scheme's default port. The port
+    is ``None`` when the value names none, and the host is ``""`` when the
+    value is invalid or its port is out of range.
+    """
+    from urllib.parse import urlsplit
+
+    host = _normalize_policy_host(value)
+    if not host:
+        return "", None
+    text = str(value).strip()
+    if _ip_literal(text.removeprefix("[").removesuffix("]")) is not None:
+        return host, None  # a bare address names no port
+    has_scheme = "://" in text
+    try:
+        parsed = urlsplit(text if has_scheme or text.startswith("//") else f"//{text}")
+        port = parsed.port
+    except (TypeError, ValueError):
+        return "", None
+    if port is None and has_scheme:
+        port = {"http": 80, "https": 443}.get(parsed.scheme.lower())
+    if port is not None and not 1 <= port <= 65535:
+        return "", None
+    return host, port
+
+
+def _env_host_entries(name: str) -> tuple[dict[str, frozenset[int] | None], tuple[str, ...]]:
+    """Return ``{host: ports}`` and dot-prefixed suffixes from a host-list variable.
+
+    ``ports`` is ``None`` for a bare host, which allows any port.
+    """
+    exact: dict[str, frozenset[int] | None] = {}
+    suffixes: list[str] = []
+    raw = os.environ.get(name, "")
+    for entry in raw.replace(",", " ").split():
+        if entry.startswith("."):
+            host = _normalize_policy_host(entry[1:])
+            if host:
+                suffixes.append(host)
+            continue
+        host, port = _policy_host_port(entry)
+        if host:
+            _add_ports(exact, host, None if port is None else frozenset({port}))
+    return exact, tuple(suffixes)
+
+
+def _add_ports(
+    allowed: dict[str, frozenset[int] | None], host: str, ports: frozenset[int] | None
+) -> None:
+    """Merge *ports* for *host* into *allowed*; ``None`` (any port) wins."""
+    if not host:
+        return
+    if host in allowed:
+        current = allowed[host]
+        allowed[host] = None if current is None or ports is None else current | ports
+    else:
+        allowed[host] = ports
+
+
+def _host_in_domains(host: str, domains: Collection[str]) -> bool:
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def _ip_literal(host: str) -> Any:
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+def _canonical_address(host: str) -> Any:
+    """Return the IP address *host* denotes, or ``None`` for a host name.
+
+    Integer, hex, octal and short IPv4 spellings (which resolvers accept) and
+    IPv4-mapped, NAT64 and 6to4 IPv6 addresses yield the IPv4 address.
+    """
+    import ipaddress
+
+    address = _ip_literal(host)
+    if address is None:
+        if host and host[0].isdigit() and all(c in "0123456789abcdefx." for c in host):
+            try:
+                address = ipaddress.IPv4Address(socket.inet_aton(host))
+            except (OSError, ValueError):
+                return None
+        else:
+            return None
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return address.ipv4_mapped
+        if address in ipaddress.IPv6Network("64:ff9b::/96"):
+            return ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+        if address.sixtofour is not None:
+            return address.sixtofour
+    return address
+
+
+def _is_metadata_target(host: str) -> bool:
+    """Return True for a metadata host name or any link-local/metadata address."""
+    if host in _METADATA_HOSTS:
+        return True
+    address = _canonical_address(host)
+    if address is None:
+        return False
+    return str(address) in _METADATA_ADDRESSES or address.is_link_local
+
+
+def _forward_allowlist(
+    intercept_hosts: Collection[str] | None,
+) -> dict[str, frozenset[int] | None]:
+    """Return ``{host: ports}`` the forward proxy may reach (``None`` = any port).
+
+    Intercepted hosts under the built-in provider domains (anthropic.com,
+    openai.com, chatgpt.com, googleapis.com) use the standard ports only.
+    Configured upstream routes and custom providers use the port of their
+    own URL, even though configuration also adds custom provider hosts to
+    ``INTERCEPT_HOSTS``. Any other intercepted host was added on purpose, by
+    an embedder or by the ``intercept_hosts`` argument, so it may use any
+    port. ``TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS`` adds the operator's
+    entries. Metadata and link-local targets are refused by
+    :func:`_forward_target_allowed` whatever this list holds.
+    """
+    allowed: dict[str, frozenset[int] | None] = {}
+    try:
+        from .config import REGISTERED_CUSTOM_PROVIDERS, UPSTREAM_ROUTES
+    except Exception:  # noqa: BLE001 - config import failure only narrows the list
+        REGISTERED_CUSTOM_PROVIDERS, UPSTREAM_ROUTES = [], {}
+    try:
+        custom_hosts = {
+            _normalize_policy_host(getattr(provider, "hostname", ""))
+            for provider in REGISTERED_CUSTOM_PROVIDERS
+        }
+    except Exception:  # noqa: BLE001 - an unreadable provider list opens nothing
+        REGISTERED_CUSTOM_PROVIDERS, custom_hosts = [], set()
+    sources: list[Collection[str]] = [INTERCEPT_HOSTS]
+    if intercept_hosts is not None:
+        sources.append(intercept_hosts)
+    for source in sources:
+        for entry in source:
+            host = _normalize_policy_host(entry)
+            if not host:
+                continue
+            if _host_in_domains(host, _FORWARD_PROVIDER_DOMAINS):
+                _add_ports(allowed, host, _STANDARD_PORTS)
+            elif host not in custom_hosts:
+                _add_ports(allowed, host, None)
+    try:
+        for upstream in UPSTREAM_ROUTES.values():
+            host, port = _policy_host_port(upstream)
+            if host and port is not None:
+                _add_ports(allowed, host, frozenset({port}))
+        for provider in REGISTERED_CUSTOM_PROVIDERS:
+            host = _normalize_policy_host(getattr(provider, "hostname", ""))
+            port = getattr(provider, "effective_port", None)
+            if host and isinstance(port, int) and not isinstance(port, bool):
+                _add_ports(allowed, host, frozenset({port}))
+    except Exception:  # noqa: BLE001 - a malformed route or provider only narrows the list
+        pass
+    env_exact, _ = _env_host_entries(_FORWARD_ALLOW_ENV)
+    for host, ports in env_exact.items():
+        _add_ports(allowed, host, ports)
+    return allowed
+
+
+def _forward_target_allowed(
+    host: object,
+    intercept_hosts: Collection[str] | None = None,
+    port: object = 443,
+) -> bool:
+    """Return True when the forward proxy may connect to *host* on *port*.
+
+    The host must be a configured provider or custom-provider host on its
+    port, a subdomain of a known provider domain on a standard port, a host
+    the proxy was built to intercept, or an entry of
+    ``TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS``. IP literals (loopback, private
+    and the rest) are reached only when one of those lists names them
+    exactly. Cloud metadata endpoints and link-local addresses are always
+    refused.
+    """
+    normalized = _normalize_policy_host(host)
+    if not normalized or _is_metadata_target(normalized):
+        return False
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        return False
+    allowed = _forward_allowlist(intercept_hosts)
+    if normalized in allowed:
+        ports = allowed[normalized]
+        return ports is None or port in ports
+    if _canonical_address(normalized) is not None:
+        return False
+    if port not in _STANDARD_PORTS:
+        return False
+    if _host_in_domains(normalized, _FORWARD_PROVIDER_DOMAINS):
+        return True
+    _, env_suffixes = _env_host_entries(_FORWARD_ALLOW_ENV)
+    return _host_in_domains(normalized, env_suffixes)
+
+
+def _is_codex_credential_target(url: object) -> bool:
+    """Return True only for an HTTPS URL whose host is a Codex/OpenAI host."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url)
+        scheme = parsed.scheme.lower()
+        hostname = (parsed.hostname or "").rstrip(".").lower()
+    except (ValueError, TypeError):
+        return False
+    return scheme == "https" and _host_in_domains(hostname, _CODEX_CREDENTIAL_DOMAINS)
+
+
+@functools.lru_cache(maxsize=1)
+def _machine_host_names() -> frozenset[str]:
+    """Return this machine's host name and FQDN, looked up once per process.
+
+    ``socket.getfqdn`` asks the resolver and can block for seconds where the
+    machine name does not resolve, so it never runs per request. A lookup
+    that fails only narrows the set.
+    """
+    names: set[str] = set()
+    for lookup in (socket.gethostname, socket.getfqdn):
+        try:
+            normalized = _normalize_policy_host(lookup())
+        except Exception:  # noqa: BLE001 - resolver failure only narrows the set
+            continue
+        if normalized:
+            names.add(normalized)
+    return frozenset(names)
+
+
+def _local_host_header_allowed(
+    value: object,
+    *,
+    bind_host: object = "",
+    intercept_hosts: Collection[str] | None = None,
+) -> bool:
+    """Return True when a Host header may address a local proxy endpoint.
+
+    Accepts IP literals, ``localhost`` and ``*.localhost``, the bind host,
+    this machine's host name, the exact hosts the proxy forwards to, and
+    names listed in ``TOKENPAK_ALLOWED_HOSTS``. Any other name, including a
+    subdomain of a provider domain, is refused, which stops a DNS-rebinding
+    page from reading local endpoints through its own name.
+    """
+    from .router import _host_header_parts
+
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    parts = _host_header_parts(value)
+    if parts is None:
+        return False
+    host = parts[0]
+    if _ip_literal(host) is not None:
+        return True
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    bind_name = _normalize_policy_host(bind_host)
+    if bind_name and host == bind_name:
+        return True
+    env_exact, env_suffixes = _env_host_entries(_HOST_ALLOW_ENV)
+    if host in env_exact or _host_in_domains(host, env_suffixes):
+        return True
+    if host in _machine_host_names():
+        return True
+    return not _is_metadata_target(host) and host in _forward_allowlist(intercept_hosts)
 
 
 # ---------------------------------------------------------------------------
@@ -1100,6 +1441,84 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     break
         return True
 
+    def _admit_request(self) -> bool:
+        """Run the proxy auth gate, then the request-target policy (TPK-001)."""
+        if not self._enforce_proxy_auth():
+            return False
+        return self._enforce_request_target()
+
+    def _send_policy_refusal(self, status: int, error_type: str, message: str) -> None:
+        body = json.dumps({"error": {"type": error_type, "message": message}}).encode()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if getattr(self, "command", None) != "HEAD":
+                self.wfile.write(body)
+        except Exception:
+            pass
+        self.close_connection = True
+
+    def _enforce_request_target(self) -> bool:
+        """Refuse forward-proxy targets and Host names outside the policy.
+
+        An absolute-form request (``POST http://host/...``) may only reach a
+        provider host, a configured custom provider, a host the server was
+        built to intercept, or a host in ``TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS``.
+        Any other request addresses a local endpoint, so its ``Host`` header
+        must name this proxy (see ``_local_host_header_allowed``). CONNECT
+        targets are checked in :meth:`do_CONNECT`.
+        """
+        ps = self._ps
+        intercept_hosts = getattr(ps, "_intercept_hosts", None)
+        path = self.path
+        if getattr(self, "command", None) == "CONNECT":
+            return True
+        if isinstance(path, str) and path.startswith("http"):
+            try:
+                parsed = urlparse(path)
+                scheme = parsed.scheme.lower()
+                host = parsed.hostname or ""
+                port = parsed.port
+                if port is None:
+                    port = {"http": 80, "https": 443}.get(scheme)
+            except (ValueError, TypeError):
+                scheme, host, port = "", "", None
+            if scheme in ("http", "https") and _forward_target_allowed(host, intercept_hosts, port):
+                return True
+            self._send_policy_refusal(
+                403,
+                "forward_target_not_allowed",
+                "This proxy only forwards to configured provider hosts. Add the host to "
+                f"{_FORWARD_ALLOW_ENV} to allow it.",
+            )
+            return False
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            host_values = []
+        elif hasattr(headers, "get_all"):
+            host_values = headers.get_all("Host") or []
+        else:
+            # Handlers built without a parsed request carry a plain mapping.
+            host_values = [v for k, v in headers.items() if str(k).lower() == "host"]
+        if not host_values:
+            return True
+        if len(host_values) == 1 and _local_host_header_allowed(
+            host_values[0],
+            bind_host=getattr(ps, "host", ""),
+            intercept_hosts=intercept_hosts,
+        ):
+            return True
+        self._send_policy_refusal(
+            403,
+            "host_not_allowed",
+            "The Host header does not name this proxy. Add the name to "
+            f"{_HOST_ALLOW_ENV} to allow it.",
+        )
+        return False
+
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
         # Override the stdlib HTML error page. Every client hitting this
         # proxy is expecting an API-style JSON error, and leaking the
@@ -1134,10 +1553,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def do_CONNECT(self) -> None:
-        if not self._enforce_proxy_auth():
+        if not self._admit_request():
             return
-        host, _, port_str = self.path.partition(":")
-        port = int(port_str) if port_str else 443
+        from .router import _host_header_parts
+
+        parts = _host_header_parts(self.path) if isinstance(self.path, str) else None
+        if parts is None:
+            self._send_policy_refusal(400, "invalid_connect_target", "Invalid CONNECT target.")
+            return
+        host, port = parts[0], parts[1] if parts[1] is not None else 443
+        if not 1 <= port <= 65535:
+            self._send_policy_refusal(400, "invalid_connect_target", "Invalid CONNECT port.")
+            return
+        if not _forward_target_allowed(host, getattr(self._ps, "_intercept_hosts", None), port):
+            self._send_policy_refusal(
+                403,
+                "forward_target_not_allowed",
+                "This proxy only tunnels to configured provider hosts. Add the host to "
+                f"{_FORWARD_ALLOW_ENV} to allow it.",
+            )
+            return
         self._run_accounted_forward(lambda: self._tunnel(host, port))
 
     def _tunnel(self, host: str, port: int) -> None:
@@ -1178,7 +1613,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def do_GET(self) -> None:
-        if not self._enforce_proxy_auth():
+        if not self._admit_request():
             return
         ps = self._ps
         path = self.path
@@ -1227,7 +1662,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(body)
@@ -1264,7 +1698,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", mime_type + "; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
                 self.wfile.write(body)
@@ -1689,7 +2122,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.send_response(400)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(err)))
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 self.wfile.write(err)
                 return
@@ -1724,7 +2156,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self) -> None:
-        if not self._enforce_proxy_auth():
+        if not self._admit_request():
             return
         ps = self._ps
 
@@ -1764,6 +2196,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             )
             self.send_response(status)
             for k, v in headers.items():
+                # The proxy serves local clients only; it never grants
+                # cross-origin reads to every web page (TPK-001).
+                if k.lower() == "access-control-allow-origin":
+                    continue
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
@@ -1813,7 +2249,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_PUT(self) -> None:
-        if not self._enforce_proxy_auth():
+        if not self._admit_request():
             return
         ps = self._ps
         if ps.shutdown.is_shutting_down and self.path.startswith("http"):
@@ -1825,7 +2261,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_DELETE(self) -> None:
-        if not self._enforce_proxy_auth():
+        if not self._admit_request():
             return
         ps = self._ps
         if ps.shutdown.is_shutting_down and self.path.startswith("http"):
@@ -1861,6 +2297,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def _proxy_to(self, target_url: str, method: str) -> None:
+        if self._refuse_disabled_backend():
+            return
         ps = self._ps
         with ps.shutdown.track_request():
             self._run_accounted_forward(lambda: self._proxy_to_inner(target_url, method))
@@ -1915,6 +2353,71 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("X-TokenPak-Spend-Guard", outcome.kind)
         self.end_headers()
         self.wfile.write(raw)
+
+    def _requested_backend(self) -> str:
+        headers = self.headers
+        if headers is None:
+            return ""
+        for name, value in headers.items():
+            if isinstance(name, str) and name.lower() == "x-tokenpak-backend":
+                return value.strip().lower() if isinstance(value, str) else ""
+        return ""
+
+    def _has_proxy_auth_token(self) -> bool:
+        """Return True when this request carries the configured proxy token.
+
+        Compares ``Authorization: Bearer <token>`` with
+        ``TOKENPAK_PROXY_AUTH_TOKEN`` on every request, as
+        ``check_proxy_auth`` does for remote clients. Loopback clients skip
+        that check, and a keep-alive connection keeps the result of an
+        earlier request, so neither is trusted here. No configured token
+        means no request is authenticated.
+        """
+        expected = os.environ.get(_PROXY_AUTH_ENV_VAR, "").strip()
+        headers = self.headers
+        if not expected or headers is None:
+            return False
+        for name, value in headers.items():
+            if not (isinstance(name, str) and name.lower() == "authorization"):
+                continue
+            if not isinstance(value, str):
+                return False
+            parts = value.strip().split(None, 1)
+            if len(parts) != 2 or parts[0].lower() != "bearer":
+                return False
+            try:
+                supplied = parts[1].strip().encode("utf-8")
+                return hmac.compare_digest(supplied, expected.encode("utf-8"))
+            except UnicodeEncodeError:
+                return False
+        return False
+
+    def _refuse_disabled_backend(self) -> bool:
+        """Answer 410 for ``X-TokenPak-Backend: claude-code`` unless enabled.
+
+        The Claude Code CLI backend runs a local ``claude`` process for the
+        request. It is off by default and is removed in 1.37.0 (TPK-003). It
+        runs only when ``TOKENPAK_CLAUDE_CODE_BACKEND=1`` is set and the
+        request passed proxy auth with a token; otherwise the request gets
+        HTTP 410 and no process starts. Returns True when it refused.
+        """
+        if self._requested_backend() != "claude-code":
+            return False
+        enabled = os.environ.get(_CLAUDE_CODE_BACKEND_ENV, "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if enabled and self._has_proxy_auth_token():
+            return False
+        self._send_policy_refusal(
+            410,
+            "backend_gone",
+            "The claude-code backend is disabled and will be removed in 1.37.0. "
+            "Send the request without X-TokenPak-Backend.",
+        )
+        return True
 
     def _proxy_to_inner(self, target_url: str, method: str) -> None:
         t0 = time.time()
@@ -2065,11 +2568,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # X-TokenPak-Backend: claude-code → route through Claude Code CLI
         # instead of forwarding to Anthropic API. This uses subscription
         # billing (OAuth) instead of API keys.
-        _backend_header = ""
-        for _bk, _bv in self.headers.items():
-            if _bk.lower() == "x-tokenpak-backend":
-                _backend_header = _bv.strip().lower()
-                break
+        # The route is off by default (TPK-003); ``_refuse_disabled_backend``
+        # has already answered 410 unless the operator opted in and the
+        # request carried valid proxy auth.
+        _backend_header = self._requested_backend()
         if _backend_header == "claude-code" and body:
             self._guard_accounting.before_send()
             self._handle_claude_code_backend(body)
@@ -2344,35 +2846,35 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             and body
         ):
             try:
-                from tokenpak.security.dlp import DLPScanner
+                import logging as _dlp_log
+
+                from tokenpak.security.dlp import DLPScanner, _warn_findings
 
                 _dlp = DLPScanner()
                 _dlp_text = body.decode("utf-8", errors="replace")
                 if _dlp.mode == "warn":
-                    _dlp_findings = _dlp.scan(_dlp_text)
-                    if _dlp_findings:
-                        import logging as _dlp_log
-
-                        _dlp_log.getLogger(__name__).warning(
-                            "tokenpak.dlp: %d secret(s) detected in outbound request: %s"
+                    # One warning per distinct set of rules per minute.
+                    _warn_findings(
+                        _dlp_log.getLogger(__name__),
+                        _dlp.scan(_dlp_text),
+                        hint=(
                             " (set TOKENPAK_DLP_MODE=redact to auto-redact"
-                            " or TOKENPAK_DLP_ENABLED=0 to disable)",
-                            len(_dlp_findings),
-                            ", ".join(f.rule_id for f in _dlp_findings),
-                        )
+                            " or TOKENPAK_DLP_ENABLED=0 to disable)"
+                        ),
+                    )
                 elif _dlp.mode == "redact":
-                    _dlp_redacted = _dlp.redact(_dlp_text)
+                    # Redacts JSON string values, so the body stays valid
+                    # JSON and thinking blocks keep their signatures.
+                    _dlp_redacted = _dlp._redact_request_text(_dlp_text)
                     if _dlp_redacted != _dlp_text:
                         body = _dlp_redacted.encode("utf-8")
                 elif _dlp.mode == "block":
-                    if not _dlp.block_check(_dlp_text):
-                        _dlp_findings = _dlp.scan(_dlp_text)
-                        import logging as _dlp_log
-
-                        _dlp_log.getLogger(__name__).warning(
-                            "tokenpak.dlp: blocking request — %d secret(s) detected: %s",
-                            len(_dlp_findings),
-                            ", ".join(f.rule_id for f in _dlp_findings),
+                    _dlp_findings = _dlp.scan(_dlp_text)
+                    if _dlp_findings:
+                        _warn_findings(
+                            _dlp_log.getLogger(__name__),
+                            _dlp_findings,
+                            action="detected; request blocked",
                         )
                         _dlp_err = json.dumps(
                             {
@@ -2470,28 +2972,31 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _body_signature,
                         _diff_signatures,
                         _get_session_cache,
-                        _write_cache_invalidator_events,
+                        _submit_cache_invalidator_events,
+                        _tracking_key,
                     )
                     from tokenpak.proxy.config import MONITOR_DB as _CI_DB
                     from tokenpak.proxy.request_pipeline import _resolve_session_id
 
                     _ci_session_id = _resolve_session_id(self.headers, model)
                     _ci_cache = _get_session_cache()
-                    _ci_prev_sig = _ci_cache.get(_ci_session_id)
                     _ci_sig = _body_signature(body)
                     # A body that is not a readable JSON object has no
-                    # signature. Keep the session's last one, so the next
-                    # request is compared with the last that had one; the
-                    # get above still marks the session as recently used
-                    # (cache_invalidator module docstring).
+                    # signature and leaves every stored one in place
+                    # (cache_invalidator module docstring). Requests are
+                    # tracked per (session, model, system prefix), so a
+                    # subagent is not compared with its parent; events are
+                    # written as digests on a background thread.
                     if _ci_sig is not None:
+                        _ci_key = _tracking_key(_ci_session_id, model, _ci_sig)
+                        _ci_prev_sig = _ci_cache.get(_ci_key)
                         if _ci_prev_sig is not None:
                             _ci_events = _diff_signatures(_ci_prev_sig, _ci_sig)
                             if _ci_events:
-                                _write_cache_invalidator_events(
+                                _submit_cache_invalidator_events(
                                     _CI_DB, None, _ci_session_id, _ci_events
                                 )
-                        _ci_cache.put(_ci_session_id, _ci_sig)
+                        _ci_cache.put(_ci_key, _ci_sig)
                 except Exception:
                     pass  # fail-open: never break a request over telemetry
 
@@ -2828,8 +3333,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # When TOKENPAK_CREDS_ROUTER_ENABLED=1, select a credential via
         # the creds router and inject it. On any failure this is a
         # no-op; the legacy Codex-auth path below then runs unchanged.
+        # Upstream credentials leave the proxy only over HTTPS (TPK-001): a
+        # plain-HTTP target never receives a router-selected credential.
+        _target_is_https = parsed.scheme.lower() == "https"
         _router_injected = False
-        if not _is_custom_route:
+        if not _is_custom_route and _target_is_https:
             try:
                 _router_injected = _creds_router_inject(
                     fwd_headers,
@@ -2848,12 +3356,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Legacy compatibility: inject Codex OAuth only when the client did
         # not already supply credentials. Native Codex owns and forwards its
         # authenticated session; TokenPak must not replace or persist it.
+        # The target must be an HTTPS URL whose parsed host is chatgpt.com,
+        # openai.com or one of their subdomains (TPK-001), so a URL that only
+        # names those hosts in its path never receives the Codex token.
         _upstream_provider = provider_from_url(target_url)
+        _codex_target = _is_codex_credential_target(target_url)
         _client_supplied_upstream_auth = _has_upstream_credential(fwd_headers, target_url)
         if (
             not _is_custom_route
             and not _router_injected
             and not _client_supplied_upstream_auth
+            and _codex_target
             and _upstream_provider == "openai"
             and (
                 "/v1/responses" in target_url
@@ -2879,6 +3392,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # beta/originator headers so ChatGPT backend routes the request.
         if (
             _router_injected
+            and _codex_target
             and _upstream_provider == "openai"
             and (
                 "/v1/responses" in target_url
@@ -4199,7 +4713,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
         self.send_header("X-TokenPak-Token-Counter", counter_name())
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(resp)
 
@@ -4258,7 +4771,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp_body)))
         self.send_header("X-TokenPak-Token-Counter", counter_name())
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(resp_body)
 
@@ -4334,7 +4846,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp_body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("X-TokenPak-Token-Counter", counter_name())
         for rk, rv in decision.response_headers().items():
             self.send_header(rk, rv)
@@ -4443,7 +4954,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(response_body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         if selection_note:
             # Provenance for the proxy-owned default-session selection rides
             # a header so the JSON body stays exactly the canonical contract.
@@ -4647,7 +5157,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
 
@@ -4662,7 +5171,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_response(500)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(body)
         except Exception:
@@ -5980,6 +6488,14 @@ class ProxyServer:
         Writes a shutdown summary entry to the compression events JSONL file
         so stats from the current session are preserved across restarts.
         """
+        # Cache invalidator events are written on a background thread;
+        # let the queued ones land before the process may exit.
+        try:
+            from tokenpak.proxy.cache_invalidator import _flush_cache_invalidator_writes
+
+            _flush_cache_invalidator_writes(2.0)
+        except Exception:
+            pass
         # Snapshot under the session lock — requests may still be mutating
         # these counters while the drain window is open.
         with self._session_lock:

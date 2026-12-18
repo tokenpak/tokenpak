@@ -1,0 +1,404 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DLP scanner: linear scanning, email opt-in, JSON-aware redaction, warnings."""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+import re
+import time
+
+import pytest
+
+from tokenpak.security import dlp
+from tokenpak.security.dlp import DLPScanner
+
+WORDS = (
+    "the of and to in is was for on that with as by at from it this be are have not but had "
+    "they you were which or there been one all would their we when who more no if out so said "
+    "what up its about into than them can only other new some could time these two may then do "
+    "first any my now such like our over even most made after also did many before must through "
+    "back years where much your way well down should because each just those people how too"
+).split()
+
+
+# A synthetic AWS-style key, built from parts so secret scanners see no key literal.
+FAKE_AWS_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
+
+
+def _prose(size: int, seed: int = 1) -> str:
+    rnd = random.Random(seed)
+    out: list[str] = []
+    total = 0
+    while total < size:
+        word = rnd.choice(WORDS)
+        out.append(word)
+        total += len(word) + 1
+    return " ".join(out)[:size]
+
+
+def _best_ms(fn, runs: int = 15) -> float:
+    best = float("inf")
+    for _ in range(runs):
+        start = time.perf_counter()
+        fn()
+        best = min(best, time.perf_counter() - start)
+    return best * 1e3
+
+
+@pytest.fixture(autouse=True)
+def _reset_warnings(monkeypatch):
+    monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
+    monkeypatch.delenv("TOKENPAK_DLP_PII_EMAIL", raising=False)
+    monkeypatch.setattr(dlp, "_warn_state", type(dlp._warn_state)())
+
+
+# ---------------------------------------------------------------------------
+# Email is opt-in outside redact mode
+# ---------------------------------------------------------------------------
+
+EMAIL_TEXT = "Ping alice@example.com about it."
+
+
+@pytest.mark.parametrize(
+    "mode,env,arg,expected",
+    [
+        ("warn", None, None, False),
+        ("block", None, None, False),
+        ("redact", None, None, True),
+        ("warn", "1", None, True),
+        ("warn", "true", None, True),
+        ("block", " ON ", None, True),
+        ("redact", "0", None, False),
+        ("redact", "off", None, False),
+        ("warn", "maybe", None, False),
+        ("redact", "maybe", None, True),
+        ("warn", "", None, False),
+        ("warn", "0", True, True),
+        ("redact", "1", False, False),
+    ],
+)
+def test_email_rule_follows_mode_env_and_argument(monkeypatch, mode, env, arg, expected) -> None:
+    if env is not None:
+        monkeypatch.setenv("TOKENPAK_DLP_PII_EMAIL", env)
+    scanner = DLPScanner(mode=mode, pii_email=arg)
+    assert scanner.pii_email is expected
+    assert ("email" in [f.rule_id for f in scanner.scan(EMAIL_TEXT)]) is expected
+    assert scanner.block_check(EMAIL_TEXT) is (not expected)
+
+
+def test_default_scanner_has_every_rule_but_email() -> None:
+    ids = [rule.rule_id for rule in DLPScanner()._rules]
+    assert "email" not in ids
+    assert ids == [rule.rule_id for rule in dlp._RULES if rule.rule_id != "email"]
+
+
+# ---------------------------------------------------------------------------
+# Speed: clean prose, adversarial input, long values
+# ---------------------------------------------------------------------------
+
+
+def test_clean_megabyte_of_prose_scans_fast_with_no_email_warning(caplog) -> None:
+    """CHECK: a clean 1 MB prose scan stays near 5 ms and logs nothing.
+
+    The literal prefilters skip every rule here with one memchr per byte, so
+    the bound holds with room on a loaded machine (the measured figure is in
+    the pull request). The base scanner took about 200 ms.
+    """
+    caplog.set_level(logging.WARNING, logger="tokenpak.security.dlp")
+    text = _prose(1 << 20)
+    assert len(text) == 1 << 20
+    for mode in ("warn", "block"):
+        scanner = DLPScanner(mode=mode)
+        assert scanner.scan(text) == []
+        assert scanner.block_check(text) is True
+        assert dlp._warn_findings(logging.getLogger("t"), scanner.scan(text)) is False
+        assert _best_ms(lambda: scanner.scan(text)) < 25.0
+    assert DLPScanner(mode="redact").redact(text) == text
+    assert caplog.records == []
+
+
+ADVERSARIAL = {
+    "password-open-quote": 'pwd="' + "x" * 200_000,
+    "password-repeated": 'pwd="' * 40_000,
+    "password-spaced": "password = '" * 16_000,
+    "api-key-repeated": "api_key=" * 25_000,
+    "api-key-long": "api_key=" + "a" * 200_000,
+    "sendgrid-repeated": "SG." * 66_000,
+    "sendgrid-long": "SG." + "a" * 200_000,
+    "slack-repeated": "xoxb-" * 40_000,
+    "pem-repeated": "-----BEGIN " * 18_000,
+    "digits": "1" * 200_000,
+    "digit-groups": "123-" * 50_000,
+    "email-at": "a@" * 100_000,
+    "email-local": "a" * 200_000 + "@b.com",
+    "email-dots": "a@" + "b." * 100_000,
+    "akia-repeated": "AKIA" * 50_000,
+    "secret-whitespace": "secret" + " " * 200_000 + "=",
+    "access-token-repeated": "access_token=" * 15_000,
+}
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("text", list(ADVERSARIAL.values()), ids=list(ADVERSARIAL))
+def test_adversarial_input_scans_in_linear_time(text: str) -> None:
+    """Each 200 KB input finishes; the base scanner took 1.3 to 11.6 s on these."""
+    scanner = DLPScanner(mode="redact")
+    start = time.perf_counter()
+    scanner.scan(text)
+    scanner.redact(text)
+    assert time.perf_counter() - start < 20.0
+
+
+def test_long_values_are_matched_up_to_their_bound() -> None:
+    scanner = DLPScanner(mode="warn")
+    token = "a" * 1024
+    found = scanner.scan(f"api_key={token}")
+    assert [f.match_text for f in found] == [f"api_key={token}"]
+    # Past the bound the match stops at 1024 characters of value.
+    found = scanner.scan(f"api_key={token}bbbb")
+    assert [f.match_text for f in found] == [f"api_key={token}"]
+    found = scanner.scan('password="' + "x" * 1025 + '"')
+    assert found == []
+
+
+# ---------------------------------------------------------------------------
+# Same findings as the base regexes on ordinary input
+# ---------------------------------------------------------------------------
+
+BASE_PATTERNS = {
+    "aws-access-key": r"\bAKIA[0-9A-Z]{16}\b",
+    "aws-secret-key": (
+        r"(?i)(?:aws_secret(?:_access)?_key|secret_access_key)\s*[=:]\s*['\"]?"
+        r"([0-9a-zA-Z/+=]{40})['\"]?"
+    ),
+    "generic-api-key": r"(?i)api[_-]?key\s*[=:]\s*['\"]?[0-9a-zA-Z_\-]{20,}['\"]?",
+    "password": r"(?i)(?:password|passwd|pwd)\s*[=:]\s*['\"][^'\"]{8,}['\"]",
+    "generic-secret": r"(?i)(?:secret|api_secret|client_secret)\s*[=:]\s*['\"][^'\"]{8,}['\"]",
+    "ssn": r"\b(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b",
+    "phone": r"\b\d{3}[-. ]\d{3}[-. ]\d{4}\b",
+    "private-key-block": r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----",
+    "github-token": r"\bghp_[A-Za-z0-9]{36}\b",
+    "slack-token": r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b",
+    "stripe-secret-key": r"\bsk_live_[0-9a-zA-Z]{24}\b",
+    "sendgrid-key": r"\bSG\.[0-9A-Za-z._\-]{22,}\b",
+    "access-token": (
+        r"(?i)(?:access_token|auth_token|bearer_token)\s*[=:]\s*['\"]?[0-9a-zA-Z._\-]{20,}['\"]?"
+    ),
+}
+FRAGMENTS = [
+    "AKIA", "ABCDEFGHIJKLMNOP", "api_key", "API-KEY", "apikey", " = ", "=", ":", "'", '"',
+    "password", "PWD", "passwd", "secret", "client_secret", "api_secret",
+    "aws_secret_access_key", "secret_access_key", "123", "-", "45", "6789", "555", ".",
+    "1234", " ", "x", "ghp_", "a" * 36, "xoxb-", "xoxp", "-abc", "sk_live_", "Z" * 24, "SG.",
+    "q" * 22, "access_token", "Auth_Token", "bearer_token", "_", "-----BEGIN ", "RSA ",
+    "PRIVATE KEY-----", "9", "0", "\n", "\t",
+]  # fmt: skip
+
+
+@pytest.mark.timeout(120)
+def test_findings_match_the_base_patterns_on_ascii_input() -> None:
+    """Random ASCII made of the rules' parts gives the base regexes' findings."""
+    base = {rule_id: re.compile(pattern) for rule_id, pattern in BASE_PATTERNS.items()}
+    scanner = DLPScanner(mode="warn")
+    rnd = random.Random(7)
+    for _ in range(4000):
+        text = "".join(rnd.choice(FRAGMENTS) for _ in range(rnd.randint(1, 40)))
+        expected = [
+            (rule.rule_id, m.start(), m.end())
+            for rule in scanner._rules
+            for m in base[rule.rule_id].finditer(text)
+        ]
+        assert [(f.rule_id, f.start, f.end) for f in scanner.scan(text)] == expected, text
+
+
+# ---------------------------------------------------------------------------
+# Text that UTF-8 cannot encode and other input shapes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "\ud800",
+        "key=\ud800" + FAKE_AWS_KEY,
+        "AKIA\ud800" + FAKE_AWS_KEY[4:],
+        "caf\u00e9 \U0001d11e api_key=" + "\u00e9" * 30,
+        "api_\u212aey=" + "a" * 30,  # the Kelvin sign does not fold to k
+        "pa\u017f\u017fword='hunter2hunter2'",  # long s does not fold to s
+    ],
+    ids=[
+        "empty",
+        "surrogate",
+        "surrogate-before",
+        "surrogate-inside",
+        "non-ascii",
+        "kelvin",
+        "long-s",
+    ],
+)
+def test_text_outside_ascii_is_scanned_without_error(text: str) -> None:
+    scanner = DLPScanner(mode="redact")
+    found = scanner.scan(text)
+    if text == "key=\ud800" + FAKE_AWS_KEY:
+        assert [(f.rule_id, f.start) for f in found] == [("aws-access-key", 5)]
+        assert scanner.redact(text) == "key=\ud800[REDACTED:aws-access-key]"
+    else:
+        assert found == []
+        assert scanner.redact(text) == text
+
+
+# ---------------------------------------------------------------------------
+# Redact mode keeps JSON valid and thinking signatures intact
+# ---------------------------------------------------------------------------
+
+SECRET = FAKE_AWS_KEY
+
+
+def _request(**extra: object) -> dict:
+    request = {
+        "model": "claude-opus-4-8",
+        "max_tokens": 1024,
+        "system": f"deploy key {SECRET}",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": f"use {SECRET} please"}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": f"they pasted {SECRET}",
+                        "signature": "sig+/=",
+                    },
+                    {"type": "redacted_thinking", "data": f"opaque {SECRET} data"},
+                    {"type": "text", "text": "ok"},
+                ],
+            },
+        ],
+    }
+    request.update(extra)
+    return request
+
+
+def test_redact_keeps_request_json_valid_and_thinking_blocks_untouched() -> None:
+    """CHECK: redact mode yields valid JSON and keeps thinking signatures."""
+    scanner = DLPScanner(mode="redact")
+    body = json.dumps(_request())
+    out = scanner._redact_request_text(body)
+    parsed = json.loads(out)
+    assert parsed["system"] == "deploy key [REDACTED:aws-access-key]"
+    assert parsed["messages"][0]["content"][0]["text"] == "use [REDACTED:aws-access-key] please"
+    assistant = parsed["messages"][1]["content"]
+    assert assistant[0] == _request()["messages"][1]["content"][0]
+    assert assistant[1] == _request()["messages"][1]["content"][1]
+    assert parsed["max_tokens"] == 1024
+    # The plain-text redactor would have broken the JSON on a quoted secret.
+    quoted = json.dumps({"system": 'password="hunter2hunter2"', "n": 1})
+    assert json.loads(scanner._redact_request_text(quoted)) == {
+        "system": "[REDACTED:password]",
+        "n": 1,
+    }
+
+
+def test_redact_leaves_a_clean_request_byte_for_byte() -> None:
+    scanner = DLPScanner(mode="redact")
+    body = '{"model":"m",  "messages":[{"role":"user","content":"hi"}], "x": 1.50}'
+    assert scanner._redact_request_text(body) is body
+
+
+def test_redact_does_not_change_keys_numbers_or_literals() -> None:
+    scanner = DLPScanner(mode="redact")
+    body = json.dumps(
+        {f"api_key={'k' * 20}": [True, None, 3, -1.5, 10**30], "v": f"api_key={'v' * 20}"}
+    )
+    parsed = json.loads(scanner._redact_request_text(body))
+    assert parsed == {
+        f"api_key={'k' * 20}": [True, None, 3, -1.5, 10**30],
+        "v": "[REDACTED:generic-api-key]",
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "not json " + SECRET,
+        '"' + SECRET + '"',
+        "12",
+        "null",
+        "[" * 100_000 + '"' + SECRET + '"' + "]" * 100_000,
+    ],
+    ids=["text", "json-string", "number", "null", "too-deep"],
+)
+def test_redact_falls_back_to_text_for_anything_but_an_object_or_list(body: str) -> None:
+    scanner = DLPScanner(mode="redact")
+    assert scanner._redact_request_text(body) == scanner.redact(body)
+
+
+def test_redact_keeps_a_lone_surrogate_as_its_json_escape() -> None:
+    scanner = DLPScanner(mode="redact")
+    body = '{"system": "\\ud800 ' + SECRET + '", "t": "caf\u00e9"}'
+    out = scanner._redact_request_text(body)
+    out.encode("utf-8")  # writable as UTF-8
+    assert json.loads(out) == {"system": "\ud800 [REDACTED:aws-access-key]", "t": "caf\u00e9"}
+    # Without a surrogate, non-ASCII text stays as it was written.
+    out = scanner._redact_request_text('{"system": "caf\u00e9 ' + SECRET + '"}')
+    assert out == '{"system": "caf\u00e9 [REDACTED:aws-access-key]"}'
+
+
+@pytest.mark.parametrize("kind", [["thinking"], {"t": 1}, 5, None, "Thinking"])
+def test_only_text_thinking_types_are_skipped(kind: object) -> None:
+    scanner = DLPScanner(mode="redact")
+    body = json.dumps([{"type": kind, "thinking": SECRET}])
+    assert json.loads(scanner._redact_request_text(body)) == [
+        {"type": kind, "thinking": "[REDACTED:aws-access-key]"}
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Warnings are deduplicated and rate limited, and never hold matched text
+# ---------------------------------------------------------------------------
+
+
+def _findings(text: str) -> list:
+    return DLPScanner(mode="warn").scan(text)
+
+
+def test_warning_names_rules_and_counts_not_the_secret(caplog) -> None:
+    caplog.set_level(logging.WARNING)
+    log = logging.getLogger("dlp-test")
+    found = _findings(f"{SECRET} and {SECRET[:-1]}Z and ghp_{'a' * 36}")
+    assert dlp._warn_findings(log, found, hint=" (hint)", now=100.0) is True
+    assert [r.getMessage() for r in caplog.records] == [
+        "tokenpak.dlp: 3 secret(s) detected in outbound request: "
+        "aws-access-key x2, github-token (hint)"
+    ]
+    assert SECRET not in caplog.text and "ghp_" not in caplog.text
+
+
+def test_repeated_warnings_are_suppressed_for_a_minute_and_counted(caplog) -> None:
+    caplog.set_level(logging.WARNING)
+    log = logging.getLogger("dlp-test")
+    aws, github = _findings(SECRET), _findings(f"ghp_{'a' * 36}")
+    assert dlp._warn_findings(log, aws, now=100.0) is True
+    for moment in (100.0, 130.0, 159.9):
+        assert dlp._warn_findings(log, aws, now=moment) is False
+    # Another set of rules, or another action, has its own window.
+    assert dlp._warn_findings(log, github, now=101.0) is True
+    assert dlp._warn_findings(log, aws, action="detected; request blocked", now=101.0) is True
+    assert dlp._warn_findings(log, aws, now=160.0) is True
+    assert dlp._warn_findings(log, [], now=500.0) is False
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 4
+    assert messages[-1].endswith("(3 similar warning(s) suppressed in the last minute)")
+    # A clock that moves back does not hide a warning.
+    assert dlp._warn_findings(log, aws, now=10.0) is True
+
+
+def test_warning_state_is_bounded() -> None:
+    log = logging.getLogger("dlp-test")
+    aws = _findings(SECRET)
+    for i in range(dlp._WARN_KEYS_MAX * 3):
+        dlp._warn_findings(log, aws, action=f"action-{i}", now=1.0)
+    assert len(dlp._warn_state) == dlp._WARN_KEYS_MAX

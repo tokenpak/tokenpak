@@ -248,6 +248,9 @@ def proxy(monkeypatch) -> Tuple[proxy_server.ProxyServer, int, list[str]]:
     """Spin up a real ProxyServer on loopback. ``client_ip_box[0]`` controls
     what the auth gate sees — set it to ``_REMOTE_IP`` to simulate a remote
     client without needing a second NIC."""
+    # The mock upstream is on loopback, which the forward-proxy policy
+    # refuses unless an operator lists it.
+    monkeypatch.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "127.0.0.1")
     port = _free_port()
     ps = proxy_server.ProxyServer(host="127.0.0.1", port=port)
     ps.monitor = None  # avoid touching the local sqlite db during tests
