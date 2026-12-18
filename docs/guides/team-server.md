@@ -145,6 +145,11 @@ spec:
 
 ## Agent Onboarding
 
+If the server's own host name is not the name that clients use, set
+`TOKENPAK_ALLOWED_HOSTS` to that name on the server, for example
+`TOKENPAK_ALLOWED_HOSTS=team-server`. Otherwise the proxy answers HTTP 403
+`host_not_allowed`.
+
 Each team member/agent points their LLM client at the team server:
 
 ```bash
@@ -235,6 +240,9 @@ See [REST API Reference](../REST_API.md) for full details.
 4. Agent API keys pass through to providers — the server never stores them
 
 ### Nginx Example
+
+This configuration passes on the client's `Host`, so set
+`TOKENPAK_ALLOWED_HOSTS=tokenpak.yourcompany.internal` on the server.
 
 ```nginx
 server {

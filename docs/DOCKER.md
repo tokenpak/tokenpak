@@ -83,6 +83,7 @@ docker images tokenpak
 | `TOKENPAK_PORT` | 8766 | Port to listen on |
 | `TOKENPAK_LOG_LEVEL` | info | Log level: debug, info, warn, error |
 | `TOKENPAK_ENABLE_METRICS` | true | Enable metrics collection |
+| `TOKENPAK_ALLOWED_HOSTS` | (none) | Extra names that clients may use to reach the proxy, such as `tokenpak,host.docker.internal` |
 
 ### Config Volume
 
@@ -143,6 +144,10 @@ docker run -e TOKENPAK_CONFIG=/app/config/config.yaml \
 ## Running Behind Nginx
 
 ### Nginx Reverse Proxy Setup
+
+TokenPak answers HTTP 403 `host_not_allowed` when the `Host` is a name that it
+does not know. This configuration passes on the client's `Host`, so start
+TokenPak with `TOKENPAK_ALLOWED_HOSTS=api.example.com`.
 
 ```nginx
 upstream tokenpak {
