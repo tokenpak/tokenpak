@@ -490,8 +490,6 @@ def _is_client_disconnect_error(exc: BaseException) -> bool:
 # Forward-proxy target and Host-header policy (TPK-001)
 # ---------------------------------------------------------------------------
 
-# Cloud instance metadata endpoints. These are refused as forward-proxy and
-# CONNECT targets even when an operator allowlist names them.
 # Cloud metadata endpoints. The forward proxy never reaches them, even when
 # an operator allowlists them. Addresses are compared after canonicalization,
 # so integer, hex, IPv4-mapped and NAT64 spellings are refused as well.
@@ -1447,7 +1445,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.end_headers()
-            if self.command != "HEAD":
+            if getattr(self, "command", None) != "HEAD":
                 self.wfile.write(body)
         except Exception:
             pass
