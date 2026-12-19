@@ -7074,8 +7074,10 @@ def main() -> None:
     import argparse
     import logging
 
+    from tokenpak._console import keep_readable
     from tokenpak.proxy.config import apply_profile_to_environ
 
+    keep_readable()
     apply_profile_to_environ()
 
     parser = argparse.ArgumentParser(
