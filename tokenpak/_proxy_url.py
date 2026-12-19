@@ -7,9 +7,10 @@ import os
 
 
 def proxy_base_url() -> str:
-    """Prefer an explicit URL, then the selected port, then the local default."""
+    """Prefer an explicit URL, then the port that `tokenpak start` selects."""
     explicit = os.environ.get("TOKENPAK_PROXY_URL", "").strip()
     if explicit:
         return explicit.rstrip("/")
-    port = os.environ.get("TOKENPAK_PORT", "8766").strip() or "8766"
-    return f"http://127.0.0.1:{port}"
+    from tokenpak.core.runtime._proxy_port import selected_port
+
+    return f"http://127.0.0.1:{selected_port(strict=False)}"

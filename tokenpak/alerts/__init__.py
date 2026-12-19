@@ -14,6 +14,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Optional, cast
 
+from tokenpak._proxy_url import proxy_base_url
+
 AlertPayload = dict[str, object]
 
 
@@ -182,9 +184,8 @@ def _get_proxy_stats() -> AlertPayload:
     """Fetch live stats from proxy."""
     import urllib.request as _urlreq
 
-    port = int(os.environ.get("TOKENPAK_PORT", "8766"))
     try:
-        resp = _urlreq.urlopen(f"http://127.0.0.1:{port}/stats", timeout=2)
+        resp = _urlreq.urlopen(f"{proxy_base_url()}/stats", timeout=2)
         loaded: object = json.loads(resp.read())
         return cast(AlertPayload, loaded) if isinstance(loaded, dict) else {}
     except Exception:
@@ -195,9 +196,8 @@ def _get_proxy_health() -> AlertPayload:
     """Fetch a health object from proxy, or return a plain empty dict on failure."""
     import urllib.request as _urlreq
 
-    port = int(os.environ.get("TOKENPAK_PORT", "8766"))
     try:
-        resp = _urlreq.urlopen(f"http://127.0.0.1:{port}/health", timeout=2)
+        resp = _urlreq.urlopen(f"{proxy_base_url()}/health", timeout=2)
         loaded: object = json.loads(resp.read())
         return _ProxyHealthAnswer(loaded) if isinstance(loaded, dict) else {}
     except Exception:
@@ -267,9 +267,8 @@ def _get_proxy_cache_stats() -> AlertPayload:
     """Fetch cache stats from proxy."""
     import urllib.request as _urlreq
 
-    port = int(os.environ.get("TOKENPAK_PORT", "8766"))
     try:
-        resp = _urlreq.urlopen(f"http://127.0.0.1:{port}/cache-stats", timeout=2)
+        resp = _urlreq.urlopen(f"{proxy_base_url()}/cache-stats", timeout=2)
         loaded: object = json.loads(resp.read())
         return cast(AlertPayload, loaded) if isinstance(loaded, dict) else {}
     except Exception:

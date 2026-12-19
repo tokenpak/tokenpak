@@ -22,6 +22,18 @@ import pytest
 from tokenpak._cli_core import _resolve_serve_port, build_parser
 
 
+@pytest.fixture
+def saved(monkeypatch, tmp_path):
+    """Point the configuration at a temporary file and return a writer for it."""
+    path = tmp_path / "config.yaml"
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(path))
+
+    def write(port):
+        path.write_text(f"port: {port}\n", encoding="utf-8")
+
+    return write
+
+
 class TestServeParserDefault:
     def test_flag_is_captured(self):
         """--port reaches args, so cmd_serve can prefer it."""
@@ -51,32 +63,22 @@ class TestResolveServePortPrecedence:
         monkeypatch.setenv("TOKENPAK_PORT", "8777")
         assert _resolve_serve_port(None) == 8777
 
-    def test_config_only(self, monkeypatch):
+    def test_config_only(self, monkeypatch, saved):
         monkeypatch.delenv("TOKENPAK_PORT", raising=False)
-        monkeypatch.setattr(
-            "tokenpak.core.config_loader.get",
-            lambda key, default=None, *a, **kw: 19566 if key == "port" else default,
-        )
+        saved(19566)
         assert _resolve_serve_port(None) == 19566
 
     def test_flag_beats_env(self, monkeypatch):
         monkeypatch.setenv("TOKENPAK_PORT", "8777")
         assert _resolve_serve_port(8799) == 8799
 
-    def test_env_beats_config(self, monkeypatch):
+    def test_env_beats_config(self, monkeypatch, saved):
         monkeypatch.setenv("TOKENPAK_PORT", "8777")
-        monkeypatch.setattr(
-            "tokenpak.core.config_loader.get",
-            lambda key, default=None, *a, **kw: 19566 if key == "port" else default,
-        )
+        saved(19566)
         assert _resolve_serve_port(None) == 8777
 
-    def test_default_8766_when_none_configured(self, monkeypatch):
+    def test_default_8766_when_none_configured(self, monkeypatch, saved):
         monkeypatch.delenv("TOKENPAK_PORT", raising=False)
-        monkeypatch.setattr(
-            "tokenpak.core.config_loader.get",
-            lambda key, default=None, *a, **kw: default,
-        )
         assert _resolve_serve_port(None) == 8766
 
     def test_invalid_env_value_raises_clear_error(self, monkeypatch):
@@ -84,13 +86,10 @@ class TestResolveServePortPrecedence:
         with pytest.raises(ValueError, match="TOKENPAK_PORT"):
             _resolve_serve_port(None)
 
-    def test_blank_env_value_falls_through_to_config(self, monkeypatch):
+    def test_blank_env_value_falls_through_to_config(self, monkeypatch, saved):
         """An empty/whitespace TOKENPAK_PORT is treated as unset, not garbage."""
         monkeypatch.setenv("TOKENPAK_PORT", "   ")
-        monkeypatch.setattr(
-            "tokenpak.core.config_loader.get",
-            lambda key, default=None, *a, **kw: 19566 if key == "port" else default,
-        )
+        saved(19566)
         assert _resolve_serve_port(None) == 19566
 
 

@@ -167,7 +167,9 @@ def _proxy_port(proxy_base: str) -> int:
             return int(parsed.port)
     except (ValueError, TypeError):
         pass
-    return int(os.environ.get("TOKENPAK_PORT", "8766"))
+    from tokenpak.core.runtime._proxy_port import selected_port
+
+    return selected_port(strict=False)
 
 
 def _fetch(url: str, timeout: int = 5) -> Optional[Dict[str, Any]]:

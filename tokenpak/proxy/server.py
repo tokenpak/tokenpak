@@ -7113,7 +7113,7 @@ def main() -> None:
         "--port",
         type=int,
         default=None,
-        help="Bind port (env: TOKENPAK_PORT, default: 8766)",
+        help="Bind port (env: TOKENPAK_PORT, then the saved port, default: 8766)",
     )
     parser.add_argument(
         "--config",
@@ -7145,7 +7145,15 @@ def main() -> None:
         os.environ["TOKENPAK_PROFILE"] = args.profile
     if args.config is not None:
         os.environ["TOKENPAK_CONFIG"] = args.config
-    elif "TOKENPAK_CONFIG" not in os.environ:
+
+    # Before the default path below, which hides the file that `tokenpak start` reads.
+    from tokenpak.core.runtime._proxy_port import selected_port
+
+    try:
+        port = int(os.environ.get("TOKENPAK_PORT", "").strip() or selected_port(strict=True))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not os.environ.get("TOKENPAK_CONFIG"):
         # Default config path honors TOKENPAK_HOME so a scoped-home proxy resolves
         # its own config; unchanged (~/.tokenpak/config.yaml) when TOKENPAK_HOME is
         # unset. NOTE: config.py's import-time loader may resolve the config file
@@ -7155,7 +7163,6 @@ def main() -> None:
     _log_level = (args.log_level or os.environ.get("TOKENPAK_LOG_LEVEL", "warning")).upper()
     logging.basicConfig(level=_log_level, format="%(levelname)s %(name)s: %(message)s")
 
-    port = int(os.environ.get("TOKENPAK_PORT", "8766"))
     host = os.environ.get("TOKENPAK_BIND_ADDRESS", "127.0.0.1")
     mode = os.environ.get("TOKENPAK_MODE", "hybrid")
     profile = os.environ.get("TOKENPAK_PROFILE", "balanced")

@@ -12,7 +12,6 @@ client is connected to the proxy, it refuses, changes nothing and exits with
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import subprocess
 import time
@@ -33,10 +32,10 @@ _SYSTEMCTL_TIMEOUT_SECONDS = 60
 
 
 def _port() -> int:
-    try:
-        return int(os.environ.get("TOKENPAK_PORT", "8766"))
-    except ValueError:
-        return 8766
+    """Check for active clients on the same port that setup and start use."""
+    from tokenpak.core.runtime._proxy_port import selected_port
+
+    return selected_port(strict=False)
 
 
 def established_connections(port: int) -> Optional[int]:
@@ -84,17 +83,44 @@ def _watched_ports(proxy_port: int) -> list[int]:
 
 
 def sample(port: Optional[int] = None) -> dict[str, Any]:
-    """One read-only observation of the proxy (and daemon) for the idle gate."""
+    """One read-only observation of the proxy (and daemon) for the idle gate.
+
+    Without *port* it observes the port that ``tokenpak start`` selects and,
+    when that differs, 8766, where a service unit with ``serve --port 8766``
+    listens. The second observation is kept under ``"also"``.
+    """
     from tokenpak.core.runtime import lifecycle
 
-    port = port or _port()
+    if port is None:
+        first, *others = _pending._proxy_ports()
+        obs = sample(first)
+        if others:
+            obs["also"] = [sample(other) for other in others]
+            for extra in obs["also"]:
+                for counted in set(extra["inbound"]) & set(obs["inbound"]):
+                    del extra["inbound"][counted]  # the daemon, counted once
+        return obs
     ok, health = lifecycle.probe_health(port, timeout=2.0)
     inbound = {p: established_connections(p) for p in _watched_ports(port)} if ok else {}
-    return {"up": ok, "health": health if ok else {}, "inbound": inbound}
+    return {"port": port, "up": ok, "health": health if ok else {}, "inbound": inbound}
+
+
+def _each(obs: dict[str, Any]) -> list[dict[str, Any]]:
+    """The per-port observations in *obs*."""
+    return [obs, *obs.get("also", [])]
 
 
 def _sample_busy(obs: dict[str, Any]) -> Optional[str]:
-    """Why a single observation is not idle, or ``None``."""
+    """Why an observation is not idle on any port it covers, or ``None``."""
+    for one in _each(obs):
+        reason = _port_busy(one)
+        if reason:
+            return f"{reason} (port {one['port']})" if "port" in one else reason
+    return None
+
+
+def _port_busy(obs: dict[str, Any]) -> Optional[str]:
+    """Why a single-port observation is not idle, or ``None``."""
     if not obs["up"]:
         return None  # nothing answering: nothing to interrupt
     try:
@@ -113,6 +139,18 @@ def _sample_busy(obs: dict[str, Any]) -> Optional[str]:
 
 def _changed_between(first: dict[str, Any], second: dict[str, Any]) -> Optional[str]:
     """Why two idle observations are not a stable idle window, or ``None``."""
+    firsts, seconds = _each(first), _each(second)
+    if len(firsts) != len(seconds):
+        return "the proxy changed state during the check"
+    for one, two in zip(firsts, seconds):
+        reason = _port_changed(one, two)
+        if reason:
+            return reason
+    return None
+
+
+def _port_changed(first: dict[str, Any], second: dict[str, Any]) -> Optional[str]:
+    """Why two single-port observations are not a stable idle window, or ``None``."""
     if first["up"] != second["up"]:
         return "the proxy changed state during the check"
     if not first["up"]:
@@ -142,7 +180,7 @@ def idle_gate(
     reason = _sample_busy(first)
     if reason:
         return reason, first
-    if first["up"]:
+    if any(one["up"] for one in _each(first)):
         sleeper(wait)
     second = look()
     reason = _sample_busy(second) or _changed_between(first, second)

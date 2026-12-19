@@ -4,7 +4,7 @@ Tests for the Claude Code health checks:
   tokenpak doctor --claude-code
 
 Coverage:
-  0. Healthy install — all 9 checks pass
+  0. Healthy install — all checks pass
   1. Check 1 fails when ANTHROPIC_BASE_URL is not set
   2. Check 2 fails when proxy is unreachable
   3. Check 3 fails when count_tokens returns non-200
@@ -39,6 +39,7 @@ from tokenpak.cli.commands.doctor_claude_code import (
     _check_proxy_reachable,
     _check_pythonpath_drift,
     _check_sample_roundtrip,
+    _check_status_line,
     _check_telemetry_visible,
     _normalise_url,
     run_claude_code_checks,
@@ -58,19 +59,19 @@ def tmp_home(tmp_path, monkeypatch):
 
 @pytest.fixture()
 def healthy_env(tmp_home, monkeypatch):
-    """Set up a minimal environment that satisfies all 9 checks (mocked network)."""
+    """Set up a minimal environment for the client checks (mocked network)."""
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8766")
     monkeypatch.setenv("TOKENPAK_PROFILE", "balanced")
     yield tmp_home
 
 
 # ---------------------------------------------------------------------------
-# Test 0: Healthy install — all 9 checks pass
+# Test 0: Healthy install
 # ---------------------------------------------------------------------------
 
 
 def test_healthy_install_all_9_pass(tmp_home, monkeypatch):
-    """All 9 checks pass when network is mocked healthy and env is correct."""
+    """All checks pass with a working proxy and the status line prerequisites."""
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8766")
     monkeypatch.setenv("TOKENPAK_PROFILE", "balanced")
 
@@ -125,6 +126,7 @@ def test_healthy_install_all_9_pass(tmp_home, monkeypatch):
             side_effect=mock_proc_environ,
         ),
         mock.patch("tokenpak.cli.commands.doctor_claude_code._get_proxy_pid", return_value=pid),
+        mock.patch("tokenpak.cli.commands.doctor_claude_code.shutil.which", return_value="/bin/jq"),
     ):
         fail_count, results = run_claude_code_checks()
 
@@ -134,6 +136,17 @@ def test_healthy_install_all_9_pass(tmp_home, monkeypatch):
     assert all(r["status"] == "pass" for r in results), (
         f"Not all checks passed: {[(r['check'], r['status']) for r in results if r['status'] != 'pass']}"
     )
+
+
+def test_status_line_reports_missing_jq():
+    with mock.patch(
+        "tokenpak.cli.commands.doctor_claude_code.shutil.which", return_value=None
+    ) as which:
+        result = _check_status_line()
+    which.assert_called_once_with("jq")
+    assert result["status"] == "warn"
+    assert result["detail"] == "jq unavailable"
+    assert "Install jq" in result["remediation"]
 
 
 # ---------------------------------------------------------------------------
