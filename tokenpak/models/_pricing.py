@@ -10,7 +10,7 @@ provider combines context-length, modality, and service-tier pricing.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
 
@@ -379,3 +379,28 @@ def select_rate_band(bands: Sequence[RateBand], context: PricingContext | None) 
         ids = ", ".join(sorted(band.band_id for band in best))
         raise ValueError(f"ambiguous pricing rate bands: {ids}")
     return best[0]
+
+
+def _long_prompt_band(bands: Sequence[RateBand], context: PricingContext) -> RateBand | None:
+    """The band of a prompt above a size limit, when the cache lifetime can be unknown.
+
+    The highest limit below the prompt counts. Without a lifetime in *context*,
+    the shortest one counts, like in the scalar rates.
+    """
+    tokens, lifetime = context.input_tokens, context.cache_ttl_seconds
+    if tokens is None:
+        return None
+    found = [
+        band
+        for band in bands
+        if 0 < band.min_input_tokens <= tokens
+        and lifetime in (None, band.cache_ttl_seconds)
+        and band.matches(
+            replace(
+                context,
+                input_tokens=band.min_input_tokens,
+                cache_ttl_seconds=band.cache_ttl_seconds,
+            )
+        )
+    ]
+    return max(found, key=lambda b: (b.min_input_tokens, -(b.cache_ttl_seconds or 0)), default=None)

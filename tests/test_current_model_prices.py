@@ -188,8 +188,28 @@ def test_a_variant_never_gets_the_price_of_a_neighbour(name, tmp_path):
     assert (priced.input_rate * 1_000, priced.output_rate * 1_000) == pytest.approx(expected)
 
 
+@pytest.mark.parametrize(
+    "name, price",
+    [
+        ("claude-sonnet-4", (3, 15)),
+        ("claude-sonnet-4-20250514", (3, 15)),
+        ("claude-sonnet-4.6", (3, 15)),
+        ("claude-opus-4.8", (5, 25)),
+        ("claude-opus-4-latest", (5, 25)),
+    ],
+)
+def test_a_name_without_a_row_gets_its_nearest_neighbour(name, price, tmp_path):
+    """Each lookup took Sonnet 5.5 or an old Opus model for one of these names."""
+    model = PricingCatalog.load().get_model(name)
+    found = (model.input_per_token * 1e6, model.output_per_token * 1e6)
+    assert found == pytest.approx(price)
+    info = get_registry().resolve(name)
+    assert (info.input_per_mtok, info.output_per_mtok) == price
+
+
 def test_a_part_of_a_name_finds_the_shortest_stored_name(tmp_path):
     engine = CostEngine(db_path=str(tmp_path / "telemetry.db"))
+    assert engine.get_pricing("").version == "fallback"
     assert engine.get_pricing("provider/claude-opus-5-5").input_rate == pytest.approx(0.004)
     assert engine.get_pricing("gemini-1.5").model == "gemini-1.5-pro"  # not the longer flash
     assert engine.get_pricing("gpt-5.4-n").model == "gpt-5.4"
@@ -200,8 +220,14 @@ def test_the_telemetry_engine_knows_the_price_of_a_long_prompt(tmp_path):
     for model, size, cost in (
         ("claude-haiku-5-5", 100_000, 0.0105),
         ("claude-haiku-5-5", 200_000, 0.1025),
+        ("claude-haiku-5-5", 1_200_000, 0.6025),  # above its window, so above each band
         ("gpt-5.5", 200_000, 1.03),
         ("gpt-5.5", 300_000, 3.045),
+        # The bands of these have a cache lifetime, and the engine does not know it.
+        ("gpt-6-luna", 272_000, 0.0277),
+        ("gpt-6-luna", 272_001, 0.0551502),
+        ("gpt-6.2-astra", 300_000, 4.86),
+        ("gpt-5.6-sol", 300_000, 3.045),
     ):
         assert engine.calculate(model, size, size, 1_000).actual_cost == pytest.approx(cost)
 
@@ -258,6 +284,16 @@ def test_prove_uses_the_catalog_for_a_model_outside_its_own_list():
     default = {"input": 3.0, "output": 15.0, "cached": 0.30}
     for provider, model in (("openai", "claude-opus-5-5"), ("anthropic", "claude-opus-99")):
         assert adapter._get_model_rates(provider, model) == default
+
+
+def test_prove_counts_the_cached_tokens_of_a_prompt():
+    """Anthropic reports them outside the input tokens, and OpenAI inside."""
+    haiku = adapter.estimate_cost("anthropic", "claude-haiku-5-5", 500, 1_000, 150_000)
+    assert haiku == pytest.approx((500 * 0.50 + 150_000 * 0.05 + 1_000 * 2.50) / 1e6)
+    written = adapter.estimate_cost("anthropic", "claude-haiku-5-5", 500, 0, 0, 100_000)
+    assert written == pytest.approx((500 * 0.50 + 100_000 * 0.625) / 1e6)
+    luna = adapter.estimate_cost("openai", "gpt-6-luna", 150_500, 1_000, 150_000, 100)
+    assert luna == pytest.approx((500 * 0.10 + 150_000 * 0.01 + 1_000 * 0.50) / 1e6)
 
 
 def test_compare_uses_the_size_of_the_request(monkeypatch, capsys):

@@ -316,13 +316,23 @@ def list_providers() -> list[dict[str, object]]:
 
 
 def estimate_cost(
-    provider: str, model: str, input_tok: int, output_tok: int, cache_read_tok: int = 0
+    provider: str,
+    model: str,
+    input_tok: int,
+    output_tok: int,
+    cache_read_tok: int = 0,
+    cache_write_tok: int = 0,
 ) -> float:
-    rates = _get_model_rates(provider, model, input_tok)
-    fresh = max(0, input_tok - cache_read_tok)
+    prompt, written = input_tok, 0
+    if _get_provider(provider).get("format", provider) == "anthropic":
+        # Anthropic reports the cached tokens outside the input tokens.
+        prompt, written = input_tok + cache_read_tok + cache_write_tok, cache_write_tok
+    rates = _get_model_rates(provider, model, prompt)
+    fresh = max(0, prompt - cache_read_tok - written)
     return (
         fresh * rates["input"] / 1_000_000
         + cache_read_tok * rates["cached"] / 1_000_000
+        + written * rates["input"] * 1.25 / 1_000_000  # the price of a 5-minute write
         + output_tok * rates["output"] / 1_000_000
     )
 
@@ -864,6 +874,7 @@ def run_arm(
                     turn_result.input_tokens,
                     turn_result.output_tokens,
                     turn_result.cache_read_tokens,
+                    turn_result.cache_creation_tokens,
                 )
 
             if turn_result.response_text:

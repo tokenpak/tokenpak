@@ -17,7 +17,7 @@ from pathlib import Path
 from sys import float_info
 
 from ._families import PROVIDER_PREFIXES, FamilyRule, get_sorted_families
-from ._pricing import PricingContext, RateBand, select_rate_band
+from ._pricing import PricingContext, RateBand, _long_prompt_band, select_rate_band
 
 log = logging.getLogger(__name__)
 
@@ -135,20 +135,11 @@ class ModelInfo:
         Some models cost more per token above a prompt size. Then all tokens of
         the request have the higher rate. The scalar rates are the ones below it.
         """
-        if type(input_tokens) is not int:
+        if type(input_tokens) is not int or input_tokens <= 0:
             return self
-        bands = [
-            band
-            for band in self.rate_bands
-            if 0 < band.min_input_tokens <= input_tokens
-            and band.matches(
-                PricingContext(band.min_input_tokens, cache_ttl_seconds=band.cache_ttl_seconds)
-            )
-        ]
-        if not bands:
+        band = _long_prompt_band(self.rate_bands, PricingContext(input_tokens))
+        if band is None:
             return self
-        # Like the scalar rates, the result has the write rate of the shortest cache.
-        band = max(bands, key=lambda b: (b.min_input_tokens, -(b.cache_ttl_seconds or 0)))
         return replace(
             self,
             input_per_mtok=band.input_per_mtok,

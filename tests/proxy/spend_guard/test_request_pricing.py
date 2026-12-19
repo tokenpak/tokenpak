@@ -45,6 +45,30 @@ def test_one_hour_creation_uses_observed_rate_and_inclusive_counts():
     assert RequestPrice.from_json(price.to_json()) == price
 
 
+@pytest.mark.parametrize("ttl", [None, 300, 3600])
+@pytest.mark.parametrize(
+    "model, size, cost",
+    [
+        ("claude-haiku-5-5", 100_000, 0.0105),
+        ("claude-haiku-5-5", 100_001, 0.0525005),
+        ("claude-haiku-5-5", 900_000, 0.4525),
+        ("claude-opus-5-5", 900_000, 3.62),
+    ],
+)
+def test_a_long_prompt_has_a_price_with_and_without_a_cache(model, size, cost, ttl):
+    workload = _workload(
+        model=model,
+        response_model=model,
+        input_tokens=size,
+        output_tokens=1_000,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        cache_ttl_seconds=ttl,
+        reason_codes=() if ttl else ("cache_ttl_unavailable",),
+    )
+    assert price_request(workload).cost_usd == pytest.approx(cost)
+
+
 def test_unknown_ttl_zero_cache_charge_does_not_invent_a_lifetime():
     workload = _workload(
         input_tokens=100,

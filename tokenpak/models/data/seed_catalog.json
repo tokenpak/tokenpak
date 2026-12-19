@@ -652,36 +652,6 @@
           }
         },
         {
-          "id": "standard-global-text-long",
-          "selectors": {
-            "min_input_tokens": 100001,
-            "max_input_tokens": 1000001,
-            "input_modalities": [
-              "text"
-            ],
-            "output_modalities": [
-              "text"
-            ],
-            "service_tiers": [
-              "standard"
-            ],
-            "regions": [
-              "global"
-            ]
-          },
-          "rates": {
-            "input": 0.5,
-            "output": 2.5,
-            "cache_read": 0.05,
-            "cache_write": 0.625
-          },
-          "provenance": {
-            "source": "official",
-            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "verified_at": "2026-12-19T06:08:42Z"
-          }
-        },
-        {
           "id": "standard-global-text-300s-long",
           "selectors": {
             "min_input_tokens": 100001,
@@ -1393,30 +1363,6 @@
       "aliases": [],
       "price_status": "historical",
       "retired_on": "2026-11-30"
-    },
-    "claude-opus-4-1": {
-      "provider": "anthropic",
-      "tier": 4,
-      "input": 15.0,
-      "output": 75.0,
-      "cache_read": 1.5,
-      "cache_write": 18.75,
-      "translations": {},
-      "aliases": [],
-      "price_status": "historical",
-      "retired_on": "2026-08-05"
-    },
-    "claude-opus-4": {
-      "provider": "anthropic",
-      "tier": 4,
-      "input": 15.0,
-      "output": 75.0,
-      "cache_read": 1.5,
-      "cache_write": 18.75,
-      "translations": {},
-      "aliases": [],
-      "price_status": "historical",
-      "retired_on": "2026-06-15"
     },
     "claude-haiku-4-5": {
       "provider": "anthropic",

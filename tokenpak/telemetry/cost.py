@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, cast
 
 from tokenpak.models import PricingContext, RateBand
-from tokenpak.models._pricing import select_rate_band
+from tokenpak.models._pricing import _long_prompt_band, select_rate_band
 from tokenpak.models._registry import _catalog_aliases
 
 logger = logging.getLogger(__name__)
@@ -201,7 +201,7 @@ SEED_PRICING: List[dict[str, PricingSeedValue]] = [
     for model, data in _BUNDLED_MODELS.items()
 ] + [row for row in _LEDGER_ONLY_SEED_PRICING if row["model"] not in _BUNDLED_MODELS]
 
-CURRENT_PRICING_VERSION = "2026.12"
+CURRENT_PRICING_VERSION = "2026.12.1"
 CURRENT_EFFECTIVE_DATE = "2026-12-04"
 
 
@@ -304,8 +304,14 @@ class Pricing:
                 raise ValueError(f"{name} must be a finite non-negative rate")
 
     def for_context(self, context: PricingContext | None) -> Pricing:
-        """Select one complete tuple, converting USD/1M to the USD/1K API."""
+        """Select one complete tuple, converting USD/1M to the USD/1K API.
+
+        A context without a cache lifetime gets the price of a long prompt too.
+        Then, as in the rates of the row, the shortest lifetime counts.
+        """
         band = select_rate_band(self.rate_bands, context)
+        if band is None and context is not None:
+            band = _long_prompt_band(self.rate_bands, context)
         if band is None:
             if self.selected_band is not None:
                 raise ValueError("resolved price band does not match the new workload")
@@ -1126,6 +1132,8 @@ class CostEngine:
         such as ``claude-opus-4-8[1m]`` must not get the price of ``claude-opus-4``.
         """
         model_lower = model.lower()
+        if not model_lower:
+            return None
         rows = cast(
             list[sqlite3.Row],
             conn.execute(

@@ -1670,6 +1670,7 @@ def test_a_long_prompt_costs_more_per_token():
         ("gpt-5", True),
         ("gpt-6.2-sol", True),
         ("gpt-4-turbo", False),  # no price for cached input
+        ("gpt-5.5-pro", False),  # cached input has the normal price
         (OPUS, False),
         ("gemini-3-pro", False),
     ],
