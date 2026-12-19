@@ -17,12 +17,17 @@ sys.path.insert(0, sys.argv[1])
 from tests import conftest
 print(conftest._refuse_live_proxy(int(sys.argv[2])))
 CONNECT = '''
-import socket, sys
+import asyncio, socket, sys
 for port in map(int, sys.argv[1:]):
     with socket.socket() as client:
         print("open" if client.connect_ex(("127.0.0.1", port)) == 0 else "refused")
     try:
         socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        print("open")
+    except ConnectionRefusedError:
+        print("refused")
+    try:
+        asyncio.run(asyncio.open_connection("127.0.0.1", port))
         print("open")
     except ConnectionRefusedError:
         print("refused")
@@ -58,14 +63,31 @@ def probe(live, ports):
 
 
 def test_a_test_and_its_programs_cannot_reach_a_live_proxy(ports):
-    answers = ["refused", "refused", "open", "open"]
+    answers = ["refused"] * 3 + ["open"] * 3
     assert probe(ports[0], ports) == ("True", answers * 4)
 
 
 def test_without_a_live_proxy_nothing_changes(ports):
     with socket.create_server(("127.0.0.1", 0)) as closed:
         free = closed.getsockname()[1]
-    assert probe(free, ports) == ("False", ["open"] * 16)
+    assert probe(free, ports) == ("False", ["open"] * 24)
+
+
+def test_a_program_without_settings_gets_no_others():
+    code = (
+        "import os, subprocess, sys; from tests._no_live_proxy import sitecustomize as guard;"
+        "guard.refuse(int(sys.argv[1]));"
+        "subprocess.run([sys.executable, '-c', 'import os; print(*os.environ)'], env={})"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code, "1"],
+        cwd=TESTS.parent,
+        env={**os.environ, "PYTHONPATH": str(TESTS.parent), "A_SETTING": "1"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert "NO_LIVE_PROXY_PORTS" in done.stdout and "A_SETTING" not in done.stdout, done.stderr
 
 
 @pytest.mark.parametrize("folder", ["tests", "tokenpak/tests"])
@@ -83,5 +105,6 @@ def test_each_test_tree_is_isolated_when_it_runs_alone(folder, tmp_path):
         text=True,
         timeout=60,
     )
-    home, setting = done.stdout.split()
-    assert "tokenpak-test-home-" in home and setting == "False", done.stderr
+    assert done.returncode == 0, done.stderr
+    home, setting = done.stdout.splitlines()
+    assert "tokenpak-test-home-" in home and setting == "False"
