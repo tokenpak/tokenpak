@@ -129,6 +129,8 @@ from starlette.routing import Route
 from starlette.types import ASGIApp
 
 from .circuit_breaker import provider_from_url
+from .prompt_builder import apply_stable_cache_control, is_anthropic_messages_url
+from .router import GOOGLE_PATHS
 from .upstream_retry import (
     UpstreamRetryPolicy,
     UpstreamTruncatedJSONError,
@@ -138,6 +140,7 @@ from .upstream_retry import (
     persist_failed_request_metadata,
     response_has_truncated_json,
 )
+from .url_credentials import take_google_key
 
 if TYPE_CHECKING:
     from .server import PipelineTrace, ProxyServer
@@ -412,7 +415,7 @@ def _client_headers(upstream_headers: httpx.Headers) -> MutableHeaders:
 
 
 def _run_pipeline_sync(
-    ps: ProxyServer, body: bytes, model: str, trace: PipelineTrace | None
+    ps: ProxyServer, body: bytes, model: str, trace: PipelineTrace | None, target_url: str = ""
 ) -> tuple[bytes, int, int, int]:
     """
     Run the synchronous compression/injection pipeline in a thread.
@@ -422,7 +425,10 @@ def _run_pipeline_sync(
         tokens = _estimate_tokens(body)
         return body, tokens, tokens, 0
     try:
-        return ps.request_hook(body, model, trace)
+        result = ps.request_hook(body, model, trace)
+        if is_anthropic_messages_url(target_url):
+            result = (apply_stable_cache_control(result[0]), *result[1:])
+        return result
     except Exception as exc:
         import logging as _logging
 
@@ -445,6 +451,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     """
     ps = _ps()
     t0 = time.monotonic()
+    target_url, google_key = take_google_key(target_url)
 
     should_log = _should_intercept(target_url)
     is_messages = _is_messages_endpoint(target_url)
@@ -536,7 +543,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
             input_tokens,
             protected_tokens,
         ) = await asyncio.get_event_loop().run_in_executor(
-            None, _run_pipeline_sync, ps, body, model, trace
+            None, _run_pipeline_sync, ps, body, model, trace, target_url
         )
 
     if sent_input_tokens == 0:
@@ -544,6 +551,8 @@ async def _forward_request(request: Request, target_url: str) -> Response:
 
     # Build forward headers
     fwd_headers = _build_forward_headers(request, target_url)
+    if google_key and not fwd_headers.get("x-goog-api-key"):
+        fwd_headers["x-goog-api-key"] = google_key
     if body is not None:
         fwd_headers["content-length"] = str(len(body))
 
@@ -1165,9 +1174,14 @@ def create_async_app(proxy_server: ProxyServer) -> Starlette:
         Route("/v1/sessions", handle_sessions, methods=["GET"]),
         # Export
         Route("/v1/export/csv", handle_export_csv, methods=["POST"]),
-        # Reverse proxy (all /v1/* paths)
-        Route(
-            "/v1/{path:path}", handle_v1_proxy, methods=["GET", "POST", "PUT", "DELETE", "PATCH"]
+        # Reverse proxy (all /v1/* paths, and the paths of the Gemini API)
+        *(
+            Route(
+                prefix + "{path:path}",
+                handle_v1_proxy,
+                methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
+            )
+            for prefix in ("/v1/", *GOOGLE_PATHS)
         ),
     ]
 
