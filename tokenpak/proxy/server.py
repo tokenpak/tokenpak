@@ -181,6 +181,7 @@ from .streaming import (
     decode_received,
     extract_sse_tokens,
     received_output_tokens,
+    stream_has_error,
 )
 from .upstream_retry import (
     UpstreamRetryPolicy,
@@ -4066,15 +4067,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     provider_usage_object,
                     body,
                 )
-                _ledger_cache_read = cache_read_tokens
+                _cached_before = 0  # Cached by our own estimate. No provider said so.
                 try:
                     if not output_tokens and _provider_usage["provider_output_tokens"] is None:
                         output_tokens = received_output_tokens(
                             sse_observation_buffer if is_streaming else body_for_metrics,
                             streaming=is_streaming,
                         )
-                    if _resp_status == 200 and _provider_usage["provider_input_tokens"] is None:
-                        _all_input, _ledger_cache_read = _estimate_all_input(
+                    if (
+                        _resp_status == 200
+                        and _provider_usage["provider_input_tokens"] is None
+                        # An error in place of an answer used no input.
+                        and (
+                            output_tokens
+                            or is_streaming
+                            and not stream_has_error(sse_observation_buffer)
+                        )
+                    ):
+                        _all_input, _cached_before = _estimate_all_input(
                             _sg_anchor_body, model, self.headers
                         )
                         _not_counted = max(0, _all_input - input_tokens)
@@ -4091,7 +4101,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     usage=_provider_usage,
                     fallback_input_tokens=sent_input_tokens,
                     fallback_output_tokens=output_tokens,
-                    fallback_cache_read_tokens=_ledger_cache_read,
+                    fallback_cache_read_tokens=cache_read_tokens + _cached_before,
                     fallback_cache_creation_tokens=cache_creation_tokens,
                 )
                 if _resp_status != 200:
@@ -4228,7 +4238,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             input_tokens=(
                                 _cost_observed["input_tokens"]
                                 if self._guard_accounting.ref
-                                else input_tokens
+                                # Readers add the cached part to this count.
+                                else input_tokens - _cached_before
                             ),
                             output_tokens=(
                                 _cost_observed["output_tokens"]
@@ -4247,7 +4258,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             cache_read_tokens=(
                                 _cost_observed["cache_read_tokens"]
                                 if self._guard_accounting.ref
-                                else _ledger_cache_read
+                                else cache_read_tokens + _cached_before
                             ),
                             cache_creation_tokens=(
                                 _cost_observed["cache_creation_tokens"]
@@ -4268,7 +4279,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 else "none"
                             ),
                             would_have_saved=int(saved),
-                            cache_origin=_cache_origin,
+                            cache_origin="unknown" if _cached_before else _cache_origin,
                             user_id=getattr(self, "_tokenpak_user_id", "") or "",
                             session_id=_mon_session_id,
                             agent_id=_mon_agent_id,
@@ -5453,7 +5464,7 @@ def _estimate_all_input(body: bytes, model: str, headers: Mapping[str, str]) -> 
     known = project_or_none(body, model, _resolve_session_id(headers, ""))
     result = estimate(body, model, projection=known)
     tokens = result.projected_input_tokens - result.unreadable_input_tokens
-    return tokens, min(tokens, (known and known.counted_tokens) or 0)
+    return tokens, (known and known.counted_tokens) or 0
 
 
 def _decode_request_entity(body: bytes, content_encoding: str) -> tuple[bytes, bool]:

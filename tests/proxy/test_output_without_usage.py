@@ -360,8 +360,16 @@ def test_a_stopped_answer_does_not_hide_the_use_of_its_session(world, name):
         assert after.facts.cost_usd.value == pytest.approx(cost)
         assert last.state is ValueState.UNAVAILABLE, "the stopped answer is the last one"
     with closing(sqlite3.connect(world.ledger)) as connection:
-        cached = [row[0] for row in connection.execute("SELECT cache_read_tokens FROM requests")]
-    assert cached == [0, 0, 1000 if url == RESPONSES else 0, 0]
+        rows = connection.execute(
+            "SELECT input_tokens, cache_read_tokens, cache_origin FROM requests"
+        )
+        rows = rows.fetchall()
+    assert rows[0] == rows[1] == rows[3] and rows[0][1] == 0
+    if url == RESPONSES:
+        # Readers add the two counts. The provider did not say who filled its cache.
+        assert rows[2] == (0, 1000, "unknown")
+    else:
+        assert rows[2] == rows[0]
     assert after.state.context_tokens.value == 1000
     burn = after.state.burn_tokens_per_turn
     assert (burn.state, before.state.burn_tokens_per_turn.state) == (
@@ -420,6 +428,60 @@ def test_an_answer_without_an_input_count_has_all_input(name, status, end, world
     else:
         assert counted < 10 or name == "gemini", "the simple count of the proxy"
         assert (cost > 0) == (status == 200)
+
+
+FAILED = {"type": "response.failed", "response": {"status": "failed", "error": {"code": "x"}}}
+#: An address, a request for a stream, and the answer. It has status 200 and no tokens.
+NO_ANSWER = {
+    "claude error": (CLAUDE, True, sse({"type": "error", "error": {"type": "overloaded_error"}})),
+    "error without a reason": (CLAUDE, True, sse({"type": "error"})),
+    "responses error": (RESPONSES, True, sse({"type": "response.created"}, FAILED)),
+    "chat error": (CHAT, True, sse({"error": {"message": "overloaded"}})),
+    "whole error": (CHAT, False, b'{"error": {"message": "no such model"}}'),
+    "count": (RESPONSES + "/input_tokens", False, b'{"input_tokens": 1000}'),
+}
+
+
+@pytest.mark.parametrize("name", NO_ANSWER)
+def test_an_error_in_place_of_an_answer_has_no_input_estimate(name, world):
+    url, stream, answer = NO_ANSWER[name]
+    request = {"system": TEXT, "instructions": TEXT, "messages": [HELLO], "input": [HELLO]}
+    parts = {CLAUDE: ("system", "messages"), CHAT: ("messages",)}.get(
+        url, ("instructions", "input")
+    )
+    request = {part: request[part] for part in parts}
+    if url == CHAT:
+        request["tools"] = LONG["tools"][1]["tools"]
+    world.give([answer], "text/event-stream" if stream else "application/json")
+    with closing(ask(world.port, url, stream, **request)) as client:
+        assert client.getresponse().read() == answer
+    world.rows()
+    with closing(sqlite3.connect(world.ledger)) as connection:
+        [(counted, cached)] = connection.execute(
+            "SELECT input_tokens, cache_read_tokens FROM requests"
+        )
+    assert counted < 10, "the simple count of the proxy"
+    assert cached == 0
+
+
+def test_an_error_after_a_part_of_the_answer_has_all_input(world):
+    world.give([sse(response_delta("output_text"), FAILED)])
+    with closing(ask(world.port, RESPONSES, True, instructions=TEXT, input=[HELLO])) as client:
+        client.getresponse().read()
+    assert [row[0] for row in world.rows()] == [100]
+    with closing(sqlite3.connect(world.ledger)) as connection:
+        [(counted,)] = connection.execute("SELECT input_tokens FROM requests")
+    assert 1000 <= counted < 1100
+
+
+def test_a_stop_before_the_first_event_has_all_input(world):
+    world.give([sse([PIECE])])
+    with closing(ask(world.port, RESPONSES, True, instructions=TEXT, input=[HELLO])) as client:
+        client.getresponse().read()
+    world.rows()
+    with closing(sqlite3.connect(world.ledger)) as connection:
+        [(counted,)] = connection.execute("SELECT input_tokens FROM requests")
+    assert 1000 <= counted < 1100
 
 
 @pytest.mark.parametrize("wait_for_headers", [True, False])

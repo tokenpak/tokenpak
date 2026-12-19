@@ -137,6 +137,15 @@ def received_output_tokens(answer: bytes, *, streaming: bool) -> int:
     return (chars + 3) // 4
 
 
+def stream_has_error(answer: bytes) -> bool:
+    """Whether the provider sent an error in a stream that started with status 200."""
+    return any(
+        isinstance(message, Mapping)
+        and (message.get("error") or message.get("type") in ("error", "response.failed"))
+        for message in iter_sse_events(answer)
+    )
+
+
 def decode_received(received: bytes, encoding: str) -> bytes:
     """Decode a stream that can stop at any byte. Return ``b""`` for unreadable data."""
     import httpx
