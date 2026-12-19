@@ -18,6 +18,8 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING, TypedDict
 
+from tokenpak.core._ledger_rows import answered_only
+
 if TYPE_CHECKING:
     from tokenpak.proxy.spend_guard.reservation import ReservationRef
 
@@ -1124,7 +1126,7 @@ class Monitor:
             # count every same-date row as in-window because 'T' > ' ' lexically
             # (get_stats(hours=1) would behave like a whole-day window).
             row = conn.execute(
-                """
+                f"""
                 SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
                        COALESCE(SUM(estimated_cost),0), COALESCE(AVG(latency_ms),0),
                        COALESCE(SUM(protected_tokens),0), COALESCE(SUM(compressed_tokens),0),
@@ -1132,6 +1134,7 @@ class Monitor:
                        COALESCE(SUM(cache_read_tokens),0),
                        COALESCE(SUM(cache_creation_tokens),0)
                 FROM requests WHERE datetime(timestamp) >= datetime('now', 'localtime', ?)
+                  AND {answered_only(conn)}
             """,
                 (f"-{hours} hours",),
             ).fetchone()
@@ -1153,10 +1156,11 @@ class Monitor:
     def get_by_model(self) -> dict[str, dict[str, object]]:
         conn = self._read_connection()
         try:
-            rows = conn.execute("""
+            rows = conn.execute(f"""
                 SELECT model, COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(estimated_cost),
                        SUM(cache_read_tokens), SUM(cache_creation_tokens), COALESCE(SUM(compressed_tokens),0)
-                FROM requests GROUP BY model ORDER BY SUM(estimated_cost) DESC
+                FROM requests WHERE {answered_only(conn)}
+                GROUP BY model ORDER BY SUM(estimated_cost) DESC
             """).fetchall()
         finally:
             conn.close()
@@ -1301,10 +1305,11 @@ class Monitor:
         """
         conn = self._read_connection()
         try:
-            where = ""
+            answered = answered_only(conn)
+            where = f"WHERE {answered}"
             params: list[str] = []
             if since:
-                where = "WHERE date(timestamp) >= ?"
+                where += " AND date(timestamp) >= ?"
                 params = [since]
             _origin = "COALESCE(cache_origin, 'unknown')"
             select_sums = (
@@ -1347,7 +1352,9 @@ class Monitor:
 
             # by date (last 7 days) — same per-model rates, folded per day.
             # Local-day window: rows are stamped with local time.
-            date_where = "WHERE date(timestamp) >= date('now', 'localtime', '-7 days')"
+            date_where = (
+                f"WHERE {answered} AND date(timestamp) >= date('now', 'localtime', '-7 days')"
+            )
             date_params: list[str] = []
             if since:
                 date_where += " AND date(timestamp) >= ?"

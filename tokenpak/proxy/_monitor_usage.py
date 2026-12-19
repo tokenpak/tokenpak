@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+from tokenpak.core._ledger_rows import ANSWERED
 from tokenpak.services.providers._registry import get_input_tokens_include_cache
 
 USAGE_COLUMNS = (
@@ -71,7 +72,7 @@ def history_select(available: set[str], *, reroute: bool = False) -> str:
 
 def answered(available: set[str]) -> str:
     """The condition that leaves refused requests out, where the ledger can tell."""
-    return " AND status_code BETWEEN 200 AND 299" if "status_code" in available else ""
+    return f" AND {ANSWERED}" if "status_code" in available else ""
 
 
 def metadata_rows(

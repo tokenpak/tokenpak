@@ -15,6 +15,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from tokenpak.core._ledger_rows import answered_only
+
 # ---------------------------------------------------------------------------
 # DB helpers
 # ---------------------------------------------------------------------------
@@ -97,6 +99,7 @@ def _query_live_fallback(conn: sqlite3.Connection, since_days: int) -> List[Dict
                 COALESCE(SUM(would_have_saved),      0) AS would_have_saved
             FROM requests
             WHERE timestamp >= COALESCE(date('now', 'localtime', ?), '')
+              AND {answered_only(conn)}
             GROUP BY date(timestamp), {agent_expr}, {host_expr}, model
             ORDER BY date(timestamp) DESC, {agent_expr}, model
             """,

@@ -30,6 +30,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 from tokenpak import _paths
+from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_time import requests_since
 
 if TYPE_CHECKING:
@@ -447,7 +448,7 @@ def _calculate_fleet_savings(
                 {proxy_cr_expr}  AS proxy_managed_cache_read,
                 {client_cr_expr} AS client_managed_cache_read
             FROM requests
-            {where_clause}
+            {where_clause or "WHERE 1"} AND {answered_only(conn)}
             GROUP BY model
             ORDER BY SUM(input_tokens) DESC
             """,
@@ -985,7 +986,7 @@ def _query_tip_cache_attribution(
                 {unknown_expr} AS unknown_cache_tokens,
                 {compressed_expr} AS tokenpak_compression_tokens
             FROM requests
-            {where}
+            {where or "WHERE 1"} AND {answered_only(conn)}
             GROUP BY model
             """,
             params,
@@ -1572,7 +1573,7 @@ def run(
                 _recent, _recent_params = requests_since(3600)
                 _row = _conn.execute(
                     "SELECT AVG(latency_ms) FROM requests "
-                    f"WHERE latency_ms IS NOT NULL AND latency_ms > 0 AND {_recent}",
+                    f"WHERE latency_ms > 0 AND {_recent} AND {answered_only(_conn)}",
                     _recent_params,
                 ).fetchone()
                 if _row and _row[0]:
@@ -1641,6 +1642,7 @@ def _query_breakdown(db_path: Optional[str], group_expr: str) -> list[sqlite3.Ro
                 COALESCE(SUM(estimated_cost), 0.0) AS cost,
                 GROUP_CONCAT(DISTINCT model) AS models
             FROM requests
+            WHERE {answered_only(conn)}
             GROUP BY label
             ORDER BY reqs DESC
         """).fetchall()
