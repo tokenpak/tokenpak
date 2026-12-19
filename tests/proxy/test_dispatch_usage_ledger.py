@@ -319,13 +319,15 @@ def test_a_request_that_the_proxy_changed_is_still_validated(tmp_path, monkeypat
         )
         monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "1")
         try:
-            for text in ("go", "[TIP: reroute=skip] go"):
+            # TokenPak removes the directive, and adds a cache marker to a plain system prompt.
+            for text, more in (("go", {}), ("[TIP: reroute=skip] go", {}), ("go", {"system": "x"})):
                 payload = {
                     "model": "claude-fable-5-1",
                     "messages": [{"role": "user", "content": text}],
+                    **more,
                 }
                 status, _ = _post(port, base + "/v1/messages", stream=False, payload=payload)
-                assert status == 400, text
+                assert status == 400, (text, more)
         finally:
             proxy.stop()
 

@@ -1475,6 +1475,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     break
         return True
 
+    def _declare_length(self, body: bytes | None, received: bytes | None) -> None:
+        """Declare the length of a body that TokenPak changed.
+
+        The router refuses a body that does not match the length that the client declared,
+        and the request would go on without its provider and model.
+        """
+        if body is not None and body is not received:
+            del self.headers["Content-Length"]
+            self.headers["Content-Length"] = str(len(body))
+
     def _admit_request(self) -> bool:
         """Run the proxy auth gate, then the request-target policy (TPK-001)."""
         if not self._enforce_proxy_auth():
@@ -2953,12 +2963,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _dlp_exc,
                 )
 
-        # A replayed request, one without its TIP directive or a redacted one has another length
-        # than the client declared. The router refuses a body that does not match,
-        # and the request would go on without its provider and model.
-        if body is not _sg_client_body and self.headers.get("Content-Length") is not None:
-            del self.headers["Content-Length"]
-            self.headers["Content-Length"] = str(len(body))
+        # A replayed request, one without its TIP directive or a redacted one is another body.
+        self._declare_length(body, _sg_client_body)
 
         # Run compression pipeline hook if registered
         if should_log and is_model_request and body:
@@ -3272,6 +3278,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(err)
                 return
+
+        # The steps above can compress the request or add a cache marker.
+        self._declare_length(body, _sg_client_body)
 
         # Validate credentials for intercepted provider requests
         # Client-supplied key takes precedence over any environment-level key.
