@@ -150,7 +150,7 @@ def test_write_settings_with_hooks_enabled(tmp_path):
     assert "hooks" in settings
     assert "UserPromptSubmit" in settings["hooks"]
     hook_cmd = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-    assert "pre_send.py" in hook_cmd
+    assert "tokenpak.companion.hooks.pre_send" in hook_cmd
     assert settings["hooks"]["Stop"][0]["hooks"][0]["command"] == hook_cmd
 
 
@@ -249,7 +249,7 @@ def test_write_settings_preserves_custom_prompt_hooks_and_installs_tokenpak_once
     entries = second["hooks"]["UserPromptSubmit"]
     commands = [hook["command"] for entry in entries for hook in entry.get("hooks", [])]
     assert commands[:2] == [custom_allow["command"], custom_deny["command"]]
-    assert sum("tokenpak/companion/hooks/pre_send" in command for command in commands) == 1
+    assert sum("tokenpak.companion.hooks.pre_send" in command for command in commands) == 1
     assert entries[1]["matcher"] == "protected/.*"
 
 
