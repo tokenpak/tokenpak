@@ -26,6 +26,7 @@ import math
 import os
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from tokenpak.companion import _sqlite as _db
@@ -50,6 +51,49 @@ _GEMINI_INPUT_RATES: tuple[tuple[str, float], ...] = (
     ("neon", 1.25),
 )
 _DEFAULT_GEMINI_INPUT_RATE = 1.25
+
+_RECALL_TRIGGERS: tuple[str, ...] = (
+    "previous",
+    "prior",
+    "decided",
+    "last session",
+    "adr-",
+)
+_RECALL_HINT_TEXT = (
+    "Prior work may be relevant; retrieve only facts the current context lacks "
+    "(load_pak / journal_read)."
+)
+
+
+def _has_recall_store(journal_dir: Path) -> bool:
+    """Fast filesystem-only check for non-empty local journal or Pak storage."""
+    if (journal_dir / "journal.db.nonempty").is_file():
+        return True
+    resolved_marker = _companion_config.resolve_journal_file("journal.db.nonempty")
+    if resolved_marker is not None and resolved_marker.is_file():
+        return True
+    capsules_dir = journal_dir / "capsules"
+    try:
+        if capsules_dir.is_dir():
+            with os.scandir(capsules_dir) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".md") and entry.is_file():
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+def _recall_hint(prompt_text: str) -> str | None:
+    """Return a deterministic recall hint when prompt references prior work."""
+    if not prompt_text:
+        return None
+    lowered = prompt_text.lower()
+    if not any(trigger in lowered for trigger in _RECALL_TRIGGERS):
+        return None
+    if _has_recall_store(_companion_config.journal_write_dir()):
+        return _RECALL_HINT_TEXT
+    return None
 
 
 def _estimate_input_rate(model_name: str) -> float:
@@ -269,6 +313,10 @@ def handle_antigravity_event(event: str, payload: dict[str, Any]) -> dict[str, A
                 "injectSteps": [{"errorMessage": {"userMessage": block_msg}}],
                 "terminationBehavior": "terminate",
             }
+        if is_first:
+            hint = _recall_hint(prompt_text)
+            if hint:
+                return {"injectSteps": [{"systemMessage": {"systemMessage": hint}}]}
         return {}
 
     if event == "Stop":
@@ -322,6 +370,14 @@ def handle_gemini_event(event: str, payload: dict[str, Any]) -> dict[str, Any]:
         if block_msg is not None:
             print(block_msg, file=sys.stderr)
             return {"decision": "deny", "reason": block_msg}
+        hint = _recall_hint(prompt_text)
+        if hint:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "BeforeAgent",
+                    "additionalContext": hint,
+                }
+            }
         return {}
 
     if event in ("AfterAgent", "SessionEnd"):
