@@ -43,6 +43,7 @@ from tokenpak.status.binding import ENV as SESSION_DIR_ENV
 from tokenpak.status.binding import create_launch_dir
 
 from .. import _proxy_endpoint as _endpoint
+from .. import _titles
 from .._formatting_compat import safe_stderr_line
 from ..config import CompanionConfig
 from . import _statusline as _agy_statusline
@@ -482,6 +483,8 @@ def main(
     )
     if uses_gemini_base_url and proxy_healthy and not inherited_base_url:
         env["GOOGLE_GEMINI_BASE_URL"] = proxy_url
+    if not proxy_healthy:
+        env["TOKENPAK_PROXY_OFFLINE"] = "1"
 
     for note in summary["notes"]:
         safe_stderr_line(f"tokenpak: note: {note}")
@@ -495,20 +498,35 @@ def main(
     )
 
     launch_args = list(forwarded)
-    if (
-        resolved_client == CLIENT_ANTIGRAVITY
-        and config.enabled
-        and _agy_statusline.should_inject_statusline(
+    if resolved_client == CLIENT_ANTIGRAVITY and config.enabled:
+        agy_settings = _antigravity_cli_settings_path(env)
+        inject_sl = _agy_statusline.should_inject_statusline(
             forwarded,
-            settings_path=_antigravity_cli_settings_path(env),
+            settings_path=agy_settings,
             environ=env,
         )
+        inject_title = _agy_statusline.should_inject_title(
+            forwarded,
+            settings_path=agy_settings,
+            environ=env,
+        )
+        if inject_sl or inject_title:
+            try:
+                overlay_path = _agy_statusline.write_settings_overlay(
+                    session_dir,
+                    include_statusline=inject_sl,
+                    include_title=inject_title,
+                )
+                launch_args = ["--settings", str(overlay_path), *launch_args]
+            except OSError:
+                pass
+    elif (
+        resolved_client == CLIENT_GEMINI
+        and config.enabled
+        and _titles.title_enabled(env)
+        and _agy_statusline.is_interactive_launch(forwarded)
     ):
-        try:
-            overlay_path = _agy_statusline.write_settings_overlay(session_dir)
-            launch_args = ["--settings", str(overlay_path), *launch_args]
-        except OSError:
-            pass
+        _titles.write_osc_title(_titles.DEFAULT_GEMINI_TITLE)
 
     cmd = [binary, *launch_args]
     try:

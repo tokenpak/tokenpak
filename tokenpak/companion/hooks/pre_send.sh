@@ -132,11 +132,92 @@ if [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ]; then
     TOKENS=$((FILE_SIZE / 4))
 fi
 
+_tp_json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
+_tp_derive_title() {
+    local raw="$1" line="" clean="" prev=""
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    [ -z "$raw" ] && return 1
+    case "$raw" in /*) return 1 ;; esac
+    # First non-empty line, control chars stripped, collapsed spaces.
+    while IFS= read -r line; do
+        line=$(printf '%s' "$line" | tr -d '\000-\037\177' | sed -E 's/[[:space:]]+/ /g; s/^[[:space:]]+//; s/[[:space:]]+$//')
+        if [ -n "$line" ]; then
+            clean="$line"
+            break
+        fi
+    done <<< "$raw"
+    [ -z "$clean" ] && return 1
+    # Strip boilerplate conversational openers (up to 4 passes).
+    local i=0
+    while [ "$i" -lt 4 ]; do
+        prev="$clean"
+        clean=$(printf '%s' "$clean" | sed -E 's/^([Hh]ey([[:space:]]+there)?|[Hh]i([[:space:]]+there)?|[Hh]ello([[:space:]]+there)?|[Pp]lease|[Cc]an[[:space:]]+you([[:space:]]+please)?|[Cc]ould[[:space:]]+you([[:space:]]+please)?|[Ww]ould[[:space:]]+you([[:space:]]+please)?|[Hh]elp[[:space:]]+me([[:space:]]+to)?|[Ii][[:space:]]+(want|need|would[[:space:]]+like)[[:space:]]+(you[[:space:]]+)?to|[Ll]et'\''?s|[Ww]e[[:space:]]+need[[:space:]]+to|[Gg]o[[:space:]]+ahead[[:space:]]+and|[Qq]uickly|[Jj]ust)([[:space:],:;-]+|$)//')
+        [ "$clean" = "$prev" ] && break
+        i=$((i + 1))
+    done
+    clean=$(printf '%s' "$clean" | sed -E 's/^[[:space:].,:;!?_"'\''`-]+//; s/[[:space:].,:;!?_"'\''`-]+$//')
+    [ "${#clean}" -lt 3 ] && return 1
+    case "${clean,,}" in
+        ok|okay|yes|yep|yeah|no|nope|hi|hey|hello|thanks|"thank you"|thx|ty|continue|"go ahead"|proceed|go|done|lgtm|sure|"sounds good")
+            return 1 ;;
+    esac
+    # Truncate cleanly on a word boundary <= 44 chars.
+    if [ "${#clean}" -gt 44 ]; then
+        clean="${clean:0:44}"
+        case "$clean" in *" "*) clean="${clean% *}" ;; esac
+        clean=$(printf '%s' "$clean" | sed -E 's/[[:space:].,:;!?_-]+$//')
+    fi
+    [ "${#clean}" -lt 3 ] && return 1
+    # Capitalize leading lowercase character.
+    local first="${clean:0:1}"
+    printf '%s%s' "${first^^}" "${clean:1}"
+}
+
+_tp_emit_stdout() {
+    local title_out=""
+    local dyn="${TOKENPAK_COMPANION_DYNAMIC_TITLE:-}"
+    local run_dir="${TOKENPAK_COMPANION_SESSION_DIR:-}"
+    local active=0
+    if [ "${dyn,,}" = "0" ] || [ "${dyn,,}" = "false" ] || [ "${dyn,,}" = "no" ] || [ "${dyn,,}" = "off" ]; then
+        active=0
+    elif { [ -n "$run_dir" ] && [ -f "$run_dir/session_title.json" ]; } || [ "${dyn,,}" = "1" ] || [ "${dyn,,}" = "true" ] || [ "${dyn,,}" = "yes" ]; then
+        active=1
+    fi
+    if [ "$active" -eq 1 ] && [ -n "$PROMPT" ] && [[ "$SESSION_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+        local jdir="${TOKENPAK_COMPANION_JOURNAL_DIR:-$HOME/.tokenpak/companion}"
+        local title_file="$jdir/titles/$SESSION_ID"
+        if { [ -z "$run_dir" ] || [ ! -f "$run_dir/explicit_session_name" ]; } && [ ! -s "$title_file" ]; then
+            if title_out=$(_tp_derive_title "$PROMPT"); then
+                mkdir -p "$jdir/titles" 2>/dev/null
+                printf '%s\n' "$title_out" > "$title_file" 2>/dev/null || true
+            fi
+        fi
+    fi
+    if [ -n "$title_out" ]; then
+        local title_esc hint_esc
+        title_esc=$(_tp_json_escape "$title_out")
+        if [ -n "$RECALL_HINT" ]; then
+            hint_esc=$(_tp_json_escape "$RECALL_HINT")
+            printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","sessionTitle":"📦 %s","additionalContext":"%s"}}\n' "$title_esc" "$hint_esc"
+        else
+            printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","sessionTitle":"📦 %s"}}\n' "$title_esc"
+        fi
+    elif [ -n "$RECALL_HINT" ]; then
+        printf '%s\n' "$RECALL_HINT"
+    fi
+}
+
 if [ "$TOKENS" -eq 0 ]; then
     if [[ "$SESSION_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
         _tp_queue_prompt 0 0
     fi
-    [ -n "$RECALL_HINT" ] && printf '%s\n' "$RECALL_HINT"
+    _tp_emit_stdout
     exit 0
 fi
 
@@ -266,6 +347,6 @@ if [[ "$SESSION_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
     fi
 fi
 
-[ -n "$RECALL_HINT" ] && printf '%s\n' "$RECALL_HINT"
+_tp_emit_stdout
 
 exit 0

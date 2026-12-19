@@ -40,9 +40,12 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
+from tokenpak.companion import _footer, _titles
 from tokenpak.companion import _sqlite as _db
 from tokenpak.companion import config as _companion_config
+from tokenpak.status.binding import ENV as _SESSION_DIR_ENV
 
 # Model costs (USD per 1M tokens) — inlined to avoid importing tracker module
 _COSTS = {
@@ -106,8 +109,16 @@ def main() -> int:
     daily_total = 0.0
     over_budget = False
 
+    raw_session_dir = (os.environ.get(_SESSION_DIR_ENV) or "").strip()
+    session_dir = Path(raw_session_dir) if raw_session_dir else None
+
     if budget > 0:
         daily_total = _get_daily_total()
+        _footer.record_budget_snapshot(
+            session_dir,
+            daily_usd=daily_total,
+            budget_usd=budget,
+        )
         if daily_total + cost_est > budget:
             over_budget = True
 
@@ -161,6 +172,46 @@ def main() -> int:
             if pct > 50:
                 parts.append(f"budget {pct:.0f}%")
         print("  ".join(parts), file=sys.stderr)
+
+    # First-prompt semantic session title: rename the default launch label to
+    # ``📦 [Session Title]`` once per session when running inside a companion
+    # launch (or when explicitly opted in via TOKENPAK_COMPANION_DYNAMIC_TITLE).
+    real_session_id = hook_input.get("session_id", "")
+    explicit_title_opt_in = os.environ.get(_titles.DYNAMIC_TITLE_ENV_VAR, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    has_claude_launch_title = (
+        session_dir is not None and (session_dir / "session_title.json").is_file()
+    )
+    if (
+        isinstance(real_session_id, str)
+        and real_session_id
+        and prompt_text
+        and (has_claude_launch_title or explicit_title_opt_in)
+    ):
+        derived = _titles.record_first_prompt_title(
+            real_session_id,
+            prompt_text,
+            journal_dir=_companion_config.journal_write_dir(),
+            session_dir=session_dir,
+        )
+        if derived:
+            formatted = _titles.format_prefixed_title(
+                derived, fallback=_titles.DEFAULT_CLAUDE_TITLE
+            )
+            print(
+                json.dumps(
+                    {
+                        "hookSpecificOutput": {
+                            "hookEventName": "UserPromptSubmit",
+                            "sessionTitle": formatted,
+                        }
+                    },
+                    ensure_ascii=True,
+                )
+            )
 
     return 0
 

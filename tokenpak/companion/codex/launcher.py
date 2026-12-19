@@ -38,6 +38,7 @@ from typing import cast as _cast
 from tokenpak import _paths
 
 from .. import _proxy_endpoint as _endpoint
+from .. import _titles
 from ..config import CompanionConfig
 from .accounting import (
     build_receipt,
@@ -173,6 +174,21 @@ def _has_option(args: list[str], long_name: str, short_name: str) -> bool:
         or arg.startswith(f"{short_name}=")
         for arg in args
     )
+
+
+def _has_terminal_title_override(args: list[str]) -> bool:
+    """Return True when argv explicitly sets ``tui.terminal_title``."""
+    values: list[str] = []
+    for index, arg in enumerate(args):
+        if arg in {"-c", "--config"} and index + 1 < len(args):
+            values.append(args[index + 1])
+        elif arg.startswith(("-c=", "--config=")):
+            values.append(arg.split("=", 1)[1])
+    for value in values:
+        key = value.partition("=")[0].strip().strip("\"'")
+        if key == "tui.terminal_title":
+            return True
+    return False
 
 
 def _has_model_route_override(args: list[str]) -> bool:
@@ -1066,6 +1082,15 @@ def main(
         banner = _launcher_mode_banner(effective_mode, mode_flags, skip_reason)
         if banner:
             print(banner, file=sys.stderr)
+        if (
+            display.interactive(forwarded)
+            and config.enabled
+            and _titles.title_enabled(env)
+            and not _has_terminal_title_override(forwarded)
+        ):
+            forwarded = ["-c", "tui.terminal_title=[]", *forwarded]
+            env["TOKENPAK_CODEX_TITLE_MANAGED"] = "1"
+            _titles.write_osc_title(_titles.DEFAULT_CODEX_TITLE)
         codex_args = ["codex", *forwarded]
         started_at = utc_now()
         start_monotonic = time.monotonic()

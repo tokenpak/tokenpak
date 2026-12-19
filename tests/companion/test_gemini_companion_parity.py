@@ -82,10 +82,14 @@ class TestAntigravityStatusline:
             },
             "cost": {"total_usd": 0.4213},
         }
-        line = _statusline.format_status(payload, environ={"TOKENPAK_COMPANION_BUDGET": "5.0"})
-        assert (
-            line == "TokenPak | 12345678 | context 15% | cache 25% | session $0.4213 | cap $5.00/d"
+        now = 1_797_645_000.0
+        line = _statusline.format_status(
+            payload,
+            environ={"TOKENPAK_COMPANION_BUDGET": "5.0"},
+            now_epoch=now,
         )
+        assert line.startswith("TokenPak | 12345678 | Cache Hot ~5m00s (til ")
+        assert ") 25% | context 15% | session $0.4213 | cap $5.00/d" in line
 
     def test_format_status_ignores_invalid_fields_and_falls_back_cost_key(self):
         payload = {
@@ -207,6 +211,9 @@ class TestAntigravityStatusline:
         assert data["statusLine"]["type"] == "command"
         assert data["statusLine"]["stack_with_default"] is True
         assert _statusline.STATUSLINE_MODULE in data["statusLine"]["command"]
+        assert data["title"]["type"] == "command"
+        assert data["title"]["enabled"] is True
+        assert "tokenpak.companion.gemini._title" in data["title"]["command"]
 
 
 class TestPriorWorkRecallHints:

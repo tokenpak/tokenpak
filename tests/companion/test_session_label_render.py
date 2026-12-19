@@ -70,7 +70,8 @@ def test_wide_terminal_keeps_full_branding():
 
 
 def test_narrow_terminal_degrades_then_drops():
-    assert launcher._session_label_for_width(30) == launcher._SHORT_SESSION_LABEL
+    assert launcher._session_label_for_width(30) == launcher._DEFAULT_SESSION_LABEL
+    assert launcher._session_label_for_width(24) == launcher._SHORT_SESSION_LABEL
     assert launcher._session_label_for_width(12) is None
 
 
@@ -82,7 +83,7 @@ def test_emoji_counted_as_wide():
     it wide, which is the direction that overflows.
     """
     assert _visible_width("\U0001f4e6") == 2
-    assert _visible_width(launcher._DEFAULT_SESSION_LABEL) == 28
+    assert _visible_width(launcher._DEFAULT_SESSION_LABEL) == 18
 
 
 def test_user_supplied_name_is_prefixed_and_returned():

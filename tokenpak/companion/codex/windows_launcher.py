@@ -18,8 +18,10 @@ from urllib.request import urlopen
 
 from tokenpak import _paths
 from tokenpak.companion import _proxy_endpoint as _endpoint
+from tokenpak.companion import _titles
 from tokenpak.companion._python_spawn import python_spawn_prefix
 from tokenpak.companion.codex.mcp_config import SERVER_NAME
+from tokenpak.companion.statusline import launch as _statusline_launch
 from tokenpak.status.binding import ENV, create_launch_dir
 
 __all__: list[str] = []
@@ -30,6 +32,21 @@ MODEL_PROVIDER = "tokenpak_local"
 # Seconds one proxy health probe may take, unless
 # TOKENPAK_PROXY_PROBE_TIMEOUT_SECONDS sets another value at launch.
 _DEFAULT_PROBE_TIMEOUT_S = 3.0
+
+
+def _has_terminal_title_override(args: list[str]) -> bool:
+    """Return True if *args* already sets ``tui.terminal_title``."""
+    values: list[str] = []
+    for index, arg in enumerate(args):
+        if arg in {"-c", "--config"} and index + 1 < len(args):
+            values.append(args[index + 1])
+        elif arg.startswith(("-c=", "--config=")):
+            values.append(arg.split("=", 1)[1])
+    for value in values:
+        key = value.partition("=")[0].strip().strip("\"'")
+        if key == "tui.terminal_title":
+            return True
+    return False
 
 
 def split_overrides(args: list[str]) -> tuple[list[str], list[str]]:
@@ -140,6 +157,14 @@ def main(argv: list[str] | None = None) -> int:
         }
         for key, value in settings.items():
             route.extend(["-c", f"{key}={json.dumps(value)}"])
+        if (
+            _statusline_launch.interactive(forwarded)
+            and _titles.title_enabled(env)
+            and not _has_terminal_title_override(overrides)
+        ):
+            route.extend(["-c", "tui.terminal_title=[]"])
+            env["TOKENPAK_CODEX_TITLE_MANAGED"] = "1"
+            _titles.write_osc_title(_titles.DEFAULT_CODEX_TITLE)
         # No approval, sandbox, or hook-trust bypass flags are added.
         return subprocess.call([binary, *overrides, *route, *forwarded], env=env)
     except (OSError, ValueError, RuntimeError) as exc:
