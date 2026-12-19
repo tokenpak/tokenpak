@@ -175,7 +175,14 @@ from .route_policy import get_policy
 from .router import INTERCEPT_HOSTS, ProviderRouter, estimate_cost, should_intercept
 from .startup import format_startup_report, run_startup_checks
 from .stats import CompressionStats
-from .streaming import _extract_sse_stop_reason, _extract_sse_usage, extract_sse_tokens
+from .streaming import (
+    _extract_sse_stop_reason,
+    _extract_sse_usage,
+    decode_received,
+    extract_sse_tokens,
+    received_output_tokens,
+    stream_has_error,
+)
 from .upstream_retry import (
     UpstreamRetryPolicy,
     UpstreamTruncatedJSONError,
@@ -500,16 +507,20 @@ def _record_upstream_limit(provider: str, body: bytes | None, headers: Any) -> N
     )
 
 
+#: What a write to a client that is gone raises. Windows raises the last one.
+_CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
 def _is_client_disconnect_error(exc: BaseException) -> bool:
     """True for socket errors from OUR downstream client, not the provider.
 
     Upstream I/O failures surface wrapped in httpx exception types, so a raw
-    ``BrokenPipeError``/``ConnectionResetError`` escaping the handler comes
-    from writing to ``self.wfile`` — i.e. the CLI/client vanished
+    ``ConnectionError`` of these kinds escaping the handler comes from writing
+    to ``self.wfile`` — i.e. the CLI/client vanished
     mid-response. The provider did nothing wrong; these must not count
     against the provider circuit breaker.
     """
-    return isinstance(exc, (BrokenPipeError, ConnectionResetError))
+    return isinstance(exc, _CLIENT_GONE)
 
 
 # ---------------------------------------------------------------------------
@@ -3701,13 +3712,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                             )
 
                                             _inflight_ttfb(_req_id)
+                                    # The provider made this part, also when the
+                                    # client is gone and does not read it.
+                                    if should_log and is_model_request:
+                                        sse_buffer += chunk
                                     try:
                                         self.wfile.write(chunk)
                                         self.wfile.flush()
-                                    except (BrokenPipeError, ConnectionResetError):
+                                    except _CLIENT_GONE:
                                         break
                                     if should_log and is_model_request:
-                                        sse_buffer += chunk
                                         if _inflight_tracker is not None:
                                             _live_output_tokens = _inflight_tracker.feed(chunk)
                                             from .inflight_registry import (
@@ -3774,14 +3788,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # remain paired. Decode only this isolated telemetry copy.
                     sse_observation_buffer = sse_buffer
                     if sse_content_encoding:
-                        try:
-                            sse_observation_buffer = httpx.Response(
-                                200,
-                                headers={"Content-Encoding": sse_content_encoding},
-                                content=sse_buffer,
-                            ).content
-                        except Exception:
-                            sse_observation_buffer = b""
+                        sse_observation_buffer = decode_received(sse_buffer, sse_content_encoding)
                     sse_usage = extract_sse_tokens(sse_observation_buffer)
                     provider_usage_object = _extract_sse_usage(sse_observation_buffer)
                     _guard_response_complete = (
@@ -4060,6 +4067,33 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     provider_usage_object,
                     body,
                 )
+                _cached_before = 0  # Cached by our own estimate. No provider said so.
+                try:
+                    if not output_tokens and _provider_usage["provider_output_tokens"] is None:
+                        output_tokens = received_output_tokens(
+                            sse_observation_buffer if is_streaming else body_for_metrics,
+                            streaming=is_streaming,
+                        )
+                    if (
+                        _resp_status == 200
+                        and _provider_usage["provider_input_tokens"] is None
+                        # An error in place of an answer used no input.
+                        and (
+                            output_tokens
+                            or is_streaming
+                            and not stream_has_error(sse_observation_buffer)
+                        )
+                    ):
+                        _all_input, _cached_before = _estimate_all_input(
+                            _sg_anchor_body, model, self.headers
+                        )
+                        _not_counted = max(0, _all_input - input_tokens)
+                        input_tokens += _not_counted
+                        sent_input_tokens += _not_counted
+                except Exception:
+                    # The client has its answer. An error here is no failure of
+                    # the provider.
+                    logger.debug("usage estimate unavailable", exc_info=True)
                 _cost_observed = _cost_observation(
                     provider=_usage_parser_provider,
                     model=model,
@@ -4067,7 +4101,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     usage=_provider_usage,
                     fallback_input_tokens=sent_input_tokens,
                     fallback_output_tokens=output_tokens,
-                    fallback_cache_read_tokens=cache_read_tokens,
+                    fallback_cache_read_tokens=cache_read_tokens + _cached_before,
                     fallback_cache_creation_tokens=cache_creation_tokens,
                 )
                 if _resp_status != 200:
@@ -4204,7 +4238,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             input_tokens=(
                                 _cost_observed["input_tokens"]
                                 if self._guard_accounting.ref
-                                else input_tokens
+                                # Readers add the cached part to this count.
+                                else input_tokens - _cached_before
                             ),
                             output_tokens=(
                                 _cost_observed["output_tokens"]
@@ -4223,7 +4258,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             cache_read_tokens=(
                                 _cost_observed["cache_read_tokens"]
                                 if self._guard_accounting.ref
-                                else cache_read_tokens
+                                else cache_read_tokens + _cached_before
                             ),
                             cache_creation_tokens=(
                                 _cost_observed["cache_creation_tokens"]
@@ -4244,7 +4279,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 else "none"
                             ),
                             would_have_saved=int(saved),
-                            cache_origin=_cache_origin,
+                            cache_origin="unknown" if _cached_before else _cache_origin,
                             user_id=getattr(self, "_tokenpak_user_id", "") or "",
                             session_id=_mon_session_id,
                             agent_id=_mon_agent_id,
@@ -5413,6 +5448,23 @@ def _estimate_tokens_from_body(body: bytes) -> int:
         return total
     except Exception:
         return len(body) // 4
+
+
+def _estimate_all_input(body: bytes, model: str, headers: Mapping[str, str]) -> tuple[int, int]:
+    """The input as Spend Guard counts it, and the part that is most likely cached.
+
+    For an answer without an input count. :func:`_estimate_tokens_from_body` has
+    the text of the messages alone. This has the system text, the tools and their
+    results too. The part that the provider counted for an earlier request is cached.
+    """
+    from .request_pipeline import _resolve_session_id
+    from .spend_guard.estimator import estimate
+    from .spend_guard.usage_anchor import project_or_none
+
+    known = project_or_none(body, model, _resolve_session_id(headers, ""))
+    result = estimate(body, model, projection=known)
+    tokens = result.projected_input_tokens - result.unreadable_input_tokens
+    return tokens, (known and known.counted_tokens) or 0
 
 
 def _decode_request_entity(body: bytes, content_encoding: str) -> tuple[bytes, bool]:
