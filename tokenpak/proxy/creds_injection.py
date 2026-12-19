@@ -30,7 +30,7 @@ import os
 from typing import Callable, Mapping, Optional
 from urllib.parse import urlparse
 
-from tokenpak.creds.model import KIND_API_KEY
+from tokenpak.creds.model import KIND_BEARER, KIND_OAUTH
 from tokenpak.proxy.url_credentials import usable_key
 
 log = logging.getLogger(__name__)
@@ -212,9 +212,10 @@ def _inject_secret(
     # An unknown platform keeps the other headers of the caller.
     for name in _CLIENT_CRED_HEADERS if known else ("authorization",):
         _strip(fwd_headers, name)
-    if platform == "anthropic" and kind == KIND_API_KEY:
+    is_token = kind in (KIND_OAUTH, KIND_BEARER)
+    if platform == "anthropic" and not is_token:
         fwd_headers["x-api-key"] = secret
-    elif platform == "google" and kind == KIND_API_KEY:
+    elif platform == "google" and not is_token:
         fwd_headers["x-goog-api-key"] = secret
     else:
         fwd_headers["Authorization"] = f"Bearer {secret}"

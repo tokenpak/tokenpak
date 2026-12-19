@@ -179,6 +179,12 @@ class TestI5StripUpstream:
         assert "Authorization" not in out
         assert out["x-api-key"] == "sk-ant-real-key"
 
+    def test_strips_any_case_of_the_name_and_space_around_the_value(self) -> None:
+        raw = f"Bearer {_TEST_TOKEN}"
+        for name in ("AUTHORIZATION", "aUTHORIZATION", "Authorization"):
+            for sent, forwarded in ((raw + " \t", raw), (raw, raw + " "), (raw + " ", raw + " ")):
+                assert strip_proxy_auth_for_upstream({name: forwarded}, sent) == {}
+
     def test_does_not_strip_replacement_credential(self) -> None:
         """When a creds-router has overwritten Authorization with an upstream
         token before the strip runs, the original client value isn't there
