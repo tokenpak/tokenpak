@@ -1,102 +1,87 @@
 # TokenPak + Google Gemini
 
-Route Google Gemini API calls through TokenPak for compression and unified cost tracking.
+Send your Gemini API requests through TokenPak to see their tokens in one ledger
+with your other providers.
 
 ## Quick Setup
 
 ```bash
-pip install tokenpak google-generativeai
-tokenpak serve  # starts proxy on localhost:8766
+pip install tokenpak
+tokenpak serve  # starts the proxy on localhost:8766
 ```
 
-## Using the REST API Directly
+Then give your program the address of the proxy, and your own Gemini API key as before.
 
-Gemini's Python SDK doesn't support `base_url` overrides directly. Use `httpx` or `requests`:
-
-```python
-import httpx
-import json
-
-PROXY_URL = "http://localhost:8766/v1/google/gemini"
-API_KEY = "AIza..."  # Your Gemini API key
-
-def generate(prompt: str, model: str = "gemini-2.0-flash") -> str:
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-    }
-    r = httpx.post(
-        f"{PROXY_URL}/models/{model}:generateContent",
-        headers={"x-goog-api-key": API_KEY},
-        json=payload,
-        timeout=30,
-    )
-    r.raise_for_status()
-    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-
-print(generate("Explain transformer attention in one paragraph."))
-```
-
-## Using LiteLLM (Recommended)
-
-LiteLLM gives a unified interface with full `base_url` support:
+## Gemini CLI
 
 ```bash
-pip install litellm
+export GEMINI_API_KEY="AIza..."
+export GOOGLE_GEMINI_BASE_URL="http://localhost:8766"
+gemini
 ```
+
+`tokenpak gemini` sets the address for you.
+
+## Google Gen AI SDK for Python
+
+```python
+from google import genai
+from google.genai import types
+
+client = genai.Client(
+    api_key="AIza...",
+    http_options=types.HttpOptions(base_url="http://localhost:8766"),
+)
+response = client.models.generate_content(
+    model="gemini-2.5-flash",
+    contents="Explain transformer attention in one paragraph.",
+)
+print(response.text)
+```
+
+## LiteLLM
+
+The address needs `/v1beta` at the end:
 
 ```python
 import litellm
 
-# Route through TokenPak
-litellm.api_base = "http://localhost:8766"
-
 response = litellm.completion(
-    model="gemini/gemini-2.0-flash",
+    model="gemini/gemini-2.5-flash",
     messages=[{"role": "user", "content": "What is quantum entanglement?"}],
     api_key="AIza...",
+    api_base="http://localhost:8766/v1beta",
 )
 print(response.choices[0].message.content)
 ```
 
-See [LiteLLM integration guide](./litellm.md) for full details.
+## REST API
 
-## Config Example
-
-```toml
-[providers.google]
-api_key_env = "GEMINI_API_KEY"
-models = ["gemini-*"]
-base_url = "https://generativelanguage.googleapis.com"
-
-[compression]
-protect_system_prompts = true
-target_ratio = 0.5
+```bash
+curl "http://localhost:8766/v1beta/models/gemini-2.5-flash:generateContent" \
+  -H "x-goog-api-key: $GEMINI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"contents": [{"parts": [{"text": "Explain attention in one paragraph."}]}]}'
 ```
 
-## Supported Models
+Streams, files, cached contents, embeddings and `countTokens` use the same address.
 
-| Model | Notes |
-|-------|-------|
-| `gemini-2.0-flash` | Fast, cost-efficient |
-| `gemini-2.0-pro` | High-capability |
-| `gemini-1.5-flash` | Legacy fast |
-| `gemini-1.5-pro` | Legacy pro |
+## Your API Key
+
+- The proxy forwards your key to Google and does not store it.
+- Google also accepts the key in the address (`?key=...`). The proxy then sends it
+  as the `x-goog-api-key` header, so that it is not in a database or a log.
 
 ## Verify It's Working
 
 ```bash
-curl -s http://localhost:8766/stats | python3 -c "
-import json, sys
-s = json.load(sys.stdin)['session']
-print(f'Requests: {s[\"requests\"]}')
-print(f'Tokens saved: {s[\"saved_tokens\"]}')
-"
+tokenpak status
 ```
 
 ## Troubleshooting
 
-- **404 on model routes** → Confirm proxy version supports Google passthrough (`tokenpak --version`)
-- **Auth errors** → Set `GEMINI_API_KEY` env var; proxy reads it automatically
-- **Rate limits** → TokenPak retries automatically up to 3 times with exponential backoff
+- **404 for each request** → Check the address. It is the proxy address alone for Gemini CLI
+  and Google's SDK, and it ends with `/v1beta` for LiteLLM.
+- **401 "Missing API credentials"** → The request has no key. Send it as `x-goog-api-key`.
 
 See also: [Troubleshooting Guide](../troubleshooting.md) · [Error Reference](../errors.md)

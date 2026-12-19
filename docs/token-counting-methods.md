@@ -139,9 +139,6 @@ be wasted work, or where multibyte correctness matters more than raw speed:
   **`tokenpak/proxy/server_async.py`**'s `_estimate_tokens()` — bytes ÷ 4 is
   their fallback when JSON parsing or recognized-structure traversal fails;
   their primary parsed-string paths are listed in the chars ÷ 4 section above.
-- **`tokenpak/proxy/server.py`**'s `_stable_cache_hook` closure — proxy-side
-  observe-only telemetry over the raw request body. The body forwarded to the
-  provider is never altered by this estimate.
 - **`tokenpak/proxy/capsule_integration.py`** — the outer fallback when the
   request body doesn't parse as JSON (the primary path there is a chars ÷ 4
   walk of the parsed JSON, promoted to bytes ÷ 4 only on parse failure).

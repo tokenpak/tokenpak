@@ -77,6 +77,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from tokenpak.proxy.url_credentials import without_credentials
+
 logger = logging.getLogger(__name__)
 
 # Restart-recovered rows carry this failure_reason so the request-ingress
@@ -230,7 +232,7 @@ def begin_plan(
                     tip_plan_id,
                     request_id,
                     request_hash,
-                    target_url,
+                    without_credentials(target_url),
                     1 if stream_started else 0,
                     now,
                     now,

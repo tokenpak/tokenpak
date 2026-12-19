@@ -13,6 +13,7 @@ from typing import Collection, Dict, Mapping, Optional
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 from tokenpak.models import estimate_cost
+from tokenpak.proxy.url_credentials import has_google_key
 
 # Provider base URLs
 PROVIDER_URLS = {
@@ -23,6 +24,9 @@ PROVIDER_URLS = {
     "openai-codex": "https://chatgpt.com/backend-api",
     "google": "https://generativelanguage.googleapis.com",
 }
+
+#: Starts of paths that only Google's Gemini API has. The last one is for files.
+GOOGLE_PATHS = ("/v1beta/", "/v1alpha/", "/upload/v1")
 
 # Hosts we intercept for logging/processing.
 # Custom providers registered in config.yaml are added at startup by config.py.
@@ -462,19 +466,24 @@ class ProviderRouter:
         """Detect provider from path, headers, and body.
 
         Detection priority:
-        1. Path patterns (/v1/messages → anthropic, /v1/responses → openai-codex,
-           a Gemini operation such as ``/models/<model>:countTokens`` → google).
+        1. Path patterns (/v1beta/ → google, /v1/messages → anthropic,
+           /v1/responses → openai-codex, a Gemini operation such as
+           ``/models/<model>:countTokens`` → google).
            Every path pattern is read from the path, never from the query.
         2. Anthropic-specific headers (x-api-key, anthropic-version)
         3. Body model name (claude → anthropic, codex → openai-codex, gpt → openai)
         4. Bearer token presence (non-Google Bearer → openai)
-        5. Google-only signals (an x-goog-api-key header or a ``/v1beta/models/``
-           path) → google, so that they never override 1 to 4
+        5. An x-goog-api-key header or a ``key`` parameter → google, so that
+           they never override 1 to 4
         6. Default: anthropic
         """
         # Path-based detection (highest priority). The query is not the path:
         # text after ``?`` never selects a provider.
         route_path = path.split("?", 1)[0]
+        if route_path.startswith(GOOGLE_PATHS):
+            # Also ``/v1beta/openai/chat/completions``, Google's copy of the
+            # OpenAI API: a Google key must never go to another provider.
+            return "google"
         if "/v1/messages" in route_path:
             return "anthropic"
         if "/codex/responses" in route_path or "/v1/codex/responses" in route_path:
@@ -523,8 +532,8 @@ class ProviderRouter:
                 return "openai-codex"
             return "openai"
 
-        # Google-only signals decide only when nothing above did.
-        if lower_headers.get("x-goog-api-key") or "/v1beta/models/" in route_path:
+        # Google's key decides only when nothing above did.
+        if lower_headers.get("x-goog-api-key") or has_google_key(path):
             return "google"
 
         # Default to Anthropic (most common reverse-proxy use case)
