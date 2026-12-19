@@ -189,6 +189,7 @@ from .upstream_retry import (
     build_terminal_recovery_payload,
     extract_tip_plan_id,
     persist_failed_request_metadata,
+    remaining_content_encoding,
     response_has_truncated_json,
 )
 
@@ -2555,6 +2556,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _retry_policy = UpstreamRetryPolicy.from_env(
             body=body,
             headers=dict(self.headers),
+            target_url=target_url,
         )
         _tip_plan_id = extract_tip_plan_id(dict(self.headers), body, _req_id)
         # The plan id can come from the client, so the exit safety net below
@@ -3632,8 +3634,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             elif resp.status_code >= 400:
                                 # Non-retryable upstream error — normalize to canonical JSON
                                 _raw_err = b"".join(resp.iter_bytes(chunk_size=4096))
-                                _norm_err_body = normalize_upstream_error(
-                                    resp.status_code, _raw_err, provider_from_url(target_url)
+                                _preserve_rate_limit = _retry_policy.preserve_rate_limit_response(
+                                    resp.status_code
+                                )
+                                _norm_err_body = (
+                                    _raw_err
+                                    if _preserve_rate_limit
+                                    else normalize_upstream_error(
+                                        resp.status_code, _raw_err, provider_from_url(target_url)
+                                    )
                                 )
                                 _event_transform_applied = True
                                 _stream_wrote_to_client = True
@@ -3651,7 +3660,21 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 ):
                                     _record_upstream_limit(_cb_provider, body, self.headers)
                                 self.send_response(resp.status_code)
-                                self.send_header("Content-Type", "application/json")
+                                if _preserve_rate_limit:
+                                    for _header, _value in resp.headers.items():
+                                        if _header.lower() == "content-encoding":
+                                            _value = remaining_content_encoding(resp.headers)
+                                            if not _value:
+                                                continue
+                                        if _header.lower() not in {
+                                            "connection",
+                                            "keep-alive",
+                                            "transfer-encoding",
+                                            "content-length",
+                                        }:
+                                            self.send_header(_header, _value)
+                                else:
+                                    self.send_header("Content-Type", "application/json")
                                 self.send_header("Content-Length", str(len(_norm_err_body)))
                                 self.send_header("X-Request-ID", _req_id)
                                 self.end_headers()
@@ -3889,7 +3912,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # sending headers so we can set the correct Content-Type.
                 resp_body = resp.content
                 _is_upstream_error = resp.status_code >= 400
-                if _is_upstream_error:
+                _preserve_rate_limit = _retry_policy.preserve_rate_limit_response(resp.status_code)
+                if _is_upstream_error and not _preserve_rate_limit:
                     resp_body = normalize_upstream_error(
                         resp.status_code, resp_body, provider_from_url(target_url)
                     )
@@ -3899,6 +3923,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.send_response(resp.status_code)
                 for h_key, h_val in resp.headers.items():
                     h_lower = h_key.lower()
+                    if h_lower == "content-encoding" and (
+                        _preserve_rate_limit or not _is_upstream_error
+                    ):
+                        h_val = remaining_content_encoding(resp.headers)
+                        if h_val:
+                            self.send_header(h_key, h_val)
                     if h_lower in (
                         "connection",
                         "keep-alive",
@@ -3907,11 +3937,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         "content-encoding",
                     ):
                         continue
-                    if _is_upstream_error and h_lower == "content-type":
+                    if (
+                        _is_upstream_error
+                        and not _preserve_rate_limit
+                        and h_lower == "content-type"
+                    ):
                         continue  # overridden below
                     self.send_header(h_key, h_val)
-                if _is_upstream_error:
+                if _is_upstream_error and not _preserve_rate_limit:
                     self.send_header("Content-Type", "application/json")
+                if _preserve_rate_limit:
+                    self.send_header("Content-Length", str(len(resp_body)))
                 # Debug header: stable prefix hash for cache determinism verification.
                 # Emitted for all messages requests (not just intercepted hosts)
                 # so integration tests and local stubs can verify determinism.

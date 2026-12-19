@@ -188,6 +188,22 @@ def extract_tip_plan_id(
     return f"tip-plan-{request_id}"
 
 
+def remaining_content_encoding(headers: httpx.Headers) -> str:
+    """The codings that are still on a body which HTTPX has decoded, or ``""``.
+
+    ``content`` and ``iter_bytes`` remove the codings that this HTTPX
+    installation knows, and leave the others. The answer to the client must name
+    only those, or the client tries to decode the body a second time.
+    """
+    from httpx._decoders import SUPPORTED_DECODERS
+
+    return ", ".join(
+        coding
+        for coding in headers.get_list("content-encoding", split_commas=True)
+        if coding.strip().lower() not in SUPPORTED_DECODERS
+    )
+
+
 def response_has_truncated_json(
     status_code: int,
     headers: Mapping[str, object] | None,
@@ -224,12 +240,15 @@ class UpstreamRetryPolicy:
     deterministic: bool = False
     local_request_valid: bool = True
     backoff: RateLimitBackoff | None = None
+    client_handles_rate_limits: bool = False
 
     @classmethod
     def from_env(
         cls,
         body: bytes | None = None,
         headers: Mapping[str, object] | None = None,
+        *,
+        target_url: str | None = None,
     ) -> "UpstreamRetryPolicy":
         raw_attempts = os.environ.get("TOKENPAK_UPSTREAM_RETRIES", "3")
         try:
@@ -238,11 +257,27 @@ class UpstreamRetryPolicy:
             max_attempts = 3
         deterministic = request_is_deterministic(body, headers)
         local_valid = local_json_body_is_valid(body, headers)
+        # Native Codex already handles capacity/quota responses. Repeating
+        # those HTTP requests here multiplies its attempts and hides the
+        # provider's error until after up to two 60-second waits. Select by
+        # the resolved endpoint, never by a client header or model name.
+        client_handles_rate_limits = False
+        if isinstance(target_url, str):
+            try:
+                target = httpx.URL(target_url)
+                client_handles_rate_limits = (
+                    target.scheme in {"http", "https"}
+                    and target.host == "chatgpt.com"
+                    and target.path == "/backend-api/codex/responses"
+                )
+            except (httpx.InvalidURL, ValueError, UnicodeError):
+                pass
         return cls(
             max_attempts=max_attempts,
             retry_enabled=not deterministic and local_valid,
             deterministic=deterministic,
             local_request_valid=local_valid,
+            client_handles_rate_limits=client_handles_rate_limits,
             backoff=RateLimitBackoff(
                 base_wait=_float_env("TOKENPAK_UPSTREAM_RETRY_BASE_WAIT", 0.2),
                 max_wait=_float_env("TOKENPAK_UPSTREAM_RETRY_MAX_WAIT", 60.0),
@@ -308,6 +343,8 @@ class UpstreamRetryPolicy:
         blocked = self._blocked_reason(stream_started)
         if blocked:
             return RetryDecision(False, reason=blocked)
+        if self.preserve_rate_limit_response(status_code):
+            return RetryDecision(False, reason="client_handles_rate_limit")
         if status_code in NON_RETRYABLE_UPSTREAM_STATUSES:
             return RetryDecision(False, reason=f"non_retryable_http_{status_code}")
         if status_code not in RETRYABLE_UPSTREAM_STATUSES:
@@ -320,6 +357,10 @@ class UpstreamRetryPolicy:
             delay_seconds=self._delay(attempt, retry_after=retry_after),
             reason=f"http_{status_code}",
         )
+
+    def preserve_rate_limit_response(self, status_code: int) -> bool:
+        """Keep Codex's 429 status, body and retry advice for its own retry loop."""
+        return self.client_handles_rate_limits and status_code == 429
 
     def retry_for_truncated_json(
         self,
