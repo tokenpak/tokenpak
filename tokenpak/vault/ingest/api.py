@@ -93,20 +93,6 @@ class Entry(BaseModel):
     session_id: Optional[_Utf8String] = Field(None, description="Session id (optional)")
     extra: Optional[dict[str, Any]] = Field(None, description="Additional metadata")
 
-    @field_validator("tokens", "cost", mode="before")
-    @classmethod
-    def _numeric_input(cls, value: Any) -> Any:
-        if isinstance(value, (str, bool)):
-            raise ValueError("expected a JSON number")
-        return value
-
-    @field_validator("tokens", mode="before")
-    @classmethod
-    def _integer_input(cls, value: Any) -> Any:
-        if isinstance(value, float) and _isfinite(value):
-            raise ValueError("tokens must be an integer")
-        return value
-
     @field_validator("timestamp")
     @classmethod
     def _validate_ts(cls, v: str) -> str:

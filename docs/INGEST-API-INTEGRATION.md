@@ -33,7 +33,7 @@ The server confirms the ID after it syncs the entry.
 
 The required fields are a nonempty model name, a nonnegative integer token
 count and a finite nonnegative cost in USD. Send numbers as JSON numbers.
-Zero is valid. You can include `agent`, `provider`, `session_id` and an
+The standalone app also takes a number in text, such as `"25"`. Zero is valid. You can include `agent`, `provider`, `session_id` and an
 `extra` object. Objects and arrays in an entry can nest 64 levels deep, the
 entry itself being the first. Omit the ISO 8601 timestamp to use the current
 UTC time.

@@ -15,7 +15,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
 from tokenpak.telemetry.query import api as query
-from tokenpak.vault import indexer
+from tokenpak.vault import _entries, indexer
 from tokenpak.vault.ingest import api
 
 DAY = "2026-03-04"
@@ -95,11 +95,9 @@ def test_switch_profile_after_app_creation_and_read_confirmed_receipts(tmp_path,
         {"model": " "},
         {"id": None},
         {"id": 12},
-        {"tokens": True},
-        {"tokens": 1.0},
-        {"tokens": "2"},
-        {"cost": False},
-        {"cost": "0.5"},
+        {"tokens": 1.5},
+        {"tokens": "two"},
+        {"extra": {"cache_tokens": 1.5}},
         {"extra": {"compression_pct": []}},
         {"extra": {"cache_tokens": -1}},
     ],
@@ -110,6 +108,39 @@ def test_invalid_batch_never_confirms_an_entry(tmp_path, monkeypatch, change):
         result = client.post("/ingest/batch", json=[EVENT, dict(EVENT, **change)])
         assert result.status_code == 422
         assert not (tmp_path / "out").exists()
+
+
+def test_the_app_still_takes_numbers_in_other_forms(tmp_path, monkeypatch):
+    """Clients of the app could send these before, and a batch must not fail for one of them."""
+    monkeypatch.setenv("TOKENPAK_ENTRIES_DIR", str(tmp_path / "out"))
+    forms = [
+        {"tokens": 25.0},
+        {"tokens": "25"},
+        {"tokens": True},
+        {"cost": "0.125"},
+        {"cost": True},
+        {"extra": {"cache_tokens": 10.0}},
+    ]
+    with TestClient(api.create_ingest_app()) as client:
+        sent = client.post("/ingest/batch", json=[dict(EVENT, **form) for form in forms])
+        assert sent.status_code == 200 and len(sent.json()["ids"]) == len(forms)
+        rows = client.get("/query/entries", params={"start_date": DAY, "end_date": DAY}).json()
+        stats = client.get("/query/stats", params={"date": DAY}).json()["stats"]
+    tokens = [row["tokens"] for row in rows["entries"]]
+    assert tokens == [25, 25, 1, 25, 25, 25] and all(type(value) is int for value in tokens)
+    assert (stats["request_count"], stats["token_count"]) == (6, 126)
+
+
+def test_costs_that_no_float_can_hold_have_an_answer(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_ENTRIES_DIR", str(tmp_path / "out"))
+    for cost in (10**308, 10**308, 1.5):
+        _entries.append(dict(EVENT, cost=cost), _entries.directory())
+    with TestClient(api.create_ingest_app()) as client:
+        answer = client.get("/query/stats", params={"date": DAY})
+    assert (answer.status_code, answer.json()) == (
+        500,
+        {"detail": "Usage totals are out of range"},
+    )
 
 
 def test_optional_api_identifies_unconfirmed_write_without_leaking_details(tmp_path, monkeypatch):
@@ -185,7 +216,6 @@ def test_bare_carriage_returns_separate_records_as_before(tmp_path, monkeypatch)
 
 
 def test_nesting_limit_on_ingest_and_deep_existing_records(tmp_path, monkeypatch):
-    from tokenpak.vault import _entries
 
     monkeypatch.setenv("TOKENPAK_ENTRIES_DIR", str(tmp_path))
     params = {"start_date": DAY, "end_date": DAY}

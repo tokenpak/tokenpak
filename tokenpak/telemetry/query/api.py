@@ -91,6 +91,13 @@ def _finite(*values: Any) -> None:
         raise _out_of_range()
 
 
+def _total(values: Iterable[Any]) -> Any:
+    try:
+        return sum(values)
+    except OverflowError:  # a float and an int that no float can hold
+        raise _out_of_range() from None
+
+
 def _mean(values: list[Any]) -> float:
     try:
         mean = float(sum(values) / len(values)) if values else 0.0
@@ -203,7 +210,7 @@ class EntryStore:
                 "total_cost": 0.0,
             }
         total_tokens = sum(e.get("tokens", 0) for e in entries)
-        total_cost = sum(e.get("cost", 0.0) for e in entries)
+        total_cost = _total(e.get("cost", 0.0) for e in entries)
 
         # Cache hit tokens come from extra.cache_tokens if present
         cache_tokens = sum((e.get("extra") or {}).get("cache_tokens", 0) for e in entries)
