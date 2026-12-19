@@ -481,6 +481,14 @@ def _office_bytes(raw: bytes) -> int | None:
     return None
 
 
+def binary_allowance(raw: bytes, most: int) -> int:
+    """Allowance for a file that is no text and no PDF."""
+    if not raw.startswith(b"PK"):
+        return min(len(raw), most)
+    size = _office_bytes(raw)
+    return most if size is None else min(size // 4, most)
+
+
 def _pdf_page(model: str, detail: object, *, anthropic: bool) -> tuple[int, int]:
     """Least and expected tokens of one PDF page: its text and one image."""
     if anthropic:
@@ -519,11 +527,7 @@ def document_size(block: dict[str, Any], model: str, *, anthropic: bool) -> tupl
                 least, most = _first_rows(raw)
                 return least // 4, most // 4 - least // 4
             return len(raw) // 4, 0
-        if not raw.startswith(b"PK"):
-            return 0, min(len(raw), UNKNOWN_PDF_PAGES * page)
-        size = _office_bytes(raw)
-        most = UNKNOWN_PDF_PAGES * page
-        return 0, most if size is None else min(size // 4, most)
+        return 0, binary_allowance(raw, UNKNOWN_PDF_PAGES * page)
     fewest, most_pages = _pdf_pages(raw) if raw else (0, 0)
     if not most_pages:
         return 0, UNKNOWN_PDF_PAGES * page

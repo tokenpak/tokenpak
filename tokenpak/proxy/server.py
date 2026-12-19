@@ -172,7 +172,13 @@ from .proxy_auth import (
     strip_proxy_auth_for_upstream as _strip_proxy_auth_for_upstream,
 )
 from .route_policy import get_policy
-from .router import INTERCEPT_HOSTS, ProviderRouter, estimate_cost, should_intercept
+from .router import (
+    INTERCEPT_HOSTS,
+    ProviderRouter,
+    estimate_cost,
+    path_model,
+    should_intercept,
+)
 from .startup import format_startup_report, run_startup_checks
 from .stats import CompressionStats
 from .streaming import _extract_sse_stop_reason, _extract_sse_usage, extract_sse_tokens
@@ -2672,6 +2678,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _sg_model = str(_sg_body_json.get("model") or "")
                 except Exception:
                     pass
+                _sg_model = _sg_model or path_model(target_url)
                 # Empty-string fallback: the monitor.db row for this request
                 # is written with the same resolver and an empty model
                 # fallback, so the guard-side check and the recorded row

@@ -114,8 +114,9 @@ class RequestAccounting:
         ):
             raise ValueError("forward attribution changed during preflight")
         from ._context_window import get_model_max_context
+        from ._gemini import guard_view
         from .block_response import hard_block
-        from .estimator import estimate
+        from .estimator import answer_count, estimate
         from .policy import decide
         from .usage_anchor import project_or_none
 
@@ -145,15 +146,12 @@ class RequestAccounting:
                 http_status=402,
                 decision=decision,
             )
-        payload = json.loads(body)
+        payload = guard_view(json.loads(body))
         declared = [
             payload[k]
             for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
             if k in payload
         ]
-        generation = payload.get("generationConfig")
-        if isinstance(generation, dict) and "maxOutputTokens" in generation:
-            declared.append(generation["maxOutputTokens"])
         if (
             any(type(value) is not int or value <= 0 for value in declared)
             or len(set(declared)) > 1
@@ -161,7 +159,7 @@ class RequestAccounting:
             raise ValueError("ambiguous or invalid output-token limit")
         output = pessimistic_output_reservation(
             declared[0] if declared else None, context, est.projected_input_tokens
-        )
+        ) * answer_count(payload)
         # Bound the projection against every known token-rate band, including
         # long-context and one-hour writes. Assigned tier/region and extra fees
         # may still be unknown; this is a projection, not a billed-cost bound.

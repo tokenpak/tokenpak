@@ -15,6 +15,8 @@ import re
 import string
 from enum import Enum
 
+from ._gemini import guard_view
+
 
 class Intent(Enum):
     POSITIVE = "positive"
@@ -63,7 +65,7 @@ def approval_turn(body: bytes, start: int | None = None) -> str:
     and that one needs its own approval.
     """
     try:
-        parsed = json.loads(body)
+        parsed = guard_view(json.loads(body))
         for field in ("messages", "input"):
             history = parsed.get(field)
             if isinstance(history, str):
@@ -92,7 +94,7 @@ def approval_turn(body: bytes, start: int | None = None) -> str:
 def approval_fingerprint(body: bytes) -> str:
     """Identify a user turn without storing text; trailing tool items do not renew it."""
     try:
-        parsed = json.loads(body)
+        parsed = guard_view(json.loads(body))
         for field in ("messages", "input"):
             history = parsed.get(field)
             if isinstance(history, list):
@@ -188,6 +190,7 @@ def _last_user_text(body: bytes, start: int = 0) -> str:
     if not isinstance(body_json, dict):
         return ""
 
+    body_json = guard_view(body_json)
     msgs = body_json.get("messages") or []
     if isinstance(msgs, list):
         # Walk from the end for the last user-role message
@@ -205,7 +208,7 @@ def _last_user_text(body: bytes, start: int = 0) -> str:
                 return "\n".join(
                     str(blk.get("text") or "")
                     for blk in content
-                    if isinstance(blk, dict) and blk.get("type") == "text"
+                    if isinstance(blk, dict) and blk.get("type", "text") == "text"
                 )
             break
 
