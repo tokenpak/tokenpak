@@ -210,11 +210,16 @@ def iter_sse_events(stream_bytes: bytes) -> Iterator[Dict[str, Any]]:
     """
     text = stream_bytes.decode("utf-8", errors="replace")
     if text[:64].lstrip().startswith("["):
-        try:
-            yield from json.loads(text)
-        except json.JSONDecodeError:
-            pass
-        return
+        # One entry at a time, because a stream can stop before the end of the list.
+        decoder, at = json.JSONDecoder(), text.index("[") + 1
+        while True:
+            while text[at : at + 1] in (",", " ", "\r", "\n", "\t"):
+                at += 1
+            try:
+                event, at = decoder.raw_decode(text, at)
+            except json.JSONDecodeError:
+                return
+            yield event
     for line in text.splitlines():
         data_str = _sse_data_payload(line)
         if data_str is None:

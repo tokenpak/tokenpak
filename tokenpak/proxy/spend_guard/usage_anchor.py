@@ -45,6 +45,8 @@ class UsageAnchor:
     unreadable_tokens: int
     # The provider added stored history, so the estimate covers only a part.
     stored_history: bool
+    # The stored content in the count that the request only names.
+    stored_input: str
     started_at: float
     # Digests of the earlier counts that this request continued.
     continues: frozenset[bytes] = frozenset()
@@ -264,11 +266,13 @@ def _continues_stored_history(parsed: dict[str, Any]) -> bool:
     return bool(parsed.get("previous_response_id") or parsed.get("conversation"))
 
 
-def _refers_to_stored_input(parsed: dict[str, Any], history: list[Any]) -> bool:
-    """Whether the request names content by ID that the provider fills in."""
-    if isinstance(parsed.get("prompt"), dict) or _get(parsed, "cachedContent"):
-        return True
-    return any(isinstance(item, dict) and item.get("type") == "item_reference" for item in history)
+def _stored_input(parsed: dict[str, Any], history: list[Any]) -> str:
+    """The content that the request names by ID and the provider fills in, or ``""``."""
+    prompt = parsed.get("prompt")
+    if name := _get(parsed, "cachedContent") or (isinstance(prompt, dict) and prompt.get("id")):
+        return str(name)
+    kinds = (item.get("type") for item in history if isinstance(item, dict))
+    return "item_reference" if "item_reference" in kinds else ""
 
 
 def _appended(
@@ -351,11 +355,11 @@ def _observed_input(usage: Mapping[str, object], provider: str) -> int:
     """
     if provider == "anthropic":
         names = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
-    elif provider == "google":
-        names = ("promptTokenCount",)
     elif "input_tokens" in usage:
         names = ("input_tokens",)
-    else:
+    elif "promptTokenCount" in usage:
+        names = ("promptTokenCount",)
+    else:  # Chat Completions, which Google has too
         names = ("prompt_tokens",)
     if names[0] not in usage:
         return 0
@@ -413,6 +417,7 @@ def record_completed(
         estimated_tokens=estimated,
         unreadable_tokens=unreadable,
         stored_history=_continues_stored_history(parsed),
+        stored_input=_stored_input(parsed, history),
         started_at=started_at,
     )
     with _LOCK:
@@ -448,6 +453,8 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
       the estimate was off last time. If the last request cost more than it
       showed, or this one names stored content, the old count stays as an
       allowance.
+    - The last request named stored content that this one does not name: its
+      count says nothing about this request.
     - The provider adds stored history (``previous_response_id``): the last
       count plus this request.
 
@@ -460,11 +467,15 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
     if not anchors:
         return None
     parsed, field, history = _shape(body)
-    latest = anchors[-1]
     if _continues_stored_history(parsed):
         current, _, unreadable = _size(parsed, model)
-        return Projection(latest.input_tokens + current, unreadable)
-    refers = _refers_to_stored_input(parsed, history)
+        return Projection(anchors[-1].input_tokens + current, unreadable)
+    stored = _stored_input(parsed, history)
+    # A count with stored content says nothing about a request without it.
+    anchors = tuple(anchor for anchor in anchors if anchor.stored_input in ("", stored))
+    if not anchors:
+        return None
+    refers = bool(stored)
     prefixes = _prefixes(history, {anchor.history_count for anchor in anchors})
     known = _continued(anchors, prefixes)
     if known:
@@ -478,7 +489,7 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
             anchor.input_tokens + added, unreadable + uncertain, files, anchor.input_tokens
         )
     current, _, unreadable = _size(parsed, model)
-    expected, uncertain = _other_history(latest, current, refers=refers)
+    expected, uncertain = _other_history(anchors[-1], current, refers=refers)
     return Projection(expected, unreadable + uncertain)
 
 
