@@ -10,6 +10,8 @@ from dataclasses import asdict, replace
 
 import httpx
 
+from tokenpak.core import shared_json
+
 from .contracts import GuardOutcome
 from .reservation import (
     Projection,
@@ -146,7 +148,7 @@ class RequestAccounting:
                 http_status=402,
                 decision=decision,
             )
-        payload = guard_view(json.loads(body))
+        payload = guard_view(shared_json.read(body))
         declared = [
             payload[k]
             for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")

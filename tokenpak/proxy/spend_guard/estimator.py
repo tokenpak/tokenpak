@@ -14,6 +14,8 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from tokenpak.core import shared_json
+
 from .contracts import RiskEstimate
 
 if TYPE_CHECKING:
@@ -254,10 +256,8 @@ def estimate(
     from ._gemini import guard_view
 
     body_json: dict[str, Any] = {}
-    body_text = ""
     try:
-        body_text = body.decode("utf-8", errors="replace")
-        body_json = json.loads(body_text)
+        body_json = shared_json.read(body, "replace")
         body_json = guard_view(body_json) if isinstance(body_json, dict) else {}
     except Exception:
         body_json = {}
@@ -266,7 +266,10 @@ def estimate(
         size = measure(body_json, model)
     else:
         # Unknown shape — fall back to whole-body fresh.
-        size = InputSize(fresh=_count_text_tokens(body_text))
+        text = (
+            body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else ""
+        )
+        size = InputSize(fresh=_count_text_tokens(text))
 
     readable = size.cached + size.fresh
     most_cached = size.cached
