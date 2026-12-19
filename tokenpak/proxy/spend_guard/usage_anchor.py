@@ -14,6 +14,8 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import Any, Mapping
 
+from .intent import human_block
+
 __all__: list[str] = []
 
 _LOCK = threading.Lock()
@@ -130,6 +132,43 @@ def _prefixes(history: list[Any], counts: set[int]) -> dict[int, _Prefix]:
             found[count] = _Prefix(digest.digest(), item, block)
     found[count] = _Prefix(digest.digest(), item, block)
     return found
+
+
+def reply_start(body: bytes, held: bytes) -> int:
+    """Where a reply starts in the user message that also has the held question.
+
+    After a refused request, Claude Code merges the next message of the user into
+    the one that was refused. The result is the position of the first block that
+    the held request did not have, or 0 when the reply is a message of its own or
+    the user typed nothing behind the question.
+    """
+    try:
+        (_, field, old), (_, other, new) = _shape(held), _shape(body)
+    except ValueError:
+        return 0
+    ends = [
+        max(
+            (
+                i
+                for i, item in enumerate(h)
+                if isinstance(item, dict) and item.get("role") == "user"
+            ),
+            default=-1,
+        )
+        for h in (old, new)
+    ]
+    if field != other:
+        return 0
+    question = _prefixes(old[: ends[0] + 1], set())
+    count = max(question)
+    found = _prefixes(new[: ends[1] + 1], {count}).get(count)
+    # The question must end inside the last message. A position in another one
+    # says nothing about the last one.
+    if not count or found is None or found.item != ends[1]:
+        return 0
+    if found.digest != question[count].digest:
+        return 0
+    return found.block if human_block(new[found.item]["content"], found.block) else 0
 
 
 def _rest(history: list[Any], prefix: _Prefix) -> list[Any]:

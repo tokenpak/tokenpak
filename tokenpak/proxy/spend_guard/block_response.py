@@ -85,6 +85,12 @@ def block(decision: PreflightDecision, pending: PendingRequest | None = None) ->
             f" {risk.unreadable_input_tokens:,} of the projected input tokens are an allowance"
             " for files or images whose size the request does not show."
         )
+    if decision.reason == "tip_dollar_limit_unavailable":
+        message += (
+            " The directive has a limit in dollars, and this setup counts only tokens"
+            " (accounting_basis: provider_tokens). Use max=Nk_tokens, or reply 'yes' to send"
+            " the request without the limit."
+        )
     payload = {
         "error": {
             "type": ERR_BLOCKED,
@@ -224,14 +230,20 @@ def pending_waiting(pending: PendingRequest) -> bytes:
     return _json_output.dumps(payload).encode()
 
 
-def cancelled(pending: PendingRequest) -> bytes:
-    """User said no — cancellation acknowledgment."""
+def cancelled(pending: PendingRequest | None) -> bytes:
+    """User said no — cancellation acknowledgment. ``None`` when nothing was held."""
     payload = {
         "spend_guard": {
             "type": ERR_CANCELLED,
-            "message": "Pending request cancelled. Session unblocked.",
-            "pending_id": pending.pending_id,
-            "projected_cost_avoided_usd": pending.projected_cost_usd,
+            "message": (
+                "Spend Guard cancelled the held request. Nothing was sent. "
+                "Your next message is evaluated as usual."
+                if pending
+                else "Spend Guard holds no request here. Nothing was sent. "
+                "Your next message is evaluated as usual."
+            ),
+            "pending_id": pending.pending_id if pending else None,
+            "projected_cost_avoided_usd": pending.projected_cost_usd if pending else 0.0,
         }
     }
     return _json_output.dumps(payload).encode()
@@ -242,7 +254,8 @@ def reprompt(pending: PendingRequest) -> bytes:
     payload = {
         "error": {
             "type": ERR_REPROMPT,
-            "message": "Could not parse approval intent. Reply yes or no.",
+            "message": "Could not parse approval intent. Reply yes or no. "
+            "If you changed the question, reply no and send it again.",
             "pending_id": pending.pending_id,
             "approval_prompt": "Proceed? Yes / No",
             "retryable": True,
@@ -257,7 +270,10 @@ def estimate_only(risk: RiskEstimate) -> bytes:
     payload = {
         "spend_guard": {
             "type": INFO_ESTIMATE,
-            "message": "Risk estimate (no provider call performed).",
+            "message": (
+                f"Spend Guard estimate: {risk.projected_input_tokens:,} input tokens, "
+                f"${risk.projected_cost_usd:.4f} projected cost. Nothing was sent."
+            ),
             "estimate": asdict(risk),
         }
     }

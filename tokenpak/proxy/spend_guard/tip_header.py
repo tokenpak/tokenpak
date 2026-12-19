@@ -146,6 +146,8 @@ def parse_tip_header(text: str) -> tuple[Optional[TIPDirective], str]:
     if not m:
         return None, text
 
+    from .intent import human_text
+
     inside = m.group(1).strip()
     directive = TIPDirective(raw=m.group(0).strip())
 
@@ -162,11 +164,36 @@ def parse_tip_header(text: str) -> tuple[Optional[TIPDirective], str]:
             directive.unknown_keys.append(f"{key}=parse_error")
 
     remainder = text[m.end() :]
+    directive.bare = not human_text(remainder)
     return directive, remainder
 
 
-def parse_and_strip_tip_header(body: bytes) -> tuple[Optional[TIPDirective], bytes]:
+def _take_directive(content: list, start: int) -> Optional[TIPDirective]:
+    """Remove the directive of a message from its text block, and return it."""
+    from .intent import human_block
+
+    block, last = human_block(content, start), human_block(content, start or 1)
+    if block is None:
+        return None
+    directive, rest = parse_tip_header(str(block["text"]))
+    if last is not None and last is not block:
+        # "[TIP: cancel]" approves nothing. So it also counts as the last text of any message.
+        stop, text = parse_tip_header(str(last["text"]))
+        if stop is not None and stop.cancel:
+            if directive and stop.max_cost_usd is None and stop.max_tokens is None:
+                # It ends a hold, and it does not lift the limit of the message.
+                stop.max_cost_usd, stop.max_tokens = directive.max_cost_usd, directive.max_tokens
+            directive, last["text"] = stop, text
+    block["text"] = rest
+    return directive
+
+
+def parse_and_strip_tip_header(body: bytes, start: int = 0) -> tuple[Optional[TIPDirective], bytes]:
     """Strip a leading ``[TIP: ...]`` from the latest user's first text segment.
+
+    Segments with only background information of the client do not count. With
+    ``start``, the position of a reply that is merged into the held question, it
+    is the last segment behind that position. ``cancel`` always counts in the last one.
 
     Operates on parsed Anthropic ``/v1/messages`` and OpenAI Responses
     ``/v1/responses`` request shapes. For other shapes, attempts a
@@ -205,14 +232,8 @@ def parse_and_strip_tip_header(body: bytes) -> tuple[Optional[TIPDirective], byt
                 return None, body
             msg["content"] = rem
             return d, json.dumps(body_json).encode("utf-8")
-        if isinstance(content, list):
-            for blk in content:
-                if isinstance(blk, dict) and blk.get("type") == "text":
-                    d, rem = parse_tip_header(str(blk.get("text") or ""))
-                    if d is None:
-                        return None, body
-                    blk["text"] = rem
-                    return d, json.dumps(body_json).encode("utf-8")
+        if isinstance(content, list) and (d := _take_directive(content, start)):
+            return d, json.dumps(body_json).encode("utf-8")
         # Only inspect the latest user message.
         break
 
@@ -242,17 +263,8 @@ def parse_and_strip_tip_header(body: bytes) -> tuple[Optional[TIPDirective], byt
                     return None, body
                 item["content"] = rem
                 return d, json.dumps(body_json).encode("utf-8")
-            if isinstance(content, list):
-                for block in content:
-                    if not isinstance(block, dict):
-                        continue
-                    if block.get("type") not in ("input_text", "text"):
-                        continue
-                    d, rem = parse_tip_header(str(block.get("text") or ""))
-                    if d is None:
-                        return None, body
-                    block["text"] = rem
-                    return d, json.dumps(body_json).encode("utf-8")
+            if isinstance(content, list) and (d := _take_directive(content, start)):
+                return d, json.dumps(body_json).encode("utf-8")
             # Only inspect the latest Responses user message.
             break
 

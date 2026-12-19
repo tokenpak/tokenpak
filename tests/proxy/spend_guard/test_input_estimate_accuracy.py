@@ -905,6 +905,14 @@ def test_a_cell_that_ends_with_another_separator_is_no_doubt(text, end):
     assert media._first_rows(b"id,text\n" + row * 3_000) == (8 + 1_000 * len(row),) * 2
 
 
+@pytest.mark.parametrize("separator", [b";", b"\t", b"|"])
+def test_a_cell_can_end_with_another_separator_in_every_sheet(separator):
+    for end in (b";", b"\t", b"|"):
+        row = separator.join((b"1", b'"select 1' + end + b'"', b"3\n"))
+        sheet = b"id" + separator + b"text\n" + row * 3_000
+        assert media._first_rows(sheet) == (8 + 1_000 * len(row),) * 2
+
+
 def test_a_row_of_empty_cells_is_a_row():
     """Rows of tabs behind the data counted as blank lines, so all of them were read."""
     for separator in (b",", b"\t"):

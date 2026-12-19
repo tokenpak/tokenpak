@@ -25,12 +25,68 @@ class Intent(Enum):
 _BACKGROUND = re.compile(r"<(task-notification|system-reminder)\b[^>]*>.*?</\1\s*>", re.S | re.I)
 
 
-def _human_text(text: str) -> str:
+def human_text(text: str) -> str:
     return _BACKGROUND.sub("", text).strip()
 
 
 def has_human_text(body: bytes) -> bool:
-    return bool(_human_text(_last_user_text(body)))
+    return bool(human_text(_last_user_text(body)))
+
+
+def _typed(block: object) -> str:
+    """The text that the user typed in a block, directives included."""
+    if isinstance(block, dict):
+        block = block.get("text") if block.get("type", "text") in ("text", "input_text") else ""
+    return human_text(block) if isinstance(block, str) else ""
+
+
+def human_block(content: list, start: int = 0) -> dict | None:
+    """The text block of a user message that can hold a directive or a merged reply.
+
+    It is the first one with text of the user. Claude Code puts blocks with only
+    background information in front of it. Behind ``start`` (see
+    ``usage_anchor.reply_start``) it is the last one, because a client can merge
+    several replies.
+    """
+    blocks = [block for block in content[start:] if isinstance(block, dict) and _typed(block)]
+    return blocks[-1 if start else 0] if blocks else None
+
+
+def approval_turn(body: bytes, start: int | None = None) -> str:
+    """Identify a user turn by what the user typed in it and before it.
+
+    Clients change the rest when they send a conversation again: cache markers, IDs, the
+    shape of a text, background blocks, old tool results, files that the provider refused.
+
+    With ``start`` the turn ends at the block that can hold a directive there (see
+    ``human_block``). A client can merge the next message of the user behind it,
+    and that one needs its own approval.
+    """
+    try:
+        parsed = json.loads(body)
+        for field in ("messages", "input"):
+            history = parsed.get(field)
+            if isinstance(history, str):
+                history = [{"role": "user", "content": history}]
+            if not isinstance(history, list):
+                continue
+            users = [m for m in history if isinstance(m, dict) and m.get("role") == "user"]
+            if not users:
+                continue
+            content = users[-1].get("content")
+            if start is not None and isinstance(content, list):
+                block = human_block(content, start)
+                end = next((n for n, b in enumerate(content, 1) if b is block), None)
+                users[-1] = {**users[-1], "content": content[:end]}
+            contents = [user.get("content") for user in users]
+            blocks = [b for c in contents for b in (c if isinstance(c, list) else [c])]
+            texts = [text for text in map(_typed, blocks) if text]
+            earlier = [parsed.get("previous_response_id"), parsed.get("conversation")]
+            turn = json.dumps([earlier, texts])
+            return hashlib.sha256(turn.encode()).hexdigest()
+    except (ValueError, AttributeError):
+        pass
+    return hashlib.sha256(body).hexdigest()
 
 
 def approval_fingerprint(body: bytes) -> str:
@@ -113,8 +169,10 @@ _NEGATIVE = frozenset(
 )
 
 
-def _last_user_text(body: bytes) -> str:
+def _last_user_text(body: bytes, start: int = 0) -> str:
     """Best-effort extract the trailing user-text segment.
+
+    ``start`` is the position of a reply that is merged into the held question.
 
     For an Anthropic ``/v1/messages`` body, that's the last user message's
     content — which for the approval flow is what the operator just typed.
@@ -141,6 +199,8 @@ def _last_user_text(body: bytes) -> str:
             content = msg.get("content")
             if isinstance(content, str):
                 return content
+            if isinstance(content, list) and start:
+                return str((human_block(content, start) or {}).get("text") or "")
             if isinstance(content, list):
                 return "\n".join(
                     str(blk.get("text") or "")
@@ -163,6 +223,8 @@ def _last_user_text(body: bytes) -> str:
             content = item.get("content")
             if isinstance(content, str):
                 return content
+            if isinstance(content, list) and start:
+                return str((human_block(content, start) or {}).get("text") or "")
             if isinstance(content, list):
                 # The approval is the trailing user-text segment.  Accept
                 # both canonical Responses ``input_text`` blocks and the
@@ -188,14 +250,14 @@ def _normalize(s: str) -> str:
     return s
 
 
-def parse_intent(body: bytes) -> Intent:
+def parse_intent(body: bytes, start: int = 0) -> Intent:
     """Classify the trailing user-text as positive/negative/ambiguous.
 
     Returns AMBIGUOUS unless the *entire* normalized last-user-text exactly
     matches a positive or negative vocab entry. This keeps "I'll go ahead
     and write..." from being misread as a positive intent.
     """
-    text = _human_text(_last_user_text(body))
+    text = human_text(_last_user_text(body, start))
     norm = _normalize(text)
     if not norm:
         return Intent.AMBIGUOUS

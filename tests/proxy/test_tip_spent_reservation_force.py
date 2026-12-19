@@ -159,6 +159,41 @@ def test_persistent_grant_still_forces_every_request(proxy_domain):
     assert len(received) == 2
 
 
+@pytest.mark.parametrize("tip", ["[TIP: allow=once] ", "[TIP: bypass=on] ", "[TIP: allow=15m] "])
+@pytest.mark.parametrize("before", [[], ["<system-reminder>today</system-reminder>"]])
+def test_a_message_behind_a_used_directive_is_not_forced(proxy_domain, monkeypatch, tip, before):
+    """A client merges it there, for example after an error of the provider."""
+    send, received = proxy_domain
+    monkeypatch.setattr(
+        "tokenpak.proxy.spend_guard._context_window.get_model_max_context", lambda _: 10_000
+    )
+
+    def merged(*texts):
+        blocks = [{"type": "text", "text": text} for text in (*before, *texts)]
+        return {"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": blocks}]}
+
+    question = tip + "x" * 36_000
+    assert send(merged(question))[0] == 200
+    assert len(received) == 1
+    for texts in (["next"], ["next\n", "yes"], ["next\n", "yes\n", "yes"]):
+        status, body = send(merged(question + "\n", *texts))
+        assert status != 200, body
+    assert len(received) == 1
+
+
+def test_a_merged_directive_forces_its_own_request(proxy_domain, monkeypatch):
+    send, received = proxy_domain
+    monkeypatch.setattr(
+        "tokenpak.proxy.spend_guard._context_window.get_model_max_context", lambda _: 10_000
+    )
+    blocks = [{"type": "text", "text": "x" * 36_000}]
+    request = {"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": blocks}]}
+    assert send(request)[0] == 402
+    blocks.append({"type": "text", "text": "[TIP: allow=once] go"})
+    assert send(request)[0] == 200
+    assert len(received) == 1
+
+
 def _accounting(force):
     accounting = object.__new__(RequestAccounting)
     accounting.force = force

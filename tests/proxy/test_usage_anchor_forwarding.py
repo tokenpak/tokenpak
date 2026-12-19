@@ -12,6 +12,7 @@ import pytest
 from tokenpak.proxy import circuit_breaker, monitor, router, server
 from tokenpak.proxy.spend_guard import usage_anchor
 from tokenpak.proxy.spend_guard.reservation import ReservationStore
+from tokenpak.proxy.streaming import iter_sse_events
 
 MODEL = "claude-sonnet-4-6"
 URL = "https://api.anthropic.com/v1/messages"
@@ -138,7 +139,7 @@ def proxy_domain(request, tmp_path, monkeypatch):
         handler.rfile, handler.wfile = BytesIO(raw), BytesIO()
         statuses = []
         handler.send_response = lambda status, *args: statuses.append(status)
-        handler.send_header = lambda *args: None
+        handler.send_header = behavior.setdefault("headers", {}).__setitem__
         handler.end_headers = lambda: None
         handler._proxy_to(url, "POST")
         return statuses[-1], handler.wfile.getvalue(), raw
@@ -234,6 +235,52 @@ def test_one_approval_is_enough_for_a_file_of_unknown_size(proxy_domain, stream,
         status, response, _ = send(messages=history, **more)
         assert status == 200, response
     assert len(received) == 4
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reply", ["no", "[TIP: cancel]", "[TIP: estimate=on]"])
+def test_an_answer_of_the_guard_continues_the_conversation(proxy_domain, stream, reply):
+    """Clients could not read it, so they sent the request again."""
+    send, received, behavior = proxy_domain
+    behavior["usage"] = {"cache_read_input_tokens": 600}
+    message = _user(_text(reply))
+    if "estimate" not in reply:
+        question = _user(FILE_ID, _text("read this"))
+        assert send(messages=[question], stream=stream)[0] == 402
+        message = _user(*question["content"], *message["content"])
+    status, response, _ = send(messages=[message], stream=stream)
+    assert status == 200 and not received
+    media_type = "text/event-stream" if stream else "application/json"
+    assert behavior["headers"]["Content-Type"] == media_type
+    if stream:
+        events = list(iter_sse_events(response))
+        assert (events[0]["type"], events[-1]["type"]) == ("message_start", "message_stop")
+        said = events[2]["delta"]["text"]
+    else:
+        said = json.loads(response)["content"][0]["text"]
+    assert said.startswith("Spend Guard") and "Nothing was sent." in said
+
+
+def test_a_merged_directive_reaches_the_reservation(proxy_domain, monkeypatch):
+    """An approved request must not stop at the durable check."""
+    send, received, behavior = proxy_domain
+    behavior["usage"] = {"cache_read_input_tokens": 600}
+    forced, reserve = [], ReservationStore.reserve
+
+    def record(self, **values):
+        forced.append(values["force"])
+        return reserve(self, **values)
+
+    monkeypatch.setattr(ReservationStore, "reserve", record)
+    question = _user(FILE_ID, _text("read this"))
+    assert send(messages=[question])[0] == 402
+    for reply in ("[TIP: allow=once] go", "yes"):
+        merged = _user(*question["content"], _text(reply))
+        assert send(messages=[merged])[0] == 200
+        usage_anchor.reset_for_testing()
+        if len(received) == 1:
+            assert send(messages=[question])[0] == 402
+    assert forced == [True, False]
 
 
 def test_a_background_request_does_not_bring_the_question_back(proxy_domain):
