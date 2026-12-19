@@ -18,6 +18,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
+from tokenpak.core._ledger_rows import answered_only
+
 
 def _get_cache_stats_by_window(hours: int = 24, db_path: Optional[str] = None) -> Dict[str, Any]:
     """Query DB for cache stats within a time window.
@@ -75,7 +77,7 @@ def _get_cache_stats_by_window(hours: int = 24, db_path: Optional[str] = None) -
                 COALESCE(SUM(CASE WHEN {origin_expr} = 'proxy'   THEN cache_read_tokens ELSE 0 END), 0) as cache_read_proxy,
                 COALESCE(SUM(CASE WHEN {origin_expr} = 'unknown' THEN cache_read_tokens ELSE 0 END), 0) as cache_read_unknown
             FROM requests
-            WHERE timestamp >= ?
+            WHERE timestamp >= ? AND {answered_only(conn)}
         """,
             (cutoff,),
         )

@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
+from tokenpak.core._ledger_rows import ANSWERED
 from tokenpak.models import detect_provider
 from tokenpak.telemetry.pricing_rates import get_rates
 from tokenpak.telemetry.query_models import (
@@ -244,13 +245,13 @@ def get_cost_summary(db_path: str | Path | None = None, days: int = 30) -> CostS
         try:
             cur.execute(
                 "SELECT COALESCE(SUM(estimated_cost),0) FROM requests "
-                "WHERE timestamp >= ? AND timestamp < ? AND status_code < 400",
+                f"WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED}",
                 window,
             )
             total = cur.fetchone()[0] or 0.0
             cur.execute(
                 "SELECT model, COALESCE(SUM(estimated_cost),0) as cost FROM requests "
-                "WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 GROUP BY model",
+                f"WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} GROUP BY model",
                 window,
             )
             by_model = {(r["model"] or "unknown"): (r["cost"] or 0.0) for r in cur.fetchall()}
@@ -260,7 +261,7 @@ def get_cost_summary(db_path: str | Path | None = None, days: int = 30) -> CostS
                 by_provider[provider] = by_provider.get(provider, 0.0) + cost
             cur.execute(
                 "SELECT DATE(timestamp) as d, COALESCE(SUM(estimated_cost),0) as cost "
-                "FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 "
+                f"FROM requests WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} "
                 "GROUP BY d ORDER BY d",
                 window,
             )
@@ -306,7 +307,7 @@ def get_model_usage(
                 "COALESCE(SUM(input_tokens),0) as inp, "
                 "COALESCE(SUM(output_tokens),0) as outp, "
                 f"{latency} as avg_latency "
-                "FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 "
+                f"FROM requests WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} "
                 "GROUP BY model ORDER BY cnt DESC, model",
                 window,
             )
@@ -524,7 +525,7 @@ def get_recent_events(
         events = []
         for r in rows:
             status_code = r["status_code"]
-            is_ok = status_code is not None and status_code < 400
+            is_ok = status_code is not None and 200 <= status_code <= 299
             events.append(
                 {
                     "trace_id": str(r["id"]),
@@ -589,7 +590,7 @@ def get_model_compression_breakdown(
                 "COALESCE(SUM(compressed_tokens),0) as tokens_saved, "
                 "COALESCE(SUM(CASE WHEN cache_origin='proxy' THEN compressed_tokens "
                 "ELSE 0 END),0) as comp_proxy "
-                "FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 "
+                f"FROM requests WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} "
                 "AND model IS NOT NULL AND model != '' "
                 "GROUP BY model ORDER BY tokens_saved DESC",
                 window,
@@ -603,7 +604,7 @@ def get_model_compression_breakdown(
                     "COALESCE(AVG(input_tokens),0) as avg_final, "
                     "COALESCE(SUM(compressed_tokens),0) as tokens_saved, "
                     "COALESCE(SUM(compressed_tokens),0) as comp_proxy "
-                    "FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 "
+                    f"FROM requests WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} "
                     "AND model IS NOT NULL AND model != '' "
                     "GROUP BY model ORDER BY tokens_saved DESC",
                     window,
@@ -654,7 +655,7 @@ def get_daily_trend(db_path: str | Path | None = None, days: int = 30) -> list[D
                 "COALESCE(SUM(input_tokens),0) as inp, "
                 "COALESCE(SUM(output_tokens),0) as outp, "
                 "COUNT(*) as cnt "
-                "FROM requests WHERE timestamp >= ? AND timestamp < ? AND status_code < 400 "
+                f"FROM requests WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} "
                 "GROUP BY d ORDER BY d",
                 window,
             )

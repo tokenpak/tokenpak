@@ -291,6 +291,7 @@ class _ProviderUsageObservation(TypedDict):
 
 class _SessionState(TypedDict):
     requests: int
+    refused_requests: int
     input_tokens: int
     sent_input_tokens: int
     saved_tokens: int
@@ -1029,6 +1030,8 @@ class GracefulShutdown:
 def _new_session() -> _SessionState:
     return {
         "requests": 0,
+        # Part of ``requests``. The token and cost counters leave them out.
+        "refused_requests": 0,
         "input_tokens": 0,
         "sent_input_tokens": 0,
         "saved_tokens": 0,
@@ -4100,6 +4103,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         cache_creation_tokens=cache_creation_tokens,
                     )
                 saved = max(0, input_tokens - sent_input_tokens)
+                # The provider processed and charged nothing for a refused request.
+                _answered = 200 <= _resp_status <= 299
 
                 # The monitor owns settlement after its row commits. Knowing
                 # the response outcome is not durable ledger visibility;
@@ -4127,25 +4132,28 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                 with ps._session_lock:
                     ps.session["requests"] += 1
-                    ps.session["input_tokens"] += input_tokens
-                    ps.session["sent_input_tokens"] += sent_input_tokens
-                    ps.session["saved_tokens"] += saved
-                    ps.session["protected_tokens"] += protected_tokens
-                    ps.session["output_tokens"] += output_tokens
-                    ps.session["cost"] += cost
-                    ps.session["cost_saved"] += cost_saved
-                    ps.session["cache_read_tokens"] += cache_read_tokens
-                    ps.session["cache_creation_tokens"] += cache_creation_tokens
-                    if _cache_origin == "client":
-                        ps.session["cache_read_client"] += cache_read_tokens
+                    if not _answered:
+                        ps.session["refused_requests"] += 1
                     else:
-                        ps.session["cache_read_proxy"] += cache_read_tokens
+                        ps.session["input_tokens"] += input_tokens
+                        ps.session["sent_input_tokens"] += sent_input_tokens
+                        ps.session["saved_tokens"] += saved
+                        ps.session["protected_tokens"] += protected_tokens
+                        ps.session["output_tokens"] += output_tokens
+                        ps.session["cost"] += cost
+                        ps.session["cost_saved"] += cost_saved
+                        ps.session["cache_read_tokens"] += cache_read_tokens
+                        ps.session["cache_creation_tokens"] += cache_creation_tokens
+                        if _cache_origin == "client":
+                            ps.session["cache_read_client"] += cache_read_tokens
+                        else:
+                            ps.session["cache_read_proxy"] += cache_read_tokens
                     # Vault-injection receipt onto the *real* session `tokenpak
                     # status` reads (via GET /stats), not the compatibility
                     # global — see _record_injection_in_session.
                     _record_injection_in_session(
                         ps.session,
-                        _injected_tokens,
+                        _injected_tokens if _answered else 0,
                         _injected_sources,
                         _injection_skip_reason,
                     )
@@ -4333,32 +4341,33 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     print(f"  ↪ {_diag.debug_line()}")
                         except Exception:
                             _miss_reason = None
-                    _get_cache_collector().record(
-                        CacheMetrics(
-                            request_id=trace.request_id if trace else str(uuid.uuid4()),
-                            stable_prefix_tokens=sent_input_tokens,
-                            stable_cached=(cache_read_tokens > 0),
-                            cache_miss_reason=_miss_reason,
-                            volatile_tail_tokens=max(0, input_tokens - sent_input_tokens),
-                            total_input_tokens=input_tokens,
-                            cache_read_tokens=cache_read_tokens,
-                            cache_creation_tokens=cache_creation_tokens,
-                            cache_creation_ephemeral_1h_tokens=cache_creation_1h_tokens,
-                            cache_creation_ephemeral_5m_tokens=cache_creation_5m_tokens,
-                            ttl_attribution=(
-                                "mixed"
-                                if cache_creation_1h_tokens > 0 and cache_creation_5m_tokens > 0
-                                else "1h"
-                                if cache_creation_1h_tokens > 0
-                                else "5m"
-                                if cache_creation_5m_tokens > 0
-                                else "unknown"
-                                if cache_creation_tokens > 0
-                                else "none"
-                            ),
-                            output_tokens=output_tokens,
+                    if _answered:
+                        _get_cache_collector().record(
+                            CacheMetrics(
+                                request_id=trace.request_id if trace else str(uuid.uuid4()),
+                                stable_prefix_tokens=sent_input_tokens,
+                                stable_cached=(cache_read_tokens > 0),
+                                cache_miss_reason=_miss_reason,
+                                volatile_tail_tokens=max(0, input_tokens - sent_input_tokens),
+                                total_input_tokens=input_tokens,
+                                cache_read_tokens=cache_read_tokens,
+                                cache_creation_tokens=cache_creation_tokens,
+                                cache_creation_ephemeral_1h_tokens=cache_creation_1h_tokens,
+                                cache_creation_ephemeral_5m_tokens=cache_creation_5m_tokens,
+                                ttl_attribution=(
+                                    "mixed"
+                                    if cache_creation_1h_tokens > 0 and cache_creation_5m_tokens > 0
+                                    else "1h"
+                                    if cache_creation_1h_tokens > 0
+                                    else "5m"
+                                    if cache_creation_5m_tokens > 0
+                                    else "unknown"
+                                    if cache_creation_tokens > 0
+                                    else "none"
+                                ),
+                                output_tokens=output_tokens,
+                            )
                         )
-                    )
                 except Exception:
                     pass  # telemetry must never break request handling
 
@@ -5250,6 +5259,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 conn.execute("PRAGMA query_only = ON")
                 conn.row_factory = _sqlite3.Row
                 # Top 20 sessions by request count, with aggregated token/cost columns.
+                # The condition for an answered request is ANSWERED in core/_ledger_rows.py.
                 rows = conn.execute("""
                     SELECT
                         session_id,
@@ -5262,6 +5272,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         MAX(attribution_source)     AS platform
                     FROM requests NOT INDEXED
                     WHERE session_id IS NOT NULL AND session_id != ''
+                      AND (status_code IS NULL OR status_code BETWEEN 200 AND 299)
                     GROUP BY session_id
                     ORDER BY request_count DESC
                     LIMIT 20
@@ -5273,7 +5284,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if sids:
                     for lr in conn.execute(
                         "SELECT session_id, latency_ms FROM requests "
-                        "WHERE session_id IS NOT NULL AND latency_ms IS NOT NULL"
+                        "WHERE session_id IS NOT NULL AND latency_ms IS NOT NULL "
+                        "AND (status_code IS NULL OR status_code BETWEEN 200 AND 299)"
                     ).fetchall():
                         sid_k = str(lr[0])
                         if sid_k in lat_by_sid:
@@ -6820,6 +6832,7 @@ class ProxyServer:
         uptime = round((time.time() - s["start_time"]) / 3600, 2)
         return {
             "session_requests": s["requests"],
+            "refused_requests": s["refused_requests"],
             "session_total_saved": round(s["cost_saved"], 4),
             "tokens_saved": s["saved_tokens"],
             "tokens_sent": s["sent_input_tokens"],

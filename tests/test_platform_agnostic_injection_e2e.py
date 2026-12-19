@@ -85,6 +85,7 @@ class _RecordingUpstream(BaseHTTPRequestHandler):
     """Mock provider that records the exact body it received."""
 
     received_bodies: list[bytes] = []
+    status = 200
 
     def log_message(self, fmt, *args):
         pass
@@ -92,7 +93,7 @@ class _RecordingUpstream(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         type(self).received_bodies.append(self.rfile.read(length))
-        self.send_response(200)
+        self.send_response(self.status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(_UPSTREAM_RESPONSE)))
         self.end_headers()
@@ -272,6 +273,14 @@ def _send(body: dict, upstream_url: str, proxy_port: int, *, claude_code: bool =
         pass
 
 
+def _counted(server: ProxyServer, requests: int) -> dict:
+    """The counters, when they have this many requests. The client has its answer first."""
+    deadline = time.time() + 5
+    while server.session["requests"] < requests and time.time() < deadline:
+        time.sleep(0.02)
+    return server.session
+
+
 def _eligible_request() -> dict:
     """A request large enough to clear the retrieval eligibility floor."""
     return {
@@ -323,6 +332,26 @@ def test_vault_content_reaches_the_provider_on_the_json_inject_route(
     # The stage having run (and not skipped) is implied by the marker's
     # presence above; the real session counter corroborates it independently.
     assert server.session["injection_hits"] == 1
+
+
+def test_a_refused_request_adds_no_injected_tokens(
+    proxy, upstream, vault_with_content, monkeypatch
+):
+    """``tokenpak status`` names the injected tokens next to the answered requests."""
+    server, upstream_url = proxy
+    _, recorder = upstream
+    _send(_eligible_request(), upstream_url, server.port)
+    session = _counted(server, 1)
+    before = session["injected_tokens"]
+    assert before > 0
+
+    monkeypatch.setattr(recorder, "status", 400)
+    _send(_eligible_request(), upstream_url, server.port)
+
+    assert VAULT_MARKER.encode() in recorder.received_bodies[-1]
+    _counted(server, 2)
+    assert (session["requests"], session["refused_requests"]) == (2, 1)
+    assert (session["injected_tokens"], session["injection_hits"]) == (before, 1)
 
 
 def test_the_session_write_happens_exactly_once(proxy, upstream, vault_with_content):
