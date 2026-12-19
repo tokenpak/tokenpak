@@ -119,7 +119,7 @@ ANSWERS = {
         False,
         json.dumps({**CHAT_WHOLE, "usage": CHAT_USAGE["usage"]}).encode(),
         77,
-        "local_usage_rate_estimate",
+        "provider_usage_rate_estimate",
     ),
     "chat, the provider counts no output": (
         CHAT,

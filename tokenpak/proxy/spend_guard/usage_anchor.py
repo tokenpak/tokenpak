@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import Any, Mapping
 
+from ._gemini import _get, guard_view
 from .intent import human_block
 
 __all__: list[str] = []
@@ -44,6 +45,8 @@ class UsageAnchor:
     unreadable_tokens: int
     # The provider added stored history, so the estimate covers only a part.
     stored_history: bool
+    # Names of the stored content that the provider added to the request.
+    stored_input: frozenset[str]
     started_at: float
     # Digests of the earlier counts that this request continued.
     continues: frozenset[bytes] = frozenset()
@@ -104,7 +107,7 @@ def _parts(history: list[Any]) -> Iterator[tuple[object, int, int]]:
         blocks = [content] if isinstance(content, str) else content
         for number, block in enumerate(blocks, 1):
             text = block
-            if isinstance(block, dict) and block.get("type") in _TEXT_TYPES:
+            if isinstance(block, dict) and block.get("type", "text") in _TEXT_TYPES:
                 if not block.keys() - {"type", "text", "cache_control"}:
                     text = block.get("text")
             if isinstance(text, str):
@@ -240,6 +243,7 @@ def _shape(body: bytes) -> tuple[dict[str, Any], str, list[Any]]:
     parsed = json.loads(body)
     if not isinstance(parsed, dict):
         raise ValueError("request is not an object")
+    parsed = guard_view(parsed)
     field = "messages" if "messages" in parsed else "input"
     history = parsed.get(field)
     if isinstance(history, str):
@@ -262,11 +266,21 @@ def _continues_stored_history(parsed: dict[str, Any]) -> bool:
     return bool(parsed.get("previous_response_id") or parsed.get("conversation"))
 
 
-def _refers_to_stored_input(parsed: dict[str, Any], history: list[Any]) -> bool:
-    """Whether the request names content by ID that the provider fills in."""
-    return isinstance(parsed.get("prompt"), dict) or any(
-        isinstance(item, dict) and item.get("type") == "item_reference" for item in history
-    )
+def _stored_input(parsed: dict[str, Any], history: list[Any]) -> frozenset[str]:
+    """Names of the content that the request does not show and the provider fills in."""
+
+    def field(value: object, name: str) -> object:
+        return _get(value, name) if isinstance(value, dict) else None
+
+    names = [
+        field(parsed, "cachedContent"),
+        field(field(parsed, "prompt"), "id"),
+        # Google's copy of the Chat Completions API
+        field(field(parsed, "google"), "cachedContent"),
+        field(field(field(parsed, "extra_body"), "google"), "cachedContent"),
+        *(item.get("id") or "?" for item in history if field(item, "type") == "item_reference"),
+    ]
+    return frozenset(str(name) for name in names if name)
 
 
 def _appended(
@@ -293,7 +307,8 @@ def _appended(
         unreadable = max(0, item.unreadable_tokens - anchor.unreadable_tokens)
         excess = max(0, cost - shown)
         ratio = min(cost / max(1, shown + unreadable), _MAX_SCALE)
-        expected = max(expected, min(math.ceil(added * ratio), added + excess))
+        if item.stored_input <= anchor.stored_input:  # no new stored content in its cost
+            expected = max(expected, min(math.ceil(added * ratio), added + excess))
         # Tokens that nothing in the other request explains can come back in this one.
         hidden = refers or cost > _MAX_SCALE * (shown + unreadable)
         if not hidden:  # only what both requests can hold costs more than its estimate
@@ -316,7 +331,7 @@ def _other_history(anchor: UsageAnchor, current: int, *, refers: bool) -> tuple[
     """
     most = anchor.input_tokens + current
     low, high, hidden = 1.0, _MAX_SCALE, refers
-    if not anchor.stored_history:
+    if not (anchor.stored_history or anchor.stored_input):
         low = anchor.input_tokens / max(1, anchor.estimated_tokens + anchor.unreadable_tokens)
         high = anchor.input_tokens / max(1, anchor.estimated_tokens)
         # Tokens that the last request did not show can come back in this one.
@@ -327,15 +342,15 @@ def _other_history(anchor: UsageAnchor, current: int, *, refers: bool) -> tuple[
 
 
 def stream_finished(sse_bytes: bytes) -> bool:
-    """Whether an OpenAI Chat stream reached its end. It has no final event type."""
+    """Whether an OpenAI Chat or Gemini stream reached its end. They have no final event type."""
     from tokenpak.proxy.streaming import iter_sse_events
 
-    if not re.search(rb"(?m)^data:\s*\[DONE\]\s*$", sse_bytes[-1024:]):
-        return False
+    done = re.search(rb"(?m)^data:\s*\[DONE\]\s*$", sse_bytes[-1024:])
+    field, reason = ("choices", "finish_reason") if done else ("candidates", "finishReason")
     for event in iter_sse_events(sse_bytes):
-        choices = event.get("choices") if isinstance(event, dict) else None
+        choices = event.get(field) if isinstance(event, dict) else None
         if isinstance(choices, list) and any(
-            isinstance(choice, dict) and choice.get("finish_reason") for choice in choices
+            isinstance(choice, dict) and choice.get(reason) for choice in choices
         ):
             return True
     return False
@@ -344,14 +359,16 @@ def stream_finished(sse_bytes: bytes) -> bool:
 def _observed_input(usage: Mapping[str, object], provider: str) -> int:
     """Total input that the provider counted, or 0 when the usage does not say.
 
-    Anthropic cache buckets are disjoint input; OpenAI's input total already
-    includes cached input.
+    Anthropic cache buckets are disjoint input; the input total of OpenAI and
+    Google already includes cached input.
     """
     if provider == "anthropic":
         names = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
     elif "input_tokens" in usage:
         names = ("input_tokens",)
-    else:
+    elif "promptTokenCount" in usage:
+        names = ("promptTokenCount",)
+    else:  # Chat Completions, which Google has too
         names = ("prompt_tokens",)
     if names[0] not in usage:
         return 0
@@ -385,7 +402,7 @@ def record_completed(
         not session_id
         or not model
         or not usage
-        or provider not in ("anthropic", "openai", "openai-codex")
+        or provider not in ("anthropic", "openai", "openai-codex", "google")
     ):
         return
     total = _observed_input(usage, provider)
@@ -409,12 +426,14 @@ def record_completed(
         estimated_tokens=estimated,
         unreadable_tokens=unreadable,
         stored_history=_continues_stored_history(parsed),
+        stored_input=_stored_input(parsed, history),
         started_at=started_at,
     )
     with _LOCK:
         anchors = _ANCHORS.get(key, ())
         chain = _continued(anchors, prefixes)
-        same = next((old for old in chain if old.history_count == count), None)
+        kind = count, anchor.stored_input
+        same = next((old for old in chain if (old.history_count, old.stored_input) == kind), None)
         if same and same.started_at > started_at:
             return
         anchor = replace(anchor, continues=frozenset(item.history_digest for item in chain))
@@ -444,6 +463,8 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
       the estimate was off last time. If the last request cost more than it
       showed, or this one names stored content, the old count stays as an
       allowance.
+    - An earlier request named stored content that this one does not name: its
+      count says nothing about this request.
     - The provider adds stored history (``previous_response_id``): the last
       count plus this request.
 
@@ -456,15 +477,22 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
     if not anchors:
         return None
     parsed, field, history = _shape(body)
-    latest = anchors[-1]
     if _continues_stored_history(parsed):
         current, _, unreadable = _size(parsed, model)
-        return Projection(latest.input_tokens + current, unreadable)
-    refers = _refers_to_stored_input(parsed, history)
+        return Projection(anchors[-1].input_tokens + current, unreadable)
+    stored = _stored_input(parsed, history)
+    # A count with stored content says nothing about a request without it.
+    anchors = tuple(item for item in anchors if not item.stored_input or item.stored_input & stored)
+    if not anchors:
+        return None
+    refers = bool(stored)
     prefixes = _prefixes(history, {anchor.history_count for anchor in anchors})
-    known = _continued(anchors, prefixes)
+    known = [item for item in _continued(anchors, prefixes) if item.stored_input <= stored]
     if known:
-        anchor = max(known, key=lambda item: (item.history_count, item.started_at))
+        # The count that has the most of the stored content goes first.
+        anchor = max(
+            known, key=lambda item: (len(item.stored_input), item.history_count, item.started_at)
+        )
         rest = _rest(history, prefixes[anchor.history_count])
         added, files, unreadable = _size({field: rest}, model)
         overhead, _, _ = _size({**parsed, field: []}, model)
@@ -474,7 +502,7 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
             anchor.input_tokens + added, unreadable + uncertain, files, anchor.input_tokens
         )
     current, _, unreadable = _size(parsed, model)
-    expected, uncertain = _other_history(latest, current, refers=refers)
+    expected, uncertain = _other_history(anchors[-1], current, refers=refers)
     return Projection(expected, unreadable + uncertain)
 
 

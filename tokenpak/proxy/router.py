@@ -7,9 +7,10 @@ Handles provider detection, cost estimation, and URL construction.
 
 import json
 import posixpath
+import re
 from dataclasses import dataclass
 from typing import Collection, Dict, Mapping, Optional
-from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 # Provider base URLs
 PROVIDER_URLS = {
@@ -389,7 +390,7 @@ class ProviderRouter:
             provider = self._custom_provider_for_request(
                 path, headers
             ) or self._detect_provider_from_host(parsed.netloc)
-            model = self._extract_model(body) if body else "unknown"
+            model = self._request_model(path, body)
             from .oauth import analyze_request as _analyze_oauth
 
             _oauth_ctx = _analyze_oauth(parsed.path, headers, model)
@@ -409,7 +410,7 @@ class ProviderRouter:
             path, headers, body
         )
         base_url = self.provider_urls.get(provider, self.provider_urls["anthropic"])
-        model = self._extract_model(body) if body else "unknown"
+        model = self._request_model(path, body)
         from .oauth import analyze_request as _analyze_oauth
 
         _oauth_ctx = _analyze_oauth(path, headers, model)
@@ -531,6 +532,11 @@ class ProviderRouter:
         # Default to Anthropic (most common reverse-proxy use case)
         return "anthropic"
 
+    def _request_model(self, path: str, body: Optional[bytes]) -> str:
+        """The model of the body, or the one that a Gemini URL names."""
+        model = self._extract_model(body) if body else "unknown"
+        return path_model(path) or model if model == "unknown" else model
+
     def _extract_model(self, body: bytes) -> str:
         """Extract model name from request body.
 
@@ -557,6 +563,12 @@ def _gemini_operation(route_path: str) -> str:
     """The operation of a ``/models/<model>:<operation>`` path, else ``""``."""
     segment = route_path.rsplit("/", 1)[-1]
     return segment.rsplit(":", 1)[1] if ":" in segment else ""
+
+
+def path_model(url: str) -> str:
+    """The model of a URL such as ``/v1beta/models/<model>:generateContent``, or ``""``."""
+    found = re.search(r"/models/([^/:]+):\w+$", urlsplit(url).path)
+    return unquote(found[1]) if found else ""
 
 
 def estimate_cost(
