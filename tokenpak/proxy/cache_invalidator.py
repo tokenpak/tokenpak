@@ -95,6 +95,8 @@ import threading
 from contextlib import closing
 from typing import Any, Hashable, List, NamedTuple, Optional, Union
 
+from tokenpak.core import shared_json
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -276,15 +278,13 @@ def _body_signature(
         # bytes() would turn an int or a list of ints into a body.
         raise TypeError(f"request body must be str or bytes-like, not {type(body).__name__}")
     try:
-        if isinstance(body, str):
-            text = body
-        else:
+        if not isinstance(body, str):
             raw = bytes(body)
             # The encoding json.loads(bytes) detects, as the request hook
             # reads the body, but without its "surrogatepass": the proxy
             # forwards a body with an encoded lone surrogate unchanged.
-            text = raw.decode(json.detect_encoding(raw))
-        parsed = json.loads(text)
+            raw.decode(json.detect_encoding(raw))
+        parsed = json.loads(body) if isinstance(body, str) else shared_json.read(raw)
     except (ValueError, RecursionError):
         # ValueError covers undecodable bytes, invalid JSON and integers over
         # Python's digit limit.

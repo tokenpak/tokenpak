@@ -31,6 +31,8 @@ import threading
 import time
 from typing import Any
 
+from tokenpak.core import shared_json
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -114,7 +116,7 @@ class ToolSchemaRegistry:
         If no ``tools`` key is present, returns the original body unchanged.
         """
         try:
-            data = json.loads(body_bytes)
+            data = shared_json.read(body_bytes)
         except (json.JSONDecodeError, UnicodeDecodeError):
             return body_bytes, False
 
@@ -155,7 +157,7 @@ class ToolSchemaRegistry:
 
             # Replace tools with frozen copy (byte-for-byte identical every request)
             len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))
-            data["tools"] = self._frozen_tools
+            data = {**data, "tools": self._frozen_tools}
             new_body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
             # Track bytes saved vs naive round-trip (minor; main gain is cache hits)

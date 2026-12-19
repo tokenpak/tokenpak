@@ -14,6 +14,8 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import Any, Mapping
 
+from tokenpak.core import shared_json
+
 from ._gemini import _get, guard_view
 from .intent import human_block
 
@@ -240,7 +242,7 @@ def _surplus(chain: list[UsageAnchor]) -> UsageAnchor | None:
 
 
 def _shape(body: bytes) -> tuple[dict[str, Any], str, list[Any]]:
-    parsed = json.loads(body)
+    parsed = shared_json.read(body)
     if not isinstance(parsed, dict):
         raise ValueError("request is not an object")
     parsed = guard_view(parsed)

@@ -76,6 +76,8 @@ import os as _os
 import shutil as _shutil
 import sys as _sys
 import tempfile as _tempfile
+from json import dumps as _dumps
+from json import loads as _loads
 from pathlib import Path as _Path
 
 _REAL_HOME = _Path(_os.path.expanduser("~"))
@@ -226,6 +228,41 @@ _refuse_live_proxy(_DEFAULT_PROXY_PORT)
 def _isolate_user_home():
     """Expose the import-time fake home (see module-level block above)."""
     yield _FAKE_HOME
+
+
+@pytest.fixture(autouse=True)
+def _nothing_changes_a_shared_body():
+    """Fail the test when code changes the parsed body that all readers of a request share."""
+    from tokenpak.core import shared_json
+
+    changed = []
+
+    def check(function):
+        def checked(*args, **kwargs):
+            result = function(*args, **kwargs)
+            note()
+            return result
+
+        return checked
+
+    def note():
+        for body, value, _ in shared_json._kept.bodies or ():
+            try:
+                same = _dumps(value) == _dumps(_loads(body))
+            except RecursionError:
+                continue
+            if not same:
+                changed.append(body[:200])
+
+    def forget(original=shared_json.forget):
+        note()
+        original()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(shared_json, "read", check(shared_json.read))
+        patch.setattr(shared_json, "forget", forget)
+        yield
+    assert not changed, f"code changed the shared value of {changed[0]!r}"
 
 
 @pytest.fixture(autouse=True)
