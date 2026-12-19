@@ -11,7 +11,7 @@ import json
 import logging
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from sys import float_info
@@ -128,6 +128,34 @@ class ModelInfo:
     def rate_band_for(self, context: PricingContext | None) -> RateBand | None:
         """Return the context-specific rate band, or ``None`` for scalar rates."""
         return select_rate_band(self.rate_bands, context)
+
+    def for_prompt(self, input_tokens: int | None) -> ModelInfo:
+        """This model with its rates for a prompt of *input_tokens*, cached ones included.
+
+        Some models cost more per token above a prompt size. Then all tokens of
+        the request have the higher rate. The scalar rates are the ones below it.
+        """
+        if type(input_tokens) is not int:
+            return self
+        bands = [
+            band
+            for band in self.rate_bands
+            if 0 < band.min_input_tokens <= input_tokens
+            and band.matches(
+                PricingContext(band.min_input_tokens, cache_ttl_seconds=band.cache_ttl_seconds)
+            )
+        ]
+        if not bands:
+            return self
+        # Like the scalar rates, the result has the write rate of the shortest cache.
+        band = max(bands, key=lambda b: (b.min_input_tokens, -(b.cache_ttl_seconds or 0)))
+        return replace(
+            self,
+            input_per_mtok=band.input_per_mtok,
+            output_per_mtok=band.output_per_mtok,
+            cache_read_per_mtok=band.cache_read_per_mtok,
+            cache_write_per_mtok=band.cache_write_per_mtok,
+        )
 
 
 # Singleton default for completely unknown models

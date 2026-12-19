@@ -299,6 +299,8 @@ def retained_catalogs():
     ("model", "status", "retired_on", "input_rate", "output_rate", "read", "write"),
     [
         ("claude-sonnet-4-5", "historical", "2026-11-30", 3, 15, 0.3, 3.75),
+        ("claude-opus-4-1", "historical", "2026-08-05", 15, 75, 1.5, 18.75),
+        ("claude-opus-4", "historical", "2026-06-15", 15, 75, 1.5, 18.75),
         ("claude-haiku-3-5", "historical", "2026-02-19", 0.8, 4, 0.08, 1),
         ("claude-3-5-haiku-20241022", "historical", "2026-02-19", 0.8, 4, 0.08, 1),
         ("claude-3-5-sonnet-20241022", "historical", "2025-10-28", 3, 15, 0.3, 3.75),

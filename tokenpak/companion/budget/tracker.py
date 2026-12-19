@@ -84,7 +84,7 @@ class BudgetTracker:
         model: str = "sonnet",
     ) -> CostEstimate:
         """Estimate cost for a request without recording it."""
-        rates = _resolve_rates(model)
+        rates = _resolve_rates(model, input_tokens)
         fresh_input = max(0, input_tokens - cached_tokens)
         cost = (
             fresh_input * rates["input"] / 1_000_000 + cached_tokens * rates["cached"] / 1_000_000
@@ -117,7 +117,7 @@ class BudgetTracker:
         session_id: str = "",
     ) -> None:
         """Record a completed request's cost."""
-        rates = _resolve_rates(model)
+        rates = _resolve_rates(model, input_tokens)
         fresh_input = max(0, input_tokens - cached_tokens)
         cost = (
             fresh_input * rates["input"] / 1_000_000
@@ -196,10 +196,10 @@ class BudgetTracker:
         return self._session_requests
 
 
-def _resolve_rates(model: str) -> dict[str, float]:
+def _resolve_rates(model: str, input_tokens: int | None = None) -> dict[str, float]:
     """Match a model name to its pricing rates.
 
     Delegates to the dynamic model registry for resolution with family
     inference and provider-aware defaults.
     """
-    return _registry_get_rates(model)
+    return _registry_get_rates(model, input_tokens=input_tokens)

@@ -25,7 +25,7 @@ def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> flo
     """
     from tokenpak.models import get_model_costs
 
-    costs = get_model_costs(model)
+    costs = get_model_costs(model, input_tokens=prompt_tokens)
     return (prompt_tokens * costs["input"] + completion_tokens * costs["output"]) / 1_000_000
 
 
