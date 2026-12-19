@@ -16,7 +16,6 @@ from tokenpak.proxy.spend_guard import orchestrator, usage_anchor
 from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
 
 MODEL = "claude-opus-5-5"
-SUBAGENT = {"X-Claude-Code-Agent-Id": "a1"}
 ANSWER = {"role": "assistant", "content": "ok"}
 LARGE = {"role": "user", "content": "x" * 80_000}
 CALL = {"role": "assistant", "content": [{"type": "tool_use", "id": "1", "name": "A", "input": {}}]}
@@ -36,7 +35,8 @@ def ask(tmp_path):
     def send(*messages, subagent=False, model=MODEL, session="s"):
         messages = [m if isinstance(m, dict) else {"role": "user", "content": m} for m in messages]
         body = json.dumps({"model": model, "max_tokens": 10, "messages": messages}).encode()
-        headers = SUBAGENT if subagent else {}
+        agent = "a1" if subagent is True else subagent
+        headers = {"X-Claude-Code-Agent-Id": agent} if agent else {}
         return orchestrator.evaluate(body, model, session, headers, config=config)
 
     send.config = config
@@ -121,9 +121,13 @@ def test_a_subagent_above_the_limit_of_a_grant_does_not_end_it(ask, limit):
 
 
 @pytest.mark.parametrize("session", ["s", ""])
-def test_the_same_directive_in_a_subagent_does_not_use_up_that_of_the_user(ask, session):
+def test_the_same_directive_counts_once_for_each_subagent_and_the_user(ask, session):
     words = "[TIP: max=2k_tokens] question"
-    assert ask(words, subagent=True, session=session).kind == "forward_modified"
+    long = {"role": "assistant", "content": "x" * 12_000}  # Not part of the user's words.
+    assert ask(words, subagent="a1", session=session).kind == "forward_modified"
+    if session:  # Without one, only the same request is the same turn.
+        assert ask(long, words, subagent="a1").kind == "forward_modified"
+        assert ask(long, words, subagent="a2").decision.reason == "projected_exceeds_tip_ceiling"
     assert ask(words, session=session).decision.reason == "tip_bypass_within_ceiling"
 
 
@@ -136,6 +140,20 @@ def test_the_text_offers_a_directive_only_when_it_helps(ask, percent, session):
     outcome = ask(LARGE, subagent=True, session=session)
     assert (outcome.kind, "TIP:" in text(outcome)) == ("block", False)
     assert "Raise the limit" in text(outcome)
+
+
+def test_a_warning_about_the_cost_does_not_change_the_advice(ask):
+    ask.config.warn_cost_usd = 0.01
+    assert "[TIP: allow=15m]" in text(ask(LARGE, subagent=True))
+    assert ask("[TIP: allow=15m] try again").kind == "forward_modified"
+    assert ask(LARGE, subagent=True).kind == "forward"
+
+
+def test_the_text_names_the_files_of_unknown_size(ask):
+    source = {"type": "url", "url": "https://example.com/a.pdf"}
+    file = {"role": "user", "content": [{"type": "document", "source": source}]}
+    assert "are an allowance for files" in text(ask(file, subagent=True))
+    assert "allowance" not in text(ask(LARGE, subagent=True))
 
 
 def test_the_text_for_a_limit_in_the_prompt_of_the_subagent(ask):
