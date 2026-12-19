@@ -1248,6 +1248,20 @@ def test_a_count_with_one_more_name_is_only_an_allowance(cfg):
     assert outcome.kind == "block" and outcome.decision.requires_approval
 
 
+def test_the_cost_of_another_reference_is_not_the_cost_of_text(cfg):
+    """Otherwise the guard refuses this request for good."""
+
+    def body(name, text):
+        more = [{"type": "item_reference", "id": name}, _user(text)] if name else []
+        first = {"type": "item_reference", "id": "a"}
+        return {"model": "gpt-4.1", "input": [first, _user("q"), *more]}
+
+    complete(body(None, ""), 700_000, at=1, provider="openai")
+    complete(body("b", "short"), 955_000, at=2, provider="openai")
+    outcome = run(body("c", "x" * 400_000), cfg)  # 100,000 tokens
+    assert outcome.kind == "block" and outcome.decision.requires_approval
+
+
 def test_a_stored_prompt_does_not_replace_the_count_without_it(cfg):
     first = {"model": "gpt-4.1", "input": [_user("x" * 400_000)]}
     complete(first, 850_000, at=1, provider="openai")

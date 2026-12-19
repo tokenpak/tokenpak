@@ -307,7 +307,8 @@ def _appended(
         unreadable = max(0, item.unreadable_tokens - anchor.unreadable_tokens)
         excess = max(0, cost - shown)
         ratio = min(cost / max(1, shown + unreadable), _MAX_SCALE)
-        expected = max(expected, min(math.ceil(added * ratio), added + excess))
+        if item.stored_input <= anchor.stored_input:  # no new stored content in its cost
+            expected = max(expected, min(math.ceil(added * ratio), added + excess))
         # Tokens that nothing in the other request explains can come back in this one.
         hidden = refers or cost > _MAX_SCALE * (shown + unreadable)
         if not hidden:  # only what both requests can hold costs more than its estimate
@@ -488,7 +489,10 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
     prefixes = _prefixes(history, {anchor.history_count for anchor in anchors})
     known = [item for item in _continued(anchors, prefixes) if item.stored_input <= stored]
     if known:
-        anchor = max(known, key=lambda item: (item.history_count, item.started_at))
+        # The count that has the most of the stored content goes first.
+        anchor = max(
+            known, key=lambda item: (len(item.stored_input), item.history_count, item.started_at)
+        )
         rest = _rest(history, prefixes[anchor.history_count])
         added, files, unreadable = _size({field: rest}, model)
         overhead, _, _ = _size({**parsed, field: []}, model)

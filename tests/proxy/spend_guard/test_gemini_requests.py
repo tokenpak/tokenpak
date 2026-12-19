@@ -25,7 +25,11 @@ from tokenpak.proxy.spend_guard.intent import approval_fingerprint, approval_tur
 from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
 from tokenpak.proxy.spend_guard.request_accounting import RequestAccounting
 from tokenpak.proxy.spend_guard.tip_header import parse_and_strip_tip_header
-from tokenpak.proxy.streaming import iter_sse_events
+from tokenpak.proxy.streaming import (
+    IncrementalUsageTracker,
+    _extract_sse_stop_reason,
+    iter_sse_events,
+)
 
 MODEL = "gemini-2.5-pro"
 HOST = "https://generativelanguage.googleapis.com"
@@ -240,6 +244,7 @@ def test_another_question_to_the_same_stored_content_can_be_approved(proxy):
     assert proxy.send(user("[TIP: allow=once] " + text), cachedContent="a")[0] == 200
 
 
+STOPPED = {"stop_reason": "end_turn"}
 CACHE = {"cached_content": "cachedContents/a"}
 
 
@@ -262,6 +267,22 @@ def test_a_chat_request_to_google_has_its_count_too(proxy):
     messages = [question, {"role": "assistant", "content": "hi"}, question]
     assert proxy.send(url=url, model=MODEL, messages=[question])[0] == 200
     assert proxy.send(url=url, model=MODEL, messages=messages)[0] == 402
+    columns = "input_tokens + cache_read_tokens, cache_read_tokens, provider_input_tokens"
+    with closing(sqlite3.connect(proxy.ledger)) as conn:
+        ((total, cached, counted),) = conn.execute(f"SELECT {columns} FROM requests")
+    assert (cached, counted) == (0, 9_500)
+    assert total < 100, "the simple count of the proxy stays next to the count of the provider"
+
+
+def test_the_count_with_the_stored_content_goes_first(proxy):
+    """A later count of the same question without it does not hide it."""
+    question, answer = user("What is in it?"), model("hi")
+    proxy.counted[0] = 9_500
+    assert proxy.send(question, cachedContent="a")[0] == 200
+    proxy.counted[0] = 5
+    assert proxy.send(question)[0] == 200
+    assert proxy.send(question, answer, user("r"))[0] == 200
+    assert proxy.send(question, answer, user("r"), cachedContent="a")[0] == 402
 
 
 def test_the_output_limit_of_the_request_counts():
@@ -565,6 +586,10 @@ def test_an_event_that_is_not_readable_is_no_error(bad):
     assert list(iter_sse_events(f"[{json.dumps(good)}, {bad}]".encode())) == [good]
     lines = f"data: {bad}\n\ndata: {json.dumps(good)}\n\n"
     assert list(iter_sse_events(lines.encode())) == [good]
+    counted = {"type": "message_delta", "usage": {"output_tokens": 7}, "delta": STOPPED}
+    lines = f"data: {bad}\n\ndata: {json.dumps(counted)}\n\n".encode()
+    assert IncrementalUsageTracker().feed(lines) == 7
+    assert _extract_sse_stop_reason(lines) == "end_turn"
 
 
 @pytest.mark.parametrize("cut, complete", [(0, 2), (1, 2), (2, 1), (20, 1), (40, 0), (63, 0)])
