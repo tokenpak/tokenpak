@@ -69,7 +69,7 @@ def test_forecast_and_reroute_never_select_payloads(tmp_path, monkeypatch):
         assert other["breakdown"]["output_estimate"] == 320
         assert other["cache_hit_likelihood"] == 1.0
 
-    assert reroute._read_session_cache_context(path, "s")[2:] == (10000, MODEL)
+    assert reroute._read_session_cache_context(path, "s")[2:4] == (10000, MODEL)
     decision = reroute.evaluate_reroute(body, db_path=path, session_id="s", include_handoff=False)
     assert decision.output_tokens_p50 == 320
     for hours in (24, 0):

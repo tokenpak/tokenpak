@@ -46,9 +46,16 @@ def _function_text(function: Mapping[str, Any]) -> Iterator[str]:
         yield arguments
 
 
-def _content_parts(value: object) -> Iterator[tuple[str, bool]]:
+def _marker(value: object) -> str:
+    """The lifetime that a cache marker asks for, empty without a marker."""
+    if not value:
+        return ""
+    return "1h" if isinstance(value, Mapping) and value.get("ttl") == "1h" else "5m"
+
+
+def _content_parts(value: object) -> Iterator[tuple[str, str]]:
     """Walk nested text blocks, keeping cache markers and skipping opaque data."""
-    pending = [(value, False)]
+    pending = [(value, "")]
     while pending:
         block, marked = pending.pop()
         if isinstance(block, str):
@@ -59,7 +66,7 @@ def _content_parts(value: object) -> Iterator[tuple[str, bool]]:
         elif isinstance(block, Mapping):
             if block.get("cache_control"):
                 # A marker counts even on a block with no text, such as an image.
-                marked = True
+                marked = _marker(block["cache_control"])
                 yield "", marked
             kind = block.get("type")
             if kind in (
@@ -104,16 +111,16 @@ def _content_parts(value: object) -> Iterator[tuple[str, bool]]:
                     yield str(fallback), marked
 
 
-def _tool_parts(tools: object) -> Iterator[tuple[str, bool]]:
+def _tool_parts(tools: object) -> Iterator[tuple[str, str]]:
     if not isinstance(tools, list):
         return
     for tool in tools:
         if not isinstance(tool, Mapping):
             continue
-        marked = bool(tool.get("cache_control"))
+        marked = _marker(tool.get("cache_control"))
         function = tool.get("function", tool)
         if isinstance(function, Mapping):
-            marked = marked or bool(function.get("cache_control"))
+            marked = marked or _marker(function.get("cache_control"))
         if marked:
             yield "", marked
         if not isinstance(function, Mapping):
@@ -127,7 +134,7 @@ def _tool_parts(tools: object) -> Iterator[tuple[str, bool]]:
             yield json.dumps(schema, ensure_ascii=False, separators=(",", ":")), marked
 
 
-def _message_parts(message: object) -> Iterator[tuple[str, bool]]:
+def _message_parts(message: object) -> Iterator[tuple[str, str]]:
     yield from _content_parts(message)
     if not isinstance(message, Mapping):
         return
@@ -137,15 +144,15 @@ def _message_parts(message: object) -> Iterator[tuple[str, bool]]:
         for call in calls:
             if isinstance(call, Mapping) and isinstance(call.get("function"), Mapping):
                 for text in _function_text(call["function"]):
-                    yield text, False
+                    yield text, ""
     legacy = message.get("function_call")
     if isinstance(legacy, Mapping):
         for text in _function_text(legacy):
-            yield text, False
+            yield text, ""
 
 
-def request_parts(body: Mapping[str, Any]) -> Iterator[tuple[Section, str, bool]]:
-    """Yield the section, text and explicit cache marker of each component.
+def request_parts(body: Mapping[str, Any]) -> Iterator[tuple[Section, str, str]]:
+    """Yield the section, text and explicit cache marker ("5m", "1h") of each component.
 
     A marked block yields empty text as well, so a marker never depends on text.
     """
@@ -162,3 +169,6 @@ def request_parts(body: Mapping[str, Any]) -> Iterator[tuple[Section, str, bool]
             section = "current" if index == len(messages) - 1 else "history"
         for text, marked in _message_parts(message):
             yield section, text, marked
+    if body.get("cache_control"):
+        # Automatic caching: the provider puts the marker behind the last block.
+        yield "current", "", _marker(body["cache_control"])

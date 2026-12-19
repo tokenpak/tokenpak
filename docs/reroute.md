@@ -8,7 +8,7 @@
 
 Prompt caching reduces repeated prefix reads by up to 90%, so continuing a warm session often wins on short on-topic follow-ups. Continuing **loses** in three common real-world situations:
 
-1. **Expired cache TTL rewrite penalty:** Once an ephemeral prompt cache expires (e.g., 5 minutes idle on Anthropic), the next turn rewrites the entire accumulated history at `1.25×` input cost. Starting fresh with a compact TIP Handoff Pak wins on **Turn 1**.
+1. **Expired cache TTL rewrite penalty:** Once a prompt cache expires, the next turn writes the entire accumulated history again, at more than the input price (see [Cache lifetimes](#cache-lifetimes)). Starting fresh with a compact TIP Handoff Pak wins on **Turn 1**.
 2. **Off-topic pivots on a warm session:** Even while your cache is warm, switching to an unrelated task or subsystem drags 50k–150k stale tokens into every single turn while diluting model attention. Shedding that history breaks even in 1–4 turns and improves response focus.
 3. **Uncached routes or deep context bloat:** Without active caching, or once accumulated history pushes past 70% of the context window, re-sending raw history compounds cost on every turn.
 
@@ -37,7 +37,7 @@ reroute:
   min_savings_usd: 0.02        # minimum projected USD savings over horizon
   min_savings_pct: 15.0        # minimum % savings over horizon
   drift_threshold: 0.72        # topic-pivot score threshold (0.0–1.0)
-  cache_ttl_seconds: 300       # ephemeral prompt-cache TTL window
+  cache_ttl_seconds: 300       # cache lifetime to assume when it is not known
   write_handoff_pak: true      # save TIP-1.x Handoff Paks under <home>/paks/handoffs/
 ```
 
@@ -71,6 +71,23 @@ tokenpak reroute check --request-json request.json --pack
 # Generate and save a validated TIP-1.x Handoff Pak (.pak.json)
 tokenpak reroute pack --request-json request.json --out handoff.pak.json
 ```
+
+---
+
+## Cache lifetimes
+
+A cached prefix expires a certain time after its last use. Reroute takes the lifetime from the cache markers of the request, or else from the last cache write that the provider reported in this session. `tokenpak reroute status` has no request, so it uses only the report.
+
+| Cache | Expires after | Price of a write |
+|-------|---------------|------------------|
+| Claude, default | 5 minutes | 1.25 × input |
+| Claude, `"ttl": "1h"` (Claude Code can use it) | 1 hour | 2 × input |
+| GPT-5.6 and later | 30 minutes | 1.25 × input |
+| GPT-5.6 and later, `prompt_cache_options.ttl: "12h"` | 12 hours after the write | 2.5 × input |
+| GPT-5.5, 5.4, 5.2, 5.1, 5 and GPT-4.1 | about 30 minutes | input price |
+| The same with `prompt_cache_retention: "in_memory"`, and other models | `cache_ttl_seconds` | input price (Claude: 1.25 × input) |
+
+Every model has its own cache. A request that used no cache, such as a title or a short prompt, does not change the state. A request with both Claude lifetimes counts as 5 minutes. Sources: [Claude prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching).
 
 ---
 

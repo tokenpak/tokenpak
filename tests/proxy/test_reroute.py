@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -485,7 +486,7 @@ def test_a_refused_request_does_not_change_the_cache_state_of_its_session(tmp_pa
                 "VALUES (datetime('now', ?), 'claude-sonnet-4-6', 's', ?, ?, 0, ?)",
                 rows,
             )
-        state, age, tokens, model = _read_session_cache_context(db, "s")
+        state, age, tokens, model, _ = _read_session_cache_context(db, "s")
         scans = [scan_recent_reroute_opportunities(db, hours=hours) for hours in (0, 24)]
         return (state, tokens, model), [scan["sessions"] for scan in scans], age
 
@@ -1330,3 +1331,300 @@ def test_proxy_enforce_counts_search_result_source_and_title(
         server.stop()
         upstream.shutdown()
         upstream.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Cache lifetime and price of a cache write
+# ---------------------------------------------------------------------------
+
+OPUS = "claude-opus-5-5"
+
+
+def _ledger(path: Path, *rows: tuple[str, str, int, int, int, Any]) -> Path:
+    """Rows of (model, minutes ago, input, cache read, cache write, reported lifetime)."""
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE requests (id INTEGER PRIMARY KEY, timestamp TEXT, model TEXT, "
+            "session_id TEXT, input_tokens INTEGER, cache_read_tokens INTEGER, "
+            "cache_creation_tokens INTEGER, ttl_attribution TEXT, status_code INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO requests (model, timestamp, session_id, input_tokens, cache_read_tokens, "
+            "cache_creation_tokens, ttl_attribution, status_code) "
+            "VALUES (?, datetime('now', '-' || ? || ' minutes'), 's', ?, ?, ?, ?, 200)",
+            rows,
+        )
+    return path
+
+
+def _decide(body: dict[str, Any], db: Path | None = None, **kwargs: Any) -> Any:
+    body = {"messages": [{"role": "user", "content": "go on"}], "max_tokens": 600, **body}
+    kwargs = {"history_tokens_override": 65_000, "system_tokens_override": 20_000} | kwargs
+    return evaluate_reroute(
+        body,
+        db_path=db,
+        session_id="s",
+        config=RerouteConfig(write_handoff_pak=False),
+        current_turn_tokens_override=400,
+        include_handoff=False,
+        **kwargs,
+    )
+
+
+def _marked(lifetime: str | None) -> dict[str, Any]:
+    marker = {"type": "ephemeral"} | ({"ttl": lifetime} if lifetime else {})
+    return {"model": OPUS, "system": [{"type": "text", "text": "x", "cache_control": marker}]}
+
+
+@pytest.mark.parametrize(
+    "body, reported, minutes, state",
+    [
+        ({"model": OPUS}, "1h", "40", "warm"),
+        ({"model": OPUS}, "1h", "61", "expired"),
+        ({"model": OPUS}, "5m", "4", "warm"),
+        ({"model": OPUS}, "5m", "6", "expired"),
+        ({"model": OPUS}, "mixed", "6", "expired"),
+        # Nothing reported: the request shows the lifetime, or else the setting counts.
+        (_marked("1h"), "none", "40", "warm"),
+        (_marked(None), "none", "6", "expired"),
+        ({"model": OPUS}, None, "6", "expired"),
+        ({"model": OPUS, "prompt_cache_options": {"ttl": "12h"}}, "none", "6", "expired"),
+        # Another conversation of the session, such as a subagent, wrote the last entry.
+        (_marked("1h"), "5m", "6", "warm"),
+        (_marked(None), "1h", "6", "expired"),
+        ({"model": "gpt-6.2-sol"}, "none", "29", "warm"),
+        ({"model": "openai/gpt-5.6-terra"}, "none", "29", "warm"),
+        ({"model": "openai/gpt-5.6-terra"}, "none", "31", "expired"),
+        ({"model": "gpt-6", "prompt_cache_options": {"ttl": "12h"}}, "none", "600", "warm"),
+        ({"model": "gpt-6", "prompt_cache_options": {"ttl": ["12h"]}}, "none", "40", "expired"),
+        # A marker for Claude says nothing about a GPT cache.
+        (_marked(None) | {"model": "openai/gpt-6"}, "none", "29", "warm"),
+        (_marked("1h") | {"model": "openai/gpt-6"}, "none", "31", "expired"),
+        ({"model": "gpt-4o"}, "none", "6", "expired"),
+        ({"model": "gpt-5.5"}, "none", "29", "warm"),
+        ({"model": "gpt-5.5"}, "none", "31", "expired"),
+        ({"model": "gpt-5.1-codex-max-2026-01-20"}, "none", "29", "warm"),
+        ({"model": "gpt-5.5", "prompt_cache_retention": "in_memory"}, "none", "6", "expired"),
+        ({"model": "gpt-5-nano"}, "none", "6", "expired"),
+    ],
+)
+def test_the_cache_state_follows_the_lifetime_of_the_cache(
+    tmp_path: Path, body, reported, minutes, state
+):
+    """A warm 1-hour cache looked expired after 5 minutes, with a saving that did not exist."""
+    model = body["model"]
+    db = _ledger(tmp_path / "monitor.db", (model, minutes, 85_000, 80_000, 4_000, reported))
+    assert _decide(body, db).cache_state == state
+    (row,) = scan_recent_reroute_opportunities(
+        db, config=RerouteConfig(write_handoff_pak=False), hours=24
+    )["sessions"]
+    if len(body) == 1:  # the scan has no request to look at
+        assert row["cache_state"] == state
+
+
+def test_a_read_keeps_the_lifetime_of_the_last_write(tmp_path: Path):
+    rows = [(OPUS, "50", 85_000, 0, 85_000, "1h"), (OPUS, "30", 90_000, 85_000, 0, "none")]
+    db = _ledger(tmp_path / "monitor.db", *rows)
+    decision = _decide({"model": OPUS}, db)
+    assert decision.cache_state == "warm"
+    assert 1_790 <= decision.seconds_since_last_turn <= 1_810
+    assert scan_recent_reroute_opportunities(db)["sessions"][0]["cache_state"] == "warm"
+
+
+def test_an_old_cache_is_expired_whatever_came_after_it(tmp_path: Path):
+    """The cache ages from its last use, the session from its last request."""
+    rows = [(OPUS, "10", 85_000, 0, 85_000, "5m"), (OPUS, "1", 900, 0, 0, "none")]
+    decision = _decide({"model": OPUS}, _ledger(tmp_path / "monitor.db", *rows))
+    assert decision.cache_state == "expired"
+    assert decision.seconds_since_last_turn < 70
+
+
+def test_the_check_and_the_status_agree_about_one_session(tmp_path: Path, capsys):
+    """`check --session` without a model took Sonnet, which has no cache in this session."""
+    rows = [
+        ("claude-haiku-4-5", "3", 900, 0, 0, "none"),  # a title request
+        (OPUS, "2", 100, 0, 85_000, "1h"),
+        (OPUS, "1", 100, 0, 85_000, "1h"),
+    ]
+    db = _ledger(tmp_path / "monitor.db", *rows)
+    (status,) = scan_recent_reroute_opportunities(db)["sessions"]
+    assert (status["model"], status["cache_state"]) == (OPUS, "warm")
+
+    def check(*more: str) -> dict[str, Any]:
+        args = build_parser().parse_args(["reroute", "check", "--db", str(db), "--json", *more])
+        assert args.func(args) == 0
+        return json.loads(capsys.readouterr().out)
+
+    for more in ([], ["--prompt", "go on"], ["--model", OPUS]):
+        result = check("--session", "s", *more)
+        assert (result["model"], result["cache_state"]) == (OPUS, "warm")
+    assert check("--session", "s", "--model", "claude-haiku-4-5")["cache_state"] == "cold"
+    for more in ([], ["--session", "unknown"]):
+        assert check(*more)["model"] == "claude-sonnet-4-6"
+
+
+def test_the_scan_uses_the_price_of_the_reported_lifetime(tmp_path: Path):
+    def saving(reported):
+        db = _ledger(tmp_path / f"{reported}.db", (OPUS, "90", 85_000, 84_000, 900, reported))
+        return scan_recent_reroute_opportunities(db)["sessions"][0]["savings_usd"]
+
+    assert saving("1h") > saving("5m") + 0.1
+
+
+@pytest.mark.parametrize("other", [(OPUS, 900), ("claude-haiku-4-5", 60_000)])
+def test_a_request_without_a_cache_says_nothing_about_it(tmp_path: Path, other):
+    """A title request behind each answer made the whole session look cold."""
+    model, size = other
+    rows = [(OPUS, "2", 85_000, 80_000, 4_000, "1h"), (model, "1", size, 0, 0, "none")]
+    db = _ledger(tmp_path / "monitor.db", *rows)
+    assert _decide({"model": OPUS}, db).cache_state == "warm"
+    # The other model has no cache of this conversation.
+    if model != OPUS:
+        assert _decide({"model": model}, db).cache_state == "cold"
+        assert _decide({"model": "claude-sonnet-5-5"}, db).cache_state == "cold"
+    else:
+        assert scan_recent_reroute_opportunities(db)["sessions"][0]["cache_state"] == "warm"
+
+
+def _both_doors(db: Path, model: str = OPUS) -> set[str]:
+    (status,) = scan_recent_reroute_opportunities(db)["sessions"]
+    assert status["model"] == model
+    return {status["cache_state"], _decide({"model": model}, db).cache_state}
+
+
+def test_the_cache_of_another_model_says_nothing(tmp_path: Path):
+    """Neither its age nor its lifetime."""
+    haiku = "claude-haiku-4-5"
+    old = [(haiku, "70", 900, 0, 60_000, "1h"), (OPUS, "1", 100, 0, 85_000, "5m")]
+    assert _both_doors(_ledger(tmp_path / "age.db", *old)) == {"warm"}
+    short = [(OPUS, "20", 100, 0, 85_000, "1h"), (haiku, "19", 900, 0, 60_000, "5m")]
+    short += [(OPUS, "18", 85_000, 0, 0, "none")]
+    assert _both_doors(_ledger(tmp_path / "lifetime.db", *short)) == {"warm"}
+
+
+def test_only_claude_reports_a_lifetime(tmp_path: Path):
+    db = _ledger(tmp_path / "monitor.db", ("kimi-k2", "7", 100, 0, 85_000, "1h"))
+    assert _both_doors(db, "kimi-k2") == {"expired"}
+
+
+def test_a_text_in_a_cache_column_is_no_use_of_the_cache(tmp_path: Path):
+    """One such row made the whole status empty."""
+    rows = [(OPUS, "90", 100, 0, 85_000, "1h"), (OPUS, "1", 85_000, "n/a", "n/a", "1h")]
+    assert _both_doors(_ledger(tmp_path / "monitor.db", *rows)) == {"expired"}
+
+
+@pytest.mark.parametrize(
+    "model, reported, lifetime",
+    [(OPUS, "5m", 300), (OPUS, "1h", 3_600), ("gpt-5", None, 1_800), ("gpt-4o", None, 900)],
+)
+@pytest.mark.parametrize("early, state", [(1, "warm"), (0, "expired")])
+def test_a_cache_expires_exactly_at_its_lifetime(
+    tmp_path: Path, monkeypatch, model, reported, lifetime, early, state
+):
+    db = _ledger(tmp_path / "monitor.db", (model, "0", 100, 0, 85_000, reported))
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE requests SET timestamp = '2026-12-01T10:00:00Z'")
+    now = datetime(2026, 12, 1, 10, tzinfo=timezone.utc).timestamp() + lifetime - early
+    config = RerouteConfig(write_handoff_pak=False, cache_ttl_seconds=900)
+    body = {"model": model, "messages": [{"role": "user", "content": "go on"}]}
+    decision = evaluate_reroute(body, db_path=db, session_id="s", config=config, now_epoch=now)
+    assert decision.cache_state == state
+    monkeypatch.setattr("tokenpak.proxy.reroute.time.time", lambda: now)
+    (status,) = scan_recent_reroute_opportunities(db, config=config, hours=0)["sessions"]
+    assert status["cache_state"] == state
+
+
+def test_a_ledger_without_cache_columns_says_cold(tmp_path: Path):
+    db = tmp_path / "monitor.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("CREATE TABLE requests (id, timestamp, session_id, input_tokens)")
+        conn.execute("INSERT INTO requests VALUES (1, datetime('now'), 's', 85000)")
+    decision = _decide({}, db)
+    assert (decision.cache_state, decision.caching_active) == ("cold", False)
+    assert scan_recent_reroute_opportunities(db)["sessions"][0]["cache_state"] == "cold"
+
+
+@pytest.mark.parametrize(
+    "body, reported, write, read",
+    [
+        (_marked(None), None, 6.25, 0.5),
+        ({"model": OPUS}, None, 6.25, 0.5),
+        (_marked("1h"), None, 10.0, 0.5),
+        (
+            _marked("1h") | {"tools": [{"name": "a", "cache_control": {"type": "ephemeral"}}]},
+            None,
+            6.25,
+            0.5,
+        ),
+        # Automatic caching has its marker beside the messages.
+        ({"model": OPUS, "cache_control": {"type": "ephemeral", "ttl": "1h"}}, "5m", 10.0, 0.5),
+        ({"model": OPUS, "cache_control": {"type": "ephemeral"}}, "1h", 6.25, 0.5),
+        (
+            {"model": OPUS, "tools": [{"function": {"cache_control": {"ttl": "1h"}}}]},
+            "5m",
+            10.0,
+            0.5,
+        ),
+        ({"model": OPUS}, "1h", 10.0, 0.5),
+        ({"model": OPUS}, "mixed", 6.25, 0.5),
+        # The next write has the lifetime that the request asks for.
+        (_marked("1h"), "5m", 10.0, 0.5),
+        (_marked(None), "1h", 6.25, 0.5),
+        ({"model": "gpt-5.6-sol"}, None, 6.25, 0.5),
+        ({"model": "gpt-6.2-sol"}, None, 3.125, 0.25),
+        ({"model": "gpt-6.2-sol", "prompt_cache_options": {"ttl": "12h"}}, None, 6.25, 0.25),
+        # No price for a write, and a cache without markers.
+        ({"model": "gpt-5"}, None, 1.25, 0.125),
+        (_marked("1h") | {"model": "gpt-5.6-sol"}, None, 6.25, 0.5),
+        ({"model": "gemini-2.5-pro"}, None, 1.25, 0.125),
+    ],
+)
+def test_the_cost_of_each_turn_follows_the_provider(body, reported, write, read):
+    """The first request writes everything, later ones the last answer and the new message."""
+    decision = _decide(
+        body,
+        cache_state_override="expired",
+        cache_lifetime_override=reported,
+        horizon_turns_override=2,
+    )
+    from tokenpak.models import get_pricing
+
+    output = 600 * get_pricing(body["model"]).output_per_mtok
+    first = 85_400 * write + output
+    second = 85_400 * read + (400 + 600) * write + output
+    assert decision.turn1_continue_usd == pytest.approx(first / 1e6)
+    assert decision.continue_cost_usd == pytest.approx((first + second) / 1e6)
+    assert decision.turn1_cold_start_usd == pytest.approx(
+        ((20_400 + decision.effective_handoff_tokens) * write + output) / 1e6
+    )
+
+
+def test_a_warm_request_reads_the_history_and_writes_the_message():
+    decision = _decide(_marked("1h"), cache_state_override="warm", horizon_turns_override=1)
+    assert decision.continue_cost_usd == pytest.approx((85_000 * 0.5 + 400 * 10 + 600 * 25) / 1e6)
+
+
+@pytest.mark.parametrize(
+    "model, cached",
+    [
+        ("gpt-5", True),
+        ("gpt-6.2-sol", True),
+        ("gpt-4-turbo", False),  # no price for cached input
+        (OPUS, False),
+        ("gemini-3-pro", False),
+    ],
+)
+def test_openai_caches_without_markers(model, cached):
+    """Every turn of a new GPT session was charged at the full input price."""
+    decision = _decide({"model": model}, horizon_turns_override=2)
+    assert (decision.cache_state, decision.caching_active) == ("cold", cached)
+    marked = _decide({**_marked(None), "model": OPUS}, cache_state_override="cold")
+    assert marked.turn1_continue_usd == pytest.approx((85_400 * 6.25 + 600 * 25) / 1e6)
+
+
+def test_a_warm_one_hour_session_continues(tmp_path: Path):
+    """With the 5-minute price, a fresh session seemed to save money here."""
+    db = _ledger(tmp_path / "monitor.db", (OPUS, "20", 85_000, 80_000, 4_000, "1h"))
+    decision = _decide({"model": OPUS}, db, horizon_turns_override=6)
+    assert decision.action == "continue"
+    assert decision.savings_usd < 0
