@@ -4066,11 +4066,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     provider_usage_object,
                     body,
                 )
-                if (
-                    _resp_status == 200
-                    and not output_tokens
-                    and _provider_usage["provider_output_tokens"] is None
-                ):
+                if not output_tokens and _provider_usage["provider_output_tokens"] is None:
                     try:
                         output_tokens = received_output_tokens(
                             sse_observation_buffer if is_streaming else body_for_metrics,
