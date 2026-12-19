@@ -2,7 +2,7 @@
 title: Media estimates and context approvals
 rung: 2
 audience: Developers using Spend Guard in coding agent sessions
-updated: 2026-11-04
+updated: 2026-12-18
 status: current
 ---
 
@@ -16,14 +16,15 @@ from large image encodings while keeping the context hard stop in place.
 ## Images and documents
 
 Images count wherever they occur: as top-level content, inside Anthropic
-`tool_result` content, or as Responses `input_image` blocks. Repeated images
-count each time. Encoded byte length never determines an image's token count.
+`tool_result` content, as Responses `input_image` blocks, or as OpenAI Chat
+`image_url` parts. Repeated images count each time. Encoded byte length never determines an image's token count.
 
 The proxy reads bounded PNG, JPEG, GIF and WebP headers without decoding pixels.
 It does not fetch URLs or file IDs. If dimensions are unavailable, it uses the
-selected model and detail level's maximum image estimate.
+cost of a photo of 12 megapixels (4,240 x 2,832) for the selected model and detail
+level as an [allowance](#sizes-that-the-request-does-not-show).
 
-The formulas below follow provider documentation retrieved on November 3, 2026:
+The formulas below follow provider documentation retrieved on December 18, 2026:
 
 - [Anthropic vision](https://platform.claude.com/docs/en/build-with-claude/vision)
   and [vision coordinates](https://platform.claude.com/docs/en/build-with-claude/vision-coordinates):
@@ -41,23 +42,67 @@ The formulas below follow provider documentation retrieved on November 3, 2026:
   Tile models resize within 2,048 pixels and then a 768-pixel short edge,
   without enlarging smaller images; cost is base tokens plus the number of
   512-pixel tiles times tile tokens. The largest supported tile cap is 48,169
-  tokens (`gpt-4o-mini`). Unlisted OpenAI models use that conservative constant.
+  tokens (`gpt-4o-mini`). The guide gives no rule for a model that it does not
+  list. A GPT model with a version number of 5.6 or higher gets the rules of
+  `gpt-6-astra`; other unlisted models get an allowance of 48,169 tokens.
 
 If patch rounding degenerates for an extremely narrow image, the estimate uses
 the selected cap. The caps bound an estimate; they do not certify that an image
 meets a provider's upload or dimension requirements.
 
-PDFs use 3,000 text tokens plus one maximum-cost page image per page. Anthropic's
+PDFs use 3,000 text tokens plus one page image per page. Anthropic's
 [PDF guide](https://platform.claude.com/docs/en/build-with-claude/pdf-support)
-describes typical text costs of 1,500–3,000 tokens per page, plus image tokens.
-This is a conservative estimate, not an exact PDF tokenizer.
+describes typical text costs of 1,500–3,000 tokens per page, plus at most 1,568
+tokens for the page image. Of each page, 1,500 tokens count as known and the
+rest as an allowance. OpenAI's
+[file guide](https://developers.openai.com/api/docs/guides/file-inputs) gives no
+text size, so only the cost of a small page image counts as known there. The
+`detail` of the file selects the image cost: without it, `high` from GPT-5.6 on
+and `low` for earlier models. This is a conservative estimate, not an exact PDF
+tokenizer.
 
-The built-in PDF reader recognizes page-tree counts in complete, unencrypted
-PDFs with uncompressed objects, within a 32 MiB decode limit. It does not render
-pages or parse compressed object streams. Unreadable PDFs, URLs and file IDs
-use a documented local fallback of 600 pages, the largest page limit in the
-Anthropic guide. That fallback can block a request until its document is
-available in a supported form. Plain-text document sources count as text.
+The built-in PDF reader takes the page count from the page tree, also when the
+tree is inside a compressed object stream. It reads files of up to 32 MiB and up
+to 64 MiB of decompressed object streams, and does not render pages. If a file
+shows more than one page tree or more page objects than its tree (an old revision,
+an attached file), the lowest number counts as input and the rest as an allowance.
+A page that was saved again, for example with a comment, counts once.
+URLs, file IDs and PDFs with a part that the reader does not know (damaged,
+encrypted, encoded in another way, a page count that is stored in another object)
+get an allowance of 600 pages, the largest page limit in the Anthropic guide.
+
+Plain-text document sources and other text files count as text. OpenAI reads the
+first 1,000 rows of a CSV or TSV file, so for its models only the header and those
+rows count. A quoted cell can hold line ends. Where one starts depends on the
+separator: if the header or a quoted cell shows another one than a comma and the
+two give different rows, the difference is an allowance. An office file gets an allowance for its
+decompressed content without pictures, four bytes per token.
+Other binary files get an allowance of one token per byte.
+
+### Sizes that the request does not show
+
+An allowance stands for input whose size the guard cannot see. It is never
+larger than the model's context window, or 1,000,000 tokens when the window is
+unknown. The session cap and rolling caps count it. A request that reaches the
+context hard stop, the token hard stop or `hard_block_cost_usd` only with its
+allowance is held for approval instead of refused. `yes` and `[TIP: allow=once]`
+release it; a persistent grant does not lift a dollar limit. A client that sends
+no session ID cannot answer a hold, so it needs `[TIP: allow=once]` in the
+request itself.
+
+After the first completed answer, the provider's count replaces the allowance
+for the rest of the conversation. The allowance comes back when the history is
+rewritten with the file still in it, and after a proxy restart. Only the counts
+of Anthropic and OpenAI themselves do this. A gateway or a custom provider can
+count the text alone, so the guard asks for each request with such a file.
+
+### Other content
+
+Tool calls, function calls, reasoning and refusals in OpenAI Chat messages count
+as text. Audio counts by its length. How many seconds that is depends on the
+encoding, so one token per 19,200 bytes counts as known, and the rest up to one
+token per 125 bytes as an allowance. Audio that is not in the request gets an
+allowance of 200,000 tokens.
 
 Thinking and redacted-thinking content also count. Other text, including code
 and tool JSON, uses a character heuristic and may undercount without a usage
@@ -68,27 +113,61 @@ anchor. Estimates are not a substitute for measured provider usage or bills.
 For an explicit session ID and the same model, the next projection is:
 
 ```text
-max(structural input estimate,
+max(structural input estimate without files that the provider already counted,
     previous provider total input + structural estimate of appended content)
 ```
 
 Anthropic total input includes input, cache-read and cache-creation tokens.
-OpenAI input totals already include cached tokens. Only successful, complete
-responses establish anchors; failed responses and incomplete streams do not.
+OpenAI input totals already include cached tokens. Chat Completions responses
+that report `prompt_tokens` establish anchors too; a streamed one does so only
+when the client asks for usage (`stream_options.include_usage`). Only
+successful, complete responses of Anthropic and OpenAI establish anchors; failed
+responses, incomplete streams and responses of a gateway or a custom provider do
+not.
 
-The process keeps at most 256 anchors containing token totals, history length,
-a history digest, overhead count and request start time. It retains no request
-text or media in this cache. A delayed completion cannot replace a newer
-request's anchor. Restarting the proxy clears the cache; it warms on subsequent
-completed requests. Existing held-request storage remains separate.
+A session can hold several conversations at a time, such as a main conversation,
+its subagents, and requests that a client sends in the background with the same
+history. A conversation keeps up to 8 anchors, spread over its length, so a request
+that branches off an earlier point (a rewind, a question after a background
+request) still finds a count. The first anchor that includes a file of unknown size
+stays as long as another one can go, so the guard does not ask about the file again.
+A session keeps its 128 newest anchors per model.
+The process keeps anchors for at most 256 sessions and models. An anchor
+contains token totals, history length, a history digest, overhead count, the
+estimate of the same request and the request start time. It retains no request
+text or media in this cache. A delayed completion cannot replace the
+anchor of a newer request with the same history. Restarting the proxy clears the
+cache; it warms on subsequent completed requests. Existing held-request storage remains separate.
 
 Matching history prefixes identify appended content without storing history.
-Cache-control markers and their placement do not affect that match. Moving a
-marker never adds the full history to the previous usage again.
-If history is rewritten or compacted, the conservative fallback adds the whole
-current structural estimate to the last observed input. It can overestimate
-until another completed response establishes a new anchor. Responses requests
-using `previous_response_id` add their supplied input as the suffix.
+Cache-control markers and their placement do not affect that match. Neither does
+the shape in which a client sends the same content: text as a string or as a
+block, a reply on its own or merged into the message that was held, and a TIP
+directive that the proxy removed before the send. Moving a marker never adds the
+full history to the previous usage again. Only the part that the provider has
+already counted can be priced as cached.
+
+If you edit a question, or go back some turns, the projection starts at an earlier
+anchor. The new part can hold the same text as the part that it replaces, so it
+gets the same ratio of observed to estimated input (at most 4) as that part. What
+the replaced part cost above its estimate stays as an allowance, up to four times
+the estimate of the new part. There is no such limit when the request names stored
+content or the replaced part cost more than four times its estimate, because the
+request then does not show all of its input.
+
+If history is rewritten or compacted, or a new subagent starts, the last observed
+input says nothing about the new request. The projection is then the structural
+estimate of the request, multiplied by the ratio of observed to estimated input
+of the last completed request. The ratio is limited to 4, and the projection is
+never below the structural estimate. If the last request held files of unknown
+size, the ratio is a range: its lower end counts as input and the rest as an
+allowance. If the last request cost more than four times its estimate, or the
+new one names stored content (`item_reference`, a stored `prompt`), the provider
+adds content that the request does not show. The last observed input then stays
+as an allowance.
+Responses requests using `previous_response_id` or `conversation` continue
+history that the provider stores, so they add their supplied input to the last
+observed input.
 
 ## Approvals during a hold
 
@@ -98,7 +177,10 @@ block, the token soft band used when the model's window is unknown, and the
 opt-in `block_cost_usd` soft band. Context and token hard stops,
 `hard_block_cost_usd`, the session cap and rolling caps remain binding. These
 unliftable blocks return `requires_approval: false`, offer no approval prompt
-and store no hold. An estimator error blocks the request before provider send.
+and store no hold. The exception is a request that reaches a hard stop or
+`hard_block_cost_usd` only with its
+[allowance](#sizes-that-the-request-does-not-show): it is held, and a one-request
+approval releases it. An estimator error blocks the request before provider send.
 
 Put a TIP directive at the start of the first text segment in the **latest user
 turn**. This applies to Anthropic messages and Responses input.

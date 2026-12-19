@@ -142,9 +142,17 @@ class RequestAccounting:
         from .block_response import hard_block
         from .estimator import estimate
         from .policy import decide
+        from .usage_anchor import project_or_none
 
         try:
-            est = estimate(body, model)
+            # The same projection as the question to the user, so an approved
+            # request is not refused here for an estimate that is out of date.
+            projection = project_or_none(body, model, self.session_id)
+            est = (
+                estimate(body, model, projection=projection)
+                if projection
+                else estimate(body, model)
+            )
         except Exception:
             if self.config.accounting_basis == "provider_tokens":
                 raise ReservationUnavailable(

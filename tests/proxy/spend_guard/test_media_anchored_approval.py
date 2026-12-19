@@ -119,7 +119,7 @@ def test_extreme_aspect_ratio_and_unknown_model_use_conservative_caps():
     block = {"type": "input_image", "detail": "high", "image_url": "data:image/jpeg;base64," + data}
     # Published resize formula: 63,549 x 32 => 1,986 patches * 1.2.
     assert image_tokens(block, "gpt-6-astra", anthropic=False) == 2384
-    assert image_tokens(block, "gpt-6-unknown", anthropic=False) == 48169
+    assert image_tokens(block, "unlisted-model", anthropic=False) == 48169
 
 
 def test_truncated_webp_uses_unknown_dimensions():
@@ -150,11 +150,12 @@ def test_documents_count_pages_without_encoded_length():
             },
         }
 
-    assert document_tokens(block(pdf), MODEL, anthropic=True) == 2 * (3000 + 4784)
+    # The guide limits a page image to 1,568 tokens on every model.
+    assert document_tokens(block(pdf), MODEL, anthropic=True) == 2 * (3000 + 1568)
     assert document_tokens(
         block(pdf.replace(b"%%EOF", b" " * 20000 + b"%%EOF")), MODEL, anthropic=True
-    ) == 2 * (3000 + 4784)
-    assert document_tokens({}, MODEL, anthropic=True) == 600 * (3000 + 4784)
+    ) == 2 * (3000 + 1568)
+    assert document_tokens({}, MODEL, anthropic=True) == 600 * (3000 + 1568)
 
 
 def test_thinking_and_redacted_thinking_are_counted():
