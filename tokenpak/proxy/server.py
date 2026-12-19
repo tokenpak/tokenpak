@@ -4154,7 +4154,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # global — see _record_injection_in_session.
                     _record_injection_in_session(
                         ps.session,
-                        _injected_tokens,
+                        _injected_tokens if _answered else 0,
                         _injected_sources,
                         _injection_skip_reason,
                     )

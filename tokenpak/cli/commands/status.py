@@ -1468,40 +1468,41 @@ def run(
         # No requests were observed, so nothing was measured. Printing $0.00
         # here would be indistinguishable from "measured, and it saved you
         # nothing" — a claim about a system that has not run yet.
-        if refused:
-            print(f"     {_all_refused(refused)}")
-        else:
+        if not refused:
             print("     No measurements yet — no requests have been observed.")
             print("     Figures appear here once traffic flows through the proxy.")
-        _print_free_tier_upgrade_hint()
-        if not no_meme:
-            print(f"\n  {random.choice(MEME_LINES)}\n")
-        return
-    print(f"     Total saved                {_fmt_cost(tp_total_usd):>10}")
-    print(
-        f"       Prompt-side (companion)  {_fmt_cost(companion_usd):>10}   {_fmt_num(companion_tokens_avoided)} tokens avoided pre-send"
-    )
-    print(
-        f"       Wire-side (proxy)        {_fmt_cost(wire_side_usd):>10}   compression + proxy-managed cache"
-    )
-    if saved_tok > 0:
+            _print_free_tier_upgrade_hint()
+            if not no_meme:
+                print(f"\n  {random.choice(MEME_LINES)}\n")
+            return
+        # The history below can still have usage, for example after a restart.
+        print(f"     {_all_refused(refused)}")
+    else:
+        print(f"     Total saved                {_fmt_cost(tp_total_usd):>10}")
         print(
-            f"         Compression          {_fmt_cost(tp_compression_usd):>10}   {tp_compression_pct:4.1f}% token reduction"
+            f"       Prompt-side (companion)  {_fmt_cost(companion_usd):>10}   {_fmt_num(companion_tokens_avoided)} tokens avoided pre-send"
         )
-    if cache_proxy_tok > 0:
         print(
-            f"         Proxy cache          {_fmt_cost(proxy_cache_usd):>10}   {_fmt_num(cache_proxy_tok)} tokens"
+            f"       Wire-side (proxy)        {_fmt_cost(wire_side_usd):>10}   compression + proxy-managed cache"
         )
-    if injected_tok > 0:
-        print(
-            f"     Vault injected         {_fmt_num(injected_tok):>10}   across {injection_hits} requests"
-        )
-        # Name the sources. A token count alone says something was added but not
-        # what — and "you can check what was added" is the claim this line has to
-        # carry. The names are what make the injection auditable rather than
-        # merely disclosed.
-        for line in _format_injected_sources(injected_sources):
-            print(line)
+        if saved_tok > 0:
+            print(
+                f"         Compression          {_fmt_cost(tp_compression_usd):>10}   {tp_compression_pct:4.1f}% token reduction"
+            )
+        if cache_proxy_tok > 0:
+            print(
+                f"         Proxy cache          {_fmt_cost(proxy_cache_usd):>10}   {_fmt_num(cache_proxy_tok)} tokens"
+            )
+        if injected_tok > 0:
+            print(
+                f"     Vault injected         {_fmt_num(injected_tok):>10}   across {injection_hits} requests"
+            )
+            # Name the sources. A token count alone says something was added but not
+            # what — and "you can check what was added" is the claim this line has to
+            # carry. The names are what make the injection auditable rather than
+            # merely disclosed.
+            for line in _format_injected_sources(injected_sources):
+                print(line)
 
     tip_attribution = _query_tip_cache_attribution(db_path=db_path, days=days, hours=hours)
     _print_tip_cache_attribution(tip_attribution, compact=False)
@@ -1815,7 +1816,7 @@ def _run_minimal(
         savings = _calculate_fleet_savings(db_path=db_path, period="24h")
         if savings.get("error"):
             refused = savings.get("refused_requests", 0)
-            nothing = _all_refused(refused) if refused else "no recent data"
+            nothing = f"no usage, {refused:,} refused" if refused else "no recent data"
             print(f"📦 TokenPak: proxy unreachable, {nothing}")
             return
         t = savings["totals"]

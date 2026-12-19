@@ -272,7 +272,9 @@ Returns `{"chars": N, "tokens": M, "chars_per_token": R}`.
 
 Proxy-side snapshot of mode, profile, cache TTL, in-flight session
 counters, and vault availability. Used by the companion's `session_info`
-MCP tool to merge with local companion state.
+MCP tool to merge with local companion state. `requests` counts all requests.
+`refused_requests` says how many of them the provider refused; the tokens and
+the costs leave those out.
 
 ```json
 {
@@ -281,7 +283,7 @@ MCP tool to merge with local companion state.
  "mode": "hybrid",
  "profile": "balanced",
  "cache_ttl": "1h",
- "session": { "requests": 2, "input_tokens": 136417,
+ "session": { "requests": 2, "refused_requests": 0, "input_tokens": 136417,
  "output_tokens": 475, "cost_usd": 1.51,
  "cost_saved_usd": 0.0, "errors": 0 },
  "vault": { "available": true, "blocks": 13443 }
