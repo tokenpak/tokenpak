@@ -371,13 +371,25 @@ def test_failed_commit_keeps_hold(domain, monkeypatch):
     assert _reserve(store, caps=_caps(per_fleet_max_cost_usd=7))[1]
 
 
-def test_incomplete_usage_cannot_settle_or_admit_again(domain):
+@pytest.mark.parametrize("notified", [True, False])
+def test_incomplete_usage_counts_its_row_and_is_no_evidence(domain, monkeypatch, notified):
     store, monitor = domain
+    if not notified:
+        monkeypatch.setattr(monitor_module, "_notify_durable_guard_commit", lambda *_: None)
+    coverage = store.begin_request("session-a", "instance-a")
     ref, _ = _reserve(store)
-    _log(monitor, ref, complete=False)
-    assert _rows(store)[0]["status"] == "active"
+    store.attempted_send(coverage, ref)
+    _log(monitor, ref, cost=1.0, complete=False)
+    store.finish_request(coverage)
+    assert _rows(store)[0]["status"] == ("settled" if notified else "active")
+    assert _reserve(store, caps=_caps(per_fleet_max_cost_usd=5))[0]
+    breach = _reserve(store, caps=_caps(per_fleet_max_cost_usd=5))[1]
+    assert (breach.settled_used, breach.reserved_active) == (1, 4)
     with pytest.raises(ReservationUnavailable, match="incomplete"):
-        _reserve(store)
+        store.snapshot("session-a", 3600)
+    with sqlite3.connect(store.path) as conn:
+        states = conn.execute("SELECT state FROM budget_guard_coverage").fetchall()
+    assert ("recorded",) not in states
 
 
 def test_expiry_preserves_uncertainty_and_late_commit_resolves(domain):
@@ -387,18 +399,16 @@ def test_expiry_preserves_uncertainty_and_late_commit_resolves(domain):
     with sqlite3.connect(store.path) as conn:
         conn.execute("UPDATE budget_reservations SET expires_at=?", (expired,))
     with pytest.raises(ReservationUnavailable, match="expired"):
-        _reserve(store)
+        store.read_active("agent-a")
+    # Its projection does not stop the next request, and its row counts when it comes.
+    other, _ = _reserve(store, caps=_caps(per_fleet_max_cost_usd=7))
+    store.release_unsent(other)
     _log(monitor, ref)
-    (row,) = _rows(store)
+    row = next(row for row in _rows(store) if row["reservation_id"] == ref.reservation_id)
     assert row["expires_at"] == expired and row["settled_at"] > expired
     assert row["status"] == "settled"
-    assert _reserve(store)[0]
-
-
-def test_force_records_hold_without_weakening_other_admissions(domain):
-    store, _ = domain
-    assert _reserve(store, caps=_caps(per_fleet_max_cost_usd=1), force=True)[0]
     assert _reserve(store, caps=_caps(per_fleet_max_cost_usd=7))[1]
+    assert _reserve(store)[0]
 
 
 def test_read_and_missing_settlement_never_provision(domain, tmp_path):
@@ -567,6 +577,97 @@ def test_history_prunes_only_old_completed_rows_during_writes(domain):
         conn.execute("UPDATE budget_reservations SET created_at=0, settled_at=0")
     store.begin_request("session-a", "instance-a")
     assert [row["reservation_id"] for row in _rows(store)] == [unresolved.reservation_id]
+
+
+def test_an_unresolved_hold_is_kept_for_the_time_of_the_history(domain):
+    store, _ = domain
+    store.history_seconds = 90_000
+    _reserve(store)
+    store.begin_request("session-a", "instance-a")  # and a request without an end
+    for age, kept in ((80_000, 1), (95_000, 0)):
+        old = (time.time() - age,)
+        with sqlite3.connect(store.path) as conn:
+            conn.execute("UPDATE budget_reservations SET created_at=0, expires_at=?", old)
+            conn.execute("UPDATE budget_guard_coverage SET started_at=?", old)
+        _reserve(store)
+        store.begin_request("session-b", "instance-a")
+        with sqlite3.connect(store.path) as conn:
+            for table in ("budget_reservations", "budget_guard_coverage"):
+                (left,) = conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE "  # noqa: S608
+                    + ("expires_at" if table.endswith("reservations") else "started_at")
+                    + " = ?",
+                    old,
+                ).fetchone()
+                assert left == kept, table
+            conn.execute("DELETE FROM budget_reservations WHERE expires_at != ?", old)
+            conn.execute("DELETE FROM budget_guard_coverage WHERE started_at != ?", old)
+
+
+@pytest.mark.parametrize(
+    "status,used",
+    [
+        (200, 13),
+        (None, 13),
+        ("unknown", 13),
+        ("no column", 13),
+        (0, 13),
+        (302, 0),
+        (429, 0),
+        (503, 0),
+    ],
+)
+def test_admission_counts_all_input_of_answered_requests(domain, status, used):
+    """Cached input counts too, because the projection has it. A refused request used nothing."""
+    store, monitor = domain
+    monitor.log(
+        model="test-model",
+        input_tokens=13,
+        output_tokens=0,
+        cache_read_tokens=9,
+        cost=0,
+        latency_ms=1,
+        status_code=200,
+        endpoint="/v1/messages",
+    )
+    _assert_monitor_flushed(monitor)
+    with sqlite3.connect(monitor.db_path) as conn:
+        conn.execute(
+            "UPDATE requests SET status_code=?, provider_usage_source='provider_usage_object', "
+            "provider_usage_provider='anthropic', provider_input_tokens=4, "
+            "provider_cache_read_tokens=9, provider_cache_creation_tokens=0",
+            (None if status == "no column" else status,),
+        )
+        if status == "no column":
+            conn.execute("ALTER TABLE requests DROP COLUMN status_code")
+    _, breach = _reserve(store, caps=_caps(per_fleet_max_tokens_total=1))
+    assert breach.used == used
+
+
+def test_caps_that_are_off_only_record_the_hold(domain):
+    store, _ = domain
+    assert _reserve(store, caps=_caps(enabled=False, per_fleet_max_cost_usd=1))[0]
+    assert store.read_active("agent-a")["fleet_cost_usd"] == 4
+
+
+@pytest.mark.parametrize("state", ["active", "settled"])
+def test_a_full_store_first_gives_up_what_no_cap_needs(domain, state):
+    store, _ = domain
+    store.max_records = 3
+    for _ in range(3):
+        assert _reserve(store, caps=_caps(per_fleet_max_cost_usd=100))[0]
+    old = time.time() - 90_000  # after the window of the caps, in the time of the history
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE budget_reservations SET status=?, expires_at=?, settled_at=? "
+            "WHERE reservation_id IN (SELECT reservation_id FROM budget_reservations LIMIT 2)",
+            (state, old, old),
+        )
+    for _ in range(2):
+        assert _reserve(store, caps=_caps(per_fleet_max_cost_usd=100))[0]
+    assert len(_rows(store)) == 3
+    with pytest.raises(ReservationUnavailable, match="capacity"):
+        _reserve(store)
 
 
 def test_capacity_refuses_without_discarding_unresolved_history(domain):

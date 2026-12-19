@@ -358,15 +358,28 @@ def test_partial_native_stream_cannot_complete_token_coverage(domain):
     assert result[0] == 503 or not result[2]["token_coverage_complete"]
 
 
-@pytest.mark.parametrize("directive", ["[TIP: bypass]", "[TIP: max=$1]"])
-def test_token_mode_refuses_bypass_and_request_money_before_upstream(domain, directive):
-    body = {
-        "model": MODEL,
-        "max_tokens": 16,
-        "messages": [{"role": "user", "content": directive + " synthetic work"}],
-    }
-    assert send(domain, body=body)[0] >= 400
+def _work(directive):
+    messages = [{"role": "user", "content": directive + " synthetic work"}]
+    return {"model": MODEL, "max_tokens": 16, "messages": messages}
+
+
+def test_token_mode_refuses_a_dollar_limit_before_upstream(domain):
+    assert send(domain, body=_work("[TIP: max=$1]"))[0] >= 400
     assert domain[3] == []
+
+
+@pytest.mark.parametrize("directive", ["[TIP: bypass]", "[TIP: allow=once]", "[TIP: allow=15m]"])
+def test_token_mode_keeps_its_caps_with_a_directive(domain, directive):
+    """The projection is the whole window, so the cap admits one request at a time."""
+    domain[5].clear()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(send, domain, body=_work(directive))
+        assert domain[4].wait(8)
+        second = pool.submit(send, domain, body=_work(directive))
+        assert second.result(timeout=8)[0] == 402
+        domain[5].set()
+        assert first.result(timeout=8)[0] == 200
+    assert len(domain[3]) == 1
 
 
 def test_token_mode_asks_about_a_dollar_limit(domain):
@@ -400,7 +413,7 @@ def test_token_mode_proxy_hook_failure_never_sends(domain, monkeypatch, failure)
     def fail(*_):
         raise failure("synthetic preflight failure")
 
-    monkeypatch.setattr(RequestAccounting, "observe_outcome", fail)
+    monkeypatch.setattr(RequestAccounting, "preflight_config", property(fail))
     assert send(domain)[0] == 402
     assert domain[3] == []
 

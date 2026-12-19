@@ -353,6 +353,14 @@ def _get_agents_for_window(window_seconds: int) -> dict[str, list[str]]:
     return out
 
 
+def _all_input_sql(conn: sqlite3.Connection) -> str:
+    """SQL for all input tokens of a row. A refused request used none."""
+    columns = {col[0] for col in conn.execute("SELECT * FROM requests LIMIT 0").description}
+    if "status_code" not in columns:
+        return "input_tokens"
+    return "CASE WHEN typeof(status_code) = 'integer' AND status_code >= 300 THEN 0 ELSE input_tokens END"
+
+
 def _new_input_sql(conn: sqlite3.Connection) -> str:
     """SQL for the input tokens of a row that were not read from a cache.
 
@@ -412,7 +420,7 @@ def _query_recorded_usage(
     Token totals leave cache reads out. The reservation store asks for
     ``all_input``, because its projections hold the whole input.
     """
-    input_sql = "input_tokens" if all_input else _new_input_sql(conn)
+    input_sql = _all_input_sql(conn) if all_input else _new_input_sql(conn)
     columns = (
         "COALESCE(SUM(estimated_cost), 0.0), "
         f"COALESCE(SUM({input_sql}), 0) + COALESCE(SUM(output_tokens), 0), "
