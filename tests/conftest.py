@@ -191,6 +191,36 @@ if "XDG_CACHE_HOME" not in _os.environ and (_REAL_HOME / ".cache").is_dir():
 if "PYTHONUSERBASE" not in _os.environ and (_REAL_HOME / ".local").is_dir():
     _os.environ["PYTHONUSERBASE"] = str(_REAL_HOME / ".local")
 
+# ---------------------------------------------------------------------------
+# No test talks to a proxy that the user runs.
+#
+# ``status``, ``savings``, ``doctor`` and other commands ask the proxy on the
+# default port. Where the user runs one, the tests sent requests to it, and
+# their results depended on its answers. So if something listens on that port
+# before the tests start, each connection to it is refused, as on a computer
+# without a proxy. This covers ``socket`` connections of this process and of
+# the Python programs that it starts. On a computer without a live proxy, as in
+# CI, nothing changes.
+# ---------------------------------------------------------------------------
+_DEFAULT_PROXY_PORT = 8766
+
+
+def _refuse_live_proxy(port):
+    """Refuse a port that another program uses. Return whether one does."""
+    import socket
+
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+    except OSError:
+        return False
+    from tests._no_live_proxy import sitecustomize
+
+    sitecustomize.refuse(port)
+    return True
+
+
+_refuse_live_proxy(_DEFAULT_PROXY_PORT)
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _isolate_user_home():
