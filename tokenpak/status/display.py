@@ -12,7 +12,12 @@ from tokenpak.core.contracts.session_economics import (
     SessionState,
     ValueState,
 )
-from tokenpak.core.contracts.session_economics_renderer import _cost, _interval, _numeric
+from tokenpak.core.contracts.session_economics_renderer import (
+    _cost,
+    _interval,
+    _numeric,
+    totals_are_incomplete,
+)
 from tokenpak.status.snapshot import StatusSnapshot
 
 WIDTHS = (32, 48, 64, 80, 100, 120, 160, 240)
@@ -90,7 +95,7 @@ def render(snapshot: StatusSnapshot, columns: int = 80, pending: str = "") -> st
         recorded = data.recorded_usage
         if recorded is not None:
             parts.append(f"usage {recorded.requests_observed}/{recorded.requests_total}")
-            if recorded.requests_observed < recorded.requests_total:
+            if totals_are_incomplete(data):
                 parts.append(f"recorded out {_numeric(recorded.facts.output_tokens)} tokens")
         parts.append(f"spent {_cost(data.facts.cost_usd)}")
         cache_label = _format_cache_status(data.state)
