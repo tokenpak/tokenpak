@@ -92,6 +92,7 @@ def test_seed_alias_uses_catalog_rates(catalog, cache_read, expected_cache):
         ("google", "gemini-2.5-flash-lite", "gemini-2.5-flash-lite"),
         ("google", "gemini-2.5-flash-lite-preview-09-2025", "gemini-2.5-flash-lite"),
         ("google", "gemini-2.5-flash-preview-05-20", "gemini-2.5-flash"),
+        ("google", "gemini-2.0-flash-001", "gemini-2.0-flash"),
         ("openai", "gpt-4o-mini-2024-07-18", "gpt-4o-mini"),
         ("openai", "o3-mini-2025-01-31", "o3-mini"),
         ("openai", "gpt-5.5", "gpt-5.5"),
