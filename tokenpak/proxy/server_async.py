@@ -121,6 +121,7 @@ from typing import TYPE_CHECKING, Protocol
 
 import httpx
 from starlette.applications import Starlette
+from starlette.datastructures import MutableHeaders
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -132,9 +133,9 @@ from .upstream_retry import (
     UpstreamRetryPolicy,
     UpstreamTruncatedJSONError,
     build_terminal_recovery_payload,
+    client_headers,
     extract_tip_plan_id,
     persist_failed_request_metadata,
-    remaining_content_encoding,
     response_has_truncated_json,
 )
 
@@ -400,23 +401,14 @@ def _build_forward_headers(request: Request, target_url: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def _client_headers(upstream_headers: httpx.Headers) -> dict[str, str]:
+def _client_headers(upstream_headers: httpx.Headers) -> MutableHeaders:
     """The headers of the provider that also fit the decoded body."""
-    headers = {
-        k: v
-        for k, v in upstream_headers.items()
-        if k.lower()
-        not in (
-            "content-length",
-            "transfer-encoding",
-            "connection",
-            "keep-alive",
-            "content-encoding",
-        )
-    }
-    if encoding := remaining_content_encoding(upstream_headers):
-        headers["content-encoding"] = encoding
-    return headers
+    return MutableHeaders(
+        raw=[
+            (name.encode("latin-1"), value.encode("latin-1"))
+            for name, value in client_headers(upstream_headers)
+        ]
+    )
 
 
 def _run_pipeline_sync(
