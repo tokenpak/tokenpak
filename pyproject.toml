@@ -154,7 +154,7 @@ dev = [
     "black>=24.0.0",
     # Formatter output is a release gate; pin it so a tool release cannot turn
     # an unchanged checkout red or silently rewrite the baseline.
-    "ruff==0.17.6",
+    "ruff==0.17.7",
     # Artifact metadata validation is a release gate. Keep Twine in the
     # candidate lock so validation lanes can provision it with hashes and run
     # `twine check` offline against the exact wheel and sdist under review.
@@ -205,7 +205,7 @@ serve = [
     "pydantic>=2.0.0",
     "fastapi>=0.100.0",
     # FastAPI telemetry is incompatible with the OpenTelemetry API 1.46 logs changes.
-    "opentelemetry-api<1.46",
+    "opentelemetry-api<1.47",
     # Dashboard HTML rendering and settings forms are imported when the
     # dashboard app is created, so both packages are part of the serve
     # runtime rather than development-only test dependencies.
@@ -219,7 +219,7 @@ serve = [
 telemetry = [
     "pydantic>=2.0.0",
     "fastapi>=0.100.0",
-    "opentelemetry-api<1.46",
+    "opentelemetry-api<1.47",
     "flask>=3.0.0",
     "jinja2>=3.1.0",
     "python-multipart>=0.0.9",
