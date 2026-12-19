@@ -65,12 +65,14 @@ def _answer(record: dict[str, Any]) -> Answer | None:
     )
 
 
-def _summary(record: dict[str, Any]) -> int:
+def _replaced(record: dict[str, Any], state: dict[str, Any]) -> int | None:
+    """The session then holds its summary and what it began with."""
     facts = record.get("compactMetadata")
-    return count(facts, "postTokens") if isinstance(facts, dict) else 0
+    summary = count(facts, "postTokens") if isinstance(facts, dict) else 0
+    return state["first"] + summary if summary else None
 
 
-_CLAUDE = Format("claude", _SHORT, (b'"usage"', b'"compactMetadata"'), _answer, _summary)
+_CLAUDE = Format("claude", _SHORT, (b'"usage"', b'"compactMetadata"'), _answer, _replaced)
 
 
 def record_usage(
