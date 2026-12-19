@@ -110,8 +110,8 @@ for one day. All sessions of the day count, of all programs:
 - A tool call is refused when the cost of today has reached the limit. So a long
   turn also stops.
 - If the cost cannot be read, or the limit is not an amount, you see a warning
-  and the prompt goes on, as long as the cost that is already stored is below
-  the limit. Codex also shows one when it keeps no file of the
+  and the prompt goes on, as long as the stored cost and the text of the prompt
+  alone are below the limit. Codex also shows one when it keeps no file of the
   session.
 
 The cost is an estimate from public prices per token. A Claude or ChatGPT plan

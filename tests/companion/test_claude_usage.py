@@ -382,6 +382,26 @@ def test_many_new_subagents_are_counted_in_more_than_one_hook(native, journal, m
     assert seen == [2, 4, 6]
 
 
+def test_new_subagents_are_counted_also_when_old_ones_take_all_the_time(
+    native, journal, monkeypatch
+):
+    cost = native.answer(0, 0, 10, long=1_000)
+    cost += native.subagent("a").answer(0, 0, 10, long=1_000)
+    usage.record_usage(str(native.path), SESSION)
+    cost += native.subagent("b").answer(0, 0, 10, long=1_000)
+    clock, read = [0], answers._read
+
+    def slow(*args):
+        clock[0] += 3
+        return read(*args)
+
+    monkeypatch.setattr(answers, "_read", slow)
+    clocks = SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+    monkeypatch.setattr(answers, "time", clocks)
+    usage.record_usage(str(native.path), SESSION)
+    assert stored(journal) == pytest.approx(cost)
+
+
 def test_a_session_file_that_cannot_be_read_is_an_error(native, monkeypatch):
     native.answer(1_000, 0, 10)
     usage.record_usage(str(native.path), SESSION)
@@ -670,6 +690,9 @@ def test_the_history_in_the_old_home_counts(tmp_path, monkeypatch):
     usage.record_usage(str(second.path), "second")
     assert (tmp_path / ".tpk" / "companion" / "budget.db").is_file()
     assert gate.spent_today() == pytest.approx(cost)
+    # A home that the user chose is separate.
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "own"))
+    assert gate.spent_today() == 0
 
 
 def test_the_title_the_hint_and_the_warning_are_one_answer(native, monkeypatch, capsys, journal):
