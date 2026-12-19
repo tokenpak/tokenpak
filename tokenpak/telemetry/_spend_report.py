@@ -116,7 +116,7 @@ class SpendView:
             return None
         largest, _, stop = self._bounds
         (first,) = self._connection.execute(
-            f"SELECT MIN(substr(timestamp,1,10)) FROM ({self._query})", (largest, "", stop)
+            f"SELECT MIN(date(substr(timestamp,1,10))) FROM ({self._query})", (largest, "", stop)
         ).fetchone()
         return first
 
