@@ -696,9 +696,10 @@ def _cache_terms(
         if not version or (int(version[1]), int(version[2] or 0)) < (5, 6):
             if requested != "in_memory" and _RETAINED.fullmatch(name):
                 default_seconds = 1_800
-            # A write costs normal input. Without a price for cached input, there is no cache.
+            # A write costs normal input. Without a lower price for cached input, there is no cache.
             pricing = get_pricing(name)
-            cached = pricing is not None and pricing.cache_read_per_mtok is not None
+            read = pricing.cache_read_per_mtok if pricing is not None else None
+            cached = read is not None and read < pricing.input_per_mtok
             return _CacheTerms(default_seconds, 1.0, cached)
         return _CacheTerms(*_CACHE_LIFETIMES["12h" if requested == "12h" else "30m"], True)
     if provider == "google":
