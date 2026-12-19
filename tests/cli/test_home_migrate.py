@@ -3772,9 +3772,9 @@ def test_doctor_writes_every_line_on_a_strict_utf8_stream(tmp_path, byte_names):
         (" 8766 ", 8766, " 8766 "),
         ("abc", 8766, "abc"),
         ("1.5", 8766, "1.5"),
-        ("-1", -1, "-1"),
+        ("-1", 8766, "-1"),
         ("1\udcff", 8766, "1\\xff"),
-        ("1" + "0" * 400, 10**400, "1" + "0" * 400),
+        ("1" + "0" * 400, 8766, "1" + "0" * 400),
     ],
     ids=["unset", "empty", "set", "spaces", "text", "fraction", "negative", "undecodable", "huge"],
 )
@@ -3782,7 +3782,7 @@ def test_doctor_writes_every_line_on_a_strict_utf8_stream(tmp_path, byte_names):
 def test_doctor_reads_every_proxy_port_setting(
     homes, monkeypatch, capsys, value, port, shown, as_json
 ):
-    # A TOKENPAK_PORT that is not an integer stops neither Doctor nor its proxy
+    # A TOKENPAK_PORT that is not a port stops neither Doctor nor its proxy
     # probe: the probe uses 8766, as the migration idle check does, and the env
     # check reports the setting.
     from tokenpak.cli.commands import doctor

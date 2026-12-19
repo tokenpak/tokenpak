@@ -610,7 +610,13 @@ _CACHE_AUDIT_TIMEOUT_ENV = "TOKENPAK_CACHE_AUDIT_TIMEOUT_SECONDS"
 
 
 def _proxy_base_url() -> str:
-    return _os.environ.get("TOKENPAK_PROXY_URL", "http://127.0.0.1:8766")
+    url = _os.environ.get("TOKENPAK_PROXY_URL")
+    if url is not None:
+        return url
+    from tokenpak.core.runtime._proxy_port import selected_port
+
+    # The port that `tokenpak start` selects, saved port included.
+    return f"http://127.0.0.1:{selected_port(strict=False)}"
 
 
 def _cache_audit_timeout() -> float:

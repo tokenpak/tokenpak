@@ -21,20 +21,18 @@ Usage:
 from __future__ import annotations
 
 import json
-import os
 import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
+from urllib.parse import urlsplit
 
 from tokenpak import _paths
+from tokenpak._proxy_url import proxy_base_url
 from tokenpak.platform.capabilities import _detect_dashboard_capabilities
 
-try:
-    PROXY_PORT = int(os.environ.get("TOKENPAK_PORT", "8766"))
-except (TypeError, ValueError):
-    PROXY_PORT = 8766
+PROXY_PORT = 8766  # The default port.
 
 SCHEMA_VERSION = "dashboard.v2.0"
 REFRESH_INTERVAL = 5  # seconds
@@ -51,10 +49,18 @@ __all__ = [
 
 
 def _proxy_port() -> int:
+    from tokenpak.core.runtime._proxy_port import selected_port
+
     try:
-        return int(os.environ.get("TOKENPAK_PORT", str(PROXY_PORT)))
-    except (TypeError, ValueError):
-        return PROXY_PORT
+        port = urlsplit(proxy_base_url()).port
+    except ValueError:
+        port = None
+    return port or selected_port(strict=False)
+
+
+def _base(port: int | None) -> str:
+    """Address of the proxy; *port* names another one on this computer."""
+    return proxy_base_url() if port in (None, _proxy_port()) else f"http://127.0.0.1:{port}"
 
 
 def _auth_profiles_file() -> Path:
@@ -84,9 +90,8 @@ def _companion_journal_db() -> Path:
 
 def _http_get(path: str, port: int | None = None, timeout: float = 3.0) -> Optional[Dict[str, Any]]:
     """Fetch JSON from proxy management endpoint. Returns None on failure."""
-    port = _proxy_port() if port is None else port
     try:
-        url = f"http://127.0.0.1:{port}{path}"
+        url = f"{_base(port)}{path}"
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             payload = json.loads(resp.read())
             if isinstance(payload, dict):
@@ -100,9 +105,8 @@ def _http_post(
     path: str, body: Dict[str, Any], port: int | None = None, timeout: float = 3.0
 ) -> Optional[Dict[str, Any]]:
     """POST JSON to a proxy endpoint. Returns the JSON object or None."""
-    port = _proxy_port() if port is None else port
     try:
-        url = f"http://127.0.0.1:{port}{path}"
+        url = f"{_base(port)}{path}"
         req = urllib.request.Request(
             url,
             data=json.dumps(body).encode(),

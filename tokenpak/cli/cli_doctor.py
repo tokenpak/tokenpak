@@ -103,9 +103,9 @@ def cmd_doctor(args):
             results["warn"] += 1
 
     # Check 4: Proxy port
-    import os as _os
+    from tokenpak.core.runtime._proxy_port import selected_port
 
-    proxy_port = int(_os.environ.get("TOKENPAK_PORT", "8766"))
+    proxy_port = selected_port(strict=False)
     proxy_health = None
     try:
         import urllib.request as _urlreq

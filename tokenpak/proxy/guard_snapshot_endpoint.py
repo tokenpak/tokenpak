@@ -16,8 +16,11 @@ import os
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from .spend_guard.policy import SpendGuardConfig
 
 _MAX_BODY = 4096
 _ROLLING_FIELDS = (
@@ -56,7 +59,7 @@ def _raw_config():
     return raw
 
 
-def _effective_config():
+def _effective_config() -> SpendGuardConfig:
     """Use the effective policy parser without config migration or writes."""
     from tokenpak.proxy.spend_guard.policy import load_config
 
