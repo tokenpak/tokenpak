@@ -162,7 +162,7 @@ def test_settle_is_idempotent():
 def test_unsettled_tickets_are_ttl_reclaimed(tmp_path, monkeypatch):
     """A crashed request that never settles cannot inflate the counter forever."""
     db = _mk_empty_monitor_db(tmp_path)
-    monkeypatch.setattr(rc, "_INFLIGHT_TTL_SEC", 0.0)  # expire immediately
+    monkeypatch.setattr(rc, "_INFLIGHT_TTL_SEC", -1.0)  # expire immediately
     admit_pending_spend("agent-a", 9.9, 1_000, 0)
 
     breach, ticket = check_rolling_caps_and_admit(
