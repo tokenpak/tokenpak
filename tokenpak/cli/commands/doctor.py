@@ -17,6 +17,7 @@ __all__ = (
 )
 
 
+import http.client
 import importlib.util
 import json
 import math
@@ -26,6 +27,7 @@ import socket
 import sqlite3
 import sys
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
@@ -113,6 +115,20 @@ def _proxy_get(path: str, port: int | None = None, timeout: int = 3) -> dict[str
         return None
     except Exception:
         return None
+
+
+def _proxy_problems(port: int) -> list[tuple[str, str]]:
+    """Code and message of each problem in ``GET /ready``. Older proxies have none."""
+    url = f"http://127.0.0.1:{port}/ready"
+    try:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as response:
+                problems = json.loads(response.read())["problems"]
+        except urllib.error.HTTPError as error:
+            problems = json.loads(error.read())["problems"]
+        return [(str(problem["code"]), str(problem["message"])) for problem in problems]
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, http.client.HTTPException):
+        return []
 
 
 _CANONICAL_HEALTH_FIELDS = {
@@ -1126,6 +1142,8 @@ def run_doctor(
                     f"requests_errors={requests_errors} is_degraded={is_degraded}"
                 ),
             )
+            for code, message in _proxy_problems(proxy_port):
+                _record("proxy_ready", "warn", f"Proxy problem       {message}", detail=code)
         else:
             _record(
                 "proxy_health",

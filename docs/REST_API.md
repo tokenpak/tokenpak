@@ -418,9 +418,12 @@ is configured, a missing, malformed, or incorrect Bearer value is rejected with
 
 | Value | Meaning |
 |-------|---------|
-| `ok` | No tracked degradation or shutdown condition is active |
-| `degraded` | A tracked degradation condition is active |
+| `ok` | No problem is known |
+| `degraded` | `GET /ready` lists one or more problems. The HTTP status stays `200` |
 | `shutting_down` | Graceful shutdown is in progress |
+
+The problem `spend_guard_store_unavailable` needs a short wait, so only
+`GET /ready` looks for it.
 
 Add `?deep=true` for additive provider, process-memory, and disk diagnostics.
 On a base installation where the optional process-memory dependency is absent,
@@ -465,22 +468,43 @@ response above remains uncached.
 
 ### `GET /ready`
 
-Kubernetes/Docker readiness probe. Returns `200` only when the proxy has fully initialised and is accepting requests. Returns `503` during startup or graceful shutdown. No authentication required. Response time < 50ms (no I/O).
+Says whether the proxy can serve a request now, and lists its problems. The
+access rules are the same as for `GET /health`. It sends no request to a
+provider. The answer can take about one second when the Spend Guard store is
+busy.
 
-**Response (ready):**
+- `200` — the proxy can serve requests. `problems` can still name a problem that
+  stops only some requests or functions.
+- `503` — a problem with `"blocking": true` stops new requests.
+
 ```json
-{ "ready": true, "status": "ready" }
+{
+  "ready": false,
+  "status": "not_ready",
+  "problems": [
+    {
+      "code": "request_stalled",
+      "message": "A request has waited 75 seconds inside the proxy.",
+      "blocking": true
+    }
+  ]
+}
 ```
 
-**Response (503 — startup):**
-```json
-{ "ready": false, "status": "starting_up" }
-```
+`status` is `ready`, `not_ready` or `shutting_down`.
 
-**Response (503 — shutdown):**
-```json
-{ "ready": false, "status": "shutting_down" }
-```
+| `code` | Blocking | Meaning |
+|--------|----------|---------|
+| `shutting_down` | yes | The proxy stops |
+| `request_stalled` | yes | The proxy has had a request for more than 60 seconds and has not sent it. A slow provider does not count |
+| `no_free_connection` | yes | All connections to providers are in use or still closing |
+| `too_many_open_files` | yes | More than 90% of the open files that the system allows are in use (Linux only) |
+| `spend_guard_store_unavailable` | yes | The Spend Guard is on and its store cannot be written |
+| `provider_failures` | no | A provider had many failures, and the proxy refuses its requests for a short time |
+| `provider_rate_limits` | no | A provider had many rate limits, and the proxy refuses its requests for a short time |
+| `ledger_rows_lost` | no | The ledger lost a request in the last 10 minutes |
+| `memory_guard_stopped` | no | The memory guard is on and does not run |
+| `function_failed` | no | A function such as compression failed in the last 10 minutes. See `GET /degradation` |
 
 ---
 

@@ -17,7 +17,7 @@ from typing import Tuple
 
 import pytest
 
-from tokenpak.proxy import server as server_module
+from tokenpak.proxy import circuit_breaker, degradation
 from tokenpak.proxy.circuit_breaker import CircuitBreakerConfig, CircuitBreakerRegistry
 from tokenpak.proxy.degradation import DegradationTracker
 from tokenpak.proxy.server import ForwardProxyHandler
@@ -53,14 +53,14 @@ def circuit_registry(monkeypatch):
     )
     for provider in ("openai", "anthropic", "google"):
         registry.get_state(provider)
-    monkeypatch.setattr(server_module, "get_circuit_breaker_registry", lambda: registry)
+    monkeypatch.setattr(circuit_breaker, "_registry", registry)
     return registry
 
 
 @pytest.fixture
 def degradation_tracker(monkeypatch):
     tracker = DegradationTracker()
-    monkeypatch.setattr(server_module, "get_degradation_tracker", lambda: tracker)
+    monkeypatch.setattr(degradation, "_tracker", tracker)
     return tracker
 
 
@@ -189,15 +189,16 @@ class TestHealthStates:
         for provider in open_providers:
             circuit_registry.record_failure(provider)
 
-        # Neither one nor all open circuits changes top-level liveness today.
+        # Neither one nor all open circuits changes the HTTP status: the proxy
+        # is alive. The body says that a part of the requests is refused.
         # The per-provider map distinguishes all *registered* circuits open;
         # it is not proof that every configured provider is unreachable.
         direct = proxy_server.proxy_server.health()
         status, data = _make_request("/health", _HEALTH_TEST_PORT)
         assert status == 200
         for reply in (direct, data):
-            assert reply["status"] == "ok"
-            assert reply["is_degraded"] is False
+            assert reply["status"] == "degraded"
+            assert reply["is_degraded"] is True
             assert reply["circuit_breakers"]["any_open"] is True
             providers = reply["circuit_breakers"]["providers"]
             assert set(providers) == {"openai", "anthropic", "google"}
@@ -207,6 +208,7 @@ class TestHealthStates:
         circuit_registry.reset_all()
         status, recovered = _make_request("/health", _HEALTH_TEST_PORT)
         assert status == 200
+        assert recovered["status"] == "ok"
         assert recovered["circuit_breakers"]["any_open"] is False
         assert all(
             info["state"] == "closed"
