@@ -204,6 +204,28 @@ def remaining_content_encoding(headers: httpx.Headers) -> str:
     )
 
 
+def client_headers(
+    headers: httpx.Headers | Mapping[str, str], *, decoded: bool = True
+) -> list[tuple[str, str]]:
+    """The headers of the provider for the client, in their order.
+
+    Headers about the connection are left out. Latin-1 keeps each byte of a value:
+    a provider can send other text, and ``send_header`` accepts only Latin-1.
+    With ``decoded``, the body is the one that HTTPX gives.
+    """
+    headers = httpx.Headers(headers)
+    sent = [
+        (name.decode("latin-1").lower(), value.decode("latin-1")) for name, value in headers.raw
+    ]
+    dropped = {"connection", "keep-alive", "transfer-encoding", "content-length"}
+    if decoded:
+        dropped.add("content-encoding")
+    sent = [(name, value) for name, value in sent if name not in dropped]
+    if decoded and (encoding := remaining_content_encoding(headers)):
+        sent.append(("content-encoding", encoding))
+    return sent
+
+
 def response_has_truncated_json(
     status_code: int,
     headers: Mapping[str, object] | None,
@@ -257,10 +279,10 @@ class UpstreamRetryPolicy:
             max_attempts = 3
         deterministic = request_is_deterministic(body, headers)
         local_valid = local_json_body_is_valid(body, headers)
-        # Native Codex already handles capacity/quota responses. Repeating
-        # those HTTP requests here multiplies its attempts and hides the
-        # provider's error until after up to two 60-second waits. Select by
-        # the resolved endpoint, never by a client header or model name.
+        # Codex handles the limits of a ChatGPT plan itself. Repeating those
+        # requests here hides the answer of the provider behind up to two
+        # 60-second waits. Select by the resolved endpoint, never by a client
+        # header or model name.
         client_handles_rate_limits = False
         if isinstance(target_url, str):
             try:
@@ -359,7 +381,7 @@ class UpstreamRetryPolicy:
         )
 
     def preserve_rate_limit_response(self, status_code: int) -> bool:
-        """Keep Codex's 429 status, body and retry advice for its own retry loop."""
+        """Whether the client gets this answer at once and unchanged."""
         return self.client_handles_rate_limits and status_code == 429
 
     def retry_for_truncated_json(

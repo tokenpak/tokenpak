@@ -10,10 +10,11 @@ import asyncio
 import gzip
 import json
 import socket
+import sqlite3
 import threading
 import time
 import zlib
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
@@ -25,7 +26,7 @@ import pytest
 import zstandard
 from httpx._decoders import SUPPORTED_DECODERS
 
-from tokenpak.proxy import circuit_breaker, server, server_async
+from tokenpak.proxy import circuit_breaker, monitor, server, server_async
 from tokenpak.proxy.upstream_retry import UpstreamRetryPolicy
 
 CODEX = "https://chatgpt.com/backend-api/codex/responses"
@@ -94,9 +95,10 @@ def exchange(tmp_path, monkeypatch, request):
                 min(len(state.attempts) - 1, len(state.replies) - 1)
             ]
             self.send_response(status)
-            for key, value in headers.items():
+            headers = list(getattr(headers, "items", lambda: headers)())
+            for key, value in headers:
                 self.send_header(key, value)
-            chunked = headers.get("Transfer-Encoding") == "chunked"
+            chunked = ("Transfer-Encoding", "chunked") in headers
             if not chunked:
                 self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -180,7 +182,7 @@ def exchange(tmp_path, monkeypatch, request):
                 body = b"".join([chunk async for chunk in response.body_iterator])
             else:
                 body = response.body
-            return response.status_code, dict(response.headers), body
+            return response.status_code, response.headers.items(), body
 
     def run(*replies, stream, target=CODEX, keep_circuits=False):
         if not keep_circuits:
@@ -205,18 +207,19 @@ def exchange(tmp_path, monkeypatch, request):
                 response = connection.getresponse()
                 body = response.read()
                 status = response.status
-                received_headers = {key.lower(): value for key, value in response.getheaders()}
+                received_headers = [(key.lower(), value) for key, value in response.getheaders()]
             return SimpleNamespace(
                 status=status,
                 body=body,
-                headers=received_headers,
+                headers=dict(received_headers),
+                header_lines=received_headers,
                 tried=(status, len(state.attempts), list(waits)),
             )
         finally:
             connection.close()
 
     try:
-        run.backend = request.param
+        run.backend, run.ledger = request.param, proxy.monitor.db_path
         yield run
     finally:
         proxy.stop()
@@ -303,19 +306,54 @@ def test_the_proxy_still_repeats_other_errors_of_codex(exchange):
 
 @pytest.mark.parametrize("exchange", ["sync"], indirect=True)
 @pytest.mark.parametrize("stream", STREAMS)
-def test_the_rate_limit_circuit_counts_each_429_of_codex(exchange, stream):
-    """Only the synchronous server has this circuit. It is open for one provider."""
-    for _ in range(5):
-        assert exchange((429, {}, b"busy"), stream=stream, keep_circuits=True).status == 429
-    circuit = circuit_breaker.get_rate_limit_registry().all_statuses()["openai"]
-    assert circuit["recent_429s_in_window"] == 5
+def test_codex_and_the_api_have_separate_rate_limits(exchange, stream):
+    """Only the synchronous server has this circuit. It counts requests with an API key."""
+    codex, api = {"stream": stream}, {"stream": stream, "target": OPENAI}
+    for _ in range(6):
+        result = exchange((429, {}, b"busy"), **codex, keep_circuits=True)
+        assert (result.status, result.body) == (429, b"busy")
     failures = circuit_breaker.get_circuit_breaker_registry().all_statuses()["openai"]
     assert failures["total_failures"] == 0
-    blocked = exchange((200, {}, b"{}"), stream=stream, keep_circuits=True)
+    for _ in range(5):
+        assert exchange((429, {}, b"busy"), **api, keep_circuits=True).status == 429
+    blocked = exchange((200, {}, b"{}"), **api, keep_circuits=True)
     assert (blocked.tried, blocked.headers["retry-after"]) == ((503, 0, []), "30")
-    claude = "https://api.anthropic.com/v1/messages"
-    other = exchange((200, {}, b"{}"), stream=stream, target=claude, keep_circuits=True)
-    assert other.tried == (200, 1, [])
+    assert exchange((200, {}, b"{}"), **codex, keep_circuits=True).tried == (200, 1, [])
+
+
+@pytest.mark.parametrize("target, status", [(CODEX, 429), (CODEX, 200), (OPENAI, 400)])
+def test_the_headers_of_the_provider_keep_their_bytes(exchange, target, status):
+    sent = [
+        ("x-codex-promo-message", "You\u2019re out".encode().decode("latin-1")),
+        ("x-city", "Z\xfcrich"),
+        ("cache-control", "private"),
+        ("set-cookie", "a=1; Expires=Fri, 05 Dec 2026 10:00:00 GMT"),
+        ("set-cookie", "b=2"),
+        ("connection", "x-city"),
+    ]
+    for stream in STREAMS:
+        result = exchange((status, sent, b"{}"), stream=stream, target=target)
+        assert result.tried == (status, 1, [])
+        if (exchange.backend, stream, status) == ("sync", True, 400):
+            continue  # This answer has the form of the proxy.
+        names = {name for name, _ in sent}
+        if exchange.backend == "async" and stream:
+            names.remove("cache-control")  # It has one fixed value here.
+        expected = [line for line in sent[:-1] if line[0] in names]
+        assert [line for line in result.header_lines if line[0] in names] == expected
+
+
+@pytest.mark.parametrize("exchange", ["sync"], indirect=True)
+@pytest.mark.parametrize("stream", STREAMS)
+def test_the_ledger_says_that_the_answer_is_unchanged(exchange, stream):
+    exchange((429, {}, b"busy"), stream=stream)
+    exchange((400, {}, b"busy"), stream=stream)
+    assert monitor._stop_db_write_queue(timeout=3)
+    with closing(sqlite3.connect(exchange.ledger)) as conn:
+        rows = conn.execute(
+            "SELECT status_code, event_transform_applied FROM requests ORDER BY id"
+        ).fetchall()
+    assert rows == [(429, 0), (400, 1)]
 
 
 ENCODINGS = [  # Content-Encoding, Content-Type, body, and whether it comes in chunks.
@@ -369,7 +407,7 @@ def test_the_client_can_read_each_answer(exchange, target, status, monkeypatch):
     for stream, (encoding, kind, body, chunked) in product(STREAMS, ENCODINGS):
         case = (stream, encoding, kind, body)
         wire, unknown = encode(body, encoding)
-        sent = {"Retry-After": "60", "Keep-Alive": "timeout=5"}
+        sent = {"Retry-After": "60", "Keep-Alive": "timeout=5", "Connection": "close"}
         for name, value in (("Content-Type", kind), ("Content-Encoding", encoding)):
             if value is not None:
                 sent[name] = value
@@ -387,9 +425,9 @@ def test_the_client_can_read_each_answer(exchange, target, status, monkeypatch):
         assert (headers.get("content-type") or "").partition("; charset=utf-8")[0] == (kind or "")
         assert ("content-type" in headers) == (kind is not None), case
         # The end of the connection is the end of the other answers.
-        framed = status != 200 if exchange.backend == "sync" else not stream
+        framed = (status != 200 and stream) if exchange.backend == "sync" else not stream
         assert headers.get("content-length") == (str(len(body)) if framed else None), case
-        assert not headers.keys() & {"keep-alive", "transfer-encoding"}, case
+        assert not headers.keys() & {"connection", "keep-alive", "transfer-encoding"}, case
 
 
 @pytest.mark.parametrize("exchange", ["sync"], indirect=True)
@@ -399,7 +437,8 @@ def test_errors_of_other_targets_keep_the_form_of_the_proxy(exchange):
         result = exchange((status, sent, b"busy"), stream=stream, target=OPENAI)
         assert result.tried[:2] == (status, 3 if status == 429 else 1)
         assert "content-encoding" not in result.headers
-        assert result.headers["content-type"] == "application/json"
+        types = [value for name, value in result.header_lines if name == "content-type"]
+        assert types == ["application/json"]
         assert isinstance(json.loads(result.body)["error"], dict)
         assert not stream or result.headers["content-length"] == str(len(result.body))
 
