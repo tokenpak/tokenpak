@@ -120,6 +120,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
 import httpx
+from httpx._decoders import SUPPORTED_DECODERS
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -443,6 +444,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     retry_policy = UpstreamRetryPolicy.from_env(
         body=body,
         headers=dict(request.headers),
+        target_url=target_url,
     )
     tip_plan_id = extract_tip_plan_id(dict(request.headers), body, request_id)
 
@@ -638,6 +640,17 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                 if k.lower()
                 not in ("content-length", "transfer-encoding", "connection", "keep-alive")
             }
+            preserve_rate_limit = upstream.status_code == 429
+            if preserve_rate_limit:
+                # aiter_bytes removes only codings available in this HTTPX install.
+                remaining_encodings = ", ".join(
+                    coding
+                    for coding in upstream.headers.get_list("content-encoding", split_commas=True)
+                    if coding.strip().lower() not in SUPPORTED_DECODERS
+                )
+                resp_headers.pop("content-encoding", None)
+                if remaining_encodings:
+                    resp_headers["content-encoding"] = remaining_encodings
 
             async def _inner_stream() -> AsyncIterator[bytes]:
                 nonlocal output_tokens, cache_read_tokens, cache_creation_tokens
@@ -709,7 +722,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                 _inner_stream(),
                 status_code=upstream.status_code,
                 headers=resp_headers,
-                media_type="text/event-stream",
+                media_type=None if preserve_rate_limit else "text/event-stream",
             )
             response.headers["X-Accel-Buffering"] = "no"
             response.headers["Cache-Control"] = "no-cache"
@@ -805,6 +818,16 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                 if k.lower()
                 not in ("content-length", "transfer-encoding", "connection", "keep-alive")
             }
+            if resp.status_code == 429:
+                # resp.content has already passed through HTTPX's decoders.
+                remaining_encodings = ", ".join(
+                    coding
+                    for coding in resp.headers.get_list("content-encoding", split_commas=True)
+                    if coding.strip().lower() not in SUPPORTED_DECODERS
+                )
+                resp_headers.pop("content-encoding", None)
+                if remaining_encodings:
+                    resp_headers["content-encoding"] = remaining_encodings
             resp_headers["Access-Control-Allow-Origin"] = "*"
             return Response(
                 content=resp_body,
