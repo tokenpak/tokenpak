@@ -1133,7 +1133,7 @@ def _predicted_block(
     bucket = _bucket(turn_index)
     ys = _near(_samples(fit_cell), bucket)
     weight = POOL_STRENGTH / (len(ys) + POOL_STRENGTH)
-    borrow = _near(_samples(pool), bucket)
+    borrow = _near(_samples(pool), bucket) if turn_index <= KMAX else []
     ys = ys + borrow[: int(round(weight * min(len(borrow), 48)))]
     if len(ys) < 8:
         return NumericValue.unavailable(
