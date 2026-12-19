@@ -27,7 +27,7 @@ import zstandard
 from httpx._decoders import SUPPORTED_DECODERS
 
 from tokenpak.proxy import circuit_breaker, monitor, server, server_async
-from tokenpak.proxy.upstream_retry import UpstreamRetryPolicy
+from tokenpak.proxy.upstream_retry import UpstreamRetryPolicy, client_headers
 
 CODEX = "https://chatgpt.com/backend-api/codex/responses"
 OPENAI = "https://api.openai.com/v1/responses"
@@ -341,6 +341,19 @@ def test_the_headers_of_the_provider_keep_their_bytes(exchange, target, status):
             names.remove("cache-control")  # It has one fixed value here.
         expected = [line for line in sent[:-1] if line[0] in names]
         assert [line for line in result.header_lines if line[0] in names] == expected
+
+
+@pytest.mark.parametrize("bad", [b"a\r\nset-cookie: b=2", b"a\nb", b"a\rb", b"a\0b"])
+def test_a_header_value_cannot_add_a_header(bad):
+    """HTTP/2 can carry such a value."""
+    provider = httpx.Headers([(b"X-One", b"1"), (b"x-bad", bad), (b"x-two", b"2")])
+    for decoded in (True, False):
+        assert client_headers(provider, decoded=decoded) == [("x-one", "1"), ("x-two", "2")]
+
+
+def test_a_coding_with_other_characters_is_kept():
+    provider = httpx.Headers([(b"content-encoding", b"gzip, \xe2\x80\x99")])
+    assert client_headers(provider) == [("content-encoding", "\xe2\x80\x99")]
 
 
 @pytest.mark.parametrize("exchange", ["sync"], indirect=True)

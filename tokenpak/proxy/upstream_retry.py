@@ -210,17 +210,20 @@ def client_headers(
     """The headers of the provider for the client, in their order.
 
     Headers about the connection are left out. Latin-1 keeps each byte of a value:
-    a provider can send other text, and ``send_header`` accepts only Latin-1.
-    With ``decoded``, the body is the one that HTTPX gives.
+    a provider can send other text, and ``send_header`` accepts only Latin-1. A
+    value with a line break is left out: HTTP/2 can carry one, and in HTTP/1 it
+    would be a new header. With ``decoded``, the body is the one that HTTPX gives.
     """
     headers = httpx.Headers(headers)
-    sent = [
-        (name.decode("latin-1").lower(), value.decode("latin-1")) for name, value in headers.raw
-    ]
+    headers.encoding = "latin-1"
     dropped = {"connection", "keep-alive", "transfer-encoding", "content-length"}
     if decoded:
         dropped.add("content-encoding")
-    sent = [(name, value) for name, value in sent if name not in dropped]
+    sent = [
+        (name, value)
+        for name, value in headers.multi_items()
+        if name not in dropped and not re.search(r"[\r\n\0]", name + value)
+    ]
     if decoded and (encoding := remaining_content_encoding(headers)):
         sent.append(("content-encoding", encoding))
     return sent
