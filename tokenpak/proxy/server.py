@@ -175,7 +175,12 @@ from .route_policy import get_policy
 from .router import INTERCEPT_HOSTS, ProviderRouter, estimate_cost, should_intercept
 from .startup import format_startup_report, run_startup_checks
 from .stats import CompressionStats
-from .streaming import _extract_sse_stop_reason, _extract_sse_usage, extract_sse_tokens
+from .streaming import (
+    _extract_sse_stop_reason,
+    _extract_sse_usage,
+    extract_sse_tokens,
+    received_output_tokens,
+)
 from .upstream_retry import (
     UpstreamRetryPolicy,
     UpstreamTruncatedJSONError,
@@ -500,16 +505,20 @@ def _record_upstream_limit(provider: str, body: bytes | None, headers: Any) -> N
     )
 
 
+#: What a write to a client that is gone raises. Windows raises the last one.
+_CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
 def _is_client_disconnect_error(exc: BaseException) -> bool:
     """True for socket errors from OUR downstream client, not the provider.
 
     Upstream I/O failures surface wrapped in httpx exception types, so a raw
-    ``BrokenPipeError``/``ConnectionResetError`` escaping the handler comes
-    from writing to ``self.wfile`` — i.e. the CLI/client vanished
+    ``ConnectionError`` of these kinds escaping the handler comes from writing
+    to ``self.wfile`` — i.e. the CLI/client vanished
     mid-response. The provider did nothing wrong; these must not count
     against the provider circuit breaker.
     """
-    return isinstance(exc, (BrokenPipeError, ConnectionResetError))
+    return isinstance(exc, _CLIENT_GONE)
 
 
 # ---------------------------------------------------------------------------
@@ -3704,7 +3713,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     try:
                                         self.wfile.write(chunk)
                                         self.wfile.flush()
-                                    except (BrokenPipeError, ConnectionResetError):
+                                    except _CLIENT_GONE:
                                         break
                                     if should_log and is_model_request:
                                         sse_buffer += chunk
@@ -4060,6 +4069,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     provider_usage_object,
                     body,
                 )
+                if (
+                    _resp_status == 200
+                    and not output_tokens
+                    and _provider_usage["provider_output_tokens"] is None
+                ):
+                    output_tokens = received_output_tokens(
+                        sse_observation_buffer if is_streaming else body_for_metrics,
+                        streaming=is_streaming,
+                    )
                 _cost_observed = _cost_observation(
                     provider=_usage_parser_provider,
                     model=model,
