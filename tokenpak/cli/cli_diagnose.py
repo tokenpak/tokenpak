@@ -80,6 +80,10 @@ def _effective(env_var: str, default: str) -> str:
         from tokenpak.proxy.config import ACTIVE_PROFILE, profile_preset
 
         return f"{profile_preset()[env_var]} (from {ACTIVE_PROFILE} profile)"
+    if origin == "config":
+        from tokenpak.proxy.config import env_or_profile
+
+        return f"{env_or_profile(env_var, default)} (from the configuration file)"
     return f"{default} (default)"
 
 

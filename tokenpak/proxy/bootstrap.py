@@ -54,30 +54,11 @@ def can_compress(risk_class: str, mode: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# _PROFILE_PRESETS — extend base with claude-code / transparent profiles
+# _PROFILE_PRESETS — the presets of the proxy and the older name "claude-code"
 # ---------------------------------------------------------------------------
 _PROFILE_PRESETS: dict[str, dict[str, str]] = {
     **_BASE_PROFILE_PRESETS,
-    "claude-code": {
-        "TOKENPAK_MODE": "transparent",
-        "TOKENPAK_COMPACT_THRESHOLD_TOKENS": "99999999",
-        "TOKENPAK_SKELETON_ENABLED": "false",
-        "TOKENPAK_CAPSULE_BUILDER": "false",
-        "TOKENPAK_SHADOW_ENABLED": "false",
-        "TOKENPAK_BUDGET_CONTROLLER": "false",
-        "TOKENPAK_ROUTER_ENABLED": "false",
-        "TOKENPAK_TRACE": "true",
-    },
-    "transparent": {  # alias for claude-code
-        "TOKENPAK_MODE": "transparent",
-        "TOKENPAK_COMPACT_THRESHOLD_TOKENS": "99999999",
-        "TOKENPAK_SKELETON_ENABLED": "false",
-        "TOKENPAK_CAPSULE_BUILDER": "false",
-        "TOKENPAK_SHADOW_ENABLED": "false",
-        "TOKENPAK_BUDGET_CONTROLLER": "false",
-        "TOKENPAK_ROUTER_ENABLED": "false",
-        "TOKENPAK_TRACE": "true",
-    },
+    "claude-code": dict(_BASE_PROFILE_PRESETS["transparent"]),
 }
 
 

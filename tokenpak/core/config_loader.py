@@ -459,6 +459,9 @@ def generate_default_yaml() -> str:
 # Restart proxy after changes: tokenpak restart
 
 port: 8766
+# A profile is a set of values for `mode` and `features`. The lines of this file
+# go before the profile that is named here. `tokenpak explain` shows each profile.
+# profile: balanced  # minimal|safe|balanced|aggressive|agentic|transparent
 mode: hybrid  # strict|hybrid|aggressive
 
 compression:

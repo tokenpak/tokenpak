@@ -543,7 +543,7 @@ Start proxy server
 - `--telemetry` — Start telemetry ingest server
 - `--ingest` — Start Phase 5A ingest API server
 - `--workers` — Number of uvicorn workers
-- `--profile` — Workflow profile for this proxy process (default: TOKENPAK_PROFILE or balanced) — choices: `safe`, `balanced`, `aggressive`, `agentic`, `transparent`
+- `--profile` — Workflow profile for this proxy process (default: TOKENPAK_PROFILE, the saved profile or balanced) — choices: `safe`, `balanced`, `aggressive`, `agentic`, `transparent`, `minimal`
 - `--stats-footer` — Print a per-request token-savings receipt (estimated dollars) in the proxy terminal (default: off)
 - `--shutdown-timeout` — Seconds to wait for in-flight requests to complete before forcing shutdown (default: 30, or TOKENPAK_SHUTDOWN_TIMEOUT env var)
 - `--safe` — Apply legacy safety compatibility settings for this process; does not toggle default HTTP body compaction.
