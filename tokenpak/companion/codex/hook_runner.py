@@ -16,7 +16,7 @@ Rules:
   reason. Only the daily budget does this. All other problems give exit code 0
   and a line on stderr, because a hook must not break a user's turn.
 - Codex reads stdout as JSON, or gives it to the model as context. Only an
-  answer for Codex goes there.
+  answer for Codex goes there. Codex does not show stderr after exit code 0.
 - The cost comes from the token counts that Codex records (``usage.py``). The
   size of the session file counts only before the first answer.
 """
@@ -67,17 +67,16 @@ def _say(message: str) -> None:
     print(message, file=sys.stderr)
 
 
-def _budget() -> float:
-    """The daily budget in USD, or 0 for no limit."""
+def _budget() -> tuple[float, str]:
+    """The daily budget in USD, 0 for no limit, and what is wrong with the setting."""
     raw = os.environ.get("TOKENPAK_COMPANION_BUDGET", "").strip()
     try:
         value = float(raw or 0)
     except ValueError:
         value = math.nan
     if not math.isfinite(value) or value < 0:
-        _say(f"tokenpak: TOKENPAK_COMPANION_BUDGET is not an amount, so there is no limit: {raw!r}")
-        return 0.0
-    return value
+        return 0.0, f"TOKENPAK_COMPANION_BUDGET is not an amount, so there is no limit: {raw!r}"
+    return value, ""
 
 
 def _lock_wait_ms() -> int:
@@ -93,21 +92,21 @@ def _spent_today() -> float:
     )
 
 
-def _usage(payload: dict[str, Any]) -> SessionUsage | None:
-    """Store the cost of all answers so far; return what the session holds.
+def _usage(payload: dict[str, Any]) -> tuple[SessionUsage | None, str]:
+    """Store the cost of all answers so far; return what the session holds, and a problem.
 
     ``None`` says that there is no answer yet, or that the count failed.
     """
     transcript = _text(payload, "transcript_path")
     if not transcript or not os.path.isfile(transcript):
-        return None
+        return None, ""
     from tokenpak.companion.codex.usage import record_usage
 
     try:
-        return record_usage(transcript, lock_wait_ms=_lock_wait_ms())
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+        return record_usage(transcript, lock_wait_ms=_lock_wait_ms()), ""
+    except Exception as exc:  # What is stored still counts against the budget.
         _sqlite.note_deferred_write(journal_write_dir() / "budget.db", "codex_usage", exc)
-        return None
+        return None, f"the cost of this session could not be read ({type(exc).__name__})"
 
 
 def _record_lifecycle(payload: dict[str, Any], event: str) -> None:
@@ -177,9 +176,9 @@ def _user_prompt_submit(payload: dict[str, Any]) -> int:
             write_session(session_id)
         except OSError:
             pass
-    usage = _usage(payload)
+    usage, problem = _usage(payload)
     tokens, cost = estimate_next(usage, transcript, prompt, model)
-    budget, share = _budget(), ""
+    (budget, wrong), share = _budget(), ""
     if budget:
         spent = _spent_today()
         if spent + cost > budget:
@@ -189,6 +188,10 @@ def _user_prompt_submit(payload: dict[str, Any]) -> int:
             )
         if spent / budget > 0.5:
             share = f"  budget {spent / budget:.0%}"
+        wrong = problem and f"{problem}, so more than the budget can be used"
+    if wrong:
+        # Codex shows this text. It does not show stderr when a hook ends with 0.
+        print(json.dumps({"systemMessage": f"tokenpak: {wrong}"}))
     if _setting("TOKENPAK_COMPANION_SHOW_COST", "1") not in _OFF:
         _say(
             f"tokenpak: ~{tokens:,} tokens  est ${cost:.4f}"
@@ -247,7 +250,7 @@ def _title(session_id: str, prompt: str) -> None:
 
 
 def _pre_tool_use(payload: dict[str, Any]) -> int:
-    budget = _budget()
+    budget, _ = _budget()
     if not budget:
         return 0
     # One turn can make hundreds of requests. Count those so far.
@@ -281,7 +284,7 @@ def _stop(payload: dict[str, Any]) -> int:
     if not _text(payload, "session_id"):
         return 0
     _record_lifecycle(payload, "Stop")
-    usage = _usage(payload)
+    usage, _ = _usage(payload)
     if _setting("TOKENPAK_COMPANION_SHOW_COST", "1") not in _OFF:
         tokens = usage.context_tokens if usage else 0
         _say(f"tokenpak: session closeout (~{tokens:,} tokens)")

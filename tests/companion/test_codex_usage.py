@@ -177,7 +177,8 @@ def test_a_later_read_counts_only_the_new_answers(tmp_path, journal, monkeypatch
 
     # The second read starts behind the first: damage there is not seen.
     with native.path.open("r+b") as handle:
-        handle.write(b"#" * (place - 1))
+        start = len(handle.readline())
+        handle.write(b"#" * (place - start - 1))
     answers.append(native.answer(7, 5_500, 9))
     usage.record_usage(str(native.path))
     assert rows(journal) == [(pytest.approx(cost(MODEL, *answers)),)]
@@ -273,6 +274,46 @@ def test_the_last_count_of_an_older_file_is_not_a_new_answer(tmp_path, journal, 
     assert rows(journal) == [(pytest.approx(cost(MODEL, answer)),)]
 
 
+def test_an_older_codex_can_continue_a_file_with_records(tmp_path, journal):
+    native = Native(tmp_path / "native.jsonl", records=True)
+    native.turn(1)
+    answers = [native.answer(1_000, 0, 10)]
+    usage.record_usage(str(native.path))
+    native.records = False  # Two requests can have the same size.
+    answers += [native.answer(1_000, 0, 10), native.answer(1_000, 0, 10)]
+    usage.record_usage(str(native.path))
+    assert rows(journal) == [(pytest.approx(cost(MODEL, *answers)),)]
+
+
+@pytest.mark.parametrize(
+    "meta, parent",
+    [
+        ({"subagent_history_start_ordinal": 6}, "the records before this one"),
+        ({"history_base": {"rollout_id": "r", "end_ordinal_exclusive": 9}}, "another file"),
+    ],
+)
+def test_the_request_of_a_parent_does_not_count_again(tmp_path, journal, meta, parent):
+    native = Native(tmp_path / "native.jsonl", **meta)
+    native.turn(1)
+    native.answer(100_000, 0, 10)  # The parent had only this one, so total == last.
+    answer = native.answer(1_000, 100_000, 10)
+    usage.record_usage(str(native.path))
+    assert rows(journal) == [(pytest.approx(cost(MODEL, answer)),)], parent
+
+
+def test_a_session_that_goes_on_in_a_new_file_keeps_the_cost_of_the_old_one(
+    tmp_path, journal, monkeypatch
+):
+    old, new = Native(tmp_path / "old.jsonl"), Native(tmp_path / "new.jsonl")
+    answers = []
+    for native in (old, new):  # Codex does this for a revert.
+        native.turn(1)
+        answers.append(native.answer(100_000, 0, 10))
+        usage.record_usage(str(native.path))
+    usage.record_usage(str(old.path))
+    assert sum(dollars for (dollars,) in rows(journal)) == pytest.approx(cost(MODEL, *answers))
+
+
 def test_a_fork_does_not_count_the_answers_of_its_parent(tmp_path, journal):
     parent = "019f4d57-8864-7ef2-a5e3-000000000000"
     native = Native(tmp_path / "fork.jsonl", forked_from_id=parent)
@@ -343,6 +384,145 @@ def test_a_file_that_was_written_anew_starts_again(tmp_path, journal):
     assert rows(journal) == [(pytest.approx(cost(MODEL, answer)),)]
 
 
+def _broken(native: Native) -> list[bytes]:
+    half = native.line("event_msg", {"type": "token_count"})[:40] + b"\n"
+    late = native.line("event_msg", {"type": "task_complete", "turn_id": native.current})
+    return [
+        half,  # A crash cuts a line, and Codex ends it later.
+        b"[]\n",
+        b"\n",
+        b'{"type":"event_msg","payload":{"type":"token_count"},"deep":' + b"[" * 200_000 + b"\n",
+        native.line("retained_context", {"text": "x" * 5_000}),
+        native.line("session_meta", {"id": "another"}),
+        late.replace(native.stamp().encode(), b"yesterday"),
+    ]
+
+
+@pytest.mark.parametrize("number", range(7))
+def test_a_record_that_nobody_can_read_hides_no_later_answer(
+    tmp_path, journal, monkeypatch, number
+):
+    monkeypatch.setattr(journal_hook, "MAX_LINE_BYTES", 4_096)
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    answers = [native.answer(1_000, 0, 10)]
+    with native.path.open("ab") as handle:
+        handle.write(_broken(native)[number])
+    answers.append(native.answer(2_000, 1_000, 10))
+    native.complete()
+    usage.record_usage(str(native.path))
+    assert rows(journal) == [(pytest.approx(cost(MODEL, *answers)),)]
+    assert journal_hook.record(event(native, hook_event_name="Stop", turn_id="turn-1")) == 1
+    # A user who recovers one file must know that it is damaged.
+    if number not in (2,):
+        with pytest.raises((ValueError, RecursionError)):
+            journal_hook.transcript_turns(native.path, SESSION)
+
+
+def test_a_lost_count_costs_only_its_own_answer(tmp_path, journal):
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    first = native.answer(1_000, 0, 10)
+    size = native.path.stat().st_size
+    native.answer(5_000, 0, 10)
+    data = native.path.read_bytes()
+    native.path.write_bytes(data[:size] + b"{half\n")
+    last = native.answer(2_000, 1_000, 10)
+    usage.record_usage(str(native.path))
+    assert rows(journal) == [(pytest.approx(cost(MODEL, first, last)),)]
+
+
+def test_another_file_with_records_of_the_same_length_starts_again(tmp_path, journal):
+    path = tmp_path / "native.jsonl"
+    for version, count in (("old", 1_000), ("new", 2_000)):
+        path.unlink(missing_ok=True)
+        native = Native(path, cli_version=version)
+        native.turn(1)
+        answer = native.answer(count, 0, 10)
+        usage.record_usage(str(path))
+        assert rows(journal) == [(pytest.approx(cost(MODEL, answer)),)]
+
+
+@pytest.mark.parametrize("offset", [None, "9", -1, 0, 10, 10**9])
+def test_a_stored_place_that_is_no_place_in_the_file_starts_again(tmp_path, offset):
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    native.answer(1_000, 0, 10)
+    _, answers, state = journal_hook.read_transcript(native.path)
+    assert len(answers) == 1
+    assert journal_hook.read_transcript(native.path, state)[1] == []
+    assert journal_hook.read_transcript(native.path, {**state, "offset": offset})[1] == answers
+
+
+def test_the_file_of_a_fork_is_not_the_file_of_its_parent(tmp_path):
+    parent = "019f4d57-0000-7ef2-a5e3-6fb495c9fcb9"
+    native = Native(tmp_path / "native.jsonl", forked_from_id=parent)
+    native.add("session_meta", {"id": parent, "timestamp": native.stamp()})
+    with pytest.raises(ValueError, match="does not match"):
+        journal_hook.read_transcript(native.path, session_id=parent)
+
+
+@pytest.mark.parametrize("same_start", [True, False])
+def test_a_longer_file_in_the_place_of_the_old_one_starts_again(tmp_path, journal, same_start):
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    native.answer(1_000, 0, 10)
+    usage.record_usage(str(native.path))
+    header = native.path.read_bytes().split(b"\n")[0] + b"\n"
+    native.path.unlink()
+    native = Native(native.path, cli_version="new")
+    if same_start:
+        native.path.write_bytes(header)
+    native.add("event_msg", {"type": "agent_message", "message": "x" * 3_000})
+    native.turn(1)
+    answer = native.answer(2_000, 0, 20)
+    usage.record_usage(str(native.path))
+    assert rows(journal) == [(pytest.approx(cost(MODEL, answer)),)]
+
+
+def test_a_very_large_file_is_read_in_parts(tmp_path, journal, monkeypatch):
+    monkeypatch.setattr(journal_hook, "HOOK_READ_BYTES", 3_000)
+    native = Native(tmp_path / "native.jsonl")
+    answers = []
+    for number in range(1, 9):
+        native.turn(number)
+        answers.append(native.answer(1_000, 0, 10))
+        native.complete()
+    stop = event(native, hook_event_name="Stop", turn_id="turn-8")
+    added = journal_hook.record(stop)
+    assert 1 < added < 8  # The turns of the first part, and the one that ends now.
+    usage.record_usage(str(native.path))
+    assert rows(journal)[0][0] < cost(MODEL, *answers) / 2
+    for _ in range(4):
+        added += journal_hook.record(stop)
+        usage.record_usage(str(native.path))
+    assert added == 8
+    assert rows(journal) == [(pytest.approx(cost(MODEL, *answers)),)]
+
+
+def test_the_day_is_the_day_of_the_user(tmp_path, journal, monkeypatch):
+    if hasattr(time, "tzset"):
+        monkeypatch.setenv("TZ", "Pacific/Kiritimati")  # 14 hours before UTC
+        time.tzset()
+    try:
+        native = Native(tmp_path / "native.jsonl")
+        native.turn(1)
+        for hour in (0, 23):
+            native.now = native.now.replace(hour=hour)
+            native.answer(1_000, 0, 10)
+        usage.record_usage(str(native.path))
+        days = {native.now.replace(hour=hour).astimezone().date().isoformat() for hour in (0, 23)}
+        assert {day for (day,) in rows(journal, "date")} == days
+    finally:
+        monkeypatch.undo()
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+def _odd(count: object) -> dict:
+    return {"input_tokens": count, "total_tokens": 5}
+
+
 @pytest.mark.parametrize(
     "info",
     [
@@ -351,10 +531,10 @@ def test_a_file_that_was_written_anew_starts_again(tmp_path, journal):
         {},
         {"total_token_usage": None, "last_token_usage": None},
         {"total_token_usage": {"input_tokens": 1}, "last_token_usage": "12"},
-        {"total_token_usage": {"input_tokens": 1}, "last_token_usage": {"input_tokens": -1}},
-        {"total_token_usage": {"input_tokens": 1}, "last_token_usage": {"input_tokens": True}},
-        {"total_token_usage": {"input_tokens": 1}, "last_token_usage": {"input_tokens": 1.5}},
-        {"total_token_usage": {"input_tokens": 1}, "last_token_usage": {"input_tokens": 2**60}},
+        {"total_token_usage": _odd(-1), "last_token_usage": _odd(-1)},
+        {"total_token_usage": _odd(True), "last_token_usage": _odd(True)},
+        {"total_token_usage": _odd(1.5), "last_token_usage": _odd(1.5)},
+        {"total_token_usage": _odd(2**60), "last_token_usage": _odd(2**60)},
     ],
 )
 def test_counts_in_an_unknown_form_do_not_hide_the_turn(tmp_path, journal, info):
@@ -464,8 +644,9 @@ def test_before_the_first_answer_the_size_of_the_file_counts(tmp_path):
     path = tmp_path / "native.jsonl"
     path.write_bytes(b"x" * 40_000)
     assert usage.estimate_next(None, str(path), "x" * 400, MODEL)[0] == 10_100
+    # A prompt over this size would have the price of a long one.
     path.write_bytes(b"x" * 8_000_000)
-    assert usage.estimate_next(None, str(path), "x" * 400, MODEL)[0] == 272_100
+    assert usage.estimate_next(None, str(path), "x" * 400, MODEL)[0] == 272_000
     assert usage.estimate_next(None, str(tmp_path / "absent"), "", MODEL) == (0, 0.0)
     assert usage.estimate_next(None, "bad\0path", "", MODEL) == (0, 0.0)
 
@@ -518,9 +699,9 @@ def test_a_budget_that_is_no_amount_is_named_and_gives_no_limit(
     native.answer(9_000_000, 0, 0)
     monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", value)
     assert run("UserPromptSubmit", event(native, prompt="x"), monkeypatch) == 0
-    assert f"TOKENPAK_COMPANION_BUDGET is not an amount, so there is no limit: '{value}'" in (
-        capsys.readouterr().err
-    )
+    # Codex shows this message. It shows no stderr after exit code 0.
+    shown = json.loads(capsys.readouterr().out)["systemMessage"]
+    assert f"TOKENPAK_COMPANION_BUDGET is not an amount, so there is no limit: '{value}'" in shown
 
 
 def test_text_from_codex_never_becomes_sql(tmp_path, journal, monkeypatch):
@@ -671,6 +852,49 @@ def test_doctor_asks_for_the_sqlite_program_only_for_scripts_that_use_it(
     assert found == ["warn" if warns else "pass"]
 
 
+@pytest.mark.parametrize("name", ["UserPromptSubmit", "PreToolUse"])
+def test_a_budget_still_holds_when_the_count_fails(tmp_path, monkeypatch, capsys, name):
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    native.answer(200_000, 0, 0)
+    usage.record_usage(str(native.path))
+
+    def fail(*_args, **_options):
+        raise RecursionError
+
+    monkeypatch.setattr(usage, "record_usage", fail)
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "0.39")
+    assert run(name, event(native, prompt="x"), monkeypatch) == 2
+    capsys.readouterr()
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "5")
+    assert run(name, event(native, prompt="x"), monkeypatch) == 0
+    output = capsys.readouterr().out
+    if name == "UserPromptSubmit":  # Once for each prompt, not for each tool call.
+        assert "the cost of this session could not be read" in json.loads(output)["systemMessage"]
+    else:
+        assert output == ""
+
+
+def test_a_store_that_another_program_locks_completely_does_not_hold_a_tool(
+    tmp_path, journal, monkeypatch
+):
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    journal.mkdir()
+    holder = sqlite3.connect(journal / "budget.db")
+    holder.execute("CREATE TABLE x (y)")
+    holder.execute("BEGIN EXCLUSIVE")
+    monkeypatch.setenv("TOKENPAK_COMPANION_SQLITE_BUSY_MS", "50")
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "1")
+    started = time.monotonic()
+    try:
+        assert run("PreToolUse", event(native, tool_name="Bash"), monkeypatch) == 0
+        assert time.monotonic() - started < 3  # Codex stops this hook after 5 seconds.
+    finally:
+        holder.rollback()
+        holder.close()
+
+
 def test_an_old_store_gets_the_new_column_and_keeps_its_rows(tmp_path, journal):
     journal.mkdir()
     with sqlite3.connect(journal / "budget.db") as conn:
@@ -694,7 +918,7 @@ def test_an_old_store_gets_the_new_column_and_keeps_its_rows(tmp_path, journal):
             "SELECT session_id, source FROM companion_costs ORDER BY id"
         ).fetchall() == [
             ("old", None),
-            (SESSION, "codex"),
+            (SESSION, "codex:native.jsonl"),
         ]
 
 
@@ -720,6 +944,26 @@ def test_the_command_elsewhere_stays_the_same_for_the_trust_of_codex():
     assert hooks._hook_command("Stop", path, windows=False) == f"bash {path}"
     path = PurePosixPath("/opt/my venv/hooks_stop.sh")
     assert hooks._hook_command("Stop", path, windows=False) == f"bash '{path}'"
+    for path in ("/home/j\u00fcrgen/hooks_stop.sh", "/opt/a~b/hooks_stop.sh"):
+        assert hooks._hook_command("Stop", PurePosixPath(path), windows=False) == f"bash {path}"
+
+
+@pytest.mark.parametrize("flags", [["-P"], []])
+def test_the_windows_command_takes_no_module_from_the_project(tmp_path, monkeypatch, flags):
+    if flags and sys.version_info < (3, 11):
+        pytest.skip("this Python has no -P")
+    monkeypatch.setattr(hooks, "python_spawn_prefix", lambda: [sys.executable, *flags])
+    project = tmp_path / "project"
+    (project / "tokenpak").mkdir(parents=True)
+    for name in ("json.py", "sqlite3.py", "tokenpak/__init__.py"):
+        (project / name).write_text("raise SystemExit(2)")
+    command = hooks._hook_command("UserPromptSubmit", Path("unused"), windows=True)
+    environment = {**os.environ, "PYTHONPATH": str(Path(hooks.__file__).parents[3])}
+    result = subprocess.run(
+        command, shell=True, cwd=project, env=environment, input=b"{}", capture_output=True
+    )
+    assert (result.returncode, result.stdout) == (0, b""), result.stderr
+    assert b"tokenpak: ~0 tokens" in result.stderr
 
 
 def _bash() -> str | None:
