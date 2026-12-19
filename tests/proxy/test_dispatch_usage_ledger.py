@@ -1305,7 +1305,13 @@ def test_real_proxy_custom_parser_stays_route_cost_unknown(tmp_path, monkeypatch
 
 @pytest.mark.needs_proxy
 @pytest.mark.timeout(120)
-def test_real_proxy_marks_normalized_error_bodies_as_transformed(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("raw", "replaced"), [(_RAW_ERROR_BODY, False), (b"raw upstream detail", True)]
+)
+def test_real_proxy_marks_only_replaced_error_bodies_as_transformed(
+    tmp_path, monkeypatch, raw, replaced
+):
+    monkeypatch.setitem(globals(), "_RAW_ERROR_BODY", raw)
     provider = "custom-error"
     db = tmp_path / "error-monitor.db"
     with _usage_upstream(provider, status=418) as upstream:
@@ -1327,7 +1333,7 @@ def test_real_proxy_marks_normalized_error_bodies_as_transformed(tmp_path, monke
                 for stream in (False, True)
             ]
             assert [status for status, _ in responses] == [418, 418]
-            assert all(body != _RAW_ERROR_BODY for _, body in responses)
+            assert [body != raw for _, body in responses] == [replaced, replaced]
             assert proxy.monitor is not None
             # The response body can reach the client before the request
             # handler's finally block retires its in-flight lease and queues
@@ -1343,6 +1349,6 @@ def test_real_proxy_marks_normalized_error_bodies_as_transformed(tmp_path, monke
             proxy.stop()
 
     assert rows == [
-        (418, "unavailable", "non_success_cost_unmeasured", "json", 1),
-        (418, "unavailable", "non_success_cost_unmeasured", "sse", 1),
+        (418, "unavailable", "non_success_cost_unmeasured", "json", int(replaced)),
+        (418, "unavailable", "non_success_cost_unmeasured", "sse", int(replaced)),
     ]
