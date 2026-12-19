@@ -66,8 +66,8 @@ class TestKnownContextWindows:
     def test_o1_is_200k(self):
         assert get_model_max_context("o1") == 200_000
 
-    def test_gemini_2_5_pro_is_2m(self):
-        assert get_model_max_context("gemini-2.5-pro") == 2_000_000
+    def test_gemini_2_5_pro_is_1m(self):
+        assert get_model_max_context("gemini-2.5-pro") == 1_048_576
 
     def test_gemini_1_5_flash_is_1m(self):
         assert get_model_max_context("gemini-1.5-flash") == 1_000_000
@@ -264,7 +264,8 @@ class TestSelectedModelChangesThreshold:
             ("gpt-4o", 128_000, 102_400),
             ("gpt-4.1", 1_047_576, 838_060),
             ("o1", 200_000, 160_000),
-            ("gemini-2.5-pro", 2_000_000, 1_600_000),
+            ("gemini-1.5-pro", 2_000_000, 1_600_000),
+            ("gemini-2.5-pro", 1_048_576, 838_860),
             ("gemini-1.5-flash", 1_000_000, 800_000),
         ],
     )
