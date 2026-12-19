@@ -9,9 +9,10 @@ Formulas and limits (retrieved 2026-12-18):
 https://platform.claude.com/docs/en/build-with-claude/vision
 https://platform.claude.com/docs/en/build-with-claude/vision-coordinates
 https://developers.openai.com/api/docs/guides/images-vision
+https://developers.openai.com/api/docs/guides/file-inputs
 https://platform.claude.com/docs/en/build-with-claude/pdf-support
 
-Unknown dimensions use the selected model/detail's maximum image cost. URLs
+An image of unknown size gets the cost of a large one, 2048 x 2048 pixels. URLs
 and file IDs are never fetched. Only image headers are decoded, not pixels,
 and only the page tree of a PDF, not its pages.
 """
@@ -24,21 +25,31 @@ import math
 import re
 import struct
 import zlib
+from collections.abc import Iterator
 from typing import Any
 
 __all__: list[str] = []
 
 _HEADER_BYTES = 1_048_576
 _PDF_BYTES = 32 * 1024 * 1024
-_PDF_OBJECT_BYTES = 64 * 1024 * 1024  # decompressed object streams of one file
+# Limits for the object streams of one file: decompressed bytes in total, how
+# much larger than the file they can be, and the bytes of their offset tables.
+_PDF_OBJECT_BYTES = 64 * 1024 * 1024
+_PDF_OBJECT_RATIO = 32
+_PDF_TABLE_BYTES = 1024 * 1024
 UNKNOWN_PDF_PAGES = 600
 # "Each page typically uses 1,500-3,000 tokens", plus its image.
 PDF_TEXT_TOKENS_PER_PAGE = 3000
 _PDF_LEAST_TOKENS_PER_PAGE = 1500
 _CLAUDE_PDF_IMAGE_TOKENS = 1568
-# Audio costs 10 to 32 tokens per second, and speech is rarely stored in less
-# than 4 KB per second.
+# Audio costs 10 to 32 tokens per second. Speech is rarely stored in less than
+# 4 KB per second, and uncompressed stereo at 48 kHz takes 192 KB.
 _AUDIO_BYTES_PER_TOKEN = 125
+_AUDIO_MOST_BYTES_PER_TOKEN = 19_200
+_UNKNOWN_AUDIO_TOKENS = 25_000_000 // _AUDIO_BYTES_PER_TOKEN  # a file of 25 MB
+_OFFICE_FILE_PARTS = 10_000
+_UNKNOWN_IMAGE = 2048, 2048
+_SHEET_ROWS = 1_000  # OpenAI reads no more of each sheet
 
 
 def _decode(data: object, limit: int) -> bytes:
@@ -236,16 +247,12 @@ def _openai_image_tokens(size: tuple[int, int] | None, model: str, detail: str) 
     if method == "tiles":
         if detail == "low":
             return edge
-        if size is None:
-            return edge + 8 * int(budget or 0)
-        w, h = size
+        w, h = size or _UNKNOWN_IMAGE
         scale = min(1.0, 2048 / max(w, h), 768 / min(w, h))
         w, h = max(1, math.floor(w * scale)), max(1, math.floor(h * scale))
         return edge + math.ceil(w / 512) * math.ceil(h / 512) * int(budget or 0)
     cap = min(budget or 30000, math.ceil(edge / 32) ** 2, 30000)
-    if size is None:
-        return math.ceil(cap * multiplier)
-    w, h = size
+    w, h = size or _UNKNOWN_IMAGE
     scale = min(1.0, edge / max(w, h))
     w, h = max(1, round(w * scale)), max(1, round(h * scale))
     if budget and math.ceil(w / 32) * math.ceil(h / 32) > budget:
@@ -261,24 +268,44 @@ def _openai_image_tokens(size: tuple[int, int] | None, model: str, detail: str) 
 
 
 def audio_size(block: dict[str, Any]) -> tuple[int, int]:
-    """Tokens of an OpenAI ``input_audio`` part as (known, allowance)."""
+    """Tokens of an OpenAI ``input_audio`` part as (known, allowance).
+
+    The length in seconds depends on the encoding, so most of it is allowance.
+    """
     audio = block.get("input_audio")
-    data = audio.get("data") if isinstance(audio, dict) else None
-    encoded = len(data) if isinstance(data, str) else 0
-    return encoded * 3 // 4 // _AUDIO_BYTES_PER_TOKEN, 0
+    data = (audio.get("data") or audio.get("url")) if isinstance(audio, dict) else audio
+    if not isinstance(data, str) or not data or "://" in data[:16]:
+        return 0, _UNKNOWN_AUDIO_TOKENS
+    size = len(data) * 3 // 4
+    known = size // _AUDIO_MOST_BYTES_PER_TOKEN
+    return known, size // _AUDIO_BYTES_PER_TOKEN - known
+
+
+def _pdf_sections(raw: bytes) -> Iterator[bytes]:
+    """The content of each object, in one pass also when ends are missing."""
+    start = re.compile(rb"(?<!\d)\d{1,10}\s+\d{1,5}\s+obj\b")
+    position = 0
+    while match := start.search(raw, position):
+        end = raw.find(b"endobj", match.end())
+        if end < 0:
+            return
+        yield raw[match.end() : end]
+        position = end + len(b"endobj")
 
 
 def _pdf_objects(raw: bytes) -> tuple[list[bytes], bool]:
     """Dictionaries of a PDF's objects, and whether all of them were readable.
 
-    Files since PDF 1.5 keep most objects inside compressed object streams.
+    Files since PDF 1.5 keep most objects inside compressed object streams. Of
+    those, only streams with a part of the page tree are returned.
     """
     objects: list[bytes] = []
     complete = True
     streams = 0
-    budget = _PDF_OBJECT_BYTES
-    for obj in re.finditer(rb"\b\d{1,10}\s+\d{1,5}\s+obj\b(.*?)endobj", raw, re.S):
-        dictionary, marker, data = obj[1].partition(b"stream")
+    budget = min(_PDF_OBJECT_BYTES, _PDF_TABLE_BYTES + _PDF_OBJECT_RATIO * len(raw))
+    tables = _PDF_TABLE_BYTES
+    for section in _pdf_sections(raw):
+        dictionary, marker, data = section.partition(b"stream")
         if not re.search(rb"/Type\s*/ObjStm\b", dictionary):
             objects.append(dictionary)
             continue
@@ -300,6 +327,12 @@ def _pdf_objects(raw: bytes) -> tuple[list[bytes], bool]:
                 continue
             complete = complete and inflate.eof
             budget = max(1, budget - len(data))
+        if not re.search(rb"/Type\s*/Pages\b", data):
+            continue
+        tables -= int(first[1])
+        if tables < 0:
+            complete = False
+            break
         header = data[: int(first[1])].split()[: 2 * int(count[1])]
         try:
             starts = sorted({int(first[1]) + int(value) for value in header[1::2]})
@@ -313,12 +346,20 @@ def _pdf_objects(raw: bytes) -> tuple[list[bytes], bool]:
     return objects, complete and streams == len(re.findall(rb"/Type\s*/ObjStm\b", raw))
 
 
-def _pdf_pages(raw: bytes) -> int:
-    """Page count from the root of the page tree, 0 when it cannot be read."""
+def _pdf_pages(raw: bytes) -> tuple[int, int]:
+    """Least and most pages by the root of the page tree, 0 when it cannot be read.
+
+    An unreadable object stream can hold a newer page tree than the one that
+    the file shows, so the count needs all of them. An old revision or an
+    attached file gives a second root.
+    """
     if len(raw) > _PDF_BYTES or b"%%EOF" not in raw[-1024:]:
-        return 0
+        return 0, 0
     objects, complete = _pdf_objects(raw)
-    roots, others = [0], [0]
+    if not complete:
+        return 0, 0
+    roots: list[int] = []
+    others = [0]
     for dictionary in objects:
         if re.search(rb"/Type\s*/Pages\b", dictionary):
             count = re.search(rb"/Count\s+(\d{1,9})\b(?!\s+\d+\s+R)", dictionary)
@@ -326,7 +367,52 @@ def _pdf_pages(raw: bytes) -> int:
                 is_root = not re.search(rb"/Parent\b", dictionary)
                 (roots if is_root else others).append(int(count[1]))
     # A branch of the tree says only how many pages there are at least.
-    return max(roots) or (max(others) if complete else 0)
+    return (min(roots), max(roots)) if roots else (max(others), max(others))
+
+
+def _named(names: list[object], *endings: str) -> bool:
+    """Whether a file name or media type ends with one of these."""
+    return any(isinstance(name, str) and name.lower().endswith(endings) for name in names)
+
+
+def _is_pdf(raw: bytes, names: list[object]) -> bool:
+    """Whether a file is a PDF. Readers accept other bytes in front of its header."""
+    return b"%PDF-" in raw[:1024] or _named(names, "pdf")
+
+
+def _office_bytes(raw: bytes) -> int | None:
+    """Decompressed size of an office file without its media, None when unknown.
+
+    Reads only the directory at the end of the archive.
+    """
+    end = raw.rfind(b"PK\x05\x06")
+    if end < 0:
+        return None
+    total = 0
+    at = int.from_bytes(raw[end + 16 : end + 20], "little")
+    for _ in range(_OFFICE_FILE_PARTS):
+        if raw[at : at + 4] != b"PK\x01\x02":
+            return total if at == end else None
+        length, extra, comment = struct.unpack("<HHH", raw[at + 28 : at + 34].ljust(6, b"\0"))
+        if not re.search(rb"(?:^|/)(?:media|Pictures)/", raw[at + 46 : at + 46 + length]):
+            total += int.from_bytes(raw[at + 24 : at + 28], "little")
+        at += 46 + length + extra + comment
+    return None
+
+
+def _pdf_page(model: str, detail: object, *, anthropic: bool) -> tuple[int, int]:
+    """Least and expected tokens of one PDF page: its text and one image."""
+    if anthropic:
+        image = min(_claude_limits(model)[1], _CLAUDE_PDF_IMAGE_TOKENS)
+        return _PDF_LEAST_TOKENS_PER_PAGE, PDF_TEXT_TOKENS_PER_PAGE + image
+    if detail not in ("low", "high"):
+        newer = _openai_version(model.lower().rsplit("/", 1)[-1]) >= (5, 6)
+        detail = "high" if newer else "low"
+    image = _openai_image_tokens(None, model, detail)
+    if _openai_rules(model, detail)[0] == "unknown":
+        return 0, PDF_TEXT_TOKENS_PER_PAGE + image
+    # The guide gives no text size, and a page can have none.
+    return _openai_image_tokens((512, 512), model, detail), PDF_TEXT_TOKENS_PER_PAGE + image
 
 
 def document_size(block: dict[str, Any], model: str, *, anthropic: bool) -> tuple[int, int]:
@@ -342,23 +428,24 @@ def document_size(block: dict[str, Any], model: str, *, anthropic: bool) -> tupl
         source = {}
     data = source.get("data") or source.get("file_data") or block.get("file_data")
     raw = _decode(data, _PDF_BYTES + 1)
-    image = (
-        min(_claude_limits(model)[1], _CLAUDE_PDF_IMAGE_TOKENS)
-        if anthropic
-        else _openai_image_tokens(None, model, "high")
-    )
-    page = PDF_TEXT_TOKENS_PER_PAGE + image
-    if raw and not raw.startswith(b"%PDF-"):
+    least, page = _pdf_page(model, block.get("detail"), anthropic=anthropic)
+    prefix = data[:64].partition(";")[0] if isinstance(data, str) else ""
+    names = [source.get("media_type"), source.get("filename"), block.get("filename"), prefix]
+    if raw and not _is_pdf(raw, names):
         # OpenAI reads only the text of other files.
         if b"\0" not in raw:
+            if _named(names, "csv", "tsv", "tab-separated-values"):
+                raw = b"\n".join(raw.split(b"\n", _SHEET_ROWS + 1)[: _SHEET_ROWS + 1])
             return len(raw) // 4, 0
-        # A compressed office file holds at most about one token per byte.
-        return 0, min(len(raw), UNKNOWN_PDF_PAGES * page)
-    pages = _pdf_pages(raw) if raw else 0
-    if not pages:
+        if not raw.startswith(b"PK"):
+            return 0, min(len(raw), UNKNOWN_PDF_PAGES * page)
+        size = _office_bytes(raw)
+        most = UNKNOWN_PDF_PAGES * page
+        return 0, most if size is None else min(size // 4, most)
+    fewest, most_pages = _pdf_pages(raw) if raw else (0, 0)
+    if not most_pages:
         return 0, UNKNOWN_PDF_PAGES * page
-    least = _PDF_LEAST_TOKENS_PER_PAGE
-    return pages * least, pages * (page - least)
+    return fewest * least, most_pages * page - fewest * least
 
 
 def document_tokens(block: dict[str, Any], model: str, *, anthropic: bool) -> int:

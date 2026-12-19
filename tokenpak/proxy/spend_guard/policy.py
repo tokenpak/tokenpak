@@ -842,7 +842,8 @@ def decide(
     An allowance for a file or image whose size the request does not show
     counts in every check that approval can release and in every cumulative
     dollar cap. It does not count in the hard stops of 1 and 2: a guess may ask
-    for approval, but it may not refuse a request with no way to send it.
+    for approval, but it may not refuse a request with no way to send it. A
+    request that reaches a hard stop only with its allowance asks instead.
 
     Order of checks (most specific first):
 
@@ -992,7 +993,10 @@ def decide(
         and not (tip.bypass and tip.max_cost_usd is None and tip.max_tokens is None)
     )
 
-    # 4. Context-window-% soft block (canonical).
+    # 4. Context-window-% soft block (canonical). An operator can set it above
+    #    the hard stop; then an allowance asks at the hard stop.
+    if pct_block_tokens is not None and pct_hard_stop_tokens is not None and allowance:
+        pct_block_tokens = min(pct_block_tokens, pct_hard_stop_tokens)
     if (
         pct_block_tokens is not None
         and input_tokens >= pct_block_tokens
@@ -1007,6 +1011,20 @@ def decide(
                 f" max_context={model_max_context_tokens}"
                 f" projected_input={input_tokens}"
             ),
+            risk=estimate,
+        )
+
+    # 5a'. The hard dollar stop, reached only with the allowance.
+    if (
+        cfg.hard_block_cost_usd > 0
+        and cost >= cfg.hard_block_cost_usd
+        and not request_soft_approved
+    ):
+        return PreflightDecision(
+            decision="block",
+            reason="projected_cost_exceeded",
+            requires_approval=True,
+            threshold_hit=f"hard_block_cost_usd>={cfg.hard_block_cost_usd}",
             risk=estimate,
         )
 
