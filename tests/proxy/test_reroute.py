@@ -1602,7 +1602,7 @@ def test_a_ledger_without_cache_columns_says_cold(tmp_path: Path):
         # No price for a write, and a cache without markers.
         ({"model": "gpt-5"}, None, 1.25, 0.125),
         (_marked("1h") | {"model": "gpt-5.6-sol"}, None, 6.25, 0.5),
-        ({"model": "gemini-2.5-pro"}, None, 1.25, 0.125),
+        ({"model": "gemini-2.5-pro"}, None, 1.5, 0.15),
     ],
 )
 def test_the_cost_of_each_turn_follows_the_provider(body, reported, write, read):
