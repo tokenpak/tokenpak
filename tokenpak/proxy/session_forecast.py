@@ -28,7 +28,7 @@ from __future__ import annotations
 import logging
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as datetime_time
 from typing import TYPE_CHECKING, Callable, Mapping, Sequence
@@ -201,6 +201,16 @@ def _deduplicate_rows(rows: Sequence[_SessionLedgerRow]) -> tuple[_Turn, ...]:
 def _provider_measurement_is_observed(row: _SessionLedgerRow) -> bool:
     source = _text(row.provider_usage_source).lower()
     return bool(source and source not in {"estimated", "unavailable", "unknown", "error"})
+
+
+def _has_usage(turn: _Turn) -> bool:
+    """Whether the request was answered, or has a provider count all the same.
+
+    A refused request (HTTP 429, 529) has no usage, no cost basis and no
+    effort. It used none of the session, so it must not hide what the others
+    used. Only its place in the request counts remains.
+    """
+    return 200 <= int(turn.row.status_code) < 300 or _provider_measurement_is_observed(turn.row)
 
 
 def _fact_total(
@@ -1140,14 +1150,23 @@ def _build_session_economics(
         )
 
     try:
-        turns = _deduplicate_rows(read.rows)
+        requests = _deduplicate_rows(read.rows)
+        recorded = _recorded_usage(requests, as_of=as_of, rate_provenance=rate_provenance)
+        turns = tuple(turn for turn in requests if _has_usage(turn))
         if not turns:
-            return _empty_payload(
+            empty = _empty_payload(
                 as_of=as_of,
                 session_id=stable_id,
                 model_hint=model_hint,
                 state="no_data",
-                reason="session has no deduplicated completed turns",
+                reason="every request of the session failed"
+                if requests
+                else "session has no deduplicated completed turns",
+            )
+            return replace(
+                empty,
+                session=replace(empty.session, turns_observed=len(requests)),
+                recorded_usage=recorded,
             )
         cost, cost_series = _cost_value(
             turns,
@@ -1232,7 +1251,7 @@ def _build_session_economics(
         session=SessionRef(
             id=stable_id,
             identity_state=ValueState.OBSERVED,
-            turns_observed=len(turns),
+            turns_observed=len(requests),
             model=ModelRef(id=model, effort=effort),
         ),
         facts=facts,
@@ -1241,7 +1260,7 @@ def _build_session_economics(
         forecast=forecast,
         time_forecast=time_forecast,
         advisory=None,
-        recorded_usage=_recorded_usage(turns, as_of=as_of, rate_provenance=rate_provenance),
+        recorded_usage=recorded,
     )
 
 

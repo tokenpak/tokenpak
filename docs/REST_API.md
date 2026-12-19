@@ -189,7 +189,10 @@ ledger rows. This endpoint never forwards a provider request.
 The optional additive `recorded_usage` object exposes provider-observed
 subtotals: `requests_observed`, `requests_total`, `failed_requests`, and a
 `facts` object with the same token and cost provenance types as session facts.
-Its denominator includes every completed request, including failed responses.
+Its denominator includes every completed request, including failed responses,
+and equals `session.turns_observed`. A failed request without a provider token
+count (for example HTTP 429) used nothing, so the session facts, context, burn,
+model, runway and forecast leave it out; it stays visible in `failed_requests`.
 Only requests with all four valid provider token counters enter this subtotal;
 missing counters are never treated as zero. These are partial measurements
 when coverage is incomplete, not full-session totals or inputs to burn,
