@@ -296,8 +296,17 @@ _extract_sse_tokens = extract_sse_tokens
 
 
 def iter_sse_events(stream_bytes: bytes) -> Iterator[Dict[str, Any]]:
-    """Yield parsed JSON events from raw SSE bytes."""
+    """Yield parsed JSON events from raw SSE bytes.
+
+    Gemini sends one JSON list of the same events when the URL has no ``alt=sse``.
+    """
     text = stream_bytes.decode("utf-8", errors="replace")
+    if text[:64].lstrip().startswith("["):
+        try:
+            yield from json.loads(text)
+        except json.JSONDecodeError:
+            pass
+        return
     for line in text.splitlines():
         data_str = _sse_data_payload(line)
         if data_str is None:
