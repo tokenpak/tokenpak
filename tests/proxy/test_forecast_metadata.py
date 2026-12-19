@@ -41,7 +41,6 @@ def test_forecast_and_reroute_never_select_payloads(tmp_path, monkeypatch):
     _monitor(path)
     connect = sqlite3.connect
     blocked = []
-    monkeypatch.setattr(forecast, "_forecast_latencies", [])
 
     def authorize(op, table, column, db, caller):
         if (
@@ -108,10 +107,9 @@ def test_pre_provider_schema_without_cache_writes_or_explicit_id(tmp_path):
     assert forecast.estimate_cache_read_share(MODEL, path) == 0.8
 
 
-def test_missing_bad_and_failed_samples_do_not_erase_other_history(tmp_path, monkeypatch):
+def test_missing_bad_and_failed_samples_do_not_erase_other_history(tmp_path):
     path = tmp_path / "history.db"
     _monitor(path)
-    monkeypatch.setattr(forecast, "_forecast_latencies", [])
     with closing(sqlite3.connect(path)) as db:
         db.execute("UPDATE requests SET status_code=500, provider_cache_read_tokens=0 WHERE id=1")
         db.execute("""UPDATE requests SET output_tokens='unknown', ttfb_ms='n/a', latency_ms='n/a',

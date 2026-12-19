@@ -155,10 +155,11 @@ def request_parts(body: Mapping[str, Any]) -> Iterator[tuple[Section, str, str]]
     """Yield the section, text and explicit cache marker ("5m", "1h") of each component.
 
     A marked block yields empty text as well, so a marker never depends on text.
+    The order is that of the provider's cache: tools, system prompt, messages.
     """
-    for text, marked in _content_parts(body.get("system", body.get("instructions"))):
-        yield "system", text, marked
     for text, marked in _tool_parts(body.get("tools", body.get("functions"))):
+        yield "system", text, marked
+    for text, marked in _content_parts(body.get("system", body.get("instructions"))):
         yield "system", text, marked
     messages = request_messages(body)
     for index, message in enumerate(messages):

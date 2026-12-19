@@ -565,6 +565,7 @@ def estimate_cost(
     output_tokens: int,
     cache_read_tokens: int = 0,
     cache_creation_tokens: int = 0,
+    cache_write_multiple: Optional[float] = None,
 ) -> float:
     """
     Estimate cost for a request in dollars.
@@ -575,6 +576,8 @@ def estimate_cost(
         output_tokens: Number of output tokens
         cache_read_tokens: Tokens read from cache
         cache_creation_tokens: Tokens written to cache
+        cache_write_multiple: Price of a cache write as a multiple of the input price.
+            It depends on the lifetime of the cache. Without it, the catalog price counts.
 
     Returns:
         Estimated cost in dollars
@@ -597,6 +600,8 @@ def estimate_cost(
         if pricing is not None and pricing.cache_write_per_mtok is not None
         else input_rate * 1.25
     )
+    if cache_write_multiple is not None:
+        cache_write_rate = input_rate * cache_write_multiple
 
     # Calculate regular input (excluding cache tokens)
     regular_input = max(0, input_tokens - cache_read_tokens - cache_creation_tokens)

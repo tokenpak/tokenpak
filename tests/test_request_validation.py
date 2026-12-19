@@ -458,6 +458,17 @@ class TestValidationModes(unittest.TestCase):
         result = v.validate_bytes(b"{}", "https://api.anthropic.com/v1/models", "anthropic")
         self.assertTrue(result.valid)
 
+    def test_validate_bytes_skips_counting_tokens(self):
+        """Its body is valid without max_tokens, which the Messages schema requires."""
+        from tokenpak.validation.request_validator import RequestValidator
+
+        v = RequestValidator(mode="strict")
+        body = b'{"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]}'
+        url = "https://api.anthropic.com/v1/messages"
+        self.assertFalse(v.validate_bytes(body, url, "anthropic").valid)
+        for path in ("/count_tokens", "/count_tokens?beta=true"):
+            self.assertTrue(v.validate_bytes(body, url + path, "anthropic").valid)
+
     def test_validate_bytes_validates_messages_endpoint(self):
         from tokenpak.validation.request_validator import RequestValidator
 

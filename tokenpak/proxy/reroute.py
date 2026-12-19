@@ -43,6 +43,7 @@ from typing import Any, Iterator, Literal, Mapping, Optional, Union
 from tokenpak import _json_output, _paths
 from tokenpak.core._ledger_time import request_epoch
 from tokenpak.proxy._monitor_usage import answered as _answered
+from tokenpak.proxy._monitor_usage import count as _count
 from tokenpak.proxy._monitor_usage import history_select as _history_select
 from tokenpak.proxy._request_text import output_limit, request_messages, request_parts
 
@@ -630,22 +631,25 @@ def compute_topic_drift(
     )
 
 
-def _decompose(body: Mapping[str, Any]) -> tuple[int, int, int, set[str]]:
+def _decompose(body: Mapping[str, Any]) -> tuple[int, int, int, set[str], int]:
+    """The tokens of each section, the cache markers, and the tokens up to the last one."""
     from tokenpak.proxy.token_cache import count_tokens
 
     counts = {"system": 0, "history": 0, "current": 0}
     markers: set[str] = set()
+    marked = 0
     for section, text, marker in request_parts(body):
         counts[section] += count_tokens(text)
         if marker:
             markers.add(marker)
-    return counts["system"], counts["history"], counts["current"], markers
+            marked = sum(counts.values())
+    return counts["system"], counts["history"], counts["current"], markers, marked
 
 
 def decompose_request_tokens(body: Mapping[str, Any]) -> tuple[int, int, int, bool]:
     """Return ``(system_and_tools_tokens, history_tokens, current_turn_tokens, has_cache_markers)``."""
-    *counts, markers = _decompose(body)
-    return counts[0], counts[1], counts[2], bool(markers)
+    system, history, current, markers, _ = _decompose(body)
+    return system, history, current, bool(markers)
 
 
 # Seconds that a cached prefix stays after its last use, and the price of writing
@@ -769,7 +773,7 @@ def _read_session_cache_context(
         row = latest("")
         if row is None:
             return nothing
-        last_in = int(row["input_tokens"] or 0) if "input_tokens" in cols else None
+        last_in = (_count(row["input_tokens"]) or 0) if "input_tokens" in cols else None
         last_model = str(row["model"] or "") if "model" in cols else None
 
         model = model or last_model or ""
@@ -995,7 +999,7 @@ def evaluate_reroute(
         1, horizon_turns_override if horizon_turns_override is not None else cfg.horizon_turns
     )
 
-    sys_tok, hist_tok, cur_tok, markers = _decompose(body)
+    sys_tok, hist_tok, cur_tok, markers, _ = _decompose(body)
     if system_tokens_override is not None:
         sys_tok = max(0, int(system_tokens_override))
     if history_tokens_override is not None:

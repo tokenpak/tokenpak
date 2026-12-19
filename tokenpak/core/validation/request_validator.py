@@ -203,10 +203,11 @@ class RequestValidator:
         - /v1/responses (OpenAI Responses/Codex)
         - /models/*:generateContent (Google Gemini)
 
-        Other endpoints are passed through as valid.
+        Other endpoints are passed through as valid. Counting tokens is one of them:
+        its body has no ``max_tokens``, which the Messages schema requires.
         """
         is_messages_endpoint = (
-            "/v1/messages" in target_url
+            ("/v1/messages" in target_url and "/v1/messages/count_tokens" not in target_url)
             or "/chat/completions" in target_url
             or "/v1/responses" in target_url
             or ("/models/" in target_url and "generateContent" in target_url)

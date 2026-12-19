@@ -11,10 +11,14 @@ These tests exercise the module directly (no live HTTP server required).
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict
 
 import pytest
@@ -37,24 +41,6 @@ from tokenpak.proxy.forecast_endpoint import (  # noqa: E402
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture(autouse=True)
-def _clear_forecast_latency_buffer():
-    """Isolate from the module-global rolling latency buffer.
-
-    ``estimate_ttfb_ms`` prefers the process-wide ``_forecast_latencies``
-    deque over DB history and the formula. Any earlier test in the session
-    that drives real requests through the proxy appends observed latencies
-    there (server-side per-request hook), which silently flips these tests
-    onto the buffer path. Clear it on both sides so each test starts from
-    the documented empty-buffer behavior.
-    """
-    from tokenpak.proxy import forecast_endpoint
-
-    forecast_endpoint._forecast_latencies.clear()
-    yield
-    forecast_endpoint._forecast_latencies.clear()
 
 
 @pytest.fixture()
@@ -413,3 +399,316 @@ class TestBuildForecastResponse:
         assert (
             res["cached_tokens"] + res["breakdown"]["cache_creates_estimate"] <= res["input_tokens"]
         )
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/messages/forecast, through the handler
+# ---------------------------------------------------------------------------
+
+SONNET = "claude-sonnet-4-6"
+GPT = "gpt-5.6-terra"
+
+
+@pytest.fixture()
+def endpoint(tmp_path, monkeypatch):
+    """Post a body to the handler, with rows of the ledger as its history."""
+    from tokenpak.proxy import config, token_cache
+    from tokenpak.proxy.server import ForwardProxyHandler
+
+    db = tmp_path / "monitor.db"
+    monkeypatch.setattr(config, "MONITOR_DB", str(db))
+    monkeypatch.setattr(token_cache, "count_tokens", len)
+
+    def post(body: dict[str, Any], *rows: dict[str, Any], **headers: str) -> dict[str, Any]:
+        base = {
+            "model": SONNET,
+            "session_id": "s",
+            "age": "1",
+            "status_code": 200,
+            "input_tokens": 1_000,
+            "output_tokens": 400,
+            "cache_read_tokens": 99_000,
+            "cache_creation_tokens": 0,
+            "ttl_attribution": "none",
+            "ttfb_ms": 2_200,
+            "stream_duration_ms": 15_800,
+            "latency_ms": 18_000,
+        }
+        db.unlink(missing_ok=True)
+        with closing(sqlite3.connect(db)) as conn, conn:
+            names = [name for name in base if name != "age"]
+            conn.execute(
+                f"CREATE TABLE requests (id INTEGER PRIMARY KEY, timestamp, {', '.join(names)})"
+            )
+            conn.executemany(
+                f"INSERT INTO requests (timestamp, {', '.join(names)}) VALUES "
+                f"(strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', '-' || :age || ' minutes'), {', '.join(':' + n for n in names)})",
+                [base | row for row in rows],
+            )
+        payload = json.dumps(body).encode()
+        out: list[int] = []
+        request = SimpleNamespace(
+            headers={"Content-Length": str(len(payload))}
+            | {k.replace("_", "-"): v for k, v in headers.items()},
+            rfile=io.BytesIO(payload),
+            wfile=io.BytesIO(),
+            send_response=out.append,
+            send_header=lambda *_: None,
+            end_headers=lambda: None,
+        )
+        ForwardProxyHandler._handle_cost_forecast(request)
+        assert out == [200]
+        return json.loads(request.wfile.getvalue())
+
+    return post
+
+
+def _turns(system: int, *messages: int, marker: dict[str, Any] | None = None, model: str = SONNET):
+    """A body with texts of these lengths. The marker is on the last message."""
+    blocks = [{"type": "text", "text": "x" * size} for size in messages]
+    if marker:
+        blocks[-1]["cache_control"] = marker
+    roles = ("user", "assistant")
+    return {
+        "model": model,
+        "system": "x" * system,
+        "messages": [{"role": roles[i % 2], "content": [b]} for i, b in enumerate(blocks)],
+        "max_tokens": 1_000,
+    }
+
+
+def test_the_first_byte_comes_from_the_session_not_from_complete_answers(endpoint):
+    slow = {"session_id": "other", "model": "claude-opus-4-8", "ttfb_ms": 9_000}
+    rows = [{}] * 20 + [slow] * 100
+    result = endpoint(_turns(10, 10), *rows, X_TokenPak_Session="s")
+    assert result["ttfb_estimate_ms"] == 2_200
+    assert result["duration_estimate_ms"] == pytest.approx(18_000, rel=0.02)
+    assert result["calibration"]["timing_source"] == "session+model"
+    # The seven fields of the older callers keep their values.
+    from tokenpak.proxy import config
+
+    seven = build_forecast_response(_turns(10, 10), config.MONITOR_DB, session_id="s")
+    assert len(seven) == 7
+    assert seven.items() <= result.items()
+
+
+@pytest.mark.parametrize(
+    "header", ["x-claude-code-session-id", "x-tokenpak-session", "session-id", "thread-id"]
+)
+def test_the_endpoint_knows_the_session_of_each_client(endpoint, header):
+    rows = [{"ttfb_ms": 500}] * 25 + [{"session_id": "other", "ttfb_ms": 9_000}] * 200
+    assert endpoint(_turns(10, 10), *rows)["ttfb_estimate_ms"] == 9_000
+    headers = {header.replace("-", "_"): "s"}
+    assert endpoint(_turns(10, 10), *rows, **headers)["ttfb_estimate_ms"] < 2_500
+
+
+def test_the_proxy_does_not_collect_answer_times_for_the_forecast():
+    from tokenpak.proxy import forecast_endpoint, server
+
+    assert not hasattr(forecast_endpoint, "_forecast_latencies")
+    assert not hasattr(server, "_forecast_latencies")
+
+
+def test_an_answer_without_a_first_byte_counts_once(endpoint):
+    rows = [{"ttfb_ms": None, "stream_duration_ms": None, "latency_ms": 5_000}] * 10
+    result = endpoint(_turns(10, 10), *rows)
+    assert result["calibration"]["timing_source"] == "latency_fallback"
+    assert result["duration_estimate_ms"] == result["duration_p90_ms"] == 5_000
+
+
+def test_the_last_message_is_never_in_the_cache(endpoint):
+    rows = [{"session_id": "other"}] * 20
+    assert (
+        endpoint({"model": SONNET, "messages": [{"role": "user", "content": "hi" * 4}]}, *rows)[
+            "cached_tokens"
+        ]
+        == 0
+    )
+    # A new session can read the system prompt that another session wrote.
+    assert endpoint(_turns(5_000, 900), *rows, session_id="new")["cached_tokens"] == 5_000
+    # A copied session can also read its history.
+    assert endpoint(_turns(5_000, 2_000, 3_000, 900), *rows)["cached_tokens"] == 10_000
+
+
+@pytest.mark.parametrize(
+    "row, lifetime, cached",
+    [
+        ({"age": "4"}, None, 10_000),
+        ({"age": "6"}, None, 5_000),
+        ({"age": "6"}, "1h", 10_000),
+        ({"age": "59"}, "1h", 10_000),
+        ({"age": "61"}, "1h", 5_000),
+        # A subagent asks for another lifetime than the conversation around it.
+        ({"age": "6", "ttl_attribution": "1h"}, None, 5_000),
+        ({"age": "6", "ttl_attribution": "5m"}, "1h", 10_000),
+        # The session used another model, which has its own cache.
+        ({"model": "claude-opus-4-8"}, None, 5_000),
+        ({"model": GPT, "age": "29"}, None, 10_000),
+        ({"model": GPT, "age": "31"}, None, 5_000),
+        ({"model": "gpt-5.4", "age": "29"}, None, 10_000),
+        ({"model": "gpt-5.4", "age": "31"}, None, 5_000),
+    ],
+)
+def test_an_expired_cache_keeps_only_the_system_prompt(endpoint, row, lifetime, cached):
+    marker = {"type": "ephemeral"} | ({"ttl": lifetime} if lifetime else {})
+    model = row["model"] if row.get("model", "").startswith("gpt") else SONNET
+    body = _turns(5_000, 2_000, 3_000, 900, marker=marker if model == SONNET else None, model=model)
+    others = [{"session_id": "other", "model": model}] * 20
+    assert endpoint(body, *others, *[row] * 3, session_id="s")["cached_tokens"] == cached
+
+
+@pytest.mark.parametrize("rows", [1, 3, 25])
+def test_another_model_in_the_session_does_not_count(endpoint, rows):
+    """A Haiku subagent in an Opus session, and the other way round."""
+    fast = {"model": "claude-haiku-4-5", "ttfb_ms": 500, "stream_duration_ms": 2_000}
+    fast |= {"output_tokens": 100, "input_tokens": 100_000, "cache_read_tokens": 50_000}
+    slow = {"model": "claude-opus-4-8", "ttfb_ms": 9_000, "stream_duration_ms": 60_000}
+    slow |= {"output_tokens": 900, "input_tokens": 100_000, "cache_read_tokens": 0}
+    for mine, other in ((fast, slow), (slow, fast)):
+        history = [mine | {"session_id": "other"}] * 200 + [other] * rows
+        result = endpoint(_turns(5_000, 900, model=mine["model"]), *history, session_id="s")
+        assert result["ttfb_estimate_ms"] == mine["ttfb_ms"]
+        assert result["stream_duration_ms"] == mine["stream_duration_ms"]
+        assert result["output_tokens_p50"] == mine["output_tokens"]
+        assert result["cache_hit_likelihood"] == (mine is fast)
+
+
+def test_the_read_share_is_that_of_the_model(endpoint):
+    """A model that reads 50% of its input, in a session with one that reads 90%."""
+    haiku = {"model": "claude-haiku-4-5", "input_tokens": 100_000, "cache_read_tokens": 50_000}
+    opus = {"model": "claude-opus-4-8", "input_tokens": 100_000, "cache_read_tokens": 90_000}
+    rows = [haiku | {"session_id": "other"}] * 20 + [opus] * 10
+    result = endpoint(_turns(5_000, 900, model=haiku["model"]), *rows, session_id="s")
+    assert result["calibration"]["cache_read_share"] == 0.5
+
+
+@pytest.mark.parametrize(
+    "row, cached",
+    [
+        ({"age": "1"}, 10_000),
+        ({"age": "29"}, 10_000),
+        ({"age": "31"}, 5_000),
+        ({"age": "600"}, 5_000),
+        ({"model": "gpt-5.5"}, 5_000),
+        ({"model": "gpt-5.5", "cache_read_tokens": 99_000}, 5_000),
+    ],
+)
+def test_a_gpt_session_without_a_cache_hit(endpoint, row, cached):
+    others = [{"session_id": "other", "model": GPT}] * 20
+    body = _turns(5_000, 2_000, 3_000, 900, model=GPT)
+    row = {"model": GPT, "cache_read_tokens": 0} | row
+    assert endpoint(body, *others, row, session_id="s")["cached_tokens"] == cached
+
+
+def test_a_claude_session_without_a_cache_hit_has_no_cache(endpoint):
+    """Claude reports every write, so its history was never in the cache."""
+    others = [{"session_id": "other"}] * 20
+    body = _turns(5_000, 2_000, 3_000, 900)
+    result = endpoint(body, *others, {"cache_read_tokens": 0}, session_id="s")
+    assert result["cached_tokens"] == 5_000
+
+
+@pytest.mark.parametrize("bad", ["abc", float("inf"), -5, None, b"\xff"])
+def test_a_bad_count_does_not_hide_that_the_cache_is_gone(endpoint, bad):
+    others = [{"session_id": "other", "input_tokens": 1_000}] * 40
+    old = [{"age": "120"}, {"age": "120", "input_tokens": bad}]
+    body = _turns(5_000, 2_000, 3_000, 900)
+    assert endpoint(body, *others, *old, session_id="s")["cached_tokens"] == 5_000
+
+
+def test_gpt_does_not_report_its_first_write(endpoint):
+    """The second request of a GPT session reads what the first one wrote."""
+    others = [{"session_id": "other", "model": GPT}] * 20
+    first = {"model": GPT, "cache_read_tokens": 0}
+    body = _turns(5_000, 2_000, 3_000, 900, model=GPT)
+    assert endpoint(body, *others, first, session_id="s")["cached_tokens"] == 10_000
+
+
+@pytest.mark.parametrize(
+    "model, marker, written, multiple",
+    [
+        (SONNET, {"type": "ephemeral"}, 10_900, 1.25),
+        (SONNET, {"type": "ephemeral", "ttl": "1h"}, 10_900, 2.0),
+        (SONNET, None, 0, 1.0),
+        (GPT, None, 10_900, 1.25),
+        ("gpt-5.4", None, 0, 1.0),
+    ],
+)
+def test_the_first_request_pays_for_writing_the_cache(endpoint, model, marker, written, multiple):
+    from tokenpak.models import get_pricing
+
+    body = _turns(5_000, 2_000, 3_000, 900, marker=marker, model=model)
+    result = endpoint(body)
+    assert result["breakdown"]["cache_creates_estimate"] == written
+    price = get_pricing(model)
+    paid = 10_900 * multiple * price.input_per_mtok
+    paid += result["output_tokens_p50"] * price.output_per_mtok
+    assert result["estimated_cost_usd"] == pytest.approx(paid / 1e6, abs=1e-6)
+
+
+def test_a_warm_session_pays_for_reading_the_old_part_and_writing_the_new_one(endpoint):
+    from tokenpak.models import get_pricing
+
+    body = _turns(5_000, 2_000, 3_000, 900, marker={"type": "ephemeral"})
+    rows = [{"input_tokens": 0, "output_tokens": tokens} for tokens in [400] * 8 + [900] * 2]
+    result = endpoint(body, *rows, session_id="s")
+    assert result["breakdown"]["cache_hits_estimate"] == result["cached_tokens"] == 10_000
+    assert result["breakdown"]["cache_creates_estimate"] == 900
+    price = get_pricing(SONNET)
+    read = 10_000 * price.cache_read_per_mtok + 900 * 1.25 * price.input_per_mtok
+    assert result["output_tokens_p50"] == 400 < result["output_tokens_p90"]
+    for cost, output in (("cost_p50_usd", "p50"), ("cost_p90_usd", "p90")):
+        paid = read + result[f"output_tokens_{output}"] * price.output_per_mtok
+        assert result[cost] == pytest.approx(paid / 1e6, abs=1e-6)
+
+
+def test_a_first_byte_without_a_stream_time_uses_the_formula_for_the_rest(endpoint):
+    result = endpoint(_turns(10, 10), *[{"stream_duration_ms": None}] * 10)
+    assert result["ttfb_estimate_ms"] == 2_200
+    assert result["stream_duration_ms"] == 400 * 14
+    assert result["duration_p90_ms"] == 2_200 + 400 * 18
+
+
+def test_the_provider_writes_up_to_the_last_marker(endpoint):
+    body = _turns(5_000, 2_000, 3_000, 900)
+    body["messages"][1]["content"][0]["cache_control"] = {"type": "ephemeral"}
+    assert endpoint(body)["breakdown"]["cache_creates_estimate"] == 10_000
+    body = _turns(0, 900) | {
+        "system": [{"type": "text", "text": "x" * 70, "cache_control": {"type": "ephemeral"}}]
+    }
+    body["tools"] = [{"name": "get", "description": "y" * 27}]
+    assert endpoint(body)["breakdown"]["cache_creates_estimate"] == 100
+
+
+def _split_system(size: int, marked: int) -> dict[str, Any]:
+    return {
+        "system": [
+            {"type": "text", "text": "x" * marked, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "x" * (size - marked)},
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        _split_system(50_000, 10_000),
+        {
+            "system": "x" * 40_000,
+            "tools": [
+                {"name": "get", "description": "y" * 9_997, "cache_control": {"type": "ephemeral"}}
+            ],
+        },
+    ],
+    ids=["a changing block in the system prompt", "the system prompt behind the tools"],
+)
+def test_text_behind_the_last_marker_is_not_written(endpoint, parts):
+    """The provider caches the tools, then the system prompt, then the messages."""
+    body = _turns(0, 900) | parts
+    first = endpoint(body)
+    assert first["input_tokens"] == 50_900
+    assert first["breakdown"]["cache_creates_estimate"] == 10_000
+    reads = {"input_tokens": 50_900, "cache_read_tokens": 10_000}
+    warm = endpoint(body, *[reads] * 20, session_id="s")
+    assert warm["cached_tokens"] == pytest.approx(10_000, rel=0.01)
+    assert warm["breakdown"]["cache_creates_estimate"] < 100

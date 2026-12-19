@@ -8,7 +8,7 @@ surfaces intentionally coexist without relabeling or nesting one inside the
 other. ``POST /v1/messages/session-economics`` reads only completed local
 ledger rows and never forwards a provider request.
 
-AC2-compliant response shape:
+The response always has these fields, which :func:`build_forecast_response` returns alone:
   {
     "estimated_cost_usd": float,
     "input_tokens": int,
@@ -16,17 +16,16 @@ AC2-compliant response shape:
     "ttfb_estimate_ms": int,
     "cache_hit_likelihood": float,
     "model": str,
+    "breakdown": { ... },
   }
 
-The response also includes a ``breakdown`` dict for backward compatibility
-with existing callers that use the pre-AC2 nested structure.
+The endpoint adds the ranges of the output, the cost and the duration, and where
+each of them comes from.
 """
 
 from __future__ import annotations
 
 import sqlite3
-import threading
-from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING
@@ -39,19 +38,6 @@ if _TYPE_CHECKING:
     from tokenpak.core.contracts.session_economics import RateProvenance, SessionEconomics
     from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
     from tokenpak.proxy.spend_guard.session_state import _SessionLedgerRead
-
-# ---------------------------------------------------------------------------
-# Rolling latency buffer (shared with server.py via import)
-# ---------------------------------------------------------------------------
-
-_forecast_latencies: deque[float] = deque(maxlen=100)
-_forecast_latency_lock = threading.Lock()
-
-
-def _marked_tokens(body: dict[str, Any]) -> int:
-    from tokenpak.proxy.token_cache import count_tokens
-
-    return sum(count_tokens(text) for _, text, marked in request_parts(body) if marked)
 
 
 def count_request_tokens(body: dict[str, Any]) -> int:
@@ -137,12 +123,14 @@ def _fetch_recent_rows(
     from tokenpak.proxy._monitor_usage import answered, history_select
 
     if session_id and "session_id" in cols:
-        condition, key = " WHERE session_id = ?", session_id
+        # Another model in the session has its own cache, speed and answers.
+        same_model = " AND model = ?" if model and "model" in cols else ""
+        condition = " WHERE session_id = ?" + same_model
+        args: list[str | int] = [session_id, model] if same_model else [session_id]
     elif model and "model" in cols:
-        condition, key = " WHERE model = ?", model
+        condition, args = " WHERE model = ?", [model]
     else:
         return []
-    args: list[str | int] = [key]
     if window_hours is not None:
         if "timestamp" not in cols:
             return []
@@ -194,7 +182,9 @@ def estimate_cache_hit_likelihood(
         if not {"cache_read_tokens", "provider_cache_read_tokens"}.intersection(cols):
             return 0.0
         if session_id:
-            share = observations(_fetch_recent_rows(conn, cols, session_id=session_id, limit=20), 3)
+            share = observations(
+                _fetch_recent_rows(conn, cols, session_id=session_id, model=model, limit=20), 3
+            )
             if share is not None:
                 return share
         if model and "timestamp" in cols:
@@ -249,7 +239,9 @@ def estimate_cache_read_share(
             return sorted(out)
 
         sess_shares = (
-            _extract_shares(_fetch_recent_rows(conn, cols, session_id=session_id, limit=25))
+            _extract_shares(
+                _fetch_recent_rows(conn, cols, session_id=session_id, model=model, limit=25)
+            )
             if session_id
             else []
         )
@@ -292,7 +284,9 @@ def estimate_output_tokens(
             return default_p50, default_p90, 0, "default"
 
         sess_rows = (
-            _fetch_recent_rows(conn, cols, session_id=session_id, limit=25) if session_id else []
+            _fetch_recent_rows(conn, cols, session_id=session_id, model=model, limit=25)
+            if session_id
+            else []
         )
         model_rows = _fetch_recent_rows(conn, cols, model=model, limit=200) if model else []
 
@@ -356,23 +350,6 @@ def estimate_request_timing(
     fallback_stream_50 = max(100, int(output_p50 * 14))
     fallback_stream_90 = max(fallback_stream_50, int(output_p90 * 18))
 
-    with _forecast_latency_lock:
-        lats = list(_forecast_latencies)
-    if lats:
-        sorted_lats = sorted(float(v) for v in lats)
-        buf_p50 = max(50, int(round(_quantile(sorted_lats, 0.5))))
-        buf_p90 = max(buf_p50, int(round(_quantile(sorted_lats, 0.9))))
-        return {
-            "ttfb_p50_ms": buf_p50,
-            "ttfb_p90_ms": buf_p90,
-            "stream_duration_p50_ms": fallback_stream_50,
-            "stream_duration_p90_ms": fallback_stream_90,
-            "total_duration_p50_ms": buf_p50 + fallback_stream_50,
-            "total_duration_p90_ms": buf_p90 + fallback_stream_90,
-            "samples": len(lats),
-            "source": "process_buffer",
-        }
-
     opened = _open_history_ro(db_path)
     if opened is None:
         return {
@@ -395,7 +372,9 @@ def estimate_request_timing(
         has_out = "output_tokens" in cols
 
         sess_rows = (
-            _fetch_recent_rows(conn, cols, session_id=session_id, limit=25) if session_id else []
+            _fetch_recent_rows(conn, cols, session_id=session_id, model=model, limit=25)
+            if session_id
+            else []
         )
         model_rows = _fetch_recent_rows(conn, cols, model=model, limit=200) if model else []
 
@@ -507,8 +486,9 @@ def estimate_request_timing(
                 dur_50 = max(50, int(round(dur_50_obs or fallback_stream_50)))
                 dur_90 = max(dur_50, int(round(dur_90_obs or fallback_stream_90)))
         else:
-            dur_50 = fallback_stream_50
-            dur_90 = fallback_stream_90
+            # Without a first byte, its place has the time of the complete answer.
+            dur_50 = 0 if source == "latency_fallback" else fallback_stream_50
+            dur_90 = 0 if source == "latency_fallback" else fallback_stream_90
 
         total_50 = ttfb_50 + dur_50
         total_90 = max(total_50, ttfb_90 + dur_90)
@@ -543,10 +523,10 @@ def estimate_ttfb_ms(
     db_path: Union[str, object],
     session_id: str = "",
 ) -> int:
-    """Estimate TTFB in milliseconds from rolling latency buffer or DB history.
+    """Estimate TTFB in milliseconds from the history of the session and the model.
 
-    Priority: rolling in-process buffer → DB ttfb_ms median → DB latency_ms
-    median → formula fallback (150ms base + 0.02ms per input token).
+    Priority: DB ttfb_ms median → DB latency_ms median → formula fallback
+    (150ms base + 0.02ms per input token).
     """
     timing = estimate_request_timing(model, input_tokens, 500, 1500, db_path, session_id=session_id)
     return int(timing["ttfb_p50_ms"])
@@ -559,31 +539,52 @@ def build_calibrated_request_forecast(
 ) -> dict[str, object]:
     """Build a full calibrated per-request forecast with p50/p90 token, cost, and duration bands.
 
-    Includes all AC2 fields plus ``output_tokens_p50/p90``, ``cost_p50_usd/p90_usd``,
-    ``ttfb_p90_ms``, ``stream_duration_ms``, ``duration_estimate_ms/p90_ms``, and
-    ``calibration`` provenance.
+    Includes all fields of :func:`build_forecast_response` plus ``output_tokens_p50/p90``,
+    ``cost_p50_usd/p90_usd``, ``ttfb_p90_ms``, ``stream_duration_ms``,
+    ``duration_estimate_ms/p90_ms``, and ``calibration`` provenance.
     """
+    from tokenpak.proxy.reroute import (
+        _cache_terms,
+        _decompose,
+        _read_session_cache_context,
+        _requested_lifetime,
+    )
     from tokenpak.proxy.router import estimate_cost
 
     model = body.get("model")
     if not isinstance(model, str):
         model = ""
 
-    input_tokens = count_request_tokens(body)
+    system, history, current, markers, marked = _decompose(body)
+    input_tokens = system + history + current
 
     max_tokens = output_limit(body)
     output_p50, output_p90, output_samples, output_source = estimate_output_tokens(
         model, max_tokens, db_path, session_id=session_id
     )
 
-    cache_creates_estimate = _marked_tokens(body)
     cache_hit_likelihood = estimate_cache_hit_likelihood(model, db_path, session_id=session_id)
     cache_read_share = estimate_cache_read_share(model, db_path, session_id=session_id)
+    requested = _requested_lifetime(body, markers)
+    state, idle, _, last_model, _ = _read_session_cache_context(
+        db_path, session_id, model=model, requested=requested
+    )
+    terms = _cache_terms(model, requested, None, 300)
+    # GPT does not report its first write, so a "cold" session can still have a cache:
+    # when the last answer is recent and from the same model.
+    gone = state == "expired" or (
+        state == "cold"
+        and not (terms.automatic and last_model == model and (idle or 0) <= terms.seconds)
+    )
+    # The last message is new. The history is too, once the cache of the session is
+    # gone. Other sessions can still keep the system prompt and the tools in the cache.
+    new = current + (history if gone else 0)
     cached_tokens = min(
-        input_tokens,
+        max(0, input_tokens - new),
         int(round(input_tokens * cache_hit_likelihood * cache_read_share)),
     )
-    effective_cache_creates = min(cache_creates_estimate, max(0, input_tokens - cached_tokens))
+    # The provider writes all input up to the last marker, not only the marked block.
+    written = input_tokens if terms.automatic and terms.write_multiple > 1 else marked
 
     timing = estimate_request_timing(
         model,
@@ -593,32 +594,26 @@ def build_calibrated_request_forecast(
         db_path,
         session_id=session_id,
     )
-    ttfb_estimate_ms = int(timing["ttfb_p50_ms"])
 
-    estimated_cost_usd = estimate_cost(
-        model,
-        input_tokens,
-        output_p50,
-        cache_read_tokens=cached_tokens,
-        cache_creation_tokens=effective_cache_creates,
-    )
-    p90_cached = int(cached_tokens * 0.5) if cache_hit_likelihood < 0.95 else cached_tokens
-    cost_p90_usd = max(
-        estimated_cost_usd,
-        estimate_cost(
+    def cost(output: int, cached: int) -> float:
+        return estimate_cost(
             model,
             input_tokens,
-            output_p90,
-            cache_read_tokens=p90_cached,
-            cache_creation_tokens=min(cache_creates_estimate, max(0, input_tokens - p90_cached)),
-        ),
-    )
+            output,
+            cache_read_tokens=cached,
+            cache_creation_tokens=max(0, written - cached),
+            cache_write_multiple=terms.write_multiple,
+        )
+
+    estimated_cost_usd = cost(output_p50, cached_tokens)
+    p90_cached = int(cached_tokens * 0.5) if cache_hit_likelihood < 0.95 else cached_tokens
+    cost_p90_usd = max(estimated_cost_usd, cost(output_p90, p90_cached))
 
     return {
         "estimated_cost_usd": round(estimated_cost_usd, 6),
         "input_tokens": input_tokens,
         "cached_tokens": cached_tokens,
-        "ttfb_estimate_ms": ttfb_estimate_ms,
+        "ttfb_estimate_ms": int(timing["ttfb_p50_ms"]),
         "cache_hit_likelihood": cache_hit_likelihood,
         "model": model,
         "output_tokens_p50": output_p50,
@@ -640,9 +635,20 @@ def build_calibrated_request_forecast(
             "input_tokens": input_tokens,
             "output_estimate": output_p50,
             "cache_hits_estimate": cached_tokens,
-            "cache_creates_estimate": effective_cache_creates,
+            "cache_creates_estimate": max(0, written - cached_tokens),
         },
     }
+
+
+_FORECAST_FIELDS = (
+    "estimated_cost_usd",
+    "input_tokens",
+    "cached_tokens",
+    "ttfb_estimate_ms",
+    "cache_hit_likelihood",
+    "model",
+    "breakdown",
+)
 
 
 def build_forecast_response(
@@ -650,55 +656,9 @@ def build_forecast_response(
     db_path: Union[str, object],
     session_id: str = "",
 ) -> dict[str, object]:
-    """Build the AC2-compliant forecast response dict from a /v1/messages body.
-
-    Preserves the exact 7-key AC2 contract while using empirically calibrated
-    output token, cache-read share, and TTFB estimators under the hood.
-    """
-    from tokenpak.proxy.router import estimate_cost
-
-    model = body.get("model")
-    if not isinstance(model, str):
-        model = ""
-
-    input_tokens = count_request_tokens(body)
-    max_tokens = output_limit(body)
-    output_estimate, _out_p90, _out_n, _out_src = estimate_output_tokens(
-        model, max_tokens, db_path, session_id=session_id
-    )
-
-    cache_creates_estimate = _marked_tokens(body)
-    cache_hit_likelihood = estimate_cache_hit_likelihood(model, db_path, session_id=session_id)
-    cache_read_share = estimate_cache_read_share(model, db_path, session_id=session_id)
-    cached_tokens = min(
-        input_tokens,
-        int(round(input_tokens * cache_hit_likelihood * cache_read_share)),
-    )
-    effective_cache_creates = min(cache_creates_estimate, max(0, input_tokens - cached_tokens))
-    ttfb_estimate_ms = estimate_ttfb_ms(model, input_tokens, db_path)
-
-    estimated_cost_usd = estimate_cost(
-        model,
-        input_tokens,
-        output_estimate,
-        cache_read_tokens=cached_tokens,
-        cache_creation_tokens=effective_cache_creates,
-    )
-
-    return {
-        "estimated_cost_usd": round(estimated_cost_usd, 6),
-        "input_tokens": input_tokens,
-        "cached_tokens": cached_tokens,
-        "ttfb_estimate_ms": ttfb_estimate_ms,
-        "cache_hit_likelihood": cache_hit_likelihood,
-        "model": model,
-        "breakdown": {
-            "input_tokens": input_tokens,
-            "output_estimate": output_estimate,
-            "cache_hits_estimate": cached_tokens,
-            "cache_creates_estimate": effective_cache_creates,
-        },
-    }
+    """The seven stable fields of :func:`build_calibrated_request_forecast`."""
+    forecast = build_calibrated_request_forecast(body, db_path, session_id=session_id)
+    return {name: forecast[name] for name in _FORECAST_FIELDS}
 
 
 def resolve_default_session_id(db_path: Union[str, object, None]) -> tuple[str, str]:
