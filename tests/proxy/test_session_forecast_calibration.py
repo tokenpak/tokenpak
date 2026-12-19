@@ -610,6 +610,7 @@ def test_early_and_late_turns_are_scored_separately(monkeypatch):
     early, late = (cal.cell_readiness(cell, [], deep=deep) for deep in (False, True))
     scored = cell[max(cal.MIN_CELL_SESSIONS // 2, 6) :]
     assert early.scored_points == cal.KMAX * len(scored)
+    assert early.scored_points != late.scored_points
     assert 5 * len(scored) < late.scored_points < cal.BUCKET_SAMPLES * 15 * len(scored)
     for readiness in (early, late):
         assert 40.0 <= readiness.observed_coverage_50 <= 80.0
@@ -646,6 +647,11 @@ def test_one_very_long_session_does_not_set_the_range_of_the_others():
     assert cal._deepest_bucket(many) == cal._bucket(12_000) > cal._bucket(5_000)
 
 
+def test_each_early_turn_has_its_own_bucket():
+    assert [cal._bucket(k) for k in range(1, 26)] == [*range(1, 16), *[16] * 4, *[17] * 5, 18]
+    assert all(cal._bucket(turn) == bucket for turn, bucket in cal._SAMPLED_TURNS.items())
+
+
 def test_the_samples_of_a_bucket_are_spread_over_it():
     session = cal.HistorySession("m", "e", _HISTORY_END, (1.0,) * 5_000)
     turns = [round(session.total / math.exp(y)) for _, y in session.samples]
@@ -667,7 +673,7 @@ def test_the_block_probability_borrows_at_the_same_depth(monkeypatch):
         for turns in [30] * 20 + [210] * cal.MIN_BUCKET_SESSIONS
     ]
     # These models have no turn at the depth, and their early turns count for nothing.
-    other = [cal.HistorySession("model-c", "unknown", _HISTORY_END, (1.0,) + (1e6,) * 20)] * 30
+    other = [cal.HistorySession("model-c", "unknown", _HISTORY_END, (1.0,) * 19 + (1e6,))] * 30
     pool = [cal.HistorySession("model-b", "unknown", _HISTORY_END, (1000.0,) * 9_000)] * 30
     for history, crossing in ((cell, False), (cell + other, False), (cell + pool, True)):
         forecast = _forecast(
