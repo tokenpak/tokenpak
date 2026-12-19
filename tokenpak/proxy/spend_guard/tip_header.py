@@ -115,7 +115,7 @@ DIRECTIVE_REGISTRY: dict[str, tuple[Callable[[TIPDirective, Optional[str]], None
 
 # Match `[TIP: ...]` at the very beginning of a user-text segment, allowing
 # only leading whitespace before the bracket. Capture the inside.
-_TIP_RE = re.compile(r"^\s*\[TIP:\s*([^\]]*)\]\s*", re.IGNORECASE)
+_TIP_RE = re.compile(r"^\s*\[TIP:([^\]]*)\]\s*", re.IGNORECASE)
 
 # Tokenize key=value pairs inside the TIP body. Values can be:
 # - bare alphanumerics ("once", "on", "1m_tokens")

@@ -9,15 +9,37 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tokenpak.proxy import circuit_breaker, monitor, server
+from tokenpak.proxy import circuit_breaker, monitor, router, server
 from tokenpak.proxy.spend_guard import usage_anchor
+from tokenpak.proxy.spend_guard.reservation import ReservationStore
 
 MODEL = "claude-sonnet-4-6"
 URL = "https://api.anthropic.com/v1/messages"
+CHAT_URL = "https://api.openai.com/v1/chat/completions"
+
+
+def _chat_answer(request, behavior):
+    usage = {"prompt_tokens": 600, "completion_tokens": 1, "total_tokens": 601}
+    choice = {"index": 0, "finish_reason": None if behavior.get("partial") else "stop"}
+    if not request.get("stream"):
+        choice["message"] = {"role": "assistant", "content": "ok"}
+        return httpx.Response(
+            200, json={"object": "chat.completion", "choices": [choice], "usage": usage}
+        )
+    choice["delta"] = {"content": "ok"}
+    kind = {"object": "chat.completion.chunk", "model": request["model"]}
+    lines = [json.dumps({**kind, "choices": [choice]})]
+    lines.append(json.dumps({**kind, "choices": [], "usage": usage}))
+    if not behavior.get("cut"):
+        lines.append("[DONE]")
+    raw = "".join(f"data: {line}\n\n" for line in lines).encode()
+    return httpx.Response(
+        200, stream=httpx.ByteStream(raw), headers={"Content-Type": "text/event-stream"}
+    )
 
 
 @pytest.fixture
-def proxy_domain(tmp_path, monkeypatch):
+def proxy_domain(request, tmp_path, monkeypatch):
     usage_anchor.reset_for_testing()
     assert monitor._stop_db_write_queue(timeout=3)
     monkeypatch.setattr(circuit_breaker, "_registry", circuit_breaker.CircuitBreakerRegistry())
@@ -27,7 +49,7 @@ def proxy_domain(tmp_path, monkeypatch):
             {
                 "spend_guard": {
                     "enabled": True,
-                    "reservations_enabled": True,
+                    "reservations_enabled": getattr(request, "param", True),
                     "audit_db_path": str(tmp_path / "guard.db"),
                     "rolling_caps_per_agent_max_cost_usd": 0,
                     "rolling_caps_per_fleet_max_cost_usd": 0,
@@ -51,14 +73,17 @@ def proxy_domain(tmp_path, monkeypatch):
     received, behavior = [], {}
 
     def transport(request):
-        assert str(request.url) == URL
+        assert str(request.url) == behavior.get("url", URL)
         received.append(bytes(request.content))
+        if behavior.get("url") == CHAT_URL:
+            return _chat_answer(json.loads(request.content), behavior)
         usage = {
             "input_tokens": 25,
             "cache_read_input_tokens": 940,
             "cache_creation_input_tokens": 35,
             "output_tokens": 1,
         }
+        usage.update(behavior.get("usage", {}))
         envelope = {
             "type": "message",
             "role": "assistant",
@@ -87,15 +112,17 @@ def proxy_domain(tmp_path, monkeypatch):
         transport=httpx.MockTransport(transport)
     )
 
-    def send(*, stream=False):
+    def send(*, stream=False, text="synthetic input", messages=None, **more):
         raw = json.dumps(
             {
                 "model": MODEL,
                 "max_tokens": 16,
                 "stream": stream,
-                "messages": [{"role": "user", "content": "synthetic input"}],
+                "messages": messages or [{"role": "user", "content": text}],
+                **more,
             }
         ).encode()
+        url = behavior.get("url", URL)
         handler = object.__new__(server._ProxyHandler)
         handler.server = SimpleNamespace(proxy_server=proxy)
         handler.headers = Message()
@@ -106,14 +133,14 @@ def proxy_domain(tmp_path, monkeypatch):
             "X-TokenPak-Session": "fixture",
         }.items():
             handler.headers[key] = value
-        handler.path = URL
+        handler.path = url
         handler.client_address = ("127.0.0.1", 12345)
         handler.rfile, handler.wfile = BytesIO(raw), BytesIO()
         statuses = []
         handler.send_response = lambda status, *args: statuses.append(status)
         handler.send_header = lambda *args: None
         handler.end_headers = lambda: None
-        handler._proxy_to(URL, "POST")
+        handler._proxy_to(url, "POST")
         return statuses[-1], handler.wfile.getvalue(), raw
 
     yield send, received, behavior
@@ -149,3 +176,161 @@ def test_incomplete_or_failed_response_does_not_create_anchor(proxy_domain, fail
     assert status == (200 if failure == "partial" else 400), response
     assert len(received) == 1
     assert usage_anchor.projection_floor(raw, MODEL, "fixture") == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_compacted_conversation_is_not_refused(proxy_domain, stream):
+    """The provider counted 1000 of 1000 tokens; a summary of it is small again."""
+    send, received, _ = proxy_domain
+    assert send(stream=stream, text="x" * 1_600)[0] == 200
+    status, response, _ = send(stream=stream, text="Summary of the conversation so far")
+    assert status == 200, response
+    assert len(received) == 2
+
+
+FILE_ID = {"type": "document", "source": {"type": "file", "file_id": "file-1"}}
+CHAT_FILE_ID = {"type": "file", "file": {"file_id": "file-1"}}
+
+
+def _user(*blocks):
+    return {"role": "user", "content": list(blocks)}
+
+
+def _text(text):
+    return {"type": "text", "text": text}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize(
+    # A durable reservation of a Chat request cannot be settled yet.
+    "proxy_domain, chat",
+    [(True, False), (False, False), (False, True)],
+    indirect=["proxy_domain"],
+)
+def test_one_approval_is_enough_for_a_file_of_unknown_size(proxy_domain, stream, merged, chat):
+    """Each later question asked again, because no count was kept after a "yes"."""
+    send, received, behavior = proxy_domain
+    behavior["usage"] = {"cache_read_input_tokens": 600}
+    part, more = FILE_ID, {"stream": stream}
+    if chat:
+        behavior["url"] = CHAT_URL
+        part, more = CHAT_FILE_ID, {"stream": stream, "model": "gpt-4.1"}
+        if stream:
+            more["stream_options"] = {"include_usage": True}
+    # Claude Code merges the reply into the message that was held, after a tool result.
+    question = _user(part) if merged else _user(part, _text("read this"))
+    status, response, held = send(messages=[question], **more)
+    assert status == 402 and json.loads(response)["error"]["requires_approval"]
+    approved = (
+        [_user(*question["content"], _text("yes"))] if merged else [question, _user(_text("yes"))]
+    )
+    status, response, _ = send(messages=approved, **more)
+    assert status == 200, response
+    assert json.loads(received[0])["messages"] == json.loads(held)["messages"]
+    history = approved
+    for number in range(3):
+        history = [*history, {"role": "assistant", "content": "ok"}, _user(_text(f"next {number}"))]
+        status, response, _ = send(messages=history, **more)
+        assert status == 200, response
+    assert len(received) == 4
+
+
+def test_a_background_request_does_not_bring_the_question_back(proxy_domain):
+    """Claude Code asks for a suggested prompt behind each answer, with the same history."""
+    send, received, behavior = proxy_domain
+    behavior["usage"] = {"cache_read_input_tokens": 600}
+    history = [_user(_text("[TIP: allow=once] read this"), FILE_ID)]
+    assert send(messages=history)[0] == 200
+    for number in range(3):
+        history = [*history, {"role": "assistant", "content": "ok"}]
+        assert send(messages=[*history, _user(_text("suggest a prompt"))])[0] == 200
+        history = [*history, _user(_text(f"next {number}"))]
+        status, response, _ = send(messages=history)
+        assert status == 200, response
+
+
+@pytest.mark.parametrize("gateway", [False, True])
+def test_only_the_count_of_a_provider_settles_a_file(proxy_domain, monkeypatch, gateway):
+    """A gateway can count the text alone, so the guard asks again."""
+    send, _, behavior = proxy_domain
+    if gateway:  # added by the user in the configuration
+        behavior["url"] = "https://gateway.example/v1/messages"
+        hosts = router.INTERCEPT_HOSTS | {"gateway.example"}
+        monkeypatch.setattr(router, "INTERCEPT_HOSTS", hosts)
+        monkeypatch.setattr(server, "INTERCEPT_HOSTS", hosts)
+    behavior["usage"] = {"input_tokens": 600, "cache_read_input_tokens": 0}
+    history = [_user(_text("[TIP: allow=once] read this"), FILE_ID)]
+    assert send(messages=history)[0] == 200
+    assert bool(usage_anchor._ANCHORS) != gateway
+    history += [{"role": "assistant", "content": "ok"}, _user(_text("next"))]
+    assert send(messages=history)[0] == (402 if gateway else 200)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("scope", ["once", "session"])
+def test_one_directive_is_enough_for_a_file_of_unknown_size(proxy_domain, stream, scope):
+    """The client still holds the directive that the proxy removed before the send."""
+    send, received, behavior = proxy_domain
+    behavior["usage"] = {"cache_read_input_tokens": 600}
+    history = [_user(_text(f"[TIP: allow={scope}] read this"), FILE_ID)]
+    status, response, _ = send(messages=history, stream=stream)
+    assert status == 200, response
+    assert b"TIP" not in received[0]
+    history += [{"role": "assistant", "content": "ok"}, _user(_text("next"))]
+    status, response, _ = send(messages=history, stream=stream)
+    assert status == 200, response
+
+
+@pytest.mark.parametrize(
+    "stream, problem, kept",
+    [(False, None, True), (True, None, True), (True, "partial", False), (True, "cut", False)],
+)
+def test_a_finished_chat_answer_sets_an_anchor(proxy_domain, stream, problem, kept):
+    """A streamed answer never did: it has no event that marks its end."""
+    send, _, behavior = proxy_domain
+    behavior["url"] = CHAT_URL
+    if problem:
+        behavior[problem] = True
+    more = {"stream_options": {"include_usage": True}} if stream else {}
+    status, response, raw = send(stream=stream, model="gpt-4.1", **more)
+    assert status == 200, response
+    assert usage_anchor.projection_floor(raw, "gpt-4.1", "fixture") == (600 if kept else 0)
+
+
+@pytest.mark.parametrize("text", ["[TIP: reason=test] hello", "key AKIA" + "Q7" * 8])
+def test_a_changed_body_keeps_its_provider_and_model(proxy_domain, monkeypatch, text):
+    """The router refused it because of the length that the client declared."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    send, received, _ = proxy_domain
+    routes = []
+    route = server.ProviderRouter.route
+
+    def record(self, *args, **kwargs):
+        routes.append(route(self, *args, **kwargs))
+        return routes[-1]
+
+    monkeypatch.setattr(server.ProviderRouter, "route", record)
+    status, response, raw = send(text=text)
+    assert status == 200, response
+    assert len(received[0]) != len(raw)
+    assert {(item.provider, item.model) for item in routes} == {("anthropic", MODEL)}
+
+
+def test_a_durable_reservation_uses_the_provider_count(proxy_domain, monkeypatch):
+    """It reserved the allowance again for every request after the approval."""
+    send, _, behavior = proxy_domain
+    behavior["usage"] = {"cache_read_input_tokens": 600}
+    reserved, reserve = [], ReservationStore.reserve
+
+    def record(self, **values):
+        reserved.append(values["projection"].input_tokens)
+        return reserve(self, **values)
+
+    monkeypatch.setattr(ReservationStore, "reserve", record)
+    history = [_user(_text("[TIP: allow=once] read this"), FILE_ID)]
+    assert send(messages=history)[0] == 200
+    history += [{"role": "assistant", "content": "ok"}, _user(_text("x" * 40))]
+    status, response, _ = send(messages=history)
+    assert status == 200, response
+    assert reserved == [1_002, 660 + 1 + 10]

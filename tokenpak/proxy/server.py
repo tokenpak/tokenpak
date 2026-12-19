@@ -2653,6 +2653,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         #            or: TOKENPAK_SPEND_GUARD_ENABLED=0
         _sg_admission_ticket = None  # rolling-cap in-flight spend ticket
         _sg_anchor_body = body
+        _sg_client_body = body
         _reroute_pre_sg_body = body
         _reroute_response_headers: dict[str, str] = {}
         if should_log and is_model_request and body:
@@ -2958,6 +2959,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     type(_dlp_exc).__name__,
                     _dlp_exc,
                 )
+
+        # A replayed request, one without its TIP directive or a redacted one has another length
+        # than the client declared. The router refuses a body that does not match,
+        # and the request would go on without its provider and model.
+        if body is not _sg_client_body and self.headers.get("Content-Length") is not None:
+            del self.headers["Content-Length"]
+            self.headers["Content-Length"] = str(len(body))
 
         # Run compression pipeline hook if registered
         if should_log and is_model_request and body:
@@ -4028,19 +4036,22 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     complete=_guard_response_complete,
                     status=_resp_status,
                 )
-                if _guard_response_complete and 200 <= _resp_status < 300:
+                if 200 <= _resp_status < 300:
                     try:
                         from .request_pipeline import _resolve_session_id
-                        from .spend_guard.usage_anchor import record_completed
+                        from .spend_guard.usage_anchor import record_completed, stream_finished
 
-                        record_completed(
-                            _sg_anchor_body,
-                            model,
-                            _resolve_session_id(self.headers, ""),
-                            provider_usage_object,
-                            provider=_usage_parser_provider,
-                            started_at=t0,
-                        )
+                        if _guard_response_complete or (
+                            is_streaming and stream_finished(sse_observation_buffer)
+                        ):
+                            record_completed(
+                                _sg_anchor_body,
+                                model,
+                                _resolve_session_id(self.headers, ""),
+                                provider_usage_object,
+                                provider=_usage_parser_provider,
+                                started_at=t0,
+                            )
                     except Exception:
                         logger.debug("Spend Guard usage anchor unavailable", exc_info=True)
                 _provider_usage = _safe_provider_usage_observation(

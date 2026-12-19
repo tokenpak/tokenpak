@@ -307,7 +307,9 @@ Check `threshold_hit` to see which limit fired. For a context-window hard stop,
 reduce the input or select a model with a larger context window. For an
 unknown-window token stop or an opt-in dollar stop, check
 `hard_block_tokens` or `hard_block_cost_usd` in your TokenPak config. A hard
-stop cannot be bypassed at request time.
+stop cannot be bypassed at request time. If only the allowance for a file or image
+of unknown size reaches the limit, the guard asks instead; see
+[input estimates](spend-guard-estimates.md#sizes-that-the-request-does-not-show).
 
 **"I get re-prompts even when I reply 'yes'."**
 Your reply isn't matching the strict-whole-string vocab. Check `~/tokenpak/tokenpak/proxy/spend_guard/intent.py:_POSITIVE` for the exact accepted set. Anything with extra words around the keyword (e.g. `"yes please"`) is AMBIGUOUS by design.
