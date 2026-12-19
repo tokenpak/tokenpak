@@ -335,8 +335,6 @@ def test_the_headers_of_the_provider_keep_their_bytes(exchange, target, status):
     for stream in STREAMS:
         result = exchange((status, sent, b"{}"), stream=stream, target=target)
         assert result.tried == (status, 1, [])
-        if (exchange.backend, stream, status) == ("sync", True, 400):
-            continue  # This answer has the form of the proxy.
         names = {name for name, _ in sent}
         if exchange.backend == "async" and stream:
             names.remove("cache-control")  # It has one fixed value here.
@@ -362,15 +360,35 @@ def test_a_coding_with_other_characters_is_kept():
 @pytest.mark.parametrize("exchange", ["sync"], indirect=True)
 @pytest.mark.parametrize("stream", STREAMS)
 def test_the_ledger_says_that_the_answer_is_unchanged(exchange, stream):
-    for status in (429, 400):
-        exchange((status, {}, b"busy"), stream=stream)
+    for status, body in ((429, b"busy"), (400, b"busy"), (400, b"{}")):
+        exchange((status, {}, body), stream=stream)
         assert exchange.wait(), "the row comes after the answer"
     assert monitor._stop_db_write_queue(timeout=3)
     with closing(sqlite3.connect(exchange.ledger)) as conn:
         rows = conn.execute(
             "SELECT status_code, event_transform_applied FROM requests ORDER BY id"
         ).fetchall()
-    assert rows == [(429, 0), (400, 1)]
+    assert rows == [(429, 0), (400, 1), (400, 0)]
+
+
+@pytest.mark.parametrize("exchange", ["sync"], indirect=True)
+@pytest.mark.parametrize("stream", STREAMS)
+def test_a_count_in_an_error_is_not_usage(exchange, stream):
+    """Else it would fill the limits of Spend Guard with tokens that nobody used."""
+    numbers = {"input_tokens": 1_000, "output_tokens": 5_000, "cache_read_input_tokens": 70_000}
+    huge = {**numbers, "output_tokens": 10**400}
+    for usage in (numbers, huge):
+        body = json.dumps({"type": "error", "error": {}, "usage": usage}).encode()
+        sent = {"content-type": "application/json"}
+        assert exchange((400, sent, body), stream=stream, target=ANTHROPIC).body == body
+        assert exchange.wait(), "the row comes after the answer"
+    assert monitor._stop_db_write_queue(timeout=3)
+    with closing(sqlite3.connect(exchange.ledger)) as conn:
+        rows = conn.execute(
+            "SELECT status_code, output_tokens, cache_read_tokens, provider_usage_source,"
+            " estimated_cost FROM requests"
+        ).fetchall()
+    assert rows == [(400, 0, 0, "unavailable", 0.0)] * 2
 
 
 ENCODINGS = [  # Content-Encoding, Content-Type, body, and whether it comes in chunks.
@@ -447,13 +465,52 @@ def test_the_client_can_read_each_answer(exchange, target, status, monkeypatch):
         assert not headers.keys() & {"connection", "keep-alive", "transfer-encoding"}, case
 
 
+ANTHROPIC = "https://api.anthropic.com/v1/messages"
+GOOGLE = "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent"
+ERRORS = [  # Fields that clients read, and an older form of the proxy did not have.
+    (ANTHROPIC, 529, {"type": "error", "error": {"type": "overloaded_error", "message": "x"}}),
+    (OPENAI, 400, {"error": {"code": "context_length_exceeded", "param": "input"}}),
+    (OPENAI, 429, {"error": {"code": "insufficient_quota", "message": "x"}}),
+    (GOOGLE, 400, [{"error": {"code": 400, "status": "INVALID_ARGUMENT", "details": [{}]}}]),
+    (OPENAI, 500, {}),
+]
+
+
+@pytest.mark.parametrize("target, status, error", ERRORS)
+def test_the_client_gets_the_error_of_the_provider(exchange, target, status, error):
+    body = json.dumps(error, indent=1).encode()
+    sent = {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "7",
+        "anthropic-ratelimit-requests-remaining": "0",
+        "x-ratelimit-reset-tokens": "6ms",
+        "request-id": "req_1",
+    }
+    for stream in STREAMS:
+        result = exchange((status, sent, body), stream=stream, target=target)
+        assert (result.status, result.body) == (status, body)
+        assert sent.items() <= result.headers.items()
+
+
 @pytest.mark.parametrize("exchange", ["sync"], indirect=True)
-def test_errors_of_other_targets_keep_the_form_of_the_proxy(exchange):
-    for stream, status in product(STREAMS, (400, 429, 500)):
-        sent = {"Content-Encoding": "unsupported", "Content-Type": "text/plain"}
-        result = exchange((status, sent, b"busy"), stream=stream, target=OPENAI)
+def test_an_error_that_is_not_json_gets_the_form_of_the_proxy(exchange):
+    bodies = [b"<html>busy</html>", b"", b"null", b'"busy"', b"{", b"[" * 200_000]
+    for stream, status, body in product(STREAMS, (400, 429, 500), bodies):
+        sent = {
+            "Content-Encoding": "unsupported",
+            "Content-Type": "text/html",
+            "retry-after": "7",
+            "cf-ray": "1",
+            "etag": "e",
+            "digest": "d",
+            "content-md5": "m",
+            "content-language": "de",
+        }
+        result = exchange((status, sent, body), stream=stream, target=OPENAI)
         assert result.tried[:2] == (status, 3 if status == 429 else 1)
-        assert "content-encoding" not in result.headers
+        old = {"content-encoding", "etag", "digest", "content-md5", "content-language"}
+        assert not old & result.headers.keys()
+        assert (result.headers["retry-after"], result.headers["cf-ray"]) == ("7", "1")
         types = [value for name, value in result.header_lines if name == "content-type"]
         assert types == ["application/json"]
         assert isinstance(json.loads(result.body)["error"], dict)
