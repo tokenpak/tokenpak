@@ -87,7 +87,8 @@ does not backfill earlier traffic or invent missing usage measurements.
   label; the 90% ceiling appears when there is room.
 - Remaining ranges come mostly from your finished sessions with the same model and
   effort, at a similar number of turns. Sessions differ much in length, so the range
-  is wide. When fewer than 8 of them were that long, the forecast says `learning`.
+  is wide. After turn 15, the forecast says `learning` when fewer than 8 of the
+  sessions that set the range had more turns than this one.
 - `guard limit` is the estimated number of turns before a configured constraint,
   not the number of turns needed to finish your task.
 - `learning`, `no data`, and `unavailable` are real states. Subscription traffic
