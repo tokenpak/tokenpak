@@ -10,6 +10,7 @@ one line, unless ``TOKENPAK_ALLOW_DIRECT`` explicitly allows a direct start.
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import socket
 import threading
@@ -58,7 +59,19 @@ def _run(args: list[str] | None = None) -> tuple[object, dict[str, str] | None]:
     return rc, (captured if mock_exec.called else None)
 
 
-def test_missed_probe_retries_then_refuses_with_one_line(launch_env, capsys):
+def test_missed_probe_retries_then_refuses_with_one_line(launch_env, monkeypatch, capsys):
+    # Only the pauses between probes move this clock, so a stalled test host
+    # cannot use up the wait before the second probe.
+    now = [0.0]
+    wait = functools.partial(
+        launcher._wait_for_proxy,
+        clock=lambda: now[0],
+        sleep=lambda s: now.__setitem__(0, now[0] + s),
+    )
+    monkeypatch.setattr(launcher, "_wait_for_proxy", wait)
+    monkeypatch.setenv("TOKENPAK_PROXY_WAIT_SECONDS", "10")
+    monkeypatch.setenv("TOKENPAK_PROXY_PROBE_INTERVAL_SECONDS", "4")
+    monkeypatch.setenv("TOKENPAK_PROXY_PROBE_TIMEOUT_SECONDS", "10")
     calls = []
 
     def refuse(url, timeout):
@@ -70,7 +83,7 @@ def test_missed_probe_retries_then_refuses_with_one_line(launch_env, capsys):
 
     assert rc == EXIT_RUNTIME_UNAVAILABLE
     assert child_env is None, "Claude must not start without the proxy"
-    assert len(calls) > 1, "a missed probe is retried before giving up"
+    assert len(calls) == 3, "a missed probe is retried until the wait has passed"
     err_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
     assert len(err_lines) == 1
     assert PROXY in err_lines[0]
