@@ -146,6 +146,20 @@ def test_recorded_version_and_alert_status_remain_read_only(
     assert budget["message"] == f"Budget controller   1 alert rows, {triggered} triggered"
 
 
+def test_token_savings_leave_refused_requests_out(monitor_db, capsys):
+    _initialize(monitor_db, "current", False)
+    with closing(sqlite3.connect(monitor_db)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO requests (timestamp, model, input_tokens, compressed_tokens, "
+            "cache_origin, status_code) VALUES (datetime('now'), 'm', ?, ?, 'proxy', ?)",
+            [(1000, 250, 200), (9000, 7000, 429), (9000, 900, 529), (9000, 900, 0)],
+        )
+    doctor.run_doctor()
+    out = capsys.readouterr().out
+    assert "250 saved (25.0%) — 1 reqs" in out
+    assert "3/4 errors" in out  # the error rate still counts them
+
+
 @pytest.mark.parametrize(
     ("rows", "summary"),
     [

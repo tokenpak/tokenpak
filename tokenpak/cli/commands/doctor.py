@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
 from tokenpak.cli.cli_doctor import _vault_index_block_count
+from tokenpak.core._ledger_rows import answered_only
 
 from ._loopback_url import same_endpoint
 
@@ -1611,6 +1612,7 @@ def run_doctor(
                 f"  SELECT input_tokens, {removed} AS removed, estimated_cost "
                 "  FROM requests "
                 "  WHERE compressed_tokens IS NOT NULL AND input_tokens > 0 "
+                f"  AND {answered_only(conn)} "
                 "  ORDER BY id DESC LIMIT 100"
                 ")"
             )
