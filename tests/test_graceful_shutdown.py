@@ -344,6 +344,15 @@ class TestTelemetryFlush:
 class TestConfigurableTimeout:
     """--shutdown-timeout / TOKENPAK_SHUTDOWN_TIMEOUT is respected."""
 
+    def test_any_number_is_a_time(self):
+        shutdown = GracefulShutdown()
+        for seconds in (float("inf"), 1e12, float("nan"), -5.0):
+            assert shutdown.wait_for_drain(seconds) is True
+        with shutdown.track_request():
+            assert shutdown.wait_for_drain(float("nan")) is False
+            threading.Timer(0.1, shutdown._all_done.set).start()
+            assert shutdown.wait_for_drain(float("inf")) is True
+
     def test_default_timeout_is_30(self):
         srv = ProxyServer(host="127.0.0.1", port=free_port())
         assert srv.shutdown_timeout == 30.0

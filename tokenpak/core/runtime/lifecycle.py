@@ -26,16 +26,21 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 #: The proxy's PID file, relative to the TokenPak home.
 PID_FILENAME = "proxy.pid"
 
 #: How long to wait for a freshly spawned proxy to answer /health.
 DEFAULT_START_TIMEOUT_S = 15.0
+
+#: What a proxy needs to end after its running requests: the writers of the
+#: ledger and the listener have limits of their own, about 12 seconds together.
+STOP_MARGIN_S = 20.0
 
 
 @dataclass
@@ -256,6 +261,82 @@ def clear_pid() -> None:
             (base / PID_FILENAME).unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def clear_stale_pid(ended: Optional[int] = None) -> None:
+    """Remove the record of a proxy that does not run, or of *ended*.
+
+    Another command can have started a proxy in the meantime. Nobody could stop
+    this one without its record.
+    """
+    recorded, _ = read_pid()
+    if recorded is not None and (recorded == ended or not pid_alive(recorded)):
+        clear_pid()
+
+
+def _is_our_proxy(pid: int, record: Path) -> bool:
+    """Whether *pid* is the proxy of *record*, and not a program that got its number later."""
+    from tokenpak.platform import process
+
+    if process.is_windows():
+        # The record is written while the proxy runs. A later program is younger.
+        started = process.started_at(pid)
+        try:
+            return started is None or started <= record.stat().st_mtime + 1
+        except OSError:
+            return False
+    command = process.command_line(pid)
+    return command is None or "tokenpak" in command
+
+
+def stop_proxy(
+    pid: int,
+    record: Path,
+    *,
+    force: bool = False,
+    waiting: Callable[[float], None] = lambda _seconds: None,
+) -> str:
+    """Stop the proxy *pid* from the PID file *record* and wait until it has ended.
+
+    It finishes its running requests first and writes the last rows of its
+    ledger; *force* ends it at once. *waiting* gets the longest time for this
+    when it takes more than a second.
+
+    Return ``stopped``, ``not_running``, ``not_ours`` or, when the time was not
+    enough, ``still_running``. Raise ``OSError`` when the system refuses.
+    """
+    from tokenpak.platform import process
+
+    if not process.pid_alive(pid):
+        return "not_running"
+    # On Windows, only a TokenPak proxy can be asked. An older one cannot.
+    asked = process.is_windows() and not force and process.request_stop(pid)
+    if not asked:
+        if not _is_our_proxy(pid, record):
+            return "not_ours"
+        try:
+            if force or process.is_windows():
+                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            else:
+                process.request_stop(pid)
+        except ProcessLookupError:
+            return "not_running"
+    try:
+        limit = max(0.0, float(os.environ.get("TOKENPAK_SHUTDOWN_TIMEOUT", "30")))
+    except ValueError:
+        limit = 30.0
+    limit += STOP_MARGIN_S
+    started = time.monotonic()
+    told = False
+    while process.pid_alive(pid):
+        elapsed = time.monotonic() - started
+        if elapsed > limit:
+            return "still_running"
+        if elapsed > 1 and not told:
+            told = True
+            waiting(limit)
+        time.sleep(0.05 if elapsed < 1 else 0.2)
+    return "stopped"
 
 
 def await_start(
