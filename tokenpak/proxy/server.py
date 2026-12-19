@@ -180,6 +180,7 @@ from .upstream_retry import (
     UpstreamRetryPolicy,
     UpstreamTruncatedJSONError,
     build_terminal_recovery_payload,
+    client_headers,
     extract_tip_plan_id,
     persist_failed_request_metadata,
     response_has_truncated_json,
@@ -2544,6 +2545,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _retry_policy = UpstreamRetryPolicy.from_env(
             body=body,
             headers=dict(self.headers),
+            target_url=target_url,
         )
         _tip_plan_id = extract_tip_plan_id(dict(self.headers), body, _req_id)
         # The plan id can come from the client, so the exit safety net below
@@ -3249,8 +3251,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         # ── Rate-limit circuit breaker check ──────────────────────────────
         # Fast-fail with 503 if the provider's rate-limit circuit is open
-        # (too many 429s in the rolling window).
-        if should_log and is_model_request and _cb_provider:
+        # (too many 429s in the rolling window). Codex requests have the limits
+        # of a ChatGPT plan, not those of the API keys that this circuit counts.
+        if (
+            should_log
+            and is_model_request
+            and _cb_provider
+            and not _retry_policy.client_handles_rate_limits
+        ):
             if get_rate_limit_registry().is_open(_cb_provider):
                 import logging as _logging
 
@@ -3621,10 +3629,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             elif resp.status_code >= 400:
                                 # Non-retryable upstream error — normalize to canonical JSON
                                 _raw_err = b"".join(resp.iter_bytes(chunk_size=4096))
-                                _norm_err_body = normalize_upstream_error(
-                                    resp.status_code, _raw_err, provider_from_url(target_url)
+                                _preserve_rate_limit = _retry_policy.preserve_rate_limit_response(
+                                    resp.status_code
                                 )
-                                _event_transform_applied = True
+                                _norm_err_body = (
+                                    _raw_err
+                                    if _preserve_rate_limit
+                                    else normalize_upstream_error(
+                                        resp.status_code, _raw_err, provider_from_url(target_url)
+                                    )
+                                )
+                                _event_transform_applied = not _preserve_rate_limit
                                 _stream_wrote_to_client = True
                                 _client_headers_sent = True
                                 # Record 429s in the rate-limit circuit breaker
@@ -3637,10 +3652,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     and is_model_request
                                     and resp.status_code == 429
                                     and _cb_provider
+                                    and not _preserve_rate_limit
                                 ):
                                     _record_upstream_limit(_cb_provider, body, self.headers)
                                 self.send_response(resp.status_code)
-                                self.send_header("Content-Type", "application/json")
+                                if _preserve_rate_limit:
+                                    for h_key, h_val in client_headers(resp.headers):
+                                        self.send_header(h_key, h_val)
+                                else:
+                                    self.send_header("Content-Type", "application/json")
                                 self.send_header("Content-Length", str(len(_norm_err_body)))
                                 self.send_header("X-Request-ID", _req_id)
                                 self.end_headers()
@@ -3651,18 +3671,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 self.send_response(resp.status_code)
                                 has_content_type = False
                                 has_cache_control = False
-                                for h_key, h_val in resp.headers.items():
-                                    h_lower = h_key.lower()
-                                    if h_lower in (
-                                        "connection",
-                                        "keep-alive",
-                                        "transfer-encoding",
-                                        "content-length",
-                                    ):
-                                        continue
-                                    if h_lower == "content-type":
+                                for h_key, h_val in client_headers(resp.headers, decoded=False):
+                                    if h_key == "content-type":
                                         has_content_type = True
-                                    if h_lower == "cache-control":
+                                    if h_key == "cache-control":
                                         has_cache_control = True
                                     self.send_header(h_key, h_val)
                                 # SSE-required headers: enforce even if upstream omits them
@@ -3869,20 +3881,29 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 assert resp is not None
                 _final_upstream_status = resp.status_code
 
+                _preserve_rate_limit = _retry_policy.preserve_rate_limit_response(resp.status_code)
+
                 # Record 429s in the rate-limit circuit breaker BEFORE any
                 # response bytes reach the client. Recording this after the
                 # write (as the cost/logging block used to) raced the client:
                 # a fast client could dispatch its next request — and observe
                 # the breaker still closed — before this call landed. See the
                 # matching comment in the streaming branch below.
-                if should_log and is_model_request and resp.status_code == 429 and _cb_provider:
+                if (
+                    should_log
+                    and is_model_request
+                    and resp.status_code == 429
+                    and _cb_provider
+                    and not _preserve_rate_limit
+                ):
                     _record_upstream_limit(_cb_provider, body, self.headers)
 
                 # Normalize upstream 4xx/5xx to canonical error envelope before
                 # sending headers so we can set the correct Content-Type.
                 resp_body = resp.content
                 _is_upstream_error = resp.status_code >= 400
-                if _is_upstream_error:
+                _is_new_error_body = _is_upstream_error and not _preserve_rate_limit
+                if _is_new_error_body:
                     resp_body = normalize_upstream_error(
                         resp.status_code, resp_body, provider_from_url(target_url)
                     )
@@ -3890,20 +3911,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                 _client_headers_sent = True
                 self.send_response(resp.status_code)
-                for h_key, h_val in resp.headers.items():
-                    h_lower = h_key.lower()
-                    if h_lower in (
-                        "connection",
-                        "keep-alive",
-                        "transfer-encoding",
-                        "content-length",
-                        "content-encoding",
-                    ):
+                for h_key, h_val in client_headers(resp.headers):
+                    if _is_new_error_body and h_key in ("content-type", "content-encoding"):
                         continue
-                    if _is_upstream_error and h_lower == "content-type":
-                        continue  # overridden below
                     self.send_header(h_key, h_val)
-                if _is_upstream_error:
+                if _is_new_error_body:
                     self.send_header("Content-Type", "application/json")
                 # Debug header: stable prefix hash for cache determinism verification.
                 # Emitted for all messages requests (not just intercepted hosts)
