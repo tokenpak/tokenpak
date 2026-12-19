@@ -45,11 +45,15 @@ The formulas below follow provider documentation retrieved on December 18, 2026:
   tokens (`gpt-4o-mini`). The guide gives no rule for a model that it does not
   list. A GPT model with a version number of 5.6 or higher gets the rules of
   `gpt-6-astra`; other unlisted models get an allowance of 48,169 tokens.
-- [Gemini tokens](https://ai.google.dev/gemini-api/docs/tokens) and
-  [media resolution](https://ai.google.dev/gemini-api/docs/media-resolution)
+- [Gemini tokens](https://ai.google.dev/gemini-api/docs/tokens),
+  [images](https://ai.google.dev/gemini-api/docs/image-understanding) and
+  [media resolution](https://ai.google.dev/gemini-api/docs/media-resolution?generate-content=true)
   (retrieved on December 19, 2026): from Gemini 3 on an image costs 1,120 tokens,
   or the published number of the `mediaResolution` that the file or the request
-  sets. Earlier models use 258 tokens for each tile of 768 x 768 pixels.
+  sets. For earlier models the pages do not agree. So 258 tokens count as input,
+  and the rest of the tiles (258 tokens each) as an allowance. The side of a tile
+  is the short side of the image divided by 1.5, from 256 to 768 pixels. `LOW` is
+  64 tokens and `MEDIUM` is 256.
 
 If patch rounding degenerates for an extremely narrow image, the estimate uses
 the selected cap. The caps bound an estimate; they do not certify that an image
@@ -68,8 +72,11 @@ tokenizer.
 
 Gemini counts 560 tokens for each PDF page, or the number of the selected
 resolution, and 258 tokens before Gemini 3. Sound in the request is an allowance
-by its size. A video is an allowance too, and so is each file with an address:
-one hour of sound or video, or 1,000 pages.
+by its size. A video is an allowance too, and so is sound, a PDF or an earlier
+model's image with an address: one hour of sound or video, 1,000 pages, or 24
+tiles. A longer video can cost more. Google bills the thought signatures that a
+client sends back, and does not publish their size: the allowance is one token for
+each 4 characters. The text of `cachedContent` counts from the first answer on.
 
 The built-in PDF reader takes the page count from the page tree, also when the
 tree is inside a compressed object stream. It reads files of up to 32 MiB and up
@@ -98,12 +105,13 @@ context hard stop, the token hard stop or `hard_block_cost_usd` only with its
 allowance is held for approval instead of refused. `yes` and `[TIP: allow=once]`
 release it; a persistent grant does not lift a dollar limit. A client that sends
 no session ID cannot answer a hold, so it needs `[TIP: allow=once]` in the
-request itself.
+request itself. Google's own clients send none. Give them the header
+`X-TokenPak-Session` with an ID for each conversation.
 
 After the first completed answer, the provider's count replaces the allowance
 for the rest of the conversation. The allowance comes back when the history is
 rewritten with the file still in it, and after a proxy restart. Only the counts
-of Anthropic and OpenAI themselves do this. A gateway or a custom provider can
+of Anthropic, OpenAI and Google themselves do this. A gateway or a custom provider can
 count the text alone, so the guard asks for each request with such a file.
 
 ### Other content

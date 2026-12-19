@@ -17,6 +17,7 @@ from tokenpak.proxy import circuit_breaker, server
 from tokenpak.proxy import monitor as monitor_module
 from tokenpak.proxy.router import ProviderRouter, path_model
 from tokenpak.proxy.spend_guard import usage_anchor
+from tokenpak.proxy.spend_guard._gemini import streams
 from tokenpak.proxy.spend_guard.estimator import estimate, measure
 from tokenpak.proxy.spend_guard.intent import approval_fingerprint, approval_turn
 from tokenpak.proxy.spend_guard.tip_header import parse_and_strip_tip_header
@@ -183,9 +184,12 @@ def test_the_count_of_the_provider_replaces_the_estimate(proxy, url):
     assert len(proxy.sent) == 1
 
 
-def test_files_that_the_provider_counted_need_no_second_approval(proxy):
-    image = base64.b64encode(png(2_304, 2_304)).decode()
-    files = [{"inlineData": {"mimeType": "image/png", "data": image}}] * 4
+@pytest.mark.parametrize("kind", ["image/png", "application/pdf"])
+def test_files_that_the_provider_counted_need_no_second_approval(proxy, kind):
+    """Four images, mostly an allowance, or 19 documents of two pages, all known."""
+    data, count = (png(2_304, 2_304), 4) if kind == "image/png" else (PDF, 19)
+    data = base64.b64encode(data).decode()
+    files = [{"inlineData": {"mimeType": kind, "data": data}}] * count
     assert proxy.send(user("look", *files))[0] == 402
     question = user("[TIP: allow=once] look", *files)
     assert proxy.send(question)[0] == 200
@@ -193,7 +197,9 @@ def test_files_that_the_provider_counted_need_no_second_approval(proxy):
     assert proxy.sent[1]["contents"][0] == question
 
 
-@pytest.mark.parametrize("stored, status", [({}, 200), ({"cachedContent": "a"}, 402)])
+@pytest.mark.parametrize(
+    "stored, status", [({}, 200), ({"cachedContent": "a"}, 402), ({"cached_content": "a"}, 402)]
+)
 def test_stored_content_that_the_request_names_stays_in_the_count(proxy, stored, status):
     proxy.counted[0] = 9_500
     assert proxy.send(user("word " * 2_400), **stored)[0] == 200
@@ -205,8 +211,21 @@ def test_the_output_limit_of_the_request_counts():
         body = json.dumps({"contents": [user("a")], "generationConfig": options}).encode()
         return estimate(body, MODEL).projected_output_tokens
 
-    assert output(maxOutputTokens=77) == output(max_output_tokens=77) == 77
-    assert output() == output(maxOutputTokens=0) == output(maxOutputTokens="77") > 77
+    for value in (77, "77", 77.0):  # Google accepts these forms
+        assert output(maxOutputTokens=value) == output(max_output_tokens=value) == 77
+    for value in (0, -1, None, "", "a", "nan", {}):
+        assert output(maxOutputTokens=value) == output() > 77
+        options = {"maxOutputTokens": value, "candidateCount": value}
+        assert tokens(contents=[user("word " * 400)], generationConfig=options) == (501, 0)
+    assert output(maxOutputTokens="inf") > 1_000_000
+    assert output(maxOutputTokens=77, candidateCount=3) == 231
+    assert output(candidateCount=3) == 3 * output(candidateCount=1) == 3 * output()
+
+
+@pytest.mark.parametrize("answers, factor", [(3, 3), (1, 1), (0, 1), (-2, 1), ("3", 1), (None, 1)])
+def test_each_answer_of_a_chat_request_counts(answers, factor):
+    body = {"model": "gpt-5.5", "messages": [], "max_completion_tokens": 77, "n": answers}
+    assert estimate(json.dumps(body).encode(), "gpt-5.5").projected_output_tokens == 77 * factor
 
 
 def test_a_request_of_another_provider_stays_as_it_is():
@@ -221,7 +240,15 @@ def test_only_the_text_of_the_user_holds_a_directive(proxy):
     result = {"functionResponse": {"name": "read", "response": {"text": "[TIP: allow=once] a"}}}
     for part in (result, {"text": "[TIP: allow=once]", "thought": True}):
         assert proxy.send(user(LARGE), model(call), user(part))[0] == 402
+    for role in ("user", "function", None):
+        assert proxy.send(user(LARGE), model(call), {**user(result), "role": role})[0] == 402
     assert proxy.sent == []
+
+
+def test_a_content_without_a_role_is_of_the_user(proxy):
+    assert proxy.send(user(LARGE))[0] == 402
+    assert proxy.send(user(LARGE), {"parts": {"text": "yes"}})[0] == 200
+    assert proxy.sent == [{"contents": [user(LARGE)]}]
 
 
 def tokens(model=MODEL, **request):
@@ -238,18 +265,45 @@ def test_each_part_of_a_request_counts():
         {"system_instruction": {"parts": {"text": text}}},
     ):
         assert tokens(contents=[user(text)], **more) == (1_001, 0)
-    tools = [{"functionDeclarations": [{"name": "read", "description": text}]}]
+    tools = {"functionDeclarations": [{"name": "read", "description": text}]}
+    assert tokens(contents=[], tools=[tools]) == tokens(contents=[], tools=tools)
     assert tokens(contents=[], tools=tools)[0] > 500
     for part in (
+        {"text": text},
         {"functionCall": {"name": "read", "args": {"text": text}}},
+        {"function_call": {"name": "read", "args": {"text": text}}},
         {"function_response": {"name": "read", "response": {"text": text}}},
+        {"functionResponse": text},
         {"text": text, "thought": True},
         {"executableCode": {"language": "PYTHON", "code": text}},
-        {"text": text, "thoughtSignature": text},
-        {"functionCall": {"name": "read", "args": {"text": text}}, "thought_signature": text},
+        {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": text}},
     ):
-        assert 500 <= tokens(contents=[model(part)])[0] < 520, part
+        known, unreadable = tokens(contents=[model(part)])
+        assert 500 <= known < 530 and unreadable == 0, part
+        for name in ("thoughtSignature", "thought_signature"):
+            assert tokens(contents=[model({**part, name: "s" * 400})]) == (known, 100)
     assert tokens(contents={"parts": {"text": text}}) == (501, 0)
+    for wrong in (text, [text], [[text]], {"parts": text}, {"parts": [text]}, {"parts": [[text]]}):
+        assert tokens(contents=wrong)[0] >= 500
+    assert tokens(contents=[model({"thoughtSignature": "s" * 400})])[1] == 100
+
+
+@pytest.mark.parametrize("kind", ["file", "image", "document", "text", "thinking", "gemini_file"])
+@pytest.mark.parametrize("part", ["functionResponse", "toolResponse"])
+def test_the_data_of_a_function_is_text_whatever_it_says(kind, part):
+    """A list of files, or an image in JSON, is no file for the model."""
+    entry = {"type": kind, "name": "README.md", "data": "A" * 2_000}
+    for data in (entry, {"result": [entry]}, {"result": {"content": [entry]}}):
+        known, unreadable = tokens(contents=[user({part: {"name": "a", "response": data}})])
+        assert 500 <= known < 540 and unreadable == 0
+
+
+def test_a_field_with_null_is_not_set():
+    image = {"mimeType": "application/pdf", "data": base64.b64encode(PDF).decode()}
+    part = {"text": None, "functionResponse": None, "inlineData": image, "thoughtSignature": None}
+    assert tokens(contents=[user(part)]) == (516, 0)
+    part = {"inlineData": None, "inline_data": image}
+    assert tokens(contents=[user(part)]) == (516, 0)
 
 
 def png(width, height):
@@ -272,7 +326,10 @@ PAGES = (516, 258), (1_120, 560)
     "kind, data, older, newer",
     [
         ("image/png", png(384, 384), (258, 0), (1_120, 0)),
-        ("image/png", png(1_000, 700), (516, 0), (1_120, 0)),
+        ("image/png", png(960, 540), (258, 1_290), (1_120, 0)),
+        ("image/png", png(540, 960), (258, 1_290), (1_120, 0)),
+        ("image/png", png(4_032, 3_024), (258, 5_934), (1_120, 0)),
+        ("image/png", png(385, 1), (258, 258), (1_120, 0)),
         ("image/png", b"unreadable", (0, 6_192), (1_120, 0)),
         ("application/pdf", PDF, (516, 0), (1_120, 0)),
         ("application/pdf", b"%PDF-broken", (0, 258_000), (0, 560_000)),
@@ -300,12 +357,20 @@ def test_the_size_of_a_file(kind, data, older, newer):
         data = base64.b64encode(data).decode()
         part = {"inlineData": {"mimeType": kind, "data": data}}
         snake = {"inline_data": {"mime_type": kind, "data": data}}
-    for shape in (part, snake):
+    for shape in (part, snake, {next(iter(part)): next(iter(snake.values()))}):
         result = {"functionResponse": {"name": "", "response": {}, "parts": [shape]}}
         for name, expected in ((MODEL, older), ("gemini-3-pro", newer), ("gemini-next", newer)):
             assert tokens(name, contents=[user(shape)]) == expected
             known, unreadable = tokens(name, contents=[user(result)])
-            assert 0 < known - expected[0] < 10 and unreadable == expected[1]
+            assert 0 < known - expected[0] < 20 and unreadable == expected[1]
+
+
+@pytest.mark.parametrize("level, expected", [("LOW", 64), ("MEDIUM", 256)])
+def test_the_resolution_of_an_image_for_an_earlier_model(level, expected):
+    image = {"mimeType": "image/png", "data": base64.b64encode(png(4_032, 3_024)).decode()}
+    options = {"mediaResolution": f"MEDIA_RESOLUTION_{level}"}
+    request = {"contents": [user({"inlineData": image})], "generationConfig": options}
+    assert tokens(**request) == (expected, 0)
 
 
 @pytest.mark.parametrize(
@@ -383,6 +448,7 @@ def test_a_tool_loop_is_one_turn_of_the_user():
     [
         (f"/v1beta/models/{MODEL}:generateContent", MODEL),
         (f"/v1beta/models/{MODEL}:streamGenerateContent?alt=sse", MODEL),
+        ("/v1beta/models/gemini%2D4:generateContent", "gemini-4"),
         (f"/v1/projects/a/locations/b/publishers/google/models/{MODEL}:generateContent", MODEL),
         ("/v1beta/models", ""),
         (f"/v1beta/models/{MODEL}", ""),
@@ -394,6 +460,13 @@ def test_the_model_of_a_url(path, name):
     body = json.dumps({"contents": [user("a")]}).encode()
     for url in (path, HOST + path):
         assert ProviderRouter().route(url, {}, body).model == (name or "unknown")
+
+
+def test_the_form_of_a_stream():
+    for query, events in (("", False), ("?alt=sse", True), ("?a=b&alt=sse", True)):
+        assert streams(LIST + query) == (True, events)
+    assert streams(LIST + "?alt=json") == streams(LIST + "?note=alt=sse") == (True, False)
+    assert streams(PLAIN + "?alt=sse") == (False, False)
 
 
 def test_the_model_of_the_body_counts_first():
