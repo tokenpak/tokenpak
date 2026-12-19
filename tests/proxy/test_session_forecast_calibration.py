@@ -777,20 +777,19 @@ def test_a_cell_of_short_sessions_keeps_a_bucket_for_each_early_turn():
         assert cal._last_turn(cell) == cal.KMAX
 
 
-def test_the_block_probability_borrows_at_the_same_depth(monkeypatch):
-    """The sessions of this cell end at turn 210. Those of other models go on."""
+@pytest.mark.parametrize("k, borrows", [(15, True), (16, False), (200, False)])
+def test_the_block_probability_of_a_long_session_is_its_own(monkeypatch, k, borrows):
+    """The sessions of this cell end before the limit. Those of another model go on."""
     cell = [
         cal.HistorySession("model-a", "unknown", _HISTORY_END, (1000.0,) * turns)
         for turns in [210] * cal.MIN_BUCKET_SESSIONS + [30] * 20
     ]
-    # These models have no turn at the depth, and their early turns count for nothing.
-    other = [cal.HistorySession("model-c", "unknown", _HISTORY_END, (1.0,) * 19 + (1e6,))] * 30
     pool = [cal.HistorySession("model-b", "unknown", _HISTORY_END, (1000.0,) * 9_000)] * 30
-    for history, crossing in ((cell, False), (cell + other, False), (cell + pool, True)):
+    for history, crossing in ((cell, False), (cell + pool, borrows)):
         forecast = _forecast(
             history,
-            spent=200_000.0,
-            k=200,
+            spent=k * 1000.0,
+            k=k,
             burn=1000.0,
             runway=_runway(300),
             monkeypatch=monkeypatch,
