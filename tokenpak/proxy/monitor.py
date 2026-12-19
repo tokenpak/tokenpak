@@ -848,6 +848,19 @@ class Monitor:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_cie_ts ON cache_invalidator_events(timestamp)")
         conn.commit()
 
+        # The build reads every stored row, so it fails on a ledger with one
+        # damaged page or without space for the sort. The ledger works without
+        # this index, so a failure must not undo the schema setup above.
+        # No timestamp column: session reads sort by id, and a second column
+        # would make SQLite sort every row of the session.
+        try:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_session ON requests(session_id)")
+        except sqlite3.Error as exc:
+            print(
+                f"[TokenPak] session index unavailable, session reads stay slow: {exc}",
+                file=sys.stderr,
+            )
+
         # Run migrations to bring DB schema up to current version
         try:
             if MIGRATION_AVAILABLE:

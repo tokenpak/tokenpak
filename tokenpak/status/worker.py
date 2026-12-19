@@ -155,11 +155,12 @@ def pending_version() -> str:
         return ""
 
 
-def refresh(directory: Path, proxy: str, routing_mode: str) -> None:
+def refresh(directory: Path, proxy: str, routing_mode: str) -> bool:
+    """Write the current session's status files; False when the proxy timed out."""
     global _last_written
     session = current_session()
     if not session:
-        return
+        return True
     snapshot = fetch_snapshot(session, proxy, routing_mode=routing_mode)
     pending = pending_version()
     # Cache key is validated by current_session before it reaches any path.
@@ -178,6 +179,7 @@ def refresh(directory: Path, proxy: str, routing_mode: str) -> None:
     if previous and previous[0] == directory and previous[1] != session:
         for suffix in (".line", ".json"):
             (cache / f"{previous[1]}{suffix}").unlink(missing_ok=True)
+    return not snapshot.timed_out
 
 
 def main() -> int:
@@ -198,18 +200,25 @@ def main() -> int:
     previous = None
     next_refresh = 0.0
     retrying = False
+    timeouts = 0
     while active and os.getppid() == parent and parent != 1:
         try:
             if not lifetime.alive():
                 break
             stamp = watch.stamp()
+            if previous is not None and stamp[0] != previous[0]:
+                retrying = False  # another session: show its status at once
+                timeouts = 0
             if time.monotonic() >= next_refresh or (stamp != previous and not retrying):
                 # Set the deadline even on failure. Failed observations keep
                 # their original expiry; sleeping never makes old data fresh.
                 next_refresh = time.monotonic() + IDLE_REFRESH_SECONDS
                 previous = stamp
-                refresh(directory, proxy, routing)
-                retrying = False
+                # The proxy finishes a read that timed out, so activity must
+                # not start one after another. One retry is allowed: the first
+                # read after a proxy start is slow, and the next one is fast.
+                timeouts = timeouts + 1 if refresh(directory, proxy, routing) is False else 0
+                retrying = timeouts > 1
         except Exception as exc:
             # This process is a disposable display boundary. Never let an
             # unexpected observation error create a busy retry loop, and never

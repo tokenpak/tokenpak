@@ -197,10 +197,12 @@ def session_cumulative_cost(
     try:
         conn = sqlite3.connect(str(p), timeout=5.0)
         try:
+            # "+" keeps the search on the timestamp index: the window is short
+            # and a session can be long.
             row = conn.execute(
                 """SELECT COALESCE(SUM(estimated_cost), 0.0)
                    FROM requests
-                   WHERE session_id = ?
+                   WHERE +session_id = ?
                      AND timestamp >= ?""",
                 (session_id, cutoff_iso),
             ).fetchone()
