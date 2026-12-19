@@ -371,6 +371,26 @@ def test_the_ledger_says_that_the_answer_is_unchanged(exchange, stream):
     assert rows == [(429, 0), (400, 1), (400, 0)]
 
 
+@pytest.mark.parametrize("exchange", ["sync"], indirect=True)
+@pytest.mark.parametrize("stream", STREAMS)
+def test_a_count_in_an_error_is_not_usage(exchange, stream):
+    """Else it would fill the limits of Spend Guard with tokens that nobody used."""
+    numbers = {"input_tokens": 1_000, "output_tokens": 5_000, "cache_read_input_tokens": 70_000}
+    huge = {**numbers, "output_tokens": 10**400}
+    for usage in (numbers, huge):
+        body = json.dumps({"type": "error", "error": {}, "usage": usage}).encode()
+        sent = {"content-type": "application/json"}
+        assert exchange((400, sent, body), stream=stream, target=ANTHROPIC).body == body
+        assert exchange.wait(), "the row comes after the answer"
+    assert monitor._stop_db_write_queue(timeout=3)
+    with closing(sqlite3.connect(exchange.ledger)) as conn:
+        rows = conn.execute(
+            "SELECT status_code, output_tokens, cache_read_tokens, provider_usage_source,"
+            " estimated_cost FROM requests"
+        ).fetchall()
+    assert rows == [(400, 0, 0, "unavailable", 0.0)] * 2
+
+
 ENCODINGS = [  # Content-Encoding, Content-Type, body, and whether it comes in chunks.
     (None, None, b"", False),
     (None, "", b"\xff\x00", True),
@@ -481,10 +501,15 @@ def test_an_error_that_is_not_json_gets_the_form_of_the_proxy(exchange):
             "Content-Type": "text/html",
             "retry-after": "7",
             "cf-ray": "1",
+            "etag": "e",
+            "digest": "d",
+            "content-md5": "m",
+            "content-language": "de",
         }
         result = exchange((status, sent, body), stream=stream, target=OPENAI)
         assert result.tried[:2] == (status, 3 if status == 429 else 1)
-        assert "content-encoding" not in result.headers
+        old = {"content-encoding", "etag", "digest", "content-md5", "content-language"}
+        assert not old & result.headers.keys()
         assert (result.headers["retry-after"], result.headers["cf-ray"]) == ("7", "1")
         types = [value for name, value in result.header_lines if name == "content-type"]
         assert types == ["application/json"]

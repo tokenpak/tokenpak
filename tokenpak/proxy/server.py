@@ -485,6 +485,9 @@ def get_upstream_inflight_snapshot() -> dict[str, int]:
 # EXCLUDED: rate limiting feeds the separate rate-limit circuit breaker.
 _CB_FAILURE_STATUSES = frozenset({500, 502, 503, 504, 529})
 
+# With the names that start with ``content-``: wrong for a body of the proxy.
+_HEADERS_OF_A_BODY = frozenset({"digest", "repr-digest", "etag", "last-modified"})
+
 
 def _cb_status_is_provider_failure(status_code: int | None) -> bool:
     """True when a completed exchange's final status is a provider failure."""
@@ -2401,7 +2404,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def _send_provider_headers(self, headers: httpx.Headers, *, new_body: bool) -> None:
         for name, value in client_headers(headers):
-            if not (new_body and name in ("content-type", "content-encoding")):
+            if not (new_body and (name.startswith("content-") or name in _HEADERS_OF_A_BODY)):
                 self.send_header(name, value)
         if new_body:
             self.send_header("Content-Type", "application/json")
@@ -4021,10 +4024,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
 
                 if should_log and is_model_request:
-                    body_for_metrics = resp_body
+                    # An error used no tokens, also when its body has a count.
+                    body_for_metrics = b"" if _is_upstream_error else resp_body
                     if "gzip" in resp.headers.get("content-encoding", ""):
                         try:
-                            body_for_metrics = gzip.decompress(resp_body)
+                            body_for_metrics = gzip.decompress(body_for_metrics)
                         except Exception:
                             pass
                     output_tokens = _extract_response_tokens(body_for_metrics)
@@ -4132,11 +4136,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
                 _cached_before = 0  # Cached by our own estimate. No provider said so.
                 try:
-                    if (
-                        _resp_status < 400
-                        and not output_tokens
-                        and _provider_usage["provider_output_tokens"] is None
-                    ):
+                    if not output_tokens and _provider_usage["provider_output_tokens"] is None:
                         output_tokens = received_output_tokens(
                             sse_observation_buffer if is_streaming else body_for_metrics,
                             streaming=is_streaming,
