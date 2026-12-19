@@ -200,7 +200,9 @@ After a refused request, some clients (Claude Code) merge your next message into
 
 `no` and `[TIP: cancel]` also work at the end of a message that the guard cannot compare, for example when you changed the held question. `yes` does not. Answer `no` there, and send your question again.
 
-Only you can approve. Claude Code marks the requests of its subagents (`x-claude-code-agent-id`), whose messages a model writes. A `yes` or an approving directive in them approves nothing. Answer in the main conversation.
+Only you can approve. Claude Code marks the requests of its subagents (`x-claude-code-agent-id`), whose messages a model writes. A `yes` or an approving directive in them approves nothing.
+
+A request of a subagent is never held. The guard refuses it, and your main conversation goes on: it gets the text of the guard as the result of the subagent. For the context limit, `[TIP: allow=15m]` or `[TIP: allow=session]` in the main conversation also counts for subagents on the same model. Let the subagent try again after it. For the other limits, change the setting.
 
 On Yes, the proxy replays the **original** held request byte-identically (with the original headers, including auth) — not the word `yes` itself.
 

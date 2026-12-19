@@ -68,18 +68,38 @@ HTTP_REPROMPT = 402
 HTTP_ESTIMATE = 200
 
 
-def block(decision: PreflightDecision, pending: PendingRequest | None = None) -> bytes:
-    """Describe a block, offering approval only when it can release the request."""
+def block(
+    decision: PreflightDecision,
+    pending: PendingRequest | None = None,
+    *,
+    subagent: bool = False,
+) -> bytes:
+    """Describe a block, offering approval only when it can release the request.
+
+    Nobody can answer in a subagent. The main conversation gets the text as its result.
+    """
     risk = decision.risk
+    requires_approval = decision.requires_approval and not subagent
     message = (
         "TIP Spend Guard blocked this request before provider send. "
         "Reply 'yes' to proceed, 'no' to cancel, or prepend "
         "'[TIP: allow=once]' to bypass."
+        if requires_approval
+        else "TIP Spend Guard blocked this request of a subagent before provider send. "
+        "An answer in the subagent cannot approve it. Raise the limit in the Spend Guard settings"
         if decision.requires_approval
         else "TIP Spend Guard blocked this request before provider send. "
         "The configured limit cannot be overridden by approval. "
         "Reduce the request or wait for usage to fall below the limit."
     )
+    if decision.requires_approval and subagent:
+        message += (
+            ", or write '[TIP: allow=15m]' in front of a message in the main conversation, and let"
+            " the subagent try again. The directive counts for subagents on the model of that"
+            " conversation."
+            if decision.reason == "projected_exceeds_context_window_percent"
+            else " and let the subagent try again."
+        )
     if risk and risk.unreadable_input_tokens:
         message += (
             f" {risk.unreadable_input_tokens:,} of the projected input tokens are an allowance"
@@ -88,8 +108,8 @@ def block(decision: PreflightDecision, pending: PendingRequest | None = None) ->
     if decision.reason == "tip_dollar_limit_unavailable":
         message += (
             " The directive has a limit in dollars, and this setup counts only tokens"
-            " (accounting_basis: provider_tokens). Use max=Nk_tokens, or reply 'yes' to send"
-            " the request without the limit."
+            " (accounting_basis: provider_tokens). Use max=Nk_tokens"
+            + ("." if subagent else ", or reply 'yes' to send the request without the limit.")
         )
     payload = {
         "error": {
@@ -104,11 +124,11 @@ def block(decision: PreflightDecision, pending: PendingRequest | None = None) ->
             "model": risk.model if risk else None,
             "pending_id": pending.pending_id if pending else None,
             "expires_at": pending.expires_at if pending else None,
-            "requires_approval": decision.requires_approval,
-            "approval_prompt": "Proceed? Yes / No" if decision.requires_approval else None,
-            "retryable": decision.requires_approval,
+            "requires_approval": requires_approval,
+            "approval_prompt": "Proceed? Yes / No" if requires_approval else None,
+            "retryable": requires_approval,
             "recovery_status": "user_action_required"
-            if decision.requires_approval
+            if requires_approval
             else "operator_action_required",
         }
     }
