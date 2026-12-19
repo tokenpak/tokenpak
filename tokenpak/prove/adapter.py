@@ -261,35 +261,28 @@ def _get_provider(name: str) -> _ProviderConfig:
 def _get_model_rates(
     provider: str, model: str, input_tokens: int | None = None
 ) -> dict[str, float]:
-    """Get pricing rates for a model and a prompt size, with prefix fallback."""
-    reg = _get_provider(provider)
-    models = reg.get("models", {})
-    key = model if model in models else next((key for key in models if model.startswith(key)), None)
-    if key is None:
-        # A model that is only in the catalog, such as a newer one.
-        info = _get_registry().resolve(model).for_prompt(input_tokens)
-        if info.source != "seed" or info.provider != provider:
-            return {"input": 3.0, "output": 15.0, "cached": 0.30}
-        cache_read = info.cache_read_per_mtok
-        return {
-            "input": info.input_per_mtok,
-            "output": info.output_per_mtok,
-            "cached": info.input_per_mtok if cache_read is None else cache_read,
-        }
+    """Get pricing rates for a model and a prompt size, with prefix fallback.
 
-    rates = models[key]
+    The row of the catalog counts, except when the user's file or a longer name in
+    the built-in list is closer to the model.
+    """
+    models = _get_provider(provider).get("models", {})
+    key = max((key for key in models if model.startswith(key)), key=len, default="")
     if key in _load_user_providers().get(provider, {}).get("models", {}):
-        return rates
+        return models[key]
 
-    info = _get_registry().resolve(key)
-    if info.source != "seed" or (key != info.model_id and key not in info.aliases):
-        return rates
+    info = _get_registry().resolve(model)
+    if key and len(info.model_id) <= len(key):
+        info = _get_registry().resolve(key)
+        if key not in (info.model_id, *info.aliases):
+            return models[key]
+    if info.source != "seed" or (not key and info.provider != provider):
+        return models.get(key, {"input": 3.0, "output": 15.0, "cached": 0.30})
+    info = info.for_prompt(input_tokens)
     cache_read = info.cache_read_per_mtok
-    return {
-        "input": info.input_per_mtok,
-        "output": info.output_per_mtok,
-        "cached": rates["cached"] if cache_read is None else cache_read,
-    }
+    if cache_read is None:
+        cache_read = models[key]["cached"] if key else info.input_per_mtok
+    return {"input": info.input_per_mtok, "output": info.output_per_mtok, "cached": cache_read}
 
 
 def list_providers() -> list[dict[str, object]]:
