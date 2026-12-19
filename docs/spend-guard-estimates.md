@@ -2,7 +2,7 @@
 title: Media estimates and context approvals
 rung: 2
 audience: Developers using Spend Guard in coding agent sessions
-updated: 2026-12-18
+updated: 2026-12-19
 status: current
 ---
 
@@ -45,6 +45,11 @@ The formulas below follow provider documentation retrieved on December 18, 2026:
   tokens (`gpt-4o-mini`). The guide gives no rule for a model that it does not
   list. A GPT model with a version number of 5.6 or higher gets the rules of
   `gpt-6-astra`; other unlisted models get an allowance of 48,169 tokens.
+- [Gemini tokens](https://ai.google.dev/gemini-api/docs/tokens) and
+  [media resolution](https://ai.google.dev/gemini-api/docs/media-resolution)
+  (retrieved on December 19, 2026): from Gemini 3 on an image costs 1,120 tokens,
+  or the published number of the `mediaResolution` that the file or the request
+  sets. Earlier models use 258 tokens for each tile of 768 x 768 pixels.
 
 If patch rounding degenerates for an extremely narrow image, the estimate uses
 the selected cap. The caps bound an estimate; they do not certify that an image
@@ -60,6 +65,11 @@ text size, so only the cost of a small page image counts as known there. The
 `detail` of the file selects the image cost: without it, `high` from GPT-5.6 on
 and `low` for earlier models. This is a conservative estimate, not an exact PDF
 tokenizer.
+
+Gemini counts 560 tokens for each PDF page, or the number of the selected
+resolution, and 258 tokens before Gemini 3. Sound in the request is an allowance
+by its size. A video is an allowance too, and so is each file with an address:
+one hour of sound or video, or 1,000 pages.
 
 The built-in PDF reader takes the page count from the page tree, also when the
 tree is inside a compressed object stream. It reads files of up to 32 MiB and up
@@ -118,10 +128,10 @@ max(structural input estimate without files that the provider already counted,
 ```
 
 Anthropic total input includes input, cache-read and cache-creation tokens.
-OpenAI input totals already include cached tokens. Chat Completions responses
+OpenAI and Gemini input totals already include cached tokens. Chat Completions responses
 that report `prompt_tokens` establish anchors too; a streamed one does so only
 when the client asks for usage (`stream_options.include_usage`). Only
-successful, complete responses of Anthropic and OpenAI establish anchors; failed
+successful, complete responses of Anthropic, OpenAI and Google establish anchors; failed
 responses, incomplete streams and responses of a gateway or a custom provider do
 not.
 
@@ -193,7 +203,7 @@ approval releases it. An estimator error blocks the request before provider send
 
 Put a TIP directive at the start of the first text segment in the **latest user
 turn**. Segments with only `<system-reminder>` or `<task-notification>` content do
-not count. This applies to Anthropic messages and Responses input. If the client
+not count. This applies to Anthropic messages, Responses input and Gemini contents. If the client
 merges your message into the held question, the start of your message counts.
 
 - `yes` approves one unexpired held request. The proxy replays its original

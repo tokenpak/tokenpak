@@ -237,7 +237,7 @@ A script can send the same directive and text many times, with other data behind
 
 Mid-sentence `[TIP: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
 
-The answer to `estimate`, `cancel` and `No` has the format of the provider (Messages, Chat Completions or Responses, streamed or not), so every client can show it. Its `spend_guard` field has the details; a streamed answer has only the text. The header `X-TokenPak-Spend-Guard` is `estimate` or `cancel`. A request in another format gets HTTP 402 with the text as its error message.
+The answer to `estimate`, `cancel` and `No` has the format of the provider (Messages, Chat Completions, Responses or Gemini `generateContent`, streamed or not), so every client can show it. Its `spend_guard` field has the details; a streamed answer has only the text. The header `X-TokenPak-Spend-Guard` is `estimate` or `cancel`. A request in another format gets HTTP 402 with the text as its error message.
 
 Unknown directives are gracefully ignored (warning row in the audit log) so future TIP revisions remain backwards-compatible.
 

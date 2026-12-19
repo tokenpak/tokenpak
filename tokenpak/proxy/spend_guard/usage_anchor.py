@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import Any, Mapping
 
+from ._gemini import _get, guard_view
 from .intent import human_block
 
 __all__: list[str] = []
@@ -104,7 +105,7 @@ def _parts(history: list[Any]) -> Iterator[tuple[object, int, int]]:
         blocks = [content] if isinstance(content, str) else content
         for number, block in enumerate(blocks, 1):
             text = block
-            if isinstance(block, dict) and block.get("type") in _TEXT_TYPES:
+            if isinstance(block, dict) and block.get("type", "text") in _TEXT_TYPES:
                 if not block.keys() - {"type", "text", "cache_control"}:
                     text = block.get("text")
             if isinstance(text, str):
@@ -240,6 +241,7 @@ def _shape(body: bytes) -> tuple[dict[str, Any], str, list[Any]]:
     parsed = json.loads(body)
     if not isinstance(parsed, dict):
         raise ValueError("request is not an object")
+    parsed = guard_view(parsed)
     field = "messages" if "messages" in parsed else "input"
     history = parsed.get(field)
     if isinstance(history, str):
@@ -264,9 +266,9 @@ def _continues_stored_history(parsed: dict[str, Any]) -> bool:
 
 def _refers_to_stored_input(parsed: dict[str, Any], history: list[Any]) -> bool:
     """Whether the request names content by ID that the provider fills in."""
-    return isinstance(parsed.get("prompt"), dict) or any(
-        isinstance(item, dict) and item.get("type") == "item_reference" for item in history
-    )
+    if isinstance(parsed.get("prompt"), dict) or _get(parsed, "cachedContent"):
+        return True
+    return any(isinstance(item, dict) and item.get("type") == "item_reference" for item in history)
 
 
 def _appended(
@@ -327,15 +329,15 @@ def _other_history(anchor: UsageAnchor, current: int, *, refers: bool) -> tuple[
 
 
 def stream_finished(sse_bytes: bytes) -> bool:
-    """Whether an OpenAI Chat stream reached its end. It has no final event type."""
+    """Whether an OpenAI Chat or Gemini stream reached its end. They have no final event type."""
     from tokenpak.proxy.streaming import iter_sse_events
 
-    if not re.search(rb"(?m)^data:\s*\[DONE\]\s*$", sse_bytes[-1024:]):
-        return False
+    done = re.search(rb"(?m)^data:\s*\[DONE\]\s*$", sse_bytes[-1024:])
+    field, reason = ("choices", "finish_reason") if done else ("candidates", "finishReason")
     for event in iter_sse_events(sse_bytes):
-        choices = event.get("choices") if isinstance(event, dict) else None
+        choices = event.get(field) if isinstance(event, dict) else None
         if isinstance(choices, list) and any(
-            isinstance(choice, dict) and choice.get("finish_reason") for choice in choices
+            isinstance(choice, dict) and choice.get(reason) for choice in choices
         ):
             return True
     return False
@@ -344,11 +346,13 @@ def stream_finished(sse_bytes: bytes) -> bool:
 def _observed_input(usage: Mapping[str, object], provider: str) -> int:
     """Total input that the provider counted, or 0 when the usage does not say.
 
-    Anthropic cache buckets are disjoint input; OpenAI's input total already
-    includes cached input.
+    Anthropic cache buckets are disjoint input; the input total of OpenAI and
+    Google already includes cached input.
     """
     if provider == "anthropic":
         names = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    elif provider == "google":
+        names = ("promptTokenCount",)
     elif "input_tokens" in usage:
         names = ("input_tokens",)
     else:
@@ -385,7 +389,7 @@ def record_completed(
         not session_id
         or not model
         or not usage
-        or provider not in ("anthropic", "openai", "openai-codex")
+        or provider not in ("anthropic", "openai", "openai-codex", "google")
     ):
         return
     total = _observed_input(usage, provider)

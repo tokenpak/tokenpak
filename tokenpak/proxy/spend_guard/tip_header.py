@@ -20,6 +20,7 @@ import json
 import re
 from typing import Callable, Optional
 
+from ._gemini import guard_view
 from .contracts import TIPDirective
 
 # ---------------------------------------------------------------------------
@@ -195,8 +196,8 @@ def parse_and_strip_tip_header(body: bytes, start: int = 0) -> tuple[Optional[TI
     ``start``, the position of a reply that is merged into the held question, it
     is the last segment behind that position. ``cancel`` always counts in the last one.
 
-    Operates on parsed Anthropic ``/v1/messages`` and OpenAI Responses
-    ``/v1/responses`` request shapes. For other shapes, attempts a
+    Operates on parsed Anthropic ``/v1/messages``, OpenAI Responses
+    ``/v1/responses`` and Gemini request shapes. For other shapes, attempts a
     leading-prefix strip on the decoded body and re-encodes.
 
     Returns ``(directive, modified_body)``. ``modified_body is body``
@@ -216,7 +217,7 @@ def parse_and_strip_tip_header(body: bytes, start: int = 0) -> tuple[Optional[TI
     if not isinstance(body_json, dict):
         return None, body
 
-    msgs = body_json.get("messages") or []
+    msgs = guard_view(body_json).get("messages") or []
     if not isinstance(msgs, list):
         msgs = []
 
