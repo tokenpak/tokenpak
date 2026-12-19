@@ -68,7 +68,6 @@ class RequestAccounting:
         self.tokens = None
         self.credential_kind = None
         self.price = None
-        self.force = False
         self.session_id = _resolve_session_id(headers, "")
         self.agent_id = _resolve_agent_id(headers)
         if not self.config.enabled or not self.config.reservations_enabled:
@@ -103,19 +102,6 @@ class RequestAccounting:
         # The final provider body receives the durable rolling check. Early
         # TIP/pending/context policy still runs, without a second local hold.
         return replace(self.config, rolling_caps_enabled=False)
-
-    def observe_outcome(self, outcome) -> None:
-        """Let the directive that preflight applied skip the durable rolling check.
-
-        Only preflight knows which directive counts. The message can have an older
-        one that is spent (tool loops and clients that merge messages send it again),
-        and the durable check must not skip for that.
-        """
-        directive = getattr(outcome, "tip", None)
-        if directive is not None:
-            self.force = bool(directive.bypass or directive.allow_scope is not None)
-        if getattr(outcome, "tip_spent", False) is True:
-            self.force = False
 
     def admit(self, body: bytes, model: str, request_id: str, headers) -> GuardOutcome | None:
         if self.store is None:
@@ -233,7 +219,6 @@ class RequestAccounting:
             projection=projection,
             caps=caps,
             ttl_seconds=self.config.reservation_ttl_seconds,
-            force=self.force,
         )
         if breach:
             payload = {
@@ -353,8 +338,8 @@ class RequestAccounting:
             )
             self.price = price
         except (ValueError, TypeError, OverflowError):
-            # Preserve ordinary scalar telemetry with no receipt. Durable
-            # monetary admission and native eligibility reject unpriced rows.
+            # Preserve ordinary scalar telemetry with no receipt. The guard
+            # snapshot rejects unpriced rows.
             return None
         return price
 
@@ -420,7 +405,8 @@ class RequestAccounting:
         if self.store is None or self._finished:
             return
         try:
-            if self.ref is not None and self.attempts == 0:
+            strict = self.config.accounting_basis == "provider_tokens"
+            if self.ref is not None and self.attempts <= (0 if strict else self.unreached):
                 self.store.release_unsent(self.ref)
             self.store.finish_request(self.coverage_id)
             self._finished = True

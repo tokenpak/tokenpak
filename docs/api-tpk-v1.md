@@ -104,16 +104,18 @@ agent dimensions are null while overall caps still apply.
 has finished and its monitor row has committed. In-progress requests, unknown
 usage, retries with unmeasured attempts, unsupported forwarding, alternate
 backends and opaque tunnels prevent complete evidence. Missing cache counts
-are not assumed to be zero. Expired unresolved reservations make accounting
-unavailable; expiry does not prove that no spend occurred. The configured
+are not assumed to be zero. Expired unresolved reservations make this snapshot
+unavailable; expiry does not prove that no spend occurred. They do not stop
+later requests (see [Rolling caps](spend-guard.md#rolling-caps)). The configured
 domain does not measure traffic sent outside these proxy instances. A true
 flag supplies guard accounting evidence only; economic recommendations and
 confirmation still need their own complete, fresh inputs.
 
-Completed reservation and request metadata is retained for 30 days by default,
-or the rolling window if longer. Cleanup happens during writes. Each table has
-a default limit of 100,000 records; exhaustion refuses new admission without
-discarding unresolved history. Configure `reservation_history_seconds` and
+Reservation and request metadata is retained for 30 days by default, or the
+rolling window if longer. For an unresolved reservation, the time starts when it
+expires. Cleanup happens during writes. Each table has a default limit of 100,000
+records for each ledger. A full table first gives up the records that are older than the rolling
+window, and then refuses new admission. Configure `reservation_history_seconds` and
 `reservation_max_records` in the `spend_guard` block to change these limits.
 `reservation_ttl_seconds` defaults to 600; its environment override is
 `TOKENPAK_SPEND_GUARD_RESERVATION_TTL`. The feature switch also accepts

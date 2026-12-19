@@ -153,12 +153,8 @@ class GuardOutcome:
     retry_after_seconds: Optional[int] = None
     # True when the request carried a one-request TIP directive (``allow=once``,
     # ``bypass`` or a ``max=`` ceiling) that an earlier request of the same
-    # user turn already used. The directive authorizes nothing further, so the
-    # durable reservation check must not read it as a force override.
+    # user turn already used. The directive authorizes nothing further.
     tip_spent: bool = False
-    # The directive of this request. Only the guard can find one that the client
-    # merged into the held question, because it knows the question.
-    tip: Optional[TIPDirective] = None
 
     @classmethod
     def passthrough(cls, body: bytes) -> "GuardOutcome":

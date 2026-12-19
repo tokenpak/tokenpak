@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A spent one-request TIP directive does not force past durable rolling caps.
-
-OpenAI Chat and Responses tool loops resend the user turn, so the directive is
-parsed again from every loop request. Preflight consumes it on the first
-request (TPK-015); the durable reservation check reads the raw body too and
-must not treat the spent directive as a force override on later requests.
-"""
+"""What the client gets when the store of the durable reservations has a fault."""
 
 import json
 import sqlite3
@@ -18,7 +12,6 @@ import pytest
 
 from tokenpak.proxy import circuit_breaker, monitor, server
 from tokenpak.proxy.spend_guard import usage_anchor
-from tokenpak.proxy.spend_guard.contracts import GuardOutcome
 from tokenpak.proxy.spend_guard.request_accounting import RequestAccounting
 
 MODEL = "claude-sonnet-4-6"
@@ -41,7 +34,7 @@ def proxy_domain(tmp_path, monkeypatch):
                     "rolling_caps_enabled": True,
                     "rolling_caps_per_agent_max_cost_usd": 0,
                     "rolling_caps_per_fleet_max_cost_usd": 0,
-                    # Every request exceeds this cap unless a directive forces it.
+                    # Every request exceeds this cap.
                     "rolling_caps_per_fleet_max_tokens_total": 1,
                 }
             }
@@ -112,116 +105,18 @@ def proxy_domain(tmp_path, monkeypatch):
     usage_anchor.reset_for_testing()
 
 
-def _chat_loop(turns, tip="[TIP: allow=once] "):
-    messages = [{"role": "user", "content": f"{tip}synthetic input"}]
-    for i in range(turns - 1):
-        messages += [
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    {
-                        "id": f"call_{i}",
-                        "type": "function",
-                        "function": {"name": "read", "arguments": "{}"},
-                    }
-                ],
-            },
-            {"role": "tool", "tool_call_id": f"call_{i}", "content": "ok"},
-        ]
-    return {"model": MODEL, "max_tokens": 16, "messages": messages}
+REQUEST = {
+    "model": MODEL,
+    "max_tokens": 16,
+    "messages": [{"role": "user", "content": "synthetic input"}],
+}
 
 
-def test_rolling_cap_refuses_an_unforced_request(proxy_domain):
+def test_rolling_cap_refuses_the_request(proxy_domain):
     send, received = proxy_domain
-    status, _ = send(_chat_loop(1, tip=""))
+    status, _ = send(REQUEST)
     assert status != 200
     assert received == []
-
-
-@pytest.mark.parametrize("tip", ["[TIP: allow=once] ", "[TIP: bypass=on] "])
-def test_spent_directive_does_not_force_a_later_tool_loop_request(proxy_domain, tip):
-    send, received = proxy_domain
-    status, body = send(_chat_loop(1, tip))
-    assert status == 200, body
-    assert len(received) == 1
-    for turns in (2, 3):
-        status, body = send(_chat_loop(turns, tip))
-        assert status != 200, body
-    assert len(received) == 1
-
-
-def test_persistent_grant_still_forces_every_request(proxy_domain):
-    send, received = proxy_domain
-    for turns in (1, 2):
-        status, body = send(_chat_loop(turns, "[TIP: allow=15m] "))
-        assert status == 200, body
-    assert len(received) == 2
-
-
-@pytest.mark.parametrize("tip", ["[TIP: allow=once] ", "[TIP: bypass=on] ", "[TIP: allow=15m] "])
-@pytest.mark.parametrize("before", [[], ["<system-reminder>today</system-reminder>"]])
-def test_a_message_behind_a_used_directive_is_not_forced(proxy_domain, monkeypatch, tip, before):
-    """A client merges it there, for example after an error of the provider."""
-    send, received = proxy_domain
-    monkeypatch.setattr(
-        "tokenpak.proxy.spend_guard._context_window.get_model_max_context", lambda _: 10_000
-    )
-
-    def merged(*texts):
-        blocks = [{"type": "text", "text": text} for text in (*before, *texts)]
-        return {"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": blocks}]}
-
-    question = tip + "x" * 36_000
-    assert send(merged(question))[0] == 200
-    assert len(received) == 1
-    for texts in (["next"], ["next\n", "yes"], ["next\n", "yes\n", "yes"]):
-        status, body = send(merged(question + "\n", *texts))
-        assert status != 200, body
-    assert len(received) == 1
-
-
-def test_a_merged_directive_forces_its_own_request(proxy_domain, monkeypatch):
-    send, received = proxy_domain
-    monkeypatch.setattr(
-        "tokenpak.proxy.spend_guard._context_window.get_model_max_context", lambda _: 10_000
-    )
-    blocks = [{"type": "text", "text": "x" * 36_000}]
-    request = {"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": blocks}]}
-    assert send(request)[0] == 402
-    blocks.append({"type": "text", "text": "[TIP: allow=once] go"})
-    assert send(request)[0] == 200
-    assert len(received) == 1
-
-
-def _accounting(force):
-    accounting = object.__new__(RequestAccounting)
-    accounting.force = force
-    return accounting
-
-
-@pytest.mark.parametrize(
-    ("outcome", "expected"),
-    [
-        (GuardOutcome(kind="forward", tip_spent=True), False),
-        (GuardOutcome(kind="forward_modified", tip_spent=True), False),
-        (GuardOutcome(kind="forward"), True),
-        (SimpleNamespace(kind="forward"), True),  # an outcome without the field
-        (SimpleNamespace(kind="forward", tip_spent=1), True),
-        (SimpleNamespace(kind="forward", tip_spent="yes"), True),
-        (SimpleNamespace(kind="forward", tip_spent=None), True),
-    ],
-)
-def test_observe_outcome_drops_force_only_for_a_spent_directive(outcome, expected):
-    accounting = _accounting(True)
-    accounting.observe_outcome(outcome)
-    assert accounting.force is expected
-
-
-def test_observe_outcome_never_grants_force():
-    accounting = _accounting(False)
-    accounting.observe_outcome(GuardOutcome(kind="forward", tip_spent=False))
-    assert accounting.force is False
 
 
 @pytest.mark.parametrize("stage", ["admit", "__init__"])
@@ -235,7 +130,7 @@ def test_lock_in_durable_accounting_is_a_retryable_503(proxy_domain, monkeypatch
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(RequestAccounting, stage, locked)
-    status, body = send(_chat_loop(1, tip=""))
+    status, body = send(REQUEST)
     assert status == 503, body
     assert ("Retry-After", "5") in send.headers
     error = json.loads(body)["error"]
@@ -254,7 +149,7 @@ def test_other_durable_accounting_faults_stay_a_final_402(proxy_domain, monkeypa
         raise exc
 
     monkeypatch.setattr(RequestAccounting, "admit", broken)
-    status, body = send(_chat_loop(1, tip=""))
+    status, body = send(REQUEST)
     assert status == 402, body
     assert not [h for h in send.headers if h[0].lower() == "retry-after"]
     assert json.loads(body)["error"]["retryable"] is False
