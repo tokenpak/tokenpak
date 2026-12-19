@@ -261,17 +261,10 @@ def test_an_answer_of_the_guard_continues_the_conversation(proxy_domain, stream,
     assert said.startswith("Spend Guard") and "Nothing was sent." in said
 
 
-def test_a_merged_directive_reaches_the_reservation(proxy_domain, monkeypatch):
+def test_a_merged_approval_passes_the_reservation(proxy_domain):
     """An approved request must not stop at the durable check."""
     send, received, behavior = proxy_domain
     behavior["usage"] = {"cache_read_input_tokens": 600}
-    forced, reserve = [], ReservationStore.reserve
-
-    def record(self, **values):
-        forced.append(values["force"])
-        return reserve(self, **values)
-
-    monkeypatch.setattr(ReservationStore, "reserve", record)
     question = _user(FILE_ID, _text("read this"))
     assert send(messages=[question])[0] == 402
     for reply in ("[TIP: allow=once] go", "yes"):
@@ -280,7 +273,7 @@ def test_a_merged_directive_reaches_the_reservation(proxy_domain, monkeypatch):
         usage_anchor.reset_for_testing()
         if len(received) == 1:
             assert send(messages=[question])[0] == 402
-    assert forced == [True, False]
+    assert len(received) == 2
 
 
 def test_a_background_request_does_not_bring_the_question_back(proxy_domain):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -181,6 +182,16 @@ def test_failed_or_mismatched_usage_retains_unresolved_hold(domain):
         ).fetchone() == ("active", None)
 
 
+def test_an_expired_hold_stops_token_mode(domain):
+    """Its caps are strict: while the window has unknown usage, no request may pass."""
+    store, _ = domain
+    begin(store)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE budget_reservations SET expires_at=?", (time.time() - 1,))
+    with pytest.raises(ReservationUnavailable, match="expired"):
+        begin(store, request_id="request-b")
+
+
 def test_missing_completion_flag_never_turns_into_legacy_price_coverage(domain):
     store, monitor = domain
     coverage, ref, _ = begin(store)
@@ -200,7 +211,7 @@ def test_basis_is_permanently_bound_without_reclassifying_existing_rows(domain):
         ReservationStore(store.path, monitor.db_path).begin_request("session-b", "owner-b")
 
 
-def test_token_mode_refuses_force_and_monetary_caps_before_reserving(domain):
+def test_token_mode_refuses_monetary_caps_before_reserving(domain):
     store, _ = domain
     for updates in (
         {"per_fleet_max_cost_usd": 1},
@@ -209,16 +220,6 @@ def test_token_mode_refuses_force_and_monetary_caps_before_reserving(domain):
     ):
         with pytest.raises(ReservationUnavailable):
             begin(store, policy=caps(**updates))
-    with pytest.raises(ReservationUnavailable):
-        store.reserve(
-            session_id="s",
-            agent_id="",
-            owner_instance_id="o",
-            request_id="r",
-            projection=Projection(1, 1, 1, 1),
-            caps=caps(),
-            force=True,
-        )
     with sqlite3.connect(store.path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM budget_reservations").fetchone()[0] == 0
 

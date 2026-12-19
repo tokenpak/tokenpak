@@ -147,12 +147,9 @@ def evaluate(
 
     Returns a :class:`GuardOutcome` the proxy hook will interpret. A
     forwarded outcome whose request carried a one-request TIP directive that
-    an earlier request of its user turn already used has ``tip_spent`` set,
-    so the durable reservation check does not treat the directive as a
-    force override either.
+    an earlier request of its user turn already used has ``tip_spent`` set.
     """
     spent: list[bool] = []
-    tips: list[TIPDirective] = []
     outcome = _evaluate(
         body,
         model,
@@ -161,11 +158,9 @@ def evaluate(
         config=config,
         target_url=target_url,
         _spent=spent,
-        _tips=tips,
     )
     if spent and outcome.kind in ("forward", "forward_modified", "replay"):
         outcome.tip_spent = True
-    outcome.tip = tips[0] if tips else None
     return outcome
 
 
@@ -178,7 +173,6 @@ def _evaluate(
     config: Optional[SpendGuardConfig],
     target_url: str,
     _spent: list[bool],
-    _tips: list[TIPDirective],
     _tip_claimed: bool = False,
 ) -> GuardOutcome:
     """Run the full pre-send pipeline (see :func:`evaluate`).
@@ -234,8 +228,6 @@ def _evaluate(
             first, stripped = parse_and_strip_tip_header(forward_body)
             if first is not None and not first.cancel:
                 reply_at, tip_directive, forward_body = 0, first, stripped
-        if tip_directive is not None:
-            _tips.append(tip_directive)
     except ImportError:
         pass
     except Exception as e:
@@ -304,7 +296,6 @@ def _evaluate(
             config=cfg,
             target_url=target_url,
             _spent=_spent,
-            _tips=_tips,
             _tip_claimed=True,
         )
 

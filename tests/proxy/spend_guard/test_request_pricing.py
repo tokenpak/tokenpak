@@ -152,7 +152,7 @@ def test_monitor_commits_price_with_money_and_settles(domain, synchronous):
 
 
 @pytest.mark.parametrize("receipt", [None, "{}", '{"x": 1e999}'])
-def test_unknown_history_cannot_admit_money_or_claim_eligible(domain, receipt):
+def test_unknown_history_cannot_claim_eligible(domain, receipt):
     store, monitor = domain
     coverage = store.begin_request("session-a", "instance-a")
     ref, _ = _reserve(store)
@@ -161,8 +161,12 @@ def test_unknown_history_cannot_admit_money_or_claim_eligible(domain, receipt):
     store.finish_request(coverage)
     with sqlite3.connect(monitor.db_path) as conn:
         conn.execute("UPDATE requests SET guard_price_json=?", (receipt,))
-    with pytest.raises(ReservationUnavailable, match="monetary pricing"):
-        _reserve(store)
+    if receipt is None:  # most answers have no receipt, and their cost counts
+        assert _reserve(store, caps=_caps(per_fleet_max_cost_usd=9))[0]
+        assert _reserve(store, caps=_caps(per_fleet_max_cost_usd=9))[1]
+    else:
+        with pytest.raises(ReservationUnavailable, match="monetary pricing"):
+            _reserve(store)
     # Count-only admission is distinct from certifying the recorded money.
     assert _reserve(store, caps=_caps(per_fleet_max_tokens_total=100))[0]
     snapshot = store.snapshot("session-a", 3600)
@@ -181,6 +185,7 @@ def test_unknown_history_cannot_admit_money_or_claim_eligible(domain, receipt):
         ("cache_creation_tokens", 1),
         ("cache_read_tokens", 0),
         ("output_tokens", 1),
+        ("guard_price_json", synthetic_price().to_json() + " " * 20_000),
     ],
 )
 def test_edited_row_cannot_reuse_price_binding(domain, column, value):
@@ -189,7 +194,7 @@ def test_edited_row_cannot_reuse_price_binding(domain, column, value):
     _log(monitor, ref)
     with sqlite3.connect(monitor.db_path) as conn:
         conn.execute(f"UPDATE requests SET {column}=?", (value,))
-    with pytest.raises(ReservationUnavailable, match="monetary pricing is invalid"):
+    with pytest.raises(ReservationUnavailable, match="monetary pricing is in(valid|complete)"):
         _reserve(store)
 
 
@@ -283,7 +288,6 @@ def test_admission_includes_one_hour_and_long_context_rates(domain, monkeypatch)
         "agent-a",
         "instance-a",
     )
-    accounting.force = False
     accounting.config = SpendGuardConfig(
         rolling_caps_per_fleet_max_cost_usd=0.0014, rolling_caps_per_agent_max_cost_usd=0
     )

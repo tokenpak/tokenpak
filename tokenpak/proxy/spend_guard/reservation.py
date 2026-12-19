@@ -4,7 +4,12 @@
 The request ledger remains the recorded usage source. Its fresh baseline is
 read *after* the reservation write lock is acquired; a caller cannot pass an
 older baseline into admission. Committed usage must become visible before a
-hold is settled. Expired holds retain their unresolved history.
+hold is settled.
+
+Admission counts what is known: the ledger row of a request once it exists, and
+before that its projection until the time limit of the hold. A request with
+unknown usage must not stop all later ones. The snapshot is stricter: usage
+that is not complete makes its evidence ineligible.
 """
 
 from __future__ import annotations
@@ -296,35 +301,42 @@ def _generation_changed(conn: sqlite3.Connection, ledger_key: str) -> None:
 def _maintain_history(
     conn, ledger_key: str, window_seconds: int, history_seconds: int, max_records: int
 ) -> None:
-    """Bound completed metadata during writes; unresolved evidence is retained."""
-    cutoff = time.time() - max(history_seconds, window_seconds)
+    """Bound the metadata during writes.
+
+    A full store first gives up the history that no cap can need any more, and
+    only then refuses. The age of an unresolved hold starts at its time limit.
+    """
+    now = time.time()
+    cutoffs = (now - max(history_seconds, window_seconds), now - window_seconds)
     deleted = 0
     for prune_sql, count_sql in (
         (
             "DELETE FROM budget_reservations WHERE reservation_id IN "
             "(SELECT reservation_id FROM budget_reservations WHERE ledger_key=? "
-            "AND status IN ('settled', 'released') AND settled_at < ? LIMIT 1000)",
+            "AND CASE WHEN status IN ('settled', 'released') THEN settled_at "
+            "ELSE expires_at END < ? LIMIT 1000)",
             "SELECT COUNT(*) FROM (SELECT 1 FROM budget_reservations LIMIT ?)",
         ),
         (
             "DELETE FROM budget_guard_coverage WHERE coverage_id IN "
             "(SELECT coverage_id FROM budget_guard_coverage WHERE ledger_key=? "
-            "AND state IN ('recorded', 'unsent') AND ended_at < ? LIMIT 1000)",
+            "AND COALESCE(ended_at, started_at) < ? LIMIT 1000)",
             "SELECT COUNT(*) FROM (SELECT 1 FROM budget_guard_coverage LIMIT ?)",
         ),
     ):
-        deleted += conn.execute(
-            prune_sql,
-            (ledger_key, cutoff),
-        ).rowcount
-        size = conn.execute(count_sql, (max_records,)).fetchone()[0]
-        if size >= max_records:
+        for cutoff in cutoffs:
+            deleted += conn.execute(prune_sql, (ledger_key, cutoff)).rowcount
+            size = conn.execute(count_sql, (max_records,)).fetchone()[0]
+            if size < max_records:
+                break
+        else:
             raise ReservationUnavailable("reservation metadata capacity exhausted")
     if deleted:
         _generation_changed(conn, ledger_key)
 
 
 def _validate_recorded_rows(conn, cutoff):
+    """Refuse counts that no sum may contain, whoever wrote them."""
     invalid = conn.execute(
         "SELECT 1 FROM requests WHERE timestamp >= ? AND ("
         "estimated_cost IS NULL OR estimated_cost < 0 OR "
@@ -337,6 +349,9 @@ def _validate_recorded_rows(conn, cutoff):
     ).fetchone()
     if invalid:
         raise ReservationUnavailable("recorded usage contains unmeasurable values")
+
+
+def _validate_complete_rows(conn, cutoff):
     if conn.execute(
         "SELECT 1 FROM requests WHERE timestamp >= ? AND guard_reservation_id != '' "
         "AND guard_usage_complete != 1 LIMIT 1",
@@ -345,21 +360,27 @@ def _validate_recorded_rows(conn, cutoff):
         raise ReservationUnavailable("recorded reservation usage is incomplete")
 
 
-def _validate_recorded_prices(conn, cutoff, *, deadline):
+def _validate_recorded_prices(conn, cutoff, *, deadline, missing: bool = False):
+    """Check the price receipts. With ``missing``, a row may also have none.
+
+    Only some requests get a receipt. A receipt that does not fit its row means
+    that the row was changed.
+    """
     from .request_pricing import RequestPrice
 
     # Use the same read transaction and cutoff as the committed money sum.
     # Never backfill legacy prices or load an unbounded historical JSON value.
     if conn.execute(
-        "SELECT 1 FROM requests WHERE timestamp >= ? AND "
-        "(guard_price_json IS NULL OR typeof(guard_price_json) != 'text' OR "
+        "SELECT 1 FROM requests WHERE timestamp >= ? AND (guard_price_json IS NOT NULL OR ?) "
+        "AND (guard_price_json IS NULL OR typeof(guard_price_json) != 'text' OR "
         "length(CAST(guard_price_json AS BLOB)) > 16384) LIMIT 1",
-        (cutoff,),
+        (cutoff, not missing),
     ).fetchone():
         raise ReservationUnavailable("recorded monetary pricing is incomplete")
     rows = conn.execute(
         "SELECT guard_price_json, model, input_tokens, output_tokens, cache_read_tokens, "
-        "cache_creation_tokens, estimated_cost FROM requests WHERE timestamp >= ? LIMIT 100001",
+        "cache_creation_tokens, estimated_cost FROM requests WHERE timestamp >= ? "
+        "AND guard_price_json IS NOT NULL LIMIT 100001",
         (cutoff,),
     )
     for index, row in enumerate(rows):
@@ -489,15 +510,15 @@ class ReservationStore:
                 return recorded_tokens(self, conn, guard_conn, cutoff, agent_id)
             _validate_recorded_rows(conn, cutoff)
             if require_prices:
-                _validate_recorded_prices(conn, cutoff, deadline=deadline)
+                _validate_recorded_prices(conn, cutoff, deadline=deadline, missing=True)
             usage = _query_recorded_usage(conn, cutoff, [], agent_id=agent_id, all_input=True)
             for key, value in usage.items():
                 _number(value, key)
             committed = {
                 row[0]: (row[1], row[2])
                 for row in conn.execute(
-                    "SELECT guard_reservation_id, session_id, lower(agent_id) FROM requests WHERE guard_ledger_key=? "
-                    "AND guard_reservation_id != '' AND guard_usage_complete=1",
+                    "SELECT guard_reservation_id, session_id, lower(agent_id) FROM requests "
+                    "WHERE guard_ledger_key=? AND guard_reservation_id != ''",
                     (self.ledger_key,),
                 )
             }
@@ -509,7 +530,14 @@ class ReservationStore:
         agent_id: str,
         now: float,
         committed: dict[str, tuple[str, str]] | None = None,
+        *,
+        admission: bool = False,
     ) -> dict[str, float]:
+        """Sum the projections of the holds that have no committed usage yet.
+
+        For an ``admission``, a hold ends at its time limit. Every other reader
+        reports on the store, and an unresolved hold makes that report unknown.
+        """
         committed = committed or {}
         unscoped = conn.execute(
             "SELECT 1 FROM budget_reservations WHERE ledger_key='' "
@@ -535,6 +563,8 @@ class ReservationStore:
                 continue  # monitor commit is visible even if notification was lost
             expiry = _number(row["expires_at"], "expires_at")
             if expiry <= now or row["status"] == "expired":
+                if admission:
+                    continue
                 raise ReservationUnavailable("unresolved expired reservation")
             projection = Projection(
                 row["reserved_cost_usd"],
@@ -558,18 +588,13 @@ class ReservationStore:
         projection: Projection,
         caps: RollingCapsConfig,
         ttl_seconds: int = 600,
-        force: bool = False,
     ) -> tuple[ReservationRef | None, ReservationBreach | None]:
         """Resolve, check and reserve under the same cross-process write lock."""
         _identity(session_id, "session_id", empty=True)
         agent_id = _identity(agent_id, "agent_id", empty=True).lower()
         _identity(owner_instance_id, "owner_instance_id")
         _identity(request_id, "request_id")
-        if (
-            not isinstance(projection, Projection)
-            or type(force) is not bool
-            or type(caps.enabled) is not bool
-        ):
+        if not isinstance(projection, Projection) or type(caps.enabled) is not bool:
             raise ValueError("invalid reservation projection or policy")
         _number(ttl_seconds, "ttl_seconds", integer=True)
         _number(caps.window_seconds, "window_seconds", integer=True)
@@ -578,14 +603,13 @@ class ReservationStore:
         for _, field, _ in _DIMENSIONS:
             _number(getattr(caps, field), field)
         if self.accounting_basis == "provider_tokens" and (
-            force
-            or not caps.enabled
+            not caps.enabled
             or caps.per_agent_max_cost_usd != 0
             or caps.per_fleet_max_cost_usd != 0
             or caps.per_fleet_max_tokens_total <= 0
         ):
             raise ReservationUnavailable(
-                "provider-token admission requires token caps without force or monetary caps"
+                "provider-token admission requires token caps and no monetary caps"
             )
         self._bind_domain()
         reservation_id = "tpr_" + secrets.token_hex(16)
@@ -602,7 +626,7 @@ class ReservationStore:
                     self.history_seconds,
                     self.max_records,
                 )
-                if not force and caps.enabled:
+                if caps.enabled:
                     recorded, committed = self._recorded(
                         agent_id,
                         caps.window_seconds,
@@ -614,7 +638,13 @@ class ReservationStore:
                             and caps.per_agent_max_cost_usd > 0
                         ),
                     )
-                    active = self._active(conn, agent_id, now, committed)
+                    active = self._active(
+                        conn,
+                        agent_id,
+                        now,
+                        committed,
+                        admission=self.accounting_basis == "priced_usage",
+                    )
                     for key, field, add_field in _DIMENSIONS:
                         cap = getattr(caps, field)
                         if cap <= 0 or (key.startswith("agent_") and not agent_id):
@@ -666,8 +696,9 @@ class ReservationStore:
     def settle_after_commit(self, ref: ReservationRef, actual: Projection) -> bool:
         """Called only after the actual monitor row has committed.
 
-        A late successful commit may resolve an expired hold. This does not
-        discard expiry history by reclassifying it as a timely settlement.
+        A late successful commit may resolve an expired hold. A row without
+        complete usage ends the hold too, because admission now counts the row.
+        Its coverage stays open, so it never becomes complete evidence.
         """
         if self.accounting_basis != "priced_usage" or ref.accounting_basis != "priced_usage":
             raise ReservationUnavailable("token-only rows cannot settle priced usage")
@@ -677,9 +708,9 @@ class ReservationStore:
         with closing(sqlite3.connect(self.monitor_path.as_uri() + "?mode=ro", uri=True)) as ledger:
             self._check_domain(ledger)
             rows = ledger.execute(
-                "SELECT estimated_cost, input_tokens, output_tokens, cache_read_tokens, session_id, lower(agent_id) "
-                "FROM requests WHERE guard_reservation_id=? AND guard_ledger_key=? "
-                "AND guard_usage_complete=1",
+                "SELECT estimated_cost, input_tokens, output_tokens, cache_read_tokens, session_id, "
+                "lower(agent_id), guard_usage_complete FROM requests "
+                "WHERE guard_reservation_id=? AND guard_ledger_key=?",
                 (ref.reservation_id, ref.ledger_key),
             ).fetchall()
         if len(rows) != 1 or Projection(*rows[0][:4]) != actual:
@@ -691,7 +722,7 @@ class ReservationStore:
                     "SELECT session_id, agent_id FROM budget_reservations WHERE reservation_id=? AND ledger_key=?",
                     (ref.reservation_id, self.ledger_key),
                 ).fetchone()
-                if attribution is None or tuple(attribution) != tuple(rows[0][4:]):
+                if attribution is None or tuple(attribution) != tuple(rows[0][4:6]):
                     raise ReservationUnavailable("committed reservation attribution changed")
                 cursor = conn.execute(
                     "UPDATE budget_reservations SET status='settled', actual_cost_usd=?, "
@@ -708,11 +739,12 @@ class ReservationStore:
                 )
                 if cursor.rowcount:
                     _generation_changed(conn, self.ledger_key)
-                    conn.execute(
-                        "UPDATE budget_guard_coverage SET state='recorded' "
-                        "WHERE ledger_key=? AND reservation_id=? AND attempts=1",
-                        (self.ledger_key, ref.reservation_id),
-                    )
+                    if rows[0][6] == 1:
+                        conn.execute(
+                            "UPDATE budget_guard_coverage SET state='recorded' "
+                            "WHERE ledger_key=? AND reservation_id=? AND attempts=1",
+                            (self.ledger_key, ref.reservation_id),
+                        )
                 conn.commit()
                 return bool(cursor.rowcount)
             except BaseException:
@@ -900,6 +932,7 @@ class ReservationStore:
                 if len(rows) > 100000:
                     raise ReservationUnavailable("snapshot row limit exceeded")
                 _validate_recorded_rows(ledger, cutoff)
+                _validate_complete_rows(ledger, cutoff)
                 recorded = _query_recorded_usage(
                     ledger, cutoff, [], agent_id=agent or "", all_input=True
                 )

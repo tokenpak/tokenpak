@@ -83,7 +83,12 @@ provider but its usage is not known, for example after a lost connection, the
 projection stays counted for up to 10 minutes.
 
 With `reservations_enabled`, the reservation store checks every request and
-counts all input, cached input too.
+counts all input, cached input too. The same rules apply: a request with unknown
+usage counts with its projection for up to 10 minutes
+(`reservation_ttl_seconds`) and does not stop later requests. A request that
+runs longer than that time is not counted until it ends.
+
+No directive skips a rolling cap.
 
 ### Context-window thresholds
 
