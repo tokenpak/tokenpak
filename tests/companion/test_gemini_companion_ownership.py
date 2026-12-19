@@ -1820,7 +1820,7 @@ class TestTranscriptPathShapes:
         monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path / "journal"))
         monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "1.0")
         with (
-            patch.object(hook_runner, "_get_daily_total", return_value=2.0),
+            patch.object(hook_runner.gate, "spent_today", return_value=2.0),
             patch.object(hook_runner, "_queue_event"),
         ):
             gem = hook_runner.dispatch(
@@ -1869,7 +1869,7 @@ class TestHookRunnerInputGuards:
         from tokenpak.companion.gemini import hook_runner
 
         monkeypatch.delenv("TOKENPAK_COMPANION_BUDGET", raising=False)
-        with patch.object(hook_runner, "_check_budget_and_journal", return_value=None) as check:
+        with patch.object(hook_runner, "_check_budget_and_journal", return_value=("", "")) as check:
             hook_runner.dispatch(
                 "antigravity", "PreInvocation", {"conversationId": "c", "invocationNum": invocation}
             )

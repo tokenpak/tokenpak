@@ -461,6 +461,14 @@ def test_a_subagent_does_not_change_what_the_session_holds(native):
     assert usage.record_usage(str(native.path), SESSION).tokens == 51_000
 
 
+@pytest.mark.parametrize("facts", [{"postTokens": 0}, {"preTokens": 30_100}])
+def test_a_compaction_without_a_size_keeps_the_size(native, facts):
+    native.answer(0, 0, 100, long=30_000)
+    native.answer(0, 50_000, 100)
+    native.add({"type": "system", "subtype": "compact_boundary", "compactMetadata": facts})
+    assert usage.record_usage(str(native.path), SESSION).tokens == 50_100
+
+
 def test_after_a_compaction_the_session_holds_the_summary_and_its_start(native):
     native.answer(0, 0, 100, long=30_000)
     native.answer(0, 500_000, 100)

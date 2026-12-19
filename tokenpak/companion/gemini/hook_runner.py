@@ -11,6 +11,8 @@ Design invariants:
   (Antigravity uses strict camelCase protojson; Gemini CLI uses JSON).
 - **Non-blocking persistence**: uses ``tokenpak.companion._sqlite``'s
   crash-replayable pre-send intent queue so hooks never wait on SQLite locks.
+- **Real cost**: the token counts in the session file (``usage.py``) give the
+  cost, so the budget holds for what the session used.
 - **Permission neutrality**: never alters tool approval decisions; budget
   enforcement runs at turn/invocation boundaries (Antigravity ``PreInvocation``
   and Gemini CLI ``BeforeAgent``).
@@ -22,17 +24,20 @@ from __future__ import annotations
 
 import datetime
 import json
-import math
 import os
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from tokenpak.companion import _footer, _titles
 from tokenpak.companion import _sqlite as _db
 from tokenpak.companion import config as _companion_config
+from tokenpak.companion.budget import gate
 from tokenpak.status.binding import ENV as _SESSION_DIR_ENV
+
+if TYPE_CHECKING:
+    from tokenpak.companion.gemini.usage import Conversation
 
 __all__ = [
     "dispatch",
@@ -42,17 +47,6 @@ __all__ = [
 ]
 
 MAX_STDIN_BYTES = 1024 * 1024
-
-# Simplified per-1M input token cost table for Gemini models (USD).
-# Proxy telemetry remains the source of truth for actual billed usage.
-_GEMINI_INPUT_RATES: tuple[tuple[str, float], ...] = (
-    ("flash-lite", 0.10),
-    ("flash", 0.30),
-    ("pro", 1.25),
-    ("ultra", 5.00),
-    ("neon", 1.25),
-)
-_DEFAULT_GEMINI_INPUT_RATE = 1.25
 
 _RECALL_TRIGGERS: tuple[str, ...] = (
     "previous",
@@ -98,27 +92,6 @@ def _recall_hint(prompt_text: str) -> str | None:
     return None
 
 
-def _estimate_input_rate(model_name: str) -> float:
-    lowered = (model_name or "").lower()
-    for needle, rate in _GEMINI_INPUT_RATES:
-        if needle in lowered:
-            return rate
-    return _DEFAULT_GEMINI_INPUT_RATE
-
-
-def _parse_budget_env() -> float:
-    raw = (os.environ.get("TOKENPAK_COMPANION_BUDGET") or "").strip()
-    if not raw:
-        return 0.0
-    try:
-        value = float(raw)
-    except ValueError:
-        return 0.0
-    if not math.isfinite(value) or value <= 0.0:
-        return 0.0
-    return value
-
-
 def _companion_enabled() -> bool:
     return os.environ.get("TOKENPAK_COMPANION_ENABLED", "1").strip().lower() not in (
         "0",
@@ -141,19 +114,6 @@ def _bind_session(session_id: str) -> None:
         pass
 
 
-def _get_daily_total() -> float:
-    write_dir = _companion_config.journal_write_dir()
-    db_path = _companion_config.resolve_journal_file("budget.db") or (write_dir / "budget.db")
-    try:
-        return _db.daily_spend_with_pending(
-            db_path,
-            pending_base_dir=write_dir,
-            date=datetime.date.today().isoformat(),
-        )
-    except Exception:
-        return 0.0
-
-
 def _safe_str(value: Any) -> str:
     if not isinstance(value, str):
         return ""
@@ -161,20 +121,19 @@ def _safe_str(value: Any) -> str:
     return value.encode("utf-8", errors="replace").decode("utf-8")
 
 
-def _estimate_tokens(transcript_path: str, prompt_text: str) -> int:
-    tokens = 0
-    if transcript_path:
-        try:
-            size = os.path.getsize(transcript_path)
-            if size > 0:
-                tokens += size // 4
-        except (OSError, ValueError):
-            # A path with a NUL byte raises ValueError; like an unreadable
-            # file it adds nothing, and the budget check still runs.
-            pass
-    if prompt_text:
-        tokens += len(prompt_text) // 4
-    return tokens
+def _usage(client: str, transcript: str, session_id: str) -> "tuple[Conversation | None, str]":
+    """Store the cost of all answers so far; return what the session holds, and a problem."""
+    if not transcript or not os.path.isfile(transcript):
+        return None, ""
+    from tokenpak.companion.gemini.usage import record_usage
+
+    try:
+        wait = gate.lock_wait_ms()
+        return record_usage(client, transcript, session_id, lock_wait_ms=wait), ""
+    except Exception as exc:  # What is stored still counts against the budget.
+        path = _companion_config.journal_write_dir() / "budget.db"
+        _db.note_deferred_write(path, f"{client}_usage", exc)
+        return None, f"the cost of this session could not be read ({type(exc).__name__})"
 
 
 def _queue_event(
@@ -237,55 +196,65 @@ def _check_budget_and_journal(
     prompt_text: str,
     model_name: str,
     record_prompt: bool,
-) -> str | None:
-    """Evaluate budget gate and enqueue pre-send metadata.
+) -> tuple[str, str]:
+    """Check the budget and write the line for the journal.
 
-    Returns a non-empty block message if the daily budget is exceeded, else None.
+    Return the message of a refusal and a warning for the user; each can be empty.
     """
-    tokens_est = _estimate_tokens(transcript_path, prompt_text) if record_prompt else 0
-    rate = _estimate_input_rate(model_name)
-    cost_est = tokens_est * rate / 1_000_000
+    budget, wrong = gate.daily_budget()
+    if not record_prompt and not budget:
+        return "", ""  # The end of the turn stores the cost.
+    from tokenpak.companion.gemini.usage import estimate_next
 
-    budget = _parse_budget_env()
-    daily_total = 0.0
-    raw_session_dir = (os.environ.get(_SESSION_DIR_ENV) or "").strip()
-    session_dir = Path(raw_session_dir) if raw_session_dir else None
-    if budget > 0.0:
-        daily_total = _get_daily_total()
+    conversation, problem = _usage(client, transcript_path, session_id)
+    tokens, cost, share = 0, 0.0, ""
+    if record_prompt:
+        # The size of the file is a good guess only before the first answer.
+        transcript = "" if problem else transcript_path
+        tokens, cost = estimate_next(conversation, transcript, prompt_text, model=model_name)
+    if budget:
+        spent = gate.spent_today()
+        raw_session_dir = (os.environ.get(_SESSION_DIR_ENV) or "").strip()
         _footer.record_budget_snapshot(
-            session_dir,
-            daily_usd=daily_total,
+            Path(raw_session_dir) if raw_session_dir else None,
+            daily_usd=spent,
             budget_usd=budget,
         )
-        if daily_total + cost_est > budget:
+        if spent + cost > budget:
             sid = session_id or f"budget-block-{os.getpid()}-{int(time.time())}"
-            _record_budget_block(sid, tokens_est, cost_est, client)
-            return f"tokenpak: budget exceeded (${daily_total:.2f} / ${budget:.2f} daily)"
+            _record_budget_block(sid, tokens, cost, client)
+            return gate.exceeded(spent, budget), ""
+        if spent / budget > 0.5:
+            share = f"  budget {spent / budget:.0%}"
+        wrong = problem and f"{problem}, so more than the budget can be used"
 
     if record_prompt:
-        sid = session_id or f"anon-{client}-{os.getpid()}-{int(time.time())}"
+        model = conversation.model if conversation else model_name
         _queue_event(
-            session_id=sid,
+            session_id=session_id or f"anon-{client}-{os.getpid()}-{int(time.time())}",
             entry_type="auto",
-            content=f"pre-send ({client}): ~{tokens_est:,} tokens, est ${cost_est:.4f}",
-            metadata={
-                "client": client,
-                "model": model_name,
-                "tokens_est": tokens_est,
-                "cost_est": cost_est,
-            },
-            tokens_est=tokens_est,
-            cost_est=cost_est,
-            model=model_name,
+            content=f"pre-send ({client}): ~{tokens:,} tokens, est ${cost:.4f}",
+            metadata={"client": client, "model": model, "tokens_est": tokens, "cost_est": cost},
+            tokens_est=tokens,
+            cost_est=cost,
+            model=model,
         )
-        if tokens_est > 0 and os.environ.get("TOKENPAK_COMPANION_SHOW_COST", "1") != "0":
-            parts = [f"tokenpak: ~{tokens_est:,} tokens", f"est ${cost_est:.4f}"]
-            if budget > 0.0:
-                pct = daily_total / budget * 100.0
-                if pct > 50.0:
-                    parts.append(f"budget {pct:.0f}%")
-            print("  ".join(parts), file=sys.stderr)
-    return None
+        if tokens and os.environ.get("TOKENPAK_COMPANION_SHOW_COST", "1") != "0":
+            print(f"tokenpak: ~{tokens:,} tokens  est ${cost:.4f}{share}", file=sys.stderr)
+    return "", f"tokenpak: {wrong}" if wrong else ""
+
+
+def _store_turn(client: str, transcript: str, session_id: str) -> tuple[str, str]:
+    """Store the cost of a turn at its end; return its model and the time of its last answer.
+
+    The journal keeps equal lines of a session once, so the line of a turn needs a time.
+    """
+    conversation, _ = _usage(client, transcript, session_id)
+    if conversation is None:
+        return "", ""
+    utc = datetime.timezone.utc
+    stamp = datetime.datetime.fromtimestamp(conversation.answered_at, utc).isoformat()
+    return conversation.model, stamp
 
 
 def handle_antigravity_event(event: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -311,7 +280,7 @@ def handle_antigravity_event(event: str, payload: dict[str, Any]) -> dict[str, A
     if event == "PreInvocation":
         raw_inv = payload.get("invocationNum", 0)
         is_first = isinstance(raw_inv, int) and not isinstance(raw_inv, bool) and raw_inv == 0
-        block_msg = _check_budget_and_journal(
+        block_msg, warning = _check_budget_and_journal(
             client="antigravity",
             session_id=conv_id,
             transcript_path=transcript,
@@ -319,12 +288,14 @@ def handle_antigravity_event(event: str, payload: dict[str, Any]) -> dict[str, A
             model_name=model_name,
             record_prompt=is_first,
         )
-        if block_msg is not None:
+        if block_msg:
             print(block_msg, file=sys.stderr)
             return {
                 "injectSteps": [{"errorMessage": {"userMessage": block_msg}}],
                 "terminationBehavior": "terminate",
             }
+        if warning:
+            print(warning, file=sys.stderr)
         if is_first:
             if conv_id and prompt_text:
                 raw_sdir = (os.environ.get(_SESSION_DIR_ENV) or "").strip()
@@ -342,6 +313,7 @@ def handle_antigravity_event(event: str, payload: dict[str, Any]) -> dict[str, A
     if event == "Stop":
         sid = conv_id or f"anon-antigravity-{os.getpid()}-{int(time.time())}"
         reason = _safe_str(payload.get("terminationReason")) or "completed"
+        answered_model, answered_at = _store_turn("antigravity", transcript, conv_id)
         _queue_event(
             session_id=sid,
             entry_type="auto",
@@ -349,8 +321,9 @@ def handle_antigravity_event(event: str, payload: dict[str, Any]) -> dict[str, A
             metadata={
                 "event": "antigravity_turn_complete",
                 "client": "antigravity",
-                "model": model_name,
+                "model": model_name or answered_model,
                 "termination_reason": reason,
+                "ended_at": answered_at,
             },
         )
         return {}
@@ -379,7 +352,7 @@ def handle_gemini_event(event: str, payload: dict[str, Any]) -> dict[str, Any]:
         return {}
 
     if event == "BeforeAgent":
-        block_msg = _check_budget_and_journal(
+        block_msg, warning = _check_budget_and_journal(
             client="gemini",
             session_id=session_id,
             transcript_path=transcript,
@@ -387,27 +360,33 @@ def handle_gemini_event(event: str, payload: dict[str, Any]) -> dict[str, Any]:
             model_name=model_name,
             record_prompt=True,
         )
-        if block_msg is not None:
+        if block_msg:
             print(block_msg, file=sys.stderr)
             return {"decision": "deny", "reason": block_msg}
+        answer: dict[str, Any] = {"systemMessage": warning} if warning else {}
         hint = _recall_hint(prompt_text)
         if hint:
-            return {
-                "hookSpecificOutput": {
-                    "hookEventName": "BeforeAgent",
-                    "additionalContext": hint,
-                }
+            answer["hookSpecificOutput"] = {
+                "hookEventName": "BeforeAgent",
+                "additionalContext": hint,
             }
-        return {}
+        return answer
 
     if event in ("AfterAgent", "SessionEnd"):
         sid = session_id or f"anon-gemini-{os.getpid()}-{int(time.time())}"
         event_tag = "gemini_turn_complete" if event == "AfterAgent" else "gemini_session_end"
+        answered_model, _ = _store_turn("gemini", transcript, session_id)
+        model_name = model_name or answered_model
         _queue_event(
             session_id=sid,
             entry_type="auto",
             content=f"{event_tag} (model: {model_name or 'unknown'})",
-            metadata={"event": event_tag, "client": "gemini", "model": model_name},
+            metadata={
+                "event": event_tag,
+                "client": "gemini",
+                "model": model_name,
+                "ended_at": _safe_str(payload.get("timestamp")),
+            },
         )
         return {}
 
