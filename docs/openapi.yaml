@@ -50,7 +50,7 @@ tags:
   - name: metrics
     description: Prometheus and dashboard metrics
   - name: ingest
-    description: Document ingestion into vault context
+    description: Usage entries of your own application
   - name: degradation
     description: Circuit breaker and degradation state
 
@@ -578,51 +578,129 @@ paths:
 
   /ingest:
     post:
-      operationId: ingestDocument
-      summary: Ingest a document into vault context
-      description: Parses and indexes a document (text, markdown, code, etc.) into the vault for context injection.
+      operationId: ingestUsage
+      summary: Record one usage entry
+      description: >-
+        Stores usage that the application measured itself, in the active profile. The answer has
+        the ID of the entry after it is on the disk. No request goes to a provider. See
+        INGEST-API-INTEGRATION.md.
       tags: [ingest]
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/IngestRequest"
+              $ref: "#/components/schemas/UsageEntry"
             example:
-              content: "# My Document\nThis is the content to index."
-              source_path: /home/user/docs/my-doc.md
-              risk_class: low
+              id: demo-1
+              model: claude-opus-5-5
+              tokens: 25
+              cost: 0.125
       responses:
         "200":
-          description: Ingest result
+          description: The entries are stored
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/IngestResponse"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: The body is not JSON of the expected form
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
+        "403":
+          description: The request has an `Origin` header, so it can come from a web page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
+        "413":
+          description: The body is larger than 1 MiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
+        "415":
+          description: The body is not `application/json`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
+        "422":
+          description: An entry is not valid. Nothing is stored. `failed_index` has its position
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
+        "500":
+          description: An entry could not be stored. `ids` has the entries before it
 
   /ingest/batch:
     post:
-      operationId: ingestBatch
-      summary: Batch ingest multiple documents
-      description: Ingest multiple documents in a single request.
+      operationId: ingestUsageBatch
+      summary: Record 1 to 1,000 usage entries
+      description: Checks all entries before it stores the first one.
       tags: [ingest]
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/IngestBatchRequest"
+              oneOf:
+                - type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items:
+                    $ref: "#/components/schemas/UsageEntry"
+                - type: object
+                  required: [events]
+                  properties:
+                    events:
+                      type: array
+                      minItems: 1
+                      maxItems: 1000
+                      items:
+                        $ref: "#/components/schemas/UsageEntry"
       responses:
         "200":
-          description: Batch ingest results
+          description: The entries are stored
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/IngestBatchResponse"
+                $ref: "#/components/schemas/IngestResponse"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: The body is not JSON of the expected form
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
+        "403":
+          description: The request has an `Origin` header, so it can come from a web page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
+        "413":
+          description: The body is larger than 1 MiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
+        "415":
+          description: The body is not `application/json`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
+        "422":
+          description: An entry is not valid. Nothing is stored. `failed_index` has its position
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
+        "500":
+          description: An entry could not be stored. `ids` has the entries before it
 
   # ─── Interactive Docs ─────────────────────────────────────────────────────
 
@@ -1808,20 +1886,46 @@ components:
 
     # ── Ingest ────────────────────────────────────────────────────────────────
 
-    IngestRequest:
+    UsageEntry:
       type: object
-      required: [content]
+      required: [model, tokens, cost]
+      additionalProperties: true
       properties:
-        content:
+        id:
           type: string
-          description: Document text to ingest
-        source_path:
+          description: Your own ID. Without it, the answer has a new UUID
+        model:
           type: string
-          description: Logical path for this document (used as block ID)
-        risk_class:
+        tokens:
+          type: integer
+          minimum: 0
+        cost:
+          type: number
+          minimum: 0
+          description: Cost in USD
+        timestamp:
           type: string
-          enum: [low, medium, high]
-          default: low
+          format: date-time
+          description: The current time in UTC if it is missing
+        agent:
+          type: [string, "null"]
+        provider:
+          type: [string, "null"]
+        session_id:
+          type: [string, "null"]
+        extra:
+          type: [object, "null"]
+
+    UsageRefusal:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: tokens must be a nonnegative integer
+        failed_index:
+          type: integer
+          description: The position of the entry that is not valid, from 0
 
     IngestResponse:
       type: object
@@ -1829,33 +1933,10 @@ components:
         status:
           type: string
           example: ok
-        block_id:
-          type: string
-        tokens:
-          type: integer
-
-    IngestBatchRequest:
-      type: object
-      required: [documents]
-      properties:
-        documents:
+        ids:
           type: array
           items:
-            $ref: "#/components/schemas/IngestRequest"
-
-    IngestBatchResponse:
-      type: object
-      properties:
-        status:
-          type: string
-        ingested:
-          type: integer
-        errors:
-          type: integer
-        results:
-          type: array
-          items:
-            $ref: "#/components/schemas/IngestResponse"
+            type: string
 
     # ── Errors ────────────────────────────────────────────────────────────────
 
