@@ -240,6 +240,11 @@ def _has_upstream_credential(headers: Mapping[str, str], target_url: str) -> boo
         return False
 
 
+def _is_from_web_page(headers: Mapping[str, str]) -> bool:
+    """Whether a browser sent the request for a web page. Other clients set no such header."""
+    return any(str(name).lower() in ("origin", "sec-fetch-site") for name in headers)
+
+
 def _set_upstream_credential_header(
     headers: dict[str, str],
     name: str,
@@ -2419,6 +2424,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if new_body:
             self.send_header("Content-Type", "application/json")
 
+    def _refuse_sign_in(self, message: str) -> None:
+        body = json.dumps({"error": {"type": "authentication_error", "message": message}}).encode()
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _proxy_to(self, target_url: str, method: str) -> None:
         if self._refuse_disabled_backend():
             return
@@ -3387,26 +3400,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         # Validate credentials for intercepted provider requests
         # Client-supplied key takes precedence over any environment-level key.
+        auth_err = None
         if should_log and is_model_request:
-            passthrough_cfg = PassthroughConfig(require_auth=True)
-            auth_ok, auth_err = validate_auth(dict(self.headers), passthrough_cfg)
-            if not auth_ok:
-                import json as _json
-
-                err_body = _json.dumps(
-                    {
-                        "error": {
-                            "type": "authentication_error",
-                            "message": auth_err,
-                        }
-                    }
-                ).encode()
-                self.send_response(401)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err_body)))
-                self.end_headers()
-                self.wfile.write(err_body)
-                return
+            auth_err = validate_auth(dict(self.headers))[1]
 
             # --- Request schema validation (strict/warn/off) ---
             if body:
@@ -3436,8 +3432,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             return
                 except Exception:
                     pass  # validation errors must never break the proxy
-        else:
-            passthrough_cfg = PassthroughConfig(require_auth=False)
 
         # Build forwarding headers (client-supplied auth forwarded unchanged)
         # For Anthropic routes apply a per-route allowlist (mirroring
@@ -3489,7 +3483,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except Exception:
             _custom_provider = None
         _is_custom_route = _custom_provider is not None
-        _inject_custom_provider_credential(
+        # Any web page can send a request to this port. It gets no credential of the user.
+        _from_web_page = _is_from_web_page(self.headers)
+        _custom_injected = not _from_web_page and _inject_custom_provider_credential(
             fwd_headers,
             target_url,
             _custom_provider,
@@ -3503,7 +3499,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # plain-HTTP target never receives a router-selected credential.
         _target_is_https = parsed.scheme.lower() == "https"
         _router_injected = False
-        if not _is_custom_route and _target_is_https:
+        if not _is_custom_route and _target_is_https and not _from_web_page:
             try:
                 _router_injected = _creds_router_inject(
                     fwd_headers,
@@ -3518,6 +3514,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 _router_injected = False  # fail-open
 
+        if auth_err and not (_custom_injected or _router_injected):
+            # The request has no usable credential. A custom provider without a
+            # configured key, such as a local model, needs none.
+            _key_name = _custom_provider.api_key_env if _custom_provider is not None else None
+            if (
+                _key_name != ""
+                or _from_web_page
+                or _has_upstream_credential(fwd_headers, target_url)
+            ):
+                if _key_name and not _custom_provider.has_api_key:
+                    auth_err += f" The key {_key_name} of this provider is not set."
+                self._refuse_sign_in(auth_err)
+                return
+
         # ── Codex OAuth credential injection (legacy default path) ───
         # Legacy compatibility: inject Codex OAuth only when the client did
         # not already supply credentials. Native Codex owns and forwards its
@@ -3531,6 +3541,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if (
             not _is_custom_route
             and not _router_injected
+            and not _from_web_page
             and not _client_supplied_upstream_auth
             and _codex_target
             and _upstream_provider == "openai"

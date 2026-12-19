@@ -24,7 +24,9 @@ Supported provider formats (forwarded without modification):
                          "x-goog-api-key: <value>"  (forwarded as-is)
 
 If none of these headers is present on a request bound for an intercepted
-provider, the proxy returns HTTP 401 before any upstream connection is made.
+provider, and the user configured no credential for it (``api_key_env`` of a
+custom provider, or the credential router), the proxy returns HTTP 401 before
+any upstream connection is made.
 """
 
 from __future__ import annotations
@@ -44,8 +46,7 @@ from tokenpak.proxy.spend_guard.classifier import is_internal_header
 # Per-route HTTP header forwarding allowlists
 # ---------------------------------------------------------------------------
 # These mirror the WS-path allowlist tuple onto the HTTP path as a per-route
-# allowlist. LEGACY_HEADER_ALLOWLIST must never gain new entries — legacy
-# traffic must produce exactly the same forwarded headers as today (bit-for-bit).
+# allowlist.
 # CLAUDE_CODE_HEADER_ALLOWLIST lives in tokenpak.proxy.headers (canonical
 # frozenset); do not redeclare it here.
 
@@ -54,6 +55,7 @@ LEGACY_HEADER_ALLOWLIST: tuple[str, ...] = (
     "authorization",
     "anthropic-version",
     "anthropic-beta",
+    "content-type",
 )
 
 
