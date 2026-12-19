@@ -44,8 +44,8 @@ Users register custom providers in ``~/.tokenpak/prove/providers.yaml``::
         base_url: https://generativelanguage.googleapis.com/v1beta
         api_key_env: GOOGLE_API_KEY
         models:
-          gemini-2.5-pro:   { input: 1.25, output: 10.0, cached: 0.3125 }
-          gemini-2.5-flash: { input: 0.15, output: 0.60, cached: 0.0375 }
+          gemini-4-carbon:  { input: 4.0, output: 20.0, cached: 0.20 }
+          gemini-3.8-flash: { input: 1.50, output: 7.50, cached: 0.15 }
 """
 
 from __future__ import annotations
@@ -201,8 +201,12 @@ _BUILTIN_PROVIDERS: dict[str, _ProviderConfig] = {
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
         "api_key_env": "GOOGLE_API_KEY",
         "models": {
-            "gemini-2.5-pro": {"input": 1.25, "output": 10.0, "cached": 0.3125},
-            "gemini-2.5-flash": {"input": 0.15, "output": 0.60, "cached": 0.0375},
+            "gemini-4-carbon": {"input": 4.0, "output": 20.0, "cached": 0.20},
+            "gemini-4-neon": {"input": 3.0, "output": 15.0, "cached": 0.15},
+            "gemini-3.8-flash": {"input": 1.50, "output": 7.50, "cached": 0.15},
+            "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50, "cached": 0.03},
+            "gemini-2.5-pro": {"input": 1.50, "output": 7.50, "cached": 0.15},
+            "gemini-2.5-flash": {"input": 0.30, "output": 2.50, "cached": 0.03},
             "gemini-2.0-flash": {"input": 0.075, "output": 0.30, "cached": 0.01875},
         },
     },
