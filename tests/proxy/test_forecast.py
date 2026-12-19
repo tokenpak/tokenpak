@@ -557,6 +557,65 @@ def test_an_expired_cache_keeps_only_the_system_prompt(endpoint, row, lifetime, 
     assert endpoint(body, *others, *[row] * 3, session_id="s")["cached_tokens"] == cached
 
 
+@pytest.mark.parametrize("rows", [1, 3, 25])
+def test_another_model_in_the_session_does_not_count(endpoint, rows):
+    """A Haiku subagent in an Opus session, and the other way round."""
+    fast = {"model": "claude-haiku-4-5", "ttfb_ms": 500, "stream_duration_ms": 2_000}
+    fast |= {"output_tokens": 100, "input_tokens": 100_000, "cache_read_tokens": 50_000}
+    slow = {"model": "claude-opus-4-8", "ttfb_ms": 9_000, "stream_duration_ms": 60_000}
+    slow |= {"output_tokens": 900, "input_tokens": 100_000, "cache_read_tokens": 0}
+    for mine, other in ((fast, slow), (slow, fast)):
+        history = [mine | {"session_id": "other"}] * 200 + [other] * rows
+        result = endpoint(_turns(5_000, 900, model=mine["model"]), *history, session_id="s")
+        assert result["ttfb_estimate_ms"] == mine["ttfb_ms"]
+        assert result["stream_duration_ms"] == mine["stream_duration_ms"]
+        assert result["output_tokens_p50"] == mine["output_tokens"]
+        assert result["cache_hit_likelihood"] == (mine is fast)
+
+
+def test_the_read_share_is_that_of_the_model(endpoint):
+    """A model that reads 50% of its input, in a session with one that reads 90%."""
+    haiku = {"model": "claude-haiku-4-5", "input_tokens": 100_000, "cache_read_tokens": 50_000}
+    opus = {"model": "claude-opus-4-8", "input_tokens": 100_000, "cache_read_tokens": 90_000}
+    rows = [haiku | {"session_id": "other"}] * 20 + [opus] * 10
+    result = endpoint(_turns(5_000, 900, model=haiku["model"]), *rows, session_id="s")
+    assert result["calibration"]["cache_read_share"] == 0.5
+
+
+@pytest.mark.parametrize(
+    "row, cached",
+    [
+        ({"age": "1"}, 10_000),
+        ({"age": "29"}, 10_000),
+        ({"age": "31"}, 5_000),
+        ({"age": "600"}, 5_000),
+        ({"model": "gpt-5.5"}, 5_000),
+        ({"model": "gpt-5.5", "cache_read_tokens": 99_000}, 5_000),
+    ],
+)
+def test_a_gpt_session_without_a_cache_hit(endpoint, row, cached):
+    others = [{"session_id": "other", "model": GPT}] * 20
+    body = _turns(5_000, 2_000, 3_000, 900, model=GPT)
+    row = {"model": GPT, "cache_read_tokens": 0} | row
+    assert endpoint(body, *others, row, session_id="s")["cached_tokens"] == cached
+
+
+def test_a_claude_session_without_a_cache_hit_has_no_cache(endpoint):
+    """Claude reports every write, so its history was never in the cache."""
+    others = [{"session_id": "other"}] * 20
+    body = _turns(5_000, 2_000, 3_000, 900)
+    result = endpoint(body, *others, {"cache_read_tokens": 0}, session_id="s")
+    assert result["cached_tokens"] == 5_000
+
+
+@pytest.mark.parametrize("bad", ["abc", float("inf"), -5, None, b"\xff"])
+def test_a_bad_count_does_not_hide_that_the_cache_is_gone(endpoint, bad):
+    others = [{"session_id": "other", "input_tokens": 1_000}] * 40
+    old = [{"age": "120"}, {"age": "120", "input_tokens": bad}]
+    body = _turns(5_000, 2_000, 3_000, 900)
+    assert endpoint(body, *others, *old, session_id="s")["cached_tokens"] == 5_000
+
+
 def test_gpt_does_not_report_its_first_write(endpoint):
     """The second request of a GPT session reads what the first one wrote."""
     others = [{"session_id": "other", "model": GPT}] * 20
@@ -619,3 +678,37 @@ def test_the_provider_writes_up_to_the_last_marker(endpoint):
     }
     body["tools"] = [{"name": "get", "description": "y" * 27}]
     assert endpoint(body)["breakdown"]["cache_creates_estimate"] == 100
+
+
+def _split_system(size: int, marked: int) -> dict[str, Any]:
+    return {
+        "system": [
+            {"type": "text", "text": "x" * marked, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "x" * (size - marked)},
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        _split_system(50_000, 10_000),
+        {
+            "system": "x" * 40_000,
+            "tools": [
+                {"name": "get", "description": "y" * 9_997, "cache_control": {"type": "ephemeral"}}
+            ],
+        },
+    ],
+    ids=["a changing block in the system prompt", "the system prompt behind the tools"],
+)
+def test_text_behind_the_last_marker_is_not_written(endpoint, parts):
+    """The provider caches the tools, then the system prompt, then the messages."""
+    body = _turns(0, 900) | parts
+    first = endpoint(body)
+    assert first["input_tokens"] == 50_900
+    assert first["breakdown"]["cache_creates_estimate"] == 10_000
+    reads = {"input_tokens": 50_900, "cache_read_tokens": 10_000}
+    warm = endpoint(body, *[reads] * 20, session_id="s")
+    assert warm["cached_tokens"] == pytest.approx(10_000, rel=0.01)
+    assert warm["breakdown"]["cache_creates_estimate"] < 100
