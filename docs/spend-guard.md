@@ -61,8 +61,8 @@ sliding window (one hour by default):
 | `per_fleet.max_cost_usd`, `per_fleet.max_tokens_total` | 60, 15,000,000 | Requests with the header. Requests without it only when you set the value |
 
 Most coding tools do not send the header, so the built-in caps do not block
-them. To limit all traffic, set the fleet cap that you want. Only the caps that
-you set apply to requests without the header:
+them. To limit all traffic, set the `per_fleet` value that you want. Only the
+values that you set apply to requests without the header:
 
 ```yaml
 spend_guard:

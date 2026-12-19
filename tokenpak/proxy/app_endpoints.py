@@ -1175,11 +1175,10 @@ def _handle_models_list(handler: Any, qs: dict[str, list[str]]) -> None:
             if db_path and os.path.exists(db_path):
                 c = _sq.connect(db_path)
                 recent, recent_params = requests_since(30 * 86400)
-                rows = c.execute(
-                    "SELECT DISTINCT model FROM requests "
-                    f"WHERE model IS NOT NULL AND model != '' AND {recent}",
-                    recent_params,
-                ).fetchall()
+                query = (
+                    "SELECT DISTINCT model FROM requests WHERE model IS NOT NULL AND model != ''"
+                )
+                rows = c.execute(f"{query} AND {recent}", recent_params).fetchall()
                 c.close()
                 observed_ids = [r[0] for r in rows if r[0] and r[0] not in known_ids]
         except Exception:
