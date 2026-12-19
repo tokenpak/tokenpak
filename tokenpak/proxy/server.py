@@ -77,6 +77,7 @@ import asyncio
 import functools
 import gzip
 import hmac
+import io
 import json
 import logging
 import os
@@ -171,6 +172,7 @@ from .proxy_auth import (
 from .proxy_auth import (
     strip_proxy_auth_for_upstream as _strip_proxy_auth_for_upstream,
 )
+from .request_body import MOST_DECLARED, BodyTooLarge, body_limit, decode_body, read_chunked
 from .route_policy import get_policy
 from .router import INTERCEPT_HOSTS, ProviderRouter, estimate_cost, should_intercept
 from .startup import format_startup_report, run_startup_checks
@@ -1501,10 +1503,47 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.headers["Content-Length"] = str(len(body))
 
     def _admit_request(self) -> bool:
-        """Run the proxy auth gate, then the request-target policy (TPK-001)."""
-        if not self._enforce_proxy_auth():
+        """Run the proxy auth gate, the request-target policy (TPK-001), then check the body size."""
+        return (
+            self._enforce_proxy_auth()
+            and self._enforce_request_target()
+            and self._accept_body_framing()
+        )
+
+    def _accept_body_framing(self) -> bool:
+        """Make sure that ``Content-Length`` gives the size of the body.
+
+        All readers of the body use that header, and a body in chunks has none. Such
+        a body is read here, and the readers get it with its size.
+        """
+        headers = getattr(self, "headers", None)
+        if headers is None or getattr(self, "command", None) == "CONNECT":
+            return True
+        # A client can send a header twice, with another value.
+        lines = [(name.lower(), value.strip()) for name, value in headers.items()]
+        codings = [value.lower() for name, value in lines if name == "transfer-encoding"]
+        lengths = {value for name, value in lines if name == "content-length"}
+        try:
+            if codings:
+                if lengths or codings != ["chunked"]:
+                    raise ValueError("Send the body with Content-Length, or in chunks only.")
+                body = read_chunked(self.rfile, body_limit())
+                del headers["Transfer-Encoding"]
+                headers["Content-Length"] = str(len(body))
+                self.rfile.close()
+                self.rfile = io.BytesIO(body)
+            elif lengths:
+                if len(lengths) > 1 or not (length := lengths.pop()).isdigit():
+                    raise ValueError("Content-Length is not one number.")
+                if int(length) > MOST_DECLARED:
+                    raise BodyTooLarge(MOST_DECLARED)
+        except BodyTooLarge as exc:
+            self._send_policy_refusal(413, "request_too_large", str(exc))
             return False
-        return self._enforce_request_target()
+        except ValueError as exc:
+            self._send_policy_refusal(400, "invalid_request_body", str(exc))
+            return False
+        return True
 
     def _send_policy_refusal(self, status: int, error_type: str, message: str) -> None:
         body = json.dumps({"error": {"type": error_type, "message": message}}).encode()
@@ -1643,29 +1682,34 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             return
         self.send_response(200, "Connection Established")
         self.end_headers()
-        self.connection.setblocking(False)
+        client = self.connection
+        client.setblocking(False)
         remote.setblocking(False)
+        # Data that a side did not take yet. The client can send data with its request.
+        waiting = {remote: self.rfile.peek(), client: b""}
+        directions = [(client, remote), (remote, client)]
         last_activity = time.time()
-        while time.time() - last_activity < 120:
-            moved = False
-            for src, dst in ((self.connection, remote), (remote, self.connection)):
-                try:
-                    data = src.recv(65536)
-                    if data:
-                        dst.sendall(data)
-                        last_activity = time.time()
+        with remote:
+            while directions and time.time() - last_activity < 120:
+                moved = False
+                for src, dst in tuple(directions):
+                    try:
+                        if not waiting[dst]:
+                            waiting[dst] = src.recv(65536)
+                            if not waiting[dst]:
+                                directions.remove((src, dst))
+                                dst.shutdown(socket.SHUT_WR)
+                                continue
+                        waiting[dst] = waiting[dst][dst.send(waiting[dst]) :]
                         moved = True
-                    elif data == b"":
-                        remote.close()
+                    except BlockingIOError:
+                        pass
+                    except OSError:
                         return
-                except BlockingIOError:
-                    pass
-                except Exception:
-                    remote.close()
-                    return
-            if not moved:
-                time.sleep(0.01)
-        remote.close()
+                if moved:
+                    last_activity = time.time()
+                else:
+                    time.sleep(0.01)
 
     # ------------------------------------------------------------------
     # HTTP verbs
@@ -2511,10 +2555,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         content_length = int(self.headers.get("Content-Length", 0))
         body: bytes | None = self.rfile.read(content_length) if content_length > 0 else None
+        if body is not None and len(body) < content_length:
+            # The client stopped. A part of a request is not for the provider.
+            self._send_policy_refusal(400, "invalid_request_body", "The request body is cut.")
+            return
         _decoded_request_encoding = False
         if body:
             try:
-                body, _decoded_request_encoding = _decode_request_entity(
+                body, _decoded_request_encoding = decode_body(
                     body,
                     self.headers.get("Content-Encoding", ""),
                 )
@@ -2524,6 +2572,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     for header_name in tuple(self.headers.keys()):
                         if header_name.lower() in {"content-encoding", "content-md5"}:
                             del self.headers[header_name]
+            except BodyTooLarge as exc:
+                self._send_policy_refusal(413, "request_too_large", str(exc))
+                return
             except ValueError:
                 err_body = json.dumps(
                     {
@@ -5477,48 +5528,6 @@ def _estimate_all_input(body: bytes, model: str, headers: Mapping[str, str]) -> 
     result = estimate(body, model, projection=known)
     tokens = result.projected_input_tokens - result.unreadable_input_tokens
     return tokens, (known and known.counted_tokens) or 0
-
-
-def _decode_request_entity(body: bytes, content_encoding: str) -> tuple[bytes, bool]:
-    """Decode a supported HTTP request entity for safe JSON processing.
-
-    Native Codex currently sends Responses API bodies as zstd.  Once decoded,
-    the proxy forwards ordinary JSON and removes Content-Encoding rather than
-    pretending the modified entity is still compressed.  The size cap guards
-    against compressed-body expansion attacks.
-    """
-    encoding = content_encoding.strip().lower()
-    if not body or encoding in {"", "identity"}:
-        return body, False
-
-    try:
-        configured_limit = int(
-            os.environ.get(
-                "TOKENPAK_MAX_DECOMPRESSED_REQUEST_BYTES",
-                str(64 * 1024 * 1024),
-            )
-        )
-    except ValueError:
-        configured_limit = 64 * 1024 * 1024
-    max_output_bytes = max(1, configured_limit)
-    try:
-        if encoding == "gzip":
-            decoded = gzip.decompress(body)
-        elif encoding == "zstd":
-            import zstandard
-
-            decoded = zstandard.ZstdDecompressor().decompress(
-                body,
-                max_output_size=max_output_bytes,
-            )
-        else:
-            raise ValueError("unsupported request content encoding")
-    except Exception as exc:
-        raise ValueError("request body could not be decoded") from exc
-
-    if len(decoded) > max_output_bytes:
-        raise ValueError("decoded request body exceeds configured size limit")
-    return decoded, True
 
 
 def _extract_response_usage(body: bytes) -> dict[str, object] | None:
