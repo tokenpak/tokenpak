@@ -53,6 +53,7 @@ from tokenpak.proxy.router import (
     _host_header_parts,
     _normalize_configured_endpoint,
 )
+from tokenpak.proxy.url_credentials import usable_key
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +93,7 @@ class CustomProvider:
         """Resolve the API key on demand without retaining it on this object."""
         if not self.api_key_env:
             return None
-        return os.environ.get(self.api_key_env)
+        return usable_key(os.environ.get(self.api_key_env)) or None
 
     @property
     def has_api_key(self) -> bool:

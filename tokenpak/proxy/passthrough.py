@@ -20,11 +20,13 @@ the following guarantees unconditionally:
 Supported provider formats (forwarded without modification):
   - Anthropic / OpenAI:  "Bearer sk-..."  or  "Bearer sk-ant-..."
   - Google:              "Bearer AIza..."
-  - Raw key headers:     "x-api-key: <value>"  (forwarded as-is)
+  - Raw key headers:     "x-api-key: <value>" and Google's
+                         "x-goog-api-key: <value>"  (forwarded as-is)
 
-If no Authorization or x-api-key header is present on a request bound for
-an intercepted provider, the proxy returns HTTP 401 before any upstream
-connection is made.
+If none of these headers is present on a request bound for an intercepted
+provider, and the user configured no credential for it (``api_key_env`` of a
+custom provider, or the credential router), the proxy returns HTTP 401 before
+any upstream connection is made.
 """
 
 from __future__ import annotations
@@ -44,8 +46,7 @@ from tokenpak.proxy.spend_guard.classifier import is_internal_header
 # Per-route HTTP header forwarding allowlists
 # ---------------------------------------------------------------------------
 # These mirror the WS-path allowlist tuple onto the HTTP path as a per-route
-# allowlist. LEGACY_HEADER_ALLOWLIST must never gain new entries — legacy
-# traffic must produce exactly the same forwarded headers as today (bit-for-bit).
+# allowlist.
 # CLAUDE_CODE_HEADER_ALLOWLIST lives in tokenpak.proxy.headers (canonical
 # frozenset); do not redeclare it here.
 
@@ -54,6 +55,7 @@ LEGACY_HEADER_ALLOWLIST: tuple[str, ...] = (
     "authorization",
     "anthropic-version",
     "anthropic-beta",
+    "content-type",
 )
 
 
@@ -148,7 +150,7 @@ _DEFAULT_CONFIG = PassthroughConfig()
 
 # Patterns for auth header validation (format check only — values not inspected)
 _BEARER_RE = re.compile(r"^Bearer\s+\S+$", re.IGNORECASE)
-_AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
+_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "x-goog-api-key"})
 
 
 # ---------------------------------------------------------------------------
@@ -206,28 +208,28 @@ class CredentialPassthrough:
 
         lower_headers = {k.lower(): v for k, v in headers.items()}
 
-        # Accept x-api-key (raw key, no format constraints)
-        if "x-api-key" in lower_headers:
-            val = lower_headers["x-api-key"].strip()
-            if val:
-                return True, None
-            return False, "x-api-key header is present but empty"
+        # Accept a raw key (no format constraints)
+        raw_keys = [name for name in ("x-api-key", "x-goog-api-key") if name in lower_headers]
+        if any(lower_headers[name].strip() for name in raw_keys):
+            return True, None
 
         # Accept Authorization: Bearer <token>
         if "authorization" in lower_headers:
             val = lower_headers["authorization"].strip()
+            if _BEARER_RE.match(val):
+                return True, None
             if not val:
                 return False, "Authorization header is present but empty"
-            if not _BEARER_RE.match(val):
-                return False, (
-                    "Malformed Authorization header — expected 'Bearer <token>'. "
-                    "Supported formats: 'Bearer sk-...', 'Bearer AIza...'"
-                )
-            return True, None
+            return False, (
+                "Malformed Authorization header — expected 'Bearer <token>'. "
+                "Supported formats: 'Bearer sk-...', 'Bearer AIza...'"
+            )
 
+        if raw_keys:
+            return False, f"{raw_keys[0]} header is present but empty"
         return False, (
-            "Missing API credentials. Provide an Authorization (Bearer token) "
-            "or x-api-key header with a valid API key."
+            "Missing API credentials. Provide an Authorization (Bearer token) or "
+            "x-api-key header with a valid API key, or x-goog-api-key for Google."
         )
 
     # ------------------------------------------------------------------

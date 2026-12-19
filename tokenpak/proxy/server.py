@@ -163,6 +163,7 @@ from .passthrough import (
     _classify_route,
     validate_auth,
 )
+from .prompt_builder import apply_stable_cache_control, is_anthropic_messages_url
 from .proxy_auth import (
     PROXY_AUTH_ENV_VAR as _PROXY_AUTH_ENV_VAR,
 )
@@ -176,6 +177,7 @@ from .readiness import LocalWork, find_problems, ready_answer
 from .request_body import MOST_DECLARED, BodyTooLarge, body_limit, decode_body, read_chunked
 from .route_policy import get_policy
 from .router import (
+    GOOGLE_PATHS,
     INTERCEPT_HOSTS,
     ProviderRouter,
     estimate_cost,
@@ -201,6 +203,12 @@ from .upstream_retry import (
     persist_failed_request_metadata,
     response_has_truncated_json,
 )
+from .url_credentials import (
+    CREDENTIAL_QUERY_KEYS,
+    drop_google_key,
+    error_text,
+    take_google_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -219,9 +227,6 @@ _UPSTREAM_CREDENTIAL_HEADERS = frozenset(
         "x-goog-api-key",
     }
 )
-_UPSTREAM_CREDENTIAL_QUERY_KEYS = frozenset(
-    {"access_token", "api_key", "apikey", "authorization", "key", "token"}
-)
 
 
 def _has_upstream_credential(headers: Mapping[str, str], target_url: str) -> bool:
@@ -233,11 +238,27 @@ def _has_upstream_credential(headers: Mapping[str, str], target_url: str) -> boo
         return True
     try:
         return any(
-            key.lower().replace("-", "_") in _UPSTREAM_CREDENTIAL_QUERY_KEYS and bool(value)
+            key.lower().replace("-", "_") in CREDENTIAL_QUERY_KEYS and bool(value)
             for key, value in parse_qsl(urlparse(target_url).query, keep_blank_values=True)
         )
     except (TypeError, ValueError):
         return False
+
+
+def _is_from_web_page(headers: Mapping[str, str]) -> bool:
+    """Whether a browser sent the request for a web page.
+
+    A browser adds ``Origin`` or ``Sec-Fetch-Site``, and other clients do not. It
+    can leave both out for a simple GET, so its ``User-Agent`` decides too.
+    PowerShell uses the same form, with its own name in it.
+    """
+    for name, value in headers.items():
+        name, value = str(name).lower(), str(value).lower()
+        if name in ("origin", "sec-fetch-site"):
+            return True
+        if name == "user-agent" and value.startswith("mozilla/") and "powershell/" not in value:
+            return True
+    return False
 
 
 def _set_upstream_credential_header(
@@ -2268,10 +2289,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # current without the proxy maintaining its own copy.
             self._proxy_to(route.full_url, "GET")
             return
-        if path.startswith("http"):
-            self._proxy_to(path, "GET")
-        else:
-            self.send_error(404)
+        self._forward_full_url_or_google_path("GET")
 
     def do_POST(self) -> None:
         if not self._admit_request():
@@ -2293,9 +2311,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._send_app_endpoint_dispatch_error(_exc)
                 return
 
-        if ps.shutdown.is_shutting_down and (
-            self.path.startswith("http") or self.path.startswith("/v1/")
-        ):
+        if ps.shutdown.is_shutting_down and self.path.startswith(("http", "/v1/", *GOOGLE_PATHS)):
             self._send_503_shutdown()
             return
         if self.path.startswith("http"):
@@ -2345,7 +2361,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             ps = self._ps
             route = ps.router.route(self.path, dict(self.headers))
             self._proxy_to(route.full_url, "POST")
-        elif self.path.startswith("/v1/"):
+        elif self.path.startswith(("/v1/", *GOOGLE_PATHS)):
             ps = self._ps
             route = ps.router.route(self.path, dict(self.headers))
             self._proxy_to(route.full_url, "POST")
@@ -2360,28 +2376,38 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_PUT(self) -> None:
-        if not self._admit_request():
-            return
-        ps = self._ps
-        if ps.shutdown.is_shutting_down and self.path.startswith("http"):
-            self._send_503_shutdown()
-            return
-        if self.path.startswith("http"):
-            self._proxy_to(self.path, "PUT")
-        else:
-            self.send_error(404)
+        self._forward_resource_request("PUT")
+
+    def do_PATCH(self) -> None:
+        self._forward_resource_request("PATCH")
 
     def do_DELETE(self) -> None:
-        if not self._admit_request():
-            return
+        self._forward_resource_request("DELETE")
+
+    def _forward_resource_request(self, method: str) -> None:
+        if self._admit_request():
+            self._forward_full_url_or_google_path(method)
+
+    def _forward_full_url_or_google_path(self, method: str) -> None:
+        """Forward a full URL, or a path that is for the Gemini API.
+
+        Google's clients read, change and delete files and cached contents with
+        a short path, such as ``/v1/files/<name>``. Another short path gets 404.
+        """
         ps = self._ps
-        if ps.shutdown.is_shutting_down and self.path.startswith("http"):
+        target_url = self.path
+        if not target_url.startswith("http"):
+            route = None
+            if target_url.startswith(("/v1/", *GOOGLE_PATHS)):
+                route = ps.router.route(target_url, dict(self.headers))
+            if route is None or route.provider != "google":
+                self.send_error(404)
+                return
+            target_url = route.full_url
+        if ps.shutdown.is_shutting_down:
             self._send_503_shutdown()
             return
-        if self.path.startswith("http"):
-            self._proxy_to(self.path, "DELETE")
-        else:
-            self.send_error(404)
+        self._proxy_to(target_url, method)
 
     def _send_503_shutdown(self) -> None:
         """Return 503 Service Unavailable during graceful shutdown drain."""
@@ -2413,6 +2439,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.send_header(name, value)
         if new_body:
             self.send_header("Content-Type", "application/json")
+
+    def _refuse_sign_in(self, message: str) -> None:
+        body = json.dumps({"error": {"type": "authentication_error", "message": message}}).encode()
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _proxy_to(self, target_url: str, method: str) -> None:
         if self._refuse_disabled_backend():
@@ -2543,6 +2577,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def _proxy_to_inner(self, target_url: str, method: str) -> None:
         t0 = time.time()
+        target_url, _google_key = take_google_key(target_url)
+        if _google_key and not self.headers.get("x-goog-api-key"):
+            del self.headers["x-goog-api-key"]
+            self.headers["x-goog-api-key"] = _google_key
         # Request ID: honour X-Request-ID from client, else generate UUID
         _req_id = _new_request_id(dict(self.headers))
         # Adopt the forwarding request id as this request's response
@@ -3262,9 +3300,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             if ps.request_hook and not _is_byte_preserved:
                 try:
-                    body, sent_input_tokens, input_tokens, protected_tokens = ps.request_hook(
-                        body, model, trace
-                    )
+                    _hooked = ps.request_hook(body, model, trace)
+                    if is_anthropic_messages_url(target_url):
+                        # Other providers have no ``cache_control`` field, and
+                        # Google refuses a request with an unknown field.
+                        _hooked = (apply_stable_cache_control(_hooked[0]), *_hooked[1:])
+                    body, sent_input_tokens, input_tokens, protected_tokens = _hooked
                 except Exception as hook_err:
                     # Graceful degradation: compression failed — forward original request unchanged.
                     # The user still gets a response; we log and track the event.
@@ -3376,26 +3417,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Validate credentials for intercepted provider requests
         # Client-supplied key takes precedence over any environment-level key.
         if should_log and is_model_request:
-            passthrough_cfg = PassthroughConfig(require_auth=True)
-            auth_ok, auth_err = validate_auth(dict(self.headers), passthrough_cfg)
-            if not auth_ok:
-                import json as _json
-
-                err_body = _json.dumps(
-                    {
-                        "error": {
-                            "type": "authentication_error",
-                            "message": auth_err,
-                        }
-                    }
-                ).encode()
-                self.send_response(401)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err_body)))
-                self.end_headers()
-                self.wfile.write(err_body)
-                return
-
             # --- Request schema validation (strict/warn/off) ---
             if body:
                 try:
@@ -3424,8 +3445,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             return
                 except Exception:
                     pass  # validation errors must never break the proxy
-        else:
-            passthrough_cfg = PassthroughConfig(require_auth=False)
 
         # Build forwarding headers (client-supplied auth forwarded unchanged)
         # For Anthropic routes apply a per-route allowlist (mirroring
@@ -3447,6 +3466,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _route,
                 client_has_auth=client_has_auth,
             )
+        # Space around a value is not a part of it, and the HTTP client refuses it.
+        fwd_headers = {name: value.strip(" \t") for name, value in fwd_headers.items()}
         if _decoded_request_encoding:
             for header_name in tuple(fwd_headers):
                 if header_name.lower() in {"content-encoding", "content-md5"}:
@@ -3477,7 +3498,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except Exception:
             _custom_provider = None
         _is_custom_route = _custom_provider is not None
-        _inject_custom_provider_credential(
+        if _custom_provider is None:
+            drop_google_key(fwd_headers, target_url)
+        # Any web page can send a request to this port. It gets no credential of the user.
+        _from_web_page = _is_from_web_page(self.headers)
+        _custom_injected = not _from_web_page and _inject_custom_provider_credential(
             fwd_headers,
             target_url,
             _custom_provider,
@@ -3491,7 +3516,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # plain-HTTP target never receives a router-selected credential.
         _target_is_https = parsed.scheme.lower() == "https"
         _router_injected = False
-        if not _is_custom_route and _target_is_https:
+        if not _is_custom_route and _target_is_https and not _from_web_page:
             try:
                 _router_injected = _creds_router_inject(
                     fwd_headers,
@@ -3506,6 +3531,34 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 _router_injected = False  # fail-open
 
+        auth_err = None
+        if should_log and is_model_request and not (_custom_injected or _router_injected):
+            _google_key_fits = provider_from_url(target_url) == "google" or (
+                _custom_provider is not None and _custom_provider.format == "google-generative-ai"
+            )
+            auth_err = validate_auth(
+                {
+                    name: value
+                    for name, value in self.headers.items()
+                    if _google_key_fits or name.lower() != "x-goog-api-key"
+                }
+            )[1]
+        if auth_err:
+            # The request has no usable credential. A custom provider without a
+            # configured key, such as a local model, needs none.
+            _key_name = _custom_provider.api_key_env if _custom_provider is not None else None
+            if (
+                _key_name != ""
+                or _from_web_page
+                or _has_upstream_credential(fwd_headers, target_url)
+            ):
+                if _from_web_page:
+                    auth_err += " A request from a browser gets no configured key."
+                elif _key_name and not _custom_provider.has_api_key:
+                    auth_err += f" The key {_key_name} of this provider is not set or not valid."
+                self._refuse_sign_in(auth_err)
+                return
+
         # ── Codex OAuth credential injection (legacy default path) ───
         # Legacy compatibility: inject Codex OAuth only when the client did
         # not already supply credentials. Native Codex owns and forwards its
@@ -3519,6 +3572,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if (
             not _is_custom_route
             and not _router_injected
+            and not _from_web_page
             and not _client_supplied_upstream_auth
             and _codex_target
             and _upstream_provider == "openai"
@@ -4624,7 +4678,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     status="error",
                 )
             exc_type = type(exc).__name__
-            exc_msg = str(exc)
+            exc_msg = error_text(exc)
             # Log the failed request
             try:
                 _err_extra: dict[str, object] = {
@@ -6126,32 +6180,6 @@ class ProxyServer:
             self.request_hook: RequestHook | None = get_capsule_request_hook(base_hook=request_hook)
         except Exception:  # pragma: no cover — import failure falls back gracefully
             self.request_hook = request_hook
-
-        # Wire apply_stable_cache_control into the pipeline.
-        # Runs AFTER any capsule/compression processing, BEFORE forwarding to LLM.
-        # Ensures every Anthropic request with a system prompt gets a stable cache
-        # prefix marker — enabling prompt cache reuse across requests.
-        try:
-            from .prompt_builder import apply_stable_cache_control
-
-            _prior_hook = self.request_hook
-
-            def _stable_cache_hook(
-                body: bytes,
-                model: str,
-                trace: PipelineTrace | None = None,
-            ) -> tuple[bytes, int, int, int]:
-                if _prior_hook is not None:
-                    body, sent, raw, protected = _prior_hook(body, model, trace)
-                else:
-                    _tok = len(body) // 4
-                    body, sent, raw, protected = body, _tok, _tok, 0
-                body = apply_stable_cache_control(body)
-                return body, sent, raw, protected
-
-            self.request_hook = _stable_cache_hook
-        except Exception:  # pragma: no cover — import failure gracefully degrades
-            pass
 
         from tokenpak.proxy.config import (
             CUSTOM_PROVIDER_CONFIGURED_COUNT,

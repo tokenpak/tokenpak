@@ -104,21 +104,23 @@ def test_router_exception_fails_open(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "platform,kind,expected_header,expected_stripped",
+    "platform,kind,expected",
     [
-        ("anthropic", KIND_API_KEY, "x-api-key", "Authorization"),
-        ("anthropic", "oauth", "Authorization", "x-api-key"),
-        ("openai", KIND_API_KEY, "Authorization", "x-api-key"),
-        ("google", KIND_API_KEY, "Authorization", "x-api-key"),
-        ("xai", KIND_API_KEY, "Authorization", "x-api-key"),
+        ("anthropic", KIND_API_KEY, {"x-api-key": "SECRET"}),
+        ("anthropic", "oauth", {"Authorization": "Bearer SECRET"}),
+        ("openai", KIND_API_KEY, {"Authorization": "Bearer SECRET"}),
+        ("google", KIND_API_KEY, {"x-goog-api-key": "SECRET"}),
+        ("google", "oauth", {"Authorization": "Bearer SECRET"}),
+        ("xai", KIND_API_KEY, {"Authorization": "Bearer SECRET"}),
+        ("other", KIND_API_KEY, {"X-Api-Key": "old", "Authorization": "Bearer SECRET"}),
     ],
 )
-def test_platform_header_shapes(platform, kind, expected_header, expected_stripped):
-    fwd = {"x-api-key": "old-value", "Authorization": "Bearer old"}
+def test_platform_header_shapes(platform, kind, expected):
+    fwd = {"X-Api-Key": "old", "authorization": "Bearer old"}
+    if platform != "other":
+        fwd["X-Goog-Api-Key"] = "old"
     creds_injection._inject_secret(fwd, platform, "SECRET", kind)
-    assert expected_header in fwd
-    assert expected_stripped not in fwd
-    assert "SECRET" in fwd[expected_header]
+    assert fwd == expected
 
 
 def test_route_rule_match_injects_bearer_and_strips_old_auth(monkeypatch, tmp_path):
@@ -175,6 +177,17 @@ def test_client_supplied_api_key_passes_through_without_hint(monkeypatch):
     assert result is False
     assert fwd == {"x-api-key": "client-provided"}
     assert calls["count"] == 0
+
+
+def test_client_google_key_passes_through_without_hint(monkeypatch):
+    monkeypatch.setattr(
+        "tokenpak.creds.router.select", lambda *a, **k: pytest.fail("the router must not run")
+    )
+    with _flag_on():
+        fwd = {"x-goog-api-key": "client-key"}
+        url = "https://generativelanguage.googleapis.com/v1beta/models/m:generateContent"
+        assert creds_injection.maybe_inject(fwd, url, {"X-Goog-Api-Key": "client-key"}) is False
+    assert fwd == {"x-goog-api-key": "client-key"}
 
 
 def test_client_bearer_passes_through_without_hint(monkeypatch):
