@@ -433,12 +433,13 @@ def test_forecast_without_data_names_the_store_that_it_read(tmp_path, ages, sour
     assert (data["available"], data["source"], data["observed_days"]) == (False, source, None)
 
 
-def test_a_projection_at_the_alert_is_not_over_it(tmp_path):
-    """The float sum of these amounts gives a projection of 9.000000000000002."""
-    rows = [(day(n), "m", 200, cost, RATE) for n in range(7) for cost in (0.1, 0.2)]
-    seed_requests(tmp_path, *rows, (day(30), "m", 200, 1.0, RATE))
-    assert report(tmp_path, "forecast", "--alert", "9")["alert_exceeded"] is False
-    assert report(tmp_path, "forecast", "--alert", "8.99")["alert_exceeded"] is True
+def test_forecast_at_the_alert_is_not_over_it(tmp_path):
+    """The float sum of these amounts gives a projection of 4.500000000000001."""
+    rows = [(day(n), "m", 200, cost, RATE) for n in range(7) for cost in (0.01, 0.07, 0.07)]
+    # SQLite accepts this day. The calendar of Python does not.
+    seed_requests(tmp_path, *rows, ("0000-01-01T00:00:00", "m", 200, 1.0, RATE))
+    assert report(tmp_path, "forecast", "--alert", "4.5")["alert_exceeded"] is False
+    assert report(tmp_path, "forecast", "--alert", "4.49")["alert_exceeded"] is True
 
 
 def test_forecast_prints_short_and_clean_labels(tmp_path):
