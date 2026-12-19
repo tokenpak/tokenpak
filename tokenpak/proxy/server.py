@@ -132,7 +132,7 @@ from .circuit_breaker import (
 from .connection_pool import ConnectionPool, PoolConfig
 from .creds_injection import maybe_inject as _creds_router_inject
 from .degradation import DegradationEventType, get_degradation_tracker
-from .error_response import normalize_upstream_error
+from .error_response import normalize_upstream_error, replacement_for_error
 from .execution_ledger import (
     begin_plan as _execution_ledger_begin_plan,
 )
@@ -2399,6 +2399,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     # Core forwarding
     # ------------------------------------------------------------------
 
+    def _send_provider_headers(self, headers: httpx.Headers, *, new_body: bool) -> None:
+        for name, value in client_headers(headers):
+            if not (new_body and name in ("content-type", "content-encoding")):
+                self.send_header(name, value)
+        if new_body:
+            self.send_header("Content-Type", "application/json")
+
     def _proxy_to(self, target_url: str, method: str) -> None:
         if self._refuse_disabled_backend():
             return
@@ -3689,19 +3696,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     pass
                                 _stream_retry = True
                             elif resp.status_code >= 400:
-                                # Non-retryable upstream error — normalize to canonical JSON
                                 _raw_err = b"".join(resp.iter_bytes(chunk_size=4096))
                                 _preserve_rate_limit = _retry_policy.preserve_rate_limit_response(
                                     resp.status_code
                                 )
-                                _norm_err_body = (
-                                    _raw_err
+                                _new_err_body = (
+                                    None
                                     if _preserve_rate_limit
-                                    else normalize_upstream_error(
+                                    else replacement_for_error(
                                         resp.status_code, _raw_err, provider_from_url(target_url)
                                     )
                                 )
-                                _event_transform_applied = not _preserve_rate_limit
+                                _event_transform_applied = _new_err_body is not None
                                 _stream_wrote_to_client = True
                                 _client_headers_sent = True
                                 # Record 429s in the rate-limit circuit breaker
@@ -3718,15 +3724,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 ):
                                     _record_upstream_limit(_cb_provider, body, self.headers)
                                 self.send_response(resp.status_code)
-                                if _preserve_rate_limit:
-                                    for h_key, h_val in client_headers(resp.headers):
-                                        self.send_header(h_key, h_val)
-                                else:
-                                    self.send_header("Content-Type", "application/json")
-                                self.send_header("Content-Length", str(len(_norm_err_body)))
+                                self._send_provider_headers(
+                                    resp.headers, new_body=_new_err_body is not None
+                                )
+                                _err_body = _raw_err if _new_err_body is None else _new_err_body
+                                self.send_header("Content-Length", str(len(_err_body)))
                                 self.send_header("X-Request-ID", _req_id)
                                 self.end_headers()
-                                self.wfile.write(_norm_err_body)
+                                self.wfile.write(_err_body)
                             else:
                                 _stream_wrote_to_client = True
                                 _client_headers_sent = True
@@ -3956,25 +3961,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 ):
                     _record_upstream_limit(_cb_provider, body, self.headers)
 
-                # Normalize upstream 4xx/5xx to canonical error envelope before
-                # sending headers so we can set the correct Content-Type.
                 resp_body = resp.content
                 _is_upstream_error = resp.status_code >= 400
-                _is_new_error_body = _is_upstream_error and not _preserve_rate_limit
-                if _is_new_error_body:
-                    resp_body = normalize_upstream_error(
+                _new_err_body = None
+                if _is_upstream_error and not _preserve_rate_limit:
+                    _new_err_body = replacement_for_error(
                         resp.status_code, resp_body, provider_from_url(target_url)
                     )
+                if _new_err_body is not None:
+                    resp_body = _new_err_body
                     _event_transform_applied = True
 
                 _client_headers_sent = True
                 self.send_response(resp.status_code)
-                for h_key, h_val in client_headers(resp.headers):
-                    if _is_new_error_body and h_key in ("content-type", "content-encoding"):
-                        continue
-                    self.send_header(h_key, h_val)
-                if _is_new_error_body:
-                    self.send_header("Content-Type", "application/json")
+                self._send_provider_headers(resp.headers, new_body=_new_err_body is not None)
                 # Debug header: stable prefix hash for cache determinism verification.
                 # Emitted for all messages requests (not just intercepted hosts)
                 # so integration tests and local stubs can verify determinism.
