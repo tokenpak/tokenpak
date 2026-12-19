@@ -44,8 +44,8 @@ Users register custom providers in ``~/.tokenpak/prove/providers.yaml``::
         base_url: https://generativelanguage.googleapis.com/v1beta
         api_key_env: GOOGLE_API_KEY
         models:
-          gemini-2.5-pro:   { input: 1.25, output: 10.0, cached: 0.3125 }
-          gemini-2.5-flash: { input: 0.15, output: 0.60, cached: 0.0375 }
+          gemini-4-carbon:  { input: 4.0, output: 20.0, cached: 0.20 }
+          gemini-3.8-flash: { input: 1.50, output: 7.50, cached: 0.15 }
 """
 
 from __future__ import annotations
@@ -201,8 +201,12 @@ _BUILTIN_PROVIDERS: dict[str, _ProviderConfig] = {
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
         "api_key_env": "GOOGLE_API_KEY",
         "models": {
-            "gemini-2.5-pro": {"input": 1.25, "output": 10.0, "cached": 0.3125},
-            "gemini-2.5-flash": {"input": 0.15, "output": 0.60, "cached": 0.0375},
+            "gemini-4-carbon": {"input": 4.0, "output": 20.0, "cached": 0.20},
+            "gemini-4-neon": {"input": 3.0, "output": 15.0, "cached": 0.15},
+            "gemini-3.8-flash": {"input": 1.50, "output": 7.50, "cached": 0.15},
+            "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50, "cached": 0.03},
+            "gemini-2.5-pro": {"input": 1.50, "output": 7.50, "cached": 0.15},
+            "gemini-2.5-flash": {"input": 0.30, "output": 2.50, "cached": 0.03},
             "gemini-2.0-flash": {"input": 0.075, "output": 0.30, "cached": 0.01875},
         },
     },
@@ -257,35 +261,28 @@ def _get_provider(name: str) -> _ProviderConfig:
 def _get_model_rates(
     provider: str, model: str, input_tokens: int | None = None
 ) -> dict[str, float]:
-    """Get pricing rates for a model and a prompt size, with prefix fallback."""
-    reg = _get_provider(provider)
-    models = reg.get("models", {})
-    key = model if model in models else next((key for key in models if model.startswith(key)), None)
-    if key is None:
-        # A model that is only in the catalog, such as a newer one.
-        info = _get_registry().resolve(model).for_prompt(input_tokens)
-        if info.source != "seed" or info.provider != provider:
-            return {"input": 3.0, "output": 15.0, "cached": 0.30}
-        cache_read = info.cache_read_per_mtok
-        return {
-            "input": info.input_per_mtok,
-            "output": info.output_per_mtok,
-            "cached": info.input_per_mtok if cache_read is None else cache_read,
-        }
+    """Get pricing rates for a model and a prompt size, with prefix fallback.
 
-    rates = models[key]
+    The row of the catalog counts, except when the user's file or a longer name in
+    the built-in list is closer to the model.
+    """
+    models = _get_provider(provider).get("models", {})
+    key = max((key for key in models if model.startswith(key)), key=len, default="")
     if key in _load_user_providers().get(provider, {}).get("models", {}):
-        return rates
+        return models[key]
 
-    info = _get_registry().resolve(key)
-    if info.source != "seed" or (key != info.model_id and key not in info.aliases):
-        return rates
+    info = _get_registry().resolve(model)
+    if key and (info.source != "seed" or len(info.model_id) <= len(key)):
+        info = _get_registry().resolve(key)
+        if key not in (info.model_id, *info.aliases):
+            return models[key]
+    if info.source != "seed" or (not key and info.provider != provider):
+        return models.get(key, {"input": 3.0, "output": 15.0, "cached": 0.30})
+    info = info.for_prompt(input_tokens)
     cache_read = info.cache_read_per_mtok
-    return {
-        "input": info.input_per_mtok,
-        "output": info.output_per_mtok,
-        "cached": rates["cached"] if cache_read is None else cache_read,
-    }
+    if cache_read is None:
+        cache_read = models[key]["cached"] if key else info.input_per_mtok
+    return {"input": info.input_per_mtok, "output": info.output_per_mtok, "cached": cache_read}
 
 
 def list_providers() -> list[dict[str, object]]:

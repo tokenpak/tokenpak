@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prices of current models, copied by hand from the official pages of 2026-12-18.
+"""Prices of current models, copied by hand from the official pages of 2026-12-18 and 2026-12-19.
 
 https://platform.claude.com/docs/en/about-claude/pricing
 https://developers.openai.com/api/docs/pricing
+https://ai.google.dev/gemini-api/docs/pricing
 """
 
 from __future__ import annotations
@@ -55,7 +56,28 @@ PRICES = {
     "gpt-5.5-pro": (30, 180, 30, None),
     "gpt-5.4-pro": (30, 180, 30, None),
     "gpt-5.2-pro": (21, 168, 21, None),
+    "gemini-4-carbon": (4, 20, 0.20, None),
+    "gemini-4-neon": (3, 15, 0.15, None),
+    "gemini-4-hydrogen": (1.50, 7.50, 0.075, None),
+    "gemini-helium": (1.50, 7.50, 0.075, None),
+    # The price from 2027-01-01 on. Until then Google asks half of it.
+    "gemini-3.8-flash": (1.50, 7.50, 0.15, None),
+    "gemini-3.6-flash": (1.50, 7.50, 0.15, None),
+    "gemini-3.5-flash-lite": (0.30, 2.50, 0.03, None),
+    "gemini-3.1-pro-preview": (2, 12, 0.20, None),
+    "gemini-3.1-flash-lite": (0.25, 1.50, 0.025, None),
+    "gemini-3-flash-preview": (0.50, 3, 0.05, None),
+    "gemini-2.5-flash-lite": (0.10, 0.40, 0.01, None),
 }
+#: Google sends requests for these to another model and asks the price of that one.
+REPLACED = {
+    "gemini-4-argon": "gemini-4-carbon",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+    "gemini-3.5-flash": "gemini-3.6-flash",
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+}
+PRICES |= {old: PRICES[new] for old, new in REPLACED.items()}
 #: The same for a prompt of more tokens than the limit.
 LONG = {
     "claude-haiku-5-5": (100_000, (0.50, 2.50, 0.05, 0.625)),
@@ -74,6 +96,7 @@ LONG = {
     "gpt-5.4": (272_000, (5, 22.50, 0.50, None)),
     "gpt-5.5-pro": (272_000, (60, 270, 60, None)),
     "gpt-5.4-pro": (272_000, (60, 270, 60, None)),
+    "gemini-3.1-pro-preview": (200_000, (4, 18, 0.40, None)),
 }
 
 
@@ -171,8 +194,19 @@ def test_a_current_model_has_its_window_and_its_bedrock_name(model, bedrock):
     assert translate_model(model, "bedrock") == bedrock
 
 
+@pytest.mark.parametrize("model", [name for name in PRICES if name.startswith("gemini")])
+def test_a_current_gemini_model_has_its_window_under_each_name(model):
+    assert model in get_registry().context_window_models()
+    for name in (model, f"models/{model}", f"google/{model}"):
+        assert get_registry().get_max_context(name) == 1_048_576
+        assert get_rates(name) == get_rates(model)
+
+
 #: A name with a date or another suffix, and the model whose price it has.
 VARIANTS = {
+    "gemini-3.1-pro-preview-customtools": "gemini-3.1-pro-preview",
+    "gemini-2.5-flash-lite-preview-09-2025": "gemini-2.5-flash-lite",
+    "gemini-2.5-pro-preview-03-25": "gemini-2.5-pro",
     "claude-opus-4-5-20251101": "claude-opus-4-5",
     "claude-opus-4-8[1m]": "claude-opus-4-8",
     "claude-haiku-5-5[1m]": "claude-haiku-5-5",
