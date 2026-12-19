@@ -11,8 +11,9 @@ import zstandard
 from tokenpak.companion.capsules.builder import CapsuleBuilder
 from tokenpak.companion.codex import launcher
 from tokenpak.proxy.capsule_integration import _estimate_tokens
+from tokenpak.proxy.request_body import decode_body
 from tokenpak.proxy.router import ProviderRouter
-from tokenpak.proxy.server import _decode_request_entity, _ProxyHandler
+from tokenpak.proxy.server import _ProxyHandler
 
 
 def test_oauth_responses_routes_to_chatgpt_without_api_key_or_model_override() -> None:
@@ -46,7 +47,7 @@ def test_native_codex_zstd_request_is_decoded_for_processing() -> None:
     ).encode()
     compressed = zstandard.ZstdCompressor().compress(payload)
 
-    decoded, changed = _decode_request_entity(compressed, "zstd")
+    decoded, changed = decode_body(compressed, "zstd")
 
     assert changed is True
     assert decoded == payload
