@@ -713,8 +713,8 @@ def build_calibrated_time_forecast(
     ever admits ``learning``/``available``, per the ratified gate.
     ``insufficient_data`` for every cell without a published entry in that
     table (currently every cell except ``claude-sonnet-5`` / unknown effort
-    / streaming), and ``unknown`` whenever this session itself has no
-    timing-fact signal.
+    / streaming) and after turn ``KMAX``, where the evidence ends, and
+    ``unknown`` whenever this session itself has no timing-fact signal.
 
     ``published_prior`` is a minimal, explicit dependency-injection seam:
     every production call site omits it and this function reads the real
