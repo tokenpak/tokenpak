@@ -153,7 +153,8 @@ def record_answers(
         answers: list[Answer] = []
         left = _session_file.HOOK_READ_BYTES
         stop = time.monotonic() + _HOOK_SECONDS
-        for name, path in [("", main), *subagents]:
+        # New files come first, so that each hook gets further.
+        for name, path in [("", main), *sorted(subagents, key=lambda item: item[0] in files)]:
             if name and time.monotonic() > stop:
                 break  # The next hook goes on here.
             try:

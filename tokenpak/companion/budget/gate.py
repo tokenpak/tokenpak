@@ -32,12 +32,12 @@ def lock_wait_ms() -> int:
 def spent_today() -> float:
     """Cost of all sessions today: the recorded cost of a session, or its estimate."""
     directory = _config.journal_write_dir()
-    return _sqlite.daily_spend_with_pending(
-        directory / "budget.db",
-        directory,
-        datetime.date.today().isoformat(),
+    older = []
+    if not os.environ.get("TOKENPAK_HOME", "").strip():
         # An older installation has its history in the old home directory.
-        older=[path / "budget.db" for path in _config.journal_read_dirs() if path != directory],
+        older = [path / "budget.db" for path in _config.journal_read_dirs() if path != directory]
+    return _sqlite.daily_spend_with_pending(
+        directory / "budget.db", directory, datetime.date.today().isoformat(), older=older
     )
 
 
