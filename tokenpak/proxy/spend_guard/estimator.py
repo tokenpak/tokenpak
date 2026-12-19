@@ -52,6 +52,10 @@ class InputSize:
     unreadable: int = 0
 
 
+# Fields of a content block that are no text for the model.
+_NO_INPUT = ("cache_control", "signature", "thoughtSignature", "thought_signature", "type")
+
+
 def _count_text_tokens(text: str) -> int:
     """Cheap character-based token count.
 
@@ -65,6 +69,7 @@ def _count_text_tokens(text: str) -> int:
 
 def _content_tokens(value: Any, model: str, size: InputSize, *, anthropic: bool) -> int:
     """Tokens of one content value. Adds its files and allowances to ``size``."""
+    from ._gemini import FILE, file_size
     from .media import audio_size, document_size, image_size
 
     total = 0
@@ -101,6 +106,11 @@ def _content_tokens(value: Any, model: str, size: InputSize, *, anthropic: bool)
                     total += known
                     size.files += known
                     size.unreadable += unreadable
+            elif kind == FILE:
+                known, unreadable = file_size(item, model)
+                total += known
+                size.files += known
+                size.unreadable += unreadable
             elif kind in ("text", "input_text", "output_text", "summary_text"):
                 total += _count_text_tokens(item.get("text") or "")
             elif kind == "thinking":
@@ -109,7 +119,7 @@ def _content_tokens(value: Any, model: str, size: InputSize, *, anthropic: bool)
                 total += _count_text_tokens(item.get("data") or item.get("text") or "")
             else:
                 for key, child in item.items():
-                    if key not in ("cache_control", "signature", "type"):
+                    if key not in _NO_INPUT:
                         total += _count_text_tokens(str(key))
                         stack.append(child)
     return total
@@ -187,7 +197,10 @@ def _walk_messages_body(body_json: dict[str, Any], model: str, size: InputSize) 
 
 def measure(body_json: dict[str, Any], model: str) -> InputSize:
     """Estimate the input of a request, excluding transport and output controls."""
+    from ._gemini import guard_view
+
     size = InputSize()
+    body_json = guard_view(body_json)
     if "messages" in body_json:
         _walk_messages_body(body_json, model, size)
         return size
@@ -231,13 +244,14 @@ def estimate(
         are new. The provider's count replaces the estimate of all others.
     """
     # Parse body
+    from ._gemini import guard_view
+
     body_json: dict[str, Any] = {}
     body_text = ""
     try:
         body_text = body.decode("utf-8", errors="replace")
         body_json = json.loads(body_text)
-        if not isinstance(body_json, dict):
-            body_json = {}
+        body_json = guard_view(body_json) if isinstance(body_json, dict) else {}
     except Exception:
         body_json = {}
 

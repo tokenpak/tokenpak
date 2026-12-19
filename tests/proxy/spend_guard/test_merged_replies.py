@@ -922,7 +922,7 @@ def test_a_chat_stream_reports_usage_only_when_asked(wanted):
 @pytest.mark.parametrize(
     "request_body, url",
     [
-        (b"{}", "https://generativelanguage.googleapis.com/v1beta/models/m:generateContent"),
+        (b"{}", "https://generativelanguage.googleapis.com/v1beta/models/m:embedContent"),
         (b"not json", URLS["messages"]),
         (b"[]", URLS["messages"]),
         (b"{}", ""),
