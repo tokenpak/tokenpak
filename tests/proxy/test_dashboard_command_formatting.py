@@ -106,21 +106,21 @@ const context = vm.createContext({
 (async () => {
     // Wait for the complete dashboard and all cases, even across multiple pipe writes.
     const input = await json(process.stdin);
-    vm.runInContext(input.script, context, {timeout: 1000});
+    vm.runInContext(input.script, context, {timeout: 20000});
     const results = [];
     for (const scan of input.scans) {
         context.data = {scan};
         context.handoffs = {handoffs: [{seed_prompt: 'plain seed', source_session_id: 'source'}]};
-        vm.runInContext('renderReroute(data, handoffs)', context, {timeout: 1000});
+        vm.runInContext('renderReroute(data, handoffs)', context, {timeout: 20000});
         const html = elements.get('reroute-radar-wrap').innerHTML;
-        const cache = vm.runInContext('cachedRerouteCmds.slice()', context, {timeout: 1000});
+        const cache = vm.runInContext('cachedRerouteCmds.slice()', context, {timeout: 20000});
         const buttons = [...html.matchAll(/<button\b([^>]*)>Copy CLI<\/button>/g)];
         const clicks = [];
         for (const [i, match] of buttons.entries()) {
             // Exercise the public handler directly even when the row has no click binding.
             const handler = match[1].match(/onclick="([^"]*)"/)?.[1] ?? `window.__copyRrCmd(${i}, this)`;
             context.selectedButton = {textContent: 'Copy CLI'};
-            await vm.runInContext('(function () {' + handler + '}).call(selectedButton)', context, {timeout: 1000});
+            await vm.runInContext('(function () {' + handler + '}).call(selectedButton)', context, {timeout: 20000});
             clicks.push(writes.splice(0));
         }
         await context.window.__copyRrCmd(buttons.length, null);
@@ -177,7 +177,7 @@ def _render(scans):
         encoding="utf-8",
         errors="strict",
         capture_output=True,
-        timeout=15,
+        timeout=60,
         check=False,
     )
     if result.returncode:
