@@ -19,8 +19,8 @@ from types import SimpleNamespace
 import pytest
 
 from tokenpak import models
+from tokenpak._python_spawn import python_module_command, python_spawn_prefix
 from tokenpak.companion import _sqlite
-from tokenpak.companion._python_spawn import python_module_command, python_spawn_prefix
 from tokenpak.companion.budget import gate
 from tokenpak.companion.codex import hook_runner, hooks, journal_hook, usage
 from tokenpak.proxy import router

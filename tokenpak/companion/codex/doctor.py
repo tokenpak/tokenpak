@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Callable
 
+from tokenpak._python_spawn import python_code_command, python_module_command
+
 from ..config import CompanionConfig
 from .mcp_config import SERVER_NAME
 from .rates_snapshot import count as rates_count
@@ -294,7 +296,7 @@ def check_rates_snapshot() -> "tuple[bool, str]":
 def check_mcp_import() -> "tuple[bool, str]":
     try:
         result = subprocess.run(
-            [sys.executable, "-c", "import tokenpak.companion.mcp.server"],
+            python_code_command("import tokenpak.companion.mcp.server"),
             capture_output=True,
             text=True,
             timeout=10,
@@ -322,7 +324,7 @@ def check_mcp_ping() -> "tuple[bool, str]":
 
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "tokenpak.companion.mcp.server"],
+            python_module_command("tokenpak.companion.mcp.server"),
             input=payload,
             capture_output=True,
             timeout=5,

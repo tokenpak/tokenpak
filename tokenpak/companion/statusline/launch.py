@@ -13,7 +13,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tokenpak.companion._python_spawn import python_spawn_prefix
+from tokenpak._python_spawn import python_module_command
+from tokenpak._python_spawn import python_spawn_prefix as python_spawn_prefix  # a public name
 from tokenpak.status.binding import ENV
 
 SCRIPTS = Path(__file__).parent
@@ -154,7 +155,7 @@ def preflight(surface: str) -> None:
 
 def start_writer(env: dict[str, str]) -> subprocess.Popen:
     return subprocess.Popen(
-        [*python_spawn_prefix(), "-m", "tokenpak.status.worker"],
+        python_module_command("tokenpak.status.worker"),
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

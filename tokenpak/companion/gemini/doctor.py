@@ -15,6 +15,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable
 
+from tokenpak._python_spawn import python_code_command, python_module_command
+
 from .. import _proxy_endpoint as _endpoint
 from ._redact import redact_url
 from .clients import (
@@ -157,7 +159,7 @@ def check_proxy_health(*, environ: Mapping[str, str] | None = None) -> tuple[boo
 def check_mcp_import() -> tuple[bool, str]:
     try:
         result = subprocess.run(
-            [sys.executable, "-c", "import tokenpak.companion.mcp.server"],
+            python_code_command("import tokenpak.companion.mcp.server"),
             capture_output=True,
             text=True,
             timeout=10,
@@ -183,7 +185,7 @@ def check_mcp_ping() -> tuple[bool, str]:
     payload = (json.dumps(req) + "\n").encode("utf-8")
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "tokenpak.companion.mcp.server"],
+            python_module_command("tokenpak.companion.mcp.server"),
             input=payload,
             capture_output=True,
             timeout=5,

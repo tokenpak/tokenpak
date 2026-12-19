@@ -1262,7 +1262,7 @@ def cmd_setup(args: CommandArgs) -> int:
     # and exited 0 without ever serving. Setup's auto-start had therefore been
     # inert, and the old "probe the port, print ✅ either way" logic is exactly
     # what kept that invisible.
-    launch_cmd = [sys.executable, "-m", "tokenpak.proxy"]
+    launch_cmd = python_module_command("tokenpak.proxy")
 
     from tokenpak.core.runtime import lifecycle as _lifecycle
 
@@ -1506,7 +1506,7 @@ def cmd_start(args: CommandArgs) -> int:
         )
     else:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "tokenpak.proxy.server"],
+            python_module_command("tokenpak.proxy.server"),
             env=env,
             start_new_session=True,
             stdout=subprocess.DEVNULL,
@@ -1630,6 +1630,7 @@ def cmd_logs(args: CommandArgs) -> None:
 
 # ── End Progressive Disclosure ────────────────────────────────────────────────
 
+from ._python_spawn import python_module_command
 from .compression.processors import get_processor
 from .compression.wire import pack
 from .core.registry import LEGACY_CWD_DB_PATH, Block, BlockRegistry
@@ -2252,6 +2253,8 @@ def cmd_serve(args: CommandArgs) -> int | None:
     # Multi-worker mode: route to ingest API via uvicorn (proxy doesn't support workers)
     workers = getattr(args, "workers", 1) or 1
     if workers > 1:
+        # The workers are new Python programs in the current folder, which can be any project.
+        os.environ["PYTHONSAFEPATH"] = "1"
         import uvicorn
 
         from tokenpak.vault.ingest.api import create_ingest_app
@@ -6690,7 +6693,7 @@ def _pip_upgrade_tokenpak(verbose: bool = True) -> Tuple[bool, str, str]:
 
     def _run(extra: Sequence[str]) -> _sp.CompletedProcess[str]:
         return _sp.run(
-            [sys.executable, "-m", "pip", "install", "--upgrade", *extra, "tokenpak"],
+            [*python_module_command("pip"), "install", "--upgrade", *extra, "tokenpak"],
             capture_output=True,
             text=True,
         )
@@ -6849,7 +6852,7 @@ def cmd_update(args: CommandArgs) -> int | None:
         print("\nRestarting proxy...")
         try:
             _sp.Popen(
-                [sys.executable, "-m", "tokenpak", "restart"],
+                [*python_module_command("tokenpak"), "restart"],
                 stdout=_sp.DEVNULL,
                 stderr=_sp.DEVNULL,
             )

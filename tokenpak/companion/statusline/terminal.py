@@ -13,7 +13,8 @@ import sys
 import uuid
 from pathlib import Path
 
-from tokenpak.companion._python_spawn import python_spawn_prefix
+from tokenpak._python_spawn import python_module_command
+from tokenpak._python_spawn import python_spawn_prefix as python_spawn_prefix  # a public name
 from tokenpak.status.binding import create_launch_dir
 
 
@@ -28,7 +29,7 @@ def launch(args: list[str], parent: Path, *, receipt_out=None, run_id=None) -> i
     result_path = directory / "exit-code"
     socket = "tokenpak-" + uuid.uuid4().hex
     base = ["tmux", "-L", socket, "-f", os.devnull]
-    command = [*python_spawn_prefix(), "-m", __name__, "--exit-file", str(result_path)]
+    command = [*python_module_command(__name__), "--exit-file", str(result_path)]
     if receipt_out:
         command += ["--receipt-out", receipt_out, "--run-id", run_id]
     command += ["--", "--status-surface=tmux", *args]
