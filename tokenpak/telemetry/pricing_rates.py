@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Optional
 
+from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_time import requests_since
 from tokenpak.models import get_rates as _registry_get_rates
 
@@ -213,7 +214,7 @@ def calculate_fleet_savings(db_path: str, period: Optional[str] = None) -> dict[
                    COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
                    COALESCE(SUM(compressed_tokens), 0) AS compressed_tokens
             FROM requests
-            {where_clause}
+            {where_clause or "WHERE 1"} AND {answered_only(conn)}
             GROUP BY model
             ORDER BY requests DESC
             """,
@@ -297,7 +298,7 @@ def calculate_fleet_savings(db_path: str, period: Optional[str] = None) -> dict[
                        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                        COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens
                 FROM requests
-                {window_clause}
+                {window_clause or "WHERE 1"} AND {answered_only(conn2)}
                 GROUP BY model
                 """,
                 window_params,

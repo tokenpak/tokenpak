@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from tokenpak._proxy_url import proxy_base_url as _proxy_base_url
+from tokenpak.core._ledger_rows import answered_only
 from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 # ---------------------------------------------------------------------------
@@ -155,18 +156,19 @@ def _analyze_model(session: Dict[str, Any]) -> Dict[str, Any]:
     avg_output = 0.0
     cost_per_req = 0.0
     total_cost = session.get("total_cost", 0.0)
-    requests = session.get("session_requests", 1) or 1
+    answered = session.get("session_requests", 1) - session.get("refused_requests", 0)
+    requests = answered or 1
 
     if conn:
         today = date.today().isoformat()
         row = conn.execute(
-            """
+            f"""
             SELECT model,
                    AVG(input_tokens)  AS avg_in,
                    AVG(output_tokens) AS avg_out,
                    AVG(estimated_cost) AS avg_cost
             FROM requests
-            WHERE date(timestamp) = ?
+            WHERE date(timestamp) = ? AND {answered_only(conn)}
             GROUP BY model
             ORDER BY COUNT(*) DESC
             LIMIT 1
@@ -229,12 +231,13 @@ def _analyze_redundancy() -> Dict[str, Any]:
         }
 
     # Duplicate memory blocks: same (model, input_tokens, output_tokens) in same day
+    answered = answered_only(conn)
     dup_row = conn.execute(
-        """
+        f"""
         SELECT COUNT(*) AS cnt FROM (
             SELECT model, input_tokens, output_tokens, COUNT(*) AS n
             FROM requests
-            WHERE date(timestamp) = date('now', 'localtime')
+            WHERE date(timestamp) = date('now', 'localtime') AND {answered}
             GROUP BY model, input_tokens, output_tokens
             HAVING n > 1
         )
@@ -254,14 +257,14 @@ def _analyze_redundancy() -> Dict[str, Any]:
 
     # Estimate tokens in duplicates
     tok_row = conn.execute(
-        """
+        f"""
         SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS tok
         FROM requests
-        WHERE date(timestamp) = date('now', 'localtime')
+        WHERE date(timestamp) = date('now', 'localtime') AND {answered}
           AND (model, input_tokens, output_tokens) IN (
               SELECT model, input_tokens, output_tokens
               FROM requests
-              WHERE date(timestamp) = date('now', 'localtime')
+              WHERE date(timestamp) = date('now', 'localtime') AND {answered}
               GROUP BY model, input_tokens, output_tokens
               HAVING COUNT(*) > 1
           )

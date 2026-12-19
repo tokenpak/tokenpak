@@ -275,6 +275,50 @@ def test_proxy_persists_explicit_catalog_cache_rates_in_both_wire_modes(tmp_path
 
 @pytest.mark.needs_proxy
 @pytest.mark.timeout(120)
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_counters_of_the_proxy_leave_refused_requests_out(tmp_path, monkeypatch, stream):
+    """A refused request has an estimated input, but the provider used and charged nothing."""
+    from tokenpak.cache import telemetry
+
+    monkeypatch.setattr(telemetry, "_collector", None, raising=False)
+    collector = telemetry.get_collector()
+    with _usage_upstream("anthropic") as upstream:
+        base = f"http://127.0.0.1:{upstream.server_port}"
+        proxy, port = _start_test_proxy(
+            monkeypatch, tmp_path / "m.db", provider="anthropic", upstream_base=base
+        )
+        try:
+            seen = []
+            for status in (200, 400, 529):
+                upstream.response_status = status
+                payload = {
+                    "model": "claude-fable-5-1",
+                    "max_tokens": 32,
+                    "messages": [{"role": "user", "content": "word " * 5_000}],
+                    "stream": stream,
+                }
+                last_request = proxy._last_request
+                answer = _post(port, base + "/v1/messages", stream=stream, payload=payload)
+                assert answer[0] == status
+                # The proxy counts a request after it has sent the answer.
+                deadline = time.time() + 10
+                while proxy._last_request is last_request and time.time() < deadline:
+                    time.sleep(0.01)
+                seen.append((proxy.stats()["session"], proxy.session_stats(), collector.summary()))
+        finally:
+            proxy.stop()
+    (first, first_stats, cache), *_, (last, last_stats, last_cache) = seen
+    assert (first["requests"], first["refused_requests"]) == (1, 0)
+    assert (last["requests"], last["refused_requests"]) == (3, 2)
+    assert first["input_tokens"] > 0 and first["cost"] > 0
+    assert {k for k in first if first[k] != last[k]} == {"requests", "refused_requests"}
+    changed = {k for k in first_stats if first_stats[k] != last_stats[k]} - {"uptime_hours"}
+    assert changed == {"session_requests", "refused_requests"}
+    assert cache == last_cache
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.timeout(120)
 def test_a_request_that_the_proxy_changed_keeps_its_model(tmp_path, monkeypatch):
     """The guard removes the directive. The ledger then had the model "unknown" and no cost."""
     db = tmp_path / "changed-monitor.db"

@@ -1573,6 +1573,9 @@ components:
       properties:
         session_requests:
           type: integer
+        refused_requests:
+          type: integer
+          description: The part of the requests that the provider refused. The token, cost and savings counters leave them out.
         session_total_saved:
           type: number
         tokens_saved:
@@ -1597,6 +1600,9 @@ components:
       properties:
         requests:
           type: integer
+        refused_requests:
+          type: integer
+          description: The part of the requests that the provider refused. The token, cost and savings counters leave them out.
         input_tokens:
           type: integer
         sent_input_tokens:

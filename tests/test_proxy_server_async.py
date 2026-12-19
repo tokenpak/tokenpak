@@ -477,6 +477,14 @@ class TestRecordTelemetry(unittest.TestCase):
         _record_telemetry(ps, None, "claude", 0, 0, 0, 0, 0, 0, 100)
         self.assertEqual(ps.session["requests"], 0)
 
+    def test_a_refused_request_adds_no_usage(self):
+        ps = self._make_ps()
+        ps.session["refused_requests"] = 0
+        with patch("tokenpak.proxy.router.estimate_cost", return_value=0.01):
+            _record_telemetry(ps, None, "claude", 1000, 800, 0, 50, 0, 0, 200, 429)
+        used = {name for name, value in ps.session.items() if value}
+        self.assertEqual(used, {"requests", "refused_requests"})
+
     def test_increments_session_counters(self):
         ps = self._make_ps()
         with patch("tokenpak.proxy.server_async._record_telemetry", wraps=_record_telemetry):
@@ -607,6 +615,43 @@ class TestForwardRequest(unittest.IsolatedAsyncioTestCase):
             response = await _forward_request(request, "https://api.anthropic.com/v1/messages")
 
         self.assertEqual(response.status_code, 200)
+
+    async def test_a_refused_answer_counts_as_refused_in_both_modes(self):
+        import httpx
+
+        from tokenpak.proxy import server_async as module
+
+        for stream in (False, True):
+            ps = self._make_ps()
+            ps.session["refused_requests"] = 0
+            module._proxy_server_ref = ps
+            answers = iter([200, 400])
+            module._async_client = httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _: httpx.Response(next(answers), json={}))
+            )
+            payload = {
+                "model": "claude-sonnet-4-6",
+                "messages": [{"role": "user", "content": "word " * 500}],
+                "stream": stream,
+            }
+            with (
+                patch("tokenpak.proxy.server_async._should_intercept", return_value=True),
+                patch("tokenpak.proxy.server_async._is_messages_endpoint", return_value=True),
+            ):
+                tokens = []
+                for expected in ((1, 0), (2, 1)):
+                    request = await self._make_request(body=json.dumps(payload).encode())
+                    response = await module._forward_request(
+                        request, "https://api.anthropic.com/v1/messages"
+                    )
+                    if stream:
+                        async for _ in response.body_iterator:
+                            pass
+                    counted = ps.session["requests"], ps.session["refused_requests"]
+                    self.assertEqual(counted, expected)
+                    tokens.append(ps.session["input_tokens"])
+                self.assertGreater(tokens[0], 0)
+                self.assertEqual(tokens[0], tokens[1])
 
     async def test_upstream_error_returns_502(self):
         import httpx

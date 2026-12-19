@@ -1233,6 +1233,7 @@ def _handle_session_info_get(handler: Any) -> None:
             uptime = time.time() - start
         session_stats = {
             "requests": int(sess.get("requests", 0) or 0),
+            "refused_requests": int(sess.get("refused_requests", 0) or 0),
             "input_tokens": int(sess.get("input_tokens", 0) or 0),
             "output_tokens": int(sess.get("output_tokens", 0) or 0),
             "cost_usd": round(float(sess.get("cost", 0.0) or 0.0), 6),

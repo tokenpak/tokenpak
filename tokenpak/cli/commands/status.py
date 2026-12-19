@@ -27,9 +27,10 @@ import time
 import urllib.request
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, cast
 
 from tokenpak import _paths
+from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_time import requests_since
 
 if TYPE_CHECKING:
@@ -328,6 +329,14 @@ def _get_db_path() -> str:
     return DB_DEFAULT
 
 
+def _refused_requests(
+    conn: sqlite3.Connection, where: str = "", params: Sequence[object] = ()
+) -> int:
+    """How many requests a report of usage leaves out, for the same ``WHERE`` clause."""
+    query = f"SELECT COUNT(*) FROM requests {where or 'WHERE 1'} AND NOT {answered_only(conn)}"
+    return int(conn.execute(query, params).fetchone()[0])
+
+
 def _connect_db(db_path: Optional[str] = None) -> Optional[sqlite3.Connection]:
     """Open monitor.db. Returns None if not found."""
     path = db_path or _get_db_path()
@@ -447,7 +456,7 @@ def _calculate_fleet_savings(
                 {proxy_cr_expr}  AS proxy_managed_cache_read,
                 {client_cr_expr} AS client_managed_cache_read
             FROM requests
-            {where_clause}
+            {where_clause or "WHERE 1"} AND {answered_only(conn)}
             GROUP BY model
             ORDER BY SUM(input_tokens) DESC
             """,
@@ -460,14 +469,16 @@ def _calculate_fleet_savings(
     # Also get total row count
     try:
         total_rows = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+        refused = _refused_requests(conn, where_clause, params)
     except Exception:
-        total_rows = 0
+        total_rows = refused = 0
 
     conn.close()
 
     if not rows:
         return {
             "error": "no_data",
+            "refused_requests": refused,
             "period": period,
             "db_path": db_path or _get_db_path(),
         }
@@ -585,6 +596,7 @@ def _calculate_fleet_savings(
 
     return {
         "period": period,
+        "refused_requests": refused,
         "models": models,
         "totals": {
             "requests": total_requests,
@@ -985,7 +997,7 @@ def _query_tip_cache_attribution(
                 {unknown_expr} AS unknown_cache_tokens,
                 {compressed_expr} AS tokenpak_compression_tokens
             FROM requests
-            {where}
+            {where or "WHERE 1"} AND {answered_only(conn)}
             GROUP BY model
             """,
             params,
@@ -1119,6 +1131,10 @@ def _print_tip_cache_attribution(
 # ---------------------------------------------------------------------------
 # Savings-first default output (v3 layout)
 # ---------------------------------------------------------------------------
+
+
+def _all_refused(refused: int) -> str:
+    return f"The provider refused all {refused:,} requests, so there is no usage to show."
 
 
 def _print_runtime_and_routing(
@@ -1279,7 +1295,8 @@ def run(
 
     # --- Derive metrics from live proxy when available ---
     if proxy_up and session:
-        total_reqs = session.get("requests", 0)
+        refused = session.get("refused_requests", 0)
+        total_reqs = session.get("requests", 0) - refused
         input_tok = session.get("input_tokens", 0)
         sent_tok = session.get("sent_input_tokens", 0)
         output_tok = session.get("output_tokens", 0)
@@ -1305,7 +1322,8 @@ def run(
             # path, and said nothing about why there was no data.
             print(f"\n  TOKENPAK {version}")
             print(SEP)
-            _print_runtime_and_routing(proxy_base, uptime_s=0.0, errors=0, requests=0)
+            refused = savings_all.get("refused_requests", 0)
+            _print_runtime_and_routing(proxy_base, uptime_s=0.0, errors=0, requests=refused)
             _print_session_economics_line(proxy_base)
             print()
             if savings_all.get("error") == "db_not_found":
@@ -1315,6 +1333,9 @@ def run(
                 print()
                 print("     Next: `tokenpak setup` if you have not configured TokenPak,")
                 print("           then point a client at it and run this again.")
+            elif refused:
+                print("  📊 Measured savings")
+                print(f"     {_all_refused(refused)}")
             else:
                 print("  📊 Measured savings")
                 print(f"     unavailable — {savings_all['error']}")
@@ -1322,6 +1343,7 @@ def run(
             _print_free_tier_upgrade_hint()
             return
         t = savings_all["totals"]
+        refused = savings_all.get("refused_requests", 0)
         total_reqs = t["requests"]
         input_tok = sum(m["input_tokens"] for m in savings_all["models"])
         sent_tok = input_tok  # can't distinguish from DB without route
@@ -1436,7 +1458,9 @@ def run(
     print(f"\n  TOKENPAK {version}")
     print(SEP)
 
-    _print_runtime_and_routing(proxy_base, uptime_s=uptime_s, errors=errors, requests=total_reqs)
+    _print_runtime_and_routing(
+        proxy_base, uptime_s=uptime_s, errors=errors, requests=total_reqs + refused
+    )
     _print_session_economics_line(proxy_base)
 
     # --- 3. VALUE CREATED (measured) ---
@@ -1452,37 +1476,41 @@ def run(
         # No requests were observed, so nothing was measured. Printing $0.00
         # here would be indistinguishable from "measured, and it saved you
         # nothing" — a claim about a system that has not run yet.
-        print("     No measurements yet — no requests have been observed.")
-        print("     Figures appear here once traffic flows through the proxy.")
-        _print_free_tier_upgrade_hint()
-        if not no_meme:
-            print(f"\n  {random.choice(MEME_LINES)}\n")
-        return
-    print(f"     Total saved                {_fmt_cost(tp_total_usd):>10}")
-    print(
-        f"       Prompt-side (companion)  {_fmt_cost(companion_usd):>10}   {_fmt_num(companion_tokens_avoided)} tokens avoided pre-send"
-    )
-    print(
-        f"       Wire-side (proxy)        {_fmt_cost(wire_side_usd):>10}   compression + proxy-managed cache"
-    )
-    if saved_tok > 0:
+        if not refused:
+            print("     No measurements yet — no requests have been observed.")
+            print("     Figures appear here once traffic flows through the proxy.")
+            _print_free_tier_upgrade_hint()
+            if not no_meme:
+                print(f"\n  {random.choice(MEME_LINES)}\n")
+            return
+        # The history below can still have usage, for example after a restart.
+        print(f"     {_all_refused(refused)}")
+    else:
+        print(f"     Total saved                {_fmt_cost(tp_total_usd):>10}")
         print(
-            f"         Compression          {_fmt_cost(tp_compression_usd):>10}   {tp_compression_pct:4.1f}% token reduction"
+            f"       Prompt-side (companion)  {_fmt_cost(companion_usd):>10}   {_fmt_num(companion_tokens_avoided)} tokens avoided pre-send"
         )
-    if cache_proxy_tok > 0:
         print(
-            f"         Proxy cache          {_fmt_cost(proxy_cache_usd):>10}   {_fmt_num(cache_proxy_tok)} tokens"
+            f"       Wire-side (proxy)        {_fmt_cost(wire_side_usd):>10}   compression + proxy-managed cache"
         )
-    if injected_tok > 0:
-        print(
-            f"     Vault injected         {_fmt_num(injected_tok):>10}   across {injection_hits} requests"
-        )
-        # Name the sources. A token count alone says something was added but not
-        # what — and "you can check what was added" is the claim this line has to
-        # carry. The names are what make the injection auditable rather than
-        # merely disclosed.
-        for line in _format_injected_sources(injected_sources):
-            print(line)
+        if saved_tok > 0:
+            print(
+                f"         Compression          {_fmt_cost(tp_compression_usd):>10}   {tp_compression_pct:4.1f}% token reduction"
+            )
+        if cache_proxy_tok > 0:
+            print(
+                f"         Proxy cache          {_fmt_cost(proxy_cache_usd):>10}   {_fmt_num(cache_proxy_tok)} tokens"
+            )
+        if injected_tok > 0:
+            print(
+                f"     Vault injected         {_fmt_num(injected_tok):>10}   across {injection_hits} requests"
+            )
+            # Name the sources. A token count alone says something was added but not
+            # what — and "you can check what was added" is the claim this line has to
+            # carry. The names are what make the injection auditable rather than
+            # merely disclosed.
+            for line in _format_injected_sources(injected_sources):
+                print(line)
 
     tip_attribution = _query_tip_cache_attribution(db_path=db_path, days=days, hours=hours)
     _print_tip_cache_attribution(tip_attribution, compact=False)
@@ -1491,6 +1519,8 @@ def run(
     print()
     print("  📡 Traffic")
     print(f"     Requests             {total_reqs:>10,}")
+    if refused:
+        print(f"     Refused by provider  {refused:>10,}   not counted as usage")
     print(f"     Input tokens         {_fmt_num(sent_tok):>10}   sent to provider")
     print(f"     Output tokens        {_fmt_num(output_tok):>10}")
     print(f"     Cost                 {_fmt_cost(cost):>10}")
@@ -1572,7 +1602,7 @@ def run(
                 _recent, _recent_params = requests_since(3600)
                 _row = _conn.execute(
                     "SELECT AVG(latency_ms) FROM requests "
-                    f"WHERE latency_ms IS NOT NULL AND latency_ms > 0 AND {_recent}",
+                    f"WHERE latency_ms > 0 AND {_recent} AND {answered_only(_conn)}",
                     _recent_params,
                 ).fetchone()
                 if _row and _row[0]:
@@ -1641,6 +1671,7 @@ def _query_breakdown(db_path: Optional[str], group_expr: str) -> list[sqlite3.Ro
                 COALESCE(SUM(estimated_cost), 0.0) AS cost,
                 GROUP_CONCAT(DISTINCT model) AS models
             FROM requests
+            WHERE {answered_only(conn)}
             GROUP BY label
             ORDER BY reqs DESC
         """).fetchall()
@@ -1705,7 +1736,9 @@ def _run_by_source(
     """Print breakdown by request source."""
     rows = _query_breakdown(db_path, _SOURCE_CASE)
     if not rows:
-        print("No data available. Run requests through the proxy first.")
+        refused = _calculate_fleet_savings(db_path, None).get("refused_requests", 0)
+        nothing = "No data available. Run requests through the proxy first."
+        print(_all_refused(refused) if refused else nothing)
         return
     _print_breakdown_table("By Source", "📱", rows)
 
@@ -1717,7 +1750,9 @@ def _run_by_provider(
     """Print breakdown by provider."""
     rows = _query_breakdown(db_path, _PROVIDER_CASE)
     if not rows:
-        print("No data available. Run requests through the proxy first.")
+        refused = _calculate_fleet_savings(db_path, None).get("refused_requests", 0)
+        nothing = "No data available. Run requests through the proxy first."
+        print(_all_refused(refused) if refused else nothing)
         return
     _print_breakdown_table("By Provider", "🏢", rows)
 
@@ -1771,7 +1806,8 @@ def _run_minimal(
     session = stats.get("session", {}) if stats else {}
 
     if session:
-        reqs = session.get("requests", 0)
+        refused = session.get("refused_requests", 0)
+        reqs = session.get("requests", 0) - refused
         saved_tok = session.get("saved_tokens", 0)
         sent = session.get("sent_input_tokens", 0)
         raw = sent + saved_tok
@@ -1782,12 +1818,14 @@ def _run_minimal(
         tp_misses = cache_data.get("cache_misses", 0) if cache_data else 0
         tp_total = tp_hits + tp_misses
         tp_cache_pct = (tp_hits / tp_total * 100) if tp_total > 0 else 0.0
-        line = f"📦 TokenPak: {_fmt_num(saved_tok)} tokens saved ({pct:.0f}%) | {reqs:,} reqs | {tp_cache_pct:.0f}% cache hit"
+        line = f"📦 TokenPak: {_fmt_num(saved_tok)} tokens saved ({pct:.0f}%) | {reqs:,} reqs{f', {refused:,} refused' if refused else ''} | {tp_cache_pct:.0f}% cache hit"
     else:
         # Fall back to DB
         savings = _calculate_fleet_savings(db_path=db_path, period="24h")
         if savings.get("error"):
-            print("📦 TokenPak: proxy unreachable, no recent data")
+            refused = savings.get("refused_requests", 0)
+            nothing = f"no usage, {refused:,} refused" if refused else "no recent data"
+            print(f"📦 TokenPak: proxy unreachable, {nothing}")
             return
         t = savings["totals"]
         line = f"📦 TokenPak: {_fmt_cost(t['saved'])} saved | {t['requests']:,} reqs"
@@ -1926,6 +1964,8 @@ def run_full(
         return f"${float(value):.4f}" if value is not None else "unknown"
 
     requests = _metric("session_requests")
+    if requests is not None:
+        requests -= _metric("refused_requests") or 0
     tokens_saved = _metric("tokens_saved")
     tokens_raw = _metric("tokens_raw")
     total_cost = _metric("total_cost")
