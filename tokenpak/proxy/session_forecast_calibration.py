@@ -720,7 +720,8 @@ def _band_for(
     bucket = _bucket(k)
     cell_train = _near(_samples(train_s), bucket)
     cell_calib = _near(_samples(calib_s), bucket)
-    pool = _near(_samples(pool_sessions), bucket)
+    # A late turn has at least eight own sessions. Others differ too much in length.
+    pool = _near(_samples(pool_sessions), bucket) if k <= KMAX else []
     base = _pooled(cell_train, pool, _prior_near(k))
     if len(base) < 6:
         return None
@@ -767,7 +768,8 @@ class _StepBands:
         if key not in self._memo:
             cell_train = self._near(self._train_by_k, bucket)
             cell_calib = self._near(self._calib_by_k, bucket)
-            base = _pooled(cell_train, self._pool_near_by_k[bucket], _prior_near(k))
+            pool = self._pool_near_by_k[bucket] if k <= KMAX else []
+            base = _pooled(cell_train, pool, _prior_near(k))
             self._memo[key] = (
                 None
                 if len(base) < 6
@@ -797,11 +799,10 @@ def _pool_near_table(pool_sessions: Sequence[HistorySession]) -> list[list[float
     feed order-insensitive quantiles.) The equivalence regression test pins
     band-level equality against the live path on a pooled corpus.
     """
-    last = len(_BUCKET_STARTS)
-    near: list[list[float]] = [[] for _ in range(last + 1)]
+    near: list[list[float]] = [[] for _ in range(KMAX + 1)]  # later turns do not borrow
     for s in pool_sessions:
         for sampled, y in s.samples:
-            for bucket in range(max(1, sampled - K_WINDOW), min(last, sampled + K_WINDOW) + 1):
+            for bucket in range(max(1, sampled - K_WINDOW), min(KMAX, sampled + K_WINDOW) + 1):
                 near[bucket].append(y)
     return near
 

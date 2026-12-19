@@ -727,6 +727,16 @@ def test_eight_late_points_are_too_few_for_a_drift(monkeypatch):
     assert asked == [others, others]
 
 
+@pytest.mark.parametrize("k, same", [(15, False), (16, True), (60, True)])
+def test_other_models_do_not_change_the_range_of_a_long_session(k, same):
+    cell = _sessions((8, 100), (64, 30))
+    others = _sessions((40, 1000), model="model-b")
+    bands = [cal._band_for(cell, pool, k, 0.9) for pool in ([], others)]
+    assert (bands[0] == bands[1]) is same
+    for pool, band in zip(([], others), bands):
+        assert cal._StepBands(cell, cal._pool_near_table(pool)).band(k, 0.9) == band
+
+
 def test_the_expected_turns_of_a_long_session_are_its_own():
     cell = _sessions((8, 100), (64, 30))
     others = _sessions((40, 1000), model="model-b")
