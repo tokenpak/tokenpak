@@ -363,7 +363,7 @@ class TestHookRunner:
         monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "10.0")
         monkeypatch.setenv("TOKENPAK_COMPANION_ENABLED", "1")
         with (
-            patch.object(hook_runner, "_get_daily_total", return_value=1.0),
+            patch.object(hook_runner.gate, "spent_today", return_value=1.0),
             patch.object(hook_runner, "_queue_event") as mock_queue,
         ):
             out = hook_runner.dispatch(
@@ -385,7 +385,7 @@ class TestHookRunner:
         monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path / "journal"))
         monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "5.0")
         with (
-            patch.object(hook_runner, "_get_daily_total", return_value=5.25),
+            patch.object(hook_runner.gate, "spent_today", return_value=5.25),
             patch.object(hook_runner, "_queue_event") as mock_queue,
         ):
             out = hook_runner.dispatch(
@@ -425,7 +425,7 @@ class TestHookRunner:
         monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path / "journal"))
         monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "2.0")
         with (
-            patch.object(hook_runner, "_get_daily_total", return_value=2.50),
+            patch.object(hook_runner.gate, "spent_today", return_value=2.50),
             patch.object(hook_runner, "_queue_event"),
         ):
             out = hook_runner.dispatch(
@@ -450,7 +450,10 @@ class TestHookRunner:
                 "BeforeAgent",
                 {"session_id": "gem-ok", "prompt": "hi"},
             )
-        assert out == {}
+        warning = (
+            f"TOKENPAK_COMPANION_BUDGET is not an amount, so there is no limit: {bad_budget!r}"
+        )
+        assert out == ({"systemMessage": f"tokenpak: {warning}"} if bad_budget else {})
 
     def test_lone_surrogates_and_weird_types_never_crash_hook(self, tmp_path, monkeypatch):
         monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path / "journal"))
