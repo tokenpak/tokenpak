@@ -273,6 +273,63 @@ def test_proxy_persists_explicit_catalog_cache_rates_in_both_wire_modes(tmp_path
     assert [row[7] for row in rows] == ["json", "sse"]
 
 
+@pytest.mark.needs_proxy
+@pytest.mark.timeout(120)
+def test_a_request_that_the_proxy_changed_keeps_its_model(tmp_path, monkeypatch):
+    """The guard removes the directive. The ledger then had the model "unknown" and no cost."""
+    db = tmp_path / "changed-monitor.db"
+    with _usage_upstream("anthropic") as upstream:
+        base = f"http://127.0.0.1:{upstream.server_port}"
+        proxy, port = _start_test_proxy(monkeypatch, db, provider="anthropic", upstream_base=base)
+        monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "1")
+        try:
+            for text in ("go", "[TIP: reroute=skip] go"):
+                payload = {
+                    "model": "claude-fable-5-1",
+                    "max_tokens": 32,
+                    "messages": [{"role": "user", "content": text}],
+                }
+                status, _ = _post(port, base + "/v1/messages", stream=False, payload=payload)
+                assert status == 200
+                assert json.loads(upstream.last_request_body)["messages"][0]["content"] == "go"
+            assert proxy.monitor is not None and proxy.monitor.flush(timeout=20.0)
+            with sqlite3.connect(str(db)) as connection:
+                rows = connection.execute(
+                    "SELECT model, estimated_cost, cost_basis FROM requests ORDER BY id"
+                ).fetchall()
+        finally:
+            proxy.stop()
+    assert rows[0][0] == "claude-fable-5-1" and rows[0][1] > 0
+    assert rows[1] == rows[0]
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.timeout(120)
+def test_a_request_that_the_proxy_changed_is_still_validated(tmp_path, monkeypatch):
+    """Strict validation skipped the request when the size in its header was wrong."""
+    from tokenpak.core.validation import request_validator
+
+    monkeypatch.setattr(
+        request_validator, "_validator", request_validator.RequestValidator(mode="strict")
+    )
+    with _usage_upstream("anthropic") as upstream:
+        base = f"http://127.0.0.1:{upstream.server_port}"
+        proxy, port = _start_test_proxy(
+            monkeypatch, tmp_path / "strict-monitor.db", provider="anthropic", upstream_base=base
+        )
+        monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "1")
+        try:
+            for text in ("go", "[TIP: reroute=skip] go"):
+                payload = {
+                    "model": "claude-fable-5-1",
+                    "messages": [{"role": "user", "content": text}],
+                }
+                status, _ = _post(port, base + "/v1/messages", stream=False, payload=payload)
+                assert status == 400, text
+        finally:
+            proxy.stop()
+
+
 def test_anthropic_sse_usage_is_merged_without_changing_source_bytes():
     before = bytes(_SSE_BODY)
     usage = _extract_sse_usage(_SSE_BODY)
