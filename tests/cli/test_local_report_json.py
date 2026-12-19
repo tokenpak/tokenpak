@@ -442,6 +442,13 @@ def test_forecast_at_the_alert_is_not_over_it(tmp_path):
     assert report(tmp_path, "forecast", "--alert", "4.49")["alert_exceeded"] is True
 
 
+def test_forecast_keeps_the_cost_of_very_small_requests(tmp_path):
+    seed_requests(tmp_path, *[(day(n), "m", 200, 0.00003, RATE) for n in range(7)])
+    data = report(tmp_path, "forecast")
+    assert data["total_cost"] == pytest.approx(0.00021)
+    assert data["by_model"] == {"m": pytest.approx(0.00021)}
+
+
 def test_forecast_prints_short_and_clean_labels(tmp_path):
     with closing(sqlite3.connect(tmp_path / "monitor.db")) as conn, conn:
         conn.execute("CREATE TABLE requests (timestamp, model, agent_id, estimated_cost)")
