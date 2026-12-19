@@ -8,6 +8,7 @@ import gzip
 import http.client
 import json
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import closing
@@ -267,8 +268,9 @@ def test_a_refused_answer_has_no_output(world):
 def test_an_answer_that_is_too_deep_is_no_failure_of_the_provider(world):
     """Six failures in a row would block the provider for a minute."""
     content = TEXT
-    for _ in range(1500):
-        content = [content]
+    # Too deep for the estimate, but not for the JSON decoder of an older Python.
+    for _ in range(900 if sys.version_info >= (3, 12) else 490):
+        content = {"content": content}
     body = json.dumps({"content": content, "usage": {"input_tokens": 5}}).encode()
     for _ in range(6):
         world.give([body], "application/json")
