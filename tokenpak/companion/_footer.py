@@ -5,13 +5,14 @@ Keeps the footer format, cache-expiry state machine, and developer telemetry
 consistent across both Antigravity CLI (``agy``) and Claude Code while staying
 strictly stdlib-only with zero network calls or SQLite scans on redraw:
 
-- **Cache warmth + expiry**: ``Cache Hot 4m15s (til 6:09p) 91%``,
-  ``Cache Warm 1m10s (til 6:09p) 88%``, or ``Cache Expired (cold start)``.
-  On Claude Code (``refreshInterval``), the timer ticks down live while idle.
-  On Antigravity (event-driven redraws), the local ``(til H:MMp)`` expiry
-  timestamp stays accurate at a glance even between events.
-- **Context pressure**: ``context 42%`` (highlighted as ``context 84%!`` at
-  high pressure ``>= 80%``).
+- **Context usage**: ``context 87%``.
+- **Cache hit % + expiry**: ``Cache 99.5% | Hot 4m57s (til 8:36p)`` on Claude
+  Code (where ``refreshInterval`` ticks the countdown live while idle through
+  ``Hot`` -> ``Warm`` -> ``Expired (cold start)``), and
+  ``Cache 99.5% | exp ~8:36p`` on Antigravity ``agy`` (event-driven redraws,
+  where a wall-clock expiry stays truthful while idle instead of freezing on
+  ``Hot``). When cache hit % is unavailable yet, prefixes ``Cache`` directly
+  onto the expiry segment (``Cache Hot ...`` / ``Cache exp ~...``).
 - **Session spend + turn delta**: ``session $0.4213 (+$0.05)``.
 - **Daily budget / guard**: ``today $1.42/$5.00`` (populated from hook budget
   snapshots, zero SQLite on redraw) or ``cap $5.00/d``, plus ``guard <state>``
@@ -46,7 +47,6 @@ BUDGET_ENV_VAR = "TOKENPAK_COMPANION_BUDGET"
 PROXY_OFFLINE_ENV_VAR = "TOKENPAK_PROXY_OFFLINE"
 ROUTING_ENV_VAR = "TOKENPAK_FORECAST_ROUTING"
 
-_CONTEXT_HIGH_THRESHOLD = 80.0
 _RATE_LIMIT_WARN_THRESHOLD = 70.0
 _BUDGET_WARN_RATIO = 0.80
 _TTL_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
@@ -117,23 +117,33 @@ def format_cache_segment(
     ttl_seconds: float,
     *,
     expires_epoch: float | None = None,
-    hit_pct: float | None = None,
     approximate: bool = False,
     include_clock: bool = True,
     include_cold_hint: bool = True,
+    prefix_cache: bool = False,
+    clock_only: bool = False,
 ) -> str:
-    """Format the cache warmth/expiry segment consistently across surfaces."""
+    """Format the cache warmth/expiry segment consistently across surfaces.
+
+    When *clock_only* is True (for event-driven hosts without an idle refresh
+    timer such as Antigravity ``agy``), emits ``exp ~8:36p`` instead of a
+    countdown that would freeze while idle; still reports ``Expired`` if a
+    redraw occurs after the TTL has elapsed.
+    """
     tier = cache_tier(remaining_seconds, ttl_seconds)
+    lead = "Cache " if prefix_cache else ""
     if tier == "Expired":
-        return "Cache Expired (cold start)" if include_cold_hint else "Cache Expired"
+        return f"{lead}Expired (cold start)" if include_cold_hint else f"{lead}Expired"
+    if clock_only and expires_epoch is not None and math.isfinite(expires_epoch):
+        approx = "~" if approximate else ""
+        return f"{lead}exp {approx}{format_expiry_clock(expires_epoch)}"
     countdown = format_countdown(remaining_seconds, approximate=approximate)
     clock = (
         f" (til {format_expiry_clock(expires_epoch)})"
         if include_clock and expires_epoch is not None and math.isfinite(expires_epoch)
         else ""
     )
-    hit = f" {hit_pct:.0f}%" if hit_pct is not None and math.isfinite(hit_pct) else ""
-    return f"Cache {tier} {countdown}{clock}{hit}"
+    return f"{lead}{tier} {countdown}{clock}"
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -544,7 +554,15 @@ def format_footer(
     if sid:
         segments.append((1, sid[:8]))
 
-    # Cache warmth + expiry timer
+    if used_pct is not None:
+        segments.append((2, f"context {used_pct:.0f}%"))
+
+    has_hit_segment = hit_pct is not None and math.isfinite(hit_pct)
+    if has_hit_segment:
+        segments.append((2, f"Cache {hit_pct:.1f}%"))
+
+    # Cache warmth + expiry timer (live countdown on Claude; truthful clock-only
+    # expiry on Antigravity where statusLine redraws are event-driven, not timed).
     if last_cache_touch is not None:
         remaining = max(0.0, ttl_seconds - max(0.0, now - last_cache_touch))
         if proxy_hints.get("proxy_cache_state") == "expired" and not state_dirty:
@@ -555,16 +573,13 @@ def format_footer(
             remaining,
             ttl_seconds,
             expires_epoch=expires_epoch,
-            hit_pct=hit_pct,
             approximate=approximate_ttl,
             include_clock=not compact_cache,
             include_cold_hint=not compact_cache,
+            prefix_cache=not has_hit_segment,
+            clock_only=(client == "antigravity"),
         )
         segments.append((1, cache_seg))
-
-    if used_pct is not None:
-        ctx_suffix = "!" if used_pct >= _CONTEXT_HIGH_THRESHOLD else ""
-        segments.append((2, f"context {used_pct:.0f}%{ctx_suffix}"))
 
     if cost_usd is not None:
         if last_turn_cost is not None and last_turn_cost >= 0.0001:
