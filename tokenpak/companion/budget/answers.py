@@ -18,7 +18,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -65,7 +65,10 @@ class Format:
     cache: Cache
     words: tuple[bytes, ...]  # A line without any of these words has nothing for us.
     answer: Callable[[dict[str, Any]], Answer | None]
-    summary: Callable[[dict[str, Any]], int]  # Tokens that replaced the conversation, or 0.
+    # The size of the conversation after a record that replaced it, or None. The
+    # state has the prompt of the "first" answer and the identity of the "oldest"
+    # answer that the conversation still holds.
+    replaced: Callable[[dict[str, Any], dict[str, Any]], int | None]
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,7 @@ class Conversation:
     tokens: int
     cached_tokens: int
     cache_write_multiple: float
+    answered_at: float = field(default=0.0, compare=False)
 
 
 def count(usage: dict[str, Any], name: str) -> int:
@@ -105,11 +109,14 @@ def _read(
                 if not isinstance(record, dict):
                     continue
                 if answer := form.answer(record):
+                    if not answer.model and "last" in state:
+                        answer = replace(answer, model=state["last"]["model"])
+                    answer.model.encode()  # SQLite refuses half of a surrogate pair.
                     _remember(state, form, answer)
                     answers.append(answer)
-                if (summary := form.summary(record)) and "last" in state:
-                    # The session holds its summary and what it began with.
-                    state["last"].update(tokens=state["first"] + summary, cached=0)
+                if "last" in state and (size := form.replaced(record, state)) is not None:
+                    state["last"].update(tokens=size, cached=0)
+                    state.pop("oldest", None)
             except (ValueError, TypeError, RecursionError):
                 continue  # One record in an unknown form hides no other.
     return state
@@ -117,6 +124,7 @@ def _read(
 
 def _remember(state: dict[str, Any], form: Format, answer: Answer) -> None:
     state.setdefault("first", answer.prompt)
+    state.setdefault("oldest", answer.identity)
     cache = answer.cache
     if cache is None:
         cache = Cache(*state["last"]["cache"]) if "last" in state else form.cache
@@ -184,6 +192,7 @@ def record_answers(
         tokens=last["tokens"],
         cached_tokens=last["cached"] if time.time() - last["time"] < cache.seconds else 0,
         cache_write_multiple=cache.write_multiple,
+        answered_at=last["time"],
     )
 
 
@@ -216,12 +225,13 @@ def _store(
 
 
 def estimate_next(
-    conversation: Conversation | None, transcript: str, prompt: str
+    conversation: Conversation | None, transcript: str, prompt: str, *, model: str = ""
 ) -> tuple[int, float]:
     """Tokens and cost of the next request, before its answer.
 
     What the cache does not hold any more is written again. Without an answer
-    so far, the size of the file must do, up to a usual context window.
+    so far, the size of the file must do, up to a usual context window, and
+    *model* names the price.
     """
     tokens = len(prompt) // 4
     if conversation is None:
@@ -230,7 +240,7 @@ def estimate_next(
         except (OSError, ValueError):
             pass  # A new session has no file yet.
         tokens = min(tokens, _USUAL_WINDOW)
-        return tokens, estimate_cost("", tokens, 0)
+        return tokens, estimate_cost(model, tokens, 0)
     tokens += conversation.tokens
     cached = min(conversation.cached_tokens, tokens)
     return tokens, estimate_cost(
