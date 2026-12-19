@@ -1,120 +1,78 @@
-# TokenPak Python SDK: Installation Guide
+# Install TokenPak
 
-## System Requirements
+Use Python 3.10 or newer. For the Python SDK, install into the environment
+where your application runs. For a standalone CLI, an isolated tool
+installation also works.
 
-- **Python version:** 3.10 or later
-- **OS:** Linux, macOS, or Windows
-- **pip:** Version 20.0 or later (usually included with Python)
+## Install in a project
 
-## Installing the CLI
+From your project directory, create a virtual environment. These examples
+call the environment's interpreter directly so that installation and
+verification use the same Python.
 
-TokenPak ships a command-line tool, so the most reliable installs put it in its
-own isolated environment and place `tokenpak` on your `PATH`:
+### Windows PowerShell
 
-```bash
-uv tool install tokenpak      # if you use uv
-pipx install tokenpak         # if you use pipx
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install tokenpak
+.\.venv\Scripts\python.exe -m tokenpak --version
+.\.venv\Scripts\python.exe -m tokenpak demo
 ```
 
-Either one keeps TokenPak's dependencies away from your projects and your
-system Python, and both leave a clean uninstall behind.
-
-### Installing with pip
-
-If you want TokenPak importable inside a specific project, install it with pip
-**into an activated virtual environment**:
+### Linux and macOS
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install tokenpak
+python3 -m venv .venv
+./.venv/bin/python -m pip install tokenpak
+./.venv/bin/python -m tokenpak --version
+./.venv/bin/python -m tokenpak demo
 ```
 
-This installs the core library with heuristic-based compression.
+The version command identifies the installed package. The demo uses sample
+data. Activate the environment to run `tokenpak` directly, or keep the
+interpreter prefix when following the rest of the guides.
 
-> **`error: externally-managed-environment`?** Recent Debian, Ubuntu and Fedora
-> ship a Python that refuses `pip install` outside a virtual environment
-> ([PEP 668](https://peps.python.org/pep-0668/)). That error means pip is
-> working as intended. Use `uv tool install tokenpak` or `pipx install
-> tokenpak` above, or activate a virtual environment first. Prefer those to
-> `--break-system-packages`, which writes into your user site and is easy to
-> forget about later.
+## Install just the command
 
-## Optional Dependencies
+If you use uv or pipx, choose one of `uv tool install tokenpak` and
+`pipx install tokenpak`. Check that the tool directory is on your path with
+`tokenpak --version`. A tool install does not automatically make the package
+importable from another project's Python.
 
-TokenPak has optional extras for advanced features:
+## Verify the library
 
-```bash
-# Install with LLMLingua compression support
-pip install tokenpak[compression]
+Run this in the environment that contains TokenPak.
 
-# Install with all optional feature bundles
-pip install tokenpak[full]
+```python
+from tokenpak import pack_prompt
 
-# Install exact OpenAI-compatible token counts
-pip install tokenpak tiktoken
+prompt = pack_prompt(system="Summarize the error.", docs="Missing column.", budget=128)
+assert "Missing column." in prompt
+print(prompt)
 ```
 
-## Using a Virtual Environment (Recommended)
+## Optional dependencies
 
-**Option 1: venv (built-in)**
+Install only the extras needed by your project. In an activated environment,
+`python -m pip install "tokenpak[tokens]"` adds the optional tokenizer.
+Its first use may need access to the encoding data.
 
-```bash
-# Create a virtual environment
-python3 -m venv ~/my_tokenpak_env
+| Extra | Provides |
+| --- | --- |
+| `tokens` | Token counting with tiktoken |
+| `compression` | LLMLingua support |
+| `retrieval` | Sentence Transformers for integrations that use embeddings |
+| `code-compression` | Optional code parsers, subject to Python and platform support |
 
-# Activate it
-source ~/my_tokenpak_env/bin/activate # Linux/macOS
-# or
-~/my_tokenpak_env\Scripts\activate # Windows
+The basic CLI, keyword search and examples above work without the larger
+model dependencies.
 
-# Install TokenPak with optional feature bundles
-pip install tokenpak[full]
+## Verification scope
 
-# Deactivate when done
-deactivate
-```
-
-**Option 2: uv (faster, modern)**
-
-```bash
-# Install uv if you don't have it
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# Create and activate environment
-uv venv ~/my_tokenpak_env
-source ~/my_tokenpak_env/bin/activate
-
-# Install TokenPak with optional feature bundles.
-# Use `uv pip`, not `pip`: a uv-created venv does not include pip itself.
-uv pip install "tokenpak[full]"
-```
-
-If you only want the `tokenpak` command rather than an environment you import
-from, `uv tool install tokenpak` is simpler than either option above.
-
-## Verify Your Installation
-
-After installing, verify that TokenPak works:
-
-```bash
-python3 -c "from tokenpak import HeuristicEngine; print('✓ TokenPak installed!')"
-```
-
-Or run a quick test:
-
-```bash
-python3 << 'EOF'
-from tokenpak import HeuristicEngine
-from tokenpak.engines.base import CompactionHints
-
-engine = HeuristicEngine()
-text = "This is a test. " * 100
-hints = CompactionHints(target_tokens=50)
-result = engine.compact(text, hints)
-print(f"Compressed {len(text)} chars to {len(result)} chars")
-print("✓ Installation successful!")
-EOF
-```
+The offline examples were exercised on Windows build 26300 with CPython
+3.10.11, 3.11.14, 3.12.11 and 3.13.9. These checks use sample inputs
+without paid provider traffic. The optional model packages and authenticated
+client flows have separate requirements.
 
 ## Retaining Claude Code settings backups
 
@@ -190,58 +148,16 @@ uncertain or fails verification.
 
 ## Troubleshooting
 
-### Issue: "ModuleNotFoundError: No module named 'tokenpak'"
+If the module is missing, run `python -m pip show tokenpak` from the intended
+environment. Compare the interpreter with the one you used to install the
+package. On systems that manage the system Python, use a virtual environment
+or an isolated tool install.
 
-**Solution:** Make sure you're running Python from the correct environment:
-```bash
-which python3 # Should show path in your venv
-pip list | grep tokenpak # Should show tokenpak installed
-```
+For an update, run `python -m pip install --upgrade tokenpak` in the same
+environment. Check the version again before changing a client integration.
 
-If not in a venv, reinstall:
-```bash
-pip install --upgrade tokenpak
-```
+## Next steps
 
-### Issue: "tiktoken not found" or encoding errors
-
-**Solution:** Install TokenPak with tiktoken:
-```bash
-pip install tokenpak tiktoken
-```
-
-### Issue: "Permission denied" when installing
-
-**Solution:** Use `--user` flag or a virtual environment:
-```bash
-pip install --user tokenpak # Install to user directory
-# OR use a venv (recommended)
-```
-
-### Issue: Python version error (3.9 or earlier)
-
-**Solution:** TokenPak requires Python 3.10+. Upgrade Python or use a package manager:
-```bash
-# macOS (homebrew)
-brew install python@3.11
-
-# Ubuntu/Debian
-sudo apt-get install python3.11
-
-# Then install TokenPak with the new version
-python3.11 -m pip install tokenpak
-```
-
-## Upgrading TokenPak
-
-To upgrade to the latest version:
-
-```bash
-pip install --upgrade tokenpak
-```
-
-## What's Next?
-
-- **[Quick Start Guide](./quickstart.md)** — Get running in 5 minutes
-- **[API Reference](./API_REFERENCE.md)** — Explore the full API
-- **[Examples](../examples/)** — Real-world usage patterns
+- [Record a measured request](first-receipt.md)
+- [Try the Python SDK](quickstart.md#sdk-path-protocol-first)
+- [Get runnable examples](https://github.com/tokenpak/tokenpak/blob/main/examples/README.md)

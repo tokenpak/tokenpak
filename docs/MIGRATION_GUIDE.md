@@ -177,13 +177,11 @@ v1.0 adds several CLI tools:
 ```bash
 # View cost/usage reports
 tokenpak cost
-tokenpak cost --yesterday
 tokenpak cost --week --by-model
 
 # Set and monitor budgets
-tokenpak budget set --daily 10 --monthly 200
+tokenpak budget set --daily 10 --monthly 200 --alert-at 80
 tokenpak budget status
-tokenpak budget alert --at 80
 
 # Diagnose issues
 tokenpak doctor

@@ -1,150 +1,89 @@
-# Caching: Token Count Cache & Vault Registry
+# Token counts, the local index and provider cache reads
 
-TokenPak uses two distinct caching layers. Neither stores your prompts or responses — both are purely operational.
+A repeated local token count, a matching note and a provider cache hit
+measure different things. You can use the first two without a model request.
 
----
+| Mechanism | Where it lives | What a hit means |
+| --- | --- | --- |
+| Token count cache | Current Python process | The same text was counted earlier |
+| Search index | Local SQLite database | The query matched a stored path or passage |
+| Provider prompt cache | Configured provider | The provider reports reusing input tokens |
 
-## Token Count Cache (LRU)
-
-### What it is
-
-An in-process LRU (Least Recently Used) cache for token counts. When TokenPak measures a message block to decide whether to compress it, it hashes the content and stores the count. If the same content appears again (common with repeated system prompts or injected context), the count is returned from cache instantly.
-
-### Why it matters
-
-Token counting is the most frequently called operation in the compression pipeline. Without caching, counting the same 10K-token system prompt on every request wastes 50–200ms. With cache, it's a hash lookup: **~0.1ms**.
-
-**Benchmark result: 25x speedup on repeated content.**
-
-### Implementation
+## Inspect the token counter
 
 ```python
-from functools import lru_cache
+from tokenpak.core.tokens import cache_info, count_tokens, tokenizer_name
 
-@lru_cache(maxsize=1024)
-def count_tokens(content: str, model: str) -> int:
- # Uses tiktoken if available, otherwise a fast heuristic
- ...
+text = "Store timestamps in UTC."
+first = count_tokens(text)
+before = cache_info().hits
+second = count_tokens(text)
+print(tokenizer_name() or "character estimate", second)
+assert first == second
+assert cache_info().hits > before
 ```
 
-Cache size: 1,024 entries (configurable). Evicts the least recently used entry when full.
+The counter keeps up to 8,192 recent inputs in memory. The cache key includes
+the text itself. Use `count_tokens_uncached` from the same module to count
+a one-off document without adding it to that cache. `clear_cache()` clears
+the process's cached counts.
 
-### Accuracy
+Without an available tokenizer, the estimate for nonempty text is its
+character length divided by four, rounded down with a minimum of one.
+The optional `tokenpak[tokens]` extra supports `cl100k_base`. Counts can
+differ from the tokens a particular provider bills.
 
-Token counting uses:
-1. **tiktoken** (if installed) — exact OpenAI-compatible token counts
-2. **Heuristic fallback** — `len(text.split()) * 1.35` approximation (~5% margin of error)
+## Search a folder
 
-Install tiktoken for precise counts:
+Try the [one-note example](getting-started.md#index-a-folder) or substitute
+a folder you are comfortable indexing.
 
-```bash
-pip install tokenpak tiktoken
+```console
+tokenpak index notes
+tokenpak index --status
+tokenpak search "violet checkerboard" --top-k 3 --budget 256
 ```
 
-The heuristic is conservative — it slightly over-estimates, so the compression threshold check errs on the side of compressing when near the boundary.
+The registry stores **compressed file content**, paths, content hashes,
+versions, token counts and other metadata. A short document can appear in
+full. Treat the database and its sidecar files with the same care as the
+source. Keep them out of commits and shared example archives.
 
----
+- A new installation normally uses `~/.tpk/registry.db`. Existing installations
+  may have a legacy location. Check the path printed by `index --status`.
+- To choose a database explicitly, pass `--db PATH` **before** each command.
+  A separate database is useful for trying a smaller collection.
+- Repeat `index` after editing a file. The content hash tells TokenPak which
+  stored versions are unchanged. A directory scan does not guarantee removal
+  of old entries for files you have moved or deleted.
+- Search splits a query into lowercase terms. Each term found in the path or
+  stored text contributes to the score. A phrase in shell quotes still becomes
+  separate terms. A prior miss can increase the candidate count.
+- The budget limits passage content. References and other wire-format headers
+  take additional space. Check the complete prompt before sending it onward.
 
-## Vault Registry (Semantic Index Cache)
+### Choose a worker count
 
-### What it is
+Calibration measures indexing on your host and saves a recommendation.
+Use `--auto-workers` to apply it, or select a count explicitly.
 
-A SQLite database (`~/.tokenpak/registry.db`) that acts as a persistent index of your codebase or notes vault. When you run `tokenpak index ~/vault`, each file is parsed, its content is extracted, and a content-addressed record is written to the registry.
-
-### What's stored
-
-Each record contains:
-
-| Field | Description |
-|---|---|
-| `path` | Relative file path |
-| `content_hash` | SHA-256 of file content |
-| `file_type` | Detected type (code, markdown, json, etc.) |
-| `tokens` | Estimated token count |
-| `symbols` | Extracted identifiers (functions, classes, etc.) |
-| `last_indexed` | Timestamp |
-
-**No file content is stored in the registry.** Only metadata and extracted symbols.
-
-### Change detection
-
-On re-index, TokenPak computes the SHA-256 of each file and compares it to the stored hash. Only modified or new files are re-processed. Unchanged files are skipped.
-
-```bash
-tokenpak index ~/vault
-# Indexing 572 files...
-# 541 unchanged (skipped), 31 updated, 2 new → 3.2s
+```console
+tokenpak calibrate notes --max-workers 2 --rounds 2
+tokenpak index notes --auto-workers --max-workers 2
+tokenpak index notes --workers 1
 ```
 
-Without content hashing, re-indexing a 572-file vault takes ~180s. With it: **~3s**. That's the **55x speedup** from the benchmark.
+Compare the same files and distinguish a fresh build from an unchanged scan.
+Indexing throughput depends on the file types, processor and storage.
 
-### Performance tuning
+## Inspect provider reuse
 
-```bash
-# Auto-tune worker count for your hardware
-tokenpak calibrate ~/vault
-
-# Manual override
-tokenpak index ~/vault --workers 8
+```console
+tokenpak cache-audit --hours 24
 ```
 
-Calibration runs a bounded benchmark (min 1 worker, max `--max-workers`, default 8) and saves the optimal value to `~/.tokenpak/calibration.json`. Subsequent index runs use it automatically.
-
-**Benchmark (572-file vault):**
-
-```
-Workers: 1 → 180.2s (baseline)
-Workers: 4 → 6.8s
-Workers: 8 → 3.3s ← auto-selected on this machine
-Throughput: ~2,738 files/sec
-```
-
-### Zero-token search
-
-The vault registry enables semantic search without any LLM calls:
-
-```bash
-tokenpak vault search "compression benchmark results"
-# Returns top-k matching files by relevance score
-# 0 tokens, 22.7ms average latency
-```
-
-Search uses BM25 term matching over indexed symbols and file paths. No embeddings, no external service.
-
-### File watching
-
-```bash
-tokenpak index ~/vault --watch
-```
-
-With `--watch`, the indexer monitors the directory for changes using filesystem events. Modified files are re-indexed incrementally in the background. The index stays current without manual re-runs.
-
-As a systemd service:
-
-```bash
-systemctl --user start tokenpak-watcher@$(systemd-escape ~/vault)
-```
-
----
-
-## Provider Prompt Caching
-
-TokenPak is compatible with Anthropic's native prompt caching (`cache_control` headers). If your client sends requests with `cache_control`, TokenPak passes them through unchanged.
-
-TokenPak's compression and Anthropic prompt caching are complementary:
-
-1. TokenPak compresses the prompt on your machine (fewer tokens sent)
-2. Anthropic caches the compressed prompt at the API level (faster repeat calls)
-
-Combined, these can reduce effective cost by 80%+ on workloads with large, repeated system prompts.
-
----
-
-## Cache Locations
-
-| Cache | Location | Type | Cleared by |
-|---|---|---|---|
-| Token count | In-process LRU | Memory | Proxy restart |
-| Vault registry | `~/.tokenpak/registry.db` | SQLite | `rm ~/.tokenpak/registry.db` + reindex |
-| Calibration | `~/.tokenpak/calibration.json` | JSON | Delete file + recalibrate |
-| Telemetry | `~/.tokenpak/telemetry.db` | SQLite | `tokenpak maintenance prune` |
+This report needs recorded provider traffic. A locally cached token count
+says nothing about whether the provider reused an input prefix. Compare the
+number of requests with hits and the number of input tokens read from cache.
+A single large reused prefix can outweigh several small hits. See
+[reading telemetry](guides/telemetry.md) for common discrepancies.
