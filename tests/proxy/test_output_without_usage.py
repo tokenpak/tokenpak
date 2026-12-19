@@ -22,6 +22,7 @@ from tokenpak.proxy import circuit_breaker, server
 from tokenpak.proxy import monitor as monitor_module
 from tokenpak.proxy.session_forecast import _build_session_economics
 from tokenpak.proxy.session_forecast_calibration import _row_total
+from tokenpak.proxy.spend_guard import usage_anchor
 from tokenpak.proxy.streaming import received_output_tokens
 
 CLAUDE = "https://api.anthropic.com/v1/messages"
@@ -143,6 +144,7 @@ class Parts(httpx.SyncByteStream):
 @pytest.fixture
 def world(tmp_path, monkeypatch, forwarding_proxy):
     """A proxy with its own ledger. ``give`` sets the answer of the provider."""
+    usage_anchor.reset_for_testing()
     registry = circuit_breaker.CircuitBreakerRegistry()
     monkeypatch.setattr(circuit_breaker, "_registry", registry)
     ledger = tmp_path / "monitor.db"
@@ -196,7 +198,7 @@ def world(tmp_path, monkeypatch, forwarding_proxy):
         monitor_module._DB_CONNECTION_PATH = None
 
 
-def ask(port, url, stream, session="other"):
+def ask(port, url, stream, session="other", **more):
     model = "claude-sonnet-4-6" if url == CLAUDE else "gpt-5.4"
     body = {"model": model, "max_tokens": 9000, "stream": stream}
     body["messages"] = [{"role": "user", "content": "hello"}]
@@ -204,6 +206,8 @@ def ask(port, url, stream, session="other"):
         body = {"model": model, "input": "hello", "stream": stream}
     if url == GEMINI:
         body = {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
+    if more:
+        body = {"model": model, "max_tokens": 9000, "stream": stream, **more}
     client = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     headers = {"Content-Type": "application/json", "Authorization": "Bearer synthetic"}
     headers["X-TokenPak-Session"] = session
@@ -299,11 +303,26 @@ def test_the_forecast_history_has_the_output_of_a_stopped_answer():
         assert _row_total(row) == 1057
 
 
-def test_a_stopped_answer_does_not_hide_the_use_of_its_session(world):
-    usage = {"input_tokens": 1000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
-    start = {**START, "message": {**START["message"], "usage": {**usage, "output_tokens": 3}}}
-    deltas = [claude_delta()] * 10
-    whole, stopped = sse(start, *deltas, END, {"type": "message_stop"}), sse(start, *deltas)
+CLAUDE_INPUT = {"input_tokens": 1000, "cache_read_input_tokens": 0}
+CLAUDE_INPUT = {**CLAUDE_INPUT, "cache_creation_input_tokens": 0, "output_tokens": 3}
+CLAUDE_START = {**START, "message": {**START["message"], "usage": CLAUDE_INPUT}}
+RESPONSE_USAGE = {"input_tokens": 1000, "output_tokens": 1234, "total_tokens": 2234}
+#: The parts of a stream before its end, the end, and the input of a stopped answer.
+#: OpenAI sends all counts at the end. The proxy knows the input from the answer before.
+STOPPED = {
+    "claude": (CLAUDE, [CLAUDE_START, *[claude_delta()] * 10], [END, {"type": "message_stop"}]),
+    "responses": (
+        RESPONSES,
+        [{"type": "response.output_text.delta", "delta": PIECE}] * 10,
+        [{"type": "response.completed", "response": {"usage": RESPONSE_USAGE}}],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", STOPPED)
+def test_a_stopped_answer_does_not_hide_the_use_of_its_session(world, name):
+    url, parts, end = STOPPED[name]
+    whole, stopped = sse(*parts, *end), sse(*parts)
 
     def economics(turns):
         rates = RateProvenance("1", "2026-01-01T00:00:00+00:00", "test", PriceFreshness.FRESH)
@@ -312,33 +331,95 @@ def test_a_stopped_answer_does_not_hide_the_use_of_its_session(world):
             "session", monitor_db_path=str(world.ledger), rate_provenance=rates
         )
 
-    for body in (whole, whole):
+    def send(body):
         world.give([body])
-        with closing(ask(world.port, CLAUDE, True, session="session")) as client:
+        with closing(ask(world.port, url, True, session="session")) as client:
             client.getresponse().read()
+
+    send(whole)
+    send(whole)
     before = economics(2)
     assert before.facts.output_tokens.value == 2 * 1234
-    for body in (stopped, whole):
-        world.give([body])
-        with closing(ask(world.port, CLAUDE, True, session="session")) as client:
-            client.getresponse().read()
+    send(stopped)
+    last = economics(3).state.context_tokens
+    send(whole)
     after = economics(4)
     # A fact is a count of the provider, and one is missing.
     assert after.facts.output_tokens.state is ValueState.UNAVAILABLE
-    assert after.recorded_usage.facts.output_tokens.value == 3 * 1234
-    assert after.facts.input_tokens.value == 4000
+    # $3 and $15 for a million tokens, or $2.50 and $15
     assert after.facts.cost_usd.state is ValueState.ESTIMATED
-    # $3 and $15 for a million tokens
-    assert after.facts.cost_usd.value == pytest.approx((4000 * 3 + 4702 * 15) / 1e6)
+    if url == CLAUDE:
+        assert after.recorded_usage.facts.output_tokens.value == 3 * 1234
+        assert after.facts.input_tokens.value == 4000
+        assert after.facts.cost_usd.value == pytest.approx((4000 * 3 + 4702 * 15) / 1e6)
+        assert last.value == 1000
+    else:
+        assert after.facts.input_tokens.state is ValueState.UNAVAILABLE
+        # The provider has the text of the stopped request in its cache.
+        cost = (3000 * 2.5 + 1000 * 0.25 + 4702 * 15) / 1e6
+        assert after.facts.cost_usd.value == pytest.approx(cost)
+        assert last.state is ValueState.UNAVAILABLE, "the stopped answer is the last one"
+    with closing(sqlite3.connect(world.ledger)) as connection:
+        cached = [row[0] for row in connection.execute("SELECT cache_read_tokens FROM requests")]
+    assert cached == [0, 0, 1000 if url == RESPONSES else 0, 0]
     assert after.state.context_tokens.value == 1000
     burn = after.state.burn_tokens_per_turn
     assert (burn.state, before.state.burn_tokens_per_turn.state) == (
         ValueState.ESTIMATED,
         ValueState.OBSERVED,
     )
-    assert 2000 < burn.value < 2234
+    assert 2000 < burn.value < 2234 or (url == RESPONSES and burn.value == 2234)
     assert after.state.burn_usd_per_turn.state is ValueState.ESTIMATED
     assert after.runway.status == before.runway.status
+
+
+HELLO = {"role": "user", "content": "hello"}
+ADDRESS = {"type": "url", "url": "https://example.com/a.png"}
+LONG = {  # Requests with 1,000 tokens, most of them not in the words of the user.
+    "system": (CLAUDE, {"system": TEXT, "messages": [HELLO]}),
+    "instructions": (RESPONSES, {"instructions": TEXT, "input": [HELLO]}),
+    "tool result": (
+        RESPONSES,
+        {"input": [{"type": "function_call_output", "call_id": "1", "output": TEXT}, HELLO]},
+    ),
+    "file": (  # Its address does not show its size, so it is not in the count.
+        CLAUDE,
+        {
+            "system": TEXT,
+            "messages": [{"role": "user", "content": [{"type": "image", "source": ADDRESS}]}],
+        },
+    ),
+    "gemini": (GEMINI, {"contents": [{"role": "user", "parts": [{"text": TEXT}]}]}),
+    "tools": (
+        CHAT,
+        {
+            "messages": [HELLO],
+            "tools": [{"type": "function", "function": {"name": "a", "description": TEXT}}],
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize("status, end", [(200, []), (400, []), (200, STOPPED["responses"][2])])
+@pytest.mark.parametrize("name", LONG)
+def test_an_answer_without_an_input_count_has_all_input(name, status, end, world):
+    url, request = LONG[name]
+    world.give([sse(*STOPPED["responses"][1], *end)], status=status)
+    with closing(ask(world.port, url, True, **request)) as client:
+        assert client.getresponse().status == status
+    world.rows()
+    with closing(sqlite3.connect(world.ledger)) as connection:
+        [(counted, cached, cost)] = connection.execute(
+            "SELECT input_tokens, cache_read_tokens, estimated_cost FROM requests"
+        )
+    assert cached == 0, "the provider has not seen this text before"
+    if status == 200 and not end:
+        assert 1000 <= counted < 1100
+        rate = 3 if url == CLAUDE else 2.5
+        assert cost == pytest.approx((counted * rate + 1000 * 15) / 1e6)
+    else:
+        assert counted < 10 or name == "gemini", "the simple count of the proxy"
+        assert (cost > 0) == (status == 200)
 
 
 @pytest.mark.parametrize("wait_for_headers", [True, False])

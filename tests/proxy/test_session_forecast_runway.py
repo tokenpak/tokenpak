@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import http.client
 import json
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from tests.proxy._proxy_subprocess import free_port
+from tests.proxy.test_session_forecast_calibration import _corpus
 from tests.proxy.test_session_forecast_state import _create_ledger, _fresh_rates
 from tokenpak.core.contracts.session_economics import (
     BindingConstraint,
@@ -19,6 +21,7 @@ from tokenpak.core.contracts.session_economics import (
     ValueState,
 )
 from tokenpak.proxy import server as server_module
+from tokenpak.proxy import session_forecast_calibration
 from tokenpak.proxy.server import ProxyServer
 from tokenpak.proxy.session_forecast import _build_session_economics as build_session_economics
 from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
@@ -468,6 +471,81 @@ def test_token_cap_runway_counts_cached_input_like_the_cap_does(
     assert asked == [durable]
     assert economics.runway.binding_constraint is BindingConstraint.ROLLING_CAP
     assert economics.runway.turns == turns
+
+
+_STOPPED = {  # What the ledger has for an answer that the user stopped.
+    "claude": {"cost_basis": "mixed_usage_rate_estimate"},
+    "openai": {
+        "cost_basis": "local_usage_rate_estimate",
+        "provider_usage_source": "unavailable",
+        "provider_input_tokens": None,
+        "provider_cache_read_tokens": None,
+        "provider_cache_creation_tokens": None,
+    },
+}
+
+
+@pytest.mark.parametrize("stopped", _STOPPED)
+def test_a_stopped_answer_keeps_the_runway_and_the_forecast(stopped, tmp_path, monkeypatch) -> None:
+    turn = {
+        **{"input_tokens": 3000, "provider_input_tokens": 3000},
+        **{"output_tokens": 1000, "provider_output_tokens": 1000},
+        **{"cache_read_tokens": 5000, "provider_cache_read_tokens": 5000},
+        **{"cache_creation_tokens": 0, "provider_cache_creation_tokens": 0},
+    }
+    rows = [
+        {**turn, "timestamp": f"2026-08-10T12:0{i}:00Z", "provider_usage_ref": f"{i}"}
+        for i in range(4)
+    ]
+    history = [
+        replace(session, effort="high") for session in _corpus(120, model="claude-sonnet-4-5")
+    ]
+    monkeypatch.setattr(session_forecast_calibration, "read_history", lambda *_, **__: history)
+    results = []
+    for name, stop in (("whole", {}), ("stopped", {"provider_output_tokens": None})):
+        if stop:
+            # The proxy's own count of the input can be too low. It does not matter here.
+            rows = [{**row, "input_tokens": 1} for row in rows]
+            rows[2] |= {**stop, **_STOPPED[stopped], "input_tokens": 3000}
+        economics = build_session_economics(
+            "session-golden",
+            monitor_db_path=str(_create_ledger(tmp_path / name, rows)),
+            now=datetime(2026, 8, 10, 12, 4, tzinfo=timezone.utc),
+            spend_guard_config=_config(
+                rolling_caps_enabled=True,
+                rolling_caps_per_agent_max_cost_usd=0.0,
+                rolling_caps_per_agent_max_tokens_total=0,
+                rolling_caps_per_agent_max_cache_read_tokens=0,
+                rolling_caps_per_fleet_max_cost_usd=0.0,
+                rolling_caps_per_fleet_max_tokens_total=40_000,
+                rolling_caps_per_fleet_max_cache_read_tokens=0,
+                explicit_fleet_caps=("rolling_caps_per_fleet_max_tokens_total",),
+            ),
+            rate_provenance=_fresh_rates(),
+            rolling_usage={"fleet_tokens_total": 16_000},
+        )
+        results.append(economics)
+    whole, after = results
+    assert after.state.burn_tokens_per_turn.state is ValueState.ESTIMATED
+    assert after.runway == whole.runway and whole.runway.turns == 6
+    assert after.forecast == whole.forecast
+    assert whole.forecast.predicted_block_probability.state is ValueState.ESTIMATED
+
+
+def test_one_answer_after_a_stopped_one_has_no_growth(tmp_path) -> None:
+    rows = [
+        {**_STOPPED["openai"], "provider_output_tokens": None},
+        {"timestamp": "2026-08-10T12:01:00Z", "provider_usage_ref": "2"},
+    ]
+    economics = build_session_economics(
+        "session-golden",
+        monitor_db_path=str(_create_ledger(tmp_path, rows)),
+        now=_NOW,
+        spend_guard_config=_config(),
+        rate_provenance=_fresh_rates(),
+    )
+    assert economics.state.context_tokens.value == 100
+    assert economics.state.burn_tokens_per_turn.state is ValueState.NO_DATA
 
 
 def test_per_agent_rolling_cap_with_partial_attribution_is_unavailable(

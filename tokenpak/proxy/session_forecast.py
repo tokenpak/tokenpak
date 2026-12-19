@@ -78,8 +78,12 @@ _EWMA_ALPHA = 0.5
 _SLOPE_RELATIVE_TOLERANCE = 0.05
 _CACHE_TTL_SECONDS = {"5m": 300, "1h": 3600, "mixed": 300}
 _LEDGER_SOURCE = "monitor.db.requests"
-#: The second one is for an answer with the provider's input count alone.
-_RATE_ESTIMATES = {"provider_usage_rate_estimate", "mixed_usage_rate_estimate"}
+#: The others are for an answer with the provider's input count alone, or no count.
+_RATE_ESTIMATES = {
+    "provider_usage_rate_estimate",
+    "mixed_usage_rate_estimate",
+    "local_usage_rate_estimate",
+}
 _AUTO_ROLLING_USAGE = object()
 _TIME_FORECAST_ENV_VAR = "TOKENPAK_TIME_FORECAST_BANDS"
 logger = logging.getLogger(__name__)
@@ -420,6 +424,26 @@ def _normalized_counts(turn: _Turn) -> tuple[int, int] | None:
     return input_tokens, output_tokens
 
 
+def _counted_turns(turns: Sequence[_Turn]) -> Sequence[_Turn]:
+    """The turns that show how large the session is.
+
+    OpenAI sends all counts at the end, so an answer that the user stops has
+    none. It is left out, unless it is the last one: then the size is not known.
+    """
+    if not turns or not _provider_measurement_is_observed(turns[-1].row):
+        return turns
+    return [turn for turn in turns if _provider_measurement_is_observed(turn.row)]
+
+
+def _ledger_tokens(row: _SessionLedgerRow) -> float:
+    counts = (row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_creation_tokens)
+    return sum(
+        float(v)
+        for v in counts
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+    )
+
+
 def _ewma(values: Sequence[float]) -> float:
     if not values:
         raise _SessionForecastDataError("EWMA requires at least one value")
@@ -458,7 +482,8 @@ def _state_values(
     cost: CostValue,
     cost_series: Sequence[float] | None,
 ) -> tuple[SessionState, list[float] | None, list[float] | None, list[float] | None]:
-    normalized = [_normalized_counts(turn) for turn in turns]
+    counted = _counted_turns(turns)
+    normalized = [_normalized_counts(turn) for turn in counted]
     if not turns:
         missing: Callable[[str], NumericValue] = lambda unit: NumericValue.no_data(  # noqa: E731
             "session has no completed turns", unit=unit
@@ -505,7 +530,7 @@ def _state_values(
             source=f"{_LEDGER_SOURCE}.provider_usage:normalized_input:first",
             unit="tokens",
         )
-        if len(turns) < 2:
+        if len(counted) < 2:
             growth_value = NumericValue.no_data(
                 "at least two completed turns are required", unit="tokens/turn"
             )
@@ -522,7 +547,9 @@ def _state_values(
                 source=f"{_LEDGER_SOURCE}.provider_usage:positive_context_delta_ewma",
                 unit="tokens/turn",
             )
-            estimated = any(turn.row.provider_output_tokens is None for turn in turns)
+            estimated = len(counted) < len(turns) or any(
+                turn.row.provider_output_tokens is None for turn in counted
+            )
             burn_tokens_value = NumericValue(
                 ValueState.ESTIMATED if estimated else ValueState.OBSERVED,
                 _ewma(token_burns),
@@ -584,10 +611,10 @@ def _state_values(
         cache_state = CacheState.WARM if cache_age <= ttl_seconds else CacheState.EXPIRED
 
     cache_burns: list[float] | None = None
-    raw_cache = [turn.row.provider_cache_read_tokens for turn in turns]
+    raw_cache = [turn.row.provider_cache_read_tokens for turn in counted]
     if (
-        len(turns) >= 2
-        and all(_provider_measurement_is_observed(turn.row) for turn in turns)
+        len(counted) >= 2
+        and all(_provider_measurement_is_observed(turn.row) for turn in counted)
         and all(value is not None for value in raw_cache)
     ):
         try:
@@ -1250,7 +1277,6 @@ def _build_session_economics(
             state=state,
             runway=runway,
             facts=facts,
-            token_burns=token_burns,
         )
         time_forecast = _time_calibrated_or_fallback(
             monitor_db_path=monitor_db_path,
@@ -1289,7 +1315,6 @@ def _calibrated_or_fallback(
     state: SessionState,
     runway: Runway,
     facts: SessionFacts,
-    token_burns: Sequence[float] | None,
 ) -> Forecast:
     """Calibrated forecast with a guaranteed honest fallback.
 
@@ -1302,26 +1327,10 @@ def _calibrated_or_fallback(
     try:
         from tokenpak.proxy.session_forecast_calibration import build_calibrated_forecast
 
-        spent = float(sum(token_burns)) if token_burns else 0.0
-        if spent <= 0:
-            # Provider-normalized counts are preferred, but their absence must
-            # not zero the forecast base: fall back to the raw ledger counts —
-            # the same symmetry the calibration corpus reader uses.
-            spent = float(
-                sum(
-                    sum(
-                        float(v)
-                        for v in (
-                            turn.row.input_tokens,
-                            turn.row.output_tokens,
-                            turn.row.cache_read_tokens,
-                            turn.row.cache_creation_tokens,
-                        )
-                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
-                    )
-                    for turn in turns
-                )
-            )
+        # Provider-normalized counts are preferred, but their absence must not
+        # zero the forecast base: fall back to the raw ledger counts — the same
+        # symmetry the calibration corpus reader uses.
+        spent = float(sum(sum(_normalized_counts(t) or (_ledger_tokens(t.row),)) for t in turns))
         burn = (
             float(state.burn_tokens_per_turn.value)
             if state.burn_tokens_per_turn.state in {ValueState.OBSERVED, ValueState.ESTIMATED}
