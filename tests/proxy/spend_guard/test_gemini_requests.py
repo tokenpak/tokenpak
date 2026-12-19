@@ -231,6 +231,30 @@ def test_the_count_of_stored_content_is_only_for_requests_that_name_it(proxy, na
     assert proxy.send(user("hello"), model("hi"), user("next"), **{name: "b"})[0] == 402
 
 
+def test_another_question_to_the_same_stored_content_can_be_approved(proxy):
+    """The last count has the stored text, so it is no measure for the text of this question."""
+    proxy.counted[0] = 7_000
+    assert proxy.send(user("word " * 1_600), cachedContent="a")[0] == 200
+    text = "word " * 2_800  # 3,500 tokens
+    assert proxy.send(user(text), cachedContent="a")[0] == 402
+    assert proxy.send(user("[TIP: allow=once] " + text), cachedContent="a")[0] == 200
+
+
+CACHE = {"cached_content": "cachedContents/a"}
+
+
+@pytest.mark.parametrize("more", [{"extra_body": {"google": CACHE}}, {"google": CACHE}])
+def test_a_chat_request_to_google_can_name_stored_content(proxy, more):
+    url = f"{HOST}/v1beta/openai/chat/completions"
+    proxy.counted[0] = 7_000
+    question = {"role": "user", "content": "What is in it?"}
+    document = {"role": "user", "content": "word " * 4_800}  # 6,000 tokens
+    assert proxy.send(url=url, model=MODEL, messages=[question], **more)[0] == 200
+    proxy.counted[0] = 6_000
+    assert proxy.send(url=url, model=MODEL, messages=[document, question])[0] == 200
+    assert proxy.send(url=url, model=MODEL, messages=[question, document], **more)[0] == 402
+
+
 def test_a_chat_request_to_google_has_its_count_too(proxy):
     url = f"{HOST}/v1beta/openai/chat/completions"
     proxy.counted[0] = 9_500
@@ -442,6 +466,7 @@ PAGES = (516, 258), (1_120, 560)
         ("application/zip", b"\0" * 400, (0, 400), (0, 400)),
         ("application/zip", bytes(2**20), (0, 258_000), (0, 560_000)),
         ("application/vnd.openxmlformats", office(40_000), (0, 10_000), (0, 10_000)),
+        ("application/vnd.openxmlformats", office(4_000_000), (0, 258_000), (0, 560_000)),
         ("application/zip", b"PK\0", (0, 258_000), (0, 560_000)),
         ("audio/wav", bytes(192_000), (10, 1_526), (10, 1_526)),
         ("video/mp4", bytes(192_000), (0, 1_536), (0, 1_536)),
@@ -532,6 +557,14 @@ def test_both_alphabets_of_a_file():
     for text in (base64.b64encode(data), base64.urlsafe_b64encode(data).rstrip(b"=")):
         part = {"inlineData": {"mimeType": "application/pdf", "data": text.decode()}}
         assert tokens(contents=[user(part)]) == (516, 0)
+
+
+@pytest.mark.parametrize("bad", ["[" * 200_000, '{"a": ' + "9" * 5_000 + "}", "{"])
+def test_an_event_that_is_not_readable_is_no_error(bad):
+    good = {"candidates": []}
+    assert list(iter_sse_events(f"[{json.dumps(good)}, {bad}]".encode())) == [good]
+    lines = f"data: {bad}\n\ndata: {json.dumps(good)}\n\n"
+    assert list(iter_sse_events(lines.encode())) == [good]
 
 
 @pytest.mark.parametrize("cut, complete", [(0, 2), (1, 2), (2, 1), (20, 1), (40, 0), (63, 0)])

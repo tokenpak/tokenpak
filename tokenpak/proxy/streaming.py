@@ -217,7 +217,7 @@ def iter_sse_events(stream_bytes: bytes) -> Iterator[Dict[str, Any]]:
                 at += 1
             try:
                 event, at = decoder.raw_decode(text, at)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):  # cut, or too deep to read
                 return
             yield event
     for line in text.splitlines():
@@ -228,7 +228,7 @@ def iter_sse_events(stream_bytes: bytes) -> Iterator[Dict[str, Any]]:
             continue
         try:
             yield json.loads(data_str)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
 
 
