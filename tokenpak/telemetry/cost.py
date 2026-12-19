@@ -1120,7 +1120,11 @@ class CostEngine:
     def _fuzzy_match(
         self, conn: sqlite3.Connection, model: str, event_date: str
     ) -> Optional[sqlite3.Row]:
-        """Try matching by model name substring."""
+        """Match by a part of the name: the longest stored name in *model*, newest row first.
+
+        Without one, take the shortest stored name that contains *model*. A name
+        such as ``claude-opus-4-8[1m]`` must not get the price of ``claude-opus-4``.
+        """
         model_lower = model.lower()
         rows = cast(
             list[sqlite3.Row],
@@ -1131,11 +1135,12 @@ class CostEngine:
                 (event_date,),
             ).fetchall(),
         )
-        for row in rows:
-            stored_model = str(row["model"]).lower()
-            if stored_model in model_lower or model_lower in stored_model:
-                return row
-        return None
+        names = [(row, str(row["model"]).lower()) for row in rows]
+        inside = [(row, name) for row, name in names if name in model_lower]
+        if inside:
+            return max(inside, key=lambda found: len(found[1]))[0]
+        around = [(row, name) for row, name in names if model_lower in name]
+        return min(around, key=lambda found: len(found[1]))[0] if around else None
 
     @staticmethod
     def _parse_date(ts: Optional[str]) -> str:

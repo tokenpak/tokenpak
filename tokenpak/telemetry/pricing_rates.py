@@ -155,10 +155,17 @@ def calculate_request_cost(
 
 
 def calculate_request_cost_baseline(
-    model: str, total_input_tokens: int, output_tokens: int = 0
+    model: str,
+    total_input_tokens: int,
+    output_tokens: int = 0,
+    prompt_tokens: int | None = None,
 ) -> float:
-    """Calculate what a request would cost WITHOUT TokenPak (no cache, no compression)."""
-    rates = get_rates(model)
+    """Calculate what a request would cost WITHOUT TokenPak (no cache, no compression).
+
+    ``prompt_tokens`` is the size of one prompt, for models that cost more per
+    token above a size. Leave it out for the sum of many requests.
+    """
+    rates = _registry_get_rates(model, input_tokens=prompt_tokens)
     input_rate = rates.get("input", 3.0)
     output_rate = rates.get("output", 15.0)
 

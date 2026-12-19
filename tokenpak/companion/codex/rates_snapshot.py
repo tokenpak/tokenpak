@@ -7,7 +7,8 @@ awk and requires no tokenpak runtime on the critical path.
 
 The snapshot is regenerated every time the launcher runs, so registry edits
 propagate to hooks automatically.  Rate is rounded to whole dollars per
-1M input tokens — matches existing hook precision.
+1M input tokens — matches existing hook precision. A price below one dollar
+becomes one dollar, so that no paid model looks free to the budget check.
 """
 
 from __future__ import annotations
@@ -32,7 +33,8 @@ def refresh(path: Path | None = None) -> Path:
     """Write ``<model>\\t<input_rate_usd_per_mtok>`` lines to ``path``.
 
     Rate is an integer dollar value — sufficient precision for the
-    hook's budget gate (sub-dollar differences don't shift decisions).
+    hook's budget gate (sub-dollar differences don't shift decisions), and
+    never zero for a model that costs money.
     """
     out_path = path or default_snapshot_path()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -42,7 +44,8 @@ def refresh(path: Path | None = None) -> Path:
         rates = get_rates(model)
         if not rates:
             continue
-        rate = round(float(rates.get("input", 0)))
+        price = float(rates.get("input", 0))
+        rate = max(1, round(price)) if price > 0 else 0
         lines.append(f"{model}\t{rate}")
 
     # Sort by model id for determinism — stable snapshots play better with
