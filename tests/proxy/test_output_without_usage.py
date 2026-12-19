@@ -362,6 +362,36 @@ def test_a_client_that_stops_before_the_first_part(wait_for_headers, world):
     assert [breaker["failures_in_window"] for breaker in world.breakers().values()] == [0]
 
 
+@pytest.mark.parametrize("reservations", [True, False])
+def test_a_token_cap_sees_the_output_of_a_stopped_answer(
+    reservations, world, tmp_path, monkeypatch
+):
+    """Each request allows 9,000 tokens of output and gets 1,000. The third one is too much."""
+    guard = {
+        "enabled": True,
+        "audit_db_path": str(tmp_path / "guard.db"),
+        "reservations_enabled": reservations,
+        "rolling_caps_per_fleet_max_cost_usd": 0,
+        "rolling_caps_per_fleet_max_tokens_total": 10_500,
+    }
+    settings = {"spend_guard": guard}
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(settings))
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(config))  # Read for the reservations.
+    monkeypatch.setattr("tokenpak.core.config_loader._config", settings)
+    monkeypatch.setenv("TOKENPAK_DB", str(world.ledger))
+    world.give([sse(START, *[claude_delta()] * 10)])
+    statuses = []
+    for count in (1, 2, 3):
+        with closing(ask(world.port, CLAUDE, True)) as client:
+            answer = client.getresponse()
+            answer.read()
+        statuses.append(answer.status)
+        if answer.status == 200:
+            assert len(world.rows(count)) == count
+    assert statuses == [200, 200, 402]
+
+
 def response_delta(kind):
     return {"type": f"response.{kind}.delta", "item_id": "i", "delta": PIECE}
 
