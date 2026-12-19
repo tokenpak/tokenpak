@@ -67,7 +67,7 @@ def test_cost_forecast(nonfinite, monkeypatch):
     from tokenpak.proxy import forecast_endpoint
 
     build = Mock(return_value=_payload(nonfinite))
-    monkeypatch.setattr(forecast_endpoint, "build_forecast_response", build)
+    monkeypatch.setattr(forecast_endpoint, "build_calibrated_request_forecast", build)
     handler = _handler()
     body = b'{"messages": []}'
     handler.headers = {"Content-Length": str(len(body))}
