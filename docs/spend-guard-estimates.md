@@ -2,7 +2,7 @@
 title: Media estimates and context approvals
 rung: 2
 audience: Developers using Spend Guard in coding agent sessions
-updated: 2026-11-04
+updated: 2026-12-18
 status: current
 ---
 
@@ -16,14 +16,15 @@ from large image encodings while keeping the context hard stop in place.
 ## Images and documents
 
 Images count wherever they occur: as top-level content, inside Anthropic
-`tool_result` content, or as Responses `input_image` blocks. Repeated images
-count each time. Encoded byte length never determines an image's token count.
+`tool_result` content, as Responses `input_image` blocks, or as OpenAI Chat
+`image_url` parts. Repeated images count each time. Encoded byte length never determines an image's token count.
 
 The proxy reads bounded PNG, JPEG, GIF and WebP headers without decoding pixels.
 It does not fetch URLs or file IDs. If dimensions are unavailable, it uses the
-selected model and detail level's maximum image estimate.
+selected model and detail level's maximum image estimate as an
+[allowance](#sizes-that-the-request-does-not-show).
 
-The formulas below follow provider documentation retrieved on November 3, 2026:
+The formulas below follow provider documentation retrieved on December 18, 2026:
 
 - [Anthropic vision](https://platform.claude.com/docs/en/build-with-claude/vision)
   and [vision coordinates](https://platform.claude.com/docs/en/build-with-claude/vision-coordinates):
@@ -41,7 +42,9 @@ The formulas below follow provider documentation retrieved on November 3, 2026:
   Tile models resize within 2,048 pixels and then a 768-pixel short edge,
   without enlarging smaller images; cost is base tokens plus the number of
   512-pixel tiles times tile tokens. The largest supported tile cap is 48,169
-  tokens (`gpt-4o-mini`). Unlisted OpenAI models use that conservative constant.
+  tokens (`gpt-4o-mini`). The guide gives no rule for a model that it does not
+  list. A GPT model with a version number of 5.6 or higher gets the rules of
+  `gpt-6-astra`; other unlisted models get an allowance of 48,169 tokens.
 
 If patch rounding degenerates for an extremely narrow image, the estimate uses
 the selected cap. The caps bound an estimate; they do not certify that an image
@@ -49,15 +52,32 @@ meets a provider's upload or dimension requirements.
 
 PDFs use 3,000 text tokens plus one maximum-cost page image per page. Anthropic's
 [PDF guide](https://platform.claude.com/docs/en/build-with-claude/pdf-support)
-describes typical text costs of 1,500–3,000 tokens per page, plus image tokens.
-This is a conservative estimate, not an exact PDF tokenizer.
+describes typical text costs of 1,500–3,000 tokens per page, plus at most 1,568
+tokens for the page image. Of each page, 1,500 tokens count as known and the
+rest as an allowance. This is a conservative estimate, not an exact PDF
+tokenizer.
 
-The built-in PDF reader recognizes page-tree counts in complete, unencrypted
-PDFs with uncompressed objects, within a 32 MiB decode limit. It does not render
-pages or parse compressed object streams. Unreadable PDFs, URLs and file IDs
-use a documented local fallback of 600 pages, the largest page limit in the
-Anthropic guide. That fallback can block a request until its document is
-available in a supported form. Plain-text document sources count as text.
+The built-in PDF reader takes the page count from the page tree, also when the
+tree is inside a compressed object stream, within a 32 MiB decode limit. It does
+not render pages. Encrypted or damaged PDFs, URLs and file IDs get an allowance
+of 600 pages, the largest page limit in the Anthropic guide. Plain-text document
+sources and other text files count as text. A compressed office file gets an
+allowance of one token per byte.
+
+### Sizes that the request does not show
+
+An allowance stands for input whose size the guard cannot see. It is never
+larger than the model's context window, or 1,000,000 tokens when the window is
+unknown. The guard can ask for approval because of an allowance, and the session
+cap and rolling caps count it. The context and token hard stops and
+`hard_block_cost_usd` do not count it, so a guess never refuses a request that
+you cannot approve. After the first completed answer, the provider's count
+replaces the allowance for the rest of the conversation.
+
+### Other content
+
+Tool calls, function calls, reasoning and refusals in OpenAI Chat messages count
+as text. Audio counts by its length: one token per 125 bytes.
 
 Thinking and redacted-thinking content also count. Other text, including code
 and tool JSON, uses a character heuristic and may undercount without a usage
@@ -68,16 +88,20 @@ anchor. Estimates are not a substitute for measured provider usage or bills.
 For an explicit session ID and the same model, the next projection is:
 
 ```text
-max(structural input estimate,
+max(structural input estimate without files that the provider already counted,
     previous provider total input + structural estimate of appended content)
 ```
 
 Anthropic total input includes input, cache-read and cache-creation tokens.
-OpenAI input totals already include cached tokens. Only successful, complete
+OpenAI input totals already include cached tokens. Chat Completions responses
+that report `prompt_tokens` establish anchors too. Only successful, complete
 responses establish anchors; failed responses and incomplete streams do not.
 
-The process keeps at most 256 anchors containing token totals, history length,
-a history digest, overhead count and request start time. It retains no request
+A session can hold several conversations at a time, such as a main conversation
+and its subagents. Each keeps its own anchor, up to the 8 newest per session and
+model. The process keeps anchors for at most 256 sessions and models. An anchor
+contains token totals, history length, a history digest, overhead count, the
+estimate of the same request and the request start time. It retains no request
 text or media in this cache. A delayed completion cannot replace a newer
 request's anchor. Restarting the proxy clears the cache; it warms on subsequent
 completed requests. Existing held-request storage remains separate.
@@ -85,10 +109,14 @@ completed requests. Existing held-request storage remains separate.
 Matching history prefixes identify appended content without storing history.
 Cache-control markers and their placement do not affect that match. Moving a
 marker never adds the full history to the previous usage again.
-If history is rewritten or compacted, the conservative fallback adds the whole
-current structural estimate to the last observed input. It can overestimate
-until another completed response establishes a new anchor. Responses requests
-using `previous_response_id` add their supplied input as the suffix.
+If history is rewritten or compacted, or a new subagent starts, the last observed
+input says nothing about the new request. The projection is then the structural
+estimate of the request, multiplied by the ratio of observed to estimated input
+of the last completed request. The ratio is limited to 4, and the projection is
+never below the structural estimate.
+Responses requests using `previous_response_id` or `conversation` continue
+history that the provider stores, so they add their supplied input to the last
+observed input.
 
 ## Approvals during a hold
 

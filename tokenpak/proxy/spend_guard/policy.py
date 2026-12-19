@@ -839,6 +839,11 @@ def decide(
 ) -> PreflightDecision:
     """Compare the estimate to thresholds and return a verdict.
 
+    An allowance for a file or image whose size the request does not show
+    counts in every check that approval can release and in every cumulative
+    dollar cap. It does not count in the hard stops of 1 and 2: a guess may ask
+    for approval, but it may not refuse a request with no way to send it.
+
     Order of checks (most specific first):
 
     1. **Context-window-% hard stop** (canonical) — projected
@@ -870,6 +875,8 @@ def decide(
     # context the model receives), not input+output. Output tokens are
     # produced by the model and don't push past the context window.
     input_tokens = estimate.projected_input_tokens
+    allowance = estimate.unreadable_input_tokens
+    allowance_cost = allowance * estimate.rates.get("input", 0.0) / 1_000_000
 
     # Resolve the effective LEGACY block-tokens band (advisory fallback for
     # the case where the model's max context window is unknown).
@@ -903,7 +910,7 @@ def decide(
 
     # 1. Context-window-% hard stop — canonical absolute ceiling.
     #    No TIP/Yes/bypass crosses it. Fires before any TIP processing.
-    if pct_hard_stop_tokens is not None and input_tokens >= pct_hard_stop_tokens:
+    if pct_hard_stop_tokens is not None and input_tokens - allowance >= pct_hard_stop_tokens:
         return PreflightDecision(
             decision="hard_block",
             reason="projected_exceeds_context_window_hard_stop",
@@ -918,7 +925,7 @@ def decide(
 
     # 2. Legacy hard-block bands. Dollar plane only engages when the
     #    operator explicitly configured it (>= 0.0 is the disabled state).
-    if cfg.hard_block_cost_usd > 0 and cost >= cfg.hard_block_cost_usd:
+    if cfg.hard_block_cost_usd > 0 and cost - allowance_cost >= cfg.hard_block_cost_usd:
         return PreflightDecision(
             decision="hard_block",
             reason="projected_cost_exceeds_hard_block",
@@ -936,7 +943,7 @@ def decide(
     if (
         pct_hard_stop_tokens is None
         and cfg.hard_block_tokens > 0
-        and tokens >= cfg.hard_block_tokens
+        and tokens - allowance >= cfg.hard_block_tokens
     ):
         return PreflightDecision(
             decision="hard_block",

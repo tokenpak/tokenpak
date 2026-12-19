@@ -33,6 +33,9 @@ class RiskEstimate:
     projected_cost_usd: float  # full input+output cost at model rates
     cache_hit_ratio: float  # 0.0..1.0 — fraction we expect cached
     rates: dict[str, float] = field(default_factory=dict)  # per-MTok rates
+    # Share of projected_input_tokens that is only an allowance, for files and
+    # images whose size the request does not show.
+    unreadable_input_tokens: int = 0
 
 
 # ---------------------------------------------------------------------------
