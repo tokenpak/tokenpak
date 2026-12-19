@@ -223,7 +223,7 @@ def test_readers_do_not_queue_behind_a_blocked_one(tmp_path, monkeypatch):
     assert len(cal._corpus_for(str(db))) == 1
 
 
-@pytest.mark.parametrize("status", [400, 429, 500, 599])
+@pytest.mark.parametrize("status", [304, 399, 400, 429, 500, 599])
 def test_refused_requests_do_not_reach_the_history(tmp_path, status):
     """Their sent tokens are no use, and their missing effort must not drop the session."""
     path = tmp_path / "monitor.db"

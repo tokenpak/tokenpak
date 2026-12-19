@@ -52,7 +52,7 @@ def _economics(tmp_path, rows, minute=3):
     )
 
 
-@pytest.mark.parametrize("status", [400, 402, 429, 500, 529, 599])
+@pytest.mark.parametrize("status", [304, 400, 402, 429, 500, 529, 599])
 def test_a_refused_request_stays_in_the_count_and_hides_nothing(tmp_path, status):
     data = _replay(tmp_path, {**REFUSED, "status_code": status})
     assert data.session.turns_observed == 2
@@ -62,10 +62,11 @@ def test_a_refused_request_stays_in_the_count_and_hides_nothing(tmp_path, status
     assert data.state.context_tokens.value == 100
     assert data.forecast.status.value == "learning"
     recorded = data.recorded_usage
+    failed = int(status >= 400)
     assert (recorded.requests_observed, recorded.requests_total, recorded.failed_requests) == (
         1,
         2,
-        1,
+        failed,
     )
     assert recorded.facts.input_tokens.value == 85
     assert recorded.facts.output_tokens.value == 20
@@ -74,7 +75,7 @@ def test_a_refused_request_stays_in_the_count_and_hides_nothing(tmp_path, status
     assert recorded.facts.cost_usd.value == pytest.approx(0.01)
     assert recorded.facts.cost_usd.state is ValueState.ESTIMATED
     assert SessionEconomics.from_json(data.to_json()) == data
-    assert "failed requests: 1" in render_block(data)
+    assert f"failed requests: {failed}" in render_block(data)
     assert "usage 1/2" in render(StatusSnapshot("session-golden", 0, "proxy", data), 80)
     for text in (
         render_block(data),
@@ -120,7 +121,14 @@ def test_a_session_of_refused_requests_only_has_no_numbers_but_shows_them(tmp_pa
         3,
     )
     assert SessionEconomics.from_json(data.to_json()) == data
-    assert render_block(data) and render(StatusSnapshot("session-golden", 0, "proxy", data), 80)
+    assert (data.session.model.id, data.session.model.effort) == ("claude-sonnet-4-5", "unknown")
+    assert data.forecast.reason == "every request of the session failed"
+    block, line = render_block(data), render_line(data)
+    status = render(StatusSnapshot("session-golden", 0, "proxy", data), 400)
+    assert "usage coverage 0/3 requests" in block and "failed requests: 3" in block
+    # Nothing was measured, so there is no part to show.
+    for text in (block, line, status):
+        assert "subtotal" not in text and "recorded out" not in text
 
 
 def test_an_answered_request_without_a_count_still_makes_the_totals_incomplete(tmp_path):
@@ -131,6 +139,23 @@ def test_an_answered_request_without_a_count_still_makes_the_totals_incomplete(t
     assert "recorded out 20 tokens" in render(
         StatusSnapshot("session-golden", 0, "proxy", data), 400
     )
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "provider_input_tokens",
+        "provider_output_tokens",
+        "provider_cache_read_tokens",
+        "provider_cache_creation_tokens",
+    ],
+)
+def test_a_count_that_is_missing_in_one_answer_shows_the_subtotal(tmp_path, missing):
+    data = _replay(tmp_path, {"model": "claude-sonnet-4-5", missing: None})
+    assert "recorded only  in 85 · out 20" in render_block(data)
+    assert "recorded usage 1/2 requests: in 85, out 20 (subtotal)" in render_line(data)
+    status = render(StatusSnapshot("session-golden", 0, "proxy", data), 400)
+    assert "recorded out 20 tokens" in status
 
 
 @pytest.mark.parametrize(
@@ -171,18 +196,25 @@ def test_recorded_coverage_rejects_malformed_counts_and_false_denominator(tmp_pa
     assert SessionEconomics.from_dict(data).recorded_usage is None
 
 
-def test_the_default_session_is_the_last_one_with_an_answer(tmp_path):
+@pytest.mark.parametrize("status", [304, 399, 400, 429, 599])
+def test_the_default_session_is_the_last_one_with_an_answer(tmp_path, status):
+    refused = {**REFUSED, "status_code": status}
     rows = [
         {"session_id": "answered", "timestamp": "2026-08-10T12:00:00Z"},
-        {**REFUSED, "session_id": "refused", "timestamp": "2026-08-10T12:05:00Z"},
+        {**refused, "session_id": "refused", "timestamp": "2026-08-10T12:05:00Z"},
+        {**refused, "session_id": "refused later", "timestamp": "2026-08-10T12:06:00Z"},
     ]
     db = _create_ledger(tmp_path, rows)
     assert resolve_default_session_id(str(db))[0] == "answered"
+    # Without any answer, the failed requests are what the user needs to see.
     only_refused = _create_ledger(tmp_path / "other", rows[1:])
-    assert resolve_default_session_id(str(only_refused))[0] == ""
+    assert resolve_default_session_id(str(only_refused))[0] == "refused later"
+    unknown = _create_ledger(tmp_path / "unknown", [{**rows[0], "status_code": 0}])
+    assert resolve_default_session_id(str(unknown))[0] == ""
 
 
-def test_refused_requests_do_not_reach_the_time_history(tmp_path):
+@pytest.mark.parametrize("status", [304, 399, 429])
+def test_refused_requests_do_not_reach_the_time_history(tmp_path, status):
     def session(name, refused):
         rows = [
             {
@@ -195,7 +227,13 @@ def test_refused_requests_do_not_reach_the_time_history(tmp_path):
             }
             for n in range(6)
         ]
-        bad = {**REFUSED, **rows[0], "status_code": 429, "reasoning_effort": "", "ttfb_ms": 50_000}
+        bad = {
+            **REFUSED,
+            **rows[0],
+            "status_code": status,
+            "reasoning_effort": "",
+            "ttfb_ms": 50_000,
+        }
         return [bad, *rows] if refused else rows
 
     db = _create_ledger(tmp_path, [*session("clean", False), *session("refused", True)])
