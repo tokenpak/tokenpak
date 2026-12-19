@@ -623,6 +623,37 @@ def test_real_proxy_exchange_delivers_destination_query_body_and_credential(
         assert _RecordingCustomUpstream.headers_seen["Authorization"] == (
             "Bearer client-boundary-secret"
         )
+
+        # A remote client sends the proxy token, and the provider gets its own credential.
+        # The guard removes a directive, so the size in the client's header is wrong then.
+        monkeypatch.setattr("tokenpak.proxy.proxy_auth._is_localhost", lambda _ip: False)
+        monkeypatch.setenv("TOKENPAK_PROXY_AUTH_TOKEN", "proxy-boundary-token")
+        monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "1")
+        monkeypatch.setattr(proxy, "_intercept_hosts", {"127.0.0.1"})
+        for sent in (body, body.replace(b"hello", b"[TIP: reroute=skip] hello")):
+            _RecordingCustomUpstream.headers_seen = {}
+            connection = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            connection.request(
+                "POST",
+                "/v1/chat/completions",
+                body=sent,
+                headers={
+                    "Host": f"127.0.0.1:{upstream_port}",
+                    "Authorization": "Bearer proxy-boundary-token",
+                    "Content-Type": "application/json",
+                    "CONTENT-LENGTH": str(len(sent)),
+                },
+            )
+            response = connection.getresponse()
+            response.read()
+            connection.close()
+
+            assert response.status == 200
+            assert json.loads(_RecordingCustomUpstream.body_seen) == json.loads(body)
+            assert _RecordingCustomUpstream.headers_seen["Authorization"] == (
+                "Bearer network-boundary-secret"
+            )
+        assert "proxy-boundary-token" not in caplog.text
         assert "network-boundary-secret" not in caplog.text
         assert "client-boundary-secret" not in caplog.text
     finally:

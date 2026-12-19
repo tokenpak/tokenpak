@@ -175,7 +175,7 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
     print(f"  Min history tokens:   {cfg.min_history_tokens:,}")
     print(f"  Min savings gate:     {fmt_usd(cfg.min_savings_usd)} AND {cfg.min_savings_pct:.0f}%")
     print(f"  Topic drift trigger:  >= {cfg.drift_threshold:.2f}")
-    print(f"  Cache TTL assumed:    {cfg.cache_ttl_seconds:.0f}s")
+    print(f"  Cache TTL if unknown: {cfg.cache_ttl_seconds:.0f}s")
     print(f"  Handoff Pak dir:      {cfg.resolved_handoff_dir()}")
     print()
     win = "all time" if hours <= 0 else f"last {hours}h"
@@ -250,7 +250,11 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
 
 
 def cmd_reroute_check(args: argparse.Namespace) -> int:
-    from tokenpak.proxy.reroute import evaluate_reroute, load_reroute_config
+    from tokenpak.proxy.reroute import (
+        _read_session_cache_context,
+        evaluate_reroute,
+        load_reroute_config,
+    )
 
     try:
         payload = _load_request_json(getattr(args, "request_json", None))
@@ -260,9 +264,6 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
 
     if getattr(args, "model", None):
         payload["model"] = args.model
-    elif "model" not in payload:
-        payload["model"] = "claude-sonnet-4-6"
-
     prompt = getattr(args, "prompt", None)
     inputs = payload.get("input")
     if "messages" not in payload and isinstance(inputs, (str, list)):
@@ -282,11 +283,17 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
     cache_override: Optional[CacheWarmth] = None if cache_arg == "auto" else cache_arg
     db_path = Path(args.db) if getattr(args, "db", None) else _default_monitor_db()
 
+    session = getattr(args, "session", "") or ""
+    if not payload.get("model"):
+        # Each model has its own cache, so the model of the session counts.
+        last_model = _read_session_cache_context(db_path, session)[3]
+        payload["model"] = last_model or "claude-sonnet-4-6"
+
     cfg = load_reroute_config()
     decision = evaluate_reroute(
         payload,
         db_path=db_path,
-        session_id=getattr(args, "session", "") or "",
+        session_id=session,
         config=cfg,
         cache_state_override=cache_override,
         history_tokens_override=getattr(args, "history_tokens", None),
