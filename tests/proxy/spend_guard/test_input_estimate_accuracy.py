@@ -1230,6 +1230,49 @@ def test_a_request_without_the_stored_content_does_not_have_its_count(cfg, store
     assert held == (stored == same)
 
 
+def test_other_references_do_not_have_the_old_count(cfg):
+    def body(name, text):
+        return {"model": "gpt-4.1", "input": [{"type": "item_reference", "id": name}, _user(text)]}
+
+    complete(body("a", "short"), 700_000, provider="openai")
+    text = "x" * 1_300_000  # 325,000 tokens
+    assert run(body("b", text), cfg).kind == "forward"
+    assert run(body("a", text), cfg).kind != "forward"
+
+
+def test_a_count_with_one_more_name_is_only_an_allowance(cfg):
+    """The stored prompt can be the large part, so this request can be small."""
+    first = {"model": "gpt-4.1", "input": [{"type": "item_reference", "id": "a"}, _user("q")]}
+    complete({**first, "prompt": {"id": "prompt-1"}}, 1_047_000, provider="openai")
+    outcome = run({**first, "input": [*first["input"], _user("x" * 40_000)]}, cfg)
+    assert outcome.kind == "block" and outcome.decision.requires_approval
+
+
+def test_a_stored_prompt_does_not_replace_the_count_without_it(cfg):
+    first = {"model": "gpt-4.1", "input": [_user("x" * 400_000)]}
+    complete(first, 850_000, at=1, provider="openai")
+    complete({**first, "prompt": {"id": "prompt-1"}}, 850_100, at=2, provider="openai")
+    risk = run({**first, "input": [*first["input"], _user("x" * 400_000)]}, cfg).decision.risk
+    assert risk.projected_input_tokens >= 950_000
+
+
+def test_the_count_of_the_newest_conversation_corrects_the_estimate(cfg):
+    text = "x" * 400_000  # 100,000 tokens
+    for at, (word, count) in enumerate([("old", 300_000), ("new", 150_000)]):
+        complete(request([_user(word + text)]), count, at=at)
+    risk = run(request([_user("other" + text)]), cfg).decision.risk
+    assert 149_000 < risk.projected_input_tokens < 151_000
+
+
+def test_a_stored_conversation_adds_to_the_newest_count(cfg):
+    body = {"model": "gpt-4.1", "input": [_user("a")]}
+    for at, count in enumerate([600_000, 100_000]):
+        body["input"] = [_user(f"question {at}")]
+        complete(body, count, at=at, provider="openai")
+    risk = run({**body, "previous_response_id": "r"}, cfg).decision.risk
+    assert 100_000 <= risk.projected_input_tokens < 100_100
+
+
 @pytest.mark.parametrize("more", [[{"type": "item_reference", "id": "item-1"}], "prompt"])
 def test_a_reference_keeps_the_old_count_next_to_much_text(cfg, more):
     """The ratio does not show it when the request held much text as well."""

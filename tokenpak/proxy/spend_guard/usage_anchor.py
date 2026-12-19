@@ -45,8 +45,8 @@ class UsageAnchor:
     unreadable_tokens: int
     # The provider added stored history, so the estimate covers only a part.
     stored_history: bool
-    # The stored content in the count that the request only names.
-    stored_input: str
+    # Names of the stored content that the provider added to the request.
+    stored_input: frozenset[str]
     started_at: float
     # Digests of the earlier counts that this request continued.
     continues: frozenset[bytes] = frozenset()
@@ -266,13 +266,21 @@ def _continues_stored_history(parsed: dict[str, Any]) -> bool:
     return bool(parsed.get("previous_response_id") or parsed.get("conversation"))
 
 
-def _stored_input(parsed: dict[str, Any], history: list[Any]) -> str:
-    """The content that the request names by ID and the provider fills in, or ``""``."""
-    prompt = parsed.get("prompt")
-    if name := _get(parsed, "cachedContent") or (isinstance(prompt, dict) and prompt.get("id")):
-        return str(name)
-    kinds = (item.get("type") for item in history if isinstance(item, dict))
-    return "item_reference" if "item_reference" in kinds else ""
+def _stored_input(parsed: dict[str, Any], history: list[Any]) -> frozenset[str]:
+    """Names of the content that the request does not show and the provider fills in."""
+
+    def field(value: object, name: str) -> object:
+        return _get(value, name) if isinstance(value, dict) else None
+
+    names = [
+        field(parsed, "cachedContent"),
+        field(field(parsed, "prompt"), "id"),
+        # Google's copy of the Chat Completions API
+        field(field(parsed, "google"), "cachedContent"),
+        field(field(field(parsed, "extra_body"), "google"), "cachedContent"),
+        *(item.get("id") or "?" for item in history if field(item, "type") == "item_reference"),
+    ]
+    return frozenset(str(name) for name in names if name)
 
 
 def _appended(
@@ -322,7 +330,7 @@ def _other_history(anchor: UsageAnchor, current: int, *, refers: bool) -> tuple[
     """
     most = anchor.input_tokens + current
     low, high, hidden = 1.0, _MAX_SCALE, refers
-    if not anchor.stored_history:
+    if not (anchor.stored_history or anchor.stored_input):
         low = anchor.input_tokens / max(1, anchor.estimated_tokens + anchor.unreadable_tokens)
         high = anchor.input_tokens / max(1, anchor.estimated_tokens)
         # Tokens that the last request did not show can come back in this one.
@@ -423,7 +431,8 @@ def record_completed(
     with _LOCK:
         anchors = _ANCHORS.get(key, ())
         chain = _continued(anchors, prefixes)
-        same = next((old for old in chain if old.history_count == count), None)
+        kind = count, anchor.stored_input
+        same = next((old for old in chain if (old.history_count, old.stored_input) == kind), None)
         if same and same.started_at > started_at:
             return
         anchor = replace(anchor, continues=frozenset(item.history_digest for item in chain))
@@ -453,7 +462,7 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
       the estimate was off last time. If the last request cost more than it
       showed, or this one names stored content, the old count stays as an
       allowance.
-    - The last request named stored content that this one does not name: its
+    - An earlier request named stored content that this one does not name: its
       count says nothing about this request.
     - The provider adds stored history (``previous_response_id``): the last
       count plus this request.
@@ -472,12 +481,12 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
         return Projection(anchors[-1].input_tokens + current, unreadable)
     stored = _stored_input(parsed, history)
     # A count with stored content says nothing about a request without it.
-    anchors = tuple(anchor for anchor in anchors if anchor.stored_input in ("", stored))
+    anchors = tuple(item for item in anchors if not item.stored_input or item.stored_input & stored)
     if not anchors:
         return None
     refers = bool(stored)
     prefixes = _prefixes(history, {anchor.history_count for anchor in anchors})
-    known = _continued(anchors, prefixes)
+    known = [item for item in _continued(anchors, prefixes) if item.stored_input <= stored]
     if known:
         anchor = max(known, key=lambda item: (item.history_count, item.started_at))
         rest = _rest(history, prefixes[anchor.history_count])
