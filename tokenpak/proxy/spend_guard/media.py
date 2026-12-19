@@ -52,6 +52,7 @@ _OFFICE_FILE_PARTS = 10_000
 _UNKNOWN_IMAGE = 4240, 2832  # a photo of 12 megapixels
 _PDF_IMAGE = 2048, 2048
 _SHEET_ROWS = 1_000  # OpenAI reads no more of each sheet
+_QUOTED_CELL = re.compile(rb'(?m)(?:^|[,;\t|]) *"')
 
 
 def _decode(data: object, limit: int) -> bytes:
@@ -302,19 +303,22 @@ _PDF_FIRST = re.compile(_pdf_name("First") + _PDF_NUMBER)
 _PDF_TABLE = re.compile(rb"[\d\s]*")
 
 
-def _pdf_sections(raw: bytes) -> Iterator[bytes]:
-    """The content of each object, in one pass also when ends are missing."""
+def _pdf_sections(raw: bytes) -> Iterator[tuple[int, bytes]]:
+    """Number and content of each object, in one pass also when ends are missing."""
     position = 0
     while match := _PDF_OBJECT.search(raw, position):
         end = raw.find(b"endobj", match.end())
         if end < 0:
             return
-        yield raw[match.end() : end]
+        yield int(match[0].split()[0]), raw[match.end() : end]
         position = end + len(b"endobj")
 
 
 def _pdf_trees(raw: bytes) -> tuple[list[bytes], int] | None:
     """The page tree dictionaries of a PDF, and the number of page objects.
+
+    Saving a comment or a signature adds a new version of the page, with the
+    same object number. It does not add a page.
 
     Files since PDF 1.5 keep most objects inside compressed object streams.
     None when a part is unreadable: it can hold a newer page tree than the one
@@ -323,16 +327,20 @@ def _pdf_trees(raw: bytes) -> tuple[list[bytes], int] | None:
     if _PDF_COMMENT.search(raw):
         return None
     trees: list[bytes] = []
+    pages: set[int] = set()
     leaves = sum(1 for _ in _PDF_LEAF.finditer(raw))
     streams = shown = 0
     budget = min(_PDF_OBJECT_BYTES, _PDF_TABLE_BYTES + _PDF_OBJECT_RATIO * len(raw))
     tables = _PDF_TABLE_BYTES
-    for section in _pdf_sections(raw):
+    for number, section in _pdf_sections(raw):
         dictionary, marker, data = section.partition(b"stream")
         if not _PDF_STREAM.search(dictionary):
             if _PDF_TREE.search(dictionary):
                 trees.append(dictionary)
                 shown += 1
+            if _PDF_LEAF.search(dictionary):
+                leaves -= number in pages
+                pages.add(number)
             continue
         streams += 1
         count = _PDF_N.search(dictionary)
@@ -354,22 +362,30 @@ def _pdf_trees(raw: bytes) -> tuple[list[bytes], int] | None:
         if not _PDF_TABLE.fullmatch(data, 0, int(first[1])) or _PDF_COMMENT.search(data):
             return None  # for example encoded in a way that the dictionary hides
         expected = sum(1 for _ in _PDF_TREE.finditer(data))
+        found_leaves = sum(1 for _ in _PDF_LEAF.finditer(data))
         if filters:
-            leaves += sum(1 for _ in _PDF_LEAF.finditer(data))
+            leaves += found_leaves
         else:
             shown += expected
-        if not expected:
+        if not expected and not found_leaves:
             continue
         tables -= int(first[1])
         if tables < 0:
+            if not expected:  # count each version as a page
+                continue
             return None
         header = data[: int(first[1])].split()[: 2 * int(count[1])]
         try:
-            starts = sorted({int(first[1]) + int(value) for value in header[1::2]})
+            numbers = {int(first[1]) + int(b): int(a) for a, b in zip(header[::2], header[1::2])}
         except ValueError:
             return None
-        items = (data[a:b] for a, b in pairwise([*starts, len(data)]))
-        found = [item for item in items if _PDF_TREE.search(item)]
+        found = []
+        for start, end in pairwise([*sorted(numbers), len(data)]):
+            if _PDF_TREE.search(data, start, end):
+                found.append(data[start:end])
+            elif _PDF_LEAF.search(data, start, end):
+                leaves -= numbers[start] in pages
+                pages.add(numbers[start])
         if len(found) != expected:
             return None
         trees += found
@@ -414,13 +430,17 @@ def _is_pdf(raw: bytes, names: list[object]) -> bool:
 
 def _first_rows(raw: bytes) -> bytes:
     """The header and the rows of a sheet that OpenAI reads. A quoted cell can hold line ends."""
-    rows = quotes = position = 0
+    rows = position = 0
+    inside = False
     while rows <= _SHEET_ROWS:
-        end = raw.find(b"\n", position)
+        begin = raw.find(b'"', position) if inside else position
+        end = raw.find(b"\n", begin) if begin >= 0 else -1
         if end < 0:
             return raw
-        quotes += raw.count(b'"', position, end)
-        rows += quotes % 2 == 0
+        # A quote inside a cell, as in 5" pipe, starts nothing.
+        if inside or _QUOTED_CELL.search(raw, position, end):
+            inside ^= raw.count(b'"', position, end) % 2 == 1
+        rows += not inside
         position = end + 1
     return raw[:position]
 

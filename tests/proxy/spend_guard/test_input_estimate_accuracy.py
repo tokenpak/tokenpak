@@ -198,7 +198,8 @@ def test_a_background_request_does_not_remove_the_count_of_a_file(cfg, more):
         complete(request(side[:-1]), 45_100 + number, at=2 + number)
     outcome = run(request([*history, ANSWER, _user("next question")]), cfg)
     assert outcome.kind == "forward"
-    assert 45_000 < outcome.decision.risk.projected_input_tokens < 45_100
+    # What the background request cost above its estimate stays as a small allowance.
+    assert 45_000 < outcome.decision.risk.projected_input_tokens < 45_200
 
 
 def test_a_rewind_uses_the_count_before_it(cfg):
@@ -210,15 +211,139 @@ def test_a_rewind_uses_the_count_before_it(cfg):
     assert 45_000 < outcome.decision.risk.projected_input_tokens < 45_100
 
 
-def test_text_behind_an_earlier_count_keeps_the_correction(cfg):
-    """Text that costs four times its estimate must not pass behind an old count."""
-    first = [_user("start"), ANSWER]
-    complete(request(first[:1]), 100, at=1)
-    dense = [*first, _user("x" * 900_000)]
-    complete(request(dense), 900_000, at=2)
-    risky = request([*first, _user("y" + "x" * 920_000)])
-    risk = run(risky, cfg).decision.risk
+@pytest.mark.parametrize("files", [1, 3, 12])
+@pytest.mark.parametrize("turns_of_fork", [1, 2, 7, 8, 9, 30])
+def test_a_long_fork_keeps_the_count_of_the_files(cfg, files, turns_of_fork):
+    """The main conversation asked about its file again after a fork of 20 requests."""
+    history, at, count = [], 0, 45_000
+    for number in range(files):
+        history += [{"role": "user", "content": [FILE_ID, _text(f"read {number}")]}]
+        at, count = at + 1, count + 1_000
+        complete(request(history), count, at=at)
+        history += [ANSWER]
+    fork = history
+    for number in range(turns_of_fork):
+        fork = [*fork, _user(f"fork {number}")]
+        at += 1
+        complete(request(fork), count + 10 * (number + 1), at=at)
+        fork = [*fork, ANSWER]
+    outcome = run(request([*history, _user("next question")]), cfg)
+    assert outcome.kind == "forward"
+    assert count < outcome.decision.risk.projected_input_tokens < count + 500
+
+
+@pytest.mark.parametrize("turn", range(8))
+def test_going_back_to_a_question_behind_a_file_does_not_ask(cfg, turn):
+    history = [_user("start"), ANSWER, {"role": "user", "content": [FILE_ID, _text("read")]}]
+    complete(request(history[:1]), 100, at=1)
+    complete(request(history), 45_000, at=2)
+    for number in range(60):
+        history += [ANSWER, _user(f"question {number}")]
+        complete(request(history), 45_020 + 10 * number, at=3 + number)
+    back = [*history[: 4 + 2 * turn], _user("another question")]
+    assert run(request(back), cfg).kind == "forward"
+
+
+def test_a_dense_subagent_says_nothing_about_the_main_conversation(cfg):
+    """Its logs multiplied the plain text of the main conversation."""
+    history = [_user("x" * 400_000)]
+    complete(request(history), 100_000, at=1)
+    dense = request([_user("9f" * 20_000), ANSWER, _user("a"), ANSWER, _user("b")], "Sub")
+    complete(dense, 24_300, at=2)
+    next_question = request([*history, ANSWER, _user("y" * 160_000)])
+    assert 140_000 <= projected(next_question, cfg) < 140_100
+
+
+def edited(cfg, first, count, rest, total, new, **fields):
+    """Two counted requests; then the last question of the second one is edited."""
+    complete(request([_user(first)]) | fields, count, at=1)
+    complete(request([_user(first), ANSWER, *rest]) | fields, total, at=2)
+    return run(request([_user(first), ANSWER, *new]) | fields, cfg)
+
+
+def test_an_edited_question_costs_what_the_old_one_did(cfg):
+    """Dense text passed when an accurate first part diluted the ratio."""
+    sheet = "1,2;" * 331_000  # twice its estimate
+    outcome = edited(
+        cfg, "x" * 1_200_000, 300_000, [_user(sheet)], 962_000, [_user(sheet + " edited")]
+    )
+    assert outcome.kind == "block"
+    assert 960_000 < outcome.decision.risk.projected_input_tokens < 970_000
+    # This size was observed, so it is no allowance that an approval can lift.
+    assert outcome.decision.risk.unreadable_input_tokens < 1_000
+
+
+def test_an_edited_question_can_keep_only_the_dense_part(cfg):
+    """The ratio of the old question was low because of the part that is gone."""
+    code, sheet = _user("x" * 1_200_000), _user("1,2;" * 331_000)
+    outcome = edited(cfg, "start", 100, [code, ANSWER, sheet], 962_000, [sheet])
+    assert outcome.decision.risk.projected_input_tokens > 661_000
+
+
+def test_a_light_edited_question_asks_nothing(cfg):
+    sheet = _user("1,2;" * 331_000)
+    outcome = edited(cfg, "x" * 1_200_000, 300_000, [sheet], 962_000, [_user("never mind")])
+    assert outcome.kind == "forward"
+    assert outcome.decision.risk.projected_input_tokens < 300_100
+
+
+@pytest.mark.parametrize("turns_back", [1, 12, 40])
+def test_stored_content_is_not_forgotten_after_an_edit(cfg, turns_back):
+    """The request shows only IDs, so nothing else says how large it is."""
+
+    def chat(count, last):
+        items = []
+        for number in range(count - 1):
+            items += [_user(f"question {number}"), {"type": "item_reference", "id": str(number)}]
+        return {"model": "gpt-4.1", "input": [*items, _user(last)]}
+
+    for count in range(1, 209):
+        complete(chat(count, f"question {count - 1}"), 5_000 * count, at=count, provider="openai")
+    risk = run(chat(208 - turns_back, "edited"), cfg).decision.risk
+    assert risk.projected_input_tokens >= 5_000 * (208 - turns_back)
+
+
+@pytest.mark.parametrize(
+    "fields", [{"mcp_servers": [{"type": "url", "url": "https://example.com/mcp"}]}, {}]
+)
+def test_tokens_that_a_question_did_not_show_stay_after_an_edit(cfg, fields):
+    outcome = edited(cfg, "start", 100, [_user("question")], 950_000, [_user("edited")], **fields)
+    assert outcome.kind == "block"
+    assert 949_990 <= outcome.decision.risk.projected_input_tokens < 950_100
+
+
+def test_stored_content_is_not_forgotten_behind_a_long_question(cfg):
+    """Most of the cost was shown, but the rest can come back."""
+
+    def body(text):
+        return {"model": "gpt-4.1", "input": [_user("a"), {"type": "item_reference"}, _user(text)]}
+
+    complete({"model": "gpt-4.1", "input": [_user("a")]}, 10, at=1, provider="openai")
+    complete(body("x" * 1_600_000), 1_000_000, at=2, provider="openai")
+    assert projected(body("edited"), cfg) >= 600_000
+
+
+def test_a_short_dense_request_says_little_about_a_long_text(cfg):
+    """A background request with a few tokens must not multiply the next message."""
+    history = [_user("x" * 400_000), ANSWER]
+    complete(request(history[:1]), 100_000, at=1)
+    complete(request([*history, _user("suggest")]), 100_040, at=2)
+    risk = run(request([*history, _user("y" * 160_000)]), cfg).decision.risk
+    assert 140_000 <= risk.projected_input_tokens < 140_100
+    assert 0 <= risk.unreadable_input_tokens < 100
+
+
+def test_a_file_that_is_gone_leaves_room_for_the_text_behind_it(cfg):
+    """The cost can come from the text, so it stays as an allowance."""
+    dense = _text("1,2;" * 225_000)
+    question = {"role": "user", "content": [FILE_ID, dense]}
+    new = [{"role": "user", "content": [dense]}]
+    outcome = edited(cfg, "start", 100, [question], 905_000, new)
+    assert outcome.kind == "block"
+    risk = outcome.decision.risk
     assert risk.projected_input_tokens >= 900_000
+    # The cost can also come from the file, so the text does not count four times.
+    assert risk.projected_input_tokens - risk.unreadable_input_tokens < 300_000
 
 
 def test_a_late_completion_of_an_older_turn_changes_nothing(cfg):
@@ -466,6 +591,27 @@ def test_page_count_of_a_pdf(raw, pages):
     assert media._pdf_pages(raw) == (pages, pages)
 
 
+@pytest.mark.parametrize("compress", [True, False])
+def test_a_page_that_was_saved_again_counts_once(compress, monkeypatch):
+    """Saving comments wrote pages again, and a PDF of 35 pages counted as 41."""
+
+    def saved(**pages):
+        return pdf(
+            stream={int(number[1:]): item for number, item in pages.items()}, compress=compress
+        )
+
+    plain = pdf(PAGE, PAGE, PAGE, ROOT)
+    assert media._pdf_pages(plain + pdf(PAGE, PAGE) * 5) == (3, 3)
+    assert media._pdf_pages(plain + saved(_2=PAGE, _3=PAGE) * 5) == (3, 3)
+    packed = saved(_1=PAGE, _2=PAGE, _3=PAGE, _4=ROOT)
+    assert media._pdf_pages(packed + saved(_3=PAGE) + pdf(PAGE)) == (3, 3)
+    # Other numbers are other pages, whatever the page tree says.
+    assert media._pdf_pages(packed + saved(_5=PAGE, _6=PAGE)) == (3, 5)
+    # Without the numbers each version counts.
+    monkeypatch.setattr(media, "_PDF_TABLE_BYTES", 3)
+    assert media._pdf_pages(plain + saved(_3=PAGE) * 5) == (3, 8)
+
+
 @pytest.mark.timeout(20)
 def test_a_compressed_object_stream_cannot_fill_the_memory(monkeypatch):
     monkeypatch.setattr(media, "_PDF_OBJECT_BYTES", 10_000)
@@ -612,6 +758,27 @@ def test_a_row_of_a_sheet_can_have_many_lines():
         part = {"type": "file", "file": {"filename": "a.csv", "file_data": data}}
         read = min(rows, 1_001) * len(row)
         assert media.document_size(part, "gpt-4.1", anthropic=False) == (read // 4, 0)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        b'1,5" pipe\n',
+        b'1;"two\nlines"\n',
+        b'1\t "two\n, ""lines"""\n',
+        b'"two\n\n\nlines"\n',
+        b'"a"\r\n',
+    ],
+)
+def test_a_quote_inside_a_cell_starts_nothing(row):
+    """One such cell made the rest of the sheet count, and a large one was refused."""
+    assert len(media._first_rows(row * 3_000)) == 1_001 * len(row)
+
+
+def test_a_quote_without_an_end_keeps_the_whole_sheet():
+    raw = b'1,"a\n' + b"2,b\n" * 5_000
+    assert media._first_rows(raw) == raw
+    assert len(media._first_rows(b'1,5"\n' + b"2,b\n" * 5_000)) == 5 + 1_000 * 4
 
 
 def test_only_openai_stops_reading_a_sheet():

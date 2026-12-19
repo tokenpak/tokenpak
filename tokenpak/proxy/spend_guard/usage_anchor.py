@@ -10,7 +10,8 @@ import re
 import threading
 from collections import OrderedDict
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import pairwise
 from typing import Any, Mapping
 
 __all__: list[str] = []
@@ -42,6 +43,8 @@ class UsageAnchor:
     # The provider added stored history, so the estimate covers only a part.
     stored_history: bool
     started_at: float
+    # Digests of the earlier counts that this request continued.
+    continues: frozenset[bytes] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -172,13 +175,26 @@ def _surplus(chain: list[UsageAnchor]) -> UsageAnchor | None:
     """The anchor to drop from a full conversation: the one closest to its neighbors.
 
     The first one and the last one stay, so the anchors cover the whole
-    conversation. A request that branched off early still finds a near one.
+    conversation. A request that branched off early still finds a near one. An
+    anchor that added a file stays as long as others can go. Without it, the
+    guard asks about the file again.
     """
     if len(chain) < _MAX_CONVERSATION_ANCHORS:
         return None
     chain = sorted(chain, key=lambda item: item.history_count)
-    gaps = [after.history_count - before.history_count for before, after in zip(chain, chain[2:])]
-    return chain[gaps.index(min(gaps)) + 1]
+    plain = [
+        number
+        for number, (before, item) in enumerate(pairwise(chain), 1)
+        if item.unreadable_tokens == before.unreadable_tokens
+    ]
+    last = len(chain) - 1
+    if plain == [last]:
+        return chain[last]
+    number = min(
+        (number for number in plain or range(last) if 0 < number < last),
+        key=lambda number: chain[number + 1].history_count - chain[number - 1].history_count,
+    )
+    return chain[number]
 
 
 def _shape(body: bytes) -> tuple[dict[str, Any], str, list[Any]]:
@@ -214,29 +230,29 @@ def _refers_to_stored_input(parsed: dict[str, Any], history: list[Any]) -> bool:
     )
 
 
-def _ratio(anchor: UsageAnchor) -> tuple[float, float]:
-    """How far the estimate of a request was off, as a range when it held unknown sizes."""
-    return (
-        anchor.input_tokens / max(1, anchor.estimated_tokens + anchor.unreadable_tokens),
-        anchor.input_tokens / max(1, anchor.estimated_tokens),
-    )
-
-
-def _appended(anchors: tuple[UsageAnchor, ...], anchor: UsageAnchor, added: int) -> tuple[int, int]:
+def _appended(
+    anchors: tuple[UsageAnchor, ...], anchor: UsageAnchor, added: int, *, refers: bool
+) -> tuple[int, int]:
     """Input of the part behind a count, and the uncertain part on top.
 
-    A longer request that completed later (before a rewind, or in the
-    background) can have held the same text. How far its estimate was off then
-    says more about the text than the estimate does.
+    Other requests can have continued the same count: before the user edited a
+    question, or in the background. This part can hold the same text as theirs.
+    Then it costs at most as much more than its estimate as theirs did.
     """
-    later = [
-        _ratio(item)
-        for item in anchors
-        if item.started_at > anchor.started_at and item.history_count > anchor.history_count
-    ]
-    low, high = max(later, key=lambda ratio: ratio[1], default=(1.0, 1.0))
-    expected = math.ceil(added * min(max(low, 1.0), _MAX_SCALE))
-    return expected, math.ceil(added * min(max(high, 1.0), _MAX_SCALE)) - expected
+    expected = most = added
+    for item in anchors:
+        if anchor.history_digest not in item.continues:
+            continue
+        cost = item.input_tokens - anchor.input_tokens
+        shown = max(0, item.estimated_tokens - anchor.estimated_tokens)
+        unreadable = max(0, item.unreadable_tokens - anchor.unreadable_tokens)
+        excess = max(0, cost - shown)
+        ratio = min(cost / max(1, shown + unreadable), _MAX_SCALE)
+        expected = max(expected, min(math.ceil(added * ratio), added + excess))
+        # Tokens that the other request did not show can come back in this one.
+        hidden = refers or cost > _MAX_SCALE * shown
+        most = max(most, added + (excess if hidden else min(excess, added * (_MAX_SCALE - 1))))
+    return expected, math.ceil(most) - expected
 
 
 def _other_history(anchor: UsageAnchor, current: int, *, refers: bool) -> tuple[int, int]:
@@ -249,7 +265,8 @@ def _other_history(anchor: UsageAnchor, current: int, *, refers: bool) -> tuple[
     most = anchor.input_tokens + current
     low, high, hidden = 1.0, _MAX_SCALE, refers
     if not anchor.stored_history:
-        low, high = _ratio(anchor)
+        low = anchor.input_tokens / max(1, anchor.estimated_tokens + anchor.unreadable_tokens)
+        high = anchor.input_tokens / max(1, anchor.estimated_tokens)
         # Tokens that the last request did not show can come back in this one.
         hidden = hidden or low > _MAX_SCALE
     expected = max(current, min(math.ceil(current * min(low, _MAX_SCALE)), most))
@@ -348,6 +365,7 @@ def record_completed(
         same = next((old for old in chain if old.history_count == count), None)
         if same and same.started_at > started_at:
             return
+        anchor = replace(anchor, continues=frozenset(item.history_digest for item in chain))
         dropped = same or _surplus(chain)
         kept = [old for old in anchors if old is not dropped]
         kept.append(anchor)
@@ -364,7 +382,9 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
     A matching prefix is established with a digest, not retained content.
 
     - The request continues a known conversation: what the provider counted for
-      it, plus the estimate of the appended part.
+      it, plus the estimate of the appended part. If other requests continued
+      the same count, that part can hold the text of one of them, so what they
+      cost above their estimate counts too.
     - The history was rewritten (compaction, cleared tool results), or belongs
       to another conversation of the session (a subagent): the old count says
       nothing about this request, and the provider receives only what the
@@ -388,6 +408,7 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
     if _continues_stored_history(parsed):
         current, _, unreadable = _size(parsed, model)
         return Projection(latest.input_tokens + current, unreadable)
+    refers = _refers_to_stored_input(parsed, history)
     prefixes = _prefixes(history, {anchor.history_count for anchor in anchors})
     known = _continued(anchors, prefixes)
     if known:
@@ -396,12 +417,11 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
         added, files, unreadable = _size({field: rest}, model)
         overhead, _, _ = _size({**parsed, field: []}, model)
         added += max(0, overhead - anchor.overhead_tokens)
-        added, uncertain = _appended(anchors, anchor, added)
+        added, uncertain = _appended(anchors, anchor, added, refers=refers)
         return Projection(
             anchor.input_tokens + added, unreadable + uncertain, files, anchor.input_tokens
         )
     current, _, unreadable = _size(parsed, model)
-    refers = _refers_to_stored_input(parsed, history)
     expected, uncertain = _other_history(latest, current, refers=refers)
     return Projection(expected, unreadable + uncertain)
 
