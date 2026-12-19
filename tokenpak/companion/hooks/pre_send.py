@@ -8,7 +8,8 @@ Claude Code starts one process for each event, with the event as JSON on stdin.
   daily budget is used up, and write a line for the journal.
 - ``PreToolUse`` (only with a budget): one turn can make hundreds of requests,
   so the budget also counts before each tool call.
-- ``Stop``: count the answers of the turn that ends.
+- ``Stop`` and ``SessionEnd``: count the answers of the turn that ends. A turn
+  that the user stops has no ``Stop``.
 
 Rules:
 
@@ -62,9 +63,8 @@ def main() -> int:
         return 0
     if os.environ.get("TOKENPAK_COMPANION_ENABLED", "1").strip().lower() in _OFF:
         return 0
-    action = {"PreToolUse": _pre_tool_use, "Stop": _stop}.get(
-        _text(payload, "hook_event_name"), _prompt
-    )
+    actions = {"PreToolUse": _pre_tool_use, "Stop": _stop, "SessionEnd": _stop}
+    action = actions.get(_text(payload, "hook_event_name"), _prompt)
     try:
         return action(payload)
     except Exception as exc:
@@ -153,7 +153,9 @@ def _prompt(payload: dict[str, Any]) -> int:
         session_id = ""
 
     conversation, problem = _usage(payload)
-    tokens, cost = estimate_next(conversation, _text(payload, "transcript_path"), prompt)
+    # The size of the file is a good guess only before the first answer.
+    transcript = "" if problem else _text(payload, "transcript_path")
+    tokens, cost = estimate_next(conversation, transcript, prompt)
     model = conversation.model if conversation else _text(payload, "model")
     budget, wrong = gate.daily_budget()
     share = ""

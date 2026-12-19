@@ -30,6 +30,8 @@ from tokenpak.models import estimate_cost
 __all__ = ["Answer", "Cache", "Conversation", "Format", "count", "estimate_next", "record_answers"]
 
 _USUAL_WINDOW = 200_000
+# A client stops a hook after ten seconds, and then all its work is lost.
+_HOOK_SECONDS = 4
 
 
 @dataclass(frozen=True)
@@ -150,7 +152,10 @@ def record_answers(
         files: dict[str, Any] = dict(known) if isinstance(known, dict) else {}
         answers: list[Answer] = []
         left = _session_file.HOOK_READ_BYTES
+        stop = time.monotonic() + _HOOK_SECONDS
         for name, path in [("", main), *subagents]:
+            if name and time.monotonic() > stop:
+                break  # The next hook goes on here.
             try:
                 state = _read(form, path, files.get(name), left, answers)
             except (OSError, ValueError):

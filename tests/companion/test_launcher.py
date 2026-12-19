@@ -45,6 +45,7 @@ SKIP_LAUNCHER_BANNER_TEXT_DRIFT = (
 
 
 from tokenpak.companion import launcher
+from tokenpak.companion._python_spawn import python_module_command
 from tokenpak.companion.config import CompanionConfig
 
 # ---------------------------------------------------------------------------
@@ -155,23 +156,13 @@ def test_write_settings_with_hooks_enabled(tmp_path):
 
 def test_write_settings_python_hook_isolated_mode(tmp_path):
     """The hook uses the launcher interpreter and safe-path mode when supported."""
-    fake_pkg = tmp_path / "pkg"
-    (fake_pkg / "hooks").mkdir(parents=True)
-    (fake_pkg / "hooks" / "pre_send.py").write_text("# hook\n")
     cfg = CompanionConfig(journal_dir=tmp_path / "journal", hooks_enabled=True)
     run_dir = tmp_path / "run"
     run_dir.mkdir(parents=True)
-    with patch.object(launcher, "__file__", str(fake_pkg / "launcher.py")):
-        with patch.object(
-            type(cfg), "run_dir", new_callable=lambda: property(lambda self: run_dir)
-        ):
-            path = launcher._write_settings(cfg)
+    path = launcher._write_settings(cfg, run_dir=run_dir)
     settings = json.loads(Path(path).read_text())
     hook_cmd = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-    expected_prefix = [sys.executable]
-    if sys.version_info >= (3, 11):
-        expected_prefix.append("-P")
-    assert shlex.split(hook_cmd) == [*expected_prefix, str(fake_pkg / "hooks" / "pre_send.py")]
+    assert shlex.split(hook_cmd) == python_module_command("tokenpak.companion.hooks.pre_send")
 
 
 @pytest.mark.parametrize(
@@ -185,48 +176,33 @@ def test_write_settings_python_hook_version_gates_safe_path(
     tmp_path, monkeypatch, version_info, expected_safe_path
 ):
     """The hook uses the exact launcher interpreter on 3.10/3.11+."""
-    fake_pkg = tmp_path / "package with spaces"
-    (fake_pkg / "hooks").mkdir(parents=True)
-    hook_py = fake_pkg / "hooks" / "pre_send.py"
-    hook_py.write_text("# hook\n")
     executable = str(tmp_path / "python runtime" / "python3")
     monkeypatch.setattr(sys, "executable", executable)
     monkeypatch.setattr(sys, "version_info", version_info)
     cfg = CompanionConfig(journal_dir=tmp_path / "journal", hooks_enabled=True)
     run_dir = tmp_path / "run"
     run_dir.mkdir(parents=True)
-    with patch.object(launcher, "__file__", str(fake_pkg / "launcher.py")):
-        with patch.object(
-            type(cfg), "run_dir", new_callable=lambda: property(lambda self: run_dir)
-        ):
-            path = launcher._write_settings(cfg)
+    path = launcher._write_settings(cfg, run_dir=run_dir)
     settings = json.loads(Path(path).read_text())
     hook_cmd = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-    expected = [executable, str(hook_py)]
-    if expected_safe_path:
-        expected.insert(1, "-P")
-    assert shlex.split(hook_cmd) == expected
+    command = shlex.split(hook_cmd)
+    assert command == python_module_command("tokenpak.companion.hooks.pre_send")
+    assert (command[0], "-P" in command) == (executable, expected_safe_path)
 
 
 def test_write_settings_python_hook_handles_empty_sys_executable(tmp_path, monkeypatch):
     """An embedded empty sys.executable keeps the compatible python3 fallback."""
-    fake_pkg = tmp_path / "pkg"
-    (fake_pkg / "hooks").mkdir(parents=True)
-    hook_py = fake_pkg / "hooks" / "pre_send.py"
-    hook_py.write_text("# hook\n")
     monkeypatch.setattr(sys, "executable", "")
     monkeypatch.setattr(sys, "version_info", (3, 12, 0, "final", 0))
     cfg = CompanionConfig(journal_dir=tmp_path / "journal", hooks_enabled=True)
     run_dir = tmp_path / "run"
     run_dir.mkdir(parents=True)
-    with patch.object(launcher, "__file__", str(fake_pkg / "launcher.py")):
-        with patch.object(
-            type(cfg), "run_dir", new_callable=lambda: property(lambda self: run_dir)
-        ):
-            path = launcher._write_settings(cfg)
+    path = launcher._write_settings(cfg, run_dir=run_dir)
     settings = json.loads(Path(path).read_text())
     hook_cmd = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-    assert shlex.split(hook_cmd) == ["python3", str(hook_py)]
+    command = python_module_command("tokenpak.companion.hooks.pre_send")
+    assert shlex.split(hook_cmd) == command
+    assert command[0] == "python3"
 
 
 def test_write_settings_without_hooks(tmp_path):

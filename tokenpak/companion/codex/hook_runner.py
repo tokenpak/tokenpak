@@ -154,7 +154,8 @@ def _user_prompt_submit(payload: dict[str, Any]) -> int:
         except OSError:
             pass
     usage, problem = _usage(payload)
-    tokens, cost = estimate_next(usage, transcript, prompt, model)
+    # The size of the file is a good guess only before the first answer.
+    tokens, cost = estimate_next(usage, "" if problem else transcript, prompt, model)
     (budget, wrong), share = gate.daily_budget(), ""
     if budget:
         spent = gate.spent_today()
