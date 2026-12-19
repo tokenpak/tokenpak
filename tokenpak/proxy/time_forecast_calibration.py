@@ -119,7 +119,7 @@ _CORPUS_QUERY_BY_EFFORT_PROVENANCE: dict[tuple[bool, bool], str] = {
         "stream_mode, ttfb_ms, stream_duration_ms "
         "FROM requests "
         "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
-        "AND status_code BETWEEN 200 AND 599 "
+        "AND status_code BETWEEN 200 AND 299 "
         "ORDER BY timestamp ASC, id ASC"
     ),
     (False, True): (
@@ -128,7 +128,7 @@ _CORPUS_QUERY_BY_EFFORT_PROVENANCE: dict[tuple[bool, bool], str] = {
         "stream_mode, ttfb_ms, stream_duration_ms "
         "FROM requests "
         "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
-        "AND status_code BETWEEN 200 AND 599 "
+        "AND status_code BETWEEN 200 AND 299 "
         "ORDER BY timestamp ASC, id ASC"
     ),
     (True, False): (
@@ -137,7 +137,7 @@ _CORPUS_QUERY_BY_EFFORT_PROVENANCE: dict[tuple[bool, bool], str] = {
         "stream_mode, ttfb_ms, stream_duration_ms "
         "FROM requests "
         "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
-        "AND status_code BETWEEN 200 AND 599 "
+        "AND status_code BETWEEN 200 AND 299 "
         "ORDER BY timestamp ASC, id ASC"
     ),
     (True, True): (
@@ -146,7 +146,7 @@ _CORPUS_QUERY_BY_EFFORT_PROVENANCE: dict[tuple[bool, bool], str] = {
         "stream_mode, ttfb_ms, stream_duration_ms "
         "FROM requests "
         "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
-        "AND status_code BETWEEN 200 AND 599 "
+        "AND status_code BETWEEN 200 AND 299 "
         "ORDER BY timestamp ASC, id ASC"
     ),
 }

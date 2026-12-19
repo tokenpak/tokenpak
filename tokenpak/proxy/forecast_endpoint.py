@@ -739,7 +739,7 @@ def resolve_default_session_id(db_path: Union[str, object, None]) -> tuple[str, 
             row = conn.execute(
                 "SELECT session_id FROM requests "
                 "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
-                "AND status_code BETWEEN 200 AND 599 "
+                "AND status_code BETWEEN 200 AND 299 "
                 "ORDER BY timestamp DESC, id DESC LIMIT 1"
             ).fetchone()
         finally:
