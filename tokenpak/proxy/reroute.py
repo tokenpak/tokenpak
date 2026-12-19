@@ -9,7 +9,7 @@ Core economics:
   - Continuing a warm cached session still pays ``cache_read_rate`` on the entire
     accumulated history EVERY turn, and if the provider's cache TTL expires (e.g.,
     5 min on Anthropic ephemeral cache), the very next turn pays a full
-    ``cache_write_rate`` (1.25x) rewrite penalty on the entire stale history.
+    ``cache_write_rate`` (1.25x or more) rewrite penalty on the entire stale history.
   - Pivoting off-topic drags irrelevant history into every cached read while
     degrading answer quality; cold-starting drops stale history to ~0–250 tokens
     (or a compact TIP Handoff Pak for on-topic continuation).
@@ -623,81 +623,177 @@ def compute_topic_drift(
     )
 
 
-def decompose_request_tokens(body: Mapping[str, Any]) -> tuple[int, int, int, bool]:
-    """Return ``(system_and_tools_tokens, history_tokens, current_turn_tokens, has_cache_markers)``."""
+def _decompose(body: Mapping[str, Any]) -> tuple[int, int, int, set[str]]:
     from tokenpak.proxy.token_cache import count_tokens
 
     counts = {"system": 0, "history": 0, "current": 0}
-    has_cache_markers = False
-    for section, text, marked in request_parts(body):
+    markers: set[str] = set()
+    for section, text, marker in request_parts(body):
         counts[section] += count_tokens(text)
-        has_cache_markers |= marked
-    return counts["system"], counts["history"], counts["current"], has_cache_markers
+        if marker:
+            markers.add(marker)
+    return counts["system"], counts["history"], counts["current"], markers
+
+
+def decompose_request_tokens(body: Mapping[str, Any]) -> tuple[int, int, int, bool]:
+    """Return ``(system_and_tools_tokens, history_tokens, current_turn_tokens, has_cache_markers)``."""
+    *counts, markers = _decompose(body)
+    return counts[0], counts[1], counts[2], bool(markers)
+
+
+# Seconds that a cached prefix stays after its last use, and the price of writing
+# it as a multiple of the input price.
+# https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+# https://developers.openai.com/api/docs/guides/prompt-caching
+_CACHE_LIFETIMES = {
+    "5m": (300, 1.25),
+    "mixed": (300, 1.25),
+    "1h": (3_600, 2.0),
+    "30m": (1_800, 1.25),
+    "12h": (43_200, 2.5),
+}
+
+
+# Earlier models that keep a prefix longer, unless the request says "in_memory".
+# The guide names no fixed time: typically around 30 minutes.
+_RETAINED = re.compile(
+    r"gpt-(4\.1|5|5\.1|5\.2|5\.4|5\.5)(-pro|-codex(-max|-mini)?|-chat-latest)?(-\d{4}-\d\d-\d\d)?"
+)
+
+
+@dataclass(frozen=True)
+class _CacheTerms:
+    seconds: int
+    write_multiple: float
+    automatic: bool  # the provider caches without markers
+
+
+def _cache_terms(
+    model: str, requested: Optional[str], observed: Optional[str], default_seconds: int
+) -> _CacheTerms:
+    """How long the cache of this conversation stays, and what the next write costs.
+
+    What the request asks for counts first: a subagent can use another lifetime in
+    the same session.
+    """
+    from tokenpak.models import get_pricing, get_registry
+
+    name = model.lower().rsplit("/", 1)[-1]
+    provider = get_registry().resolve(name).provider if name else ""
+    if provider == "openai":
+        version = re.match(r"gpt-(\d{1,3})(?:\.(\d{1,3}))?(?![\da-z])", name)
+        if not version or (int(version[1]), int(version[2] or 0)) < (5, 6):
+            if requested != "in_memory" and _RETAINED.fullmatch(name):
+                default_seconds = 1_800
+            # A write costs normal input. Without a price for cached input, there is no cache.
+            pricing = get_pricing(name)
+            cached = pricing is not None and pricing.cache_read_per_mtok is not None
+            return _CacheTerms(default_seconds, 1.0, cached)
+        return _CacheTerms(*_CACHE_LIFETIMES["12h" if requested == "12h" else "30m"], True)
+    if provider == "google":
+        return _CacheTerms(default_seconds, 1.0, False)
+    for lifetime in (requested, observed):
+        if lifetime in ("5m", "1h", "mixed"):
+            return _CacheTerms(*_CACHE_LIFETIMES[lifetime], False)
+    return _CacheTerms(default_seconds, _CACHE_LIFETIMES["5m"][1], False)
+
+
+def _requested_lifetime(body: Mapping[str, Any], markers: set[str]) -> Optional[str]:
+    if markers:
+        return "1h" if markers == {"1h"} else "5m"
+    options = body.get("prompt_cache_options")
+    if isinstance(options, Mapping) and options.get("ttl") == "12h":
+        return "12h"
+    return "in_memory" if body.get("prompt_cache_retention") == "in_memory" else None
 
 
 def _read_session_cache_context(
     db_path: Optional[Union[str, Path]],
     session_id: str,
     *,
+    model: str = "",
+    requested: Optional[str] = None,
     now_epoch: Optional[float] = None,
     cache_ttl_seconds: int = 300,
-) -> tuple[Optional[CacheWarmth], Optional[float], Optional[int], Optional[str]]:
-    """Inspect latest answered row in ``monitor.db`` for ``session_id`` (read-only static SQL).
+) -> tuple[Optional[CacheWarmth], Optional[float], Optional[int], Optional[str], Optional[str]]:
+    """Inspect the answered rows of ``session_id`` in ``monitor.db`` (read-only static SQL).
 
-    Returns ``(inferred_cache_state, seconds_since_last_turn, last_input_tokens, last_model)``.
+    Returns ``(inferred_cache_state, seconds_since_last_turn, last_input_tokens,
+    last_model, observed_cache_lifetime)``. Every model has its own cache, and a
+    request that used none (a title, a short prompt) says nothing about it.
     """
+    nothing = None, None, None, None, None
     if not db_path or not session_id:
-        return None, None, None, None
+        return nothing
     path = Path(db_path)
     if not path.is_file():
-        return None, None, None, None
+        return nothing
 
     try:
         conn = sqlite3.connect(str(path), timeout=2.0)
     except Exception:
-        return None, None, None, None
+        return nothing
 
     try:
         conn.execute("PRAGMA query_only = ON")
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
         if not cols or "session_id" not in cols:
-            return None, None, None, None
+            return nothing
         conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            _history_select(cols, reroute=True)
-            + " WHERE session_id = ?"
-            + _answered(cols)
-            + " ORDER BY id DESC LIMIT 1",
-            (session_id,),
-        ).fetchone()
-        if row is None:
-            return None, None, None, None
-
         now = now_epoch if now_epoch is not None else time.time()
-        ts_epoch = (
-            request_epoch(str(row["timestamp"]))
-            if "timestamp" in cols and row["timestamp"]
-            else None
-        )
-        age_s = max(0.0, now - ts_epoch) if ts_epoch is not None else None
 
-        cr = int(row["cache_read_tokens"] or 0) if "cache_read_tokens" in cols else 0
-        cc = int(row["cache_creation_tokens"] or 0) if "cache_creation_tokens" in cols else 0
+        def latest(condition: str, *values: str) -> Optional[sqlite3.Row]:
+            row: Optional[sqlite3.Row] = conn.execute(
+                _history_select(cols, reroute=True)
+                + " WHERE session_id = ?"
+                + _answered(cols)
+                + condition
+                + " ORDER BY id DESC LIMIT 1",
+                (session_id, *values),
+            ).fetchone()
+            return row
+
+        def age(row: sqlite3.Row) -> Optional[float]:
+            if "timestamp" not in cols or not row["timestamp"]:
+                return None
+            epoch = request_epoch(str(row["timestamp"]))
+            return max(0.0, now - epoch) if epoch is not None else None
+
+        row = latest("")
+        if row is None:
+            return nothing
         last_in = int(row["input_tokens"] or 0) if "input_tokens" in cols else None
         last_model = str(row["model"] or "") if "model" in cols else None
 
-        if cr > 0 or cc > 0:
-            if age_s is not None and age_s >= cache_ttl_seconds:
-                return "expired", age_s, last_in, last_model
-            return "warm", age_s, last_in, last_model
-        return "cold", age_s, last_in, last_model
+        model = model or last_model or ""
+        same_model = " AND model = ?" if "model" in cols else ""
+        values = (model,) if same_model else ()
+        used = " OR ".join(
+            f"({name} > 0 AND typeof({name}) != 'text')"
+            for name in ("cache_read_tokens", "cache_creation_tokens")
+            if name in cols
+        )
+        cached = latest(f"{same_model} AND ({used})", *values) if used else None
+        if cached is None:
+            return "cold", age(row), last_in, last_model, None
+        observed: Optional[str] = None
+        # Only Claude reports a lifetime. Without an index, this reads the whole table.
+        if not requested and "ttl_attribution" in cols and "claude" in model.lower():
+            wrote = latest(same_model + " AND ttl_attribution IN ('5m', '1h', 'mixed')", *values)
+            observed = str(wrote["ttl_attribution"]) if wrote is not None else None
+        seconds = _cache_terms(model, requested, observed, cache_ttl_seconds).seconds
+        idle = age(cached)
+        state: CacheWarmth = "expired" if idle is not None and idle >= seconds else "warm"
+        return state, age(row), last_in, last_model, observed
     except Exception:
-        return None, None, None, None
+        return nothing
     finally:
         conn.close()
 
 
-def _model_rates(model: str) -> tuple[float, float, float, float, Optional[int]]:
+def _model_rates(
+    model: str, write_multiple: float
+) -> tuple[float, float, float, float, Optional[int]]:
     """Return ``(input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, context_window)``."""
     from tokenpak.models import get_pricing
 
@@ -709,11 +805,7 @@ def _model_rates(model: str) -> tuple[float, float, float, float, Optional[int]]
         if pricing is not None and pricing.cache_read_per_mtok is not None
         else inp * 0.10
     )
-    cw = (
-        float(pricing.cache_write_per_mtok)
-        if pricing is not None and pricing.cache_write_per_mtok is not None
-        else inp * 1.25
-    )
+    cw = inp * write_multiple
 
     ctx_win: Optional[int] = None
     try:
@@ -876,6 +968,7 @@ def evaluate_reroute(
     session_id: str = "",
     config: Optional[RerouteConfig] = None,
     cache_state_override: Optional[CacheWarmth] = None,
+    cache_lifetime_override: Optional[str] = None,
     history_tokens_override: Optional[int] = None,
     system_tokens_override: Optional[int] = None,
     current_turn_tokens_override: Optional[int] = None,
@@ -895,7 +988,7 @@ def evaluate_reroute(
         1, horizon_turns_override if horizon_turns_override is not None else cfg.horizon_turns
     )
 
-    sys_tok, hist_tok, cur_tok, has_cache_markers = decompose_request_tokens(body)
+    sys_tok, hist_tok, cur_tok, markers = _decompose(body)
     if system_tokens_override is not None:
         sys_tok = max(0, int(system_tokens_override))
     if history_tokens_override is not None:
@@ -908,8 +1001,14 @@ def evaluate_reroute(
     bypassed = has_reroute_skip_directive(body)
 
     # Read monitor.db cache warmth & calibrated output estimate
-    db_cache_state, age_s, db_last_in, db_last_model = _read_session_cache_context(
-        db_path, session_id, now_epoch=now_epoch, cache_ttl_seconds=cfg.cache_ttl_seconds
+    requested = _requested_lifetime(body, markers)
+    db_cache_state, age_s, db_last_in, db_last_model, observed = _read_session_cache_context(
+        db_path,
+        session_id,
+        model=model,
+        requested=requested,
+        now_epoch=now_epoch,
+        cache_ttl_seconds=cfg.cache_ttl_seconds,
     )
     if not model and db_last_model:
         model = db_last_model
@@ -926,12 +1025,15 @@ def evaluate_reroute(
         cache_state: CacheWarmth = cache_state_override
     elif db_cache_state is not None:
         cache_state = db_cache_state
-    elif has_cache_markers:
+    elif markers:
         cache_state = "warm"
     else:
         cache_state = "cold"
 
-    caching_active = has_cache_markers or cache_state in ("warm", "expired")
+    terms = _cache_terms(
+        model, requested, cache_lifetime_override or observed, cfg.cache_ttl_seconds
+    )
+    caching_active = bool(markers) or terms.automatic or cache_state in ("warm", "expired")
 
     # Calibrated per-turn output estimate (reuses PR #719 empirical-Bayes estimator)
     limit = output_limit(body)
@@ -972,13 +1074,16 @@ def evaluate_reroute(
     tokens_shed = max(0, hist_tok - handoff_tok)
 
     # Provider pricing & context window
-    inp_rate, out_rate, cr_rate, cw_rate, ctx_win = _model_rates(model)
+    inp_rate, out_rate, cr_rate, cw_rate, ctx_win = _model_rates(model, terms.write_multiple)
     ctx_util_pct = (total_in * 100.0 / ctx_win) if (ctx_win and ctx_win > 0) else None
 
     # Turn-by-turn cumulative cost simulation over horizon H
     # Growth per subsequent turn: modest follow-up user turn + assistant output
     followup_user_tok = min(max(120, cur_tok), 800)
     growth_per_turn = followup_user_tok + output_p50
+    # Input that the provider did not see before: written to the cache, if there is one.
+    new_rate = cw_rate if caching_active else inp_rate
+    old_rate = cr_rate if caching_active else inp_rate
 
     cont_cum = 0.0
     cold_cum = 0.0
@@ -988,43 +1093,34 @@ def evaluate_reroute(
     curve: list[TurnCostPoint] = []
 
     for t in range(1, horizon + 1):
-        added = (t - 1) * growth_per_turn
+        # What the turns before this one sent on top of the first request.
+        sent = (t - 2) * growth_per_turn
 
         # --- Path A: Continue existing session ---
         if t == 1:
             if cache_state == "warm":
                 # Warm cache: read existing (system + history), write/pay new current turn
-                c_in = _usd(sys_tok + hist_tok, cr_rate) + _usd(
-                    cur_tok, cw_rate if caching_active else inp_rate
-                )
-            elif cache_state == "expired":
-                # Expired cache TTL bomb: entire (system + history + current_turn) rewritten at 1.25x!
-                c_in = _usd(sys_tok + hist_tok + cur_tok, cw_rate)
+                c_in = _usd(sys_tok + hist_tok, cr_rate) + _usd(cur_tok, new_rate)
             else:
-                # Cold / uncached provider: full regular input rate on entire prompt
-                c_in = _usd(sys_tok + hist_tok + cur_tok, inp_rate)
+                # Expired or cold: the provider reads (and writes) the entire prompt again.
+                c_in = _usd(sys_tok + hist_tok + cur_tok, new_rate)
             c_turn = c_in + _usd(output_p50, out_rate)
             turn1_cont = c_turn
         else:
-            prev_prefix = sys_tok + hist_tok + cur_tok + (t - 2) * growth_per_turn + output_p50
-            if caching_active:
-                c_in = _usd(prev_prefix, cr_rate) + _usd(followup_user_tok, cw_rate)
-            else:
-                c_in = _usd(prev_prefix + followup_user_tok, inp_rate)
+            # The last answer is new input, like the next message.
+            c_in = _usd(sys_tok + hist_tok + cur_tok + sent, old_rate)
+            c_in += _usd(growth_per_turn, new_rate)
             c_turn = c_in + _usd(output_p50, out_rate)
 
         # --- Path B: Cold-start fresh session with compact TIP Handoff Pak ---
         if t == 1:
             cold_prefix = sys_tok + handoff_tok + cur_tok
-            c_cold_in = _usd(cold_prefix, cw_rate if caching_active else inp_rate)
+            c_cold_in = _usd(cold_prefix, new_rate)
             cold_turn = c_cold_in + _usd(output_p50, out_rate)
             turn1_cold = cold_turn
         else:
-            cold_prev = sys_tok + handoff_tok + cur_tok + (t - 2) * growth_per_turn + output_p50
-            if caching_active:
-                c_cold_in = _usd(cold_prev, cr_rate) + _usd(followup_user_tok, cw_rate)
-            else:
-                c_cold_in = _usd(cold_prev + followup_user_tok, inp_rate)
+            c_cold_in = _usd(sys_tok + handoff_tok + cur_tok + sent, old_rate)
+            c_cold_in += _usd(growth_per_turn, new_rate)
             cold_turn = c_cold_in + _usd(output_p50, out_rate)
 
         cont_cum += c_turn
@@ -1225,9 +1321,11 @@ def scan_recent_reroute_opportunities(
         else:
             rows = conn.execute(select + where + "ORDER BY id ASC LIMIT 2000")
 
-        # Each session's estimate needs only its first input size, last
-        # observation and turn count. Stream through the ordered history.
+        # Each session's estimate needs only its first input size, last observation,
+        # turn count and the last use of each model's cache. Stream through the
+        # ordered history.
         by_sess: dict[str, tuple[int, sqlite3.Row, int]] = {}
+        caches: dict[tuple[str, str], tuple[sqlite3.Row, Optional[str]]] = {}
         for r in rows:
             if cutoff_utc:
                 raw_ts = str(r["timestamp"] or "").strip()
@@ -1243,6 +1341,17 @@ def scan_recent_reroute_opportunities(
             previous = by_sess.get(sid)
             first = previous[0] if previous else int(r["input_tokens"] or 0)
             by_sess[sid] = (first, r, previous[2] + 1 if previous else 1)
+            if any(
+                isinstance(r[name], (int, float)) and r[name] > 0
+                for name in ("cache_read_tokens", "cache_creation_tokens")
+                if name in cols
+            ):
+                key = sid, str(r["model"] or "") if "model" in cols else ""
+                reported = "ttl_attribution" in cols and "claude" in key[1].lower()
+                lifetime = r["ttl_attribution"] if reported else None
+                if lifetime not in _CACHE_LIFETIMES:
+                    lifetime = caches[key][1] if key in caches else None
+                caches[key] = r, lifetime
 
         sess_rows: list[dict[str, Any]] = []
         total_saveable = 0.0
@@ -1251,36 +1360,26 @@ def scan_recent_reroute_opportunities(
         for sid, (first_in, last, turns) in by_sess.items():
             model = str(last["model"] or "") if "model" in cols else ""
             in_tok = int(last["input_tokens"] or 0)
-            cr_tok = int(last["cache_read_tokens"] or 0) if "cache_read_tokens" in cols else 0
-            cc_tok = (
-                int(last["cache_creation_tokens"] or 0) if "cache_creation_tokens" in cols else 0
-            )
             if turns == 1:
                 est_sys = min(12_000, max(2_000, int(first_in * 0.25)))
             else:
                 est_sys = min(16_000, max(2_000, int(first_in * 0.7)))
             est_sys = min(est_sys, in_tok)
             est_hist = max(0, in_tok - est_sys - 300)
-            age_s: Optional[float] = None
-            if has_ts and last["timestamp"]:
-                ep = request_epoch(str(last["timestamp"]))
-                if ep is not None:
-                    age_s = max(0.0, now_ep - ep)
-            if cr_tok > 0 or cc_tok > 0:
-                if age_s is not None and age_s > cfg.cache_ttl_seconds:
-                    c_state: CacheWarmth = "expired"
-                elif cr_tok > 0:
-                    c_state = "warm"
-                else:
-                    c_state = "expired" if turns > 1 else "warm"
-            else:
-                c_state = "cold"
+            cached, lifetime = caches.get((sid, model), (None, None))
+            c_state: CacheWarmth = "cold"
+            if cached is not None:
+                epoch = request_epoch(str(cached["timestamp"])) if has_ts else None
+                stays = _cache_terms(model, None, lifetime, cfg.cache_ttl_seconds).seconds
+                idle = epoch is not None and now_ep - epoch >= stays
+                c_state = "expired" if idle else "warm"
             dec = evaluate_reroute(
                 {"model": model, "messages": []},
                 db_path=None,
                 session_id=sid,
                 config=cfg,
                 cache_state_override=c_state,
+                cache_lifetime_override=lifetime,
                 system_tokens_override=est_sys,
                 history_tokens_override=est_hist,
                 current_turn_tokens_override=300,

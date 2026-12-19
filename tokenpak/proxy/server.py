@@ -2785,7 +2785,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         # ── TIP Session Reroute: continue-vs-cold-start advisor & circuit breaker ──
         # Evaluates whether continuing the active session (accounting for warm
-        # cache reads, expired-cache 1.25x TTL rewrite penalties, and topic
+        # cache reads, expired-cache TTL rewrite penalties, and topic
         # drift) beats cold-starting with a compact TIP Handoff Pak.
         # Default mode: "advise" (zero blocking; emits X-TokenPak-Reroute*
         # headers). Set reroute.mode=enforce (or TOKENPAK_REROUTE_MODE=enforce)

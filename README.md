@@ -176,7 +176,7 @@ after compression.
 ├──────────────────────────────────────────────────────────────┤
 │  Session Reroute        80k stale history, 5m cache expired  │
 │    Verdict                     REROUTE (break-even: turn 1)  │
-│    6-turn cost            $0.51 vs $0.10 (save $0.42 / 81%)  │
+│    6-turn cost            $0.52 vs $0.11 (save $0.42 / 80%)  │
 │    Handoff Pak                      ~250 tok (sheds 79,750)  │
 ├──────────────────────────────────────────────────────────────┤
 │  Spend Guard    HTTP 402 pre-send pause + [TIP: allow=once]  │
