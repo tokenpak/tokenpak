@@ -680,7 +680,7 @@ def _evaluate(
         )
         grant_helps = without_context.decision in ("allow", "warn")
         # A subagent cannot end the grant of the user.
-        if grant_helps and approvals.redeem(approval_key, est, keep=subagent):
+        if grant_helps and approvals.redeem(approval_key, est, keep=bool(subagent)):
             decision = without_context
             _audit(
                 cfg,
