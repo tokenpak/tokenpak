@@ -20,6 +20,8 @@ import sqlite3
 import time
 from typing import Any
 
+from tokenpak.core._ledger_rows import ANSWERED, answered_only
+
 __all__ = ["build_metrics_text", "PrometheusRegistry"]
 
 # ---------------------------------------------------------------------------
@@ -109,9 +111,9 @@ class PrometheusRegistry:
         try:
             db_path = self._monitor.db_path
             conn = sqlite3.connect(db_path)
-            rows = conn.execute("""
+            rows = conn.execute(f"""
                 SELECT model,
-                       CASE WHEN status_code < 400 THEN 'success' ELSE 'error' END AS status,
+                       CASE WHEN {ANSWERED} THEN 'success' ELSE 'error' END AS status,
                        COUNT(*)
                 FROM requests
                 GROUP BY model, status
@@ -164,6 +166,7 @@ class PrometheusRegistry:
                        COALESCE(SUM(output_tokens), 0),
                        COALESCE(SUM({removed}), 0)
                 FROM requests
+                WHERE {answered_only(conn)}
                 GROUP BY model
             """).fetchall()
             conn.close()

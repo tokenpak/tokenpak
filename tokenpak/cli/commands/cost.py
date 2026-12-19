@@ -13,6 +13,7 @@ from typing import Optional
 # ---------------------------------------------------------------------------
 # DB helpers
 # ---------------------------------------------------------------------------
+from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core.paths import get_db_path as _get_db_path
 
 
@@ -91,7 +92,7 @@ def query_summary(period: str = "today", model: Optional[str] = None) -> dict:
             COALESCE(SUM(output_tokens), 0) AS output_tokens,
             COALESCE(SUM(estimated_cost), 0.0) AS total_cost
         FROM requests
-        WHERE {where}
+        WHERE {where} AND {answered_only(conn)}
         """,
         params,
     ).fetchone()
@@ -122,7 +123,7 @@ def query_by_model(period: str = "today") -> list[dict]:
             COALESCE(SUM(output_tokens), 0) AS output_tokens,
             COALESCE(SUM(estimated_cost), 0.0) AS cost_usd
         FROM requests
-        WHERE {where}
+        WHERE {where} AND {answered_only(conn)}
         GROUP BY model
         ORDER BY cost_usd DESC
         """,
@@ -160,7 +161,7 @@ def query_by_agent(period: str = "today") -> list[dict]:
             COALESCE(SUM(output_tokens), 0) AS output_tokens,
             COALESCE(SUM(estimated_cost), 0.0) AS cost_usd
         FROM requests
-        WHERE {where}
+        WHERE {where} AND {answered_only(conn)}
         GROUP BY agent
         ORDER BY cost_usd DESC
         """,

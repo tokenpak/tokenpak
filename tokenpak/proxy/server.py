@@ -106,6 +106,7 @@ from tokenpak import (
 )
 from tokenpak.cache.telemetry import CacheMetrics
 from tokenpak.cache.telemetry import get_collector as _get_cache_collector
+from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core.config import get_stats_footer_enabled
 from tokenpak.core.reasoning import REASONING_EFFORTS
 from tokenpak.dashboard.export_api import ExportAPI
@@ -5250,7 +5251,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 conn.execute("PRAGMA query_only = ON")
                 conn.row_factory = _sqlite3.Row
                 # Top 20 sessions by request count, with aggregated token/cost columns.
-                rows = conn.execute("""
+                answered = answered_only(conn)
+                rows = conn.execute(f"""
                     SELECT
                         session_id,
                         SUM(input_tokens)           AS input_tokens,
@@ -5261,7 +5263,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         COUNT(*)                    AS request_count,
                         MAX(attribution_source)     AS platform
                     FROM requests NOT INDEXED
-                    WHERE session_id IS NOT NULL AND session_id != ''
+                    WHERE session_id IS NOT NULL AND session_id != '' AND {answered}
                     GROUP BY session_id
                     ORDER BY request_count DESC
                     LIMIT 20
@@ -5273,7 +5275,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if sids:
                     for lr in conn.execute(
                         "SELECT session_id, latency_ms FROM requests "
-                        "WHERE session_id IS NOT NULL AND latency_ms IS NOT NULL"
+                        f"WHERE session_id IS NOT NULL AND latency_ms IS NOT NULL AND {answered}"
                     ).fetchall():
                         sid_k = str(lr[0])
                         if sid_k in lat_by_sid:
