@@ -155,6 +155,7 @@ def _sync_parents(path: Path) -> None:
 @contextmanager
 def _writer(folder: Path) -> Iterator[None]:
     """Serialize whole records across threads and cooperating worker processes."""
+    deadline = time.monotonic() + _LOCK_SECONDS  # for the threads that wait here too
     with _APPEND_LOCK:
         folder.mkdir(parents=True, exist_ok=True)
         # Keep this file in place so every writer locks the same inode.
@@ -164,7 +165,6 @@ def _writer(folder: Path) -> Iterator[None]:
                 import msvcrt
 
                 # LK_LOCK looks once per second, so a busy process keeps others out.
-                deadline = time.monotonic() + _LOCK_SECONDS
                 while True:
                     lock.seek(0)
                     try:
@@ -221,6 +221,8 @@ def write_line(entry: dict[str, Any], stream: BinaryIO) -> str:
     record["id"] = receipt
     if isinstance(record.get("tokens"), float):
         record["tokens"] = int(record["tokens"])
+    if isinstance((record.get("extra") or {}).get("cache_tokens"), float):
+        record["extra"] = {**record["extra"], "cache_tokens": int(record["extra"]["cache_tokens"])}
     data = _encode(record) + b"\n"
     if stream.write(data) != len(data):
         raise OSError("short usage entry write")

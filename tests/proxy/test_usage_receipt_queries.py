@@ -252,6 +252,7 @@ _HUGE_CACHE = [
     {"tokens": 1, "extra": {"cache_tokens": 10**308}},
     {"tokens": 0, "extra": {"cache_tokens": 10**308}},
 ]
+_HUGE_FLOATS = [{"extra": {"cache_tokens": 1e308}}] * 2
 
 
 @pytest.mark.parametrize(
@@ -260,6 +261,7 @@ _HUGE_CACHE = [
         ("/query/stats", {"date": DAY}, [{"cost": 1e308}] * 2),
         ("/query/stats", {"date": DAY}, [{"extra": {"compression_pct": 1e308}}] * 2),
         ("/query/stats", {"date": DAY}, _HUGE_CACHE),
+        ("/query/stats", {"date": DAY}, _HUGE_FLOATS),
         ("/query/usage-summary", {"date": DAY}, [{"extra": {"compression_ratio": 1e308}}] * 2),
         ("/query/compression-ratio", {"date": DAY}, [{"extra": {"compression_ratio": 1e308}}] * 2),
         ("/query/cache-trends", {"start_date": DAY, "end_date": DAY}, _HUGE_CACHE),
