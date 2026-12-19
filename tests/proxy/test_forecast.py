@@ -98,6 +98,36 @@ def simple_body() -> Dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize("refusals", [25, 250])
+def test_refused_requests_do_not_push_the_answers_out_of_the_sample(tmp_path, refusals):
+    """The newest rows were read first, and the refused ones left out after that."""
+
+    def results(name, refused):
+        db = tmp_path / name
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE requests (id INTEGER PRIMARY KEY, model TEXT, session_id TEXT, "
+            "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, "
+            "latency_ms REAL, status_code INTEGER, timestamp TEXT DEFAULT (datetime('now')))"
+        )
+        rows = [(1_000, 300, 9_000, 200)] * 20 + [(10_000, 0, 0, 429)] * refused
+        conn.executemany(
+            "INSERT INTO requests (model, session_id, input_tokens, output_tokens, "
+            "cache_read_tokens, latency_ms, status_code) "
+            "VALUES ('claude-sonnet-4-6', 's', ?, ?, ?, 300, ?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+        hit = [estimate_cache_hit_likelihood("claude-sonnet-4-6", str(db), s) for s in ("s", "")]
+        body = {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "x"}]}
+        return hit, build_forecast_response(body, str(db), session_id="s")
+
+    (hit, forecast), clean = results("refused.db", refusals), results("clean.db", 0)
+    assert hit == [1.0, 1.0] == clean[0]
+    assert forecast == clean[1]
+
+
 # ---------------------------------------------------------------------------
 # count_request_tokens
 # ---------------------------------------------------------------------------

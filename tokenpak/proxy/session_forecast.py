@@ -206,9 +206,9 @@ def _provider_measurement_is_observed(row: _SessionLedgerRow) -> bool:
 def _has_usage(turn: _Turn) -> bool:
     """Whether the request was answered, or has a provider count all the same.
 
-    A refused request (HTTP 429, 529) has no usage, no cost basis and no
-    effort. It used none of the session, so it must not hide what the others
-    used. Only its place in the request counts remains.
+    A refused request (HTTP 429, 529) has no usage and no cost basis, and can
+    have no effort. It used none of the session, so it must not hide what the
+    others used. Only its place in the request counts remains.
     """
     return 200 <= int(turn.row.status_code) < 300 or _provider_measurement_is_observed(turn.row)
 
@@ -1163,11 +1163,11 @@ def _build_session_economics(
                 if requests
                 else "session has no deduplicated completed turns",
             )
-            return replace(
-                empty,
-                session=replace(empty.session, turns_observed=len(requests)),
-                recorded_usage=recorded,
-            )
+            session = replace(empty.session, turns_observed=len(requests))
+            if requests:
+                model, effort, _ = _session_model_effort(requests, model_hint=model_hint)
+                session = replace(session, model=ModelRef(id=model, effort=effort))
+            return replace(empty, session=session, recorded_usage=recorded)
         cost, cost_series = _cost_value(
             turns,
             as_of=as_of,

@@ -42,6 +42,7 @@ from typing import Any, Iterator, Literal, Mapping, Optional, Union
 
 from tokenpak import _json_output, _paths
 from tokenpak.core._ledger_time import request_epoch
+from tokenpak.proxy._monitor_usage import answered as _answered
 from tokenpak.proxy._monitor_usage import history_select as _history_select
 from tokenpak.proxy._request_text import output_limit, request_messages, request_parts
 
@@ -641,7 +642,7 @@ def _read_session_cache_context(
     now_epoch: Optional[float] = None,
     cache_ttl_seconds: int = 300,
 ) -> tuple[Optional[CacheWarmth], Optional[float], Optional[int], Optional[str]]:
-    """Inspect latest completed row in ``monitor.db`` for ``session_id`` (read-only static SQL).
+    """Inspect latest answered row in ``monitor.db`` for ``session_id`` (read-only static SQL).
 
     Returns ``(inferred_cache_state, seconds_since_last_turn, last_input_tokens, last_model)``.
     """
@@ -663,7 +664,10 @@ def _read_session_cache_context(
             return None, None, None, None
         conn.row_factory = sqlite3.Row
         row = conn.execute(
-            _history_select(cols, reroute=True) + " WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+            _history_select(cols, reroute=True)
+            + " WHERE session_id = ?"
+            + _answered(cols)
+            + " ORDER BY id DESC LIMIT 1",
             (session_id,),
         ).fetchone()
         if row is None:
@@ -1204,7 +1208,7 @@ def scan_recent_reroute_opportunities(
         conn.row_factory = sqlite3.Row
         has_ts = "timestamp" in cols
         select = _history_select(cols, reroute=True)
-        where = " WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
+        where = f" WHERE session_id IS NOT NULL AND TRIM(session_id) != ''{_answered(cols)} "
         cutoff_local = cutoff_utc = ""
         if has_ts and hours > 0:
             from datetime import timedelta

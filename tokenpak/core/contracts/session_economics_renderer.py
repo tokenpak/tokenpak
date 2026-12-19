@@ -228,16 +228,24 @@ def render_line(economics: SessionEconomics) -> str:
 
 
 def totals_are_incomplete(economics: SessionEconomics) -> bool:
-    """Whether the recorded usage is only a part of what the session used.
+    """Whether a part of the session was measured, and a total is missing.
 
     A refused request has no usage, so the totals can be complete although not
     every request was measured.
     """
-    recorded = economics.recorded_usage
+    recorded, facts = economics.recorded_usage, economics.facts
     return (
         recorded is not None
-        and recorded.requests_observed < recorded.requests_total
-        and economics.facts.input_tokens.state is not ValueState.OBSERVED
+        and 0 < recorded.requests_observed < recorded.requests_total
+        and any(
+            total.state is not ValueState.OBSERVED
+            for total in (
+                facts.input_tokens,
+                facts.output_tokens,
+                facts.cache_read_tokens,
+                facts.cache_write_tokens,
+            )
+        )
     )
 
 
