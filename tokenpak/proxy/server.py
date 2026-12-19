@@ -4051,24 +4051,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     complete=_guard_response_complete,
                     status=_resp_status,
                 )
-                if 200 <= _resp_status < 300:
-                    try:
-                        from .request_pipeline import _resolve_session_id
-                        from .spend_guard.usage_anchor import record_completed, stream_finished
-
-                        if _guard_response_complete or (
-                            is_streaming and stream_finished(sse_observation_buffer)
-                        ):
-                            record_completed(
-                                _sg_anchor_body,
-                                model,
-                                _resolve_session_id(self.headers, ""),
-                                provider_usage_object,
-                                provider=_usage_parser_provider,
-                                started_at=t0,
-                            )
-                    except Exception:
-                        logger.debug("Spend Guard usage anchor unavailable", exc_info=True)
                 _provider_usage = _safe_provider_usage_observation(
                     _usage_parser_provider,
                     provider_usage_object,
@@ -4101,6 +4083,25 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # The client has its answer. An error here is no failure of
                     # the provider.
                     logger.debug("usage estimate unavailable", exc_info=True)
+                # After the estimate, which needs the counts of the earlier requests.
+                if 200 <= _resp_status < 300:
+                    try:
+                        from .request_pipeline import _resolve_session_id
+                        from .spend_guard.usage_anchor import record_completed, stream_finished
+
+                        if _guard_response_complete or (
+                            is_streaming and stream_finished(sse_observation_buffer)
+                        ):
+                            record_completed(
+                                _sg_anchor_body,
+                                model,
+                                _resolve_session_id(self.headers, ""),
+                                provider_usage_object,
+                                provider=_usage_parser_provider,
+                                started_at=t0,
+                            )
+                    except Exception:
+                        logger.debug("Spend Guard usage anchor unavailable", exc_info=True)
                 _cost_observed = _cost_observation(
                     provider=_usage_parser_provider,
                     model=model,

@@ -276,7 +276,7 @@ def _extract_sse_stop_reason(sse_bytes: bytes) -> str:
                 continue
             try:
                 event = json.loads(data_str)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if event.get("type") != "message_delta":
                 continue
@@ -432,7 +432,7 @@ class IncrementalUsageTracker:
                 continue
             try:
                 event = json.loads(payload)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(event, dict) or event.get("type") != "message_delta":
                 continue

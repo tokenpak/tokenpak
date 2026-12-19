@@ -25,6 +25,7 @@ import json
 from collections.abc import Mapping
 
 from tokenpak.services.providers._registry import register_parser
+from tokenpak.services.providers.openai_usage import parse_usage as parse_openai_usage
 
 PROVIDER_NAME = "google"
 
@@ -47,6 +48,8 @@ def _hash_ref(usage: Mapping[str, object]) -> str:
 
 
 def parse_usage(usage: Mapping[str, object] | None) -> dict[str, object]:
+    if isinstance(usage, Mapping) and _count(usage.get("prompt_tokens")) is not None:
+        return parse_openai_usage(usage)  # Google's copy of the Chat Completions API
     if not isinstance(usage, Mapping) or not any(
         _count(usage.get(field)) is not None
         for field in (
