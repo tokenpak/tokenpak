@@ -14,6 +14,7 @@ turn.
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import re
@@ -122,13 +123,19 @@ def test_eight_concurrent_requests_run_no_ddl_and_never_lock(tmp_path, monkeypat
                 latencies.append(elapsed)
                 kinds.append(outcome.kind)
 
-    with caplog.at_level(logging.DEBUG):
-        workers = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(8)]
-        for t in workers:
-            t.start()
-        for t in workers:
-            t.join(timeout=60)
-        assert not any(t.is_alive() for t in workers)
+    # In a full test run, one collection of all objects takes about 0.3 seconds.
+    gc.collect()
+    gc.disable()
+    try:
+        with caplog.at_level(logging.DEBUG):
+            workers = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(8)]
+            for t in workers:
+                t.start()
+            for t in workers:
+                t.join(timeout=60)
+            assert not any(t.is_alive() for t in workers)
+    finally:
+        gc.enable()
 
     assert kinds == ["forward"] * (threads_n * per_thread)
     ddl = [s for s in statements if _DDL.search(s)]

@@ -14,6 +14,9 @@ import uuid
 from typing import Any
 from urllib.parse import urlsplit
 
+from ._gemini import answer as gemini_answer
+from ._gemini import streams
+
 __all__ = ["render"]
 
 _JSON = "application/json"
@@ -26,17 +29,23 @@ def render(request: bytes, target_url: str, notice: bytes) -> tuple[int, str, by
     A request of an unknown format gets the notice as an error, because clients
     show the message of an error.
     """
+    from tokenpak.proxy.router import path_model
+
     details = json.loads(notice)["spend_guard"]
     text = details["message"]
     try:
         parsed = json.loads(request)
         path = urlsplit(target_url).path.rstrip("/")
         kind = next(kind for kind in _FORMATS if path.endswith(kind))
-        model, stream = str(parsed.get("model") or "unknown"), parsed.get("stream") is True
+        model = str(parsed.get("model") or path_model(target_url) or "unknown")
+        stream, events_wanted = streams(target_url)
+        stream = stream or parsed.get("stream") is True
     except (ValueError, AttributeError, StopIteration):
         error = {"type": details["type"], "message": text, "retryable": False}
         return 402, _JSON, json.dumps({"error": error, "spend_guard": details}).encode()
     answer, events = _FORMATS[kind](text, model, uuid.uuid4().hex, parsed)
+    if path.endswith(":streamGenerateContent") and not events_wanted:
+        return 200, _JSON, json.dumps([{**answer, "spend_guard": details}]).encode()
     if not stream:
         return 200, _JSON, json.dumps({**answer, "spend_guard": details}).encode()
     return 200, _SSE, b"".join(events)
@@ -154,4 +163,15 @@ def _responses(
     ]
 
 
-_FORMATS = {"/messages": _messages, "/chat/completions": _chat, "/responses": _responses}
+def _gemini(text: str, model: str, key: str, _: dict[str, Any]) -> tuple[dict, list[bytes]]:
+    answer = gemini_answer(text, model, key)
+    return answer, [_event(answer)]
+
+
+_FORMATS = {
+    "/messages": _messages,
+    "/chat/completions": _chat,
+    "/responses": _responses,
+    ":generateContent": _gemini,
+    ":streamGenerateContent": _gemini,
+}

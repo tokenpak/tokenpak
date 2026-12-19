@@ -2,7 +2,7 @@
 title: Media estimates and context approvals
 rung: 2
 audience: Developers using Spend Guard in coding agent sessions
-updated: 2026-12-18
+updated: 2026-12-19
 status: current
 ---
 
@@ -45,6 +45,16 @@ The formulas below follow provider documentation retrieved on December 18, 2026:
   tokens (`gpt-4o-mini`). The guide gives no rule for a model that it does not
   list. A GPT model with a version number of 5.6 or higher gets the rules of
   `gpt-6-astra`; other unlisted models get an allowance of 48,169 tokens.
+- [Gemini tokens](https://ai.google.dev/gemini-api/docs/tokens),
+  [images](https://ai.google.dev/gemini-api/docs/image-understanding) and
+  [media resolution](https://ai.google.dev/gemini-api/docs/media-resolution?generate-content=true)
+  (retrieved on December 19, 2026): from Gemini 3 on an image costs 1,120 tokens,
+  or the published number of the `mediaResolution` that the file or the request
+  sets. For earlier models the pages do not agree. So 258 tokens count as input,
+  and the rest of the tiles (258 tokens each) as an allowance. The side of a tile
+  is the short side of the image divided by 1.5, from 256 to 768 pixels. `LOW` is
+  64 tokens and `MEDIUM` is 256
+  ([API reference](https://ai.google.dev/api/generate-content)).
 
 If patch rounding degenerates for an extremely narrow image, the estimate uses
 the selected cap. The caps bound an estimate; they do not certify that an image
@@ -60,6 +70,22 @@ text size, so only the cost of a small page image counts as known there. The
 `detail` of the file selects the image cost: without it, `high` from GPT-5.6 on
 and `low` for earlier models. This is a conservative estimate, not an exact PDF
 tokenizer.
+
+Gemini counts 560 tokens for each PDF page, or the number of the selected
+resolution, and 258 tokens before Gemini 3. Sound in the request is an allowance
+by its size. A video is an allowance too, and so is sound, a PDF or an earlier
+model's image with an address: one hour of sound or video, 1,000 pages, or 24
+tiles. A longer video can cost more. If `videoMetadata` has an end, only the
+seconds up to it count, with the `fps` of the request (Google's default is one
+frame for each second). Google does not publish the size of the thought signatures
+that a client sends back: the allowance is one token for each 4 characters.
+
+The text of `cachedContent` counts from the first answer on, for requests that name
+the same content. A request without that name has its text in it, so the guard does
+not use the count of the earlier one. The same rule applies to the `cached_content`
+of Google's Chat Completions address, to a stored `prompt` of OpenAI, and to the ID of
+each `item_reference`. If another question names the same content, the old count stays
+as an allowance, which you can approve.
 
 The built-in PDF reader takes the page count from the page tree, also when the
 tree is inside a compressed object stream. It reads files of up to 32 MiB and up
@@ -88,12 +114,13 @@ context hard stop, the token hard stop or `hard_block_cost_usd` only with its
 allowance is held for approval instead of refused. `yes` and `[TIP: allow=once]`
 release it; a persistent grant does not lift a dollar limit. A client that sends
 no session ID cannot answer a hold, so it needs `[TIP: allow=once]` in the
-request itself.
+request itself. Google's own clients send none. Give them the header
+`X-TokenPak-Session` with an ID for each conversation.
 
 After the first completed answer, the provider's count replaces the allowance
 for the rest of the conversation. The allowance comes back when the history is
 rewritten with the file still in it, and after a proxy restart. Only the counts
-of Anthropic and OpenAI themselves do this. A gateway or a custom provider can
+of Anthropic, OpenAI and Google themselves do this. A gateway or a custom provider can
 count the text alone, so the guard asks for each request with such a file.
 
 ### Other content
@@ -118,10 +145,10 @@ max(structural input estimate without files that the provider already counted,
 ```
 
 Anthropic total input includes input, cache-read and cache-creation tokens.
-OpenAI input totals already include cached tokens. Chat Completions responses
+OpenAI and Gemini input totals already include cached tokens. Chat Completions responses
 that report `prompt_tokens` establish anchors too; a streamed one does so only
 when the client asks for usage (`stream_options.include_usage`). Only
-successful, complete responses of Anthropic and OpenAI establish anchors; failed
+successful, complete responses of Anthropic, OpenAI and Google establish anchors; failed
 responses, incomplete streams and responses of a gateway or a custom provider do
 not.
 
@@ -193,7 +220,7 @@ approval releases it. An estimator error blocks the request before provider send
 
 Put a TIP directive at the start of the first text segment in the **latest user
 turn**. Segments with only `<system-reminder>` or `<task-notification>` content do
-not count. This applies to Anthropic messages and Responses input. If the client
+not count. This applies to Anthropic messages, Responses input and Gemini contents. If the client
 merges your message into the held question, the start of your message counts.
 
 - `yes` approves one unexpired held request. The proxy replays its original
