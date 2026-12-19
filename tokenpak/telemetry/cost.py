@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass, replace
@@ -200,6 +201,9 @@ SEED_PRICING: List[dict[str, PricingSeedValue]] = [
     }
     for model, data in _BUNDLED_MODELS.items()
 ] + [row for row in _LEDGER_ONLY_SEED_PRICING if row["model"] not in _BUNDLED_MODELS]
+
+#: The end of a model name that only says which release of the model it is.
+_DATED = re.compile(r"-(?:latest|\d{8}|\d{4}-\d{2}-\d{2})")
 
 CURRENT_PRICING_VERSION = "2026.12.1"
 CURRENT_EFFECTIVE_DATE = "2026-12-04"
@@ -1126,10 +1130,11 @@ class CostEngine:
     def _fuzzy_match(
         self, conn: sqlite3.Connection, model: str, event_date: str
     ) -> Optional[sqlite3.Row]:
-        """Match by a part of the name: the longest stored name in *model*, newest row first.
+        """Match by a part of the name, newest row first.
 
-        Without one, take the shortest stored name that contains *model*. A name
-        such as ``claude-opus-4-8[1m]`` must not get the price of ``claude-opus-4``.
+        A dated name of *model* is the same model. Then the longest stored name in
+        *model* counts: ``claude-opus-4-8[1m]`` must not get the price of
+        ``claude-opus-4``. The last choice is the shortest name that contains *model*.
         """
         model_lower = model.lower()
         if not model_lower:
@@ -1144,6 +1149,9 @@ class CostEngine:
             ).fetchall(),
         )
         names = [(row, str(row["model"]).lower()) for row in rows]
+        for row, name in names:
+            if name.startswith(model_lower) and _DATED.fullmatch(name, len(model_lower)):
+                return row
         inside = [(row, name) for row, name in names if name in model_lower]
         if inside:
             return max(inside, key=lambda found: len(found[1]))[0]

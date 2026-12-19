@@ -8,8 +8,13 @@ https://developers.openai.com/api/docs/pricing
 from __future__ import annotations
 
 import argparse
+import json
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from tokenpak import _cli_core
@@ -213,6 +218,19 @@ def test_a_part_of_a_name_finds_the_shortest_stored_name(tmp_path):
     assert engine.get_pricing("provider/claude-opus-5-5").input_rate == pytest.approx(0.004)
     assert engine.get_pricing("gemini-1.5").model == "gemini-1.5-pro"  # not the longer flash
     assert engine.get_pricing("gpt-5.4-n").model == "gpt-5.4"
+    # A dated name of the same model counts more than the name of its family.
+    assert engine.get_pricing("claude-3-opus").input_rate == pytest.approx(0.015)
+
+
+def test_a_refresh_brings_the_prices_into_the_database_of_an_older_release(tmp_path):
+    path = str(tmp_path / "telemetry.db")
+    with closing(sqlite3.connect(CostEngine(db_path=path).db_path)) as conn, conn:
+        conn.execute("UPDATE tp_pricing SET version='2026.12', input_rate=0.003")
+    engine = CostEngine(db_path=path)
+    assert engine.get_pricing("claude-haiku-5-5").input_rate == pytest.approx(0.003)
+    key = "anthropic/claude-haiku-5-5"
+    engine.apply_seed_refresh(engine.plan_seed_refresh([key], overrides={key: True}))
+    assert engine.get_pricing("claude-haiku-5-5").input_rate == pytest.approx(0.0001)
 
 
 def test_the_telemetry_engine_knows_the_price_of_a_long_prompt(tmp_path):
@@ -294,6 +312,35 @@ def test_prove_counts_the_cached_tokens_of_a_prompt():
     assert written == pytest.approx((500 * 0.50 + 100_000 * 0.625) / 1e6)
     luna = adapter.estimate_cost("openai", "gpt-6-luna", 150_500, 1_000, 150_000, 100)
     assert luna == pytest.approx((500 * 0.10 + 150_000 * 0.01 + 1_000 * 0.50) / 1e6)
+
+
+@pytest.mark.parametrize(
+    "read, written, cost",
+    [(20_000, 100_000, 0.526), (None, 100_000, 0.522), (20_000, None, 0.026)],
+)
+def test_prove_takes_the_cached_tokens_from_the_answer(monkeypatch, read, written, cost):
+    usage = {
+        "input_tokens": 500,
+        "cache_read_input_tokens": read,
+        "cache_creation_input_tokens": written,
+    }
+    events = (
+        {"type": "message_start", "message": {"usage": usage}},
+        {"type": "message_delta", "usage": {"output_tokens": 1_000}},
+    )
+    stream = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=stream)))
+    monkeypatch.setattr(adapter.httpx, "Client", lambda **_: client)
+    arm = adapter.ArmConfig(
+        name="a",
+        platform="proxy",
+        provider="anthropic",
+        model="claude-opus-5-5",
+        base_url="http://provider.invalid",
+    )
+    turn = SimpleNamespace(number=1, label="one", prompt="hello")
+    result = adapter.run_arm(arm, [turn], "system", 100)
+    assert result.turns[0].cost_usd == pytest.approx(cost)
 
 
 def test_compare_uses_the_size_of_the_request(monkeypatch, capsys):

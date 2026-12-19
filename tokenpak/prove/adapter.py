@@ -402,9 +402,9 @@ def _run_turn_anthropic(
                     t = evt.get("type", "")
                     if t == "message_start":
                         u = evt.get("message", {}).get("usage", {})
-                        result.input_tokens = u.get("input_tokens", 0)
-                        result.cache_read_tokens = u.get("cache_read_input_tokens", 0)
-                        result.cache_creation_tokens = u.get("cache_creation_input_tokens", 0)
+                        result.input_tokens = u.get("input_tokens") or 0
+                        result.cache_read_tokens = u.get("cache_read_input_tokens") or 0
+                        result.cache_creation_tokens = u.get("cache_creation_input_tokens") or 0
                     elif t == "content_block_delta":
                         txt = evt.get("delta", {}).get("text", "")
                         if txt:
@@ -494,7 +494,7 @@ def _run_turn_openai(
                         result.input_tokens = usage.get("prompt_tokens", 0)
                         result.output_tokens = usage.get("completion_tokens", 0)
                         det = usage.get("prompt_tokens_details") or {}
-                        result.cache_read_tokens = det.get("cached_tokens", 0)
+                        result.cache_read_tokens = det.get("cached_tokens") or 0
             break  # success
         except httpx.TimeoutException:
             last_error = "Request timed out"
@@ -749,10 +749,10 @@ def _execute_turn_cli(
                     setattr(cfg, "_session_id", sid)
                 # Extract real token usage
                 usage = data.get("usage", {}) or {}
-                result.input_tokens = usage.get("input_tokens", 0)
+                result.input_tokens = usage.get("input_tokens") or 0
                 result.output_tokens = usage.get("output_tokens", 0)
-                result.cache_read_tokens = usage.get("cache_read_input_tokens", 0)
-                result.cache_creation_tokens = usage.get("cache_creation_input_tokens", 0)
+                result.cache_read_tokens = usage.get("cache_read_input_tokens") or 0
+                result.cache_creation_tokens = usage.get("cache_creation_input_tokens") or 0
                 # Cost from API response
                 cost_usd = data.get("cost_usd", 0)
                 if cost_usd:
