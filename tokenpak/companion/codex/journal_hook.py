@@ -36,6 +36,7 @@ HOOK_READ_BYTES = 256 * 1024 * 1024
 # Only these events carry a turn or its usage. All other records can be large
 # (tool output, pictures, the text after a compaction) and stay unread.
 _EVENTS = {b"task_started", b"task_complete", b"token_count"}
+_YEAR_3000 = 32_503_680_000
 # Recognize only the native header shape; unknown shapes still go through the
 # bounded JSON parser.
 _CONTENT_RECORD = re.compile(
@@ -304,7 +305,10 @@ def _stamp(record: dict) -> float:
     value = record.get("timestamp")
     if not isinstance(value, str):
         raise ValueError("Codex transcript record has no time")
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    if not 0 <= stamp < _YEAR_3000:  # Windows has no local day for other times.
+        raise ValueError("Codex transcript record has a wrong time")
+    return stamp
 
 
 def transcript_turns(path: Path, session_id: str) -> tuple[list[dict], dict]:

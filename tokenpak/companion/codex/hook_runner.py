@@ -98,7 +98,9 @@ def _usage(payload: dict[str, Any]) -> tuple[SessionUsage | None, str]:
     ``None`` says that there is no answer yet, or that the count failed.
     """
     transcript = _text(payload, "transcript_path")
-    if not transcript or not os.path.isfile(transcript):
+    if not transcript:
+        return None, "Codex named no file for this session"
+    if not os.path.isfile(transcript):
         return None, ""
     from tokenpak.companion.codex.usage import record_usage
 

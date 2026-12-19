@@ -957,13 +957,13 @@ def request_async_pre_send_flush(base_dir: Path | str) -> bool:
     try:
         import subprocess
 
+        from tokenpak.companion._python_spawn import python_module_command
+
         env = os.environ.copy()
         env["TOKENPAK_COMPANION_ASYNC_FLUSH"] = "0"
         subprocess.Popen(
             [
-                sys.executable,
-                "-m",
-                "tokenpak.companion._sqlite",
+                *python_module_command("tokenpak.companion._sqlite"),
                 "--flush-pre-send",
                 str(base_dir),
                 token,

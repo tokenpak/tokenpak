@@ -106,8 +106,8 @@ makes to compact a conversation.
   after the last answer, and its cached part has the cache price.
 - A tool call is refused when the cost of today has reached the limit. So a long
   turn also stops.
-- If the cost cannot be read, or the limit is not an amount, Codex shows a
-  warning and the prompt goes on.
+- If the cost cannot be read, if Codex keeps no file of the session, or if the
+  limit is not an amount, Codex shows a warning and the prompt goes on.
 
 The cost is an estimate from public prices per token. A ChatGPT plan is not
 billed in this way. A subagent has its own session file. With a budget, its
@@ -118,9 +118,9 @@ A hook reads at most 256 MiB of a session file. The next hook goes on from
 there, so the cost of a longer file is complete after some prompts.
 
 On Linux and macOS the commands in `hooks.json` did not change, except for an
-installation path with a space or another character that a shell needs quoted;
-its hooks did not run before. On Windows the commands now start Python
-directly, so Codex asks you once to trust the new commands (`/hooks`).
+installation path with a space or another character that a shell needs quoted.
+On Windows the commands now start Python directly. Codex asks you once to trust
+a changed command (`/hooks`).
 
 ### Tools the companion exposes
 
