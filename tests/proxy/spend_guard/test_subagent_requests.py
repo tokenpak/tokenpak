@@ -20,6 +20,7 @@ SUBAGENT = {"X-Claude-Code-Agent-Id": "a1"}
 ANSWER = {"role": "assistant", "content": "ok"}
 LARGE = {"role": "user", "content": "x" * 80_000}
 CALL = {"role": "assistant", "content": [{"type": "tool_use", "id": "1", "name": "A", "input": {}}]}
+EVENTS = "SELECT event_type, decision, reason FROM spend_guard_audit WHERE session_id = 's'"
 RESULT = {"type": "tool_result", "tool_use_id": "1", "content": "the subagent failed"}
 
 
@@ -32,11 +33,11 @@ def ask(tmp_path):
     config.default_context_window_percent = 1  # 10,000 tokens
     usage_anchor.reset_for_testing()
 
-    def send(*messages, subagent=False, model=MODEL):
+    def send(*messages, subagent=False, model=MODEL, session="s"):
         messages = [m if isinstance(m, dict) else {"role": "user", "content": m} for m in messages]
         body = json.dumps({"model": model, "max_tokens": 10, "messages": messages}).encode()
         headers = SUBAGENT if subagent else {}
-        return orchestrator.evaluate(body, model, "s", headers, config=config)
+        return orchestrator.evaluate(body, model, session, headers, config=config)
 
     send.config = config
     yield send
@@ -47,9 +48,9 @@ def text(outcome):
     return json.loads(outcome.response_body)["error"]["message"]
 
 
-def holds(ask):
+def rows(ask, query):
     with closing(sqlite3.connect(ask.config.audit_db_path)) as connection:
-        return connection.execute("SELECT status FROM pending_requests").fetchall()
+        return connection.execute(query).fetchall()
 
 
 @pytest.mark.parametrize("message", ["next question", "yes", "no", [RESULT]])
@@ -79,10 +80,21 @@ def test_a_blocked_subagent_is_not_held(ask):
     error = json.loads(outcome.response_body)["error"]
     assert (outcome.kind, outcome.http_status, outcome.pending_id) == ("block", 402, None)
     assert not any(error[name] for name in ("requires_approval", "approval_prompt", "retryable"))
+    assert error["recovery_status"] == "operator_action_required"
     assert "subagent" in error["message"] and "[TIP: allow=15m]" in error["message"]
     assert "'yes'" not in error["message"]
     assert ask(LARGE, ANSWER, "yes", subagent=True).kind == "block"
-    assert holds(ask) == []
+    ask(LARGE, session="other")
+    assert rows(ask, "SELECT session_id FROM pending_requests") == [("other",)]
+    [event] = set(rows(ask, EVENTS))
+    assert event == ("block", "block", "projected_exceeds_context_window_percent:subagent")
+
+
+def test_a_subagent_that_sends_the_question_of_the_user_gets_its_own_text(ask):
+    assert "'yes'" in text(ask(LARGE))
+    outcome = ask(LARGE, subagent=True)
+    assert (outcome.kind, outcome.pending_id) == ("block", None)
+    assert "'yes'" not in text(outcome)
 
 
 @pytest.mark.parametrize("scope", ["15m", "session"])
@@ -97,12 +109,39 @@ def test_a_grant_of_the_main_conversation_counts_for_its_subagents(ask, scope):
     assert ask(LARGE, subagent=True).kind == "block"
 
 
-def test_the_text_for_another_limit_offers_no_directive(ask):
-    ask.config.default_context_window_percent = 90
-    ask.config.block_cost_usd = 0.01
-    outcome = ask(LARGE, subagent=True)
+@pytest.mark.parametrize("limit", ["max=21k_tokens", "max=$0.15"])
+def test_a_subagent_above_the_limit_of_a_grant_does_not_end_it(ask, limit):
+    assert ask(f"[TIP: allow=session {limit}] go").kind == "forward_modified"
+    larger = {"role": "user", "content": "x" * 160_000}
+    assert ask(larger, subagent=True).kind == "block"
+    assert ask(LARGE).kind == "forward"
+    assert ask(larger).kind == "block"
+    assert ask(larger, ANSWER, "yes").kind == "replay"
+    assert ask(LARGE).kind == "block", "a request of the user above the limit ends it"
+
+
+@pytest.mark.parametrize("session", ["s", ""])
+def test_the_same_directive_in_a_subagent_does_not_use_up_that_of_the_user(ask, session):
+    words = "[TIP: max=2k_tokens] question"
+    assert ask(words, subagent=True, session=session).kind == "forward_modified"
+    assert ask(words, session=session).decision.reason == "tip_bypass_within_ceiling"
+
+
+@pytest.mark.parametrize("percent, session", [(90, "s"), (1, "s"), (1, "")])
+def test_the_text_offers_a_directive_only_when_it_helps(ask, percent, session):
+    """Not for a limit in dollars, with or without the context limit, and not without a session."""
+    ask.config.default_context_window_percent = percent
+    if session:
+        ask.config.block_cost_usd = 0.01
+    outcome = ask(LARGE, subagent=True, session=session)
     assert (outcome.kind, "TIP:" in text(outcome)) == ("block", False)
     assert "Raise the limit" in text(outcome)
+
+
+def test_the_text_for_a_limit_in_the_prompt_of_the_subagent(ask):
+    message = text(ask("[TIP: max=1k_tokens] " + "x" * 8_000, subagent=True))
+    assert "'max' limit" in message and "settings" not in message
     ask.config.accounting_basis = "provider_tokens"
-    limited = text(ask("[TIP: max=$5] question", subagent=True))
-    assert "max=Nk_tokens." in limited and "'yes'" not in limited
+    message = text(ask("[TIP: max=$5] question", subagent=True))
+    assert "max=Nk_tokens." in message and "settings" not in message
+    assert "'yes'" not in message
