@@ -26,7 +26,7 @@ import re
 import struct
 import zlib
 from collections.abc import Iterator
-from itertools import pairwise
+from itertools import islice, pairwise
 from typing import Any
 
 __all__: list[str] = []
@@ -52,7 +52,16 @@ _OFFICE_FILE_PARTS = 10_000
 _UNKNOWN_IMAGE = 4240, 2832  # a photo of 12 megapixels
 _PDF_IMAGE = 2048, 2048
 _SHEET_ROWS = 1_000  # OpenAI reads no more of each sheet
-_QUOTED_CELL = re.compile(rb'(?m)(?:^|[,;\t|]) *"')
+# Text up to the end of a row (with the blank lines behind it), to the end of a
+# quoted cell, or to the end of the sheet. A quote opens a cell only at its start;
+# any other one belongs to its cell. Two zero bytes stand for a doubled quote.
+_SHEET_PARTS = {
+    separator: re.compile(
+        rb"""[^\r\n"\0]*(?:([\r\n]\s*)|(?<![^\r\n%b])\0*"[^"]*"?|["\0][^\r\n%b]*|\Z)"""
+        % (re.escape(separator), re.escape(separator))
+    )
+    for separator in (b",", b";", b"\t", b"|")
+}
 
 
 def _decode(data: object, limit: int) -> bytes:
@@ -428,21 +437,21 @@ def _is_pdf(raw: bytes, names: list[object]) -> bool:
     return b"%PDF-" in raw[:1024] or _named(names, "pdf")
 
 
-def _first_rows(raw: bytes) -> bytes:
-    """The header and the rows of a sheet that OpenAI reads. A quoted cell can hold line ends."""
-    rows = position = 0
-    inside = False
-    while rows <= _SHEET_ROWS:
-        begin = raw.find(b'"', position) if inside else position
-        end = raw.find(b"\n", begin) if begin >= 0 else -1
-        if end < 0:
-            return raw
-        # A quote inside a cell, as in 5" pipe, starts nothing.
-        if inside or _QUOTED_CELL.search(raw, position, end):
-            inside ^= raw.count(b'"', position, end) % 2 == 1
-        rows += not inside
-        position = end + 1
-    return raw[:position]
+def _first_rows(raw: bytes) -> tuple[int, int]:
+    """Least and most bytes of the header and the rows of a sheet that OpenAI reads.
+
+    A quoted cell can hold line ends. Where one starts depends on the separator:
+    a comma, or another one that the header shows.
+    """
+    # Without a byte order mark and the blank lines in front.
+    text = re.sub(rb"\A(?:\xef\xbb\xbf)?(?:\s*[\r\n])?", b"", raw).replace(b'""', b"\0\0")
+    header = re.split(rb"[\r\n]", text, maxsplit=1)[0]
+    sizes = []
+    for separator, part in _SHEET_PARTS.items():
+        if separator == b"," or separator in header:
+            ends = (found.end() for found in part.finditer(text) if found[1])
+            sizes.append(next(islice(ends, _SHEET_ROWS, None), len(text)))
+    return min(sizes), max(sizes)
 
 
 def _office_bytes(raw: bytes) -> int | None:
@@ -500,7 +509,8 @@ def document_size(block: dict[str, Any], model: str, *, anthropic: bool) -> tupl
         # OpenAI reads only the text of other files.
         if b"\0" not in raw:
             if is_openai_model(model) and _named(names, "csv", "tsv", "tab-separated-values"):
-                raw = _first_rows(raw)
+                least, most = _first_rows(raw)
+                return least // 4, most // 4 - least // 4
             return len(raw) // 4, 0
         if not raw.startswith(b"PK"):
             return 0, min(len(raw), UNKNOWN_PDF_PAGES * page)

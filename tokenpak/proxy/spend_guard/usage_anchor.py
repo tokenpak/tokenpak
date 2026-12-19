@@ -249,9 +249,11 @@ def _appended(
         excess = max(0, cost - shown)
         ratio = min(cost / max(1, shown + unreadable), _MAX_SCALE)
         expected = max(expected, min(math.ceil(added * ratio), added + excess))
-        # Tokens that the other request did not show can come back in this one.
-        hidden = refers or cost > _MAX_SCALE * shown
-        most = max(most, added + (excess if hidden else min(excess, added * (_MAX_SCALE - 1))))
+        # Tokens that nothing in the other request explains can come back in this one.
+        hidden = refers or cost > _MAX_SCALE * (shown + unreadable)
+        if not hidden:  # only text that both requests can hold costs more than its estimate
+            excess = min(excess, min(added, shown) * (_MAX_SCALE - 1))
+        most = max(most, added + excess)
     return expected, math.ceil(most) - expected
 
 
