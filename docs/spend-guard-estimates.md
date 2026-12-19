@@ -150,9 +150,18 @@ already counted can be priced as cached.
 If you edit a question, or go back some turns, the projection starts at an earlier
 anchor. The new part can hold the same text as the part that it replaces, so it
 gets the same ratio of observed to estimated input (at most 4) as that part. What
-the replaced part cost above its estimate stays as an allowance, up to four times
-the estimate of the new part. There is no such limit when the request names stored
-content or the replaced part cost more than four times its estimate, because the
+the replaced part cost above its estimate stays as an allowance, as far as the new
+part can hold the cause:
+
+- The same text: up to four times the estimate of the text.
+- The same file: up to four times the allowance of the files in the new part. The
+  guard does not compare files, so this also applies when another file takes its
+  place.
+- The content of a file that is gone: new text of at least a quarter of the old cost
+  can cost as much as the old part did.
+
+There is no such limit when the request names stored content, or when the replaced
+part cost more than four times its estimate and allowance together, because the
 request then does not show all of its input.
 
 If history is rewritten or compacted, or a new subagent starts, the last observed
@@ -183,7 +192,9 @@ and store no hold. The exception is a request that reaches a hard stop or
 approval releases it. An estimator error blocks the request before provider send.
 
 Put a TIP directive at the start of the first text segment in the **latest user
-turn**. This applies to Anthropic messages and Responses input.
+turn**. Segments with only `<system-reminder>` or `<task-notification>` content do
+not count. This applies to Anthropic messages and Responses input. If the client
+merges your message into the held question, the start of your message counts.
 
 - `yes` approves one unexpired held request. The proxy replays its original
   bytes. It does not create a grant for subsequent requests.
@@ -198,7 +209,7 @@ turn**. This applies to Anthropic messages and Responses input.
   the model's window. Expired request bytes are never replayed. Larger growth
   creates a new hold explaining that the earlier hold expired. Retrying the
   rejected late reply cannot approve that replacement hold.
-- `[TIP: allow=15m]` grants context-percent approval for 15 minutes.
+- `[TIP: allow=15m]` grants context-percent approval for 15 minutes, once for its message.
   `[TIP: allow=session]` grants it for the explicit session ID. These grants
   persist in the existing guard database and are scoped to session, model,
   deployment and agent. They bypass only the context-percent soft block; hard stops,

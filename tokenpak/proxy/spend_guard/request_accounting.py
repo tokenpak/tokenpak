@@ -104,27 +104,16 @@ class RequestAccounting:
         # TIP/pending/context policy still runs, without a second local hold.
         return replace(self.config, rolling_caps_enabled=False)
 
-    def observe_directive(self, body: bytes) -> None:
-        from .tip_header import parse_and_strip_tip_header
-
-        directive, _ = parse_and_strip_tip_header(body)
-        if (
-            self.config.accounting_basis == "provider_tokens"
-            and directive
-            and directive.max_cost_usd is not None
-        ):
-            raise ReservationUnavailable(
-                "provider-token accounting cannot enforce a request monetary cap"
-            )
-        self.force = bool(directive and (directive.bypass or directive.allow_scope is not None))
-
     def observe_outcome(self, outcome) -> None:
-        """Drop the force override when preflight found the directive spent.
+        """Let the directive that preflight applied skip the durable rolling check.
 
-        A one-request directive is parsed again from every request of its
-        user turn (tool loops resend the turn); once an earlier request used
-        it, it must not skip the durable rolling-cap check either.
+        Only preflight knows which directive counts. The message can have an older
+        one that is spent (tool loops and clients that merge messages send it again),
+        and the durable check must not skip for that.
         """
+        directive = getattr(outcome, "tip", None)
+        if directive is not None:
+            self.force = bool(directive.bypass or directive.allow_scope is not None)
         if getattr(outcome, "tip_spent", False) is True:
             self.force = False
 

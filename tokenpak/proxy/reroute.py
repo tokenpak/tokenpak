@@ -504,11 +504,18 @@ def has_reroute_skip_directive(body: Mapping[str, Any]) -> bool:
 
     Reads Messages and Chat ``messages`` and Responses ``input`` (a string or a list of
     items), the same turns the Spend Guard TIP header parser strips the directive from.
+    The last text block counts too, because Claude Code merges the next message of the
+    user into the one that was paused.
     """
+    from tokenpak.proxy.spend_guard.intent import human_block
+
     for msg in reversed(request_messages(body)):
         if isinstance(msg, Mapping) and msg.get("role") == "user":
-            txt = _message_text(msg)
-            return bool(_REROUTE_SKIP_RE.match(txt))
+            content = msg.get("content")
+            if isinstance(content, list):
+                blocks = human_block(content), human_block(content, 1)
+                return any(b and _REROUTE_SKIP_RE.match(str(b["text"])) for b in blocks)
+            return bool(_REROUTE_SKIP_RE.match(_message_text(msg)))
     return False
 
 

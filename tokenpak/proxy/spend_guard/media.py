@@ -62,10 +62,10 @@ _SHEET_PARTS = {
     )
     for separator in (b",", b";", b"\t", b"|")
 }
-# A quoted cell behind a separator. In front of a comma or a line end, the quote
-# is more likely the end of a cell whose text ends with that character.
+# A quoted cell behind a separator. In front of a separator or a line end, the
+# quote is more likely the end of a cell whose text ends with that character.
 _SHEET_CELLS = {
-    separator: re.compile(re.escape(separator) + rb"""\0*"(?![,\r\n]|\Z)""")
+    separator: re.compile(re.escape(separator) + rb"""\0*"(?![,;\t|\r\n]|\Z)""")
     for separator in _SHEET_PARTS
 }
 

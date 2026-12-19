@@ -1333,6 +1333,32 @@ def test_proxy_enforce_counts_search_result_source_and_title(
         upstream.server_close()
 
 
+@pytest.mark.parametrize("field, kind", [("messages", "text"), ("input", "input_text")])
+@pytest.mark.parametrize(
+    "texts, expected",
+    [
+        (["<system-reminder>today</system-reminder>", _SKIP], True),
+        (["do the next step\n", _SKIP], True),
+        (["do the next step\n", _SKIP, "<system-reminder>today</system-reminder>"], True),
+        (["do the next step", "and then this"], False),
+        (["one", _SKIP, "three"], False),
+        ([f"<system-reminder>{_SKIP}</system-reminder>", "next"], False),
+        ([], False),
+    ],
+)
+def test_bypass_directive_in_a_message_with_several_blocks(field, kind, texts, expected):
+    """Claude Code puts reminders in front, and merges a reply into the paused message."""
+    content = [{"type": kind, "text": text} for text in texts]
+    assert has_reroute_skip_directive({field: [{"role": "user", "content": content}]}) is expected
+
+
+def test_bypass_directive_in_a_tool_result_is_text():
+    result = {"type": "tool_result", "tool_use_id": "1", "content": _SKIP}
+    assert (
+        has_reroute_skip_directive({"messages": [{"role": "user", "content": [result]}]}) is False
+    )
+
+
 # ---------------------------------------------------------------------------
 # Cache lifetime and price of a cache write
 # ---------------------------------------------------------------------------
