@@ -13,10 +13,13 @@ Merged from proxy/ and agent.proxy/.
 
 import io
 import json
+import logging
 import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # StreamUsage dataclass (merged from agent.proxy.streaming)
@@ -51,7 +54,8 @@ def _extract_sse_usage(sse_bytes: bytes) -> dict[str, object] | None:
     ``message_start`` and ``message_delta``; OpenAI Responses puts the final
     object under ``response.completed.response.usage``; Gemini uses
     ``usageMetadata``. Later cumulative values win while fields emitted only
-    at stream start are retained.
+    at stream start are retained. The output count of ``message_start`` is no
+    count of the answer, which comes later, so it is left out.
     """
     merged: dict[str, object] = {}
     found = False
@@ -62,8 +66,9 @@ def _extract_sse_usage(sse_bytes: bytes) -> dict[str, object] | None:
         candidates: list[object] = []
         if event.get("type") == "message_start":
             message = event.get("message")
-            if isinstance(message, Mapping):
-                candidates.append(message.get("usage"))
+            usage = message.get("usage") if isinstance(message, Mapping) else None
+            if isinstance(usage, Mapping):
+                candidates.append({k: v for k, v in usage.items() if k != "output_tokens"})
 
         candidates.extend((event.get("usage"), event.get("usageMetadata")))
         response = event.get("response")
@@ -75,6 +80,93 @@ def _extract_sse_usage(sse_bytes: bytes) -> dict[str, object] | None:
                 merged.update({str(key): value for key, value in candidate.items()})
                 found = True
     return merged if found else None
+
+
+#: The fields that lead to generated text in the answers of all providers.
+_GENERATED = frozenset(
+    (
+        *("delta", "message", "content", "parts"),
+        *("text", "refusal", "reasoning", "reasoning_content", "thinking", "summary", "code"),
+        *("tool_calls", "function", "function_call", "functionCall", "executableCode"),
+        *("name", "arguments", "partial_json", "input", "args"),
+    )
+)
+
+
+def _generated_chars(value: object) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return sum(map(_generated_chars, value))
+    # The provider writes the result of a tool that it runs. It is no output.
+    if not isinstance(value, Mapping) or str(value.get("type")).endswith("_tool_result"):
+        return 0
+    return sum(
+        len(json.dumps(part, ensure_ascii=False))
+        if part and name in ("input", "args") and isinstance(part, Mapping)
+        else _generated_chars(part)
+        for name, part in value.items()
+        if name in _GENERATED
+        # Some servers send the same reasoning in both fields.
+        and not (name == "reasoning" and value.get("reasoning_content"))
+    )
+
+
+def received_output_tokens(answer: bytes, *, streaming: bool) -> int:
+    """Estimate the output from the text of an answer, at four characters per token.
+
+    For an answer without an output count: a Chat Completions stream reports none
+    unless the client asks for it, and a stream that stops early has no end.
+    Output that the provider does not send, such as hidden reasoning, is missing.
+    """
+    # The other fields repeat the text, or they are settings of the request.
+    if streaming:
+        messages = iter_sse_events(answer)
+        parts = ("delta", "content_block", "choices", "candidates")
+    else:
+        try:
+            messages = [json.loads(answer)]
+        except ValueError:
+            return 0
+        parts = ("choices", "candidates", "content", "output")
+    chars = sum(
+        _generated_chars([message.get(name) for name in parts])
+        for message in messages
+        if isinstance(message, Mapping) and message.get("type") != "response.audio.delta"
+    )
+    return (chars + 3) // 4
+
+
+def stream_has_error(answer: bytes) -> bool:
+    """Whether the provider sent an error in a stream that started with status 200."""
+    return any(
+        isinstance(message, Mapping)
+        and (message.get("error") or message.get("type") in ("error", "response.failed"))
+        for message in iter_sse_events(answer)
+    )
+
+
+def decode_received(received: bytes, encoding: str) -> bytes:
+    """Decode a stream that can stop at any byte. Return ``b""`` for unreadable data."""
+    import httpx
+
+    try:
+        return httpx.Response(200, headers={"Content-Encoding": encoding}, content=received).content
+    except Exception:
+        if encoding.strip().lower() != "zstd":
+            return b""
+    # httpx refuses zstd data without an end, unlike gzip data.
+    decoded = b""
+    try:
+        import zstandard
+
+        while received:
+            frame = zstandard.ZstdDecompressor().decompressobj()
+            decoded += frame.decompress(received)
+            received = frame.unused_data
+    except Exception:
+        logger.debug("zstd stream is not readable", exc_info=True)
+    return decoded
 
 
 def _usage_int(usage: Mapping[str, object], *names: str) -> int | None:

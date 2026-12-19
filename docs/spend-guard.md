@@ -84,8 +84,9 @@ projection stays counted for up to 10 minutes.
 
 After an answer, the numbers in the ledger count. An answer can come without its
 usage: a Chat Completions stream without `stream_options.include_usage`, or a
-stream that stops early. The ledger then has an estimate of the input and little
-or no output, so the caps do not see the output of that answer.
+stream that stops early. The ledger then has an estimate from the text of the
+request and the text that arrived. Output that the provider does not send, such as
+hidden reasoning, is not in it.
 
 With `reservations_enabled`, the reservation store checks every request and
 counts all input, cached input too. The same rules apply: a request without an

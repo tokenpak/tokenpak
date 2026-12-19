@@ -235,6 +235,8 @@ def _row_total(row: sqlite3.Row) -> float:
         ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"),
     ):
         values = [row[c] for c in cols]
+        if values[0] is not None and values[1] is None:
+            values[1] = row["output_tokens"]  # An answer that the user stopped.
         if (
             cols[0] == "provider_input_tokens"
             and "provider_usage_provider" in row.keys()
