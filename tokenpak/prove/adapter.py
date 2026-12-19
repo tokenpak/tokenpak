@@ -272,7 +272,7 @@ def _get_model_rates(
         return models[key]
 
     info = _get_registry().resolve(model)
-    if key and len(info.model_id) <= len(key):
+    if key and (info.source != "seed" or len(info.model_id) <= len(key)):
         info = _get_registry().resolve(key)
         if key not in (info.model_id, *info.aliases):
             return models[key]
