@@ -73,6 +73,12 @@ def test_receipts_round_trip_through_the_actual_proxy(state, tmp_path):
 
         try:
             assert post("/ingest", {"events": []}) == {"status": "ok", "ids": []}
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            chunks = iter([b'{"events":', b"[]}"])
+            kind = {"Content-Type": "application/json"}
+            conn.request("POST", "/ingest", chunks, kind, encode_chunked=True)
+            assert conn.getresponse().status == 200
+            conn.close()
             assert "error" in post("/ingest", b"{", 400)
             assert "error" in post("/ingest", b"\xff", 400)
             assert not (tmp_path / "entries").exists()
@@ -252,6 +258,57 @@ for i in range(6):
     assert len(rows) == 18
     assert {row["id"] for row in rows} == {f"{i}-{j}" for i in range(3) for j in range(6)}
     assert all(row["note"] == "x" * 20000 for row in rows)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_a_busy_process_does_not_keep_the_lock_from_others(state, tmp_path):
+    """``LK_LOCK`` looks once per second, so one process wrote 1,734 entries and the other 1."""
+    child = """
+import json,sys,time
+from tokenpak.vault import _entries
+event, end, count = json.loads(sys.argv[1]), time.monotonic() + 3, 0
+while time.monotonic() < end:
+    _entries.append(event, _entries.directory())
+    count += 1
+print(count)
+"""
+    command = [sys.executable, "-c", child, json.dumps(EVENT)]
+    runs = [subprocess.Popen(command, stdout=subprocess.PIPE, text=True) for _ in range(2)]
+    written = [int(run.communicate(timeout=60)[0]) for run in runs]
+    assert min(written) > 5 and sum(written) == len(_rows(tmp_path / "entries"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_a_lock_that_stays_taken_is_an_error(state, tmp_path, monkeypatch):
+    import msvcrt
+
+    monkeypatch.setattr(_entries, "_LOCK_SECONDS", 0.2)
+    folder = tmp_path / "entries"
+    folder.mkdir()
+    with (folder / ".ingest.lock").open("a+b") as other:
+        other.seek(0)
+        msvcrt.locking(other.fileno(), msvcrt.LK_NBLCK, 1)
+        status, result = _save_usage(state, "/ingest", EVENT)
+        assert (status, result["ids"]) == (500, [])
+        other.seek(0)
+        msvcrt.locking(other.fileno(), msvcrt.LK_UNLCK, 1)
+    assert _save_usage(state, "/ingest", EVENT)[0] == 200
+
+
+def test_whole_numbers_can_have_a_point(state, tmp_path):
+    entry = dict(EVENT, tokens=25.0, extra={"cache_tokens": 10.0})
+    assert _save_usage(state, "/ingest", entry)[0] == 200
+    (row,) = _rows(tmp_path / "entries")
+    assert row["tokens"] == 25 and type(row["tokens"]) is int
+
+
+def test_a_home_of_an_unknown_user_is_a_plain_folder(monkeypatch):
+    monkeypatch.setenv("TOKENPAK_ENTRIES_DIR", "~no-such-user/entries")
+    if sys.platform != "win32":  # Windows makes a path beside the own home
+        assert str(_entries.directory()) == "~no-such-user/entries"
+    assert _entries.directory().name == "entries"
+    monkeypatch.setenv("TOKENPAK_ENTRIES_DIR", "~/entries")
+    assert _entries.directory() == _entries.Path.home() / "entries"
 
 
 def test_lock_open_failure_preserves_existing_records_and_next_writer(state, tmp_path):

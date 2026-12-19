@@ -231,7 +231,7 @@ def test_served_apps_render_json_validation_errors(tmp_path, monkeypatch, record
 
     # These paths can be captured during collection by other tests.
     monkeypatch.setattr(vault, "VAULT_ENTRIES_DIR", entries)
-    monkeypatch.setattr(query._store, "entries_dir", entries)
+    monkeypatch.setattr(query._store, "_entries_dir", entries)
 
     factories = {
         "telemetry API": create_telemetry_api,

@@ -7,8 +7,10 @@ import json
 import logging
 import math
 import os
+import random
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -24,12 +26,13 @@ MAX_ENTRIES = 1000
 # level 1. The query API renders this depth with room to spare.
 MAX_DEPTH = 64
 _APPEND_LOCK = threading.Lock()
+_LOCK_SECONDS = 30.0
 
 
 def directory() -> Path:
     """Resolve the active profile when the request arrives."""
     value = os.environ.get("TOKENPAK_ENTRIES_DIR", "").strip()
-    return Path(value).expanduser() if value else _paths.write_home() / "entries"
+    return Path(os.path.expanduser(value)) if value else _paths.write_home() / "entries"
 
 
 def _number(value: object) -> bool:
@@ -39,6 +42,13 @@ def _number(value: object) -> bool:
         )
     except OverflowError:
         return False
+
+
+def _count(value: object) -> bool:
+    """A whole number that is not negative, also written as ``25.0``."""
+    if isinstance(value, float):
+        return value.is_integer() and value >= 0
+    return isinstance(value, int) and _number(value) and value >= 0
 
 
 def too_deep(value: object, limit: int = MAX_DEPTH) -> bool:
@@ -75,8 +85,7 @@ def validate(entry: dict[str, Any]) -> None:
     model = entry.get("model")
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model must be a nonempty string")
-    tokens = entry.get("tokens")
-    if not isinstance(tokens, int) or tokens < 0 or not _number(tokens):
+    if not _count(entry.get("tokens")):
         raise ValueError("tokens must be a nonnegative integer")
     cost = entry.get("cost")
     if not isinstance(cost, (int, float)) or not _number(cost) or cost < 0:
@@ -98,10 +107,8 @@ def validate(entry: dict[str, Any]) -> None:
     if extra is not None:
         if not isinstance(extra, dict):
             raise ValueError("extra must be an object or null")
-        if "cache_tokens" in extra:
-            cached = extra["cache_tokens"]
-            if not isinstance(cached, int) or cached < 0 or not _number(cached):
-                raise ValueError("extra.cache_tokens must be a nonnegative integer")
+        if "cache_tokens" in extra and not _count(extra["cache_tokens"]):
+            raise ValueError("extra.cache_tokens must be a nonnegative integer")
         if "compression_pct" in extra and not _number(extra["compression_pct"]):
             raise ValueError("extra.compression_pct must be a finite number")
         # Null means not measured; the compression aggregates leave it out.
@@ -156,8 +163,17 @@ def _writer(folder: Path) -> Iterator[None]:
             if sys.platform == "win32":
                 import msvcrt
 
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                # LK_LOCK looks once per second, so a busy process keeps others out.
+                deadline = time.monotonic() + _LOCK_SECONDS
+                while True:
+                    lock.seek(0)
+                    try:
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() > deadline:
+                            raise
+                    time.sleep(random.uniform(0.001, 0.01))
             else:
                 import fcntl
 
@@ -203,6 +219,8 @@ def write_line(entry: dict[str, Any], stream: BinaryIO) -> str:
     record = dict(entry)
     receipt = record.get("id") or str(uuid.uuid4())
     record["id"] = receipt
+    if isinstance(record.get("tokens"), float):
+        record["tokens"] = int(record["tokens"])
     data = _encode(record) + b"\n"
     if stream.write(data) != len(data):
         raise OSError("short usage entry write")
