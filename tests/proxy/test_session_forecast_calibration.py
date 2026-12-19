@@ -14,6 +14,8 @@ from __future__ import annotations
 import math
 import random
 import sqlite3
+from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -61,6 +63,21 @@ def _corpus(
             growth=growth,
             model=model,
             ended_at=_HISTORY_END - timedelta(hours=n - i),
+        )
+        for i in range(n)
+    ]
+
+
+def _long_corpus(n: int, *, seed: int = 7, shortest: int = 20, longest: int = 400) -> list:
+    """Sessions of the same cost per turn, with lengths on a logarithmic scale."""
+    rng = random.Random(seed)
+    return [
+        cal.HistorySession(
+            model="model-a",
+            effort="unknown",
+            ended_at=_HISTORY_END - timedelta(hours=n - i),
+            turn_costs=(1000.0,)
+            * round(math.exp(rng.uniform(math.log(shortest), math.log(longest)))),
         )
         for i in range(n)
     ]
@@ -534,14 +551,14 @@ def test_replay_bands_equal_the_deployed_path_on_pooled_corpora():
     """QA equivalence pin: the one-pass replay's band table must produce
     exactly the bands the live per-query path produces — on POOLED corpora,
     where the order-sensitive pooling borrow can silently diverge."""
-    cell = _corpus(60, seed=51)
-    pool = _corpus(100, seed=52, model="model-b")
+    cell = _long_corpus(30, seed=53) + _corpus(60, seed=51)
+    pool = _corpus(100, seed=52, model="model-b") + _long_corpus(40, seed=54)
     pool_near = cal._pool_near_table(pool)
     compared = 0
     diverged = 0
     for i in range(max(cal.MIN_CELL_SESSIONS // 2, 6), len(cell), cal.WF_BLOCK):
         step = cal._StepBands(cell[:i], pool_near)
-        for k in range(1, cal.KMAX + 1):
+        for k in (*range(1, 40), 60, 100, 250, 9_999, 10**6):
             for target, one_sided in ((cal.TARGET_50, False), (cal.TARGET_90, True)):
                 fast = step.band(k, target, one_sided=one_sided)
                 live = cal._band_for(cell[:i], pool, k, target, one_sided=one_sided)
@@ -552,3 +569,237 @@ def test_replay_bands_equal_the_deployed_path_on_pooled_corpora():
                     diverged += 1
     assert compared > 200
     assert diverged == 0, f"{diverged}/{compared} band queries diverge from the live path"
+
+
+# ---------------------------------------------------------------------------
+# Long sessions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("k", [16, 40, 100, 200])
+def test_a_long_session_is_compared_with_long_sessions(monkeypatch, k):
+    """With the samples of turn 15, the range at turn 100 was many times too high."""
+    cell = _long_corpus(200)
+    forecast = _forecast(cell, spent=k * 1000.0, k=k, burn=1000.0, monkeypatch=monkeypatch)
+    assert forecast.status is ForecastStatus.AVAILABLE
+    remaining = sorted(s.total - k * 1000.0 for s in cell if s.turns > k)
+    middle = remaining[len(remaining) // 2]
+    likely = forecast.remaining_tokens_likely_50
+    assert likely.low <= middle <= likely.high
+    assert likely.high < 2.5 * middle
+    assert forecast.remaining_tokens_ceiling_90.value < 1.5 * remaining[-1]
+
+
+def test_the_block_probability_follows_the_depth(monkeypatch):
+    """At turn 200 of at most 400, no session of the history has 300 turns left."""
+    cell = _long_corpus(200)
+    for turns, expected in ((300, 0.0), (1, 1.0)):
+        forecast = _forecast(
+            cell,
+            spent=200_000.0,
+            k=200,
+            burn=1000.0,
+            runway=_runway(turns),
+            monkeypatch=monkeypatch,
+        )
+        assert forecast.predicted_block_probability.value == pytest.approx(expected, abs=0.1)
+
+
+def test_early_and_late_turns_are_scored_separately(monkeypatch):
+    """One number for both hid a drift of the early turns behind good late ones."""
+    cell = _long_corpus(100)
+    early, late = (cal.cell_readiness(cell, [], deep=deep) for deep in (False, True))
+    scored = cell[max(cal.MIN_CELL_SESSIONS // 2, 6) :]
+    assert early.scored_points == cal.KMAX * len(scored)
+    assert early.scored_points != late.scored_points
+    assert 5 * len(scored) < late.scored_points < cal.BUCKET_SAMPLES * 15 * len(scored)
+    for readiness in (early, late):
+        assert 40.0 <= readiness.observed_coverage_50 <= 80.0
+    for k, readiness in ((cal.KMAX, early), (cal.KMAX + 1, late)):
+        forecast = _forecast(cell, spent=k * 1000.0, k=k, burn=1000.0, monkeypatch=monkeypatch)
+        assert forecast.coverage.observed == round(readiness.observed_coverage_50 / 100, 4)
+
+
+def _sessions(*groups, model="model-a"):
+    """Groups of (sessions, turns), the oldest first. Each turn has 1,000 tokens."""
+    lengths = [turns for count, turns in groups for _ in range(count)]
+    return [
+        cal.HistorySession(
+            model, "unknown", _HISTORY_END - timedelta(hours=len(lengths) - i), (1000.0,) * turns
+        )
+        for i, turns in enumerate(lengths)
+    ]
+
+
+@pytest.mark.parametrize(
+    "groups, k, known",
+    [
+        # Eight training sessions went beyond the turn, or only seven.
+        (((8, 1_000), (60, 60)), 900, True),
+        (((7, 1_000), (60, 60)), 900, False),
+        # The last turn of a session has nothing left to forecast.
+        (((8, 100), (64, 30)), 99, True),
+        (((8, 100), (64, 30)), 100, False),
+        (((8, 100), (64, 30)), 110, False),
+        # The newest quarter only widens the range. It does not set it.
+        (((60, 20), (8, 200)), 100, False),
+    ],
+)
+def test_there_is_no_forecast_beyond_the_sessions_of_the_cell(monkeypatch, groups, k, known):
+    """The samples of shorter sessions, or of other models, gave a range with confidence."""
+    history = [*_sessions(*groups), *_sessions((40, 2_000), model="model-b")]
+    forecast = _forecast(history, spent=k * 1000.0, k=k, burn=1000.0, monkeypatch=monkeypatch)
+    if known:
+        assert forecast.status is ForecastStatus.AVAILABLE
+    else:
+        assert forecast.status is ForecastStatus.LEARNING
+        assert forecast.remaining_tokens_ceiling_90.value is None
+
+
+def test_the_reason_names_the_depth_and_not_the_number_of_sessions(monkeypatch):
+    """60 sessions are enough, but the reason said that 20 are needed."""
+    for groups, k in ((((60, 20),), 500), (((60, 5),), cal.KMAX + 1)):
+        forecast = _forecast(
+            _sessions(*groups), spent=1e6, k=k, burn=1000.0, monkeypatch=monkeypatch
+        )
+        assert "insufficient samples at this turn depth" in forecast.reason
+    few = _forecast(_sessions((5, 60)), spent=2e4, k=20, burn=1000.0, monkeypatch=monkeypatch)
+    assert few.reason.startswith("learning: 5 session histories")
+
+
+def test_a_drift_of_the_early_turns_counts_until_the_late_ones_are_measured(monkeypatch):
+    """Four late points of recent short sessions gave the flag "stable" and a wide range."""
+    cell = _sessions(
+        *[(1, 20 + i * 37 % 281) for i in range(120)], *[(1, 4 + i % 14) for i in range(60)]
+    )
+    assert cal._replay(cell, [], deep=True).pts50_tail < cal.MIN_SCORED_POINTS // 2
+    for deep in (False, True):
+        assert cal.cell_readiness(cell, [], deep=deep).drift_state is DriftState.DRIFTING
+    forecast = _forecast(cell, spent=16_000.0, k=16, burn=1000.0, monkeypatch=monkeypatch)
+    assert forecast.status is ForecastStatus.LEARNING
+
+
+def test_the_late_turns_have_their_own_drift():
+    """The early turns of the recent sessions cost the same. The late ones cost more each time."""
+    steady = _sessions((180, 120))
+    cell = [
+        replace(s, turn_costs=s.turn_costs[:30] + (1000.0 * 1.1 ** max(0, i - 120),) * 90)
+        for i, s in enumerate(steady)
+    ]
+    assert cal.cell_readiness(cell, [], deep=True).drift_state is DriftState.DRIFTING
+    # Here only the first turns changed, and they are a small part of the late totals.
+    cell = [
+        replace(s, turn_costs=(10.0 * 0.8 ** max(0, i - 120),) * 15 + s.turn_costs[15:])
+        for i, s in enumerate(steady)
+    ]
+    for deep, state in ((False, DriftState.DRIFTING), (True, DriftState.STABLE)):
+        assert cal.cell_readiness(cell, [], deep=deep).drift_state is state
+    assert cal.cell_readiness(steady, [], deep=True).drift_state is DriftState.STABLE
+
+
+def test_one_long_session_does_not_hide_a_drift():
+    """It gives twenty late points."""
+    groups = [(1, 20 + i * 37 % 281) for i in range(120)] + [(1, 4 + i % 14) for i in range(59)]
+    cell = _sessions(*groups, (1, 40))
+    for deep in (False, True):
+        assert cal.cell_readiness(cell, [], deep=deep).drift_state is DriftState.DRIFTING
+
+
+@pytest.mark.parametrize("long, state", [(7, DriftState.STABLE), (8, DriftState.DRIFTING)])
+def test_eight_long_sessions_show_their_own_drift(long, state):
+    old = [(1, 20 + i * 37 % 281) for i in range(120)]
+    cell = _sessions(*old, *[(1, 4 + i % 10) for i in range(60 - long)], (long, 60))
+    assert cal.cell_readiness(cell, []).drift_state is DriftState.STABLE
+    assert cal.cell_readiness(cell, [], deep=True).drift_state is state
+
+
+def test_eight_late_points_are_too_few_for_a_drift(monkeypatch):
+    """The recent sessions do the same work in 16 turns. Eight have one turn more."""
+    cell = _sessions((120, 60), (52, 16), (8, 17))
+    for i, session in enumerate(cell[120:], 120):
+        work = (1000.0,) * 15 + (45_000.0,) + (10.0,) * (session.turns - 16)
+        cell[i] = replace(session, turn_costs=work)
+    asked = []
+    replay = cal._replay
+    monkeypatch.setattr(cal, "_replay", lambda *a, **kw: asked.append(a[1]) or replay(*a, **kw))
+    others = _sessions((40, 60), model="model-b")
+    assert cal.cell_readiness(cell, others, deep=True).drift_state is DriftState.STABLE
+    assert asked == [others, others]
+
+
+@pytest.mark.parametrize("k, same", [(15, False), (16, True), (60, True)])
+def test_other_models_do_not_change_the_range_of_a_long_session(k, same):
+    cell = _sessions((8, 100), (64, 30))
+    others = _sessions((40, 1000), model="model-b")
+    bands = [cal._band_for(cell, pool, k, 0.9) for pool in ([], others)]
+    assert (bands[0] == bands[1]) is same
+    for pool, band in zip(([], others), bands):
+        assert cal._StepBands(cell, cal._pool_near_table(pool)).band(k, 0.9) == band
+
+
+def test_the_expected_turns_of_a_long_session_are_its_own():
+    cell = _sessions((8, 100), (64, 30))
+    others = _sessions((40, 1000), model="model-b")
+    assert cal._expected_turns(cell, others, 60) == (40, 40)
+    assert cal._expected_turns(cell, others, 16) == (14, 14)
+    assert cal._expected_turns(_sessions((8, 100)), others, 16) == (84, 84)
+    assert cal._expected_turns(cell, others, 15) == (15, 15)
+    assert cal._expected_turns(_sessions((8, 5)), others, 15) == (985, 985)
+
+
+def test_one_very_long_session_does_not_set_the_range_of_the_others():
+    short = _long_corpus(40, longest=60)
+    giant = cal.HistorySession("model-a", "unknown", _HISTORY_END, (1000.0,) * 12_000)
+    counts = Counter(bucket for bucket, _ in giant.samples)
+    assert max(counts.values()) == cal.BUCKET_SAMPLES
+    assert all(counts[turn] == 1 for turn in range(1, cal.KMAX))
+    assert cal._last_turn([giant, *short]) < 60
+    assert cal._last_turn([giant] * cal.MIN_BUCKET_SESSIONS) == 11_999
+
+
+def test_each_early_turn_has_its_own_bucket():
+    assert [cal._bucket(k) for k in range(1, 26)] == [*range(1, 16), *[16] * 4, *[17] * 5, 18]
+    assert all(cal._bucket(turn) == bucket for turn, bucket in cal._SAMPLED_TURNS.items())
+    assert cal._bucket(500) < cal._bucket(2_000) < cal._bucket(8_000)
+
+
+def test_the_samples_of_a_bucket_are_spread_over_it():
+    session = cal.HistorySession("m", "e", _HISTORY_END, (1.0,) * 5_000)
+    turns = [round(session.total / math.exp(y)) for _, y in session.samples]
+    assert turns == sorted(set(turns))
+    for turn, following in zip(turns[cal.KMAX :], turns[cal.KMAX + 1 :]):
+        assert following - turn <= max(2, 0.08 * turn)
+
+
+def test_a_cell_of_short_sessions_keeps_a_bucket_for_each_early_turn():
+    short = [cal.HistorySession("m", "e", _HISTORY_END, (1.0,) * 5)] * 30
+    for cell in ([], short[: cal.MIN_BUCKET_SESSIONS - 1], short):
+        assert cal._last_turn(cell) == cal.KMAX
+
+
+@pytest.mark.parametrize("k, borrows", [(15, True), (16, False), (200, False)])
+def test_the_block_probability_of_a_long_session_is_its_own(monkeypatch, k, borrows):
+    """The sessions of this cell end before the limit. Those of another model go on."""
+    cell = [
+        cal.HistorySession("model-a", "unknown", _HISTORY_END, (1000.0,) * turns)
+        for turns in [210] * cal.MIN_BUCKET_SESSIONS + [30] * 20
+    ]
+    pool = [cal.HistorySession("model-b", "unknown", _HISTORY_END, (1000.0,) * 9_000)] * 30
+    for history, crossing in ((cell, False), (cell + pool, borrows)):
+        forecast = _forecast(
+            history,
+            spent=k * 1000.0,
+            k=k,
+            burn=1000.0,
+            runway=_runway(300),
+            monkeypatch=monkeypatch,
+        )
+        assert (forecast.predicted_block_probability.value > 0) is crossing
+
+
+def test_sessions_of_any_length_have_samples():
+    for turns in (0, 1, 2, cal.KMAX, cal.KMAX + 1, cal.KMAX + 2, 20_000):
+        session = cal.HistorySession("m", "e", _HISTORY_END, (1.0,) * turns)
+        assert len(session.samples) >= min(max(0, turns - 1), cal.KMAX)
+    zero = cal.HistorySession("m", "e", _HISTORY_END, (0.0, 0.0, 5.0, 5.0))
+    assert [bucket for bucket, _ in zero.samples] == [3]
