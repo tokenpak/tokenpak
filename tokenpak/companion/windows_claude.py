@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import subprocess
@@ -79,6 +80,19 @@ def status_command() -> str:
     return "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " + encoded
 
 
+_DEFAULT_STATUS_REFRESH_SECONDS = 5
+
+
+def _status_refresh_interval() -> int:
+    raw = (os.environ.get("TOKENPAK_STATUS_REFRESH_SECONDS") or "").strip()
+    if raw:
+        with contextlib.suppress(ValueError):
+            parsed = int(raw)
+            if 1 <= parsed <= 300:
+                return parsed
+    return _DEFAULT_STATUS_REFRESH_SECONDS
+
+
 def configure_native_settings(
     settings: dict,
     config: CompanionConfig,
@@ -118,7 +132,11 @@ def configure_native_settings(
         event: [e for e in entries if e.get("hooks")] for event, entries in hooks.items()
     }
     if status_line:
-        settings["statusLine"] = {"type": "command", "command": status_command()}
+        settings["statusLine"] = {
+            "type": "command",
+            "command": status_command(),
+            "refreshInterval": _status_refresh_interval(),
+        }
 
 
 def main() -> int:

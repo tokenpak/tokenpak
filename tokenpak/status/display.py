@@ -3,11 +3,51 @@
 
 from __future__ import annotations
 
-from tokenpak.core.contracts.session_economics import ForecastStatus, RunwayStatus, ValueState
+import math
+
+from tokenpak.core.contracts.session_economics import (
+    CacheState,
+    ForecastStatus,
+    RunwayStatus,
+    SessionState,
+    ValueState,
+)
 from tokenpak.core.contracts.session_economics_renderer import _cost, _interval, _numeric
 from tokenpak.status.snapshot import StatusSnapshot
 
 WIDTHS = (32, 48, 64, 80, 100, 120, 160, 240)
+
+
+def _format_cache_status(state: SessionState) -> str | None:
+    """Format pure-ASCII Cache Hot/Warm/Expired countdown from session state."""
+    if state.cache_state is CacheState.EXPIRED:
+        return "Cache Expired"
+    if state.cache_state is not CacheState.WARM:
+        return None
+    ttl = state.cache_ttl_seconds
+    idle = state.idle_seconds
+    if (
+        ttl.state is not ValueState.OBSERVED
+        or idle.state is not ValueState.OBSERVED
+        or ttl.value is None
+        or idle.value is None
+        or ttl.value <= 0
+    ):
+        return "Cache Warm"
+    remaining = max(0.0, float(ttl.value) - max(0.0, float(idle.value)))
+    if remaining <= 0.0:
+        return "Cache Expired"
+    ttl_f = float(ttl.value)
+    warm_cutoff = ttl_f * 0.40 if ttl_f <= 600.0 else min(900.0, ttl_f * 0.25)
+    tier = "Warm" if remaining <= warm_cutoff else "Hot"
+    whole = max(1, int(math.ceil(remaining)))
+    if whole >= 3600:
+        countdown = f"{whole // 3600}h{(whole % 3600) // 60:02d}m"
+    elif whole >= 60:
+        countdown = f"{whole // 60}m{whole % 60:02d}s"
+    else:
+        countdown = f"{whole}s"
+    return f"Cache {tier} {countdown}"
 
 
 def render(snapshot: StatusSnapshot, columns: int = 80, pending: str = "") -> str:
@@ -53,6 +93,9 @@ def render(snapshot: StatusSnapshot, columns: int = 80, pending: str = "") -> st
             if recorded.requests_observed < recorded.requests_total:
                 parts.append(f"recorded out {_numeric(recorded.facts.output_tokens)} tokens")
         parts.append(f"spent {_cost(data.facts.cost_usd)}")
+        cache_label = _format_cache_status(data.state)
+        if cache_label:
+            parts.append(cache_label)
         runway = data.runway
         if runway.status is RunwayStatus.AVAILABLE:
             parts.append(f"guard limit ~{runway.turns} turns est")
