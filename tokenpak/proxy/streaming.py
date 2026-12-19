@@ -13,10 +13,13 @@ Merged from proxy/ and agent.proxy/.
 
 import io
 import json
+import logging
 import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # StreamUsage dataclass (merged from agent.proxy.streaming)
@@ -82,7 +85,7 @@ def _extract_sse_usage(sse_bytes: bytes) -> dict[str, object] | None:
 #: The fields that lead to generated text in the answers of all providers.
 _GENERATED = frozenset(
     (
-        *("choices", "candidates", "delta", "message", "content", "content_block", "parts"),
+        *("delta", "message", "content", "parts"),
         *("text", "refusal", "reasoning", "reasoning_content", "thinking", "summary", "code"),
         *("tool_calls", "function", "function_call", "functionCall", "executableCode"),
         *("name", "arguments", "partial_json", "input", "args"),
@@ -95,7 +98,8 @@ def _generated_chars(value: object) -> int:
         return len(value)
     if isinstance(value, list):
         return sum(map(_generated_chars, value))
-    if not isinstance(value, Mapping):
+    # The provider writes the result of a tool that it runs. It is no output.
+    if not isinstance(value, Mapping) or str(value.get("type")).endswith("_tool_result"):
         return 0
     return sum(
         len(json.dumps(part, ensure_ascii=False))
@@ -103,6 +107,8 @@ def _generated_chars(value: object) -> int:
         else _generated_chars(part)
         for name, part in value.items()
         if name in _GENERATED
+        # Some servers send the same reasoning in both fields.
+        and not (name == "reasoning" and value.get("reasoning_content"))
     )
 
 
@@ -113,21 +119,45 @@ def received_output_tokens(answer: bytes, *, streaming: bool) -> int:
     unless the client asks for it, and a stream that stops early has no end.
     Output that the provider does not send, such as hidden reasoning, is missing.
     """
-    chars = 0
+    # The other fields repeat the text, or they are settings of the request.
     if streaming:
-        for event in iter_sse_events(answer):
-            # The other fields repeat the text of the deltas.
-            if isinstance(event, Mapping) and event.get("type") != "response.audio.delta":
-                parts = ("delta", "content_block", "choices", "candidates")
-                chars += _generated_chars({name: event.get(name) for name in parts})
+        messages = iter_sse_events(answer)
+        parts = ("delta", "content_block", "choices", "candidates")
     else:
         try:
-            whole = json.loads(answer)
+            messages = [json.loads(answer)]
         except ValueError:
             return 0
-        if isinstance(whole, Mapping):
-            chars = _generated_chars(whole) + _generated_chars(whole.get("output"))
+        parts = ("choices", "candidates", "content", "output")
+    chars = sum(
+        _generated_chars([message.get(name) for name in parts])
+        for message in messages
+        if isinstance(message, Mapping) and message.get("type") != "response.audio.delta"
+    )
     return (chars + 3) // 4
+
+
+def decode_received(received: bytes, encoding: str) -> bytes:
+    """Decode a stream that can stop at any byte. Return ``b""`` for unreadable data."""
+    import httpx
+
+    try:
+        return httpx.Response(200, headers={"Content-Encoding": encoding}, content=received).content
+    except Exception:
+        if encoding.strip().lower() != "zstd":
+            return b""
+    # httpx refuses zstd data without an end, unlike gzip data.
+    decoded = b""
+    try:
+        import zstandard
+
+        while received:
+            frame = zstandard.ZstdDecompressor().decompressobj()
+            decoded += frame.decompress(received)
+            received = frame.unused_data
+    except Exception:
+        logger.debug("zstd stream is not readable", exc_info=True)
+    return decoded
 
 
 def _usage_int(usage: Mapping[str, object], *names: str) -> int | None:

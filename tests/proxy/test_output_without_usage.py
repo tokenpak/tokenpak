@@ -14,9 +14,13 @@ from contextlib import closing
 
 import httpx
 import pytest
+import zstandard
 
+from tokenpak.core.contracts.session_economics import PriceFreshness, RateProvenance, ValueState
 from tokenpak.proxy import circuit_breaker, server
 from tokenpak.proxy import monitor as monitor_module
+from tokenpak.proxy.session_forecast import _build_session_economics
+from tokenpak.proxy.session_forecast_calibration import _row_total
 from tokenpak.proxy.streaming import received_output_tokens
 
 CLAUDE = "https://api.anthropic.com/v1/messages"
@@ -108,6 +112,22 @@ ANSWERS = {
         "local_usage_rate_estimate",
     ),
     "gemini": (GEMINI, False, json.dumps(GEMINI_WHOLE).encode(), 1000, "local_usage_rate_estimate"),
+    "gemini, OpenAI form": (
+        GEMINI.partition("/models")[0] + "/openai/chat/completions",
+        False,
+        json.dumps({**CHAT_WHOLE, "usage": CHAT_USAGE["usage"]}).encode(),
+        77,
+        "local_usage_rate_estimate",
+    ),
+    "chat, the provider counts no output": (
+        CHAT,
+        False,
+        json.dumps(
+            {**CHAT_WHOLE, "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5}}
+        ).encode(),
+        0,
+        "provider_usage_rate_estimate",
+    ),
 }
 
 
@@ -140,23 +160,30 @@ def world(tmp_path, monkeypatch, forwarding_proxy):
     class World:
         port = proxy.port
         breakers = registry.all_statuses
+        ledger = tmp_path / "monitor.db"
 
         @staticmethod
-        def give(parts, kind="text/event-stream", **headers):
+        def give(parts, kind="text/event-stream", *, status=200, **headers):
             answers.append(
                 lambda: httpx.Response(
-                    200, stream=Parts(parts), headers={"content-type": kind, **headers}
+                    status, stream=Parts(parts), headers={"content-type": kind, **headers}
                 )
             )
 
         @staticmethod
-        def row():
-            assert proxy.monitor.flush(timeout=5)
-            with closing(sqlite3.connect(ledger)) as connection:
-                return connection.execute(
-                    "SELECT output_tokens, provider_output_tokens, cost_basis,"
-                    " estimated_cost > 0 FROM requests"
-                ).fetchall()
+        def rows(count=1):
+            """The ledger. The proxy writes a row after the client has the answer."""
+            until = time.monotonic() + 20
+            while True:
+                assert proxy.monitor.flush(timeout=5)
+                with closing(sqlite3.connect(ledger)) as connection:
+                    rows = connection.execute(
+                        "SELECT output_tokens, provider_output_tokens, cost_basis,"
+                        " estimated_cost > 0 FROM requests"
+                    ).fetchall()
+                if len(rows) >= count or time.monotonic() > until:
+                    return rows
+                time.sleep(0.05)
 
     yield World
     proxy.stop()
@@ -168,7 +195,7 @@ def world(tmp_path, monkeypatch, forwarding_proxy):
         monitor_module._DB_CONNECTION_PATH = None
 
 
-def ask(port, url, stream, **options):
+def ask(port, url, stream, session="other"):
     model = "claude-sonnet-4-6" if url == CLAUDE else "gpt-5.4"
     body = {"model": model, "max_tokens": 9000, "stream": stream}
     body["messages"] = [{"role": "user", "content": "hello"}]
@@ -178,6 +205,7 @@ def ask(port, url, stream, **options):
         body = {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
     client = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     headers = {"Content-Type": "application/json", "Authorization": "Bearer synthetic"}
+    headers["X-TokenPak-Session"] = session
     client.request("POST", url, json.dumps(body).encode(), headers)
     return client
 
@@ -190,15 +218,148 @@ def test_the_ledger_has_the_output(name, world):
         answer = client.getresponse()
         assert (answer.status, answer.read()) == (200, body)
     reported = output if basis.startswith("provider") else None
-    assert world.row() == [(output, reported, basis, 1)]
+    assert world.rows() == [(output, reported, basis, 1)]
 
 
-def test_a_compressed_stream_without_an_end(world):
-    body = gzip.compress(sse(START, *[claude_delta()] * 10))[:-8]
-    world.give([body], **{"content-encoding": "gzip"})
+def zstd_without_an_end(*parts):
+    """Each part is readable when it arrives. The last frame has no end."""
+    frames = [zstandard.ZstdCompressor().compress(part) for part in parts[:-1]]
+    last = zstandard.ZstdCompressor().compressobj()
+    end = last.compress(parts[-1]) + last.flush(zstandard.COMPRESSOBJ_FLUSH_BLOCK)
+    return b"".join(frames) + end
+
+
+HALF = sse(*[claude_delta()] * 5)
+COMPRESSED = {
+    "gzip": ("gzip", gzip.compress(sse(START) + HALF + HALF)[:-8]),
+    "zstd": ("zstd", zstd_without_an_end(sse(START) + HALF + HALF)),
+    "zstd, two frames": ("zstd", zstd_without_an_end(sse(START) + HALF, HALF)),
+    "zstd, then other data": (
+        "ZSTD",
+        zstandard.ZstdCompressor().compress(sse(START) + HALF + HALF) + b"other data",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", COMPRESSED)
+def test_a_compressed_stream_without_an_end(world, name):
+    encoding, body = COMPRESSED[name]
+    world.give([body], **{"content-encoding": encoding})
     with closing(ask(world.port, CLAUDE, True)) as client:
         assert client.getresponse().read() == body
-    assert world.row() == [(1000, None, "mixed_usage_rate_estimate", 1)]
+    assert world.rows() == [(1000, None, "mixed_usage_rate_estimate", 1)]
+
+
+def test_a_compressed_stream_that_is_not_readable_has_no_output(world):
+    world.give([b"not compressed"], **{"content-encoding": "zstd"})
+    with closing(ask(world.port, CLAUDE, True)) as client:
+        assert client.getresponse().read() == b"not compressed"
+    assert world.rows() == [(0, None, "local_usage_rate_estimate", 1)]
+
+
+def test_a_refused_answer_has_no_output(world):
+    world.give([json.dumps({"content": TEXT}).encode()], "application/json", status=400)
+    with closing(ask(world.port, CLAUDE, False)) as client:
+        assert client.getresponse().status == 400
+    assert world.rows() == [(0, None, "non_success_cost_unmeasured", 0)]
+
+
+def test_an_answer_that_is_too_deep_is_no_failure_of_the_provider(world):
+    """Six failures in a row would block the provider for a minute."""
+    content = TEXT
+    for _ in range(1500):
+        content = [content]
+    body = json.dumps({"content": content, "usage": {"input_tokens": 5}}).encode()
+    for _ in range(6):
+        world.give([body], "application/json")
+        with closing(ask(world.port, CLAUDE, False)) as client:
+            assert client.getresponse().status == 200
+    assert len(world.rows(6)) == 6
+    assert [breaker["failures_in_window"] for breaker in world.breakers().values()] == [0]
+
+
+def test_the_forecast_history_has_the_output_of_a_stopped_answer():
+    counts = {
+        "provider_usage_provider": "anthropic",
+        "provider_input_tokens": 50,
+        "provider_output_tokens": None,
+        "provider_cache_read_tokens": 7,
+        "provider_cache_creation_tokens": 0,
+        "input_tokens": 57,
+        "output_tokens": 1000,
+        "cache_read_tokens": 7,
+        "cache_creation_tokens": 0,
+    }
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.row_factory = sqlite3.Row
+        columns = ", ".join(f"? AS {name}" for name in counts)
+        row = connection.execute(f"SELECT {columns}", tuple(counts.values())).fetchone()
+        assert _row_total(row) == 1057
+
+
+def test_a_stopped_answer_does_not_hide_the_use_of_its_session(world):
+    usage = {"input_tokens": 1000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+    start = {**START, "message": {**START["message"], "usage": {**usage, "output_tokens": 3}}}
+    deltas = [claude_delta()] * 10
+    whole, stopped = sse(start, *deltas, END, {"type": "message_stop"}), sse(start, *deltas)
+
+    def economics(turns):
+        rates = RateProvenance("1", "2026-01-01T00:00:00+00:00", "test", PriceFreshness.FRESH)
+        assert len(world.rows(turns)) == turns
+        return _build_session_economics(
+            "session", monitor_db_path=str(world.ledger), rate_provenance=rates
+        )
+
+    for body in (whole, whole):
+        world.give([body])
+        with closing(ask(world.port, CLAUDE, True, session="session")) as client:
+            client.getresponse().read()
+    before = economics(2)
+    assert before.facts.output_tokens.value == 2 * 1234
+    for body in (stopped, whole):
+        world.give([body])
+        with closing(ask(world.port, CLAUDE, True, session="session")) as client:
+            client.getresponse().read()
+    after = economics(4)
+    # A fact is a count of the provider, and one is missing.
+    assert after.facts.output_tokens.state is ValueState.UNAVAILABLE
+    assert after.recorded_usage.facts.output_tokens.value == 3 * 1234
+    assert after.facts.input_tokens.value == 4000
+    assert after.facts.cost_usd.state is ValueState.ESTIMATED
+    # $3 and $15 for a million tokens
+    assert after.facts.cost_usd.value == pytest.approx((4000 * 3 + 4702 * 15) / 1e6)
+    assert after.state.context_tokens.value == 1000
+    burn = after.state.burn_tokens_per_turn
+    assert (burn.state, before.state.burn_tokens_per_turn.state) == (
+        ValueState.ESTIMATED,
+        ValueState.OBSERVED,
+    )
+    assert 2000 < burn.value < 2234
+    assert after.state.burn_usd_per_turn.state is ValueState.ESTIMATED
+    assert after.runway.status == before.runway.status
+
+
+@pytest.mark.parametrize("wait_for_headers", [True, False])
+def test_a_client_that_stops_before_the_first_part(wait_for_headers, world):
+    """The part that the client does not read has the input count of the provider."""
+    gone = threading.Event()
+
+    def parts():
+        assert gone.wait(20)
+        for _ in range(200):
+            yield sse(START, *[claude_delta()] * 10)
+            time.sleep(0.01)
+
+    world.give(parts())
+    client = ask(world.port, CLAUDE, True)
+    if wait_for_headers:
+        client.getresponse().close()
+    client.close()
+    gone.set()
+    [(output, reported, basis, _)] = world.rows()
+    assert (reported, basis) == (None, "mixed_usage_rate_estimate")
+    assert output >= 1000
+    assert [breaker["failures_in_window"] for breaker in world.breakers().values()] == [0]
 
 
 def response_delta(kind):
@@ -215,7 +376,9 @@ EVENTS = {
     "chat refusal": (chat_delta(refusal=PIECE), 100),
     "chat reasoning": (chat_delta(reasoning_content=PIECE), 100),
     "chat reasoning, other name": (chat_delta(reasoning=PIECE, reasoning_details=[PIECE]), 100),
+    "chat reasoning, both names": (chat_delta(reasoning=PIECE, reasoning_content=PIECE), 100),
     "chat tool call": (chat_delta(tool_calls=[CALL]), 101),
+    "chat tool call, old form": (chat_delta(function_call=CALL["function"]), 101),
     "chat log probabilities": (
         {"choices": [{"delta": {"content": PIECE}, "logprobs": {"content": [{"text": PIECE}]}}]},
         100,
@@ -235,6 +398,18 @@ EVENTS = {
         {"candidates": [{"content": {"parts": [{"functionCall": {"args": {"a": PIECE}}}]}}]},
         103,
     ),
+    "gemini code": (
+        {"candidates": [{"content": {"parts": [{"executableCode": {"code": PIECE}}]}}]},
+        100,
+    ),
+    "claude tool without input": (
+        {"type": "content_block_start", "content_block": {"name": PIECE, "input": {}}},
+        100,
+    ),
+    "claude tool input in another script": (
+        {"type": "content_block_start", "content_block": {"input": {"a": "é" * 392}}},
+        101,
+    ),
     "no event": ([PIECE], 0),
 }
 
@@ -243,6 +418,41 @@ EVENTS = {
 def test_the_generated_text_of_an_event_counts_one_time(name):
     event, tokens = EVENTS[name]
     assert received_output_tokens(sse(event), streaming=True) == tokens
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "web_fetch_tool_result", "content": {"content": {"data": TEXT}, "url": TEXT}},
+        {"type": "mcp_tool_result", "content": [{"type": "text", "text": TEXT}]},
+        {"type": "text_editor_code_execution_tool_result", "content": {"content": TEXT}},
+        {"type": "advisor_tool_result", "content": {"text": TEXT}},
+    ],
+    ids=lambda block: block["type"],
+)
+def test_the_result_of_a_tool_is_no_output(block):
+    start = {"type": "content_block_start", "content_block": block}
+    assert received_output_tokens(sse(claude_delta(), start), streaming=True) == 100
+    answer = json.dumps({"content": [{"type": "text", "text": PIECE}, block]}).encode()
+    assert received_output_tokens(answer, streaming=False) == 100
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"status": "queued", "output": [], "usage": None, "reasoning": {"summary": "detailed"}},
+        {"object": "error", "message": TEXT, "code": 400},
+    ],
+    ids=["settings", "error"],
+)
+def test_the_other_fields_of_an_answer_are_no_output(answer):
+    assert received_output_tokens(json.dumps(answer).encode(), streaming=False) == 0
+
+
+def test_the_summary_of_reasoning_is_output():
+    item = {"type": "reasoning", "summary": [{"type": "summary_text", "text": PIECE}]}
+    body = json.dumps({"output": [item, {"type": "code_interpreter_call", "code": PIECE}]})
+    assert received_output_tokens(body.encode(), streaming=False) == 200
 
 
 def test_the_results_of_tools_in_an_answer_are_no_output():
@@ -294,10 +504,7 @@ def test_a_client_that_stops_reading_is_no_failure_of_the_provider(read_all, wor
     client.close()
     connection.close()
     gone.set()
-    until = time.monotonic() + 20
-    while not (rows := world.row()) and time.monotonic() < until:
-        time.sleep(0.05)
-    [(output, reported, basis, _)] = rows
+    [(output, reported, basis, _)] = world.rows()
     assert len(sent) < 5000, "the proxy stops to read the answer"
     assert (reported, basis) == (None, "mixed_usage_rate_estimate")
     assert 1000 <= output <= 1000 + 100 * len(sent)
