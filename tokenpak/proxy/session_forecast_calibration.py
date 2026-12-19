@@ -907,7 +907,12 @@ def cell_readiness(
         if n > RECENT_WINDOW:
             # Score the full-history fit on the recent tail only: if the
             # accumulated model no longer covers recent sessions, forget.
-            if m.cov50_tail is not None and m.pts50_tail >= MIN_SCORED_POINTS // 2:
+            # One long session gives many late points, so the sessions count there.
+            long = sum(s.turns > KMAX + 1 for s in cell_sessions[-RECENT_WINDOW:])
+            enough = m.pts50_tail >= MIN_SCORED_POINTS // 2
+            if deep and long < MIN_BUCKET_SESSIONS:
+                enough = False
+            if m.cov50_tail is not None and enough:
                 shortfall = (TARGET_50 * 100.0) - m.cov50_tail
                 drift = DriftState.DRIFTING if shortfall > DRIFT_TOLERANCE else DriftState.STABLE
             elif deep:
@@ -926,6 +931,8 @@ def _expected_turns(
     k: int,
 ) -> tuple[int, int] | None:
     """Central-50% remaining-turn interval from inactive-session lengths."""
+    if k > KMAX:
+        pool_sessions = ()  # like the tokens: only sessions of this model and effort
     remaining = [s.turns - k for s in cell_sessions if s.turns > k]
     weight = POOL_STRENGTH / (len(remaining) + POOL_STRENGTH)
     borrow = [s.turns - k for s in pool_sessions if s.turns > k]

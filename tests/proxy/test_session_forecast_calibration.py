@@ -697,6 +697,46 @@ def test_the_late_turns_have_their_own_drift():
     assert cal.cell_readiness(steady, [], deep=True).drift_state is DriftState.STABLE
 
 
+def test_one_long_session_does_not_hide_a_drift():
+    """It gives twenty late points."""
+    groups = [(1, 20 + i * 37 % 281) for i in range(120)] + [(1, 4 + i % 14) for i in range(59)]
+    cell = _sessions(*groups, (1, 40))
+    for deep in (False, True):
+        assert cal.cell_readiness(cell, [], deep=deep).drift_state is DriftState.DRIFTING
+
+
+@pytest.mark.parametrize("long, state", [(7, DriftState.STABLE), (8, DriftState.DRIFTING)])
+def test_eight_long_sessions_show_their_own_drift(long, state):
+    old = [(1, 20 + i * 37 % 281) for i in range(120)]
+    cell = _sessions(*old, *[(1, 4 + i % 10) for i in range(60 - long)], (long, 60))
+    assert cal.cell_readiness(cell, []).drift_state is DriftState.STABLE
+    assert cal.cell_readiness(cell, [], deep=True).drift_state is state
+
+
+def test_eight_late_points_are_too_few_for_a_drift(monkeypatch):
+    """The recent sessions do the same work in 16 turns. Eight have one turn more."""
+    cell = _sessions((120, 60), (52, 16), (8, 17))
+    for i, session in enumerate(cell[120:], 120):
+        work = (1000.0,) * 15 + (45_000.0,) + (10.0,) * (session.turns - 16)
+        cell[i] = replace(session, turn_costs=work)
+    asked = []
+    replay = cal._replay
+    monkeypatch.setattr(cal, "_replay", lambda *a, **kw: asked.append(a[1]) or replay(*a, **kw))
+    others = _sessions((40, 60), model="model-b")
+    assert cal.cell_readiness(cell, others, deep=True).drift_state is DriftState.STABLE
+    assert asked == [others, others]
+
+
+def test_the_expected_turns_of_a_long_session_are_its_own():
+    cell = _sessions((8, 100), (64, 30))
+    others = _sessions((40, 1000), model="model-b")
+    assert cal._expected_turns(cell, others, 60) == (40, 40)
+    assert cal._expected_turns(cell, others, 16) == (14, 14)
+    assert cal._expected_turns(_sessions((8, 100)), others, 16) == (84, 84)
+    assert cal._expected_turns(cell, others, 15) == (15, 15)
+    assert cal._expected_turns(_sessions((8, 5)), others, 15) == (985, 985)
+
+
 def test_one_very_long_session_does_not_set_the_range_of_the_others():
     short = _long_corpus(40, longest=60)
     giant = cal.HistorySession("model-a", "unknown", _HISTORY_END, (1000.0,) * 12_000)
