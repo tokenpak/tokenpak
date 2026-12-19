@@ -6,7 +6,8 @@ https://ai.google.dev/gemini-api/docs/tokens
 https://ai.google.dev/gemini-api/docs/media-resolution
 https://ai.google.dev/gemini-api/docs/document-processing
 https://ai.google.dev/gemini-api/docs/image-understanding
-https://ai.google.dev/gemini-api/docs/thinking?generate-content=true
+https://ai.google.dev/gemini-api/docs/video-understanding
+https://ai.google.dev/api/generate-content
 """
 
 from __future__ import annotations
@@ -16,7 +17,14 @@ import re
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from .media import _UNKNOWN_IMAGE, _decode, _pdf_pages, audio_size, image_dimensions
+from .media import (
+    _UNKNOWN_IMAGE,
+    _decode,
+    _pdf_pages,
+    audio_size,
+    binary_allowance,
+    image_dimensions,
+)
 
 __all__: list[str] = []
 
@@ -61,13 +69,22 @@ def _level(*settings: object) -> str:
     return next((found[1] for found in levels if found), "")
 
 
-def _number(value: object) -> int:
-    """A positive whole number, or 0. Google also accepts ``"77"`` and ``77.0``."""
+def _number(value: object) -> float:
+    """A positive number, or 0. Google also accepts ``"77"`` for 77."""
     try:
         number = float(value) if isinstance(value, (int, float, str)) else 0.0
     except (ValueError, OverflowError):
-        return 0
-    return int(min(number, 1e9)) if number > 0 else 0
+        return 0.0
+    return min(number, 1e9) if number > 0 else 0.0
+
+
+def _clip(part: dict[str, Any]) -> tuple[float, float]:
+    """The seconds of a video that the model gets, and the frames of each second."""
+    clip = _get(part, "videoMetadata")
+    clip = clip if isinstance(clip, dict) else {}
+    offsets = (str(_get(clip, name)).removesuffix("s") for name in ("startOffset", "endOffset"))
+    start, end = map(_number, offsets)
+    return (end - start if end > start else _UNKNOWN_SECONDS), _number(clip.get("fps")) or 1.0
 
 
 def _block(part: object, level: object = None) -> object:
@@ -86,19 +103,25 @@ def _block(part: object, level: object = None) -> object:
                 "type": FILE,
                 "mime": str(_get(file, "mimeType") or ""),
                 "level": _level(_get(part, "mediaResolution"), level),
+                "clip": _clip(part),
             }
     signature = ("thoughtSignature", "thought_signature")
     return {"type": _JSON, "part": {k: v for k, v in part.items() if k not in signature}}
 
 
-def _blocks(parts: object, level: object) -> list[object]:
-    """The parts of one content. A signature that comes with a part is a block of its own."""
-    blocks = []
-    for part in _items(parts):
+def _message(content: object, level: object) -> dict[str, Any]:
+    """One content. A signature that comes with a part is a block of its own."""
+    if not isinstance(content, dict):
+        content = {"parts": [content]}
+    blocks: list[object] = []
+    for part in _items(content.get("parts")):
         blocks.append(_block(part, level))
         if isinstance(part, dict) and (signature := _get(part, "thoughtSignature")):
             blocks.append({"type": FILE, "mime": _SIGNATURE, "data": signature})
-    return blocks
+    role = content.get("role") or "user"
+    if role not in ("user", "model"):  # "function" has results, not words of the user
+        blocks = [{"type": "tool_result", "content": blocks}]
+    return {"role": "assistant" if role == "model" else "user", "content": blocks}
 
 
 def guard_view(request: dict[str, Any]) -> dict[str, Any]:
@@ -112,21 +135,14 @@ def guard_view(request: dict[str, Any]) -> dict[str, Any]:
     options = _get(request, "generationConfig")
     options = options if isinstance(options, dict) else {}
     view = {key: value for key, value in request.items() if key != "contents"}
-    view["messages"] = [
-        {
-            "role": "assistant" if content.get("role") == "model" else "user",
-            "content": _blocks(content.get("parts"), _get(options, "mediaResolution")),
-        }
-        for content in (
-            item if isinstance(item, dict) else {"parts": [item]}
-            for item in _items(request["contents"])
-        )
-    ]
+    level = _get(options, "mediaResolution")
+    view["messages"] = [_message(content, level) for content in _items(request["contents"])]
     system = _get(request, "systemInstruction")
     view["system"] = _items(system.get("parts") if isinstance(system, dict) else system)
     view["tools"] = _items(request.get("tools"))
-    view["max_tokens"] = _number(_get(options, "maxOutputTokens"))
-    view["n"] = _number(_get(options, "candidateCount"))
+    for name, option in (("max_tokens", "maxOutputTokens"), ("n", "candidateCount")):
+        if number := int(_number(_get(options, option))):
+            view[name] = number
     return view
 
 
@@ -137,7 +153,7 @@ def file_size(block: dict[str, Any], model: str) -> tuple[int, int]:
     """
     data = block.get("data")
     if block["mime"] == _SIGNATURE:
-        # Google bills a signature as input, and does not say how many tokens it has.
+        # It is a part of the input, and Google does not say how many tokens it has.
         return 0, len(str(data)) // 4
     kind = block["mime"].lower().partition("/")[0]
     if isinstance(data, str):
@@ -153,8 +169,7 @@ def file_size(block: dict[str, Any], model: str) -> tuple[int, int]:
             return _IMAGE_TOKENS.get(level, 1_120), 0
         if level in _OLDER_IMAGE_TOKENS:
             return _OLDER_IMAGE_TOKENS[level], 0
-        # Google's pages do not agree: 258 tokens for an image, about 2,048, or 258 for each
-        # tile. A side of a tile has 768 pixels, or the short side of the image / 1.5.
+        # Google's pages do not agree: 258 tokens for an image, or 258 for each tile. A side of a tile has 768 pixels, or the short side of the image / 1.5.
         size = image_dimensions(data)
         width, height = size or _UNKNOWN_IMAGE
         side = min(max(256, int(min(width, height) / 1.5)), 768)
@@ -165,13 +180,16 @@ def file_size(block: dict[str, Any], model: str) -> tuple[int, int]:
         if data:
             known, rest = audio_size({"input_audio": {"data": data}})
             return (known, rest) if kind == "audio" else (0, known + rest)
-        frame = 258 if older else 280 if level == "HIGH" else 70
-        return 0, _UNKNOWN_SECONDS * (32 + (frame if kind == "video" else 0))
+        seconds, frames = block["clip"]
+        frame = (66 if level == "LOW" else 258) if older else 280 if level == "HIGH" else 70
+        return 0, math.ceil(seconds * (32 + (frames * frame if kind == "video" else 0)))
     raw = _decode(data, _INLINE_BYTES)
     page = 258 if older else _PAGE_TOKENS.get(level, 560)
-    if raw and b"%PDF-" not in raw[:1024] and b"\0" not in raw:
-        return len(raw) // 4, 0
-    fewest, most = _pdf_pages(raw) if b"%PDF-" in raw[:1024] else (0, 0)
+    if raw and b"%PDF-" not in raw[:1024]:
+        if b"\0" not in raw:
+            return len(raw) // 4, 0
+        return 0, binary_allowance(raw, _MOST_PAGES * page)
+    fewest, most = _pdf_pages(raw) if raw else (0, 0)
     if not most:
         return 0, _MOST_PAGES * page
     return fewest * page, (most - fewest) * page

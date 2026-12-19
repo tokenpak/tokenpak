@@ -1208,6 +1208,28 @@ def test_content_that_the_provider_fills_in_keeps_the_old_count(cfg, field, valu
     assert outcome.decision.risk.projected_input_tokens >= 950_000
 
 
+@pytest.mark.parametrize("stored", ["item-1", "prompt-1", "prompt-2"])
+def test_a_request_without_the_stored_content_does_not_have_its_count(cfg, stored):
+    """Otherwise the guard refuses it for good, as larger than the context window."""
+    model = "gpt-4.1"
+
+    def request_with(name, text):
+        body = {"model": model, "input": [_user(text)]}
+        if name == "item-1":
+            body["input"].insert(0, {"type": "item_reference", "id": name})
+        elif name:
+            body["prompt"] = {"id": name}
+        return body
+
+    text = "x" * 1_300_000  # 325,000 tokens
+    complete(request_with(stored, "short"), 700_000, provider="openai")
+    assert run(request_with(None, text), cfg).kind == "forward"
+    assert run(request_with(None, "short" + text), cfg).kind == "forward"
+    same = "item-1" if stored == "item-1" else "prompt-1"
+    held = run(request_with(same, text), cfg).kind != "forward"
+    assert held == (stored == same)
+
+
 @pytest.mark.parametrize("more", [[{"type": "item_reference", "id": "item-1"}], "prompt"])
 def test_a_reference_keeps_the_old_count_next_to_much_text(cfg, more):
     """The ratio does not show it when the request held much text as well."""
