@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: Apache-2.0
+"""A request without a key gets the key that the user configured, and a web page does not."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from tokenpak.creds.model import KIND_API_KEY, REFRESH_NONE, Credential
+from tokenpak.proxy import config
+from tokenpak.proxy.custom_providers import CustomProvider
+
+CHAT = ("/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "x"}]})
+RESPONSES = ("/responses", {"model": "m", "input": "x"})
+MESSAGES = ("/messages", {**CHAT[1], "max_tokens": 5})
+GEMINI = ("/models/m:generateContent", {"contents": [{"role": "user", "parts": [{"text": "x"}]}]})
+BEARER = {"authorization": "Bearer configured"}
+FORMATS = {
+    "openai-chat": (CHAT, BEARER),
+    "openai-responses": (RESPONSES, BEARER),
+    "anthropic-messages": (MESSAGES, {"x-api-key": "configured"}),
+    "google-generative-ai": (GEMINI, {"x-goog-api-key": "configured"}),
+}
+WEB_PAGES = [{"Origin": "https://page.test"}, {"Sec-Fetch-Site": "cross-site"}]
+NAMES = ("authorization", "x-api-key", "x-goog-api-key")
+
+
+def _credentials(request):
+    return {name: request.headers[name] for name in NAMES if name in request.headers}
+
+
+@pytest.fixture
+def gateway(monkeypatch, request):
+    """``start(format, api_key_env)``: a proxy that knows one custom provider."""
+
+    def start(wire_format="openai-chat", api_key_env="GATEWAY_KEY"):
+        endpoint = "https://gateway.test/v1"
+        provider = CustomProvider("gateway", endpoint, wire_format, api_key_env, "gateway.test")
+        monkeypatch.setattr(config, "CUSTOM_PROVIDER_ROUTES", {"custom-gateway": endpoint})
+        monkeypatch.setattr(config, "CUSTOM_PROVIDER_HOSTS", {endpoint: "custom-gateway"})
+        monkeypatch.setattr(config, "REGISTERED_CUSTOM_PROVIDERS", [provider])
+        monkeypatch.setenv("GATEWAY_KEY", "configured")
+        proxy = request.getfixturevalue("recording_proxy")
+        proxy._intercept_hosts = {"gateway.test"}
+        path, body = FORMATS[wire_format][0]
+        proxy.ask = lambda headers=None: proxy.send("POST", endpoint + path, body, headers)
+        return proxy
+
+    return start
+
+
+@pytest.mark.parametrize("wire_format", FORMATS)
+def test_a_request_without_a_key_gets_the_key_of_the_custom_provider(gateway, wire_format):
+    proxy = gateway(wire_format)
+    response = proxy.ask()
+    assert response.status == 200, response.body
+    assert [_credentials(request) for request in proxy.received] == [FORMATS[wire_format][1]]
+
+
+def test_the_key_of_the_client_wins(gateway):
+    proxy = gateway()
+    assert proxy.ask({"Authorization": "Bearer own"}).status == 200
+    assert [_credentials(request) for request in proxy.received] == [
+        {"authorization": "Bearer own"}
+    ]
+
+
+def test_the_refusal_names_a_configured_key_that_is_not_set(gateway, monkeypatch):
+    proxy = gateway()
+    monkeypatch.delenv("GATEWAY_KEY")
+    response = proxy.ask()
+    assert (response.status, proxy.received) == (401, [])
+    error = json.loads(response.body)["error"]
+    assert error["type"] == "authentication_error"
+    assert "The key GATEWAY_KEY of this provider is not set." in error["message"]
+
+
+def test_a_provider_that_needs_no_key_gets_the_request(gateway):
+    proxy = gateway(api_key_env="")
+    assert proxy.ask().status == 200
+    assert [_credentials(request) for request in proxy.received] == [{}]
+    # A credential in a wrong form is an error of the client, as before.
+    assert proxy.ask({"Authorization": "Token x"}).status == 401
+    assert len(proxy.received) == 1
+
+
+@pytest.mark.parametrize("page", WEB_PAGES, ids=["origin", "sec-fetch-site"])
+@pytest.mark.parametrize("api_key_env", ["GATEWAY_KEY", ""])
+def test_a_web_page_gets_no_configured_key(gateway, api_key_env, page):
+    proxy = gateway(api_key_env=api_key_env)
+    response = proxy.ask(page)
+    assert (response.status, proxy.received) == (401, [])
+    assert b"GATEWAY_KEY" not in response.body
+    # Also not for a request that the proxy does not read, such as a file.
+    assert proxy.send("POST", "https://gateway.test/v1/files", {}, page).status == 200
+    assert [_credentials(request) for request in proxy.received] == [{}]
+
+
+ANTHROPIC = "https://api.anthropic.com/v1/messages"
+GOOGLE = "https://generativelanguage.googleapis.com/v1beta/models/m:generateContent"
+
+
+@pytest.fixture
+def router(recording_proxy, monkeypatch):
+    """The credential router is on and knows one key for each provider."""
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "1")
+    known = [
+        Credential(name, name, KIND_API_KEY, "test", "user-config", REFRESH_NONE, secret_ref=name)
+        for name in ("anthropic", "google")
+    ]
+    monkeypatch.setattr("tokenpak.creds.router.discover_all", lambda: known)
+    monkeypatch.setattr("tokenpak.creds.router.load_rules", list)
+    monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: "configured")
+    return recording_proxy
+
+
+@pytest.mark.parametrize(
+    ("url", "wire_format"),
+    [(ANTHROPIC, "anthropic-messages"), (GOOGLE, "google-generative-ai")],
+    ids=["anthropic", "google"],
+)
+def test_the_credential_router_supplies_the_key(router, monkeypatch, url, wire_format):
+    (_, body), expected = FORMATS[wire_format]
+    router._intercept_hosts = None
+    headers = {"X-Tokenpak-Credential": wire_format.split("-")[0]}
+    response = router.send("POST", url, body, headers)
+    assert response.status == 200, response.body
+    assert [_credentials(request) for request in router.received] == [expected]
+
+    for page in WEB_PAGES:
+        assert router.send("POST", url, body, {**headers, **page}).status == 401
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "0")
+    assert router.send("POST", url, body, headers).status == 401
+    assert len(router.received) == 1
+
+
+CODEX = "https://chatgpt.com/backend-api/codex"
+
+
+def test_the_codex_login_is_not_for_every_program(recording_proxy, monkeypatch):
+    login = ("codex-login", "account")
+    monkeypatch.setattr("tokenpak.proxy.server._load_codex_credentials", lambda: login)
+    path, body = RESPONSES
+    assert recording_proxy.send("POST", CODEX + path, body).status == 401
+    assert recording_proxy.received == []
+    for page in WEB_PAGES:
+        recording_proxy.send("POST", CODEX + "/other", {}, page)
+    assert [_credentials(request) for request in recording_proxy.received] == [{}, {}]
+
+
+@pytest.mark.parametrize("value", ["application/json", "application/json; charset=utf-8"])
+def test_anthropic_gets_the_content_type(recording_proxy, value):
+    headers = {"x-api-key": "own", "anthropic-version": "2023-06-01", "Content-Type": value}
+    assert recording_proxy.send("POST", ANTHROPIC, MESSAGES[1], headers).status == 200
+    (request,) = recording_proxy.received
+    assert request.headers.get_list("content-type") == [value]

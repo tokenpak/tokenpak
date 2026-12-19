@@ -4,15 +4,12 @@
 from __future__ import annotations
 
 import asyncio
-import http.client
 import json
 import time
 
 import httpx
 import pytest
 
-from tokenpak.proxy import circuit_breaker
-from tokenpak.proxy import monitor as monitor_module
 from tokenpak.proxy.url_credentials import take_google_key, without_credentials
 
 KEY = "AIzaTESTKEY"
@@ -48,50 +45,9 @@ def _answer(request):
 
 
 @pytest.fixture
-def proxy(tmp_path, monkeypatch, forwarding_proxy):
-    """``send(method, url, body, headers)`` through a real proxy, and what the provider got."""
-    monkeypatch.setattr(
-        circuit_breaker, "_registry", circuit_breaker.CircuitBreakerRegistry(), raising=True
-    )
-    config = tmp_path / "config.json"
-    config.write_text(json.dumps({"spend_guard": {"enabled": False}}))
-    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("TOKENPAK_CONFIG", str(config))
-    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "0")
-    monkeypatch.setattr("tokenpak.proxy.config.MONITOR_DB", str(tmp_path / "monitor.db"))
-    assert monitor_module._stop_db_write_queue(timeout=3)
-    server = forwarding_proxy()
-    server.received = []
-    server.answer = _answer
-
-    def upstream(request):
-        request.read()
-        server.received.append(request)
-        return server.answer(request)
-
-    server._connection_pool._make_client = lambda: httpx.Client(
-        transport=httpx.MockTransport(upstream)
-    )
-    server.start(blocking=False)
-
-    def send(method, url, body=None, headers=None):
-        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=20)
-        data = None if body is None else json.dumps(body).encode()
-        connection.request(method, url, data, {"Content-Type": "application/json", **headers})
-        response = connection.getresponse()
-        response.body = response.read()
-        connection.close()
-        return response
-
-    server.send = send
-    yield server
-    server.stop()
-    monitor_module._stop_db_write_queue(timeout=3)
-    with monitor_module._DB_LOCK:
-        if monitor_module._DB_CONNECTION is not None:
-            monitor_module._DB_CONNECTION.close()
-        monitor_module._DB_CONNECTION = None
-        monitor_module._DB_CONNECTION_PATH = None
+def proxy(recording_proxy):
+    recording_proxy.answer = _answer
+    return recording_proxy
 
 
 def _files_with_the_key(server, tmp_path):

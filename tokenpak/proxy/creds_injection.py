@@ -60,7 +60,7 @@ def _get_header_ci(headers: Mapping[str, str], name: str) -> Optional[str]:
 # Header names that signal "the client supplied its own credential".
 # Any non-empty value here means the request already has auth the
 # router should not disturb unless explicitly asked to.
-_CLIENT_CRED_HEADERS = ("x-api-key", "authorization")
+_CLIENT_CRED_HEADERS = ("x-api-key", "x-goog-api-key", "authorization")
 
 
 def _client_has_credentials(headers: Mapping[str, str]) -> bool:
@@ -103,8 +103,8 @@ def maybe_inject(
     * If the client sent an explicit tokenpak header (``X-Tokenpak-
       Credential`` or ``X-Tokenpak-Caller``), run the router — the
       client explicitly asked for it.
-    * Else if the client sent no credentials at all (no ``x-api-key``
-      and no ``Authorization``), run the router — it has to pick
+    * Else if the client sent no credentials at all (no ``x-api-key``,
+      ``x-goog-api-key`` or ``Authorization``), run the router — it has to pick
       something or the upstream will reject.
     * Else pass through unchanged. An agent that sent its own valid
       credential gets to keep it; we only take over when asked.
@@ -201,33 +201,19 @@ def _inject_secret(
 ) -> None:
     """Write the right header shape for the platform.
 
-    Anthropic uses ``x-api-key`` for API keys; OAuth subscription tokens
-    go in ``Authorization: Bearer``. Every other platform we know about
-    uses ``Authorization: Bearer`` for both kinds.
+    Anthropic uses ``x-api-key`` for API keys and Google ``x-goog-api-key``;
+    their OAuth tokens go in ``Authorization: Bearer``. Every other platform
+    we know about uses ``Authorization: Bearer`` for both kinds.
     """
-    if platform == "anthropic":
-        if kind == "oauth":
-            fwd_headers["Authorization"] = f"Bearer {secret}"
-            _strip(fwd_headers, "x-api-key")
-        else:
-            fwd_headers["x-api-key"] = secret
-            _strip(fwd_headers, "Authorization")
-    elif platform == "openai":
-        fwd_headers["Authorization"] = f"Bearer {secret}"
-        _strip(fwd_headers, "x-api-key")
-    elif platform in ("google",):
-        # Google Gemini accepts an API key either as a query param
-        # (``?key=``) or via ``Authorization: Bearer``. Bearer is
-        # forward-compatible, so that's what we emit.
-        fwd_headers["Authorization"] = f"Bearer {secret}"
-        _strip(fwd_headers, "x-api-key")
-    elif platform in ("xai", "grok"):
-        fwd_headers["Authorization"] = f"Bearer {secret}"
-        _strip(fwd_headers, "x-api-key")
+    known = platform in ("anthropic", "openai", "google", "xai", "grok")
+    # An unknown platform keeps the other headers of the caller.
+    for name in _CLIENT_CRED_HEADERS if known else ("authorization",):
+        _strip(fwd_headers, name)
+    if platform == "anthropic" and kind != "oauth":
+        fwd_headers["x-api-key"] = secret
+    elif platform == "google" and kind != "oauth":
+        fwd_headers["x-goog-api-key"] = secret
     else:
-        # Unknown platform: conservative default. Emit Bearer; leave
-        # whatever else the caller sent alone so we don't strip useful
-        # context for a provider we haven't modelled.
         fwd_headers["Authorization"] = f"Bearer {secret}"
 
 
