@@ -31,8 +31,10 @@ import time
 from datetime import datetime, timezone
 from email.message import Message
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, TypedDict, cast
+from typing import TYPE_CHECKING, BinaryIO, TypedDict
 from urllib.parse import parse_qs, urlparse
+
+from tokenpak.proxy._usage_ingest import _read_usage, _save_usage
 
 if TYPE_CHECKING:
     from tokenpak.proxy.server import ProxyServer
@@ -139,7 +141,7 @@ class ProxyRoutesMixin:
             return
 
         # POST-only paths return 405 instead of 404 on wrong method
-        _POST_ONLY_PATHS = {"/v1/messages", "/v1/chat/completions", "/ingest"}
+        _POST_ONLY_PATHS = {"/v1/messages", "/v1/chat/completions", "/ingest", "/ingest/batch"}
         if self.path.split("?")[0] in _POST_ONLY_PATHS:
             self.send_response(405)
             self.send_header("Allow", "POST, OPTIONS")
@@ -568,135 +570,16 @@ class ProxyRoutesMixin:
     # ------------------------------------------------------------------
 
     def _ingest(self, path: str) -> None:
-        """Handle /ingest and /ingest/batch POST requests."""
-        content_length = int(self.headers.get("Content-Length", 0))
-        if content_length == 0:
-            self._send_json({"error": "empty request body"}, status=400)
-            return
-        if content_length > 1024 * 1024:  # 1 MB limit
-            self._send_json({"error": "request body too large (max 1MB)"}, status=413)
-            return
-        try:
-            body = self.rfile.read(content_length)
-            payload = json.loads(body.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            self._send_json({"error": f"invalid JSON: {e}"}, status=400)
-            return
-        if path == "/ingest":
-            self._ingest_single(payload)
-        elif path == "/ingest/batch":
-            self._ingest_batch(payload)
+        status, result = _read_usage(self._ps, path.split("?")[0], self.headers, self.rfile)
+        self._send_json(result, status=status)
 
     def _ingest_single(self, payload: object) -> None:
-        """Handle single entry ingest."""
-        from tokenpak.vault.indexer import _ingest_write_entry
-
-        if not isinstance(payload, dict):
-            self._send_json({"error": "expected object, got " + type(payload).__name__}, status=400)
-            return
-        entry = cast(dict[str, object], payload)
-        required = {"model", "tokens", "cost"}
-        missing = required - set(entry.keys())
-        if missing:
-            self._send_json({"error": f"missing required fields: {', '.join(missing)}"}, status=400)
-            return
-        try:
-            model = entry.get("model")
-            tokens = entry.get("tokens")
-            cost = entry.get("cost")
-            if not isinstance(model, str) or not model:
-                raise ValueError("model must be a non-empty string")
-            if not isinstance(tokens, int) or tokens < 0:
-                raise ValueError("tokens must be a non-negative integer")
-            if not isinstance(cost, (int, float)) or cost < 0:
-                raise ValueError("cost must be a non-negative number")
-            timestamp = entry.get("timestamp")
-            if timestamp is not None:
-                if not isinstance(timestamp, str):
-                    raise ValueError("timestamp must be a string")
-                try:
-                    datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-                except ValueError:
-                    raise ValueError(f"invalid ISO 8601 timestamp: {timestamp}")
-            else:
-                timestamp = datetime.now(timezone.utc).isoformat()
-                entry["timestamp"] = timestamp
-            entry_id = _ingest_write_entry(entry)
-            self._send_json({"status": "ok", "ids": [entry_id]}, status=200)
-            self._ps.session["ingest_entries"] += 1
-        except ValueError as e:
-            self._send_json({"error": str(e)}, status=422)
-        except Exception as e:
-            self._send_json({"error": f"internal error: {e}"}, status=500)
+        status, result = _save_usage(self._ps, "/ingest", payload)
+        self._send_json(result, status=status)
 
     def _ingest_batch(self, payload: object) -> None:
-        """Handle batch entry ingest."""
-        from tokenpak.vault.indexer import _ingest_write_entry
-
-        if not isinstance(payload, dict):
-            self._send_json({"error": "expected object, got " + type(payload).__name__}, status=400)
-            return
-        batch = cast(dict[str, object], payload)
-        if "events" not in batch:
-            self._send_json({"error": "missing 'events' field"}, status=400)
-            return
-        events = batch["events"]
-        if not isinstance(events, list):
-            self._send_json({"error": "events must be a list"}, status=400)
-            return
-        if len(events) == 0:
-            self._send_json({"error": "events list cannot be empty"}, status=400)
-            return
-        if len(events) > 1000:
-            self._send_json({"error": "events list too large (max 1000)"}, status=400)
-            return
-
-        ids: list[str] = []
-        errors: list[str] = []
-        for i, raw_event in enumerate(cast(list[object], events)):
-            event = raw_event
-            if not isinstance(event, dict):
-                errors.append(f"event[{i}]: expected object, got {type(event).__name__}")
-                continue
-            typed_event = cast(dict[str, object], event)
-            required = {"model", "tokens", "cost"}
-            missing = required - set(typed_event.keys())
-            if missing:
-                errors.append(f"event[{i}]: missing fields {', '.join(missing)}")
-                continue
-            try:
-                model = typed_event.get("model")
-                tokens = typed_event.get("tokens")
-                cost = typed_event.get("cost")
-                if not isinstance(model, str) or not model:
-                    raise ValueError("model must be non-empty string")
-                if not isinstance(tokens, int) or tokens < 0:
-                    raise ValueError("tokens must be non-negative int")
-                if not isinstance(cost, (int, float)) or cost < 0:
-                    raise ValueError("cost must be non-negative number")
-                timestamp = typed_event.get("timestamp")
-                if timestamp is not None:
-                    if not isinstance(timestamp, str):
-                        raise ValueError("timestamp must be string")
-                    try:
-                        datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-                    except ValueError:
-                        raise ValueError(f"invalid timestamp: {timestamp}")
-                else:
-                    timestamp = datetime.now(timezone.utc).isoformat()
-                    typed_event["timestamp"] = timestamp
-                entry_id = _ingest_write_entry(typed_event)
-                ids.append(entry_id)
-            except ValueError as e:
-                errors.append(f"event[{i}]: {e}")
-
-        if ids:
-            self._send_json(
-                {"status": "ok", "ids": ids, "errors": errors if errors else None}, status=200
-            )
-            self._ps.session["ingest_entries"] += len(ids)
-        else:
-            self._send_json({"error": f"all events failed: {'; '.join(errors)}"}, status=422)
+        status, result = _save_usage(self._ps, "/ingest/batch", payload)
+        self._send_json(result, status=status)
 
     # ------------------------------------------------------------------
     # Static / UI handlers
