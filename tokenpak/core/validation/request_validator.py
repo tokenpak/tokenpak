@@ -26,6 +26,7 @@ import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
+from .. import shared_json
 from .request_schema import get_request_schema
 
 logger = logging.getLogger(__name__)
@@ -151,7 +152,7 @@ class RequestValidator:
 
         # Parse JSON
         try:
-            data = json.loads(body)
+            data = shared_json.read(body)
         except (json.JSONDecodeError, ValueError) as exc:
             err = {
                 "field": "(body)",

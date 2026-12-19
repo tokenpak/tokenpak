@@ -16,6 +16,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, Iterator, Optional, Tuple
 
+from tokenpak.core import shared_json
+
 # ---------------------------------------------------------------------------
 # Compiled patterns
 # ---------------------------------------------------------------------------
@@ -49,7 +51,10 @@ def strip_cache_poisons(body_bytes: bytes) -> bytes:
     Fails open — returns original body bytes on any error.
     """
     try:
-        data = json.loads(body_bytes)
+        data = shared_json.read(body_bytes)
+        if not isinstance(data, dict):
+            return body_bytes
+        data = dict(data)  # The parsed body is shared, so each change makes a new part.
         changed = False
 
         def _scrub(text: str) -> str:
@@ -66,24 +71,27 @@ def strip_cache_poisons(body_bytes: bytes) -> bytes:
             if isinstance(content, str):
                 return _scrub(content)
             if isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        part["text"] = _scrub(part["text"])
+                return [
+                    {**part, "text": _scrub(part["text"])}
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                    else part
+                    for part in content
+                ]
             return content
 
         # Scrub message content
-        for msg in data.get("messages", []):
-            if isinstance(msg, dict):
-                msg["content"] = _scrub_content(msg.get("content", ""))
+        messages = [
+            {**msg, "content": _scrub_content(msg.get("content", ""))}
+            if isinstance(msg, dict)
+            else msg
+            for msg in data.get("messages", [])
+        ]
+        if isinstance(data.get("messages"), list):
+            data["messages"] = messages
 
         # Scrub system prompt (text parts only, not cache_control blocks)
-        system = data.get("system")
-        if isinstance(system, str):
-            data["system"] = _scrub(system)
-        elif isinstance(system, list):
-            for part in system:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    part["text"] = _scrub(part["text"])
+        if "system" in data:
+            data["system"] = _scrub_content(data["system"])
 
         if changed:
             return json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -249,7 +257,7 @@ def diagnose_cache_miss(
     if not body_bytes:
         return diag
     try:
-        data = json.loads(body_bytes)
+        data = shared_json.read(body_bytes)
     except Exception:
         return diag
     if not isinstance(data, dict):

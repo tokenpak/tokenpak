@@ -43,6 +43,8 @@ __all__ = (
 import logging
 from typing import TYPE_CHECKING, Optional, Protocol, Tuple
 
+from tokenpak.core import shared_json
+
 if TYPE_CHECKING:
     from .server import PipelineTrace, StageTrace
 
@@ -246,9 +248,7 @@ def get_capsule_request_hook(
 def _estimate_tokens(body: bytes) -> int:
     """Rough token estimate (chars / 4)."""
     try:
-        import json
-
-        data = json.loads(body)
+        data = shared_json.read(body)
         if not isinstance(data, dict):
             return len(body) // 4
         total_chars = 0

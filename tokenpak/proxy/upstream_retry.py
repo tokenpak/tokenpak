@@ -26,6 +26,7 @@ from typing import Any, Mapping, Optional
 import httpx
 
 from tokenpak import _paths
+from tokenpak.core import shared_json
 from tokenpak.proxy.handlers.rate_limit import RateLimitBackoff
 from tokenpak.proxy.url_credentials import without_credentials
 
@@ -116,7 +117,7 @@ def local_json_body_is_valid(
     if not body or not _looks_jsonish(headers, body):
         return True
     try:
-        json.loads(body.decode("utf-8"))
+        shared_json.read(body, "strict")
     except Exception:
         return False
     return True
@@ -136,7 +137,7 @@ def request_is_deterministic(
     if b"[tip:" in lowered and b"deterministic=on" in lowered:
         return True
     try:
-        data = json.loads(body.decode("utf-8"))
+        data = shared_json.read(body, "strict")
     except Exception:
         return False
     if not isinstance(data, dict):
@@ -172,7 +173,7 @@ def extract_tip_plan_id(
             return value
     if body:
         try:
-            data = json.loads(body.decode("utf-8"))
+            data = shared_json.read(body, "strict")
         except Exception:
             data = None
         if isinstance(data, dict):
