@@ -34,3 +34,22 @@ def python_spawn_prefix(
     if tuple(selected_version[:2]) >= (3, 11):
         prefix.append("-P")
     return prefix
+
+
+def python_module_command(
+    module: str,
+    *,
+    executable: str | None = None,
+    version_info: Sequence[int] | None = None,
+) -> list[str]:
+    """Return the argv that runs *module* and no code from the current directory.
+
+    The current directory is often the user's project, and its ``json.py`` or
+    ``tokenpak`` folder must not run in the place of ours. Without ``-P``, the
+    program removes the first entry of ``sys.path`` before its first import.
+    """
+    prefix = python_spawn_prefix(executable=executable, version_info=version_info)
+    if "-P" in prefix:
+        return [*prefix, "-m", module]
+    start = f"import runpy; runpy.run_module({module!r}, run_name='__main__')"
+    return [*prefix, "-c", f"import sys; sys.path.pop(0); {start}"]

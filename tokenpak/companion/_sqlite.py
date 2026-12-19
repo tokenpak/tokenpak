@@ -27,6 +27,9 @@ Rules enforced by this module:
   (preferring actuals when present). Legacy rows have ``kind IS NULL`` and
   are classified by ``model = ''`` (pre-send estimates never carried a
   model; the recording planes always do).
+- A reader of a client's own session file keeps its place in
+  ``transcript_progress``, in the database that receives what it read. One
+  transaction stores both, so a crash or a second reader counts nothing twice.
 - Dropped best-effort writes are logged via :func:`note_dropped_write`
   instead of vanishing inside a bare ``except: pass``.
 
@@ -179,7 +182,8 @@ COSTS_DDL = """
         cached_tokens INTEGER NOT NULL DEFAULT 0,
         output_tokens INTEGER NOT NULL DEFAULT 0,
         estimated_cost REAL NOT NULL DEFAULT 0.0,
-        kind TEXT
+        kind TEXT,
+        source TEXT
     )
 """
 
@@ -212,6 +216,40 @@ COSTS_ESTIMATE_UPSERT_SQL = """
         estimated_cost = excluded.estimated_cost
     WHERE excluded.timestamp >= companion_costs.timestamp
        OR NOT COALESCE(companion_costs.timestamp < 1e999, 0)
+"""
+
+#: One row holds all that one session file of a client reports for a day and a
+#: model. ``source`` names the reader and the file, because a session can have
+#: more than one file. Other rows have no source.
+COSTS_USAGE_INDEX_DDL = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_companion_costs_usage "
+    "ON companion_costs(session_id, date, model, source) WHERE source IS NOT NULL"
+)
+
+#: The values are totals, not steps, so a second read of the same file
+#: changes nothing.
+#: Parameters: (timestamp, date, session_id, model, input_tokens,
+#: cached_tokens, output_tokens, estimated_cost, source).
+COSTS_USAGE_UPSERT_SQL = """
+    INSERT INTO companion_costs
+        (timestamp, date, session_id, model, input_tokens, cached_tokens,
+         output_tokens, estimated_cost, kind, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'actual', ?)
+    ON CONFLICT(session_id, date, model, source) WHERE source IS NOT NULL
+    DO UPDATE SET
+        timestamp = excluded.timestamp,
+        input_tokens = excluded.input_tokens,
+        cached_tokens = excluded.cached_tokens,
+        output_tokens = excluded.output_tokens,
+        estimated_cost = excluded.estimated_cost
+"""
+
+#: Where the next read of a session file starts, and what it must know.
+TRANSCRIPT_PROGRESS_DDL = """
+    CREATE TABLE IF NOT EXISTS transcript_progress (
+        path TEXT PRIMARY KEY,
+        state TEXT NOT NULL
+    )
 """
 
 #: Truthful daily-spend aggregation. Per (session, day): sum the ACTUAL
@@ -250,6 +288,7 @@ def connect(
     timeout: float = 5.0,
     check_same_thread: bool = True,
     foreign_keys: bool = False,
+    wait_ms: int = BUSY_TIMEOUT_MS,
 ) -> sqlite3.Connection:
     """Open a companion database with concurrency-safe pragmas.
 
@@ -258,11 +297,12 @@ def connect(
     surfaces where WAL is impossible (read-only mounts) the connection
     still works with the rollback journal — and a WAL switch that loses a
     cross-process race is harmless because whichever opener succeeds
-    converts the file persistently for everyone.
+    converts the file persistently for everyone. ``wait_ms`` is the longest
+    wait for a lock, for a caller that has only a short time.
     """
     conn = sqlite3.connect(str(db_path), timeout=timeout, check_same_thread=check_same_thread)
     try:
-        conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+        conn.execute(f"PRAGMA busy_timeout={int(wait_ms)}")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         if foreign_keys:
@@ -324,7 +364,57 @@ def ensure_costs_schema(conn: sqlite3.Connection) -> None:
     """Create/upgrade the budget schema (companion_costs + estimate index)."""
     conn.execute(COSTS_DDL)
     _ensure_column(conn, "companion_costs", "kind", "TEXT")
+    _ensure_column(conn, "companion_costs", "source", "TEXT")
     conn.execute(COSTS_ESTIMATE_INDEX_DDL)
+    conn.execute(COSTS_USAGE_INDEX_DDL)
+
+
+# ---------------------------------------------------------------------------
+# Place in a client's session file
+# ---------------------------------------------------------------------------
+
+
+def transcript_state(conn: sqlite3.Connection, path: str) -> dict[str, Any] | None:
+    """What the last read of *path* stored, or ``None`` for a first read."""
+    try:
+        row = conn.execute(
+            "SELECT state FROM transcript_progress WHERE path = ?", (path,)
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return None
+        raise
+    if row is None:
+        return None
+    try:
+        state = json.loads(row[0])
+    except (TypeError, ValueError):
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def save_transcript_state(
+    conn: sqlite3.Connection,
+    path: str,
+    state: dict[str, Any],
+    *,
+    previous: dict[str, Any] | None,
+) -> bool:
+    """Store the place that a read reached; call it inside a write transaction.
+
+    *previous* is the state that the read started from. ``False`` says that
+    another reader stored its own state since then. The caller must then drop
+    what it read, because that reader has counted it.
+    """
+    conn.execute(TRANSCRIPT_PROGRESS_DDL)
+    if transcript_state(conn, path) != previous:
+        return False
+    conn.execute(
+        "INSERT INTO transcript_progress (path, state) VALUES (?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET state = excluded.state",
+        (path, json.dumps(state, sort_keys=True)),
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -867,13 +957,13 @@ def request_async_pre_send_flush(base_dir: Path | str) -> bool:
     try:
         import subprocess
 
+        from tokenpak.companion._python_spawn import python_module_command
+
         env = os.environ.copy()
         env["TOKENPAK_COMPANION_ASYNC_FLUSH"] = "0"
         subprocess.Popen(
             [
-                sys.executable,
-                "-m",
-                "tokenpak.companion._sqlite",
+                *python_module_command("tokenpak.companion._sqlite"),
                 "--flush-pre-send",
                 str(base_dir),
                 token,

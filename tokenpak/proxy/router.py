@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from typing import Collection, Dict, Mapping, Optional
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
+from tokenpak.models import estimate_cost
+
 # Provider base URLs
 PROVIDER_URLS = {
     "anthropic": "https://api.anthropic.com",
@@ -250,10 +252,6 @@ def _join_upstream_url(base_url: str, request_path: str) -> str:
     return urlunsplit(
         (base.scheme, base.netloc, joined_path, urlencode(merged_query, doseq=True), "")
     )
-
-
-# Default costs for unknown models (used as fallback if registry unavailable)
-DEFAULT_COSTS = {"input": 3.0, "output": 15.0}
 
 
 @dataclass
@@ -569,65 +567,6 @@ def path_model(url: str) -> str:
     """The model of a URL such as ``/v1beta/models/<model>:generateContent``, or ``""``."""
     found = re.search(r"/models/([^/:]+):\w+$", urlsplit(url).path)
     return unquote(found[1]) if found else ""
-
-
-def estimate_cost(
-    model: str,
-    input_tokens: int,
-    output_tokens: int,
-    cache_read_tokens: int = 0,
-    cache_creation_tokens: int = 0,
-    cache_write_multiple: Optional[float] = None,
-) -> float:
-    """
-    Estimate cost for a request in dollars.
-
-    Args:
-        model: Model name (e.g., "claude-sonnet-4-5")
-        input_tokens: Number of input tokens of one request, cached ones included
-        output_tokens: Number of output tokens
-        cache_read_tokens: Tokens read from cache
-        cache_creation_tokens: Tokens written to cache
-        cache_write_multiple: Price of a cache write as a multiple of the input price.
-            It depends on the lifetime of the cache. Without it, the catalog price counts.
-
-    Returns:
-        Estimated cost in dollars
-    """
-    # Resolve the same catalog entry for input, output, and cache prices.
-    from tokenpak.models import get_pricing
-
-    pricing = get_pricing(model) if model else None
-    if pricing is not None:
-        pricing = pricing.for_prompt(input_tokens)
-    input_rate = pricing.input_per_mtok if pricing is not None else DEFAULT_COSTS["input"]
-    output_rate = pricing.output_per_mtok if pricing is not None else DEFAULT_COSTS["output"]
-    # An explicit cache price takes precedence, including an explicit zero.
-    # Keep legacy estimates when the registry has no corresponding absolute.
-    cache_read_rate = (
-        pricing.cache_read_per_mtok
-        if pricing is not None and pricing.cache_read_per_mtok is not None
-        else input_rate * 0.1
-    )
-    cache_write_rate = (
-        pricing.cache_write_per_mtok
-        if pricing is not None and pricing.cache_write_per_mtok is not None
-        else input_rate * 1.25
-    )
-    if cache_write_multiple is not None:
-        cache_write_rate = input_rate * cache_write_multiple
-
-    # Calculate regular input (excluding cache tokens)
-    regular_input = max(0, input_tokens - cache_read_tokens - cache_creation_tokens)
-
-    # Apply costs
-    input_cost = regular_input * input_rate
-    cache_read_cost = cache_read_tokens * cache_read_rate
-    cache_creation_cost = cache_creation_tokens * cache_write_rate
-    output_cost = output_tokens * output_rate
-
-    total = (input_cost + cache_read_cost + cache_creation_cost + output_cost) / 1_000_000
-    return total
 
 
 def get_model_tier(model: str) -> str:

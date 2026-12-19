@@ -42,13 +42,15 @@ REQUIRED_DISPATCH_DATA_GLOBS = (
 # hook shell scripts are resolved in-place next to the installed package
 # (companion/codex/hooks.py points hooks.json at them), so if they drop out
 # of the wheel every clean pip install produces hook commands that exit 127.
-# Exact files first: the five Codex hook entrypoints must each be present.
+# Exact files first: the five Codex hook entrypoints and the script that they
+# share must each be present.
 REQUIRED_COMPANION_FILES = {
     "tokenpak/companion/codex/hooks_session_start.sh",
     "tokenpak/companion/codex/hooks_pre_send.sh",
     "tokenpak/companion/codex/hooks_pre_tool_use.sh",
     "tokenpak/companion/codex/hooks_post_tool_use.sh",
     "tokenpak/companion/codex/hooks_stop.sh",
+    "tokenpak/companion/codex/hooks_run.sh",
     "tokenpak/companion/GUIDE.md",
 }
 # Glob-level liveness for the remaining companion data groups (mirrors the

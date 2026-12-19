@@ -92,18 +92,17 @@ def test_repeated_prompt_content_does_not_collapse_distinct_turns(tmp_path, monk
         assert db.execute("SELECT total_requests FROM sessions").fetchone() == (2,)
 
 
-def test_shell_hooks_work_without_external_sqlite_and_clear_stays_quiet(tmp_path):
-    hooks = Path(journal_hook.__file__).parent
+def test_hooks_work_by_path_and_clear_stays_quiet(tmp_path):
+    runner = str(Path(journal_hook.__file__).with_name("hook_runner.py"))
     env = {
         **os.environ,
         "TOKENPAK_COMPANION_JOURNAL_DIR": str(tmp_path / "journal"),
-        "TOKENPAK_COMPANION_PYTHON": sys.executable,
         "TOKENPAK_COMPANION_ENABLED": "1",
         "TOKENPAK_COMPANION_SHOW_COST": "0",
     }
     payload = {"session_id": "session-one", "hook_event_name": "SessionStart", "source": "clear"}
     result = subprocess.run(
-        ["bash", str(hooks / "hooks_session_start.sh")],
+        [sys.executable, runner, "SessionStart"],
         input=json.dumps(payload),
         text=True,
         capture_output=True,
@@ -114,7 +113,7 @@ def test_shell_hooks_work_without_external_sqlite_and_clear_stays_quiet(tmp_path
         hook_event_name="Stop", transcript_path=str(native_transcript(tmp_path / "native.jsonl"))
     )
     result = subprocess.run(
-        ["bash", str(hooks / "hooks_stop.sh")],
+        [sys.executable, runner, "Stop"],
         input=json.dumps(payload),
         text=True,
         capture_output=True,
