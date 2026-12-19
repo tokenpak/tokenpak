@@ -24,8 +24,8 @@ Rules, in one place:
 * Only a clean apply is a finished migration. Any conflict (or a merge that kept
   differing canonical values) leaves the run incomplete: it exits non-zero, says
   which legacy data was not carried over, and records that in the receipt.
-  Any earlier receipt is removed before an apply starts, so a run that stops
-  part-way cannot leave an old success standing.
+  An earlier success is cleared before migration writes. A staging conflict
+  that prevents the first write leaves the earlier receipt in place.
 """
 
 from __future__ import annotations
@@ -44,13 +44,19 @@ import tempfile
 import time
 import uuid
 from codecs import BOM_UTF8
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from os import fstat
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from tokenpak.cli.exit_codes import EXIT_BUSY, EXIT_FAILURE, EXIT_OK
+
+if os.name != "nt":
+    from fcntl import LOCK_EX as _LOCK_EX
+    from fcntl import LOCK_NB as _LOCK_NB
+    from fcntl import flock as _flock
 
 COPY = "COPY"
 MERGE = "MERGE"
@@ -87,6 +93,15 @@ class _ApplyStopped(Exception):
     """An item failed during apply and was recorded in the plan."""
 
 
+class _ReceiptInvalidationError(Exception):
+    """The prior receipt could not be cleared before writes."""
+
+
+_before_migration_write: ContextVar[Callable[[], None] | None] = ContextVar(
+    "_before_migration_write", default=None
+)
+
+
 @dataclass
 class Item:
     """One line of the plan."""
@@ -109,6 +124,19 @@ class Item:
         return {"path": self.path, "action": self.action, "detail": self.detail, "rows": self.rows}
 
 
+class _LinkConflict(Item):
+    """A link or staging path that prevents migration from writing safely."""
+
+
+class _StageConflict(_LinkConflict):
+    """The staging path refused the write before it began."""
+
+
+class _UnsafeLink(Exception):
+    def __init__(self, item: _LinkConflict) -> None:
+        self.item = item
+
+
 @dataclass
 class _Ctx:
     legacy: Path
@@ -119,6 +147,13 @@ class _Ctx:
     items: list[Item] = field(default_factory=list)
     backed_up: set[Path] = field(default_factory=set)
     counter: int = 0
+    checking_links: bool = False
+    staging_paths: set[Path] = field(default_factory=set)
+
+    def prepare_write(self) -> None:
+        prepare = _before_migration_write.get()
+        if prepare is not None:
+            prepare()
 
     @property
     def backup_root(self) -> Path:
@@ -288,7 +323,9 @@ def _row_key(cols: list[str], row: tuple[Any, ...]) -> tuple[Any, ...]:
     return ("row", hashlib.blake2b(repr(row).encode(), digest_size=16).digest())
 
 
-def _merge_db(snapshot: Path, dest: sqlite3.Connection) -> tuple[Optional[str], int]:
+def _merge_db(
+    snapshot: Path, dest: sqlite3.Connection, *, before_commit: Callable[[], None] | None = None
+) -> tuple[Optional[str], int]:
     """Merge *snapshot* rows into the open *dest*. Returns ``(conflict, new_rows)``.
 
     Schema is compared before anything is written; a mismatch writes nothing.
@@ -314,6 +351,8 @@ def _merge_db(snapshot: Path, dest: sqlite3.Connection) -> tuple[Optional[str], 
             try:
                 for name, meta in theirs.items():
                     total += _merge_table(src, dest, name, meta)
+                if total and before_commit is not None:
+                    before_commit()
                 dest.execute("COMMIT")
             except BaseException:
                 dest.execute("ROLLBACK")
@@ -406,11 +445,13 @@ def _virtual_table_db(snap: Path, dest: Path, rel: str, ctx: _Ctx, same: bool) -
     detail = f"{_VIRTUAL}; canonical kept, legacy copy beside it as {side.name}"
     if side.exists() and _is_sqlite_content(side) and _digest_path(side) == _digest_path(snap):
         return Item(rel, CONFLICT, detail, side=side.name)
+    tmp = _copy_staging_path(side, ctx)
     if ctx.apply:
         _backup(side, ctx)
         reader = sqlite3.connect(str(snap))
         try:
-            tmp = side.with_name(f".{side.name}.migrate-tmp")
+            _check_staging_path(tmp, ctx.canonical)
+            ctx.prepare_write()
             writer = sqlite3.connect(str(tmp))
             try:
                 reader.backup(writer)
@@ -602,11 +643,13 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     except sqlite3.DatabaseError as error:
         return Item(rel, CONFLICT, f"legacy database is unreadable ({error})")
     if not dest.exists():
+        tmp = _copy_staging_path(dest, ctx)
         if ctx.apply:
             _mkdirs(dest.parent)
-            tmp = dest.with_name(f".{dest.name}.migrate-tmp")
             reader = sqlite3.connect(str(snap))
             try:
+                _check_staging_path(tmp, ctx.canonical)
+                ctx.prepare_write()
                 writer = sqlite3.connect(str(tmp))
                 try:
                     reader.backup(writer)
@@ -628,7 +671,9 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
         conn = sqlite3.connect(str(_snapshot(dest, ctx)), isolation_level=None)
     try:
         try:
-            reason, added = _merge_db(snap, conn)
+            reason, added = _merge_db(
+                snap, conn, before_commit=ctx.prepare_write if ctx.apply else None
+            )
             if reason == _VIRTUAL:
                 same = _digest(conn) == _digest_path(snap)
             else:
@@ -673,10 +718,12 @@ def _json_equal(a: Path, b: Path) -> bool:
 
 
 def _copy_file(src: Path, dest: Path, ctx: _Ctx, *, force_private: bool = False) -> None:
+    tmp = _copy_staging_path(dest, ctx)
     if not ctx.apply:
         return
     _mkdirs(dest.parent)
-    tmp = dest.with_name(f".{dest.name}.migrate-tmp")
+    _check_staging_path(tmp, ctx.canonical)
+    ctx.prepare_write()
     shutil.copyfile(src, tmp)
     os.chmod(tmp, 0o600 if force_private else _private_mode(src))
     os.replace(tmp, dest)
@@ -684,6 +731,59 @@ def _copy_file(src: Path, dest: Path, ctx: _Ctx, *, force_private: bool = False)
 
 _BROKEN_LINK = "canonical entry is a broken symbolic link"
 _DANGLING_ENTRY = "canonical entry is a dangling junction or link; nothing copied"
+
+
+def _invalid_link_target(error: OSError) -> str:
+    if error.errno == errno.ELOOP or getattr(error, "winerror", None) == 1921:
+        return "link target cannot be resolved (possible link loop)"
+    if isinstance(error, NotADirectoryError):
+        return "link target or one of its parents is not a directory"
+    return ""
+
+
+def _check_entry_link(path: Path, relative: str, label: str, *, staging: bool = False) -> None:
+    try:
+        path.stat()
+    except OSError as error:
+        problem = _invalid_link_target(error)
+        if staging and isinstance(error, FileNotFoundError):
+            problem = "dangling link"
+        if problem and os.path.lexists(path):
+            conflict = _StageConflict if staging else _LinkConflict
+            raise _UnsafeLink(conflict(relative, CONFLICT, f"{label}: {problem}")) from error
+        if staging and not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            raise _UnsafeLink(
+                _StageConflict(relative, CONFLICT, f"could not inspect {label}: {error}")
+            ) from error
+
+
+def _check_staging_path(path: Path, canonical: Path) -> None:
+    relative = path.relative_to(canonical).as_posix()
+    _check_entry_link(path, relative, "migration temporary path", staging=True)
+    try:
+        entry = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as error:
+        raise _UnsafeLink(
+            _StageConflict(
+                relative, CONFLICT, f"could not inspect migration temporary path: {error}"
+            )
+        ) from error
+    plain_file = stat.S_ISREG(entry.st_mode)
+    if not plain_file or getattr(entry, "st_reparse_tag", 0):
+        raise _UnsafeLink(
+            _StageConflict(
+                relative, CONFLICT, "migration temporary path is occupied by a link or non-file"
+            )
+        )
+
+
+def _copy_staging_path(dest: Path, ctx: _Ctx) -> Path:
+    path = dest.with_name(f".{dest.name}.migrate-tmp")
+    _check_staging_path(path, ctx.canonical)
+    ctx.staging_paths.add(path)
+    return path
 
 
 def _is_dangling(path: Path) -> bool:
@@ -746,6 +846,7 @@ def _keep_beside(
     detail = f"{kept}; legacy copy beside it as {side.name}"
     if side.exists() and filecmp.cmp(src, side, shallow=False):
         return Item(rel, CONFLICT, detail, side=side.name)
+    _copy_staging_path(side, ctx)
     if ctx.apply:
         _backup(side, ctx)
         _copy_file(src, side, ctx)
@@ -774,6 +875,7 @@ def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
         # Match the YAML migration convention for mixed or missing line endings.
         ending = re.search(rb"\r\n|\r|\n", existing)
         newline = ending.group() if ending else b"\n"
+        ctx.prepare_write()
         with open(dest, "ab") as handle:
             if existing not in (b"", BOM_UTF8) and not existing.endswith((b"\r", b"\n")):
                 handle.write(newline)
@@ -1052,12 +1154,23 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
         side = dest.with_name(dest.name + _LEGACY_SUFFIX)
         side_name = side.name
         detail += f"; canonical kept for {_preview(differ)}, legacy copy beside it as {side.name}"
-        if ctx.apply and not (side.exists() and filecmp.cmp(src, side, shallow=False)):
-            _backup(side, ctx)
-            _copy_file(src, side, ctx)
+        if ctx.apply:
+            if not (side.exists() and filecmp.cmp(src, side, shallow=False)):
+                _copy_staging_path(side, ctx)
+                _backup(side, ctx)
+                _copy_file(src, side, ctx)
+        else:
+            try:
+                _copy_staging_path(side, ctx)
+            except _UnsafeLink:
+                # An identical side copy doesn't need its staging path.
+                if not (side.exists() and filecmp.cmp(src, side, shallow=False)):
+                    raise
+    tmp = _copy_staging_path(dest, ctx)
     if ctx.apply:
         _backup(dest, ctx)
-        tmp = dest.with_name(f".{dest.name}.migrate-tmp")
+        _check_staging_path(tmp, ctx.canonical)
+        ctx.prepare_write()
         tmp.write_bytes(merged.encode("utf-8"))
         os.chmod(tmp, _private_mode(dest))
         os.replace(tmp, dest)
@@ -1088,6 +1201,7 @@ def _process_link(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
         return Item(rel, CONFLICT, "canonical already has a different entry here; link not created")
     if ctx.apply:
         _mkdirs(dest.parent)
+        ctx.prepare_write()
         os.symlink(target, dest)
     return Item(rel, LINK, f"-> {target}{note}")
 
@@ -1095,7 +1209,17 @@ def _process_link(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
 def _process(src: Path, dest: Path, rel: str, ctx: _Ctx) -> None:
     try:
         _process_entry(src, dest, rel, ctx)
+    except _UnsafeLink as error:
+        ctx.items.append(error.item)
+        if ctx.apply:
+            raise _ApplyStopped from error
+    except _Busy:
+        if not ctx.checking_links:
+            raise
     except (OSError, sqlite3.Error) as error:
+        if ctx.checking_links:
+            # A failed read of one entry must not hide another entry's unsafe link.
+            return
         if not ctx.apply:
             raise
         ctx.items.append(Item(rel, CONFLICT, f"migration stopped: {error}"))
@@ -1109,6 +1233,8 @@ def _process_entry(src: Path, dest: Path, rel: str, ctx: _Ctx) -> None:
     if _paths.is_runtime_entry(name):
         ctx.items.append(Item(rel, SKIP_RUNTIME, "live process state is not carried over"))
         return
+    _check_entry_link(src, rel, "legacy entry")
+    _check_entry_link(dest, rel, "canonical entry")
     if src.is_symlink():
         ctx.items.append(_process_link(src, dest, rel, ctx))
         return
@@ -1257,12 +1383,25 @@ def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Op
 
     Returns the plan and the backup directory used (``None`` if nothing needed one).
     """
+    return _build(legacy, canonical, apply=apply)
+
+
+def _build(
+    legacy: Path,
+    canonical: Path,
+    *,
+    apply: bool,
+    checking_links: bool = False,
+    staging_paths: Optional[set[Path]] = None,
+) -> tuple[list[Item], Optional[Path]]:
     from tokenpak import _paths
 
     state = _paths.product_state_names()
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     with tempfile.TemporaryDirectory(prefix="tokenpak-home-migrate-") as scratch:
-        ctx = _Ctx(legacy, canonical, apply, Path(scratch), stamp)
+        ctx = _Ctx(legacy, canonical, apply, Path(scratch), stamp, checking_links=checking_links)
+        if staging_paths is not None:
+            ctx.staging_paths = staging_paths
         for entry in sorted(legacy.iterdir(), key=lambda p: p.name):
             if entry.name in state:
                 try:
@@ -1372,8 +1511,116 @@ def _summary(items: list[Item]) -> dict[str, int]:
     return counts
 
 
+@contextmanager
+def _windows_migration_lock(directory: Path) -> Iterator[None]:
+    """Serialize aliases of a directory without creating a file in the home."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateMutexW
+    create.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    create.restype = wintypes.HANDLE
+    wait = kernel.WaitForSingleObject
+    wait.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    wait.restype = wintypes.DWORD
+    release = kernel.ReleaseMutex
+    release.argtypes = [wintypes.HANDLE]
+    release.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    identity = os.path.normcase(str(directory.resolve(strict=True)))
+    digest = hashlib.sha256(identity.encode("utf-8", errors="surrogatepass")).hexdigest()
+    handle = create(None, False, f"Global\\TokenPakHomeMigration-{digest}")
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    acquired = False
+    try:
+        result = wait(handle, 0)
+        # An abandoned mutex is acquired too; the previous writer has exited.
+        if result not in (0, 0x80):
+            if result == 0x102:
+                raise BlockingIOError(errno.EAGAIN, "another migration holds the lock", directory)
+            raise ctypes.WinError(ctypes.get_last_error())
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            release(handle)
+        close(handle)
+
+
+@contextmanager
+def _migration_lock(path: Path) -> Iterator[None]:
+    """Lock the physical directory without leaving a marker on busy refusal."""
+    try:
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            entry = None
+        if entry is not None and (
+            not stat.S_ISREG(entry.st_mode) or getattr(entry, "st_reparse_tag", 0)
+        ):
+            raise OSError(errno.EINVAL, "migration lock must be a regular file", path)
+    except OSError as error:
+        raise _Busy(f"cannot open migration lock at {path} ({error})") from error
+
+    if os.name == "nt":
+        try:
+            with _windows_migration_lock(path.parent):
+                yield
+        except OSError as error:
+            raise _Busy(f"cannot acquire migration lock at {path} ({error})") from error
+        return
+
+    fd = None
+    try:
+        try:
+            fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            _flock(fd, _LOCK_EX | _LOCK_NB)
+        except OSError as error:
+            raise _Busy(f"cannot acquire migration lock at {path} ({error})") from error
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def run(args: Any) -> int:
     """Entry point for ``tokenpak home migrate``."""
+    from tokenpak import _paths
+
+    if not getattr(args, "apply", False) or os.environ.get(_paths.ENV_VAR, "").strip():
+        return _run(args)
+    # A missing directory entry is a no-op. Return without trying to create
+    # a lock in a profile that may be read-only. Every apply that can write
+    # still inspects both homes again after acquiring the lock.
+    legacy_entry = Path.home() / _paths.LEGACY_DIRNAME
+    try:
+        legacy_entry.lstat()
+    except FileNotFoundError:
+        return _nothing_to_migrate(legacy_entry, bool(getattr(args, "as_json", False)))
+    except OSError:
+        pass
+    try:
+        with ExitStack() as locks:
+            locks.enter_context(_migration_lock(Path.home() / ".tpk-home-migrate.lock"))
+            return _run(args, locks=locks)
+    except _Busy as error:
+        _emit(f"TokenPak home migration is busy. {error}", file=sys.stderr)
+        return EXIT_BUSY
+
+
+def _nothing_to_migrate(legacy: Path, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps({"applied": False, "items": [], "message": "nothing to migrate"}))
+    else:
+        _emit(f"Nothing to migrate: there is no legacy home at {legacy}.")
+    return EXIT_OK
+
+
+def _run(args: Any, *, locks: Optional[ExitStack] = None) -> int:
     from tokenpak import _paths
 
     apply = bool(getattr(args, "apply", False))
@@ -1391,21 +1638,27 @@ def run(args: Any) -> int:
         )
         return EXIT_FAILURE
 
-    if not legacy.is_dir():
-        if as_json:
-            print(json.dumps({"applied": False, "items": [], "message": "nothing to migrate"}))
-        else:
-            _emit(f"Nothing to migrate: there is no legacy home at {legacy}.")
-        return EXIT_OK
+    blocked: list[Item] = []
+    try:
+        _check_entry_link(legacy, ".", f"legacy home {legacy}")
+    except _UnsafeLink as error:
+        blocked.append(error.item)
+
+    if not blocked and not legacy.is_dir():
+        return _nothing_to_migrate(legacy, as_json)
 
     notes: list[str] = []
     idle_check_error = None
     probe_error = None
-    blocked_root = _is_dangling(canonical)
+    if not blocked:
+        try:
+            _check_entry_link(canonical, ".", f"canonical home {canonical}")
+        except _UnsafeLink as error:
+            blocked.append(error.item)
+    blocked_root = not blocked and _is_dangling(canonical)
     if blocked_root:
-        items = [Item(".", CONFLICT, "canonical home is a dangling link or junction")]
-        backup_dir = None
-    elif apply:
+        blocked.append(Item(".", CONFLICT, "canonical home is a dangling link or junction"))
+    if not blocked and apply:
         try:
             reasons = busy_reasons(legacy, canonical)
         except _IdleProbeError as error:
@@ -1426,49 +1679,109 @@ def run(args: Any) -> int:
                 file=sys.stderr,
             )
             return EXIT_BUSY
-        stale = _invalidate_receipt()
-        if stale:
-            _emit(
-                "✗ tokenpak home migrate - could not clear the earlier migration receipt "
-                f"({stale}). Nothing was changed.\n",
-                file=sys.stderr,
-            )
-            _emit(
-                "  A receipt that says an earlier run finished must not outlive a run that\n"
-                f"  stops part-way. Make {_paths.migration_receipt_path()} removable, then run:\n"
-                "  tokenpak home migrate --apply",
-                file=sys.stderr,
-            )
-            return EXIT_FAILURE
-    else:
+    elif not blocked:
         notes, idle_check_error = _preview_idle_check(legacy, canonical)
 
-    if probe_error is not None:
-        items = [Item(".", CONFLICT, f"the idle check could not complete: {probe_error}")]
-        backup_dir = None
-    elif not blocked_root:
+    staging_paths: set[Path] = set()
+    if apply and not blocked:
+        # Identify conflicts before invalidating the old receipt or writing any state.
         try:
-            items, backup_dir = build(legacy, canonical, apply=apply)
-        except _Busy as error:
-            _emit(
-                f"✗ tokenpak home migrate - {error}. Stopped; check the backups, then retry.",
-                file=sys.stderr,
+            plan, _ = _build(
+                legacy, canonical, apply=False, checking_links=True, staging_paths=staging_paths
             )
-            return EXIT_BUSY
         except (OSError, sqlite3.Error) as error:
-            _emit(f"✗ tokenpak home migrate - {error}", file=sys.stderr)
             _emit(
-                "\n  Nothing in the legacy home was changed. Re-run with --apply once fixed.",
+                f"Could not inspect migration paths ({error}). Nothing was changed.",
                 file=sys.stderr,
             )
             return EXIT_FAILURE
+        else:
+            blocked.extend(item for item in plan if isinstance(item, _LinkConflict))
+
+    if apply and not blocked:
+        if locks is not None:
+            # Aliases of the same directory open the same lock file. Even
+            # when two profiles race to create that directory, neither may
+            # write migration data before holding its target lock.
+            try:
+                canonical.mkdir(mode=0o700, exist_ok=True)
+            except OSError as error:
+                raise _Busy(
+                    f"cannot prepare canonical migration target {canonical} ({error})"
+                ) from error
+            locks.enter_context(_migration_lock(canonical / ".tpk-migration-target.lock"))
+        # The plan may precede lock acquisition or another filesystem change.
+        # Refuse a newly occupied stage before clearing the previous receipt.
+        for path in sorted(staging_paths):
+            try:
+                _check_staging_path(path, canonical)
+            except _UnsafeLink as error:
+                blocked.append(error.item)
+
+    receipt_cleared = False
+
+    def clear_receipt() -> None:
+        nonlocal receipt_cleared
+        if not receipt_cleared:
+            stale = _invalidate_receipt()
+            if stale:
+                raise _ReceiptInvalidationError(stale)
+            receipt_cleared = True
+
+    try:
+        if blocked:
+            items = blocked
+            backup_dir = None
+        elif probe_error is not None:
+            items = [Item(".", CONFLICT, f"the idle check could not complete: {probe_error}")]
+            backup_dir = None
+        else:
+            callback = _before_migration_write.set(clear_receipt if apply else None)
+            try:
+                items, backup_dir = build(legacy, canonical, apply=apply)
+            except (_Busy, OSError, sqlite3.Error) as error:
+                if apply:
+                    clear_receipt()
+                if isinstance(error, _Busy):
+                    _emit(
+                        f"✗ tokenpak home migrate - {error}. Stopped; check the backups, then retry.",
+                        file=sys.stderr,
+                    )
+                    return EXIT_BUSY
+                _emit(f"✗ tokenpak home migrate - {error}", file=sys.stderr)
+                _emit(
+                    "\n  Nothing in the legacy home was changed. Re-run with --apply once fixed.",
+                    file=sys.stderr,
+                )
+                return EXIT_FAILURE
+            finally:
+                _before_migration_write.reset(callback)
+
+        if apply and not blocked:
+            if not receipt_cleared:
+                blocked = [item for item in items if isinstance(item, _StageConflict)]
+            if not blocked:
+                clear_receipt()
+    except _ReceiptInvalidationError as error:
+        _emit(
+            "✗ tokenpak home migrate - could not clear the earlier migration receipt "
+            f"({error}). Nothing was changed.\n",
+            file=sys.stderr,
+        )
+        _emit(
+            "  A receipt that says an earlier run finished must not outlive a run that\n"
+            f"  stops part-way. Make {_paths.migration_receipt_path()} removable, then run:\n"
+            "  tokenpak home migrate --apply",
+            file=sys.stderr,
+        )
+        return EXIT_FAILURE
 
     counts = _summary(items)
     unresolved = [i for i in items if i.unresolved]
     receipt_error = ""
     receipt = None
     if apply:
-        if not blocked_root:
+        if not blocked:
             try:
                 _write_receipt(legacy, canonical, counts, unresolved)
             except OSError as error:
@@ -1510,6 +1823,12 @@ def run(args: Any) -> int:
         _emit("Restore the target or repair the link before retrying.")
         return code
 
+    if blocked:
+        for item in blocked:
+            _emit(f"CONFLICT  {item.path}  {item.detail}. Nothing was changed.")
+        _emit("Resolve the reported conflict before retrying.")
+        return code
+
     _print_plan(items, apply=apply, legacy=legacy, canonical=canonical)
     _emit()
     _emit("Summary: " + ", ".join(f"{n} {a}" for a, n in sorted(counts.items())))
@@ -1518,10 +1837,13 @@ def run(args: Any) -> int:
             _emit(f"\nNeeds review ({len(unresolved)}). The canonical copy is always kept.")
             for line in _review_lines(unresolved, apply=False):
                 _emit(line)
-            _emit(
-                "\n--apply merges the rest, then reports these as not finished (exit "
-                f"{EXIT_FAILURE}) and records the migration as incomplete."
-            )
+            if any(isinstance(item, _LinkConflict) for item in unresolved):
+                _emit("\nResolve the reported link or temporary-path conflicts before applying.")
+            else:
+                _emit(
+                    "\n--apply merges the rest, then reports these as not finished (exit "
+                    f"{EXIT_FAILURE}) and records the migration as incomplete."
+                )
         for note in notes:
             _emit(f"\nNote: --apply would be refused right now: {note}.")
         if idle_check_error:
@@ -1653,8 +1975,9 @@ def _write_receipt(
             except FileExistsError:
                 pass
             except PermissionError:
-                # Windows can report EACCES for an existing directory with O_EXCL.
-                if os.name != "nt" or not os.path.isdir(affected):
+                # Windows can report EACCES for an occupied entry with O_EXCL,
+                # including a junction whose target no longer exists.
+                if os.name != "nt" or not os.path.lexists(affected):
                     raise
             else:
                 tmp = affected
