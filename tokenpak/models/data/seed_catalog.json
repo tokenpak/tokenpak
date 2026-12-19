@@ -2,7 +2,7 @@
   "_meta": {
     "version": "v5",
     "description": "Unified model registry seed data — costs are USD per 1,000,000 tokens",
-    "updated": "2026-12-04",
+    "updated": "2026-12-19",
     "sources": [
       {
         "url": "https://platform.claude.com/docs/en/about-claude/pricing",
@@ -143,6 +143,54 @@
       {
         "url": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/use-claude?hl=en",
         "fetched_at": "2026-12-04T07:42:25Z"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "fetched_at": "2026-12-19T06:08:42Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/pricing",
+        "fetched_at": "2026-12-19T06:08:42Z"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/about-claude/models/overview",
+        "fetched_at": "2026-12-19T06:08:43Z"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/about-claude/model-deprecations",
+        "fetched_at": "2026-12-19T06:10:09Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+        "fetched_at": "2026-12-19T06:08:50Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+        "fetched_at": "2026-12-19T06:08:50Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-6-astra",
+        "fetched_at": "2026-12-19T06:08:50Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+        "fetched_at": "2026-12-19T06:08:50Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+        "fetched_at": "2026-12-19T06:08:50Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-6-sol",
+        "fetched_at": "2026-12-19T06:08:50Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+        "fetched_at": "2026-12-19T06:08:50Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-6-luna",
+        "fetched_at": "2026-12-19T06:08:50Z"
       }
     ],
     "notes": [
@@ -158,7 +206,8 @@
       "The gpt-5.6 alias resolves to gpt-5.6-sol per the official model page",
       "2026-09-05 provenance check: the official pricing table and prompt-caching guide confirm GPT-5.6 cache writes cost 1.25x uncached input; the model page confirms the gpt-5.6 alias. These sources supplement the earlier pricing fetch without changing catalog rates or refreshing unrelated rows.",
       "2026-12-04 refresh: verified direct provider rates and existing workload bands. The catalog update date does not represent verification of every scalar row.",
-      "2026-12-04 retained pricing review: historical marks documented tariffs, while estimate marks rows with an unverified rate or cache component. Retirement dates refer to the provider API. Gemini 1.5 rates are for prompts up to 128K and original Gemini 3 Pro rates are for prompts up to 200K."
+      "2026-12-04 retained pricing review: historical marks documented tariffs, while estimate marks rows with an unverified rate or cache component. Retirement dates refer to the provider API. Gemini 1.5 rates are for prompts up to 128K and original Gemini 3 Pro rates are for prompts up to 200K.",
+      "2026-12-19 refresh: every current Claude row and every row of OpenAI's standard text table was compared with the official pricing pages. Claude 5.5 and 5.2, Claude Opus 4.1 and 4, GPT-6 and the GPT-5 pro models got their own rows; long-prompt bands were added where the provider charges more above a prompt size"
     ]
   },
   "provider_cache_multipliers": {
@@ -173,6 +222,11 @@
     "sonnet": {"url": "https://api.anthropic.com/v1/messages", "model": "claude-sonnet-4-6"}
   },
   "context_windows": {
+    "claude-fable-5-2": 1000000,
+    "claude-mythos-5-2": 1000000,
+    "claude-opus-5-5": 1000000,
+    "claude-sonnet-5-5": 1000000,
+    "claude-haiku-5-5": 1000000,
     "claude-fable-5-1": 1000000,
     "claude-fable-5": 1000000,
     "claude-mythos-5-1": 1000000,
@@ -219,6 +273,446 @@
     "gemini-1.5-flash": 1000000
   },
   "models": {
+    "claude-fable-5-2": {
+      "provider": "anthropic",
+      "tier": 4,
+      "input": 8.0,
+      "output": 40.0,
+      "cache_read": 0.2,
+      "cache_write": 10.0,
+      "translations": {
+        "bedrock": "global.anthropic.claude-fable-5-2"
+      },
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-300s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 8,
+            "output": 40,
+            "cache_read": 0.2,
+            "cache_write": 10
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-3600s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 3600
+          },
+          "rates": {
+            "input": 8,
+            "output": 40,
+            "cache_read": 0.2,
+            "cache_write": 16
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "claude-mythos-5-2": {
+      "provider": "anthropic",
+      "tier": 4,
+      "input": 8.0,
+      "output": 40.0,
+      "cache_read": 0.2,
+      "cache_write": 10.0,
+      "translations": {},
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-300s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 8,
+            "output": 40,
+            "cache_read": 0.2,
+            "cache_write": 10
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-3600s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 3600
+          },
+          "rates": {
+            "input": 8,
+            "output": 40,
+            "cache_read": 0.2,
+            "cache_write": 16
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "claude-opus-5-5": {
+      "provider": "anthropic",
+      "tier": 4,
+      "input": 4.0,
+      "output": 20.0,
+      "cache_read": 0.2,
+      "cache_write": 5.0,
+      "translations": {
+        "bedrock": "anthropic.claude-opus-5-5"
+      },
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-300s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 4,
+            "output": 20,
+            "cache_read": 0.2,
+            "cache_write": 5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-3600s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 3600
+          },
+          "rates": {
+            "input": 4,
+            "output": 20,
+            "cache_read": 0.2,
+            "cache_write": 8
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "claude-sonnet-5-5": {
+      "provider": "anthropic",
+      "tier": 2,
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.1,
+      "cache_write": 2.5,
+      "translations": {
+        "bedrock": "anthropic.claude-sonnet-5-5"
+      },
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-300s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 2,
+            "output": 10,
+            "cache_read": 0.1,
+            "cache_write": 2.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-3600s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 3600
+          },
+          "rates": {
+            "input": 2,
+            "output": 10,
+            "cache_read": 0.1,
+            "cache_write": 4
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "claude-haiku-5-5": {
+      "provider": "anthropic",
+      "tier": 1,
+      "input": 0.1,
+      "output": 0.5,
+      "cache_read": 0.01,
+      "cache_write": 0.125,
+      "translations": {
+        "bedrock": "anthropic.claude-haiku-5-5"
+      },
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-300s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 100001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 0.1,
+            "output": 0.5,
+            "cache_read": 0.01,
+            "cache_write": 0.125
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-3600s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 100001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 3600
+          },
+          "rates": {
+            "input": 0.1,
+            "output": 0.5,
+            "cache_read": 0.01,
+            "cache_write": 0.2
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-300s-long",
+          "selectors": {
+            "min_input_tokens": 100001,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 0.5,
+            "output": 2.5,
+            "cache_read": 0.05,
+            "cache_write": 0.625
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-3600s-long",
+          "selectors": {
+            "min_input_tokens": 100001,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 3600
+          },
+          "rates": {
+            "input": 0.5,
+            "output": 2.5,
+            "cache_read": 0.05,
+            "cache_write": 1
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
     "claude-fable-5-1": {
       "provider": "anthropic",
       "tier": 4,
@@ -868,6 +1362,30 @@
       "price_status": "historical",
       "retired_on": "2026-11-30"
     },
+    "claude-opus-4-1": {
+      "provider": "anthropic",
+      "tier": 4,
+      "input": 15.0,
+      "output": 75.0,
+      "cache_read": 1.5,
+      "cache_write": 18.75,
+      "translations": {},
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2026-08-05"
+    },
+    "claude-opus-4": {
+      "provider": "anthropic",
+      "tier": 4,
+      "input": 15.0,
+      "output": 75.0,
+      "cache_read": 1.5,
+      "cache_write": 18.75,
+      "translations": {},
+      "aliases": [],
+      "price_status": "historical",
+      "retired_on": "2026-06-15"
+    },
     "claude-haiku-4-5": {
       "provider": "anthropic",
       "tier": 1,
@@ -1028,6 +1546,598 @@
       "aliases": [],
       "price_status": "estimate",
       "retired_on": "2026-04-20"
+    },
+    "gpt-6.3-astra": {
+      "provider": "openai",
+      "tier": 4,
+      "input": 8.0,
+      "output": 40.0,
+      "cache_read": 0.4,
+      "cache_write": 10.0,
+      "translations": {},
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-1800s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 8,
+            "output": 40,
+            "cache_read": 0.4,
+            "cache_write": 10
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-1800s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 16,
+            "output": 60,
+            "cache_read": 0.8,
+            "cache_write": 20
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "gpt-6.2-astra": {
+      "provider": "openai",
+      "tier": 4,
+      "input": 8.0,
+      "output": 40.0,
+      "cache_read": 0.4,
+      "cache_write": 10.0,
+      "translations": {},
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-1800s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 8,
+            "output": 40,
+            "cache_read": 0.4,
+            "cache_write": 10
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-1800s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 16,
+            "output": 60,
+            "cache_read": 0.8,
+            "cache_write": 20
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "gpt-6-astra": {
+      "provider": "openai",
+      "tier": 4,
+      "input": 10.0,
+      "output": 50.0,
+      "cache_read": 1.0,
+      "cache_write": 12.5,
+      "translations": {},
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-1800s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 10,
+            "output": 50,
+            "cache_read": 1,
+            "cache_write": 12.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-1800s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 20,
+            "output": 75,
+            "cache_read": 2,
+            "cache_write": 25
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "gpt-6.2-sol": {
+      "provider": "openai",
+      "tier": 3,
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.1,
+      "cache_write": 2.5,
+      "translations": {},
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-1800s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 2,
+            "output": 10,
+            "cache_read": 0.1,
+            "cache_write": 2.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-1800s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 4,
+            "output": 15,
+            "cache_read": 0.2,
+            "cache_write": 5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "gpt-6.1-sol": {
+      "provider": "openai",
+      "tier": 3,
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.1,
+      "cache_write": 2.5,
+      "translations": {},
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-1800s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 2,
+            "output": 10,
+            "cache_read": 0.1,
+            "cache_write": 2.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-1800s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 4,
+            "output": 15,
+            "cache_read": 0.2,
+            "cache_write": 5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "gpt-6-sol": {
+      "provider": "openai",
+      "tier": 3,
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.2,
+      "cache_write": 2.5,
+      "translations": {},
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-1800s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 2,
+            "output": 10,
+            "cache_read": 0.2,
+            "cache_write": 2.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-1800s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 4,
+            "output": 15,
+            "cache_read": 0.4,
+            "cache_write": 5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "gpt-6.1-terra": {
+      "provider": "openai",
+      "tier": 2,
+      "input": 1.0,
+      "output": 5.0,
+      "cache_read": 0.05,
+      "cache_write": 1.25,
+      "translations": {},
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-1800s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 1,
+            "output": 5,
+            "cache_read": 0.05,
+            "cache_write": 1.25
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-1800s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 2,
+            "output": 7.5,
+            "cache_read": 0.1,
+            "cache_write": 2.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "gpt-6-luna": {
+      "provider": "openai",
+      "tier": 1,
+      "input": 0.1,
+      "output": 0.5,
+      "cache_read": 0.01,
+      "cache_write": 0.125,
+      "translations": {},
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-1800s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 0.1,
+            "output": 0.5,
+            "cache_read": 0.01,
+            "cache_write": 0.125
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-1800s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 0.2,
+            "output": 0.75,
+            "cache_read": 0.02,
+            "cache_write": 0.25
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
     },
     "gpt-4o": {
       "provider": "openai",
@@ -1233,7 +2343,71 @@
       "cache_read": 0.20,
       "cache_write": 2.50,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-1800s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 2,
+            "output": 12,
+            "cache_read": 0.2,
+            "cache_write": 2.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-1800s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 4,
+            "output": 18,
+            "cache_read": 0.4,
+            "cache_write": 5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
     },
     "gpt-5.6-luna": {
       "provider": "openai",
@@ -1243,7 +2417,110 @@
       "cache_read": 0.02,
       "cache_write": 0.25,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-1800s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 0.2,
+            "output": 1.2,
+            "cache_read": 0.02,
+            "cache_write": 0.25
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-1800s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 1800
+          },
+          "rates": {
+            "input": 0.4,
+            "output": 1.8,
+            "cache_read": 0.04,
+            "cache_write": 0.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "gpt-5.5-pro": {
+      "provider": "openai",
+      "tier": 4,
+      "input": 30.0,
+      "output": 180.0,
+      "cache_read": null,
+      "cache_write": null,
+      "translations": {},
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ]
+          },
+          "rates": {
+            "input": 60,
+            "output": 270
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
     },
     "gpt-5.5": {
       "provider": "openai",
@@ -1253,7 +2530,76 @@
       "cache_read": 0.50,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ]
+          },
+          "rates": {
+            "input": 10,
+            "output": 45,
+            "cache_read": 1
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "gpt-5.4-pro": {
+      "provider": "openai",
+      "tier": 4,
+      "input": 30.0,
+      "output": 180.0,
+      "cache_read": null,
+      "cache_write": null,
+      "translations": {},
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ]
+          },
+          "rates": {
+            "input": 60,
+            "output": 270
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
     },
     "gpt-5.4": {
       "provider": "openai",
@@ -1263,7 +2609,37 @@
       "cache_read": 0.25,
       "cache_write": null,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ]
+          },
+          "rates": {
+            "input": 5,
+            "output": 22.5,
+            "cache_read": 0.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
     },
     "gpt-5.4-mini": {
       "provider": "openai",
@@ -1281,6 +2657,16 @@
       "input": 0.20,
       "output": 1.25,
       "cache_read": 0.02,
+      "cache_write": null,
+      "translations": {},
+      "aliases": []
+    },
+    "gpt-5.2-pro": {
+      "provider": "openai",
+      "tier": 4,
+      "input": 21.0,
+      "output": 168.0,
+      "cache_read": null,
       "cache_write": null,
       "translations": {},
       "aliases": []

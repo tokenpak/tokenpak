@@ -230,16 +230,6 @@ def estimate(
         The same from :func:`.usage_anchor.project`. It also says which files
         are new. The provider's count replaces the estimate of all others.
     """
-    # Pricing — always dynamic (per ``feedback_always_dynamic``)
-    try:
-        from tokenpak.models import get_rates
-
-        rates = get_rates(model)
-    except Exception:
-        # Most-expensive frontier-class default if the registry is wedged.
-        # Better to over-estimate and warn than silently under-block.
-        rates = {"input": 15.0, "output": 75.0, "cached": 1.50}
-
     # Parse body
     body_json: dict[str, Any] = {}
     body_text = ""
@@ -284,6 +274,17 @@ def estimate(
         or body_json.get("max_completion_tokens")
         or _DEFAULT_OUTPUT_TOKENS
     )
+
+    # Pricing — always dynamic (per ``feedback_always_dynamic``). Some
+    # models cost more per token above a prompt size.
+    try:
+        from tokenpak.models import get_rates
+
+        rates = get_rates(model, input_tokens=projected_input)
+    except Exception:
+        # Most-expensive frontier-class default if the registry is wedged.
+        # Better to over-estimate and warn than silently under-block.
+        rates = {"input": 15.0, "output": 75.0, "cached": 1.50}
 
     # Cost components: cached input gets the ``cached`` rate (~10% of input),
     # fresh input gets full input rate, output gets output rate.

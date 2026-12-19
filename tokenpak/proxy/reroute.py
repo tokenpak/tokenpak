@@ -802,31 +802,31 @@ def _read_session_cache_context(
         conn.close()
 
 
-def _model_rates(
-    model: str, write_multiple: float
-) -> tuple[float, float, float, float, Optional[int]]:
-    """Return ``(input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, context_window)``."""
+def _prompt_rates(model: str, write_multiple: float, tokens: int) -> tuple[float, ...]:
+    """Input, output, cache read and cache write price per MTok for a prompt of this size."""
     from tokenpak.models import get_pricing
 
     pricing = get_pricing(model) if model else None
-    inp = float(pricing.input_per_mtok) if pricing is not None else 3.0
-    out = float(pricing.output_per_mtok) if pricing is not None else 15.0
-    cr = (
-        float(pricing.cache_read_per_mtok)
-        if pricing is not None and pricing.cache_read_per_mtok is not None
-        else inp * 0.10
+    if pricing is None:
+        return 3.0, 15.0, 0.30, 3.0 * write_multiple
+    pricing = pricing.for_prompt(tokens)
+    inp = float(pricing.input_per_mtok)
+    read = pricing.cache_read_per_mtok
+    return (
+        inp,
+        float(pricing.output_per_mtok),
+        float(read) if read is not None else inp * 0.10,
+        inp * write_multiple,
     )
-    cw = inp * write_multiple
 
-    ctx_win: Optional[int] = None
+
+def _context_window(model: str) -> Optional[int]:
     try:
         from tokenpak.proxy.spend_guard._context_window import get_model_max_context
 
-        ctx_win = get_model_max_context(model)
+        return get_model_max_context(model)
     except Exception:
-        ctx_win = None
-
-    return inp, out, cr, cw, ctx_win
+        return None
 
 
 def _usd(tokens: float, rate_per_mtok: float) -> float:
@@ -1084,17 +1084,20 @@ def evaluate_reroute(
         handoff_tok = min(hist_tok, max(cfg.min_handoff_tokens, min(cfg.max_handoff_tokens, raw_h)))
     tokens_shed = max(0, hist_tok - handoff_tok)
 
-    # Provider pricing & context window
-    inp_rate, out_rate, cr_rate, cw_rate, ctx_win = _model_rates(model, terms.write_multiple)
+    ctx_win = _context_window(model)
     ctx_util_pct = (total_in * 100.0 / ctx_win) if (ctx_win and ctx_win > 0) else None
+
+    def price(known: int, new: int) -> float:
+        """One turn: input that the provider saw before, new input, and the answer."""
+        inp, out, read, write = _prompt_rates(model, terms.write_multiple, known + new)
+        if not caching_active:
+            read = write = inp
+        return _usd(known, read) + _usd(new, write) + _usd(output_p50, out)
 
     # Turn-by-turn cumulative cost simulation over horizon H
     # Growth per subsequent turn: modest follow-up user turn + assistant output
     followup_user_tok = min(max(120, cur_tok), 800)
     growth_per_turn = followup_user_tok + output_p50
-    # Input that the provider did not see before: written to the cache, if there is one.
-    new_rate = cw_rate if caching_active else inp_rate
-    old_rate = cr_rate if caching_active else inp_rate
 
     cont_cum = 0.0
     cold_cum = 0.0
@@ -1104,35 +1107,21 @@ def evaluate_reroute(
     curve: list[TurnCostPoint] = []
 
     for t in range(1, horizon + 1):
-        # What the turns before this one sent on top of the first request.
-        sent = (t - 2) * growth_per_turn
-
-        # --- Path A: Continue existing session ---
+        # Continue the session, or start a fresh one with the compact TIP Handoff Pak.
         if t == 1:
             if cache_state == "warm":
-                # Warm cache: read existing (system + history), write/pay new current turn
-                c_in = _usd(sys_tok + hist_tok, cr_rate) + _usd(cur_tok, new_rate)
+                c_turn = price(sys_tok + hist_tok, cur_tok)
             else:
                 # Expired or cold: the provider reads (and writes) the entire prompt again.
-                c_in = _usd(sys_tok + hist_tok + cur_tok, new_rate)
-            c_turn = c_in + _usd(output_p50, out_rate)
-            turn1_cont = c_turn
+                c_turn = price(0, sys_tok + hist_tok + cur_tok)
+            cold_turn = price(0, sys_tok + handoff_tok + cur_tok)
+            turn1_cont, turn1_cold = c_turn, cold_turn
         else:
+            # What the turns before this one sent on top of the first request.
             # The last answer is new input, like the next message.
-            c_in = _usd(sys_tok + hist_tok + cur_tok + sent, old_rate)
-            c_in += _usd(growth_per_turn, new_rate)
-            c_turn = c_in + _usd(output_p50, out_rate)
-
-        # --- Path B: Cold-start fresh session with compact TIP Handoff Pak ---
-        if t == 1:
-            cold_prefix = sys_tok + handoff_tok + cur_tok
-            c_cold_in = _usd(cold_prefix, new_rate)
-            cold_turn = c_cold_in + _usd(output_p50, out_rate)
-            turn1_cold = cold_turn
-        else:
-            c_cold_in = _usd(sys_tok + handoff_tok + cur_tok + sent, old_rate)
-            c_cold_in += _usd(growth_per_turn, new_rate)
-            cold_turn = c_cold_in + _usd(output_p50, out_rate)
+            sent = (t - 2) * growth_per_turn
+            c_turn = price(sys_tok + hist_tok + cur_tok + sent, growth_per_turn)
+            cold_turn = price(sys_tok + handoff_tok + cur_tok + sent, growth_per_turn)
 
         cont_cum += c_turn
         cold_cum += cold_turn
