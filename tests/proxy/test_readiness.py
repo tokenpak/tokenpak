@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -14,21 +15,27 @@ import httpx
 import pytest
 
 from tokenpak.cli.commands.doctor import _proxy_problems
+from tokenpak.cli.commands.status import run_full
 from tokenpak.proxy import circuit_breaker, degradation, monitor, readiness, server
+from tokenpak.proxy.spend_guard import _sqlite
 
 BODY = {"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": "x"}]}
 
 
 @pytest.fixture
 def proxy(tmp_path, monkeypatch, forwarding_proxy):
-    config = tmp_path / "config.json"
-    guard = {"enabled": True, "audit_db_path": str(tmp_path / "guard.db")}
-    config.write_text(json.dumps({"spend_guard": guard}))
-    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("TOKENPAK_CONFIG", str(config))
     from tokenpak.core import config_loader
 
-    monkeypatch.setattr(config_loader, "_config", None)
+    config = tmp_path / "config.json"
+
+    def settings(**guard):
+        guard = {"enabled": True, "audit_db_path": str(tmp_path / "guard.db"), **guard}
+        config.write_text(json.dumps({"spend_guard": guard}))
+        monkeypatch.setattr(config_loader, "_config", None)
+
+    settings()
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(config))
     monkeypatch.setattr("tokenpak.proxy.config.MONITOR_DB", str(tmp_path / "monitor.db"))
     running = forwarding_proxy()
     running._connection_pool._make_client = lambda: httpx.Client(
@@ -37,9 +44,11 @@ def proxy(tmp_path, monkeypatch, forwarding_proxy):
     running.answer = lambda: httpx.Response(200, json={})
     running.start(blocking=False)
 
-    def ask(method, path, body=None):
+    def ask(method, path, body=None, key="k", headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", running.port, timeout=20)
-        headers = {"x-api-key": "k", "content-type": "application/json"}
+        headers = {"content-type": "application/json", **(headers or {})}
+        if key:
+            headers["x-api-key"] = key
         connection.request(method, path, body and json.dumps(body), headers)
         response = connection.getresponse()
         answer = json.loads(response.read())
@@ -59,13 +68,14 @@ def proxy(tmp_path, monkeypatch, forwarding_proxy):
         return status, [problem["code"] for problem in answer["problems"]], health["status"]
 
     running.ask, running.state, running.guard_db = ask, state, tmp_path / "guard.db"
+    running.settings, running.config = settings, config
     yield running
     running.stop()
 
 
 def test_a_healthy_proxy_is_ready(proxy):
     assert proxy.state() == (200, [], "ok")
-    assert not proxy.guard_db.exists(), "a question makes no store"
+    assert proxy.ask("GET", "/ready?a=1")[1]["ready"] is True
     assert proxy.ask("POST", "/v1/messages", BODY)[0] == 200
     assert proxy.state() == (200, [], "ok")
 
@@ -106,20 +116,172 @@ def test_a_stopped_memory_guard_is_a_problem(proxy, monkeypatch):
     assert proxy.state() == (200, [], "ok"), "it starts after the listener"
 
 
-def test_a_locked_guard_store_is_not_ready(proxy, monkeypatch):
-    assert proxy.ask("POST", "/v1/messages", BODY)[0] == 200
+STORE, SETTINGS = "spend_guard_store_unavailable", "spend_guard_settings_invalid"
+
+
+def agrees(proxy, code=None):
+    """``/ready`` and a real request give the same answer."""
+    status, problems, health = proxy.state()
+    assert (status, problems) == ((503, [code]) if code else (200, []))
+    assert health == "ok", "/health does not ask Spend Guard"
+    request = proxy.ask("POST", "/v1/messages", BODY)[0]
+    assert request in (402, 503) if code else request == 200
+
+
+@pytest.mark.parametrize("reservations", [False, True])
+def test_a_locked_store_stops_only_requests_that_write_to_it(proxy, reservations):
+    proxy.settings(reservations_enabled=reservations)
+    agrees(proxy)
     other = sqlite3.connect(proxy.guard_db, isolation_level=None)
     other.execute("BEGIN IMMEDIATE")
     try:
         started = time.monotonic()
-        assert proxy.state()[:2] == (503, ["spend_guard_store_unavailable"])
+        assert proxy.state()[0] == (503 if reservations else 200)
         assert time.monotonic() - started < 3
-        with monkeypatch.context() as off:
-            off.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
-            assert proxy.state() == (200, [], "ok"), "nothing uses the store"
+        agrees(proxy, STORE if reservations else None)
     finally:
         other.close()
+    agrees(proxy)
+
+
+def test_a_store_that_cannot_be_used_is_not_ready(proxy, monkeypatch, tmp_path):
+    proxy.guard_db.write_bytes(b"no database " * 500)
+    agrees(proxy, STORE)
+    with monkeypatch.context() as off:
+        off.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
+        agrees(proxy)
+    (tmp_path / "file").write_text("x")
+    proxy.settings(audit_db_path=str(tmp_path / "file" / "guard.db"))
+    agrees(proxy, STORE)
+    # The settings template has a path that starts with "~".
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    proxy.settings(audit_db_path="~/guard.db")
+    agrees(proxy, STORE)
+    proxy.settings(audit_db_path="~/new/guard.db")
+    agrees(proxy)
+    assert (tmp_path / "new" / "guard.db").exists()
+
+
+def test_changed_settings_count_when_requests_use_them(proxy, tmp_path):
+    agrees(proxy)
+    broken = tmp_path / "broken.db"
+    broken.write_bytes(b"no database " * 500)
+    changed = {"enabled": True, "audit_db_path": str(broken)}
+    proxy.config.write_text(json.dumps({"spend_guard": changed}))
+    agrees(proxy)
+    proxy.config.write_text(json.dumps({"spend_guard": {**changed, "reservations_enabled": True}}))
+    agrees(proxy, STORE)
+
+
+def test_a_store_that_is_read_only_is_not_writable(tmp_path):
+    path = tmp_path / "guard.db"
+    with sqlite3.connect(path) as made:
+        made.execute("PRAGMA user_version = 7")
+    made.close()
+    assert _sqlite.is_writable(path)
+    path.chmod(0o444)
+    try:
+        if not os.access(path, os.W_OK):  # root can write to it
+            assert not _sqlite.is_writable(path)
+    finally:
+        path.chmod(0o644)
+    again = sqlite3.connect(path)
+    assert again.execute("PRAGMA user_version").fetchone() == (7,)
+    again.close()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"spend_guard": {"unknown": 1}}',
+        '{"spend_guard": [1]}',
+        '{"spend_guard": {"default_context_window_percent": 200}}',
+        "{no json",
+    ],
+)
+def test_settings_that_cannot_be_used_are_not_ready(proxy, text):
+    proxy.config.write_text(text)
+    agrees(proxy, SETTINGS)
+
+
+def open_circuit(provider):
+    """A circuit whose wait is over: the next request tests the provider."""
+    registry = circuit_breaker.get_circuit_breaker_registry()
+    for _ in range(5):
+        registry.record_failure(provider)
+    circuit = registry._get_or_create(provider)
+    assert circuit.state.value == "open"
+    circuit._opened_at -= 61
+
+
+def test_a_test_of_the_provider_refuses_the_other_requests(proxy):
+    open_circuit("anthropic")
     assert proxy.state() == (200, [], "ok")
+    sent, answer = threading.Event(), threading.Event()
+
+    def provider():
+        sent.set()
+        answer.wait(10)
+        return httpx.Response(200, json={})
+
+    proxy.answer = provider
+    request = threading.Thread(target=proxy.ask, args=("POST", "/v1/messages", BODY))
+    request.start()
+    try:
+        assert sent.wait(10)
+        assert proxy.ask("POST", "/v1/messages", BODY)[0] == 503
+        assert proxy.state() == (200, ["provider_failures"], "degraded")
+    finally:
+        answer.set()
+        request.join(10)
+    agrees(proxy)
+
+
+def test_a_request_that_is_refused_does_not_keep_the_test(proxy):
+    """Before, the proxy refused a healthy provider until it was started again."""
+    open_circuit("anthropic")
+    assert proxy.ask("POST", "/v1/messages", BODY, key=None)[0] == 401
+    agrees(proxy)
+
+
+def test_a_circuit_that_is_off_refuses_nothing(proxy, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_CB_ENABLED", "0")
+    registry = circuit_breaker.get_circuit_breaker_registry()
+    registry.reload_config()
+    for _ in range(5):
+        registry.record_failure("anthropic")
+    agrees(proxy)
+
+
+def test_the_claude_code_backend_is_no_stall(proxy, monkeypatch):
+    monkeypatch.setattr(readiness, "STALL_SECONDS", 0.2)
+    monkeypatch.setattr(server._ProxyHandler, "_refuse_disabled_backend", lambda self: False)
+    seen = []
+
+    def backend(handler, body):
+        time.sleep(0.4)
+        seen.append(readiness.find_problems(proxy))
+        handler._send_json({})
+
+    monkeypatch.setattr(server._ProxyHandler, "_handle_claude_code_backend", backend)
+    headers = {"X-TokenPak-Backend": "claude-code"}
+    assert proxy.ask("POST", "/v1/messages", BODY, headers=headers)[0] == 200
+    assert seen == [[]]
+
+
+def test_the_limits():
+    assert (readiness.STALL_SECONDS, readiness.RECENT_SECONDS) == (60, 600)
+    assert readiness.MOST_OPEN_FILES == 0.9
+
+
+def test_status_names_the_problems(proxy, capsys):
+    for _ in range(5):
+        circuit_breaker.get_circuit_breaker_registry().record_failure("openai")
+    run_full(f"http://127.0.0.1:{proxy.port}")
+    text = capsys.readouterr().out
+    assert "openai had many failures" in text
+    assert "running normally" not in text and "still served" not in text
 
 
 def test_a_request_that_does_not_go_to_the_provider_is_a_stall(proxy, monkeypatch):
@@ -199,12 +361,14 @@ def test_a_proxy_that_stops_is_not_ready(proxy):
 
 
 def test_doctor_reads_both_answers(proxy):
-    assert _proxy_problems(proxy.port) == []
+    assert _proxy_problems(f"http://127.0.0.1:{proxy.port}") == []
     monitor._record_dropped_row("test", OSError("disk is full"))
-    assert [code for code, _ in _proxy_problems(proxy.port)] == ["ledger_rows_lost"]
+    assert [code for code, _ in _proxy_problems(f"http://127.0.0.1:{proxy.port}")] == [
+        "ledger_rows_lost"
+    ]
     proxy.shutdown.begin()
     try:
-        codes = [code for code, _ in _proxy_problems(proxy.port)]
+        codes = [code for code, _ in _proxy_problems(f"http://127.0.0.1:{proxy.port}")]
         assert codes == ["shutting_down", "ledger_rows_lost"]
     finally:
         proxy.shutdown._shutting_down = False

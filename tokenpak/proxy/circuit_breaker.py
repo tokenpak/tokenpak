@@ -551,6 +551,15 @@ class CircuitBreaker:
                 return False
         return True
 
+    def refuses_requests(self) -> bool:
+        """Whether :meth:`allow_request` would refuse a request now. Takes no probe."""
+        if not self._config.enabled:
+            return False
+        with self._lock:
+            if self._state == CircuitState.OPEN:
+                return time.monotonic() - self._opened_at < self._config.recovery_timeout
+            return self._state == CircuitState.HALF_OPEN and self._probe_in_flight
+
     def release_probe(self, owner: object) -> bool:
         """Release an owned probe without asserting any provider outcome.
 
@@ -771,6 +780,12 @@ class CircuitBreakerRegistry:
 
     def allow_request(self, provider: str, *, probe_owner: object | None = None) -> bool:
         return self._get_or_create(provider).allow_request(probe_owner=probe_owner)
+
+    def refused_providers(self) -> list[str]:
+        """Providers whose requests get a refusal from the proxy now."""
+        with self._lock:
+            breakers = list(self._breakers.items())
+        return [provider for provider, breaker in breakers if breaker.refuses_requests()]
 
     def release_probe(self, provider: str, owner: object) -> bool:
         return self._get_or_create(provider).release_probe(owner)

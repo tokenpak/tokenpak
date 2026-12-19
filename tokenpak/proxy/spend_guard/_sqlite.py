@@ -221,14 +221,14 @@ def writer(path: Path | str, schemas: Sequence[SchemaFn] = ()) -> Iterator[sqlit
 
 
 def is_writable(path: Path | str, wait: float = 0.5) -> bool:
-    """Whether a request can get the write lock soon. A missing file is no problem."""
-    key = _key(path)
-    if not os.path.exists(key):
-        return True
+    """Whether a request can get the write lock soon and write. Changes nothing."""
     try:
-        conn = sqlite3.connect(key, timeout=wait, isolation_level=None)
+        conn = sqlite3.connect(_key(path), timeout=wait, isolation_level=None)
         try:
             conn.execute("BEGIN IMMEDIATE")
+            # For a file that is read-only, the lock alone is no error.
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            conn.execute(f"PRAGMA user_version = {version}")
             conn.execute("ROLLBACK")
         finally:
             conn.close()

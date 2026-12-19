@@ -1750,7 +1750,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._send_json(ps.health(deep=deep))
             return
 
-        if path == "/ready":
+        if path.split("?")[0] == "/ready":
             status, answer = ready_answer(ps)
             self._send_json(answer, status)
             return
@@ -2418,7 +2418,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _run_accounted_forward(self, forward) -> None:
         from tokenpak.proxy.spend_guard.request_accounting import RequestAccounting
 
-        self._token_guard_probe = None
+        self._circuit_probe = None
         self._guard_accounting = None
         try:
             self._guard_accounting = RequestAccounting(self._ps, self.headers)
@@ -2439,9 +2439,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         ends.
         """
         try:
-            if self._token_guard_probe is not None:
-                registry, provider, owner = self._token_guard_probe
-                self._token_guard_probe = None
+            if self._circuit_probe is not None:
+                registry, provider, owner = self._circuit_probe
+                self._circuit_probe = None
                 # Local refusal or downstream cancellation has no provider
                 # health verdict. Known success/failure already clears the
                 # owner; identity matching cannot release another probe.
@@ -2700,6 +2700,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _backend_header = self._requested_backend()
         if _backend_header == "claude-code" and body:
             self._guard_accounting.before_send()
+            ps.local_work.stop(self)
             self._handle_claude_code_backend(body)
             return
 
@@ -3282,14 +3283,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if should_log and is_model_request:
             _cb_provider = provider_from_url(target_url)
             _cb_registry = get_circuit_breaker_registry()
-            if self._guard_accounting.config.accounting_basis == "provider_tokens":
-                owner = object()
-                allowed = _cb_registry.allow_request(_cb_provider, probe_owner=owner)
-                if allowed:
-                    self._token_guard_probe = (_cb_registry, _cb_provider, owner)
+            # With an owner, the end of the request frees the test of a half-open
+            # circuit, also when the proxy refuses the request or the client leaves.
+            owner = object()
+            allowed = _cb_registry.allow_request(_cb_provider, probe_owner=owner)
+            if allowed:
+                self._circuit_probe = (_cb_registry, _cb_provider, owner)
             else:
-                allowed = _cb_registry.allow_request(_cb_provider)
-            if not allowed:
                 import logging as _logging
 
                 _logging.getLogger(__name__).warning(
