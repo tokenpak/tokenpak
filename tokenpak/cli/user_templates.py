@@ -42,6 +42,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, TypedDict
 
+from tokenpak._console import console_text
+
 
 class Template(TypedDict):
     """Validated on-disk prompt-template record."""
@@ -254,10 +256,10 @@ def cmd_template_use(args: Namespace) -> None:
             k, v = item.split("=", 1)
             variables[k.strip()] = v.strip()
         else:
-            print(f"⚠️  Ignoring malformed --var '{item}' (expected key=value)")
+            print(console_text(f"⚠️  Ignoring malformed --var '{item}' (expected key=value)"))
 
     result = use(args.name, variables)
     if result is None:
-        print(f"❌ Template '{args.name}' not found.")
+        print(console_text(f"❌ Template '{args.name}' not found."))
         return
     print(result)
