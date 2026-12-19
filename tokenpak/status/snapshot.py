@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -46,6 +46,9 @@ class StatusSnapshot:
     routing_mode: str = "unknown"
     economics: SessionEconomics | None = None
     reason: str = "unavailable"
+    #: The proxy took the request and did not answer in time, so it is still
+    #: working on it. Not part of the published snapshot.
+    timed_out: bool = False
 
     def to_dict(self) -> dict:
         observed = self.economics
@@ -106,5 +109,8 @@ def fetch_snapshot(
         if stamp.tzinfo is None or not -2 <= (now - stamp).total_seconds() <= MAX_AGE:
             return StatusSnapshot(session_id, now.timestamp(), routing_mode, reason="stale")
         return StatusSnapshot(session_id, now.timestamp(), routing_mode, economics, "")
+    except TimeoutError:
+        # urllib wraps connection errors in URLError, which is not a TimeoutError.
+        return replace(missing, timed_out=True)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return missing

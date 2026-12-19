@@ -257,6 +257,11 @@ class UpstreamRetryPolicy:
     def is_retryable_exception(self, exc: Exception) -> bool:
         return isinstance(exc, RETRYABLE_UPSTREAM_EXCEPTIONS)
 
+    @property
+    def sends_once(self) -> bool:
+        """Whether a failed send is never repeated for this request."""
+        return self.max_attempts <= 1 or self._blocked_reason(False) is not None
+
     def _blocked_reason(self, stream_started: bool) -> Optional[str]:
         if self.deterministic:
             return "deterministic_mode"

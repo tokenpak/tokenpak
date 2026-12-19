@@ -886,7 +886,7 @@ class ReservationStore:
                 agents = {
                     row[0]
                     for row in ledger.execute(
-                        "SELECT DISTINCT lower(agent_id) FROM requests WHERE session_id=? "
+                        "SELECT DISTINCT lower(agent_id) FROM requests WHERE +session_id=? "
                         "AND timestamp >= ?",
                         (session_id, cutoff),
                     )

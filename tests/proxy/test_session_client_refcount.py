@@ -379,11 +379,13 @@ def test_stream_construction_failure_releases_lease_exactly_once(monkeypatch):
     # fails. The extra release decremented the session-client refcount past
     # baseline and closed a client another concurrent lease still held.
     pool = _pool(_ok_transport())
-    # A concurrent holder keeps a lease on the SAME session client (ref == 1).
-    held = pool._get_session_client(NETLOC, "sess-1", checkout=True)
-    assert _refs(pool, held) == 1
+    held = pool._get_session_client(NETLOC, "sess-1")
 
     def _boom(*args, **kwargs):
+        # A concurrent holder takes a lease on the SAME client while the
+        # stream, which has leased it already, is being constructed.
+        assert pool._get_session_client(NETLOC, "sess-1", checkout=True) is held
+        assert _refs(pool, held) == 2
         raise httpx.ConnectError("stream construction failed")
 
     # Make the reused client's stream() construction fail.
