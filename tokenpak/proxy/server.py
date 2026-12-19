@@ -178,6 +178,7 @@ from .stats import CompressionStats
 from .streaming import (
     _extract_sse_stop_reason,
     _extract_sse_usage,
+    decode_received,
     extract_sse_tokens,
     received_output_tokens,
 )
@@ -3710,13 +3711,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                             )
 
                                             _inflight_ttfb(_req_id)
+                                    # The provider made this part, also when the
+                                    # client is gone and does not read it.
+                                    if should_log and is_model_request:
+                                        sse_buffer += chunk
                                     try:
                                         self.wfile.write(chunk)
                                         self.wfile.flush()
                                     except _CLIENT_GONE:
                                         break
                                     if should_log and is_model_request:
-                                        sse_buffer += chunk
                                         if _inflight_tracker is not None:
                                             _live_output_tokens = _inflight_tracker.feed(chunk)
                                             from .inflight_registry import (
@@ -3783,14 +3787,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # remain paired. Decode only this isolated telemetry copy.
                     sse_observation_buffer = sse_buffer
                     if sse_content_encoding:
-                        try:
-                            sse_observation_buffer = httpx.Response(
-                                200,
-                                headers={"Content-Encoding": sse_content_encoding},
-                                content=sse_buffer,
-                            ).content
-                        except Exception:
-                            sse_observation_buffer = b""
+                        sse_observation_buffer = decode_received(sse_buffer, sse_content_encoding)
                     sse_usage = extract_sse_tokens(sse_observation_buffer)
                     provider_usage_object = _extract_sse_usage(sse_observation_buffer)
                     _guard_response_complete = (
@@ -4074,10 +4071,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     and not output_tokens
                     and _provider_usage["provider_output_tokens"] is None
                 ):
-                    output_tokens = received_output_tokens(
-                        sse_observation_buffer if is_streaming else body_for_metrics,
-                        streaming=is_streaming,
-                    )
+                    try:
+                        output_tokens = received_output_tokens(
+                            sse_observation_buffer if is_streaming else body_for_metrics,
+                            streaming=is_streaming,
+                        )
+                    except Exception:
+                        # The client has its answer. An error here is no failure
+                        # of the provider.
+                        logger.debug("output estimate unavailable", exc_info=True)
                 _cost_observed = _cost_observation(
                     provider=_usage_parser_provider,
                     model=model,

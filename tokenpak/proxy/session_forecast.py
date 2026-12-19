@@ -78,6 +78,8 @@ _EWMA_ALPHA = 0.5
 _SLOPE_RELATIVE_TOLERANCE = 0.05
 _CACHE_TTL_SECONDS = {"5m": 300, "1h": 3600, "mixed": 300}
 _LEDGER_SOURCE = "monitor.db.requests"
+#: The second one is for an answer with the provider's input count alone.
+_RATE_ESTIMATES = {"provider_usage_rate_estimate", "mixed_usage_rate_estimate"}
 _AUTO_ROLLING_USAGE = object()
 _TIME_FORECAST_ENV_VAR = "TOKENPAK_TIME_FORECAST_BANDS"
 logger = logging.getLogger(__name__)
@@ -203,6 +205,17 @@ def _provider_measurement_is_observed(row: _SessionLedgerRow) -> bool:
     return bool(source and source not in {"estimated", "unavailable", "unknown", "error"})
 
 
+def _output_tokens(row: _SessionLedgerRow) -> object:
+    """The provider's output count, else the estimate of the proxy.
+
+    The provider sends its count at the end, so an answer that the user stops
+    has none. One such answer must not hide the cost and the context of the session.
+    """
+    if row.provider_output_tokens is None:
+        return row.output_tokens
+    return row.provider_output_tokens
+
+
 def _has_usage(turn: _Turn) -> bool:
     """Whether the request was answered, or has a provider count all the same.
 
@@ -307,7 +320,7 @@ def _cost_value(
             CostBasis.PROVIDER_BILL
             if bases == {"provider_bill"}
             else CostBasis.RATE_CARD
-            if bases == {"provider_usage_rate_estimate"}
+            if bases <= _RATE_ESTIMATES
             else CostBasis.UNKNOWN
         )
         return (
@@ -341,7 +354,7 @@ def _cost_value(
             costs,
         )
 
-    if bases == {"provider_usage_rate_estimate"}:
+    if bases <= _RATE_ESTIMATES:
         provenance = rate_provenance or _catalog_provenance(turns, as_of)
         if provenance.complete and provenance.freshness is PriceFreshness.FRESH:
             return (
@@ -378,7 +391,8 @@ def _cost_value(
 def _normalized_counts(turn: _Turn) -> tuple[int, int] | None:
     if not _provider_measurement_is_observed(turn.row):
         return None
-    if turn.row.provider_input_tokens is None or turn.row.provider_output_tokens is None:
+    output = _output_tokens(turn.row)
+    if turn.row.provider_input_tokens is None or output is None:
         return None
     try:
         from tokenpak.services.providers._registry import get_input_tokens_include_cache
@@ -391,10 +405,7 @@ def _normalized_counts(turn: _Turn) -> tuple[int, int] | None:
             turn.row.provider_input_tokens,
             "requests.provider_input_tokens",
         )
-        output_tokens = _nonnegative_int(
-            turn.row.provider_output_tokens,
-            "requests.provider_output_tokens",
-        )
+        output_tokens = _nonnegative_int(output, "requests.provider_output_tokens")
         if not includes_cache:
             input_tokens += _nonnegative_int(
                 turn.row.provider_cache_read_tokens,
@@ -511,7 +522,9 @@ def _state_values(
                 source=f"{_LEDGER_SOURCE}.provider_usage:positive_context_delta_ewma",
                 unit="tokens/turn",
             )
-            burn_tokens_value = NumericValue.observed(
+            estimated = any(turn.row.provider_output_tokens is None for turn in turns)
+            burn_tokens_value = NumericValue(
+                ValueState.ESTIMATED if estimated else ValueState.OBSERVED,
                 _ewma(token_burns),
                 source=f"{_LEDGER_SOURCE}.provider_usage:normalized_total_ewma",
                 unit="tokens/turn",
@@ -673,7 +686,8 @@ def _resolve_runway(
     token_burn_value = state.burn_tokens_per_turn.value
     token_burn = (
         float(token_burn_value)
-        if state.burn_tokens_per_turn.state is ValueState.OBSERVED and token_burn_value is not None
+        if state.burn_tokens_per_turn.state in {ValueState.OBSERVED, ValueState.ESTIMATED}
+        and token_burn_value is not None
         else None
     )
     usd_burn_value = state.burn_usd_per_turn.value
@@ -1310,7 +1324,7 @@ def _calibrated_or_fallback(
             )
         burn = (
             float(state.burn_tokens_per_turn.value)
-            if state.burn_tokens_per_turn.state is ValueState.OBSERVED
+            if state.burn_tokens_per_turn.state in {ValueState.OBSERVED, ValueState.ESTIMATED}
             and state.burn_tokens_per_turn.value is not None
             else None
         )
