@@ -28,6 +28,7 @@ __all__ = (
     "RiskEstimate",
     "block",
     "block_store_unavailable",
+    "block_subagent",
     "build_rolling_cap_block",
     "cancelled",
     "estimate_only",
@@ -110,6 +111,61 @@ def block(decision: PreflightDecision, pending: PendingRequest | None = None) ->
             "recovery_status": "user_action_required"
             if decision.requires_approval
             else "operator_action_required",
+        }
+    }
+    return _json_output.dumps(payload).encode()
+
+
+def block_subagent(decision: PreflightDecision, grant_helps: bool) -> bytes:
+    """Describe a block of a subagent, in which nobody can answer.
+
+    The main conversation gets the text as the result of the subagent. ``grant_helps``
+    says that a grant for the context limit lets the subagent send the same request.
+    """
+    risk = decision.risk
+    message = (
+        "TIP Spend Guard blocked this request of a subagent before provider send. "
+        "An answer in the subagent cannot approve it. "
+    )
+    if decision.reason == "projected_exceeds_tip_ceiling":
+        message += "It is above the 'max' limit of the [TIP: ...] directive in its prompt."
+    elif decision.reason == "tip_dollar_limit_unavailable":
+        message += (
+            "The directive in its prompt has a limit in dollars, and this setup counts only"
+            " tokens (accounting_basis: provider_tokens). Use max=Nk_tokens."
+        )
+    elif grant_helps:
+        message += (
+            "Raise the limit in the Spend Guard settings, or write '[TIP: allow=15m]' in front"
+            " of a message in the main conversation. Then let the subagent try again. The"
+            " directive counts for subagents on the model of that conversation."
+        )
+    else:
+        message += (
+            "Raise the limit in the Spend Guard settings, or give the subagent a smaller task."
+        )
+    if risk and risk.unreadable_input_tokens:
+        message += (
+            f" {risk.unreadable_input_tokens:,} of the projected input tokens are an allowance"
+            " for files or images whose size the request does not show."
+        )
+    payload = {
+        "error": {
+            "type": ERR_BLOCKED,
+            "message": message,
+            "reason": decision.reason,
+            "threshold_hit": decision.threshold_hit,
+            "projected_input_tokens": risk.projected_input_tokens if risk else None,
+            "projected_output_tokens": risk.projected_output_tokens if risk else None,
+            "projected_cost_usd": risk.projected_cost_usd if risk else None,
+            "cache_hit_ratio": risk.cache_hit_ratio if risk else None,
+            "model": risk.model if risk else None,
+            "pending_id": None,
+            "expires_at": None,
+            "requires_approval": False,
+            "approval_prompt": None,
+            "retryable": False,
+            "recovery_status": "operator_action_required",
         }
     }
     return _json_output.dumps(payload).encode()

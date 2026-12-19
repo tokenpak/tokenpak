@@ -51,6 +51,9 @@ from .block_response import (
     block_store_unavailable as build_block_store_unavailable,
 )
 from .block_response import (
+    block_subagent as build_block_subagent,
+)
+from .block_response import (
     cancelled as build_cancelled,
 )
 from .block_response import (
@@ -193,7 +196,12 @@ def _evaluate(
     # find the held request that this one can be the reply to.
     store = PendingStore(cfg.audit_db_path)
     _maybe_expire_pending(store)
-    existing_pending = store.latest_hold(session_id, model=model, headers=headers)
+    # A subagent has the session id of the main conversation, but its messages answer
+    # no question there. Its own requests are never held, because nobody can answer in it.
+    subagent = _subagent(headers)
+    existing_pending = (
+        None if subagent else store.latest_hold(session_id, model=model, headers=headers)
+    )
     approvals = ContextApprovals(store.path)
     approval_key = scope_key(session_id, model, headers)
     reply_at = reply_start(body, existing_pending.raw_request_blob) if existing_pending else 0
@@ -232,7 +240,6 @@ def _evaluate(
         pass
     except Exception as e:
         _log.debug("spend_guard: TIP header parse failed: %s", e)
-    subagent = _is_subagent(headers)
     if subagent and _tip_acts(tip_directive):
         # A model wrote this message. Only the user can approve.
         tip_directive = _without_approval(tip_directive)
@@ -246,13 +253,14 @@ def _evaluate(
 
     # TIP cancel — discard any pending and acknowledge.
     if tip_directive is not None and tip_directive.cancel:
-        approvals.revoke(approval_key)
         existing = existing_pending
-        if existing is None:
-            # Legacy holds lack caller scope. They can be cancelled within
-            # their session/model, but must never grant a scoped approval.
-            existing = store.latest_hold(session_id, model=model, headers={})
-        store.discard_expired(session_id, keep_id=existing.pending_id if existing else "")
+        if not subagent:
+            approvals.revoke(approval_key)
+            if existing is None:
+                # Legacy holds lack caller scope. They can be cancelled within
+                # their session/model, but must never grant a scoped approval.
+                existing = store.latest_hold(session_id, model=model, headers={})
+            store.discard_expired(session_id, keep_id=existing.pending_id if existing else "")
         if not resent and (existing or tip_directive.bare):
             if existing:
                 store.discard(existing.pending_id)
@@ -279,11 +287,12 @@ def _evaluate(
         _spent.append(True)
 
     # Pending check + intent parse.
-    if existing_pending is None and parse_intent(forward_body) == Intent.NEGATIVE:
-        existing_pending = store.latest_hold(session_id, model=model, headers={})
-    store.discard_expired(
-        session_id, keep_id=existing_pending.pending_id if existing_pending else ""
-    )
+    if not subagent:
+        if existing_pending is None and parse_intent(forward_body) == Intent.NEGATIVE:
+            existing_pending = store.latest_hold(session_id, model=model, headers={})
+        store.discard_expired(
+            session_id, keep_id=existing_pending.pending_id if existing_pending else ""
+        )
 
     def _evaluate_after_lost_claim() -> GuardOutcome:
         # Another request of this turn claimed its one-request directive
@@ -317,14 +326,14 @@ def _evaluate(
     persistent = tip_directive is not None and tip_directive.allow_scope in ("15m", "session")
     if persistent or _one_request_tip(tip_directive):
         if session_id:
-            directive_turn = approval_turn(body, reply_at)
+            directive_turn = subagent + approval_turn(body, reply_at)
             # The user can change the model between two requests of one message.
             any_model = scope_key(session_id, "", headers)
             added = approvals.text_added(any_model, directive_turn, approval_turn(body))
         else:
             # A script without a session can send the same text each day. Only the
             # content of the message tells which run it is.
-            directive_turn, added = approval_fingerprint(body), False
+            directive_turn, added = subagent + approval_fingerprint(body), False
         used = approvals.reply_used(approval_key, directive_turn)
         if added or used and not (persistent and approvals.active(approval_key)):
             tip_directive = None if used else _without_approval(tip_directive)
@@ -339,10 +348,10 @@ def _evaluate(
     #    caps or asks for an estimate skips it; a TIP that does none of
     #    these (``reroute=skip``, ``reason=``, an unknown key) does not.
     h = hash_request(forward_body, model)
-    recent = store.recent_block_by_hash(
-        h,
-        within_seconds=30.0,
-        session_id=session_id,
+    recent = (
+        None
+        if subagent
+        else store.recent_block_by_hash(h, within_seconds=30.0, session_id=session_id)
     )
     if (
         recent is not None
@@ -376,8 +385,6 @@ def _evaluate(
             intent = parse_intent(forward_body, reply_at)
             if any_no and parse_intent(forward_body, 1) == Intent.NEGATIVE:
                 intent = Intent.NEGATIVE
-            if subagent and intent == Intent.POSITIVE:
-                intent = Intent.AMBIGUOUS
             if not has_human_text(forward_body) and not _tip_acts(tip_directive):
                 return _held_response(existing_pending)
             reply_hash = directive_turn or approval_fingerprint(forward_body)
@@ -656,6 +663,7 @@ def _evaluate(
         request_soft_approved=scope_replay is not None
         and (tip_directive is None or tip_directive.allow_scope not in ("15m", "session")),
     )
+    grant_helps = False
     if earlier_hold_expired and (
         decision.decision in ("allow", "warn") or decision.requires_approval
     ):
@@ -670,7 +678,9 @@ def _evaluate(
             model_max_context_tokens=model_max_context_tokens,
             context_soft_approved=True,
         )
-        if without_context.decision in ("allow", "warn") and approvals.redeem(approval_key, est):
+        grant_helps = without_context.decision in ("allow", "warn")
+        # A subagent cannot end the grant of the user.
+        if grant_helps and approvals.redeem(approval_key, est, keep=bool(subagent)):
             decision = without_context
             _audit(
                 cfg,
@@ -841,20 +851,22 @@ def _evaluate(
         # An approval outside this band's scope leaves the original hold
         # available for a one-request approval, without adding another row.
         return _held_response(scope_replay)
-    if not session_id:
+    if subagent or not session_id:
         _audit(
             cfg,
             "block",
             session_id,
-            decision_str="block_session_identity_unavailable",
-            reason=f"{decision.reason}:session_id_unavailable",
+            decision_str="block" if subagent else "block_session_identity_unavailable",
+            reason=f"{decision.reason}:{'subagent' if subagent else 'session_id_unavailable'}",
             projected_cost=est.projected_cost_usd,
             projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
             tip=tip_directive,
         )
         return GuardOutcome(
             kind="block",
-            response_body=build_block_session_identity_unavailable(decision),
+            response_body=build_block_subagent(decision, grant_helps)
+            if subagent
+            else build_block_session_identity_unavailable(decision),
             http_status=402,
             decision=decision,
             audit_event="block",
@@ -936,12 +948,12 @@ def _question(pending: PendingRequest, body: bytes) -> str:
     return f"{pending.pending_id}:{approval_turn(body)}"
 
 
-def _is_subagent(headers: Optional[dict[str, str]]) -> bool:
-    """Whether Claude Code sends this request for a subagent in the user's session."""
-    return any(
-        str(name).lower() == "x-claude-code-agent-id" and str(value).strip()
-        for name, value in (headers or {}).items()
-    )
+def _subagent(headers: Optional[dict[str, str]]) -> str:
+    """The subagent in the user's session that Claude Code sends this request for, or ""."""
+    for name, value in (headers or {}).items():
+        if str(name).lower() == "x-claude-code-agent-id":
+            return str(value).strip()
+    return ""
 
 
 def _without_approval(tip: TIPDirective) -> TIPDirective:
