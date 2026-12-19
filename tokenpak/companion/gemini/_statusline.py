@@ -15,7 +15,6 @@ network or database I/O on redraw.
 from __future__ import annotations
 
 import json
-import math
 import os
 import shlex
 import subprocess
@@ -24,9 +23,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from tokenpak.status.binding import valid_session
-
+from .. import _footer, _titles
 from .._python_spawn import python_spawn_prefix
+from . import _title as _agy_title
 
 __all__: list[str] = []
 
@@ -80,13 +79,6 @@ _NON_INTERACTIVE_PREFIXES: tuple[str, ...] = (
 )
 
 _FALSY = frozenset({"0", "false", "no", "off"})
-
-
-def _finite_number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    fval = float(value)
-    return fval if math.isfinite(fval) else None
 
 
 def statusline_command() -> str:
@@ -171,16 +163,47 @@ def should_inject_statusline(
     return True
 
 
-def write_settings_overlay(session_dir: Path) -> Path:
+def should_inject_title(
+    args: list[str],
+    *,
+    settings_path: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    is_tty: bool | None = None,
+) -> bool:
+    """Whether ``tokenpak gemini`` should pass a per-session ``title`` overlay to ``agy``."""
+    env = os.environ if environ is None else environ
+    if not _titles.title_enabled(env):
+        return False
+    if has_settings_flag(args):
+        return False
+    if not is_interactive_launch(args, is_tty=is_tty):
+        return False
+    if _agy_title.user_has_title(settings_path):
+        return False
+    return True
+
+
+def write_settings_overlay(
+    session_dir: Path,
+    *,
+    include_statusline: bool = True,
+    include_title: bool = True,
+) -> Path:
     """Write a session-only Antigravity ``--settings`` overlay JSON file."""
     session_dir.mkdir(parents=True, exist_ok=True)
-    overlay = {
-        "statusLine": {
+    overlay: dict[str, Any] = {}
+    if include_statusline:
+        overlay["statusLine"] = {
             "type": "command",
             "command": statusline_command(),
             "stack_with_default": True,
         }
-    }
+    if include_title:
+        overlay["title"] = {
+            "type": "command",
+            "command": _agy_title.title_command(),
+            "enabled": True,
+        }
     path = session_dir / "agy-settings.json"
     path.write_text(json.dumps(overlay, indent=2) + "\n", encoding="utf-8")
     return path
@@ -190,55 +213,19 @@ def format_status(
     payload: Mapping[str, Any],
     *,
     environ: Mapping[str, str] | None = None,
+    session_dir: Path | None = None,
+    now_epoch: float | None = None,
+    max_columns: int | None = None,
 ) -> str:
-    """Render a compact single-line TokenPak status bar from Antigravity's JSON payload."""
-    env = os.environ if environ is None else environ
-    parts: list[str] = ["TokenPak"]
-
-    sid = payload.get("conversation_id") or payload.get("session_id")
-    if valid_session(sid):
-        parts.append(str(sid)[:8])
-
-    ctx = payload.get("context_window")
-    if isinstance(ctx, Mapping):
-        used = _finite_number(ctx.get("used_percentage"))
-        if used is not None and 0.0 <= used <= 100.0:
-            parts.append(f"context {used:.0f}%")
-
-        usage = ctx.get("current_usage")
-        if isinstance(usage, Mapping):
-            cache_read = _finite_number(usage.get("cache_read_input_tokens"))
-            input_toks = _finite_number(usage.get("input_tokens"))
-            cache_create = _finite_number(usage.get("cache_creation_input_tokens")) or 0.0
-            if (
-                cache_read is not None
-                and cache_read > 0.0
-                and input_toks is not None
-                and input_toks >= 0.0
-                and cache_create >= 0.0
-            ):
-                denom = input_toks + cache_read + cache_create
-                if denom > 0.0:
-                    parts.append(f"cache {(cache_read / denom) * 100.0:.0f}%")
-
-    cost_obj = payload.get("cost")
-    if isinstance(cost_obj, Mapping):
-        total_usd = _finite_number(cost_obj.get("total_usd"))
-        if total_usd is None:
-            total_usd = _finite_number(cost_obj.get("total_cost_usd"))
-        if total_usd is not None and total_usd >= 0.0:
-            parts.append(f"session ${total_usd:.4f}")
-
-    raw_budget = (env.get("TOKENPAK_COMPANION_BUDGET") or "").strip()
-    if raw_budget:
-        try:
-            budget = float(raw_budget)
-        except ValueError:
-            budget = 0.0
-        if math.isfinite(budget) and budget > 0.0:
-            parts.append(f"cap ${budget:.2f}/d")
-
-    return " | ".join(parts)
+    """Render the consistent TokenPak status bar from Antigravity's JSON payload."""
+    return _footer.format_footer(
+        payload,
+        client="antigravity",
+        environ=environ,
+        session_dir=session_dir,
+        now_epoch=now_epoch,
+        max_columns=max_columns,
+    )
 
 
 def main() -> int:

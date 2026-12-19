@@ -44,7 +44,7 @@ from typing import Any, TextIO
 
 from .._formatting.colors import Color
 from . import _proxy_endpoint as _endpoint
-from . import _style
+from . import _style, _titles
 from ._python_spawn import python_spawn_prefix
 from .config import CompanionConfig
 
@@ -396,6 +396,9 @@ def main(args: list[str] | None = None) -> int:
 
     if proxy_url:
         env["ANTHROPIC_BASE_URL"] = proxy_url
+    elif direct_start:
+        env["TOKENPAK_PROXY_OFFLINE"] = "1"
+        env["TOKENPAK_FORECAST_ROUTING"] = "direct"
 
     # Print styled startup banner
     from tokenpak.cli.commands.status import MEME_LINES, _get_version
@@ -434,12 +437,16 @@ def main(args: list[str] | None = None) -> int:
     print(file=sys.stderr)
 
     # Prefix session name with 📦 so tokenpak sessions are visually distinct
-    # in terminal tabs. If the user provided --name/-n, prefix their value;
+    # in terminal tabs. If the user provided --name/-n, prefix their value
+    # and mark it explicit so the first-prompt title hook leaves it alone;
     # otherwise inject a default name that fits the terminal. The resolved
     # label is handed to the SessionStart hook so it restores this exact
     # label after /clear instead of keeping a copy of its own.
+    explicit_name = _has_explicit_name_flag(args)
     args, session_label = _resolve_session_name(args)
     _write_session_title(config, session_label, run_dir=launch_dir)
+    if explicit_name:
+        _titles.mark_explicit_session_name(launch_dir)
 
     # Build claude command
     claude_args = ["claude"]
@@ -512,7 +519,7 @@ def main(args: list[str] | None = None) -> int:
     return 1
 
 
-_SESSION_PREFIX = "\U0001f4e6"  # 📦
+_SESSION_PREFIX = _titles.TITLE_PREFIX  # 📦
 # Session labels are PLAIN TEXT by design. The label travels as argv data
 # (``--name``) and is rendered by the host CLI, which owns that surface and
 # sanitizes control bytes in it — a 2026-08 host update began displaying
@@ -522,9 +529,9 @@ _SESSION_PREFIX = "\U0001f4e6"  # 📦
 # display. The ``SessionStart`` hook re-emits this exact string after a
 # session is re-created; it reads it from the run dir rather than keeping
 # its own copy, so this stays the only definition.
-_DEFAULT_SESSION_LABEL = f"{_SESSION_PREFIX} TokenPak Claude Companion"
+_DEFAULT_SESSION_LABEL = _titles.DEFAULT_CLAUDE_TITLE
 # Shorter fallback for narrow terminals.
-_SHORT_SESSION_LABEL = f"{_SESSION_PREFIX} TokenPak"
+_SHORT_SESSION_LABEL = _titles.SHORT_DEFAULT_TITLE
 # Columns the host CLI spends on its own chrome around the label (padding
 # plus the minimum rule on either side). Measured against the rendered
 # header, with headroom: below this the header wraps and every row after it
@@ -572,6 +579,18 @@ def _session_label_for_width(columns: int | None = None) -> str | None:
         if _display_width(label) + _LABEL_CHROME_COLUMNS <= columns:
             return label
     return None
+
+
+def _has_explicit_name_flag(args: list[str]) -> bool:
+    """Return True if *args* already passes ``--name`` / ``-n``."""
+    for i, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg in ("--name", "-n") and i + 1 < len(args):
+            return True
+        if arg.startswith("--name="):
+            return True
+    return False
 
 
 def _resolve_session_name(args: list[str]) -> tuple[list[str], str | None]:

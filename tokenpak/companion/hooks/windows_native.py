@@ -8,6 +8,7 @@ import os
 import sys
 from pathlib import Path
 
+from tokenpak.companion import _footer
 from tokenpak.status.binding import ENV, valid_session, write_session
 
 __all__: list[str] = []
@@ -30,17 +31,15 @@ def handle(payload: dict, action: str) -> int:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 print(json.dumps(data))
     elif action == "status":
-        # Use the host's own current metrics. No network, database scan, background
-        # worker or jq dependency on redraw; unknown values remain visibly unknown.
-        context = payload.get("context_window") or {}
-        used = context.get("used_percentage")
-        cost = (payload.get("cost") or {}).get("total_cost_usd")
-        parts = ["TokenPak", sid[:8]]
-        if isinstance(used, (int, float)) and 0 <= used <= 100:
-            parts.append(f"context {used:.0f}%")
-        if isinstance(cost, (int, float)) and cost >= 0:
-            parts.append(f"session ${cost:.4f}")
-        print(" | ".join(parts))
+        # Shared footer engine: host metrics + local cache clock + optional
+        # hook budget snapshot. Zero network, database scan, or jq on redraw.
+        print(
+            _footer.format_footer(
+                payload,
+                client="claude",
+                session_dir=Path(directory) if directory else None,
+            )
+        )
     else:
         raise ValueError("unknown native hook action")
     return 0

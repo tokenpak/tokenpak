@@ -19,10 +19,12 @@ if command -v jq >/dev/null 2>&1; then
     TRANSCRIPT=$(echo "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null)
     SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty' 2>/dev/null)
     MODEL=$(echo "$INPUT" | jq -r '.model // empty' 2>/dev/null)
+    PROMPT=$(echo "$INPUT" | jq -r '.prompt // empty | gsub("[\\r\\n]"; " ")' 2>/dev/null)
 else
     TRANSCRIPT=$(echo "$INPUT" | sed -n 's/.*"transcript_path"\s*:\s*"\([^"]*\)".*/\1/p')
     SESSION_ID=$(echo "$INPUT" | sed -n 's/.*"session_id"\s*:\s*"\([^"]*\)".*/\1/p')
     MODEL=$(echo "$INPUT" | sed -n 's/.*"model"\s*:\s*"\([^"]*\)".*/\1/p')
+    PROMPT=$(echo "$INPUT" | sed -n 's/.*"prompt"\s*:\s*"\([^"]*\)".*/\1/p')
 fi
 
 # Session-binding marker (atomic tmp+mv): the companion MCP server — a
@@ -70,13 +72,70 @@ _tp_ensure_dedupe_schema() {
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_dedupe ON entries(session_id, entry_type, content_hash) WHERE content_hash IS NOT NULL;" >/dev/null 2>&1
 }
 
+_tp_derive_codex_title() {
+    local raw="$1" line="" clean="" prev=""
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    [ -z "$raw" ] && return 1
+    case "$raw" in /*) return 1 ;; esac
+    while IFS= read -r line; do
+        line=$(printf '%s' "$line" | tr -d '\000-\037\177' | sed -E 's/[[:space:]]+/ /g; s/^[[:space:]]+//; s/[[:space:]]+$//')
+        if [ -n "$line" ]; then
+            clean="$line"
+            break
+        fi
+    done <<< "$raw"
+    [ -z "$clean" ] && return 1
+    local i=0
+    while [ "$i" -lt 4 ]; do
+        prev="$clean"
+        clean=$(printf '%s' "$clean" | sed -E 's/^([Hh]ey([[:space:]]+there)?|[Hh]i([[:space:]]+there)?|[Hh]ello([[:space:]]+there)?|[Pp]lease|[Cc]an[[:space:]]+you([[:space:]]+please)?|[Cc]ould[[:space:]]+you([[:space:]]+please)?|[Ww]ould[[:space:]]+you([[:space:]]+please)?|[Hh]elp[[:space:]]+me([[:space:]]+to)?|[Ii][[:space:]]+(want|need|would[[:space:]]+like)[[:space:]]+(you[[:space:]]+)?to|[Ll]et'\''?s|[Ww]e[[:space:]]+need[[:space:]]+to|[Gg]o[[:space:]]+ahead[[:space:]]+and|[Qq]uickly|[Jj]ust)([[:space:],:;-]+|$)//')
+        [ "$clean" = "$prev" ] && break
+        i=$((i + 1))
+    done
+    clean=$(printf '%s' "$clean" | sed -E 's/^[[:space:].,:;!?_"'\''`-]+//; s/[[:space:].,:;!?_"'\''`-]+$//')
+    [ "${#clean}" -lt 3 ] && return 1
+    case "${clean,,}" in
+        ok|okay|yes|yep|yeah|no|nope|hi|hey|hello|thanks|"thank you"|thx|ty|continue|"go ahead"|proceed|go|done|lgtm|sure|"sounds good")
+            return 1 ;;
+    esac
+    if [ "${#clean}" -gt 44 ]; then
+        clean="${clean:0:44}"
+        case "$clean" in *" "*) clean="${clean% *}" ;; esac
+        clean=$(printf '%s' "$clean" | sed -E 's/[[:space:].,:;!?_-]+$//')
+    fi
+    [ "${#clean}" -lt 3 ] && return 1
+    local first="${clean:0:1}"
+    printf '%s%s' "${first^^}" "${clean:1}"
+}
+
+_tp_update_codex_title() {
+    [ "${TOKENPAK_CODEX_TITLE_MANAGED:-0}" = "1" ] || return 0
+    local dyn="${TOKENPAK_COMPANION_DYNAMIC_TITLE:-1}"
+    case "${dyn,,}" in 0|false|no|off) return 0 ;; esac
+    local t_env="${TOKENPAK_COMPANION_TITLE:-1}"
+    case "${t_env,,}" in 0|false|no|off) return 0 ;; esac
+    [ -n "$PROMPT" ] || return 0
+    [[ "$SESSION_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || return 0
+    local jdir="${TOKENPAK_COMPANION_JOURNAL_DIR:-$HOME/.tokenpak/companion}"
+    local title_file="$jdir/titles/$SESSION_ID"
+    [ -s "$title_file" ] && return 0
+    local derived=""
+    derived=$(_tp_derive_codex_title "$PROMPT") || return 0
+    mkdir -p "$jdir/titles" 2>/dev/null
+    printf '%s\n' "$derived" > "$title_file" 2>/dev/null || true
+    ( exec 2>/dev/null; printf '\033]0;📦 %s\007' "$derived" > /dev/tty ) || true
+}
+
 TOKENS=0
 if [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ]; then
     FILE_SIZE=$(stat -c%s "$TRANSCRIPT" 2>/dev/null || stat -f%z "$TRANSCRIPT" 2>/dev/null || echo 0)
     TOKENS=$((FILE_SIZE / 4))
 fi
 
-[ "$TOKENS" -eq 0 ] && exit 0
+if [ "$TOKENS" -eq 0 ]; then
+    _tp_update_codex_title
+    exit 0
+fi
 
 TOKENS_FMT=$(printf '%d' "$TOKENS" | rev | sed 's/.\{3\}/&,/g' | rev | sed 's/^,//')
 
@@ -179,5 +238,7 @@ if [ -n "$SESSION_ID" ]; then
         } &
     fi
 fi
+
+_tp_update_codex_title
 
 exit 0

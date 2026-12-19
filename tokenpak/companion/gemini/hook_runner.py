@@ -29,8 +29,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+from tokenpak.companion import _footer, _titles
 from tokenpak.companion import _sqlite as _db
 from tokenpak.companion import config as _companion_config
+from tokenpak.status.binding import ENV as _SESSION_DIR_ENV
 
 __all__ = [
     "dispatch",
@@ -246,8 +248,15 @@ def _check_budget_and_journal(
 
     budget = _parse_budget_env()
     daily_total = 0.0
+    raw_session_dir = (os.environ.get(_SESSION_DIR_ENV) or "").strip()
+    session_dir = Path(raw_session_dir) if raw_session_dir else None
     if budget > 0.0:
         daily_total = _get_daily_total()
+        _footer.record_budget_snapshot(
+            session_dir,
+            daily_usd=daily_total,
+            budget_usd=budget,
+        )
         if daily_total + cost_est > budget:
             sid = session_id or f"budget-block-{os.getpid()}-{int(time.time())}"
             _record_budget_block(sid, tokens_est, cost_est, client)
@@ -317,6 +326,14 @@ def handle_antigravity_event(event: str, payload: dict[str, Any]) -> dict[str, A
                 "terminationBehavior": "terminate",
             }
         if is_first:
+            if conv_id and prompt_text:
+                raw_sdir = (os.environ.get(_SESSION_DIR_ENV) or "").strip()
+                _titles.record_first_prompt_title(
+                    conv_id,
+                    prompt_text,
+                    journal_dir=_companion_config.journal_write_dir(),
+                    session_dir=Path(raw_sdir) if raw_sdir else None,
+                )
             hint = _recall_hint(prompt_text)
             if hint:
                 return {"injectSteps": [{"systemMessage": {"systemMessage": hint}}]}
