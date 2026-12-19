@@ -356,7 +356,9 @@
       "output": 40.0,
       "cache_read": 0.2,
       "cache_write": 10.0,
-      "translations": {},
+      "translations": {
+        "bedrock": "global.anthropic.claude-mythos-5-2"
+      },
       "aliases": [],
       "pricing_bands": [
         {
@@ -642,6 +644,36 @@
             "output": 0.5,
             "cache_read": 0.01,
             "cache_write": 0.2
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-long",
+          "selectors": {
+            "min_input_tokens": 100001,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ]
+          },
+          "rates": {
+            "input": 0.5,
+            "output": 2.5,
+            "cache_read": 0.05,
+            "cache_write": 0.625
           },
           "provenance": {
             "source": "official",
@@ -2488,7 +2520,7 @@
       "tier": 4,
       "input": 30.0,
       "output": 180.0,
-      "cache_read": null,
+      "cache_read": 30.0,
       "cache_write": null,
       "translations": {},
       "aliases": [],
@@ -2512,7 +2544,8 @@
           },
           "rates": {
             "input": 60,
-            "output": 270
+            "output": 270,
+            "cache_read": 60
           },
           "provenance": {
             "source": "official",
@@ -2567,7 +2600,7 @@
       "tier": 4,
       "input": 30.0,
       "output": 180.0,
-      "cache_read": null,
+      "cache_read": 30.0,
       "cache_write": null,
       "translations": {},
       "aliases": [],
@@ -2591,7 +2624,8 @@
           },
           "rates": {
             "input": 60,
-            "output": 270
+            "output": 270,
+            "cache_read": 60
           },
           "provenance": {
             "source": "official",
@@ -2666,7 +2700,7 @@
       "tier": 4,
       "input": 21.0,
       "output": 168.0,
-      "cache_read": null,
+      "cache_read": 21.0,
       "cache_write": null,
       "translations": {},
       "aliases": []

@@ -7,19 +7,29 @@ https://developers.openai.com/api/docs/pricing
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import replace
 
 import pytest
 
+from tokenpak import _cli_core
 from tokenpak.companion.budget.tracker import BudgetTracker
+from tokenpak.companion.codex import rates_snapshot
 from tokenpak.models import (
     PricingContext,
     get_model_costs,
     get_rates,
     get_registry,
+    known_models,
     translate_model,
 )
+from tokenpak.prove import adapter
+from tokenpak.proxy import router
+from tokenpak.proxy.spend_guard.estimator import estimate
+from tokenpak.telemetry import query_dsl
+from tokenpak.telemetry.cost import CostEngine
 from tokenpak.telemetry.cost_tracker import estimate_cost
+from tokenpak.telemetry.pricing import PricingCatalog
 
 #: USD per million tokens: input, output, cache read, cache write.
 PRICES = {
@@ -36,9 +46,10 @@ PRICES = {
     "gpt-6-sol": (2, 10, 0.20, 2.50),
     "gpt-6.1-terra": (1, 5, 0.05, 1.25),
     "gpt-6-luna": (0.10, 0.50, 0.01, 0.125),
-    "gpt-5.5-pro": (30, 180, None, None),
-    "gpt-5.4-pro": (30, 180, None, None),
-    "gpt-5.2-pro": (21, 168, None, None),
+    # OpenAI lists no cached price for these: a cached token has the input price.
+    "gpt-5.5-pro": (30, 180, 30, None),
+    "gpt-5.4-pro": (30, 180, 30, None),
+    "gpt-5.2-pro": (21, 168, 21, None),
 }
 #: The same for a prompt of more tokens than the limit.
 LONG = {
@@ -56,8 +67,8 @@ LONG = {
     "gpt-5.6-luna": (272_000, (0.40, 1.80, 0.04, 0.50)),
     "gpt-5.5": (272_000, (10, 45, 1, None)),
     "gpt-5.4": (272_000, (5, 22.50, 0.50, None)),
-    "gpt-5.5-pro": (272_000, (60, 270, None, None)),
-    "gpt-5.4-pro": (272_000, (60, 270, None, None)),
+    "gpt-5.5-pro": (272_000, (60, 270, 60, None)),
+    "gpt-5.4-pro": (272_000, (60, 270, 60, None)),
 }
 
 
@@ -144,6 +155,7 @@ def test_each_cost_of_one_request_uses_its_size(tmp_path):
     "model, bedrock",
     [
         ("claude-fable-5-2", "global.anthropic.claude-fable-5-2"),
+        ("claude-mythos-5-2", "global.anthropic.claude-mythos-5-2"),
         ("claude-opus-5-5", "anthropic.claude-opus-5-5"),
         ("claude-sonnet-5-5", "anthropic.claude-sonnet-5-5"),
         ("claude-haiku-5-5", "anthropic.claude-haiku-5-5"),
@@ -152,3 +164,110 @@ def test_each_cost_of_one_request_uses_its_size(tmp_path):
 def test_a_current_model_has_its_window_and_its_bedrock_name(model, bedrock):
     assert get_registry().get_max_context(model) == 1_000_000
     assert translate_model(model, "bedrock") == bedrock
+
+
+#: A name with a date or another suffix, and the model whose price it has.
+VARIANTS = {
+    "claude-opus-4-5-20251101": "claude-opus-4-5",
+    "claude-opus-4-8[1m]": "claude-opus-4-8",
+    "claude-haiku-5-5[1m]": "claude-haiku-5-5",
+    "gpt-5.5-2026-04-23": "gpt-5.5",
+    "gpt-5.5-pro-2026-04-23": "gpt-5.5-pro",
+    "gpt-5.4-mini-2026-03-17": "gpt-5.4-mini",
+    "gpt-6-luna-2026-12-01": "gpt-6-luna",
+}
+
+
+@pytest.mark.parametrize("name", VARIANTS)
+def test_a_variant_never_gets_the_price_of_a_neighbour(name, tmp_path):
+    model = VARIANTS[name]
+    catalog = PricingCatalog.load()
+    assert catalog.get_model(name) == catalog.get_model(model) is not None
+    priced = CostEngine(db_path=str(tmp_path / "telemetry.db")).get_pricing(name)
+    expected = rates(get_registry().resolve(model))[:2]
+    assert (priced.input_rate * 1_000, priced.output_rate * 1_000) == pytest.approx(expected)
+
+
+def test_a_part_of_a_name_finds_the_shortest_stored_name(tmp_path):
+    engine = CostEngine(db_path=str(tmp_path / "telemetry.db"))
+    assert engine.get_pricing("provider/claude-opus-5-5").input_rate == pytest.approx(0.004)
+    assert engine.get_pricing("gemini-1.5").model == "gemini-1.5-pro"  # not the longer flash
+    assert engine.get_pricing("gpt-5.4-n").model == "gpt-5.4"
+
+
+def test_the_telemetry_engine_knows_the_price_of_a_long_prompt(tmp_path):
+    engine = CostEngine(db_path=str(tmp_path / "telemetry.db"))
+    for model, size, cost in (
+        ("claude-haiku-5-5", 100_000, 0.0105),
+        ("claude-haiku-5-5", 200_000, 0.1025),
+        ("gpt-5.5", 200_000, 1.03),
+        ("gpt-5.5", 300_000, 3.045),
+    ):
+        assert engine.calculate(model, size, size, 1_000).actual_cost == pytest.approx(cost)
+
+
+def test_no_paid_model_is_free_in_the_rate_file_of_the_hooks(tmp_path):
+    path = rates_snapshot.refresh(tmp_path / "model_rates.tsv")
+    written = dict(line.split("\t") for line in path.read_text().splitlines())
+    assert set(written) == set(known_models())
+    for model, rate in written.items():
+        assert (int(rate) > 0) == (get_rates(model)["input"] > 0), model
+    assert [written[m] for m in ("claude-haiku-5-5", "gpt-6-luna", "gpt-5-mini")] == ["1"] * 3
+    assert [written[m] for m in ("claude-opus-5-5", "gpt-6-astra")] == ["4", "10"]
+
+
+def test_a_free_model_stays_free_in_the_rate_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(rates_snapshot, "known_models", lambda: ["local"])
+    monkeypatch.setattr(rates_snapshot, "get_rates", lambda model: {"input": 0.0})
+    assert rates_snapshot.refresh(tmp_path / "rates.tsv").read_text() == "local\t0\n"
+
+
+@pytest.mark.parametrize(
+    "model, size, price",
+    [
+        ("gpt-5.5-pro", 1, 30),
+        ("gpt-5.4-pro", 1, 30),
+        ("gpt-5.2-pro", 1, 21),
+        ("gpt-5.5-pro", 300_000, 60),
+    ],
+)
+def test_a_pro_model_has_no_discount_for_cached_input(model, size, price):
+    assert get_rates(model, input_tokens=size)["cached"] == price
+    assert router.estimate_cost(model, size, 0, size) == pytest.approx(size * price / 1_000_000)
+
+
+def test_the_spend_guard_gives_a_pro_model_no_discount():
+    def cost(model):
+        body = b'{"model": "m", "max_output_tokens": 1, "input": "hello"}'
+        return estimate(body, model, fallback_session_tokens=100_000).rates
+
+    assert cost("gpt-5.5-pro")["cached"] == cost("gpt-5.5-pro")["input"] == 30
+    assert cost("gpt-5.5")["cached"] < cost("gpt-5.5")["input"]
+
+
+def test_prove_uses_the_catalog_for_a_model_outside_its_own_list():
+    assert adapter._get_model_rates("anthropic", "claude-opus-5-5") == get_rates("claude-opus-5-5")
+    for model, cached in (
+        ("gpt-5.5-pro", 30),
+        ("gpt-4-turbo", 10),
+    ):  # the second has no cache price
+        assert adapter._get_model_rates("openai", model)["cached"] == cached
+    assert adapter.estimate_cost("anthropic", "claude-haiku-5-5", 200_000, 1_000) == pytest.approx(
+        0.1025
+    )
+    default = {"input": 3.0, "output": 15.0, "cached": 0.30}
+    for provider, model in (("openai", "claude-opus-5-5"), ("anthropic", "claude-opus-99")):
+        assert adapter._get_model_rates(provider, model) == default
+
+
+def test_compare_uses_the_size_of_the_request(monkeypatch, capsys):
+    event = {"model": "claude-haiku-5-5", "input_tokens": 200_000, "output_tokens": 1_000}
+    monkeypatch.setattr(query_dsl, "get_recent_events", lambda limit: [event])
+    _cli_core.cmd_compare(argparse.Namespace(last=1))
+    assert "$0.1025" in capsys.readouterr().out
+
+
+def test_a_sum_of_many_requests_has_the_price_of_a_short_one():
+    from tokenpak.telemetry.pricing_rates import calculate_request_cost_baseline
+
+    assert calculate_request_cost_baseline("claude-haiku-5-5", 1_000_000) == pytest.approx(0.10)

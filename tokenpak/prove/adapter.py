@@ -254,13 +254,24 @@ def _get_provider(name: str) -> _ProviderConfig:
     return {}
 
 
-def _get_model_rates(provider: str, model: str) -> dict[str, float]:
-    """Get pricing rates for a model, with prefix fallback."""
+def _get_model_rates(
+    provider: str, model: str, input_tokens: int | None = None
+) -> dict[str, float]:
+    """Get pricing rates for a model and a prompt size, with prefix fallback."""
     reg = _get_provider(provider)
     models = reg.get("models", {})
     key = model if model in models else next((key for key in models if model.startswith(key)), None)
     if key is None:
-        return {"input": 3.0, "output": 15.0, "cached": 0.30}
+        # A model that is only in the catalog, such as a newer one.
+        info = _get_registry().resolve(model).for_prompt(input_tokens)
+        if info.source != "seed" or info.provider != provider:
+            return {"input": 3.0, "output": 15.0, "cached": 0.30}
+        cache_read = info.cache_read_per_mtok
+        return {
+            "input": info.input_per_mtok,
+            "output": info.output_per_mtok,
+            "cached": info.input_per_mtok if cache_read is None else cache_read,
+        }
 
     rates = models[key]
     if key in _load_user_providers().get(provider, {}).get("models", {}):
@@ -307,7 +318,7 @@ def list_providers() -> list[dict[str, object]]:
 def estimate_cost(
     provider: str, model: str, input_tok: int, output_tok: int, cache_read_tok: int = 0
 ) -> float:
-    rates = _get_model_rates(provider, model)
+    rates = _get_model_rates(provider, model, input_tok)
     fresh = max(0, input_tok - cache_read_tok)
     return (
         fresh * rates["input"] / 1_000_000

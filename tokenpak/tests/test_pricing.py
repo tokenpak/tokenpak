@@ -48,8 +48,12 @@ def test_get_rates_all_known_models_have_three_keys():
 
 
 def test_get_rates_cached_cheaper_than_input():
+    no_discount = {"gpt-5.5-pro", "gpt-5.4-pro", "gpt-5.2-pro"}
     for model, rates in MODEL_RATES.items():
-        assert rates["cached"] < rates["input"], f"{model}: cached >= input"
+        if model in no_discount:
+            assert rates["cached"] == rates["input"]
+        else:
+            assert rates["cached"] < rates["input"], f"{model}: cached >= input"
 
 
 # ---------------------------------------------------------------------------
