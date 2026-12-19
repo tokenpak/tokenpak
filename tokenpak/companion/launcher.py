@@ -689,6 +689,11 @@ def _write_session_title(
     return str(path)
 
 
+def cost_events(config: CompanionConfig) -> tuple[str, ...]:
+    """Events whose hook counts the cost. Each tool call needs it only with a budget."""
+    return ("UserPromptSubmit", "Stop", *(["PreToolUse"] if config.budget_daily_usd > 0 else []))
+
+
 def _merge_command_hook(
     settings: dict[str, Any],
     event: str,
@@ -796,27 +801,16 @@ def _write_settings(
     User overrides win: only injects when the user has not configured
     a ``SessionStart`` entry in their global settings.
     """
-    # Prefer the bash hook (~30ms) when available; fall back to the
-    # Python hook (~400ms) when only the .py is installed. When neither
-    # exists, hook_cmd stays None and the UserPromptSubmit entry is
-    # skipped below — avoids the 2026-04-18 regression where Claude Code
-    # logged "bash: ...: No such file or directory" on every prompt
-    # after the .sh file was stripped from a host.
+    # Use the same interpreter that is running the launcher. Safe-path mode is
+    # included only when that interpreter supports it (3.11+). Without the file,
+    # hook_cmd stays None, because Claude Code would show an error at each prompt.
     hooks_dir = Path(__file__).parent / "hooks"
-    hook_sh = hooks_dir / "pre_send.sh"
     hook_py = hooks_dir / "pre_send.py"
-    if hook_sh.is_file():
-        hook_cmd = f"bash {hook_sh}"
-    elif hook_py.is_file():
-        # Use the same interpreter that is running the launcher. Safe-path
-        # mode is included only when that interpreter supports it (3.11+).
-        hook_cmd = shlex.join([*python_spawn_prefix(), str(hook_py)])
-    else:
-        hook_cmd = None
+    hook_cmd = shlex.join([*python_spawn_prefix(), str(hook_py)]) if hook_py.is_file() else None
 
     # SessionStart hook that re-emits the session label after /clear.
     # Skipped when the bundled script is missing on this host (same
-    # defensive pattern as pre_send.sh above). The payload path is passed
+    # defensive pattern as pre_send.py above). The payload path is passed
     # explicitly so the hook never has to re-derive the run dir.
     session_name_hook = hooks_dir / "session_start_name.sh"
     generated_dir = _generated_dir(config, run_dir)
@@ -868,7 +862,8 @@ def _write_settings(
     # hook's block/deny decision remains in the event and TokenPak's budget
     # guard is present exactly once on repeated generation.
     if config.hooks_enabled and hook_cmd is not None:
-        _merge_command_hook(settings, "UserPromptSubmit", hook_cmd)
+        for event in cost_events(config):
+            _merge_command_hook(settings, event, hook_cmd)
 
     # Install SessionStart hook — restores the branded top-HR label
     # after /clear. Only injected when the user has not configured

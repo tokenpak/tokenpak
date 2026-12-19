@@ -149,15 +149,15 @@ def test_write_settings_with_hooks_enabled(tmp_path):
     assert "hooks" in settings
     assert "UserPromptSubmit" in settings["hooks"]
     hook_cmd = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-    assert "pre_send" in hook_cmd
-    assert "bash" in hook_cmd
+    assert "pre_send.py" in hook_cmd
+    assert settings["hooks"]["Stop"][0]["hooks"][0]["command"] == hook_cmd
 
 
-def test_write_settings_python_fallback_hook_isolated_mode(tmp_path):
-    """The fallback uses the launcher interpreter and safe-path mode when supported."""
+def test_write_settings_python_hook_isolated_mode(tmp_path):
+    """The hook uses the launcher interpreter and safe-path mode when supported."""
     fake_pkg = tmp_path / "pkg"
     (fake_pkg / "hooks").mkdir(parents=True)
-    (fake_pkg / "hooks" / "pre_send.py").write_text("# fallback hook\n")
+    (fake_pkg / "hooks" / "pre_send.py").write_text("# hook\n")
     cfg = CompanionConfig(journal_dir=tmp_path / "journal", hooks_enabled=True)
     run_dir = tmp_path / "run"
     run_dir.mkdir(parents=True)
@@ -181,14 +181,14 @@ def test_write_settings_python_fallback_hook_isolated_mode(tmp_path):
         ((3, 11, 0, "final", 0), True),
     ],
 )
-def test_write_settings_python_fallback_version_gates_safe_path(
+def test_write_settings_python_hook_version_gates_safe_path(
     tmp_path, monkeypatch, version_info, expected_safe_path
 ):
-    """The fallback hook uses the exact launcher interpreter on 3.10/3.11+."""
+    """The hook uses the exact launcher interpreter on 3.10/3.11+."""
     fake_pkg = tmp_path / "package with spaces"
     (fake_pkg / "hooks").mkdir(parents=True)
     hook_py = fake_pkg / "hooks" / "pre_send.py"
-    hook_py.write_text("# fallback hook\n")
+    hook_py.write_text("# hook\n")
     executable = str(tmp_path / "python runtime" / "python3")
     monkeypatch.setattr(sys, "executable", executable)
     monkeypatch.setattr(sys, "version_info", version_info)
@@ -208,12 +208,12 @@ def test_write_settings_python_fallback_version_gates_safe_path(
     assert shlex.split(hook_cmd) == expected
 
 
-def test_write_settings_python_fallback_handles_empty_sys_executable(tmp_path, monkeypatch):
+def test_write_settings_python_hook_handles_empty_sys_executable(tmp_path, monkeypatch):
     """An embedded empty sys.executable keeps the compatible python3 fallback."""
     fake_pkg = tmp_path / "pkg"
     (fake_pkg / "hooks").mkdir(parents=True)
     hook_py = fake_pkg / "hooks" / "pre_send.py"
-    hook_py.write_text("# fallback hook\n")
+    hook_py.write_text("# hook\n")
     monkeypatch.setattr(sys, "executable", "")
     monkeypatch.setattr(sys, "version_info", (3, 12, 0, "final", 0))
     cfg = CompanionConfig(journal_dir=tmp_path / "journal", hooks_enabled=True)

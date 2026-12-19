@@ -1,219 +1,235 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""UserPromptSubmit hook — ultra-lean pre-send pipeline.
+"""All Claude Code hooks of the companion that count cost or hold the budget.
 
-Performance critical: this runs on EVERY prompt.  The synchronous path must
-never wait on a SQLite writer lock, WAL checkpoint, or database fsync.  The
-installed bash hook targets < 50ms; this Python fallback is otherwise bounded
-by interpreter startup plus one atomic write-ahead-intent enqueue.
+Claude Code starts one process for each event, with the event as JSON on stdin.
 
-Design choices for speed:
-    - No tiktoken (char//4 heuristic is within 3% per stress test)
-    - No transcript parsing (os.path.getsize is instant)
-    - No heavy imports (stdlib + companion._sqlite, which is itself
-      stdlib-only shared SQLite plumbing; the parent packages are already
-      imported by the ``-m`` invocation)
-    - Journal + cost persistence is one crash-replayable atomic intent;
-      SQLite materialisation happens outside the prompt's critical path
-    - Budget check uses a read-only SQLite snapshot plus pending intents,
-      so asynchronous persistence cannot open an under-count window
+- ``UserPromptSubmit``: count the answers so far, refuse the prompt when the
+  daily budget is used up, and write a line for the journal.
+- ``PreToolUse`` (only with a budget): one turn can make hundreds of requests,
+  so the budget also counts before each tool call.
+- ``Stop``: count the answers of the turn that ends.
 
-Pipeline: read stdin → file-size token estimate → budget check → stderr output
+Rules:
 
-Usage in settings.json::
-
-    {
-      "hooks": {
-        "UserPromptSubmit": [{
-          "type": "command",
-          "command": "python3 -m tokenpak.companion.hooks.pre_send"
-        }]
-      }
-    }
+- Exit code 2 stops the prompt or the tool call, and Claude Code shows stderr
+  as the reason. Only the daily budget does this. All other problems give exit
+  code 0, because a hook must not break a user's turn.
+- Stdout of a prompt goes to the model as context, so only an answer for Claude
+  Code goes there. ``systemMessage`` is a text for the user.
+- The cost comes from the token counts that Claude Code records (``usage.py``).
+  The size of the session file counts only before the first answer.
+- A prompt never waits long for a database: the count gives up after a second,
+  and the line for the journal goes into a file that another process reads.
 """
 
 from __future__ import annotations
 
-# Minimal imports — stdlib only for speed (companion._sqlite is stdlib-only
-# shared plumbing: connection pragmas + the canonical journal/budget DDL)
-import json
-import os
 import sys
-import time
 from pathlib import Path
 
-from tokenpak.companion import _footer, _titles
+# A command can name this file by its path. Use the installation that it belongs
+# to, also when the current directory holds another tokenpak.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+import json
+import os
+import time
+from typing import TYPE_CHECKING, Any
+
 from tokenpak.companion import _sqlite as _db
 from tokenpak.companion import config as _companion_config
+from tokenpak.companion.budget import gate
 from tokenpak.status.binding import ENV as _SESSION_DIR_ENV
+from tokenpak.status.binding import valid_session
 
-# Model costs (USD per 1M tokens) — inlined to avoid importing tracker module
-_COSTS = {
-    "opus": 15.0,
-    "sonnet": 3.0,
-    "haiku": 0.80,
-}
-_DEFAULT_INPUT_RATE = 3.0  # sonnet as default
+if TYPE_CHECKING:
+    from tokenpak.companion.hooks.usage import Conversation
+
+_OFF = {"0", "false", "no", "off"}
+_RECALL_WORDS = ("previous", "prior", "decided", "last session", "adr-")
+_RECALL_HINT = "Prior work may be relevant; retrieve only facts the current context lacks."
 
 
 def main() -> int:
-    """Hook entry point.  Returns 0 (allow) or 2 (block)."""
-    # Parse hook input
+    """Hook entry point. Returns 0 (allow) or 2 (block)."""
     try:
-        hook_input = json.loads(sys.stdin.read())
-    except Exception:
-        return 0  # fail-open: can't parse → allow
-
-    session_id = hook_input.get("session_id", "")
-    transcript_path = hook_input.get("transcript_path", "")
-    prompt_text = hook_input.get("prompt", "") or ""
-    raw_model = hook_input.get("model", "")
-    model_name = (
-        raw_model.encode("utf-8", errors="replace").decode("utf-8").strip()
-        if isinstance(raw_model, str)
-        else ""
+        payload = json.loads(sys.stdin.buffer.read())
+    except (ValueError, RecursionError):
+        payload = None
+    if not isinstance(payload, dict):
+        return 0
+    if os.environ.get("TOKENPAK_COMPANION_ENABLED", "1").strip().lower() in _OFF:
+        return 0
+    action = {"PreToolUse": _pre_tool_use, "Stop": _stop}.get(
+        _text(payload, "hook_event_name"), _prompt
     )
-
-    # Check if companion is enabled
-    if os.environ.get("TOKENPAK_COMPANION_ENABLED", "1").lower() in ("0", "false", "no"):
+    try:
+        return action(payload)
+    except Exception as exc:
+        print(f"tokenpak: hook failed ({type(exc).__name__}: {exc})", file=sys.stderr)
         return 0
 
-    # Session-binding keystone: persist the live session id so the
-    # (separate-process) companion MCP server can bind to it. The MCP server
-    # never sees the hook payload, so this run-dir marker is the only bridge.
-    # Only the real session id is bound — the anon-{pid} journal fallback below
-    # is NOT a handoff identity. Best-effort; never fails the hook.
-    if session_id:
-        _write_session_marker(session_id)
 
-    # Token estimation: transcript size + prompt text, both // 4 (instant).
-    # Cron/one-shot `--print` invocations have no transcript on the first hook
-    # fire — fall back to the prompt text so we still journal the cycle.
-    tokens_est = 0
-    if transcript_path:
-        try:
-            tokens_est += os.path.getsize(transcript_path) // 4
-        except OSError:
-            pass
-    if prompt_text:
-        tokens_est += len(prompt_text) // 4
+def _text(payload: dict[str, Any], key: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str):
+        return ""
+    return value.encode("utf-8", errors="replace").decode("utf-8").strip()
 
-    # Cost estimation
-    cost_est = tokens_est * _DEFAULT_INPUT_RATE / 1_000_000
 
-    # Budget check
+def _session_dir() -> Path | None:
+    raw = (os.environ.get(_SESSION_DIR_ENV) or "").strip()
+    return Path(raw) if raw else None
+
+
+def _usage(payload: dict[str, Any]) -> tuple[Conversation | None, str]:
+    """Store the cost of all answers so far; return what the session holds, and a problem."""
+    transcript = _text(payload, "transcript_path")
+    if not transcript or not os.path.isfile(transcript):
+        return None, ""
+    from tokenpak.companion.hooks.usage import record_usage
+
     try:
-        budget = float(os.environ.get("TOKENPAK_COMPANION_BUDGET", "0"))
-    except (TypeError, ValueError):
-        budget = 0.0
-    daily_total = 0.0
-    over_budget = False
+        wait = gate.lock_wait_ms()
+        return record_usage(transcript, _text(payload, "session_id"), lock_wait_ms=wait), ""
+    except Exception as exc:  # What is stored still counts against the budget.
+        path = _companion_config.journal_write_dir() / "budget.db"
+        _db.note_deferred_write(path, "claude_usage", exc)
+        return None, f"the cost of this session could not be read ({type(exc).__name__})"
 
-    raw_session_dir = (os.environ.get(_SESSION_DIR_ENV) or "").strip()
-    session_dir = Path(raw_session_dir) if raw_session_dir else None
 
-    if budget > 0:
-        daily_total = _get_daily_total()
-        _footer.record_budget_snapshot(
-            session_dir,
-            daily_usd=daily_total,
-            budget_usd=budget,
-        )
-        if daily_total + cost_est > budget:
-            over_budget = True
+def _spent(budget: float) -> float:
+    """The cost of today, also for the status line."""
+    spent = gate.spent_today()
+    if directory := _session_dir():
+        from tokenpak.companion import _footer
 
-    # Budget gate — block if over budget
-    if over_budget:
-        # Blocking the request means the full estimated tokens never went to
-        # the provider — record that as a real prompt-side saving so
-        # `tokenpak status` Prompt-side plane reports it honestly.
-        try:
+        _footer.record_budget_snapshot(directory, daily_usd=spent, budget_usd=budget)
+    return spent
+
+
+def _refuse(event: str, message: str) -> int:
+    answer: dict[str, Any] = {"hookEventName": event}
+    if event == "PreToolUse":
+        answer.update(permissionDecision="deny", permissionDecisionReason=message)
+    else:
+        answer.update(decision="block", reason=message)
+    print(json.dumps({"hookSpecificOutput": answer}))
+    print(message, file=sys.stderr)
+    return 2
+
+
+def _pre_tool_use(payload: dict[str, Any]) -> int:
+    budget, _ = gate.daily_budget()
+    if not budget:
+        return 0
+    _usage(payload)
+    spent = _spent(budget)
+    if spent < budget:
+        return 0
+    tool = _text(payload, "tool_name") or "a tool"
+    return _refuse("PreToolUse", f"{gate.exceeded(spent, budget)}, blocking {tool}")
+
+
+def _stop(payload: dict[str, Any]) -> int:
+    _usage(payload)
+    budget, _ = gate.daily_budget()
+    if budget:
+        _spent(budget)
+    return 0
+
+
+def _prompt(payload: dict[str, Any]) -> int:
+    from tokenpak.companion.hooks.usage import estimate_next
+
+    session_id, prompt = _text(payload, "session_id"), _text(payload, "prompt")
+    if valid_session(session_id):
+        # The MCP server of the companion is another process. It finds the
+        # session through this marker.
+        _write_session_marker(session_id)
+    else:
+        session_id = ""
+
+    conversation, problem = _usage(payload)
+    tokens, cost = estimate_next(conversation, _text(payload, "transcript_path"), prompt)
+    model = conversation.model if conversation else _text(payload, "model")
+    budget, wrong = gate.daily_budget()
+    share = ""
+    if budget:
+        spent = _spent(budget)
+        if spent + cost > budget:
+            # The request was not sent, so `tokenpak status` can show its tokens
+            # as avoided.
             _journal_savings(
                 session_id or f"budget-block-{os.getpid()}-{int(time.time())}",
                 tool="budget_gate",
-                tokens_avoided=tokens_est,
-                cost_avoided_usd=cost_est,
+                tokens_avoided=tokens,
+                cost_avoided_usd=cost,
             )
-        except Exception:
-            pass  # never fail the block decision on journal error
-        msg = f"tokenpak: budget exceeded (${daily_total:.2f} / ${budget:.2f} daily)"
-        print(msg, file=sys.stderr)
-        print(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "UserPromptSubmit",
-                        "decision": "block",
-                        "reason": msg,
-                    }
-                }
-            )
-        )
-        return 2
+            return _refuse("UserPromptSubmit", gate.exceeded(spent, budget))
+        if spent / budget > 0.5:
+            share = f"  budget {spent / budget:.0%}"
+        wrong = problem and f"{problem}, so more than the budget can be used"
 
-    # Journal write (best-effort, non-blocking). Log even when tokens_est is 0
-    # so we still record that a cycle fired — useful for detecting silent
-    # failures. Fabricate a session_id from PID+time if hook_input lacks one
-    # (e.g. some older Claude CLI builds omit it in --print mode).
-    if not session_id:
-        session_id = f"anon-{os.getpid()}-{int(time.time())}"
-    # Queue the journal entry and cost estimate as ONE atomic intent.  A
-    # detached singleton worker materialises it into both SQLite stores; the
-    # budget reader includes pending intents, so there is no under-count gap.
-    # Recorded AFTER the gate read above, so this cycle is counted exactly once.
-    _queue_pre_send(session_id, tokens_est, cost_est, model=model_name)
-
-    # Cost estimate to stderr (visible in TUI)
-    if tokens_est > 0 and os.environ.get("TOKENPAK_COMPANION_SHOW_COST", "1") != "0":
-        parts = [f"tokenpak: ~{tokens_est:,} tokens"]
-        parts.append(f"est ${cost_est:.4f}")
-        if budget > 0:
-            pct = daily_total / budget * 100
-            if pct > 50:
-                parts.append(f"budget {pct:.0f}%")
-        print("  ".join(parts), file=sys.stderr)
-
-    # First-prompt semantic session title: rename the default launch label to
-    # ``📦 [Session Title]`` once per session when running inside a companion
-    # launch (or when explicitly opted in via TOKENPAK_COMPANION_DYNAMIC_TITLE).
-    real_session_id = hook_input.get("session_id", "")
-    explicit_title_opt_in = os.environ.get(_titles.DYNAMIC_TITLE_ENV_VAR, "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
+    # Queue the line for the journal and the estimate as one step. Some builds
+    # send no session ID with --print; the line still says that a prompt ran.
+    _queue_pre_send(
+        session_id or f"anon-{os.getpid()}-{int(time.time())}", tokens, cost, model=model
     )
-    has_claude_launch_title = (
-        session_dir is not None and (session_dir / "session_title.json").is_file()
-    )
-    if (
-        isinstance(real_session_id, str)
-        and real_session_id
-        and prompt_text
-        and (has_claude_launch_title or explicit_title_opt_in)
-    ):
-        derived = _titles.record_first_prompt_title(
-            real_session_id,
-            prompt_text,
-            journal_dir=_companion_config.journal_write_dir(),
-            session_dir=session_dir,
-        )
-        if derived:
-            formatted = _titles.format_prefixed_title(
-                derived, fallback=_titles.DEFAULT_CLAUDE_TITLE
-            )
-            print(
-                json.dumps(
-                    {
-                        "hookSpecificOutput": {
-                            "hookEventName": "UserPromptSubmit",
-                            "sessionTitle": formatted,
-                        }
-                    },
-                    ensure_ascii=True,
-                )
-            )
-
+    if tokens and os.environ.get("TOKENPAK_COMPANION_SHOW_COST", "1").strip().lower() not in _OFF:
+        print(f"tokenpak: ~{tokens:,} tokens  est ${cost:.4f}{share}", file=sys.stderr)
+    _answer(_title(session_id, prompt), _recall_hint(prompt), wrong)
     return 0
+
+
+def _answer(title: str, hint: str, warning: str) -> None:
+    """Print what Claude Code must show or give to the model, if anything."""
+    specific = {"hookEventName": "UserPromptSubmit"}
+    if title:
+        specific["sessionTitle"] = title
+    if hint:
+        specific["additionalContext"] = hint
+    answer: dict[str, Any] = {"hookSpecificOutput": specific} if len(specific) > 1 else {}
+    if warning:
+        answer["systemMessage"] = f"tokenpak: {warning}"
+    if answer:
+        print(json.dumps(answer))
+
+
+def _title(session_id: str, prompt: str) -> str:
+    """Name the session after its first prompt, in a companion launch or on request."""
+    if not session_id or not prompt:
+        return ""
+    from tokenpak.companion import _titles
+
+    directory = _session_dir()
+    wanted = os.environ.get(_titles.DYNAMIC_TITLE_ENV_VAR, "").strip().lower()
+    launched = directory is not None and (directory / "session_title.json").is_file()
+    if not launched and wanted not in {"1", "true", "yes"}:
+        return ""
+    title = _titles.record_first_prompt_title(
+        session_id,
+        prompt,
+        journal_dir=_companion_config.journal_write_dir(),
+        session_dir=directory,
+    )
+    if not title:
+        return ""
+    return _titles.format_prefixed_title(title, fallback=_titles.DEFAULT_CLAUDE_TITLE)
+
+
+def _recall_hint(prompt: str) -> str:
+    """One short line when the prompt names earlier work and there is some to find."""
+    text = prompt.lower()
+    if not any(word in text for word in _RECALL_WORDS):
+        return ""
+    directory = _companion_config.journal_write_dir()
+    # The journal makes this marker with its first entry. An empty journal has none.
+    if (directory / "journal.db.nonempty").is_file() or any((directory / "capsules").glob("*.md")):
+        return _RECALL_HINT
+    return ""
 
 
 def _write_session_marker(session_id: str) -> None:
@@ -226,31 +242,6 @@ def _write_session_marker(session_id: str) -> None:
         write_session(session_id.strip())
     except Exception:
         pass  # never fail the hook
-
-
-def _get_daily_total() -> float:
-    """Read today's truthful spend without mutating SQLite.
-
-    Per (session, day): sums actual rows when present, otherwise takes the
-    latest estimate (companion._sqlite.DAILY_SPEND_SQL) — the gate reads
-    true marginal spend, never estimate + actual for the same traffic and
-    never a summed series of cumulative transcript estimates.
-    """
-    import datetime
-
-    # Read across homes: a pre-canonical install has its spend history in the
-    # legacy tree, and treating "file absent here" as zero spend would open
-    # the budget gate on a user who has already spent.
-    write_dir = _companion_config.journal_write_dir()
-    db_path = _companion_config.resolve_journal_file("budget.db") or (write_dir / "budget.db")
-    try:
-        return _db.daily_spend_with_pending(
-            db_path,
-            pending_base_dir=write_dir,
-            date=datetime.date.today().isoformat(),
-        )
-    except Exception:
-        return 0.0
 
 
 def _journal_savings(

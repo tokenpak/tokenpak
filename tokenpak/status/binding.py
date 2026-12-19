@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 import re
-import tempfile
 from pathlib import Path
 
 ENV = "TOKENPAK_COMPANION_SESSION_DIR"
@@ -33,6 +32,8 @@ def current_session() -> str:
 
 
 def create_launch_dir(parent: Path) -> Path:
+    import tempfile  # Slow to load, and most hooks and displays do not need it.
+
     parent.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix="session-", dir=parent))
 
@@ -41,6 +42,8 @@ def write_session(value: str) -> None:
     """Replace a marker atomically; reject untrusted path-like identities."""
     if not valid_session(value):
         return
+    import tempfile
+
     directory = run_dir()
     directory.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".session-", dir=directory)

@@ -12,8 +12,7 @@ Covers the store-hardening contract:
   - non-destructive start_session re-entry
   - bash hook variants write the session-binding marker atomically
   - dropped best-effort writes are logged, not silently swallowed
-  - doctor warns when bash hooks are installed without the sqlite3 CLI or
-    with missing script paths
+  - doctor warns when the script of a hook is missing
 """
 
 from __future__ import annotations
@@ -783,27 +782,10 @@ def _write_claude_hook_settings(home: Path, command: str) -> None:
     (home / ".claude" / "settings.json").write_text(json.dumps(settings))
 
 
-def test_doctor_warns_when_sqlite3_missing_with_bash_hooks(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    hook = tmp_path / "tokenpak" / "hooks" / "pre_send.sh"
-    hook.parent.mkdir(parents=True)
-    hook.write_text("#!/usr/bin/env bash\nexit 0\n")
-    _write_claude_hook_settings(tmp_path, f"bash {hook}")
-    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: None)
-
-    from tokenpak.cli.commands.doctor import companion_hook_integrity
-
-    results = companion_hook_integrity()
-    assert any(status == "warn" and "sqlite3" in message for status, message, _ in results), (
-        f"expected sqlite3 WARN, got {results}"
-    )
-
-
 def test_doctor_warns_on_missing_hook_script_path(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     missing = tmp_path / "tokenpak" / "hooks" / "pre_send.sh"  # never created
     _write_claude_hook_settings(tmp_path, f"bash {missing}")
-    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: "/usr/bin/sqlite3")
 
     from tokenpak.cli.commands.doctor import companion_hook_integrity
 
@@ -821,7 +803,6 @@ def test_doctor_reads_codex_hooks_config(tmp_path, monkeypatch):
     }
     (tmp_path / ".codex").mkdir(parents=True)
     (tmp_path / ".codex" / "hooks.json").write_text(json.dumps(codex_cfg))
-    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: "/usr/bin/sqlite3")
 
     from tokenpak.cli.commands.doctor import companion_hook_integrity
 
@@ -837,7 +818,6 @@ def test_doctor_passes_with_healthy_hooks(tmp_path, monkeypatch):
     hook.parent.mkdir(parents=True)
     hook.write_text("#!/usr/bin/env bash\nexit 0\n")
     _write_claude_hook_settings(tmp_path, f"bash {hook}")
-    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: "/usr/bin/sqlite3")
 
     from tokenpak.cli.commands.doctor import companion_hook_integrity
 
@@ -847,7 +827,6 @@ def test_doctor_passes_with_healthy_hooks(tmp_path, monkeypatch):
 
 def test_doctor_passes_when_no_hooks_installed(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: None)
 
     from tokenpak.cli.commands.doctor import companion_hook_integrity
 
