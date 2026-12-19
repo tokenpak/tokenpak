@@ -15,7 +15,6 @@ from tokenpak.creds.model import (
     REFRESH_NONE,
     Credential,
 )
-from tokenpak.proxy import config
 from tokenpak.proxy.custom_providers import CustomProvider
 
 CHAT = ("/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "x"}]})
@@ -44,6 +43,9 @@ def _credentials(request):
 @pytest.fixture
 def gateway(monkeypatch, request):
     """``start(format, api_key_env)``: a proxy that knows one custom provider."""
+
+    # Other tests load this module again, so take the one that the proxy finds now.
+    from tokenpak.proxy import config
 
     def start(wire_format="openai-chat", api_key_env="GATEWAY_KEY"):
         endpoint = "https://gateway.test/v1"
