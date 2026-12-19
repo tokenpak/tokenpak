@@ -27,6 +27,7 @@ import httpx
 
 from tokenpak import _paths
 from tokenpak.proxy.handlers.rate_limit import RateLimitBackoff
+from tokenpak.proxy.url_credentials import without_credentials
 
 _logger = logging.getLogger(__name__)
 
@@ -788,7 +789,7 @@ def persist_failed_request_metadata(
         payload = {
             "request_id": request_id,
             "tip_plan_id": tip_plan_id,
-            "target_url": target_url,
+            "target_url": without_credentials(target_url),
             "method": method,
             "headers": _redact_headers(headers),
             "body_sha256": hashlib.sha256(body_bytes).hexdigest() if body else "",

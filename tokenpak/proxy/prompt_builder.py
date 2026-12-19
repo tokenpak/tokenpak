@@ -221,6 +221,14 @@ def _mark_message_content_cacheable(message: dict[str, Any]) -> tuple[dict[str, 
     return msg, False
 
 
+def is_anthropic_messages_url(url: str) -> bool:
+    """Whether *url* is the endpoint of Anthropic's Messages API, on any host.
+
+    Only this API has the ``cache_control`` field.
+    """
+    return url.partition("?")[0].rstrip("/").endswith("/messages")
+
+
 def apply_stable_cache_control(body_bytes: bytes) -> bytes:
     """Backward-compatible entrypoint for deterministic cache breakpoints."""
     return apply_deterministic_cache_breakpoints(body_bytes)

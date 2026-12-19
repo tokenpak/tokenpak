@@ -19,6 +19,7 @@ from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING, TypedDict
 
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.proxy.url_credentials import without_credentials
 
 if TYPE_CHECKING:
     from tokenpak.proxy.spend_guard.reservation import ReservationRef
@@ -993,7 +994,7 @@ class Monitor:
             cost,
             latency_ms,
             status_code,
-            endpoint,
+            without_credentials(endpoint),
             compilation_mode,
             protected_tokens,
             compressed_tokens,

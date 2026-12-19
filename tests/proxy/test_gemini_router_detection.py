@@ -34,8 +34,7 @@ def test_gemini_cli_endpoints_route_to_google(path, headers):
 
 # ── Precedence against the merge base ───────────────────────────────────────
 #
-# The Google-only signals added for Gemini (an ``x-goog-api-key`` header and a
-# ``/v1beta/models/`` path) decide only when nothing else does: Anthropic
+# An ``x-goog-api-key`` header decides only when nothing else does: Anthropic
 # headers, a body model and a Bearer token keep the precedence they had before
 # this change. Operations are read from the path, never from the query string.
 
@@ -51,19 +50,12 @@ def _model(name: str) -> bytes:
 
 # Each expected provider here is what the merge base (ad9b6ea3) gives.
 SAME_AS_BASE = [
-    ("/v1beta/cachedContents", {**_GOOG, **_ANTHROPIC_KEY}, None, "anthropic"),
-    ("/v1beta/cachedContents", {**_GOOG, **_ANTHROPIC_VERSION}, None, "anthropic"),
     ("/v1/foo", {**_GOOG, **_ANTHROPIC_KEY}, None, "anthropic"),
     ("/v1/foo", _GOOG, _model("claude-sonnet-4-6"), "anthropic"),
     ("/v1/foo", _GOOG, _model("gpt-4o"), "openai"),
     ("/v1/foo", _GOOG, _model("o3-mini"), "openai"),
     ("/v1/foo", _GOOG, _model("gpt-5-codex"), "openai-codex"),
     ("/v1/foo", {**_GOOG, **_BEARER}, None, "openai"),
-    ("/v1beta/models/gemini-2.5-pro", _ANTHROPIC_KEY, None, "anthropic"),
-    ("/v1beta/models/gemini-2.5-pro", _ANTHROPIC_VERSION, None, "anthropic"),
-    ("/v1beta/models/gemini-2.5-pro", _BEARER, None, "openai"),
-    ("/v1beta/models/gemini-2.5-pro", {}, _model("gpt-4o"), "openai"),
-    ("/v1beta/models/gemini-2.5-pro", {}, _model("claude-x"), "anthropic"),
     ("/v1/models/x?q=countTokens", _BEARER, None, "openai"),
     ("/v1/models/x?q=embedContent", _BEARER, None, "openai"),
     ("/v1/models/x?q=batchEmbedContents", _BEARER, None, "openai"),
@@ -89,6 +81,21 @@ SAME_AS_BASE = [
     ("/v1/files/x:countTokens", _BEARER, None, "openai"),
     ("/v1/tunedModels/x:embedContent", {}, None, "anthropic"),
     ("/v1/x:streamGenerateContent", {}, None, "anthropic"),
+]
+
+# Only Google has these paths, so no header, key or body sends them elsewhere.
+GOOGLE_PATHS = [
+    ("/v1beta/cachedContents", {**_GOOG, **_ANTHROPIC_KEY}, None, "google"),
+    ("/v1beta/cachedContents", {**_GOOG, **_ANTHROPIC_VERSION}, None, "google"),
+    ("/v1beta/models/gemini-2.5-pro", _ANTHROPIC_KEY, None, "google"),
+    ("/v1beta/models/gemini-2.5-pro", _ANTHROPIC_VERSION, None, "google"),
+    ("/v1beta/models/gemini-2.5-pro", _BEARER, None, "google"),
+    ("/v1beta/models/gemini-2.5-pro", {}, _model("gpt-4o"), "google"),
+    ("/v1beta/models/gemini-2.5-pro", {}, _model("claude-x"), "google"),
+    ("/v1beta/openai/chat/completions", _BEARER, _model("gpt-4o"), "google"),
+    ("/v1alpha/models", _BEARER, None, "google"),
+    ("/upload/v1beta/files", _BEARER, None, "google"),
+    ("/upload/v1/files", _ANTHROPIC_KEY, None, "google"),
 ]
 
 # What this change adds on purpose: the documented Gemini operations on the
@@ -128,7 +135,9 @@ def test_other_providers_keep_their_precedence(path, headers, body, expected):
     assert ProviderRouter().route(path, headers, body).provider == expected
 
 
-@pytest.mark.parametrize(("path", "headers", "body", "expected"), GEMINI_ADDITIONS)
+@pytest.mark.parametrize(
+    ("path", "headers", "body", "expected"), [*GEMINI_ADDITIONS, *GOOGLE_PATHS]
+)
 def test_gemini_requests_route_to_google(path, headers, body, expected):
     assert ProviderRouter().route(path, headers, body).provider == expected
 
