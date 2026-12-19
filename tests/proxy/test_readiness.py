@@ -137,10 +137,38 @@ def test_a_locked_store_stops_only_requests_that_write_to_it(proxy, reservations
     try:
         started = time.monotonic()
         assert proxy.state()[0] == (503 if reservations else 200)
-        assert time.monotonic() - started < 3
+        assert time.monotonic() - started < 8, "doctor waits 8 seconds"
         agrees(proxy, STORE if reservations else None)
     finally:
         other.close()
+    agrees(proxy)
+
+
+def test_a_lock_of_one_second_is_no_problem(proxy):
+    proxy.settings(reservations_enabled=True)
+    agrees(proxy)
+    other = sqlite3.connect(proxy.guard_db, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(1, other.close)
+    release.start()
+    assert proxy.state()[:2] == (200, [])
+    release.join()
+
+
+def test_reservations_need_the_ledger(proxy, monkeypatch, tmp_path):
+    proxy.settings(reservations_enabled=True)
+    agrees(proxy)
+    broken = tmp_path / "broken.db"
+    broken.write_bytes(b"no database " * 500)
+    with monkeypatch.context() as patch:
+        patch.setattr(proxy.monitor, "db_path", str(broken))
+        agrees(proxy, STORE)
+        proxy.settings(reservations_enabled=False)
+        assert proxy.state()[0] == 200
+    proxy.settings(reservations_enabled=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(proxy, "monitor", None)
+        agrees(proxy, STORE)
     agrees(proxy)
 
 

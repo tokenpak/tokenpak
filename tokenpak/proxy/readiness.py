@@ -110,6 +110,7 @@ def _guard_problems(proxy: ProxyServer) -> list[Problem]:
     from .spend_guard.pending import PendingStore
     from .spend_guard.policy import load_config, validate_accounting_basis
     from .spend_guard.request_accounting import _request_config
+    from .spend_guard.reservation import ReservationStore
 
     try:
         config = _request_config(getattr(proxy, "_guard_serving_basis", None))
@@ -124,18 +125,21 @@ def _guard_problems(proxy: ProxyServer) -> list[Problem]:
     try:
         store = PendingStore(config.audit_db_path)
         store.get_by_session("tokenpak-ready")
-        # Other requests only read the store, also while another program locks it.
-        usable = not config.reservations_enabled or is_writable(store.path)
+        usable = True  # other requests only read it, also while another program locks it
+        if config.reservations_enabled:
+            # A reservation needs the ledger too.
+            ReservationStore(config.audit_db_path, proxy.monitor.db_path)
+            usable = is_writable(store.path)
     except Exception:
         usable = False
     if usable:
         return []
-    message = "Spend Guard cannot use its store. It refuses model requests."
+    message = "Spend Guard cannot use its store or the ledger. It refuses model requests."
     return [Problem("spend_guard_store_unavailable", message, blocking=True)]
 
 
 def ready_answer(proxy: ProxyServer) -> tuple[int, dict[str, object]]:
-    """The HTTP status and the body of ``GET /ready``. Takes about a second at most."""
+    """The HTTP status and the body of ``GET /ready``. Takes a few seconds when a store is locked."""
     problems = [*find_problems(proxy), *_guard_problems(proxy)]
     blocking = [problem.code for problem in problems if problem.blocking]
     if "shutting_down" in blocking:

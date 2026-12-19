@@ -122,7 +122,7 @@ def _proxy_problems(proxy_base: str) -> list[tuple[str, str]]:
     url = f"{proxy_base}/ready"
     try:
         try:
-            with urllib.request.urlopen(url, timeout=3) as response:
+            with urllib.request.urlopen(url, timeout=8) as response:
                 problems = json.loads(response.read())["problems"]
         except urllib.error.HTTPError as error:
             problems = json.loads(error.read())["problems"]
