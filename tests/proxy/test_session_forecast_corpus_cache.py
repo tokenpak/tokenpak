@@ -221,3 +221,19 @@ def test_readers_do_not_queue_behind_a_blocked_one(tmp_path, monkeypatch):
     with cal._CORPUS_READ_LOCK:
         assert cal._corpus_for(str(db)) == ()
     assert len(cal._corpus_for(str(db))) == 1
+
+
+@pytest.mark.parametrize("status", [304, 399, 400, 429, 500, 599])
+def test_refused_requests_do_not_reach_the_history(tmp_path, status):
+    """Their sent tokens are no use, and their missing effort must not drop the session."""
+    path = tmp_path / "monitor.db"
+    conn = _ledger(path)
+    _add(conn, "clean", 0, turns=6)
+    _add(conn, "refused", 0, turns=6)
+    for minute in (-1, 3, 9):
+        _add(conn, "refused", minute, effort="", status=status)
+    _add(conn, "nothing but refusals", 0, turns=6, status=status)
+    conn.close()
+    entries = {entry.session_id: entry.session for entry in cal._corpus_for(str(path))}
+    assert set(entries) == {"clean", "refused"}
+    assert entries["refused"] == entries["clean"]

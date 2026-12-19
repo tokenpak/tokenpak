@@ -196,7 +196,7 @@ def render_line(economics: SessionEconomics) -> str:
         ),
     ]
     recorded = economics.recorded_usage
-    if recorded is not None and recorded.requests_observed < recorded.requests_total:
+    if recorded is not None and totals_are_incomplete(economics):
         parts.append(
             f"recorded usage {recorded.requests_observed}/{recorded.requests_total} requests: "
             f"in {_numeric(recorded.facts.input_tokens)}, "
@@ -225,6 +225,28 @@ def render_line(economics: SessionEconomics) -> str:
     if time_line is not None:
         parts.append(time_line)
     return "session economics: " + " · ".join(parts)
+
+
+def totals_are_incomplete(economics: SessionEconomics) -> bool:
+    """Whether a part of the session was measured, and a total is missing.
+
+    A refused request has no usage, so the totals can be complete although not
+    every request was measured.
+    """
+    recorded, facts = economics.recorded_usage, economics.facts
+    return (
+        recorded is not None
+        and 0 < recorded.requests_observed < recorded.requests_total
+        and any(
+            total.state is not ValueState.OBSERVED
+            for total in (
+                facts.input_tokens,
+                facts.output_tokens,
+                facts.cache_read_tokens,
+                facts.cache_write_tokens,
+            )
+        )
+    )
 
 
 def render_block(economics: SessionEconomics) -> str:
@@ -261,7 +283,7 @@ def render_block(economics: SessionEconomics) -> str:
             f"  usage coverage {recorded.requests_observed}/{recorded.requests_total} requests "
             f"provider-observed · failed requests: {recorded.failed_requests}"
         )
-        if recorded.requests_observed < recorded.requests_total:
+        if totals_are_incomplete(economics):
             subtotal = recorded.facts
             lines.append(
                 f"  recorded only  in {_numeric(subtotal.input_tokens)} · "

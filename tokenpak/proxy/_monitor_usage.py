@@ -68,6 +68,11 @@ def history_select(available: set[str], *, reroute: bool = False) -> str:
     return " ".join(("SELECT", fields or "1", "FROM requests"))
 
 
+def answered(available: set[str]) -> str:
+    """The condition that leaves refused requests out, where the ledger can tell."""
+    return " AND status_code BETWEEN 200 AND 299" if "status_code" in available else ""
+
+
 def metadata_rows(
     conn: sqlite3.Connection,
     table: str,

@@ -11,6 +11,7 @@ import socket
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -461,6 +462,37 @@ def test_scan_preserves_session_keys_used_by_cache_lookup(tmp_path: Path):
             assert (
                 _read_session_cache_context(db, row["session_id"])[2] == row["latest_input_tokens"]
             )
+
+
+@pytest.mark.parametrize("status", [304, 400, 429, 529])
+def test_a_refused_request_does_not_change_the_cache_state_of_its_session(tmp_path: Path, status):
+    """One HTTP 429 made a warm session look cold, with a saving that did not exist."""
+    from tokenpak.proxy.reroute import _read_session_cache_context
+
+    def results(name, refusals):
+        db = tmp_path / name
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE requests (id INTEGER PRIMARY KEY, timestamp TEXT, model TEXT, "
+                "session_id TEXT, input_tokens INTEGER, cache_read_tokens INTEGER, "
+                "cache_creation_tokens INTEGER, status_code INTEGER)"
+            )
+            rows = [("-60 seconds", 1_000, 200_000, 200)] * 10
+            rows += [("-30 seconds", 201_000, 0, status)] * refusals
+            conn.executemany(
+                "INSERT INTO requests (timestamp, model, session_id, input_tokens, "
+                "cache_read_tokens, cache_creation_tokens, status_code) "
+                "VALUES (datetime('now', ?), 'claude-sonnet-4-6', 's', ?, ?, 0, ?)",
+                rows,
+            )
+        state, age, tokens, model = _read_session_cache_context(db, "s")
+        scans = [scan_recent_reroute_opportunities(db, hours=hours) for hours in (0, 24)]
+        return (state, tokens, model), [scan["sessions"] for scan in scans], age
+
+    context, sessions, age = results("refused.db", 3)
+    assert age >= 59
+    assert (context, sessions) == results("clean.db", 0)[:2]
+    assert context[0] == "warm" and sessions[0][0]["turns"] == 10
 
 
 def test_monitor_db_detects_expired_cache_ttl_and_retrospective_scan(tmp_path: Path):

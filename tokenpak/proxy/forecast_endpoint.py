@@ -124,13 +124,6 @@ def _shrink(
     return model_val
 
 
-def _row_ok(row: sqlite3.Row, has_status: bool) -> bool:
-    if not has_status:
-        return True
-    sc = row["status_code"]
-    return isinstance(sc, int) and 200 <= sc <= 299
-
-
 def _fetch_recent_rows(
     conn: sqlite3.Connection,
     cols: set[str],
@@ -140,8 +133,8 @@ def _fetch_recent_rows(
     limit: int = 200,
     window_hours: int | None = None,
 ) -> list[sqlite3.Row]:
-    """Fetch just the metadata used by request estimates, including on old schemas."""
-    from tokenpak.proxy._monitor_usage import history_select
+    """Metadata of the last answered requests, for request estimates. Reads old schemas too."""
+    from tokenpak.proxy._monitor_usage import answered, history_select
 
     if session_id and "session_id" in cols:
         condition, key = " WHERE session_id = ?", session_id
@@ -157,9 +150,8 @@ def _fetch_recent_rows(
         condition += f" AND {recent}"
         args.extend(recent_params)
     order = " ORDER BY id DESC LIMIT ?" if "id" in cols else " ORDER BY rowid DESC LIMIT ?"
-    rows = conn.execute(history_select(cols) + condition + order, [*args, limit])
-    has_status = "status_code" in cols
-    return [row for row in rows if _row_ok(row, has_status)]
+    query = history_select(cols) + condition + answered(cols) + order
+    return conn.execute(query, [*args, limit]).fetchall()
 
 
 def estimate_cache_hit_likelihood(
@@ -714,9 +706,10 @@ def resolve_default_session_id(db_path: Union[str, object, None]) -> tuple[str, 
 
     Selection order is fixed by the surface contract: an explicit id and the
     caller's active-session marker are resolved by the caller; when neither
-    exists, the proxy — and only the proxy — falls back to the most recent
-    session that has at least one completed, non-empty ledger row. Surfaces
-    must never issue rival SQLite queries for this.
+    exists, the proxy — and only the proxy — falls back to the session with
+    the most recent answered request, or, when no request was answered, to the
+    one with the most recent request. Surfaces must never issue rival SQLite
+    queries for this.
 
     Returns ``(session_id, reason)``. An empty ``session_id`` means there is
     no defaultable session; ``reason`` then says why, and the caller passes
@@ -736,12 +729,16 @@ def resolve_default_session_id(db_path: Union[str, object, None]) -> tuple[str, 
             ).fetchone()
             if table is None:
                 return "", "monitor ledger has no requests table"
-            row = conn.execute(
-                "SELECT session_id FROM requests "
-                "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
-                "AND status_code BETWEEN 200 AND 599 "
-                "ORDER BY timestamp DESC, id DESC LIMIT 1"
-            ).fetchone()
+            for last_status in (299, 599):
+                row = conn.execute(
+                    "SELECT session_id FROM requests "
+                    "WHERE session_id IS NOT NULL AND TRIM(session_id) != '' "
+                    "AND status_code BETWEEN 200 AND ? "
+                    "ORDER BY timestamp DESC, id DESC LIMIT 1",
+                    (last_status,),
+                ).fetchone()
+                if row is not None:
+                    break
         finally:
             conn.close()
     except (OSError, sqlite3.Error) as exc:
