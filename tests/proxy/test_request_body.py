@@ -11,6 +11,7 @@ import threading
 import time
 import tracemalloc
 from email.message import Message
+from types import SimpleNamespace
 
 import pytest
 import zstandard
@@ -48,6 +49,13 @@ def _send(proxy, data, end=False):
     return int(head.split()[1]), body
 
 
+@pytest.mark.parametrize("coding", [b"chunked", b"Chunked "])
+def test_the_name_of_the_coding_can_have_capitals(recording_proxy, coding):
+    head = HEAD + b"Transfer-Encoding: %s\r\n\r\n" % coding
+    assert _send(recording_proxy, head + _chunks(BODY))[0] == 200
+    assert json.loads(recording_proxy.received[0].content) == json.loads(BODY)
+
+
 @pytest.mark.parametrize(
     "sent",
     [
@@ -64,6 +72,26 @@ def test_the_provider_gets_a_body_that_the_client_sends_in_chunks(recording_prox
     assert json.loads(request.content) == json.loads(BODY)
     assert request.headers["content-length"] == str(len(request.content))
     assert "transfer-encoding" not in request.headers
+
+
+@pytest.mark.parametrize(
+    "size", [b"Content-Length:  %d \r\n", b"Content-Length: %d\r\ncontent-length: %d\r\n"]
+)
+def test_a_size_with_spaces_or_the_same_size_twice_is_right(recording_proxy, size):
+    size = size.replace(b"%d", b"%d" % len(BODY))
+    assert _send(recording_proxy, HEAD + size + b"\r\n" + BODY)[0] == 200
+    (request,) = recording_proxy.received
+    assert json.loads(request.content) == json.loads(BODY)
+    assert request.headers["content-length"] == str(len(request.content))
+
+
+@pytest.mark.parametrize("size", [(1 << 32) + 1, 10**13, int("9" * 24)])
+def test_a_size_that_no_memory_has_gets_an_answer(recording_proxy, size):
+    status, answer = _send(recording_proxy, HEAD + b"Content-Length: %d\r\n\r\n" % size)
+    assert status == 413
+    message = json.loads(answer)["error"]["message"]
+    assert message == "The request body is larger than 4,294,967,296 bytes."
+    assert recording_proxy.received == []
 
 
 def test_chunks_and_compression_work_together(recording_proxy):
@@ -97,6 +125,11 @@ def test_a_local_endpoint_reads_a_body_in_chunks(recording_proxy):
         b"Content-Length: abc\r\n\r\n" + BODY,
         b"Content-Length: -5\r\n\r\n" + BODY,
         b"Content-Length: 1_0\r\n\r\n" + BODY,
+        b"Content-Length: \xb2\r\n\r\n" + BODY,
+        b"Content-Length: 3\r\nContent-Length: %d\r\n\r\n" % len(BODY) + BODY,
+        b"Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n" + _chunks(BODY),
+        CHUNKED + _chunks(BODY)[:-2],
+        CHUNKED + _chunks(BODY, trailers=b"a: b\r\n" * 100),
         b"Content-Length: 5000\r\n\r\n" + BODY,
     ],
     ids=[
@@ -112,6 +145,11 @@ def test_a_local_endpoint_reads_a_body_in_chunks(recording_proxy):
         "length-is-text",
         "length-below-zero",
         "length-with-underscore",
+        "length-is-no-plain-digit",
+        "two-lengths",
+        "two-coding-lines",
+        "no-end",
+        "too-many-trailers",
         "cut-body",
     ],
 )
@@ -189,7 +227,7 @@ def test_a_small_body_cannot_fill_the_memory(monkeypatch, form):
 
 
 def test_chunks_above_the_limit_are_not_kept():
-    source = io.BytesIO(_chunks(bytes(30_000_000), size=1_000_000))
+    source = io.BytesIO(_chunks(bytes(4_000_000), size=1_000_000))
     tracemalloc.start()
     try:
         with pytest.raises(BodyTooLarge):
@@ -197,7 +235,15 @@ def test_chunks_above_the_limit_are_not_kept():
         assert tracemalloc.get_traced_memory()[1] < 3_000_000
     finally:
         tracemalloc.stop()
-    assert source.read() == b""
+    assert source.read() == b"", "the client can send all of it and read the refusal"
+
+
+@pytest.mark.parametrize("size", [1_000, 4_001])
+def test_the_proxy_does_not_read_a_body_without_end(size):
+    source = io.BytesIO(_chunks(bytes(9_000), size=size))
+    with pytest.raises(BodyTooLarge):
+        read_chunked(source, 1_000)
+    assert source.tell() < 4_100
 
 
 @pytest.mark.parametrize("limit", ["", "x", "0", "-1"])
@@ -218,6 +264,9 @@ def test_a_body_in_several_parts_is_complete_or_an_error():
         (zstandard.compress(BODY)[:-9], "zstd"),
         (_zstd_without_size(BODY)[:-9], "zstd"),
         (zstandard.compress(b"a") + zstandard.compress(b"b"), "zstd"),
+        (_zstd_without_size(b"a") + _zstd_without_size(b"b"), "zstd"),
+        (_zstd_without_size(b"") + _zstd_without_size(b"b"), "zstd"),
+        (_zstd_without_size(BODY) + b"x" * 9, "zstd"),
         (b"not compressed", "zstd"),
         (b"not compressed", "gzip"),
         (BODY, "br"),
@@ -284,6 +333,21 @@ def test_a_tunnel_loses_no_data_when_a_side_reads_slowly(tunnel, monkeypatch):
     time.sleep(0.5)
     assert _read_all(client) == DATA
     assert received == [DATA]
+
+
+def test_a_tunnel_without_data_ends_after_two_minutes(tunnel, monkeypatch):
+    late = threading.Event()
+    clock = SimpleNamespace(
+        time=lambda: time.time() + 121 * late.is_set(), sleep=time.sleep, monotonic=time.monotonic
+    )
+    monkeypatch.setattr(server, "time", clock)
+    ended = threading.Event()
+    client = tunnel(lambda connection: (_read_all(connection), ended.set()))
+    time.sleep(0.1)
+    assert not ended.is_set()
+    late.set()
+    assert _read_all(client) == b""
+    assert ended.wait(5)
 
 
 def test_a_tunnel_keeps_data_that_comes_with_the_request(tunnel):

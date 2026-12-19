@@ -12,16 +12,17 @@ from typing import BinaryIO
 LIMIT_ENV = "TOKENPAK_MAX_DECOMPRESSED_REQUEST_BYTES"
 _DEFAULT_LIMIT = 64 * 1024 * 1024
 _PIECE = 64 * 1024
-_CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]{1,15})[ \t]*(;[^\r\n]*)?\r?\n")
+_CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]+)[ \t]*(;[^\r\n]*)?\r?\n")
+#: A buffer for a larger body could not be made, and the client would get no answer.
+MOST_DECLARED = 1 << 32
 
 
 class BodyTooLarge(ValueError):
     """The body is larger than the limit after it was put together or decompressed."""
 
     def __init__(self, limit: int) -> None:
-        super().__init__(
-            f"The request body is larger than {limit:,} bytes. Set {LIMIT_ENV} to change the limit."
-        )
+        change = "" if limit == MOST_DECLARED else f" Set {LIMIT_ENV} to change the limit."
+        super().__init__(f"The request body is larger than {limit:,} bytes.{change}")
 
 
 def body_limit() -> int:
@@ -35,8 +36,8 @@ def body_limit() -> int:
 def read_chunked(source: BinaryIO, limit: int) -> bytes:
     """Read a body that the client sends in chunks (RFC 9112, section 7.1).
 
-    A body above the limit is read to its end but not kept, so that the client
-    can read the refusal.
+    A client reads the refusal of a body above the limit when it has sent the
+    body. So the rest is read, up to four times the limit, but not kept.
     """
     body = bytearray()
     size = 0
@@ -48,6 +49,8 @@ def read_chunked(source: BinaryIO, limit: int) -> bytes:
         if not left:
             break
         size += left
+        if size > 4 * limit:
+            raise BodyTooLarge(limit)
         while left:
             piece = source.read(min(left, _PIECE))
             if not piece:
@@ -57,8 +60,11 @@ def read_chunked(source: BinaryIO, limit: int) -> bytes:
                 body += piece
         if source.readline(3) not in (b"\r\n", b"\n"):
             raise ValueError("A chunk of the request body does not have its size.")
-    while source.readline(_PIECE) not in (b"\r\n", b"\n", b""):
-        pass  # fields after the last chunk
+    for _ in range(100):  # fields after the last chunk
+        if source.readline(_PIECE) in (b"\r\n", b"\n"):
+            break
+    else:
+        raise ValueError("The request body has no end.")
     if size > limit:
         raise BodyTooLarge(limit)
     return bytes(body)
@@ -70,7 +76,7 @@ def decode_body(body: bytes, content_encoding: str) -> tuple[bytes, bool]:
     Native Codex currently sends Responses API bodies as zstd. Once decoded,
     the proxy forwards ordinary JSON and removes Content-Encoding rather than
     pretending the modified body is still compressed. A small body can become
-    very large, so no step uses more memory than the limit.
+    very large, so no step uses much more memory than the limit.
     """
     encoding = content_encoding.strip().lower()
     if not body or encoding in {"", "identity"}:
@@ -102,16 +108,15 @@ def _unzstd(body: bytes, limit: int) -> bytes:
     import zstandard
 
     decoder = zstandard.ZstdDecompressor()
-    # A declared size replaces max_output_size, so it needs its own check.
-    if zstandard.frame_content_size(body) > limit:
-        raise BodyTooLarge(limit)
-    try:
-        return decoder.decompress(body, max_output_size=limit, allow_extra_data=False)
-    except zstandard.ZstdError:
-        size = 0
-        with decoder.stream_reader(body) as source:
-            while piece := source.read(_PIECE):
-                size += len(piece)
-                if size > limit:
-                    raise BodyTooLarge(limit) from None
-        raise
+    size = 0
+    with decoder.stream_reader(body, read_across_frames=True) as source:
+        while piece := source.read(_PIECE):
+            size += len(piece)
+            if size > limit:
+                raise BodyTooLarge(limit)
+    # The reader above does not see that a body is cut. This call does, but it
+    # decodes only the first frame.
+    decoded = decoder.decompress(body, max_output_size=size or 1)
+    if len(decoded) != size:
+        raise ValueError("The body has more than one frame.")
+    return decoded
