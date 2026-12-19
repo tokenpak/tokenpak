@@ -64,7 +64,25 @@ class ContextApprovals:
         """One ``BEGIN IMMEDIATE`` transaction on the shared writer."""
         return _sqlite.writer(self.path, (_ensure_schema,))
 
-    def create(self, key: str, tip: TIPDirective, risk: RiskEstimate) -> None:
+    def active(self, key: str) -> bool:
+        """Whether a grant exists that has not expired."""
+        return (
+            _sqlite.query_one(
+                self.path,
+                "SELECT 1 FROM context_approvals WHERE scope_key = ? "
+                "AND (expires_at IS NULL OR expires_at > ?)",
+                (key, time.time()),
+                (_ensure_schema,),
+            )
+            is not None
+        )
+
+    def create(self, key: str, tip: TIPDirective, risk: RiskEstimate, turn: str = "") -> None:
+        """Save the grant of a directive, once for the ``turn`` that has it.
+
+        Clients send the directive again with each request of its turn. That must not
+        start the 15 minutes or the dollar allowance again, or undo a ``cancel``.
+        """
         if tip.allow_scope not in ("15m", "session"):
             return
         expires = time.time() + 900 if tip.allow_scope == "15m" else None
@@ -74,6 +92,15 @@ class ContextApprovals:
             else max(0.0, tip.max_cost_usd - risk.projected_cost_usd)
         )
         with self._connect() as conn:
+            if (
+                turn
+                and conn.execute(
+                    "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                    (key, turn, time.time()),
+                ).rowcount
+                != 1
+            ):
+                return
             conn.execute(
                 "INSERT OR REPLACE INTO context_approvals VALUES (?, ?, ?, ?)",
                 (key, expires, tip.max_tokens, remaining),
@@ -119,6 +146,27 @@ class ContextApprovals:
             )
             is not None
         )
+
+    def text_added(self, key: str, turn: str, whole: str) -> bool:
+        """Whether the directive of ``turn`` came before with less or other text behind it.
+
+        ``whole`` is the complete user turn. The first one seen with the directive is kept.
+        """
+        seen = f"{turn}:{whole}"
+        if self.reply_used(key, seen):
+            return False
+        with self._connect() as conn:
+            insert = "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)"
+            if conn.execute(insert, (key, f"{turn}:seen", time.time())).rowcount == 1:
+                conn.execute(insert, (key, seen, time.time()))
+                return False
+            return (
+                conn.execute(
+                    "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = ?",
+                    (key, seen),
+                ).fetchone()
+                is None
+            )
 
     def remember_reply(self, key: str, reply_hash: str) -> None:
         """A rejected late reply cannot approve the replacement hold."""

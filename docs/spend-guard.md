@@ -179,18 +179,24 @@ approvals. A bare `yes` releases one unexpired held request.
 
 ### Interactive (Yes / No)
 
-After receiving a block response, send a request whose last user-message content is **exactly** one of:
+After receiving a block response, send a message that is **exactly** one of:
 
 - **Yes:** `yes`, `y`, `ok`, `okay`, `proceed`, `continue`, `approve`, `sure`, `go`, `go ahead`, `do it`, `run it`, `ship it`, `confirm`, `yep`, `yeah`, `let's go`, …
 - **No:** `no`, `n`, `nope`, `stop`, `cancel`, `abort`, `deny`, `don't`, `nevermind`, `skip`, …
 
 Match is **strict whole-string** (case-insensitive, trims trailing punctuation). `"I'll go ahead and write..."` is **AMBIGUOUS** — it will not auto-approve. Ambiguous replies trigger a re-prompt; the held request stays.
 
+After a refused request, some clients (Claude Code) merge your next message into the refused one. The guard compares the request with the held one, so it reads only what is new. The same applies to a `[TIP: ...]` directive.
+
+`no` and `[TIP: cancel]` also work at the end of a message that the guard cannot compare, for example when you changed the held question. `yes` does not. Answer `no` there, and send your question again.
+
+Only you can approve. Claude Code marks the requests of its subagents (`x-claude-code-agent-id`), whose messages a model writes. A `yes` or an approving directive in them approves nothing. Answer in the main conversation.
+
 On Yes, the proxy replays the **original** held request byte-identically (with the original headers, including auth) — not the word `yes` itself.
 
 ### Programmatic (`[TIP: ...]` directive)
 
-Prefix any provider-bound prompt with `[TIP: ...]` at the very front of the first user-text segment (after optional whitespace). The directive is parsed, applied, and **stripped** before forwarding — the model never sees it.
+Prefix any provider-bound prompt with `[TIP: ...]` at the very front of your message (after optional whitespace). The directive is parsed, applied, and **stripped** before forwarding — the model never sees it.
 
 ```text
 [TIP: allow=once max=$15 reason="planned deep refactor"]
@@ -201,13 +207,24 @@ Prefix any provider-bound prompt with `[TIP: ...]` at the very front of the firs
 |---|---|---|
 | `allow` | `once` / `15m` / `session` | `once` releases a held request across context-percent, fallback token and dollar soft bands; persistent grants cover context-percent only. Hard stops, session and rolling caps still apply. |
 | `bypass` | `on` (default if bare) / `off` | Skip the context-percent approval prompt; all caps still apply. |
-| `max` | `$N` (cost USD) / `Nk_tokens` / `Nm_tokens` | Additional approval ceiling; it cannot raise a configured cap. |
-| `estimate` | `on` (default if bare) | Return RiskEstimate JSON, no provider call. |
-| `cancel` | `on` (default if bare) | Discard any pending request for this session. |
+| `max` | `$N` (cost USD) / `Nk_tokens` / `Nm_tokens` | Additional approval ceiling; it cannot raise a configured cap. With `accounting_basis: provider_tokens` the guard counts no money, so it asks about a message with `$N`. |
+| `estimate` | `on` (default if bare) | Answer with the estimate, no provider call. |
+| `cancel` | `on` (default if bare) | Discard any pending request for this session, and end a `15m` or `session` grant. With nothing held, the guard sends nothing for a bare `[TIP: cancel]`, and evaluates any text behind it as usual, with the `max` limit of the message. |
 | `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. |
 | `reason` | `"text"` | Annotation written to the audit log. |
 
+A directive works once for the message that you typed it in:
+
+- `allow=once`, `bypass` and `max` approve one request.
+- In a request with a session ID, the time of `allow=15m` starts with the first request of the message. Without a session ID, each request with the message starts it again.
+- When the client sends the same message again (after an error, or in a tool loop), the directive does not start again. The same text with another file counts as the same message.
+- In a request with a session ID, the directive counts for the text that comes with it. When a client merges your next message behind it, that message needs its own approval, also if the directive was refused before. The `max` limit of a refused directive stays, also after its held request has expired.
+
+A script can send the same directive and text many times, with other data behind it. Give each run its own session ID, or send no session ID. Then each run with new data is a new message.
+
 Mid-sentence `[TIP: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
+
+The answer to `estimate`, `cancel` and `No` has the format of the provider (Messages, Chat Completions or Responses, streamed or not), so every client can show it. Its `spend_guard` field has the details; a streamed answer has only the text. The header `X-TokenPak-Spend-Guard` is `estimate` or `cancel`. A request in another format gets HTTP 402 with the text as its error message.
 
 Unknown directives are gracefully ignored (warning row in the audit log) so future TIP revisions remain backwards-compatible.
 

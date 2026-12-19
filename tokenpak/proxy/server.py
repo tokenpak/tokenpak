@@ -2677,8 +2677,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # forever, silently disabling session-cumulative caps.)
                 _sg_session = _resolve_session_id(self.headers, "")
                 _durable_guard = self._guard_accounting.store is not None
-                if _durable_guard:
-                    self._guard_accounting.observe_directive(body)
                 _sg_outcome = _sg_evaluate(
                     body,
                     # Empty when the body carries no model. Pricing falls
@@ -2737,9 +2735,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # through to the forward path — hence the inner
                     # try/except with an unconditional return.
                     _sg_resp = _sg_outcome.response_body or b"{}"
+                    _sg_status, _sg_type = _sg_outcome.http_status or 402, "application/json"
                     try:
-                        self.send_response(_sg_outcome.http_status or 402)
-                        self.send_header("Content-Type", "application/json")
+                        if _sg_outcome.kind in ("cancel", "estimate"):
+                            from tokenpak.proxy.spend_guard.provider_answer import render
+
+                            _sg_status, _sg_type, _sg_resp = render(body, target_url, _sg_resp)
+                        self.send_response(_sg_status)
+                        self.send_header("Content-Type", _sg_type)
                         self.send_header("Content-Length", str(len(_sg_resp)))
                         self.send_header("X-TokenPak-Spend-Guard", _sg_outcome.kind)
                         _send_retry_after(self, _sg_outcome)
