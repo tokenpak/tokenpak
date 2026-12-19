@@ -119,6 +119,10 @@ def test_sync_client_live_control_plane_endpoints(live_proxy: str):
         health = tp.health()
         assert health.get("status") in ("ok", "degraded")
 
+        counted = tp.count_tokens(
+            "claude-sonnet-4-6", [{"role": "user", "content": "count this text"}]
+        )
+        assert counted["input_tokens"] > 0
         status = tp.status()
         assert isinstance(status, dict)
 
@@ -154,6 +158,10 @@ def test_sync_client_live_control_plane_endpoints(live_proxy: str):
 def test_async_client_live_control_plane_endpoints(live_proxy: str):
     async def _run():
         async with AsyncTokenPakClient(live_proxy, session_id="sess-sdk-async") as tp:
+            counted = await tp.count_tokens(
+                "claude-sonnet-4-6", [{"role": "user", "content": "count this text"}]
+            )
+            assert counted["input_tokens"] > 0
             health = await tp.health()
             assert health.get("status") in ("ok", "degraded")
 
