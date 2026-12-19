@@ -31,7 +31,7 @@ What `tokenpak gemini` configures per client:
 |---|---|---|
 | MCP server | `~/.gemini/config/mcp_config.json` (`tokenpak-companion`) | `~/.gemini/settings.json` (`mcpServers.tokenpak-companion`) |
 | Lifecycle hooks | `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation` budget gate + prior-work recall hints, `Stop`) | `~/.gemini/settings.json` (`SessionStart`, `BeforeAgent` budget gate + prior-work recall hints, `AfterAgent`) |
-| Status footer | Per-session `--settings` overlay (`statusLine`, `stack_with_default: true`) on interactive TTY launches showing Cache Hot/Warm/Expired countdown + `til` expiry clock, hit %, context pressure, session spend + turn delta, daily budget, and degraded-proxy alerts; disable via `TOKENPAK_COMPANION_STATUSLINE=0` or `TOKENPAK_STATUS_SURFACE=off` | N/A |
+| Status footer | Per-session `--settings` overlay (`statusLine`, `stack_with_default: true`) on interactive TTY launches showing `context XX% \| Cache YY% \| Hot/Warm/Expired` countdown + `til` expiry clock, session spend + turn delta, daily budget, and degraded-proxy alerts; disable via `TOKENPAK_COMPANION_STATUSLINE=0` or `TOKENPAK_STATUS_SURFACE=off` | N/A |
 | Window title | Per-session `--settings` overlay (`title`) formatting `📦 [Session Title]` (or `📦 TokenPak Gemini` before a title exists); disable via `TOKENPAK_COMPANION_TITLE=0` | Initial OSC-0 `📦 TokenPak Gemini` on interactive TTY launches |
 | Global rules | `~/.gemini/GEMINI.md` (TokenPak block between `tokenpak-companion:begin`/`end` markers) | `~/.gemini/GEMINI.md` (same shared block) |
 | Bundled skills | `~/.gemini/config/skills/` | `~/.gemini/skills/` |

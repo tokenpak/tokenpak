@@ -88,8 +88,8 @@ class TestAntigravityStatusline:
             environ={"TOKENPAK_COMPANION_BUDGET": "5.0"},
             now_epoch=now,
         )
-        assert line.startswith("TokenPak | 12345678 | Cache Hot ~5m00s (til ")
-        assert ") 25% | context 15% | session $0.4213 | cap $5.00/d" in line
+        assert line.startswith("TokenPak | 12345678 | context 15% | Cache 25% | Hot ~5m00s (til ")
+        assert ") | session $0.4213 | cap $5.00/d" in line
 
     def test_format_status_ignores_invalid_fields_and_falls_back_cost_key(self):
         payload = {

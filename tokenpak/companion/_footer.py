@@ -5,13 +5,14 @@ Keeps the footer format, cache-expiry state machine, and developer telemetry
 consistent across both Antigravity CLI (``agy``) and Claude Code while staying
 strictly stdlib-only with zero network calls or SQLite scans on redraw:
 
-- **Cache warmth + expiry**: ``Cache Hot 4m15s (til 6:09p) 91%``,
-  ``Cache Warm 1m10s (til 6:09p) 88%``, or ``Cache Expired (cold start)``.
-  On Claude Code (``refreshInterval``), the timer ticks down live while idle.
-  On Antigravity (event-driven redraws), the local ``(til H:MMp)`` expiry
-  timestamp stays accurate at a glance even between events.
-- **Context pressure**: ``context 42%`` (highlighted as ``context 84%!`` at
-  high pressure ``>= 80%``).
+- **Context usage**: ``context 87%``.
+- **Cache hit % + warmth/expiry**: ``Cache 99% | Hot 4m57s (til 8:36p)``,
+  ``Cache 99% | Warm 1m10s (til 8:36p)``, or ``Cache 99% | Expired (cold start)``
+  (when cache hit % is unavailable yet, prefixes ``Cache`` directly onto the
+  warmth segment as ``Cache Hot ...``). On Claude Code (``refreshInterval``),
+  the timer ticks down live while idle. On Antigravity (event-driven redraws),
+  the local ``(til H:MMp)`` expiry timestamp stays accurate at a glance even
+  between events.
 - **Session spend + turn delta**: ``session $0.4213 (+$0.05)``.
 - **Daily budget / guard**: ``today $1.42/$5.00`` (populated from hook budget
   snapshots, zero SQLite on redraw) or ``cap $5.00/d``, plus ``guard <state>``
@@ -46,7 +47,6 @@ BUDGET_ENV_VAR = "TOKENPAK_COMPANION_BUDGET"
 PROXY_OFFLINE_ENV_VAR = "TOKENPAK_PROXY_OFFLINE"
 ROUTING_ENV_VAR = "TOKENPAK_FORECAST_ROUTING"
 
-_CONTEXT_HIGH_THRESHOLD = 80.0
 _RATE_LIMIT_WARN_THRESHOLD = 70.0
 _BUDGET_WARN_RATIO = 0.80
 _TTL_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
@@ -117,23 +117,23 @@ def format_cache_segment(
     ttl_seconds: float,
     *,
     expires_epoch: float | None = None,
-    hit_pct: float | None = None,
     approximate: bool = False,
     include_clock: bool = True,
     include_cold_hint: bool = True,
+    prefix_cache: bool = False,
 ) -> str:
     """Format the cache warmth/expiry segment consistently across surfaces."""
     tier = cache_tier(remaining_seconds, ttl_seconds)
+    lead = "Cache " if prefix_cache else ""
     if tier == "Expired":
-        return "Cache Expired (cold start)" if include_cold_hint else "Cache Expired"
+        return f"{lead}Expired (cold start)" if include_cold_hint else f"{lead}Expired"
     countdown = format_countdown(remaining_seconds, approximate=approximate)
     clock = (
         f" (til {format_expiry_clock(expires_epoch)})"
         if include_clock and expires_epoch is not None and math.isfinite(expires_epoch)
         else ""
     )
-    hit = f" {hit_pct:.0f}%" if hit_pct is not None and math.isfinite(hit_pct) else ""
-    return f"Cache {tier} {countdown}{clock}{hit}"
+    return f"{lead}{tier} {countdown}{clock}"
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -544,6 +544,13 @@ def format_footer(
     if sid:
         segments.append((1, sid[:8]))
 
+    if used_pct is not None:
+        segments.append((2, f"context {used_pct:.0f}%"))
+
+    has_hit_segment = hit_pct is not None and math.isfinite(hit_pct)
+    if has_hit_segment:
+        segments.append((2, f"Cache {hit_pct:.0f}%"))
+
     # Cache warmth + expiry timer
     if last_cache_touch is not None:
         remaining = max(0.0, ttl_seconds - max(0.0, now - last_cache_touch))
@@ -555,16 +562,12 @@ def format_footer(
             remaining,
             ttl_seconds,
             expires_epoch=expires_epoch,
-            hit_pct=hit_pct,
             approximate=approximate_ttl,
             include_clock=not compact_cache,
             include_cold_hint=not compact_cache,
+            prefix_cache=not has_hit_segment,
         )
         segments.append((1, cache_seg))
-
-    if used_pct is not None:
-        ctx_suffix = "!" if used_pct >= _CONTEXT_HIGH_THRESHOLD else ""
-        segments.append((2, f"context {used_pct:.0f}%{ctx_suffix}"))
 
     if cost_usd is not None:
         if last_turn_cost is not None and last_turn_cost >= 0.0001:
