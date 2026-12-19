@@ -47,7 +47,7 @@ class BurnRateAnalysis:
     data_points: int = 0  # how many records contributed
     start_date: Optional[date] = None
     end_date: Optional[date] = None
-    source: Optional[str] = "budget.db"  # None when no store has a record
+    source: Optional[str] = "budget.db"  # None without a monitor.db and spend
     observed_days: Optional[int] = None  # days since the first request, at most the window
     unpriced: int = 0  # requests without a usable cost, not part of the totals
     unpriced_before: int = 0  # the same in the period that the trend compares with
