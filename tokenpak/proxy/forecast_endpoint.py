@@ -123,12 +123,14 @@ def _fetch_recent_rows(
     from tokenpak.proxy._monitor_usage import answered, history_select
 
     if session_id and "session_id" in cols:
-        condition, key = " WHERE session_id = ?", session_id
+        # Another model in the session has its own cache, speed and answers.
+        same_model = " AND model = ?" if model and "model" in cols else ""
+        condition = " WHERE session_id = ?" + same_model
+        args: list[str | int] = [session_id, model] if same_model else [session_id]
     elif model and "model" in cols:
-        condition, key = " WHERE model = ?", model
+        condition, args = " WHERE model = ?", [model]
     else:
         return []
-    args: list[str | int] = [key]
     if window_hours is not None:
         if "timestamp" not in cols:
             return []
@@ -180,7 +182,9 @@ def estimate_cache_hit_likelihood(
         if not {"cache_read_tokens", "provider_cache_read_tokens"}.intersection(cols):
             return 0.0
         if session_id:
-            share = observations(_fetch_recent_rows(conn, cols, session_id=session_id, limit=20), 3)
+            share = observations(
+                _fetch_recent_rows(conn, cols, session_id=session_id, model=model, limit=20), 3
+            )
             if share is not None:
                 return share
         if model and "timestamp" in cols:
@@ -235,7 +239,9 @@ def estimate_cache_read_share(
             return sorted(out)
 
         sess_shares = (
-            _extract_shares(_fetch_recent_rows(conn, cols, session_id=session_id, limit=25))
+            _extract_shares(
+                _fetch_recent_rows(conn, cols, session_id=session_id, model=model, limit=25)
+            )
             if session_id
             else []
         )
@@ -278,7 +284,9 @@ def estimate_output_tokens(
             return default_p50, default_p90, 0, "default"
 
         sess_rows = (
-            _fetch_recent_rows(conn, cols, session_id=session_id, limit=25) if session_id else []
+            _fetch_recent_rows(conn, cols, session_id=session_id, model=model, limit=25)
+            if session_id
+            else []
         )
         model_rows = _fetch_recent_rows(conn, cols, model=model, limit=200) if model else []
 
@@ -364,7 +372,9 @@ def estimate_request_timing(
         has_out = "output_tokens" in cols
 
         sess_rows = (
-            _fetch_recent_rows(conn, cols, session_id=session_id, limit=25) if session_id else []
+            _fetch_recent_rows(conn, cols, session_id=session_id, model=model, limit=25)
+            if session_id
+            else []
         )
         model_rows = _fetch_recent_rows(conn, cols, model=model, limit=200) if model else []
 
@@ -545,7 +555,8 @@ def build_calibrated_request_forecast(
     if not isinstance(model, str):
         model = ""
 
-    input_tokens = count_request_tokens(body)
+    system, history, current, markers, marked = _decompose(body)
+    input_tokens = system + history + current
 
     max_tokens = output_limit(body)
     output_p50, output_p90, output_samples, output_source = estimate_output_tokens(
@@ -554,15 +565,20 @@ def build_calibrated_request_forecast(
 
     cache_hit_likelihood = estimate_cache_hit_likelihood(model, db_path, session_id=session_id)
     cache_read_share = estimate_cache_read_share(model, db_path, session_id=session_id)
-    _, history, current, markers, marked = _decompose(body)
     requested = _requested_lifetime(body, markers)
-    state, *_ = _read_session_cache_context(db_path, session_id, model=model, requested=requested)
+    state, idle, _, last_model, _ = _read_session_cache_context(
+        db_path, session_id, model=model, requested=requested
+    )
     terms = _cache_terms(model, requested, None, 300)
+    # GPT does not report its first write, so a "cold" session can still have a cache:
+    # when the last answer is recent and from the same model.
+    gone = state == "expired" or (
+        state == "cold"
+        and not (terms.automatic and last_model == model and (idle or 0) <= terms.seconds)
+    )
     # The last message is new. The history is too, once the cache of the session is
     # gone. Other sessions can still keep the system prompt and the tools in the cache.
-    new = current
-    if state == "expired" or (state == "cold" and not terms.automatic):
-        new += history
+    new = current + (history if gone else 0)
     cached_tokens = min(
         max(0, input_tokens - new),
         int(round(input_tokens * cache_hit_likelihood * cache_read_share)),

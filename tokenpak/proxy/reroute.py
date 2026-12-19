@@ -43,6 +43,7 @@ from typing import Any, Iterator, Literal, Mapping, Optional, Union
 from tokenpak import _json_output, _paths
 from tokenpak.core._ledger_time import request_epoch
 from tokenpak.proxy._monitor_usage import answered as _answered
+from tokenpak.proxy._monitor_usage import count as _count
 from tokenpak.proxy._monitor_usage import history_select as _history_select
 from tokenpak.proxy._request_text import output_limit, request_messages, request_parts
 
@@ -641,9 +642,7 @@ def _decompose(body: Mapping[str, Any]) -> tuple[int, int, int, set[str], int]:
         counts[section] += count_tokens(text)
         if marker:
             markers.add(marker)
-            marked = counts["history"] + counts["current"]
-    if markers:
-        marked += counts["system"]
+            marked = sum(counts.values())
     return counts["system"], counts["history"], counts["current"], markers, marked
 
 
@@ -774,7 +773,7 @@ def _read_session_cache_context(
         row = latest("")
         if row is None:
             return nothing
-        last_in = int(row["input_tokens"] or 0) if "input_tokens" in cols else None
+        last_in = (_count(row["input_tokens"]) or 0) if "input_tokens" in cols else None
         last_model = str(row["model"] or "") if "model" in cols else None
 
         model = model or last_model or ""

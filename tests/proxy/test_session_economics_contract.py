@@ -25,7 +25,7 @@ TIMING = {
 
 
 def test_request_forecast_keeps_its_existing_response_contract(monkeypatch) -> None:
-    monkeypatch.setattr(forecast_endpoint, "count_request_tokens", lambda body: 100)
+    monkeypatch.setattr("tokenpak.proxy.token_cache.count_tokens", len)
     monkeypatch.setattr(
         forecast_endpoint,
         "estimate_cache_hit_likelihood",
@@ -42,7 +42,7 @@ def test_request_forecast_keeps_its_existing_response_contract(monkeypatch) -> N
     )
 
     response = forecast_endpoint.build_forecast_response(
-        {"model": "provider/model", "messages": []},
+        {"model": "provider/model", "system": "x" * 100, "messages": []},
         ":memory:",
         session_id="session-1",
     )
@@ -66,7 +66,6 @@ def test_request_forecast_keeps_its_existing_response_contract(monkeypatch) -> N
 
 
 def test_request_forecast_is_not_accepted_as_session_economics(monkeypatch) -> None:
-    monkeypatch.setattr(forecast_endpoint, "count_request_tokens", lambda body: 1)
     monkeypatch.setattr(
         forecast_endpoint,
         "estimate_cache_hit_likelihood",
