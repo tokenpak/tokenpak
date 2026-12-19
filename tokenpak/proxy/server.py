@@ -107,6 +107,7 @@ from tokenpak import (
 )
 from tokenpak.cache.telemetry import CacheMetrics
 from tokenpak.cache.telemetry import get_collector as _get_cache_collector
+from tokenpak.core import shared_json
 from tokenpak.core.config import get_stats_footer_enabled
 from tokenpak.core.reasoning import REASONING_EFFORTS
 from tokenpak.dashboard.export_api import ExportAPI
@@ -2452,7 +2453,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if self._refuse_disabled_backend():
             return
         ps = self._ps
-        with ps.shutdown.track_request():
+        with ps.shutdown.track_request(), shared_json.shared():
             try:
                 self._run_accounted_forward(lambda: self._proxy_to_inner(target_url, method))
             finally:
@@ -2748,6 +2749,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if _backend_header == "claude-code" and body:
             self._guard_accounting.before_send()
             ps.local_work.stop(self)
+            shared_json.forget()  # The answer can take minutes.
             self._handle_claude_code_backend(body)
             return
 
@@ -2790,8 +2792,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # resolution happens later for the forward path.
                 _sg_model = ""
                 try:
-                    _sg_body_json = json.loads(body.decode("utf-8", errors="replace"))
-                    _sg_model = str(_sg_body_json.get("model") or "")
+                    _sg_model = str(shared_json.read(body, "replace").get("model") or "")
                 except Exception:
                     pass
                 _sg_model = _sg_model or path_model(target_url)
@@ -2941,7 +2942,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                 _rr_cfg = _rr_load_cfg()
                 if _rr_cfg.enabled:
-                    _rr_payload = json.loads(body.decode("utf-8", errors="replace"))
+                    _rr_payload = shared_json.read(body, "replace")
                     if isinstance(_rr_payload, dict) and (
                         isinstance(_rr_payload.get("messages"), list)
                         or isinstance(_rr_payload.get("input"), (list, str))
@@ -2949,9 +2950,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _rr_pre_bypass = False
                         if _reroute_pre_sg_body and _reroute_pre_sg_body is not body:
                             try:
-                                _rr_pre_json = json.loads(
-                                    _reroute_pre_sg_body.decode("utf-8", errors="replace")
-                                )
+                                _rr_pre_json = shared_json.read(_reroute_pre_sg_body, "replace")
                                 if isinstance(_rr_pre_json, dict):
                                     _rr_pre_bypass = _rr_has_skip(_rr_pre_json)
                             except Exception:
@@ -3222,8 +3221,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             else:
                 # READ-ONLY parse — body bytes must NOT be reconstructed from this dict
                 try:
-                    data = json.loads(body)
-                    is_streaming = data.get("stream", False)
+                    is_streaming = shared_json.read(body).get("stream", False)
                 except Exception:
                     pass
 
@@ -3718,6 +3716,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     target_url=target_url,
                     stream_started=False,
                 )
+
+            # The answer can take minutes, and the parsed body is larger than the body.
+            _rr_payload = _rr_pre_json = None
+            shared_json.forget()
 
             if is_streaming:
                 # ── Streaming (SSE) path ──────────────────────────────────
@@ -5529,7 +5531,7 @@ def _compute_stable_prefix_hash(body: bytes | None) -> str:
     try:
         import hashlib
 
-        data = json.loads(body)
+        data = shared_json.read(body)
         system = data.get("system")
         if not system:
             return ""
@@ -5555,7 +5557,7 @@ def _compute_stable_prefix_hash(body: bytes | None) -> str:
 
 def _estimate_tokens_from_body(body: bytes) -> int:
     try:
-        data = json.loads(body)
+        data = shared_json.read(body)
         messages = data.get("messages")
         if not isinstance(messages, list):
             messages = data.get("input")
@@ -5658,7 +5660,7 @@ def _extract_request_reasoning_effort(body: bytes | None) -> tuple[str, str]:
     if not body:
         return "", ""
     try:
-        data = json.loads(body)
+        data = shared_json.read(body)
         if not isinstance(data, Mapping):
             return "", ""
         candidates: list[object] = [data.get("reasoning_effort")]

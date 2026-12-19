@@ -5,13 +5,13 @@ Routes requests to appropriate LLM providers (Anthropic, OpenAI, Google).
 Handles provider detection, cost estimation, and URL construction.
 """
 
-import json
 import posixpath
 import re
 from dataclasses import dataclass
 from typing import Collection, Dict, Mapping, Optional
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
+from tokenpak.core import shared_json
 from tokenpak.models import estimate_cost
 from tokenpak.proxy.url_credentials import has_google_key
 
@@ -551,7 +551,7 @@ class ProviderRouter:
         as ``"unknown"``.
         """
         try:
-            data = json.loads(body)
+            data = shared_json.read(body)
         except (ValueError, UnicodeDecodeError, RecursionError):
             return "unknown"
         model = data.get("model", "unknown") if isinstance(data, dict) else "unknown"

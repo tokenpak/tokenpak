@@ -15,6 +15,8 @@ import re
 import string
 from enum import Enum
 
+from tokenpak.core import shared_json
+
 from ._gemini import guard_view
 
 
@@ -65,7 +67,7 @@ def approval_turn(body: bytes, start: int | None = None) -> str:
     and that one needs its own approval.
     """
     try:
-        parsed = guard_view(json.loads(body))
+        parsed = guard_view(shared_json.read(body))
         for field in ("messages", "input"):
             history = parsed.get(field)
             if isinstance(history, str):
@@ -94,7 +96,7 @@ def approval_turn(body: bytes, start: int | None = None) -> str:
 def approval_fingerprint(body: bytes) -> str:
     """Identify a user turn without storing text; trailing tool items do not renew it."""
     try:
-        parsed = guard_view(json.loads(body))
+        parsed = guard_view(shared_json.read(body))
         for field in ("messages", "input"):
             history = parsed.get(field)
             if isinstance(history, list):
@@ -182,8 +184,7 @@ def _last_user_text(body: bytes, start: int = 0) -> str:
     one-word inputs still work.
     """
     try:
-        body_text = body.decode("utf-8", errors="replace")
-        body_json = json.loads(body_text)
+        body_json = shared_json.read(body, "replace")
     except Exception:
         return body.decode("utf-8", errors="replace") if body else ""
 

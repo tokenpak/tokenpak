@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
+
+from tokenpak.core import shared_json
 
 from ._gemini import guard_view
 from .contracts import TIPDirective
@@ -169,14 +171,19 @@ def parse_tip_header(text: str) -> tuple[Optional[TIPDirective], str]:
     return directive, remainder
 
 
-def _take_directive(content: list, start: int) -> Optional[TIPDirective]:
-    """Remove the directive of a message from its text block, and return it."""
+#: An object of the request, one of its fields, and the new text of that field.
+_Change = tuple[dict[str, Any], str, str]
+
+
+def _in_blocks(content: list, start: int) -> tuple[Optional[TIPDirective], list[_Change]]:
+    """The directive in the text blocks of a message, and how to remove it."""
     from .intent import human_block
 
     block, last = human_block(content, start), human_block(content, start or 1)
     if block is None:
-        return None
+        return None, []
     directive, rest = parse_tip_header(str(block["text"]))
+    changes: list[_Change] = [(block, "text", rest)]
     if last is not None and last is not block:
         # "[TIP: cancel]" approves nothing. So it also counts as the last text of any message.
         stop, text = parse_tip_header(str(last["text"]))
@@ -184,9 +191,36 @@ def _take_directive(content: list, start: int) -> Optional[TIPDirective]:
             if directive and stop.max_cost_usd is None and stop.max_tokens is None:
                 # It ends a hold, and it does not lift the limit of the message.
                 stop.max_cost_usd, stop.max_tokens = directive.max_cost_usd, directive.max_tokens
-            directive, last["text"] = stop, text
-    block["text"] = rest
-    return directive
+            directive = stop
+            changes.append((last, "text", text))
+    return directive, changes
+
+
+def _find_directive(
+    request: dict[str, Any], start: int
+) -> tuple[Optional[TIPDirective], list[_Change]]:
+    """The directive of the latest user turn, and how to remove it from *request*."""
+    view = guard_view(request)  # Its text parts are the objects of the request.
+    for field in ("messages", "input"):
+        history = view.get(field)
+        if field == "input" and isinstance(history, str):
+            directive, rest = parse_tip_header(history)
+            return directive, [(request, "input", rest)]
+        # A client can send its complete history. A directive in an earlier
+        # question is not for this request.
+        for message in reversed(history) if isinstance(history, list) else ():
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            content = message.get("content")
+            if isinstance(content, str):
+                directive, rest = parse_tip_header(content)
+                return directive, [(message, "content", rest)]
+            if isinstance(content, list):
+                directive, changes = _in_blocks(content, start)
+                if directive is not None:
+                    return directive, changes
+            break
+    return None, []
 
 
 def parse_and_strip_tip_header(body: bytes, start: int = 0) -> tuple[Optional[TIPDirective], bytes]:
@@ -207,69 +241,21 @@ def parse_and_strip_tip_header(body: bytes, start: int = 0) -> tuple[Optional[TI
         return None, body
 
     try:
-        body_text = body.decode("utf-8", errors="replace")
-        body_json = json.loads(body_text)
+        body_json = shared_json.read(body, "replace")
     except Exception:
         # Non-JSON body — try a raw-prefix strip.
         d, rem = parse_tip_header(body.decode("utf-8", errors="replace"))
         return d, rem.encode("utf-8") if d else body
 
-    if not isinstance(body_json, dict):
+    if not isinstance(body_json, dict) or _find_directive(body_json, start)[0] is None:
         return None, body
 
-    msgs = guard_view(body_json).get("messages") or []
-    if not isinstance(msgs, list):
-        msgs = []
-
-    # The actionable directive is on the latest user turn. Within that
-    # turn only the first text segment is a directive surface.
-    for msg in reversed(msgs):
-        if not isinstance(msg, dict) or msg.get("role") != "user":
-            continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            d, rem = parse_tip_header(content)
-            if d is None:
-                return None, body
-            msg["content"] = rem
-            return d, json.dumps(body_json).encode("utf-8")
-        if isinstance(content, list) and (d := _take_directive(content, start)):
-            return d, json.dumps(body_json).encode("utf-8")
-        # Only inspect the latest user message.
-        break
-
-    # OpenAI Responses API: inspect and strip the first user-text segment.
-    # Full-history requests may contain reasoning and tool items; those are
-    # intentionally ignored and preserved byte-for-byte unless a TIP header
-    # is actually found in a user segment.
-    inputs = body_json.get("input")
-    if isinstance(inputs, str):
-        d, rem = parse_tip_header(inputs)
-        if d is None:
-            return None, body
-        body_json["input"] = rem
-        return d, json.dumps(body_json).encode("utf-8")
-    if isinstance(inputs, list):
-        # Codex may send the complete Responses history.  The actionable
-        # directive belongs to the current (last) user turn, not an earlier
-        # user prompt retained in that history.  Within that turn the TIP
-        # contract still applies to its first user-text segment.
-        for item in reversed(inputs):
-            if not isinstance(item, dict) or item.get("role") != "user":
-                continue
-            content = item.get("content")
-            if isinstance(content, str):
-                d, rem = parse_tip_header(content)
-                if d is None:
-                    return None, body
-                item["content"] = rem
-                return d, json.dumps(body_json).encode("utf-8")
-            if isinstance(content, list) and (d := _take_directive(content, start)):
-                return d, json.dumps(body_json).encode("utf-8")
-            # Only inspect the latest Responses user message.
-            break
-
-    return None, body
+    # Other code reads the same parsed body, so the directive leaves a copy.
+    own = json.loads(body.decode("utf-8", errors="replace"))
+    directive, changes = _find_directive(own, start)
+    for holder, field, text in changes:
+        holder[field] = text
+    return directive, json.dumps(own).encode("utf-8")
 
 
 def strip_tip_header(text: str) -> str:

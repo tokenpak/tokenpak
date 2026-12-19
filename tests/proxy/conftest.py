@@ -81,7 +81,7 @@ def recording_proxy(tmp_path, monkeypatch, forwarding_proxy):
 
     def send(method, url, body=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=20)
-        data = None if body is None else json.dumps(body).encode()
+        data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
         headers = {"Content-Type": "application/json", **(headers or {})}
         connection.request(method, url, data, headers)
         response = connection.getresponse()
