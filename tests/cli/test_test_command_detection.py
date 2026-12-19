@@ -178,7 +178,7 @@ def test_detect_proxy_keeps_missing_provider_observations_empty() -> None:
     [
         pytest.param("anthropic", "claude-opus-4-6", None, (5, 25), id="catalog"),
         pytest.param("anthropic", "claude-opus-4-6", (7, 31), (7, 31), id="yaml-override"),
-        pytest.param("google", "gemini-2.5-pro", None, (1.25, 10), id="fallback"),
+        pytest.param("xai", "grok-3", None, (3, 15), id="fallback"),
     ],
 )
 def test_model_picker_matches_prove_rates(
