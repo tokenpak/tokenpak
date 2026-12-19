@@ -305,10 +305,10 @@ def _maintain_history(
 
     A full store first gives up the history that no cap can need any more, and
     only then refuses. The age of an unresolved hold starts at its time limit.
+    The caller changes the generation with its own write.
     """
     now = time.time()
     cutoffs = (now - max(history_seconds, window_seconds), now - window_seconds)
-    deleted = 0
     for prune_sql, count_sql in (
         (
             "DELETE FROM budget_reservations WHERE reservation_id IN "
@@ -328,15 +328,12 @@ def _maintain_history(
             pruned = full = True
             while full and pruned:  # a limit that was lowered can need many steps
                 pruned = conn.execute(prune_sql, (ledger_key, cutoff)).rowcount
-                deleted += pruned
                 size = conn.execute(count_sql, (ledger_key, max_records)).fetchone()[0]
                 full = size >= max_records
             if not full:
                 break
         else:
             raise ReservationUnavailable("reservation metadata capacity exhausted")
-    if deleted:
-        _generation_changed(conn, ledger_key)
 
 
 def _validate_recorded_rows(conn, cutoff):

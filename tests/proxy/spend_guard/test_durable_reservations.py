@@ -644,6 +644,67 @@ def test_admission_counts_all_input_of_answered_requests(domain, status, used):
     assert breach.used == used
 
 
+def test_negative_counts_in_the_ledger_refuse_an_admission(domain):
+    """Their sum with other rows can look correct."""
+    store, monitor = domain
+    for _ in range(2):
+        _log(monitor, _reserve(store)[0])
+    with sqlite3.connect(monitor.db_path) as conn:
+        conn.execute("UPDATE requests SET output_tokens=-1 WHERE id=1")
+        conn.execute("UPDATE requests SET output_tokens=9 WHERE id=2")
+    with pytest.raises(ReservationUnavailable):
+        _reserve(store, caps=_caps(per_fleet_max_tokens_total=1_000))
+
+
+def test_token_mode_needs_caps_that_are_on(domain, tmp_path):
+    _, monitor = domain
+    store = ReservationStore(
+        tmp_path / "tokens.db", monitor.db_path, accounting_basis="provider_tokens"
+    )
+    with pytest.raises(ReservationUnavailable, match="requires token caps"):
+        _reserve(store, caps=_caps(enabled=False, per_fleet_max_tokens_total=1_000))
+
+
+def test_the_snapshot_never_forgets_a_hold_past_its_time_limit(domain):
+    """An admission stops to count it, but the snapshot must not say that all is known."""
+    store, monitor = domain
+    lost = store.begin_request("session-a", "instance-a")
+    store.attempted_send(lost, _reserve(store)[0])
+    store.finish_request(lost)
+    coverage = store.begin_request("session-a", "instance-a")
+    ref, _ = _reserve(store)
+    store.attempted_send(coverage, ref)
+    _log(monitor, ref)
+    store.finish_request(coverage)
+    old = time.time() - 5_000  # before the window
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE budget_reservations SET expires_at=? WHERE status='active'", (old,))
+        conn.execute(
+            "UPDATE budget_guard_coverage SET started_at=?, ended_at=? WHERE coverage_id=?",
+            (old, old, lost),
+        )
+    with pytest.raises(ReservationUnavailable, match="expired"):
+        store.snapshot("session-a", 3600)
+    assert _reserve(store, caps=_caps(per_fleet_max_cost_usd=8))[0]
+
+
+def test_a_window_longer_than_the_history_keeps_its_records(domain):
+    store, _ = domain
+    store.history_seconds = 3600
+    caps = _caps(per_fleet_max_cost_usd=100, window_seconds=86_400)
+    _reserve(store, caps=caps)
+    old = time.time() - 80_000
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE budget_reservations SET status='settled', expires_at=?, settled_at=?",
+            (old, old),
+        )
+    _reserve(store, caps=caps)
+    assert len(_rows(store)) == 2
+    _reserve(store, caps=_caps(per_fleet_max_cost_usd=100))
+    assert len(_rows(store)) == 2
+
+
 def test_caps_that_are_off_only_record_the_hold(domain):
     store, _ = domain
     assert _reserve(store, caps=_caps(enabled=False, per_fleet_max_cost_usd=1))[0]
