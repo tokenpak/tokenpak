@@ -13,6 +13,7 @@ Provides:
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import sqlite3
@@ -47,6 +48,56 @@ def forwarding_proxy(monkeypatch):
         return proxy
 
     return create
+
+
+@pytest.fixture
+def recording_proxy(tmp_path, monkeypatch, forwarding_proxy):
+    """``send(method, url, body, headers)`` through a real proxy, and what the provider got."""
+    import httpx
+
+    from tokenpak.proxy import circuit_breaker, monitor
+
+    monkeypatch.setattr(circuit_breaker, "_registry", circuit_breaker.CircuitBreakerRegistry())
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"spend_guard": {"enabled": False}}))
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(config))
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "0")
+    monkeypatch.setattr("tokenpak.proxy.config.MONITOR_DB", str(tmp_path / "monitor.db"))
+    assert monitor._stop_db_write_queue(timeout=3)
+    server = forwarding_proxy()
+    server.received = []
+    server.answer = lambda request: httpx.Response(200, json={})
+
+    def upstream(request):
+        request.read()
+        server.received.append(request)
+        return server.answer(request)
+
+    server._connection_pool._make_client = lambda: httpx.Client(
+        transport=httpx.MockTransport(upstream)
+    )
+    server.start(blocking=False)
+
+    def send(method, url, body=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=20)
+        data = None if body is None else json.dumps(body).encode()
+        headers = {"Content-Type": "application/json", **(headers or {})}
+        connection.request(method, url, data, headers)
+        response = connection.getresponse()
+        response.body = response.read()
+        connection.close()
+        return response
+
+    server.send = send
+    yield server
+    server.stop()
+    monitor._stop_db_write_queue(timeout=3)
+    with monitor._DB_LOCK:
+        if monitor._DB_CONNECTION is not None:
+            monitor._DB_CONNECTION.close()
+        monitor._DB_CONNECTION = None
+        monitor._DB_CONNECTION_PATH = None
 
 
 # ---------------------------------------------------------------------------
