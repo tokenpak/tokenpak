@@ -219,14 +219,10 @@ def client_headers(
     dropped = {"connection", "keep-alive", "transfer-encoding", "content-length"}
     if decoded:
         dropped.add("content-encoding")
-    sent = [
-        (name, value)
-        for name, value in headers.multi_items()
-        if name not in dropped and not re.search(r"[\r\n\0]", name + value)
-    ]
+    sent = [(name, value) for name, value in headers.multi_items() if name not in dropped]
     if decoded and (encoding := remaining_content_encoding(headers)):
         sent.append(("content-encoding", encoding))
-    return sent
+    return [(name, value) for name, value in sent if not re.search(r"[\r\n\0]", name + value)]
 
 
 def response_has_truncated_json(

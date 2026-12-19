@@ -220,6 +220,7 @@ def exchange(tmp_path, monkeypatch, request):
 
     try:
         run.backend, run.ledger = request.param, proxy.monitor.db_path
+        run.wait = lambda: proxy.shutdown.wait_for_drain(timeout=5)
         yield run
     finally:
         proxy.stop()
@@ -346,7 +347,9 @@ def test_the_headers_of_the_provider_keep_their_bytes(exchange, target, status):
 @pytest.mark.parametrize("bad", [b"a\r\nset-cookie: b=2", b"a\nb", b"a\rb", b"a\0b"])
 def test_a_header_value_cannot_add_a_header(bad):
     """HTTP/2 can carry such a value."""
-    provider = httpx.Headers([(b"X-One", b"1"), (b"x-bad", bad), (b"x-two", b"2")])
+    provider = httpx.Headers(
+        [(b"X-One", b"1"), (b"x-bad", bad), (b"content-encoding", bad), (b"x-two", b"2")]
+    )
     for decoded in (True, False):
         assert client_headers(provider, decoded=decoded) == [("x-one", "1"), ("x-two", "2")]
 
@@ -359,8 +362,9 @@ def test_a_coding_with_other_characters_is_kept():
 @pytest.mark.parametrize("exchange", ["sync"], indirect=True)
 @pytest.mark.parametrize("stream", STREAMS)
 def test_the_ledger_says_that_the_answer_is_unchanged(exchange, stream):
-    exchange((429, {}, b"busy"), stream=stream)
-    exchange((400, {}, b"busy"), stream=stream)
+    for status in (429, 400):
+        exchange((status, {}, b"busy"), stream=stream)
+        assert exchange.wait(), "the row comes after the answer"
     assert monitor._stop_db_write_queue(timeout=3)
     with closing(sqlite3.connect(exchange.ledger)) as conn:
         rows = conn.execute(
