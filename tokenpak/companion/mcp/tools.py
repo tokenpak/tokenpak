@@ -168,7 +168,7 @@ def _handle_estimate_tokens(state: CompanionState, args: dict[str, Any]) -> str:
 
     status, resp = _proxy_post("/tpk/v1/tokens/estimate", body)
     if status == 0:
-        return json.dumps({"error": "proxy_unreachable", "detail": resp.get("detail", "")})
+        return json.dumps(_proxy_transport_error(resp))
     if status >= 400:
         return json.dumps(resp)
     # Tool results persist in the conversation and are re-sent as input on
@@ -251,7 +251,7 @@ def _handle_session_economics(state: CompanionState, args: dict[str, Any]) -> st
         body["session_id"] = session_id
     status, resp = _proxy_post("/v1/messages/session-economics", body)
     if status == 0:
-        return json.dumps({"error": "proxy_unreachable", "detail": resp.get("detail", "")})
+        return json.dumps(_proxy_transport_error(resp))
     if status >= 400:
         return json.dumps(resp)
     try:
@@ -267,10 +267,7 @@ def _handle_check_budget(state: CompanionState, args: dict[str, Any]) -> str:
     status, body = _proxy_get("/tpk/v1/budget")
     if status == 0:
         return json.dumps(
-            {
-                "error": "proxy_unreachable",
-                "detail": body.get("detail", "is the tokenpak proxy running?"),
-            }
+            _proxy_transport_error(body, default_detail="is the tokenpak proxy running?")
         )
     if status >= 400:
         return json.dumps(body)
@@ -375,7 +372,7 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
         if not session_id:
             status, body = _proxy_get("/tpk/v1/capsules", {"limit": 10})
             if status == 0:
-                return json.dumps({"error": "proxy_unreachable", "detail": body.get("detail", "")})
+                return json.dumps(_proxy_transport_error(body))
             if status >= 400:
                 return json.dumps(body)
             handoffs = _list_local_reroute_handoffs(limit=10)
@@ -397,7 +394,7 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
             handoff = _load_local_reroute_handoff(session_id)
             if handoff is not None:
                 return handoff
-            return json.dumps({"error": "proxy_unreachable", "detail": body.get("detail", "")})
+            return json.dumps(_proxy_transport_error(body))
         if status >= 400:
             handoff = _load_local_reroute_handoff(session_id)
             if handoff is not None:
@@ -436,7 +433,7 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
                 {"limit": 20},
             )
             if status == 0:
-                body = {"error": "proxy_unreachable", "detail": body.get("detail", "")}
+                body = _proxy_transport_error(body)
             sections.append(
                 f"[Journal: {target}]\n"
                 + json.dumps(body, ensure_ascii=False, separators=(",", ":"))
@@ -453,7 +450,7 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
             if handoff is not None:
                 sections.append(f"[Pak: {target}]\n{handoff}")
                 continue
-            body = {"error": "proxy_unreachable", "detail": body.get("detail", "")}
+            body = _proxy_transport_error(body)
         if status < 400 and isinstance(body, dict) and "content" in body:
             content = str(body["content"])
         else:
@@ -479,7 +476,7 @@ def _handle_prune_context(state: CompanionState, args: dict[str, Any]) -> str:
         body["session_id"] = state.session_id  # proxy records savings to journal
     status, resp = _proxy_post("/tpk/v1/compress", body)
     if status == 0:
-        return json.dumps({"error": "proxy_unreachable", "detail": resp.get("detail", "")})
+        return json.dumps(_proxy_transport_error(resp))
     if status >= 400:
         return json.dumps(resp)
     # Wrap actual reductions in the Pak envelope so compressed content that
@@ -511,12 +508,7 @@ def _handle_journal_read(state: CompanionState, args: dict[str, Any]) -> str:
         )
 
     if status == 0:
-        return json.dumps(
-            {
-                "error": "proxy_unreachable",
-                "detail": body.get("detail", ""),
-            }
-        )
+        return json.dumps(_proxy_transport_error(body))
     if status >= 400:
         return json.dumps(body)
     return json.dumps(body, indent=2)
@@ -554,12 +546,7 @@ def _handle_journal_write(state: CompanionState, args: dict[str, Any]) -> str:
         body,
     )
     if status == 0:
-        return json.dumps(
-            {
-                "error": "proxy_unreachable",
-                "detail": body.get("detail", ""),
-            }
-        )
+        return json.dumps(_proxy_transport_error(body))
     if status >= 400:
         return json.dumps(body)
     return json.dumps(body)
@@ -599,7 +586,7 @@ def _handle_session_info(state: CompanionState, args: dict[str, Any]) -> str:
     if status == 200:
         local["proxy"] = proxy_info
     elif status == 0:
-        local["proxy"] = {"error": "proxy_unreachable", "detail": proxy_info.get("detail", "")}
+        local["proxy"] = _proxy_transport_error(proxy_info)
     else:
         local["proxy"] = proxy_info
     return json.dumps(local, indent=2)
@@ -610,14 +597,55 @@ def _handle_session_info(state: CompanionState, args: dict[str, Any]) -> str:
 # Per 2026-04-17 architecture: proxy owns the state, companion calls it.
 # ---------------------------------------------------------------------------
 
+import math as _math
 import os as _os
+import socket as _socket
 import urllib.error as _url_err
 import urllib.parse as _url_parse
 import urllib.request as _url_req
 
+_DEFAULT_PROXY_TIMEOUT_S = 5.0
+_DEFAULT_CACHE_AUDIT_TIMEOUT_S = 20.0
+_MAX_CACHE_AUDIT_TIMEOUT_S = 300.0
+_CACHE_AUDIT_TIMEOUT_ENV = "TOKENPAK_CACHE_AUDIT_TIMEOUT_SECONDS"
+
 
 def _proxy_base_url() -> str:
     return _os.environ.get("TOKENPAK_PROXY_URL", "http://127.0.0.1:8766")
+
+
+def _cache_audit_timeout() -> float:
+    raw = (_os.environ.get(_CACHE_AUDIT_TIMEOUT_ENV) or "").strip()
+    if not raw:
+        return _DEFAULT_CACHE_AUDIT_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return _DEFAULT_CACHE_AUDIT_TIMEOUT_S
+    if not _math.isfinite(value) or value <= 0.0:
+        return _DEFAULT_CACHE_AUDIT_TIMEOUT_S
+    return min(value, _MAX_CACHE_AUDIT_TIMEOUT_S)
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, _socket.timeout)):
+        return True
+    if isinstance(exc, _url_err.URLError):
+        return isinstance(exc.reason, (TimeoutError, _socket.timeout))
+    return False
+
+
+def _proxy_transport_error(
+    body: dict[str, Any],
+    *,
+    default_detail: str = "",
+) -> dict[str, Any]:
+    error_code = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error_code, str) or not error_code:
+        error_code = "proxy_unreachable"
+    raw_detail = body.get("detail") if isinstance(body, dict) else None
+    detail = raw_detail if isinstance(raw_detail, str) and raw_detail else default_detail
+    return {"error": error_code, "detail": detail}
 
 
 def _proxy_request(
@@ -625,6 +653,8 @@ def _proxy_request(
     path: str,
     params: Optional[dict[str, Any]] = None,
     body: Optional[dict[str, Any]] = None,
+    *,
+    timeout: float = _DEFAULT_PROXY_TIMEOUT_S,
 ) -> tuple[int, dict[str, Any]]:
     """HTTP call against the local proxy's /tpk/v1/* app API.
 
@@ -645,7 +675,7 @@ def _proxy_request(
     if key:
         req.add_header("X-TPK-Key", key)
     try:
-        with _url_req.urlopen(req, timeout=5.0) as resp:
+        with _url_req.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             try:
                 return resp.status, json.loads(raw.decode("utf-8"))
@@ -658,17 +688,31 @@ def _proxy_request(
             parsed = {"error": f"http_{exc.code}", "detail": str(exc)}
         return exc.code, parsed
     except Exception as exc:
+        if _is_timeout_error(exc):
+            return 0, {
+                "error": "proxy_timeout",
+                "detail": f"request to {path} timed out after {timeout:g}s",
+            }
         return 0, {"error": "proxy_unreachable", "detail": str(exc)}
 
 
-def _proxy_get(path: str, params: Optional[dict[str, Any]] = None) -> tuple[int, dict[str, Any]]:
-    return _proxy_request("GET", path, params=params)
+def _proxy_get(
+    path: str,
+    params: Optional[dict[str, Any]] = None,
+    *,
+    timeout: float = _DEFAULT_PROXY_TIMEOUT_S,
+) -> tuple[int, dict[str, Any]]:
+    return _proxy_request("GET", path, params=params, timeout=timeout)
 
 
 def _proxy_post(
-    path: str, body: Optional[dict[str, Any]] = None, params: Optional[dict[str, Any]] = None
+    path: str,
+    body: Optional[dict[str, Any]] = None,
+    params: Optional[dict[str, Any]] = None,
+    *,
+    timeout: float = _DEFAULT_PROXY_TIMEOUT_S,
 ) -> tuple[int, dict[str, Any]]:
-    return _proxy_request("POST", path, params=params, body=body)
+    return _proxy_request("POST", path, params=params, body=body, timeout=timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -692,10 +736,9 @@ def _handle_vault_search(state: CompanionState, args: dict[str, Any]) -> str:
     status, body = _proxy_get("/tpk/v1/vault/search", {"q": query, "limit": limit})
     if status == 0:
         return json.dumps(
-            {
-                "error": "proxy_unreachable",
-                "detail": body.get("detail", "is the tokenpak proxy running? try `tokenpak start`"),
-            }
+            _proxy_transport_error(
+                body, default_detail="is the tokenpak proxy running? try `tokenpak start`"
+            )
         )
     if status >= 400:
         return json.dumps(body)
@@ -714,7 +757,7 @@ def _handle_vault_retrieve(state: CompanionState, args: dict[str, Any]) -> str:
     if not block_id and path_hint:
         status, body = _proxy_get("/tpk/v1/vault/search", {"q": path_hint, "limit": 1})
         if status == 0:
-            return json.dumps({"error": "proxy_unreachable", "detail": body.get("detail", "")})
+            return json.dumps(_proxy_transport_error(body))
         results = body.get("results") or []
         if not results:
             return json.dumps({"error": "block_not_found", "path": path_hint})
@@ -722,7 +765,7 @@ def _handle_vault_retrieve(state: CompanionState, args: dict[str, Any]) -> str:
 
     status, body = _proxy_get(f"/tpk/v1/vault/block/{_url_parse.quote(block_id, safe='')}")
     if status == 0:
-        return json.dumps({"error": "proxy_unreachable", "detail": body.get("detail", "")})
+        return json.dumps(_proxy_transport_error(body))
     if status >= 400:
         return json.dumps(body)
     return json.dumps(body, indent=2)
@@ -769,7 +812,7 @@ def _handle_check_reroute(state: CompanionState, args: dict[str, Any]) -> str:
 
     status, resp = _proxy_post("/v1/messages/reroute", body)
     if status == 0:
-        return json.dumps({"error": "proxy_unreachable", "detail": resp.get("detail", "")})
+        return json.dumps(_proxy_transport_error(resp))
     if status >= 400:
         return json.dumps(resp)
     return json.dumps(resp, indent=2)
@@ -788,9 +831,9 @@ def _handle_cache_audit(state: CompanionState, args: dict[str, Any]) -> str:
     if session_id:
         params["session_id"] = session_id
 
-    status, resp = _proxy_get("/v1/cache-audit", params)
+    status, resp = _proxy_get("/v1/cache-audit", params, timeout=_cache_audit_timeout())
     if status == 0:
-        return json.dumps({"error": "proxy_unreachable", "detail": resp.get("detail", "")})
+        return json.dumps(_proxy_transport_error(resp))
     if status >= 400:
         return json.dumps(resp)
     return json.dumps(resp, indent=2)
