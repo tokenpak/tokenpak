@@ -172,7 +172,7 @@ from .proxy_auth import (
 from .proxy_auth import (
     strip_proxy_auth_for_upstream as _strip_proxy_auth_for_upstream,
 )
-from .request_body import BodyTooLarge, body_limit, decode_body, read_chunked
+from .request_body import MOST_DECLARED, BodyTooLarge, body_limit, decode_body, read_chunked
 from .route_policy import get_policy
 from .router import INTERCEPT_HOSTS, ProviderRouter, estimate_cost, should_intercept
 from .startup import format_startup_report, run_startup_checks
@@ -1518,19 +1518,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         headers = getattr(self, "headers", None)
         if headers is None or getattr(self, "command", None) == "CONNECT":
             return True
-        coding = headers.get("Transfer-Encoding")
-        length = headers.get("Content-Length")
+        # A client can send a header twice, with another value.
+        lines = [(name.lower(), value.strip()) for name, value in headers.items()]
+        codings = [value.lower() for name, value in lines if name == "transfer-encoding"]
+        lengths = {value for name, value in lines if name == "content-length"}
         try:
-            if isinstance(coding, str):
-                if length is not None or coding.strip().lower() != "chunked":
+            if codings:
+                if lengths or codings != ["chunked"]:
                     raise ValueError("Send the body with Content-Length, or in chunks only.")
                 body = read_chunked(self.rfile, body_limit())
                 del headers["Transfer-Encoding"]
                 headers["Content-Length"] = str(len(body))
                 self.rfile.close()
                 self.rfile = io.BytesIO(body)
-            elif isinstance(length, str) and not (length.isascii() and length.strip().isdigit()):
-                raise ValueError("Content-Length is not a number.")
+            elif lengths:
+                if len(lengths) > 1 or not (length := lengths.pop()).isdigit():
+                    raise ValueError("Content-Length is not one number.")
+                if int(length) > MOST_DECLARED:
+                    raise BodyTooLarge(MOST_DECLARED)
         except BodyTooLarge as exc:
             self._send_policy_refusal(413, "request_too_large", str(exc))
             return False
