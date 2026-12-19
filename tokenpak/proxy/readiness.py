@@ -59,7 +59,12 @@ def _open_files() -> float:
         import resource
 
         limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
-        return len(os.listdir("/proc/self/fd")) / limit if limit > 0 else 0.0
+        if limit <= 0:
+            return 0.0
+        # Linux 6.2 and later count them. The names of thousands of files take
+        # milliseconds, and /health asks each time.
+        count = os.stat("/proc/self/fd").st_size or len(os.listdir("/proc/self/fd"))
+        return count / limit
     except (ImportError, OSError):
         return 0.0
 
