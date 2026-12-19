@@ -66,14 +66,15 @@ tree is inside a compressed object stream. It reads files of up to 32 MiB and up
 to 64 MiB of decompressed object streams, and does not render pages. If a file
 shows more than one page tree or more page objects than its tree (an old revision,
 an attached file), the lowest number counts as input and the rest as an allowance.
+A page that was saved again, for example with a comment, counts once.
 URLs, file IDs and PDFs with a part that the reader does not know (damaged,
 encrypted, encoded in another way, a page count that is stored in another object)
 get an allowance of 600 pages, the largest page limit in the Anthropic guide.
 
 Plain-text document sources and other text files count as text. OpenAI reads the
 first 1,000 rows of a CSV or TSV file, so for its models only the header and those
-rows count. A quoted cell can hold line ends. An office file gets
-an allowance for its decompressed content without pictures, four bytes per token.
+rows count. A quoted cell can hold line ends. An office file gets an allowance for
+its decompressed content without pictures, four bytes per token.
 Other binary files get an allowance of one token per byte.
 
 ### Sizes that the request does not show
@@ -126,13 +127,15 @@ A session can hold several conversations at a time, such as a main conversation,
 its subagents, and requests that a client sends in the background with the same
 history. A conversation keeps up to 8 anchors, spread over its length, so a request
 that branches off an earlier point (a rewind, a question after a background
-request) still finds a count. A session keeps its 128 newest anchors per model.
+request) still finds a count. The first anchor that includes a file of unknown size
+stays as long as another one can go, so the guard does not ask about the file again.
+A session keeps its 128 newest anchors per model.
 The process keeps anchors for at most 256 sessions and models. An anchor
 contains token totals, history length, a history digest, overhead count, the
 estimate of the same request and the request start time. It retains no request
 text or media in this cache. A delayed completion cannot replace the
-anchor of a newer request with the same history. Restarting the proxy clears the cache; it warms on subsequent
-completed requests. Existing held-request storage remains separate.
+anchor of a newer request with the same history. Restarting the proxy clears the
+cache; it warms on subsequent completed requests. Existing held-request storage remains separate.
 
 Matching history prefixes identify appended content without storing history.
 Cache-control markers and their placement do not affect that match. Neither does
@@ -140,9 +143,16 @@ the shape in which a client sends the same content: text as a string or as a
 block, a reply on its own or merged into the message that was held, and a TIP
 directive that the proxy removed before the send. Moving a marker never adds the
 full history to the previous usage again. Only the part that the provider has
-already counted can be priced as cached. If a longer request completed after the
-count that matches, the appended part gets the correction that is described next,
-because that request can have held the same text.
+already counted can be priced as cached.
+
+If you edit a question, or go back some turns, the projection starts at an earlier
+anchor. The new part can hold the same text as the part that it replaces, so it
+gets the same ratio of observed to estimated input (at most 4) as that part. What
+the replaced part cost above its estimate stays as an allowance, up to four times
+the estimate of the new part. There is no such limit when the request names stored
+content or the replaced part cost more than four times its estimate, because the
+request then does not show all of its input.
+
 If history is rewritten or compacted, or a new subagent starts, the last observed
 input says nothing about the new request. The projection is then the structural
 estimate of the request, multiplied by the ratio of observed to estimated input
