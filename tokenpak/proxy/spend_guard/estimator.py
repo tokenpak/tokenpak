@@ -52,7 +52,8 @@ class InputSize:
     unreadable: int = 0
 
 
-# Fields of a content block that are no text for the model.
+# Fields of a content block that are no text for the model. The signatures of Gemini
+# have a block of their own.
 _NO_INPUT = ("cache_control", "signature", "thoughtSignature", "thought_signature", "type")
 
 
@@ -288,6 +289,9 @@ def estimate(
         or body_json.get("max_completion_tokens")
         or _DEFAULT_OUTPUT_TOKENS
     )
+    answers = body_json.get("n")
+    if type(answers) is int and answers > 1:
+        projected_output *= answers
 
     # Pricing — always dynamic (per ``feedback_always_dynamic``). Some
     # models cost more per token above a prompt size.

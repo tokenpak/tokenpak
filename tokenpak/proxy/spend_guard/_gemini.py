@@ -5,6 +5,8 @@ Token counts (retrieved 2026-12-19):
 https://ai.google.dev/gemini-api/docs/tokens
 https://ai.google.dev/gemini-api/docs/media-resolution
 https://ai.google.dev/gemini-api/docs/document-processing
+https://ai.google.dev/gemini-api/docs/image-understanding
+https://ai.google.dev/gemini-api/docs/thinking?generate-content=true
 """
 
 from __future__ import annotations
@@ -20,12 +22,16 @@ __all__: list[str] = []
 
 #: Type of a file block in :func:`guard_view`.
 FILE = "gemini_file"
+#: The estimator counts a block of this type as JSON text, whatever the data in it says.
+_JSON = "tool_use"
+_SIGNATURE = "thought signature"
 
 _INLINE_BYTES = 100 * 1024 * 1024
 _MOST_PAGES = 1_000
 #: One hour of sound, or of a video with one frame for each second.
 _UNKNOWN_SECONDS = 3_600
 _IMAGE_TOKENS = {"LOW": 280, "MEDIUM": 560, "ULTRA_HIGH": 2_240}
+_OLDER_IMAGE_TOKENS = {"LOW": 64, "MEDIUM": 256}
 _PAGE_TOKENS = {"LOW": 280, "HIGH": 1_120}
 
 
@@ -37,8 +43,11 @@ def streams(url: str) -> tuple[bool, bool]:
 
 
 def _get(value: dict[str, Any], name: str) -> Any:
-    """A field in camelCase or in snake_case. Google accepts both."""
-    return value.get(name, value.get(re.sub("[A-Z]", lambda c: "_" + c[0].lower(), name)))
+    """A field in camelCase or in snake_case. Google accepts both, and null for "not set"."""
+    found = value.get(name)
+    if found is None:
+        found = value.get(re.sub("[A-Z]", lambda c: "_" + c[0].lower(), name))
+    return found
 
 
 def _items(value: object) -> list[Any]:
@@ -52,21 +61,24 @@ def _level(*settings: object) -> str:
     return next((found[1] for found in levels if found), "")
 
 
+def _number(value: object) -> int:
+    """A positive whole number, or 0. Google also accepts ``"77"`` and ``77.0``."""
+    try:
+        number = float(value) if isinstance(value, (int, float, str)) else 0.0
+    except (ValueError, OverflowError):
+        return 0
+    return int(min(number, 1e9)) if number > 0 else 0
+
+
 def _block(part: object, level: object = None) -> object:
-    if not isinstance(part, dict) or ("text" in part and not part.get("thought")):
-        return part
-    if "text" in part:
-        return {"type": "thinking", "thinking": part["text"]}
-    if call := _get(part, "functionCall"):
-        return {"type": "tool_use", "call": call}
-    if result := _get(part, "functionResponse"):
-        files = result.get("parts") if isinstance(result, dict) else None
-        if files:
-            result = {key: value for key, value in result.items() if key != "parts"}
-        return {
-            "type": "tool_result",
-            "content": [result, *(_block(p, level) for p in _items(files))],
-        }
+    if not isinstance(part, dict):
+        return {"type": _JSON, "part": part}
+    if part.get("text") is not None:
+        return {"type": "thinking", "thinking": part["text"]} if part.get("thought") else part
+    if isinstance(result := _get(part, "functionResponse"), dict):
+        data = {key: value for key, value in result.items() if key != "parts"}
+        files = [_block(file, level) for file in _items(result.get("parts"))]
+        return {"type": "tool_result", "content": [{"type": _JSON, "result": data}, *files]}
     for name in ("inlineData", "fileData"):
         if isinstance(file := _get(part, name), dict):
             return {
@@ -75,7 +87,18 @@ def _block(part: object, level: object = None) -> object:
                 "mime": str(_get(file, "mimeType") or ""),
                 "level": _level(_get(part, "mediaResolution"), level),
             }
-    return {"type": "other", "part": part}
+    signature = ("thoughtSignature", "thought_signature")
+    return {"type": _JSON, "part": {k: v for k, v in part.items() if k not in signature}}
+
+
+def _blocks(parts: object, level: object) -> list[object]:
+    """The parts of one content. A signature that comes with a part is a block of its own."""
+    blocks = []
+    for part in _items(parts):
+        blocks.append(_block(part, level))
+        if isinstance(part, dict) and (signature := _get(part, "thoughtSignature")):
+            blocks.append({"type": FILE, "mime": _SIGNATURE, "data": signature})
+    return blocks
 
 
 def guard_view(request: dict[str, Any]) -> dict[str, Any]:
@@ -92,30 +115,31 @@ def guard_view(request: dict[str, Any]) -> dict[str, Any]:
     view["messages"] = [
         {
             "role": "assistant" if content.get("role") == "model" else "user",
-            "content": [
-                _block(part, _get(options, "mediaResolution"))
-                for part in _items(content.get("parts"))
-            ],
+            "content": _blocks(content.get("parts"), _get(options, "mediaResolution")),
         }
-        for content in _items(request["contents"])
-        if isinstance(content, dict)
+        for content in (
+            item if isinstance(item, dict) else {"parts": [item]}
+            for item in _items(request["contents"])
+        )
     ]
     system = _get(request, "systemInstruction")
     view["system"] = _items(system.get("parts") if isinstance(system, dict) else system)
-    limit = _get(options, "maxOutputTokens")
-    if type(limit) is int and limit > 0:
-        view["max_tokens"] = limit
+    view["tools"] = _items(request.get("tools"))
+    view["max_tokens"] = _number(_get(options, "maxOutputTokens"))
+    view["n"] = _number(_get(options, "candidateCount"))
     return view
 
 
 def file_size(block: dict[str, Any], model: str) -> tuple[int, int]:
     """Tokens of a file as (known, allowance), see :mod:`.media`.
 
-    Google has a table for each resolution of a file from Gemini 3 on. Older
-    models count each tile of 768 x 768 pixels.
+    Google has a table for each resolution of a file from Gemini 3 on.
     """
-    kind = block["mime"].lower().partition("/")[0]
     data = block.get("data")
+    if block["mime"] == _SIGNATURE:
+        # Google bills a signature as input, and does not say how many tokens it has.
+        return 0, len(str(data)) // 4
+    kind = block["mime"].lower().partition("/")[0]
     if isinstance(data, str):
         # Google accepts both alphabets, also without the padding.
         data = data.replace("-", "+").replace("_", "/") + "=" * (-len(data) % 4)
@@ -127,10 +151,16 @@ def file_size(block: dict[str, Any], model: str) -> tuple[int, int]:
     if kind == "image":
         if not older:
             return _IMAGE_TOKENS.get(level, 1_120), 0
+        if level in _OLDER_IMAGE_TOKENS:
+            return _OLDER_IMAGE_TOKENS[level], 0
+        # Google's pages do not agree: 258 tokens for an image, about 2,048, or 258 for each
+        # tile. A side of a tile has 768 pixels, or the short side of the image / 1.5.
         size = image_dimensions(data)
         width, height = size or _UNKNOWN_IMAGE
-        tokens = 258 * math.ceil(width / 768) * math.ceil(height / 768)
-        return (tokens, 0) if size else (0, tokens)
+        side = min(max(256, int(min(width, height) / 1.5)), 768)
+        small = max(width, height) <= 384
+        tiles = 1 if small else math.ceil(width / side) * math.ceil(height / side)
+        return (258, 258 * (tiles - 1)) if size else (0, 258 * tiles)
     if kind in ("audio", "video"):
         if data:
             known, rest = audio_size({"input_audio": {"data": data}})
