@@ -27,10 +27,10 @@ import time
 import urllib.request
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, cast
 
 from tokenpak import _paths
-from tokenpak.core._ledger_rows import answered_only, refused_requests
+from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_time import requests_since
 
 if TYPE_CHECKING:
@@ -329,6 +329,14 @@ def _get_db_path() -> str:
     return DB_DEFAULT
 
 
+def _refused_requests(
+    conn: sqlite3.Connection, where: str = "", params: Sequence[object] = ()
+) -> int:
+    """How many requests a report of usage leaves out, for the same ``WHERE`` clause."""
+    query = f"SELECT COUNT(*) FROM requests {where or 'WHERE 1'} AND NOT {answered_only(conn)}"
+    return int(conn.execute(query, params).fetchone()[0])
+
+
 def _connect_db(db_path: Optional[str] = None) -> Optional[sqlite3.Connection]:
     """Open monitor.db. Returns None if not found."""
     path = db_path or _get_db_path()
@@ -461,7 +469,7 @@ def _calculate_fleet_savings(
     # Also get total row count
     try:
         total_rows = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
-        refused = refused_requests(conn, where_clause, params)
+        refused = _refused_requests(conn, where_clause, params)
     except Exception:
         total_rows = refused = 0
 

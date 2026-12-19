@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import re
@@ -18,7 +19,8 @@ import pytest
 
 from tokenpak.cli import _impl, fleet
 from tokenpak.cli.commands import cost, optimize, status
-from tokenpak.core._ledger_rows import answered_only, refused_requests
+from tokenpak.core import _ledger_rows
+from tokenpak.core._ledger_rows import answered_only
 from tokenpak.proxy import app_endpoints, server
 from tokenpak.proxy.cache_stats import _get_cache_stats_by_window
 from tokenpak.proxy.monitor import Monitor
@@ -215,6 +217,12 @@ def test_a_restart_with_only_refused_requests_keeps_the_history_on_the_screen(tm
     assert "Total saved" not in text
 
 
+def test_the_dashboard_queries_have_the_shared_condition():
+    """They are fixed texts, so they cannot take it from the shared rule."""
+    source = inspect.getsource(server._ProxyHandler._handle_metrics_dashboard)
+    assert source.count(_ledger_rows.ANSWERED) == 2 == source.count("FROM requests")
+
+
 def test_the_session_info_names_the_refused_requests(monkeypatch):
     session = {"requests": 5, "refused_requests": 3, "input_tokens": 10}
     handler = SimpleNamespace(server=SimpleNamespace(proxy_server=SimpleNamespace(session=session)))
@@ -287,8 +295,8 @@ def test_a_history_without_a_status_counts_all_its_rows():
             "INSERT INTO requests VALUES ('m', 0), ('m', 199), ('m', 200), ('m', 299), ('m', 300), ('m', 429)"
         )
         assert conn.execute(query + answered_only(conn)).fetchone() == (3,)
-        assert refused_requests(conn) == 4
-        assert refused_requests(conn, "WHERE status_code > ?", [300]) == 1
+        assert status._refused_requests(conn) == 4
+        assert status._refused_requests(conn, "WHERE status_code > ?", [300]) == 1
         # Numbers in a text column, as some imports have them.
         conn.execute(
             "CREATE TABLE copy AS SELECT model, CAST(status_code AS TEXT) AS code FROM requests"
