@@ -50,6 +50,30 @@ The per-request and session dollar limits shown above are disabled at `0.0`.
 Set a positive limit to opt in. Rolling caps are configured separately and
 continue to apply to approved requests.
 
+### Rolling caps
+
+Rolling caps limit what one agent, and all traffic together, can use in a
+sliding window (one hour by default):
+
+| Setting under `spend_guard.rolling_caps` | Built-in value | Applies to |
+|---|---|---|
+| `per_agent.max_cost_usd`, `per_agent.max_tokens_total` | 20, 5,000,000 | Requests with an `X-TokenPak-Agent` header |
+| `per_fleet.max_cost_usd`, `per_fleet.max_tokens_total` | 60, 15,000,000 | Requests with the header. Requests without it only when you set the value |
+
+Most coding tools do not send the header, so the built-in caps do not block
+them. To limit all traffic, set the fleet cap that you want. Only the caps that
+you set apply to requests without the header:
+
+```yaml
+spend_guard:
+  rolling_caps:
+    per_fleet:
+      max_cost_usd: 100
+```
+
+The token caps count input and output tokens. Input that the provider read from
+its cache is left out when the provider reported it.
+
 ### Context-window thresholds
 
 When the selected model has a known context window, Spend Guard compares the

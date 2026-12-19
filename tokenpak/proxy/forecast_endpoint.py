@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any, Union
 
+from tokenpak.core._ledger_time import requests_since
 from tokenpak.proxy._request_text import output_limit, request_parts
 
 if _TYPE_CHECKING:
@@ -152,8 +153,9 @@ def _fetch_recent_rows(
     if window_hours is not None:
         if "timestamp" not in cols:
             return []
-        condition += " AND REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= datetime('now', ?)"
-        args.append(f"-{window_hours} hours")
+        recent, recent_params = requests_since(window_hours * 3600)
+        condition += f" AND {recent}"
+        args.extend(recent_params)
     order = " ORDER BY id DESC LIMIT ?" if "id" in cols else " ORDER BY rowid DESC LIMIT ?"
     rows = conn.execute(history_select(cols) + condition + order, [*args, limit])
     has_status = "status_code" in cols

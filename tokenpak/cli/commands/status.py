@@ -30,6 +30,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 from tokenpak import _paths
+from tokenpak.core._ledger_time import requests_since
 
 if TYPE_CHECKING:
     from tokenpak.core.contracts.session_economics import SessionEconomics
@@ -387,22 +388,18 @@ def _calculate_fleet_savings(
         return {"error": "db_not_found", "db_path": db_path or _get_db_path()}
 
     # Build time filter
-    period_map = {
-        "1h": "-1 hours",
-        "24h": "-1 days",
-        "7d": "-7 days",
-        "30d": "-30 days",
-    }
+    period_hours = {"1h": 1, "24h": 24, "7d": 7 * 24, "30d": 30 * 24}
     where_clause = ""
     params: list[str] = []
-    if period and period in period_map:
-        where_clause = "WHERE timestamp >= datetime('now', ?)"
-        params = [period_map[period]]
+    hours = None
+    if period and period in period_hours:
+        hours = period_hours[period]
     elif period and period.endswith("h_custom"):
         # Custom hour filter from --days/--hours flags
         hours = int(period.replace("h_custom", ""))
-        where_clause = "WHERE timestamp >= datetime('now', ?)"
-        params = [f"-{hours} hours"]
+    if hours is not None:
+        condition, params = requests_since(hours * 3600)
+        where_clause = f"WHERE {condition}"
 
     # Cache attribution: prefer the new `cache_origin` column (platform-agnostic).
     # Legacy DBs without it get conservative treatment in the per-row math below.
@@ -738,8 +735,8 @@ def _db_period_filter(days: int = 0, hours: int = 0) -> tuple[str, list[str]]:
     seconds = _window_seconds(days, hours)
     if seconds is None:
         return "", []
-    total_hours = max(1, seconds // 3600)
-    return "WHERE timestamp >= datetime('now', ?)", [f"-{total_hours} hours"]
+    condition, params = requests_since(max(3600, seconds))
+    return f"WHERE {condition}", params
 
 
 def _empty_tip_attribution(reason: str, db_path: Optional[str] = None) -> Dict[str, Any]:
@@ -839,7 +836,8 @@ def _query_rollup_daily_tip_attribution(
     params: list[str] = []
     if date_col and _window_seconds(days, hours) is not None:
         total_hours = max(1, (days * 24) + hours)
-        where = f"WHERE {date_col} >= datetime('now', ?)"
+        # Rollup days are local calendar days, like the rows they summarize.
+        where = f"WHERE {date_col} >= datetime('now', ?, 'localtime')"
         params = [f"-{total_hours} hours"]
 
     select_parts = ["COALESCE(SUM(requests), 0)" if "requests" in cols else "0"]
@@ -1570,10 +1568,11 @@ def run(
         try:
             _conn = _connect_db(db_path)
             if _conn is not None:
+                _recent, _recent_params = requests_since(3600)
                 _row = _conn.execute(
                     "SELECT AVG(latency_ms) FROM requests "
-                    "WHERE latency_ms IS NOT NULL AND latency_ms > 0 "
-                    "AND timestamp >= datetime('now', '-1 hour')"
+                    f"WHERE latency_ms IS NOT NULL AND latency_ms > 0 AND {_recent}",
+                    _recent_params,
                 ).fetchone()
                 if _row and _row[0]:
                     latency_str = f"{_row[0]:.0f}ms (db)"

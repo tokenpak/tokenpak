@@ -364,11 +364,37 @@ class SpendGuardConfig:
     rolling_caps_per_fleet_max_cost_usd: float = 60.0
     rolling_caps_per_fleet_max_tokens_total: int = 15_000_000
     rolling_caps_per_fleet_max_cache_read_tokens: int = 0
+    # The per-fleet fields above that config or an env override set. Requests
+    # without an agent header are held to these only: the built-in values must
+    # not start to block traffic that the operator never limited.
+    explicit_fleet_caps: tuple[str, ...] = field(default=(), repr=False)
+
+    def fleet_cap(self, name: str, *, tagged: bool) -> float:
+        """Return per-fleet cap ``name`` as it applies to a request; 0 is off.
+
+        ``tagged`` tells whether the request names its agent.
+        """
+        attr = f"rolling_caps_per_fleet_{name}"
+        if not tagged and attr not in self.explicit_fleet_caps:
+            return 0
+        return getattr(self, attr)
 
 
 # ---------------------------------------------------------------------------
 # Config loader — single source of truth for thresholds
 # ---------------------------------------------------------------------------
+
+
+def _note_fleet_cap(cfg: SpendGuardConfig, attr: str, value: object) -> None:
+    """Record a per-fleet cap that the operator set.
+
+    A value that does not parse counts as set: the built-in cap then applies,
+    and its block message shows a number the operator did not choose. An empty
+    value leaves the setting out.
+    """
+    if not attr.startswith("rolling_caps_per_fleet_") or value is None or not str(value).strip():
+        return
+    cfg.explicit_fleet_caps = tuple(sorted({*cfg.explicit_fleet_caps, attr}))
 
 
 def _coerce_bool(v: object) -> bool:
@@ -512,6 +538,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
                 # Set, even to a value that does not parse: an unparsable
                 # value keeps the fixed default, as before context scaling.
                 cfg.warn_tokens_explicit = True
+            _note_fleet_cap(cfg, k, sg[k])
             try:
                 setattr(cfg, k, int(sg[k]))
             except (TypeError, ValueError):
@@ -525,6 +552,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
         "rolling_caps_per_fleet_max_cost_usd",
     ):
         if k in sg:
+            _note_fleet_cap(cfg, k, sg[k])
             try:
                 setattr(cfg, k, float(sg[k]))
             except (TypeError, ValueError):
@@ -562,6 +590,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
             if isinstance(sub_block, dict):
                 for yaml_key, (attr, caster) in mapping.items():
                     if yaml_key in sub_block:
+                        _note_fleet_cap(cfg, attr, sub_block[yaml_key])
                         try:
                             setattr(cfg, attr, caster(sub_block[yaml_key]))
                         except (TypeError, ValueError):
@@ -667,6 +696,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
         if env_key in env:
             if attr == "warn_tokens":
                 cfg.warn_tokens_explicit = True  # see the config file case above
+            _note_fleet_cap(cfg, attr, env[env_key])
             try:
                 setattr(cfg, attr, env_caster(env[env_key]))
                 if attr in _LEGACY_DOLLAR_FIELDS:

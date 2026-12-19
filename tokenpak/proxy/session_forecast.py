@@ -801,8 +801,16 @@ def _resolve_runway(
         if len(attributed_agents) == 1 and not has_missing_attribution
         else ""
     )
+    # A session that never named an agent has no per-agent cap, and only the
+    # fleet caps that the operator set. A partly tagged one stays unresolved.
+    # Durable reservations hold every request to all caps.
+    all_caps = bool(attributed_agents) or config.reservations_enabled
     if config.rolling_caps_enabled:
-        per_agent_rolling = any(
+        fleet_caps = {
+            name: config.fleet_cap(name, tagged=all_caps)
+            for name in ("max_cost_usd", "max_tokens_total", "max_cache_read_tokens")
+        }
+        per_agent_rolling = all_caps and any(
             value > 0
             for value in (
                 config.rolling_caps_per_agent_max_cost_usd,
@@ -810,14 +818,7 @@ def _resolve_runway(
                 config.rolling_caps_per_agent_max_cache_read_tokens,
             )
         )
-        fleet_rolling = any(
-            value > 0
-            for value in (
-                config.rolling_caps_per_fleet_max_cost_usd,
-                config.rolling_caps_per_fleet_max_tokens_total,
-                config.rolling_caps_per_fleet_max_cache_read_tokens,
-            )
-        )
+        fleet_rolling = any(value > 0 for value in fleet_caps.values())
         if per_agent_rolling and not agent_id:
             unavailable.append("active per-agent rolling cap lacks one stable agent attribution")
         needs_usage = fleet_rolling or (per_agent_rolling and bool(agent_id))
@@ -865,11 +866,11 @@ def _resolve_runway(
                     config.rolling_caps_per_agent_max_cache_read_tokens,
                     _ewma(cache_burns) if cache_burns else None,
                 ),
-                ("fleet_cost_usd", config.rolling_caps_per_fleet_max_cost_usd, usd_burn),
-                ("fleet_tokens_total", config.rolling_caps_per_fleet_max_tokens_total, token_burn),
+                ("fleet_cost_usd", fleet_caps["max_cost_usd"], usd_burn),
+                ("fleet_tokens_total", fleet_caps["max_tokens_total"], token_burn),
                 (
                     "fleet_cache_read_tokens",
-                    config.rolling_caps_per_fleet_max_cache_read_tokens,
+                    fleet_caps["max_cache_read_tokens"],
                     _ewma(cache_burns) if cache_burns else None,
                 ),
             )

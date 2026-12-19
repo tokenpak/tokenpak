@@ -102,7 +102,7 @@ def _query_savings(period: str = "24h", model: str | None = None) -> dict:
         days = _period_to_days(period)
         con = _sqlite3.connect(path)
         con.row_factory = _sqlite3.Row
-        clauses = ["date(timestamp) >= date('now', ?)"]
+        clauses = ["date(timestamp) >= date('now', 'localtime', ?)"]
         params: list = [f"-{days} days"]
         if model:
             clauses.append("model = ?")
@@ -172,7 +172,7 @@ def _query_by_model(period: str = "24h", db_path: str = "") -> list:
                              * 100.0 / SUM(input_tokens)
                         ELSE 0.0 END AS reduction_pct
             FROM requests
-            WHERE date(timestamp) >= date('now', ?)
+            WHERE date(timestamp) >= date('now', 'localtime', ?)
             GROUP BY model
         """
         rows = con.execute(sql, (f"-{days} days",)).fetchall()

@@ -349,8 +349,13 @@ class TestQueryTokensByModel:
         assert model == "claude-3"
         assert inp == 500
         assert out == 250
-        # saved = sum(input_tokens - compressed_tokens) = (200-150)+(300-200) = 150
-        assert saved == 150
+        # compressed_tokens holds the tokens that compression removed: 150 + 200
+        assert saved == 350
+
+    def test_no_compression_reports_no_savings(self, monitor_with_db, tmp_db):
+        _insert_request(tmp_db, "m", 200, 100.0, 5000, 25, 0)
+        rows = PrometheusRegistry({}, monitor_with_db)._query_tokens_by_model()
+        assert rows[0][3] == 0
 
     def test_null_model_becomes_unknown(self, monitor_with_db, tmp_db):
         _insert_request(tmp_db, None, 200, 100.0, 100, 50, 80)
@@ -359,8 +364,7 @@ class TestQueryTokensByModel:
         assert rows[0][0] == "unknown"
 
     def test_negative_saved_clamped_to_zero(self, monitor_with_db, tmp_db):
-        # compressed_tokens > input_tokens → saved would be negative → clamp to 0
-        _insert_request(tmp_db, "m", 200, 100.0, 50, 25, 100)
+        _insert_request(tmp_db, "m", 200, 100.0, 50, 25, -100)
         reg = PrometheusRegistry({}, monitor_with_db)
         rows = reg._query_tokens_by_model()
         assert rows[0][3] == 0

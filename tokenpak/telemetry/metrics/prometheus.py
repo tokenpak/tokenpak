@@ -158,7 +158,7 @@ class PrometheusRegistry:
                 SELECT model,
                        COALESCE(SUM(input_tokens), 0),
                        COALESCE(SUM(output_tokens), 0),
-                       COALESCE(SUM(input_tokens - compressed_tokens), 0)
+                       COALESCE(SUM(compressed_tokens), 0)
                 FROM requests
                 GROUP BY model
             """).fetchall()

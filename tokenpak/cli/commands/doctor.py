@@ -1599,8 +1599,9 @@ def run_doctor(
                 "SELECT "
                 "  COUNT(*) as total, "
                 "  SUM(input_tokens) as total_input, "
-                "  SUM(compressed_tokens) as total_sent, "
-                "  SUM(input_tokens - compressed_tokens) as tokens_saved, "
+                # The monitor records the input tokens that compression removed.
+                "  SUM(input_tokens - MAX(compressed_tokens, 0)) as total_sent, "
+                "  SUM(MAX(compressed_tokens, 0)) as tokens_saved, "
                 "  SUM(estimated_cost) as total_cost "
                 "FROM ("
                 "  SELECT input_tokens, compressed_tokens, estimated_cost "
