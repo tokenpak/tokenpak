@@ -621,20 +621,13 @@ def attribution_coverage(
 def companion_hook_integrity() -> "list[tuple[str, str, str]]":
     """Inspect installed companion hook configs for silent-failure hazards.
 
-    Returns ``(status, message, detail)`` tuples for _record(). Two hazards
-    are checked across Claude Code (``~/.claude/settings.json``) and Codex
-    (``~/.codex/hooks.json``) hook configs:
-
-    - Some bash budget/recall and legacy journal paths require the external
-      ``sqlite3`` CLI. Current Claude prompt journaling has a Python fallback,
-      but that does not replace every shell operation. WARN when bash hooks
-      are installed but the CLI is absent.
-    - Hook commands referencing script paths that no longer exist (e.g. a
-      relocated or partially removed install) fail on every prompt. WARN
-      listing the missing paths.
+    Returns ``(status, message, detail)`` tuples for _record(). It reads the
+    hook configs of Claude Code (``~/.claude/settings.json``) and Codex
+    (``~/.codex/hooks.json``). A hook command that names a script path that no
+    longer exists (e.g. a relocated or partially removed install) fails on
+    every prompt. WARN listing the missing paths.
     """
     import shlex
-    import shutil as _shutil
 
     results: "list[tuple[str, str, str]]" = []
     hook_cmds: "list[str]" = []
@@ -678,7 +671,6 @@ def companion_hook_integrity() -> "list[tuple[str, str, str]]":
         return results
 
     missing: "list[str]" = []
-    uses_bash_scripts = False
     for cmd in hook_cmds:
         try:
             tokens = cmd.split() if os.name == "nt" else shlex.split(cmd)
@@ -686,15 +678,10 @@ def companion_hook_integrity() -> "list[tuple[str, str, str]]":
             tokens = cmd.split()
         for token in tokens:
             if token.endswith((".sh", ".py")) and ("/" in token or "\\" in token):
-                # The Codex scripts only start Python, which has SQLite itself.
-                if token.endswith(".sh") and Path(token).parent.name != "codex":
-                    uses_bash_scripts = True
                 if not Path(token).exists():
                     missing.append(token)
 
-    healthy = True
     if missing:
-        healthy = False
         results.append(
             (
                 "warn",
@@ -706,27 +693,11 @@ def companion_hook_integrity() -> "list[tuple[str, str, str]]":
             )
         )
 
-    if uses_bash_scripts and _shutil.which("sqlite3") is None:
-        healthy = False
-        results.append(
-            (
-                "warn",
-                "Companion hooks     sqlite3 CLI not found — some shell-hook "
-                "budget and recall operations require it",
-                "Current managed Claude prompt journaling uses a Python fallback. "
-                "A configured shell-hook budget still refuses requests without sqlite3; "
-                "legacy hooks and optional recall queries may also need it. "
-                "Install it (e.g. apt install sqlite3 / brew install sqlite) "
-                "and re-run doctor to check the configured hooks.",
-            )
-        )
-
-    if healthy:
+    else:
         results.append(
             (
                 "pass",
-                f"Companion hooks     {len(hook_cmds)} hook command(s) installed — "
-                "scripts present" + (", sqlite3 CLI available" if uses_bash_scripts else ""),
+                f"Companion hooks     {len(hook_cmds)} hook command(s) installed — scripts present",
                 "",
             )
         )
@@ -1994,9 +1965,8 @@ def run_doctor(
     else:
         _record("required_dirs", "pass", "Required dirs       all present")
 
-    # === Companion hook integrity (script paths + sqlite3 CLI) ==================
-    # Some shell-hook features require the sqlite3 CLI, and a hook command
-    # pointing at a missing script fails on every prompt. Report both here.
+    # === Companion hook integrity (script paths) ================================
+    # A hook command pointing at a missing script fails on every prompt.
     try:
         for _ch_status, _ch_msg, _ch_detail in companion_hook_integrity():
             _record("companion_hooks", _ch_status, _ch_msg, detail=_ch_detail)

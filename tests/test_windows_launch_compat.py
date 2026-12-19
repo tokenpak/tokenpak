@@ -272,7 +272,8 @@ def test_native_settings_replace_shell_hooks_and_preserve_custom_hooks():
     assert {"type": "command", "command": "custom-policy"} in hooks
     assert not any(h["command"].startswith("bash ") for h in hooks)
     native = [h for h in hooks if "args" in h]
-    assert len(native) == 3
+    # Two for the start of a session, and one each for a prompt and a stop.
+    assert len(native) == 5
     assert "EncodedCommand" in data["statusLine"]["command"]
 
 

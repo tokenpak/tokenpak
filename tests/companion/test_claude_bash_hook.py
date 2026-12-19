@@ -1,163 +1,74 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Focused regressions for the Claude companion bash pre-send hook."""
+"""``pre_send.sh`` starts ``pre_send.py`` for sessions that an older version started."""
 
 from __future__ import annotations
 
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
-import time
+import sys
 from pathlib import Path
 
 import pytest
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_HOOK = _REPO_ROOT / "tokenpak" / "companion" / "hooks" / "pre_send.sh"
-_BASH = shutil.which("bash") or "bash"
-_SQLITE3 = shutil.which("sqlite3")
+ROOT = Path(__file__).resolve().parents[2]
+HOOKS = ROOT / "tokenpak" / "companion" / "hooks"
 
 
-def _make_transcript(path: Path, size_bytes: int) -> Path:
-    path.write_bytes(b"x" * size_bytes)
-    return path
+def _bash() -> str | None:
+    if os.name != "nt":
+        return shutil.which("bash")
+    git = shutil.which("git")  # bash on PATH can be the WSL starter.
+    for parent in Path(git).parents if git else ():
+        if (parent / "bin" / "bash.exe").is_file():
+            return str(parent / "bin" / "bash.exe")
+    return None
 
 
-def _run_hook(
-    payload: dict,
-    tmp_path: Path,
-    extra_env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess:
-    env = os.environ.copy()
-    env["TOKENPAK_COMPANION_ENABLED"] = "1"
-    env["TOKENPAK_COMPANION_JOURNAL_DIR"] = str(tmp_path)
-    env["TOKENPAK_COMPANION_SHOW_COST"] = "1"
-    if extra_env:
-        env.update(extra_env)
+pytestmark = pytest.mark.skipif(_bash() is None, reason="needs bash")
+
+
+def _run(script: Path, payload: dict, **env: str) -> subprocess.CompletedProcess[str]:
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}
     return subprocess.run(
-        [_BASH, str(_HOOK)],
+        [_bash(), script.as_posix()],
         input=json.dumps(payload),
         capture_output=True,
         text=True,
-        timeout=15,
-        cwd=_REPO_ROOT,
-        env=env,
+        timeout=30,
+        env={**clean, "TOKENPAK_COMPANION_PYTHON": Path(sys.executable).as_posix(), **env},
     )
 
 
-def _path_without_sqlite(tmp_path: Path) -> str:
-    fake_bin = tmp_path / "fake-bin"
-    fake_bin.mkdir()
-    for name in ("awk", "cat", "date", "rev", "sed", "stat"):
-        target = shutil.which(name)
-        if target:
-            (fake_bin / name).symlink_to(target)
-    return str(fake_bin)
-
-
-def _seed_journal_db(tmp_path: Path) -> Path:
-    db = tmp_path / "journal.db"
-    conn = sqlite3.connect(str(db))
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS entries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id TEXT NOT NULL,
-            timestamp REAL NOT NULL,
-            entry_type TEXT NOT NULL,
-            content TEXT NOT NULL DEFAULT '',
-            metadata_json TEXT NOT NULL DEFAULT '{}'
-        );
-        """
+@pytest.mark.parametrize("budget, status", [("0", 0), ("0.01", 2)])
+def test_the_starter_gives_the_answer_of_the_hook(tmp_path, budget, status):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_bytes(b"x" * 40_000)
+    result = _run(
+        HOOKS / "pre_send.sh",
+        {"session_id": "starter", "transcript_path": str(transcript), "prompt": "x"},
+        PYTHONPATH=str(ROOT),
+        TOKENPAK_COMPANION_JOURNAL_DIR=str(tmp_path / "journal"),
+        TOKENPAK_COMPANION_ASYNC_FLUSH="0",
+        TOKENPAK_COMPANION_BUDGET=budget,
     )
-    conn.commit()
-    conn.close()
-    return db
+    assert result.returncode == status, result.stderr
+    if status:
+        assert json.loads(result.stdout)["hookSpecificOutput"]["decision"] == "block"
+        assert "budget exceeded" in result.stderr
+    else:
+        assert result.stdout == ""
+        assert "tokenpak: ~10,000 tokens" in result.stderr
 
 
-def test_claude_bash_hook_uses_model_rate_snapshot(tmp_path):
-    transcript = _make_transcript(tmp_path / "session.jsonl", size_bytes=400_000)
-    rates = tmp_path / "model_rates.tsv"
-    rates.write_text("claude-opus\t15\nclaude-sonnet\t3\n")
-
-    result = _run_hook(
-        {
-            "session_id": "claude-rate-snapshot",
-            "transcript_path": str(transcript),
-            "model": "claude-opus-4-8",
-        },
-        tmp_path,
-        extra_env={"TOKENPAK_COMPANION_RATES_FILE": str(rates)},
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "~100,000 tokens" in result.stderr
-    assert "est $1.500000" in result.stderr
-    assert "(claude-opus-4-8)" in result.stderr
-
-
-def test_claude_bash_hook_blocks_configured_budget_when_sqlite_missing(tmp_path):
-    transcript = _make_transcript(tmp_path / "session.jsonl", size_bytes=4_000)
-
-    result = _run_hook(
-        {"transcript_path": str(transcript), "model": "claude-sonnet-4-6"},
-        tmp_path,
-        extra_env={
-            "PATH": _path_without_sqlite(tmp_path),
-            "TOKENPAK_COMPANION_BUDGET": "10",
-        },
-    )
-
-    assert result.returncode == 2, result.stderr
-    assert "sqlite3 missing" in result.stderr
-    payload = json.loads(result.stdout.strip())
-    assert payload["hookSpecificOutput"]["decision"] == "block"
-    assert payload["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
-
-
-def test_claude_bash_hook_allows_no_budget_without_sqlite(tmp_path):
-    transcript = _make_transcript(tmp_path / "session.jsonl", size_bytes=4_000)
-
-    result = _run_hook(
-        {"transcript_path": str(transcript), "model": "claude-sonnet-4-6"},
-        tmp_path,
-        extra_env={"PATH": _path_without_sqlite(tmp_path)},
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == ""
-    assert "est $" in result.stderr
-
-
-@pytest.mark.skipif(_SQLITE3 is None, reason="sqlite3 CLI not installed")
-def test_claude_bash_hook_writes_auto_journal_when_db_present(tmp_path):
-    db = _seed_journal_db(tmp_path)
-    transcript = _make_transcript(tmp_path / "session.jsonl", size_bytes=8_000)
-
-    result = _run_hook(
-        {
-            "session_id": "claude-journal-row",
-            "transcript_path": str(transcript),
-            "model": "claude-sonnet-4-6",
-        },
-        tmp_path,
-    )
-
-    assert result.returncode == 0, result.stderr
-    rows = []
-    for _ in range(20):
-        conn = sqlite3.connect(str(db))
-        rows = conn.execute(
-            "SELECT entry_type, content FROM entries WHERE session_id = ?",
-            ("claude-journal-row",),
-        ).fetchall()
-        conn.close()
-        if rows:
-            break
-        time.sleep(0.05)
-
-    assert rows
-    assert rows[0][0] == "auto"
-    assert "prompt submitted" in rows[0][1]
-    assert "model: claude-sonnet-4-6" in rows[0][1]
+@pytest.mark.parametrize("status, expected", [(0, 0), (1, 0), (2, 2), (None, 0)])
+def test_only_a_refusal_stops_the_prompt(tmp_path, status, expected):
+    script = tmp_path / "with space" / "pre_send.sh"
+    script.parent.mkdir()
+    script.write_bytes((HOOKS / "pre_send.sh").read_bytes())
+    if status is not None:
+        script.with_suffix(".py").write_text(f"raise SystemExit({status})")
+    assert _run(script, {}).returncode == expected
+    # A session goes on when its Python is gone.
+    assert _run(script, {}, TOKENPAK_COMPANION_PYTHON="/no/python").returncode == 0
