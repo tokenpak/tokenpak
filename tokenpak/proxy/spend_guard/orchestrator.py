@@ -504,16 +504,26 @@ def _evaluate(
                 break
         if agent_id and session_id:
             record_session_agent(session_id, agent_id)
-        if cfg.rolling_caps_enabled and agent_id:
+        # A request without the header has no agent to charge, so only the
+        # fleet caps can restrain it, and only those that the operator set.
+        # With durable reservations the store checks such a request itself.
+        fleet_caps = {
+            name: cfg.fleet_cap(name, tagged=bool(agent_id))
+            for name in ("max_cost_usd", "max_tokens_total", "max_cache_read_tokens")
+        }
+        if cfg.rolling_caps_enabled and (
+            agent_id
+            or (not cfg.reservations_enabled and any(cap > 0 for cap in fleet_caps.values()))
+        ):
             rc_cfg = RollingCapsConfig(
                 enabled=cfg.rolling_caps_enabled,
                 window_seconds=cfg.rolling_caps_window_seconds,
                 per_agent_max_cost_usd=cfg.rolling_caps_per_agent_max_cost_usd,
                 per_agent_max_tokens_total=cfg.rolling_caps_per_agent_max_tokens_total,
                 per_agent_max_cache_read_tokens=cfg.rolling_caps_per_agent_max_cache_read_tokens,
-                per_fleet_max_cost_usd=cfg.rolling_caps_per_fleet_max_cost_usd,
-                per_fleet_max_tokens_total=cfg.rolling_caps_per_fleet_max_tokens_total,
-                per_fleet_max_cache_read_tokens=cfg.rolling_caps_per_fleet_max_cache_read_tokens,
+                per_fleet_max_cost_usd=fleet_caps["max_cost_usd"],
+                per_fleet_max_tokens_total=int(fleet_caps["max_tokens_total"]),
+                per_fleet_max_cache_read_tokens=int(fleet_caps["max_cache_read_tokens"]),
             )
             # Estimator doesn't directly project cache_read; use ratio
             # from est.cache_hit_ratio applied to projected_input_tokens

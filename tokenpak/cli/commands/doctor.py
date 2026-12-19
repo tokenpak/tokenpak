@@ -1595,15 +1595,20 @@ def run_doctor(
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
+            # The monitor records the input tokens that compression removed.
+            # Only a 'proxy' row holds real savings, the rule of `status`.
+            removed = "MAX(compressed_tokens, 0)"
+            if "cache_origin" in {r[1] for r in cur.execute("PRAGMA table_info(requests)")}:
+                removed = f"CASE WHEN cache_origin = 'proxy' THEN {removed} ELSE 0 END"
             cur.execute(
                 "SELECT "
                 "  COUNT(*) as total, "
                 "  SUM(input_tokens) as total_input, "
-                "  SUM(compressed_tokens) as total_sent, "
-                "  SUM(input_tokens - compressed_tokens) as tokens_saved, "
+                "  SUM(input_tokens - removed) as total_sent, "
+                "  SUM(removed) as tokens_saved, "
                 "  SUM(estimated_cost) as total_cost "
                 "FROM ("
-                "  SELECT input_tokens, compressed_tokens, estimated_cost "
+                f"  SELECT input_tokens, {removed} AS removed, estimated_cost "
                 "  FROM requests "
                 "  WHERE compressed_tokens IS NOT NULL AND input_tokens > 0 "
                 "  ORDER BY id DESC LIMIT 100"

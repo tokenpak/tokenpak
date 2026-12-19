@@ -8,6 +8,8 @@ import logging
 import os
 from dataclasses import asdict, replace
 
+import httpx
+
 from .contracts import GuardOutcome
 from .reservation import (
     Projection,
@@ -18,6 +20,9 @@ from .reservation import (
 from .rolling_caps import RollingCapsConfig
 
 _log = logging.getLogger(__name__)
+
+# The request did not leave this host, so the provider cannot charge for it.
+_NOT_REACHED = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 def _request_config(intent=None):
@@ -57,6 +62,8 @@ class RequestAccounting:
         self.store = None
         self.ref = None
         self.attempts = 0
+        self.unreached = 0
+        self.admission_ticket = None
         self.workload = None
         self.tokens = None
         self.credential_kind = None
@@ -277,6 +284,23 @@ class RequestAccounting:
                 self.store.record_tokens(self.coverage_id, self.tokens)
         self.attempts += 1
 
+    def send_failed(self, exc: BaseException) -> None:
+        """Count an attempt that ended before the provider got the request."""
+        if isinstance(exc, _NOT_REACHED):
+            self.unreached += 1
+
+    def release_unsent_ticket(self) -> None:
+        """Drop the in-flight spend of a request that the provider never got.
+
+        After any other attempt the provider may have charged the request. Its
+        ticket then waits for the usage row, or for the time limit.
+        """
+        if self.admission_ticket is not None and self.attempts <= self.unreached:
+            from .rolling_caps import settle_pending_spend
+
+            settle_pending_spend(self.admission_ticket)
+            self.admission_ticket = None
+
     def record_response(self, raw: bytes, *, streaming: bool, complete: bool, status: int) -> None:
         if self.store is None or self.workload is None:
             return
@@ -395,6 +419,7 @@ class RequestAccounting:
         # Idempotent: a refusal finishes the request before it is written, and
         # the handler finishes it again when the request ends. A failed attempt
         # stays unfinished so that the later call retries it.
+        self.release_unsent_ticket()
         if self.store is None or self._finished:
             return
         try:

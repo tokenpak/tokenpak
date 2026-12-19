@@ -18,6 +18,7 @@ import pytest
 from tests.proxy._proxy_subprocess import free_port
 from tokenpak.proxy import server as proxy_server
 from tokenpak.proxy.connection_pool import ConnectionPool, PoolConfig
+from tokenpak.proxy.monitor import Monitor
 from tokenpak.proxy.spend_guard import rolling_caps
 from tokenpak.proxy.upstream_retry import UpstreamRetryPolicy
 
@@ -451,13 +452,24 @@ def test_retry_does_not_take_another_dead_connection(proxy, provider, stream):
 
 
 @pytest.mark.needs_proxy
-def test_request_refused_at_the_limit_returns_its_projected_spend(proxy, provider, monkeypatch):
+def test_request_refused_at_the_limit_returns_its_projected_spend(
+    proxy, provider, monkeypatch, tmp_path
+):
+    Monitor(tmp_path / "monitor.db").stop()
+    monkeypatch.setattr(rolling_caps, "_DEFAULT_MONITOR_DB", str(tmp_path / "monitor.db"))
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "1")
+    rolling_caps.reset_caches_for_testing()
     settled = []
     monkeypatch.setattr(rolling_caps, "settle_pending_spend", settled.append)
     monkeypatch.setattr(proxy_server, "_UPSTREAM_CONCURRENCY", 1)
     monkeypatch.setattr(proxy_server, "_UPSTREAM_ACQUIRE_TIMEOUT", 0.05)
     provider.barrier = threading.Barrier(2)  # holds the first request
-    request = {"stream": True, "x-session-id": "session-at-the-limit"}
+    # The agent header puts the request under the built-in caps, so it projects spend.
+    request = {
+        "stream": True,
+        "x-session-id": "session-at-the-limit",
+        "x-tokenpak-agent": "worker",
+    }
     first = threading.Thread(
         target=_client_turn, args=(proxy, provider), kwargs=request, daemon=True
     )
@@ -468,7 +480,7 @@ def test_request_refused_at_the_limit_returns_its_projected_spend(proxy, provide
     status, body = _client_turn(proxy, provider, **request)
     assert status == 503
     assert b"upstream_concurrency_exhausted" in body
-    assert len(settled) == 1
+    assert len(settled) == 1 and settled[0] in rolling_caps._INFLIGHT
     provider.barrier.wait(timeout=10)
     first.join(timeout=10)
     assert provider.connections == 1

@@ -1427,6 +1427,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._tokenpak_request_id = rid
         return rid
 
+    def send_response(self, code: int, message: str | None = None) -> None:
+        # A client can retry as soon as it reads a local refusal, so the spend
+        # that this request held must be free before that.
+        accounting = getattr(self, "_guard_accounting", None)
+        if accounting is not None:
+            accounting.release_unsent_ticket()
+        super().send_response(code, message)
+
     def end_headers(self) -> None:
         # Stamp the correlation header on every response the proxy returns.
         # Headers are buffered until this flush, so the header always rides
@@ -2689,6 +2697,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if _durable_guard:
                     self._guard_accounting.observe_outcome(_sg_outcome)
                 _sg_admission_ticket = getattr(_sg_outcome, "admission_ticket", None)
+                self._guard_accounting.admission_ticket = _sg_admission_ticket
                 # Forwarded outcomes update body for downstream pipeline.
                 if _sg_outcome.kind in ("forward", "forward_modified"):
                     if _sg_outcome.body is not None:
@@ -3491,9 +3500,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _upstream_inflight_delta(_sem_provider, +1, _session_key)
         else:
             # Saturated — fail fast rather than piling on upstream
-            from tokenpak.proxy.spend_guard.rolling_caps import settle_pending_spend
-
-            settle_pending_spend(_sg_admission_ticket)  # nothing was sent
             err_body = json.dumps(
                 {
                     "error": {
@@ -3705,6 +3711,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         (time.time() - _stream_first_byte_time) * 1000
                                     )
                     except Exception as _stream_exc:
+                        self._guard_accounting.send_failed(_stream_exc)
                         _stream_failure_traced = (
                             trace is not None
                             and _stream_request_started
@@ -3837,6 +3844,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             )
                         break
                     except _retry_policy.retryable_exceptions as _nonstream_exc:
+                        self._guard_accounting.send_failed(_nonstream_exc)
                         _retry_decision = _retry_policy.retry_for_exception(
                             _nonstream_exc,
                             _ustream_attempt,

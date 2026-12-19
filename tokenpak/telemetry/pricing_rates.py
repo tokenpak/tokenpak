@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Optional
 
+from tokenpak.core._ledger_time import requests_since
 from tokenpak.models import get_rates as _registry_get_rates
 
 # Default rates (kept for backward compatibility — same as registry default)
@@ -188,19 +189,14 @@ def calculate_fleet_savings(db_path: str, period: Optional[str] = None) -> dict[
         total_saved, reduction_percent, per_model list, and velocity sub-dict.
     """
     import sqlite3
-    from datetime import datetime, timedelta, timezone
 
     # Build period filter
-    period_map = {
-        "1h": timedelta(hours=1),
-        "24h": timedelta(hours=24),
-        "7d": timedelta(days=7),
-        "30d": timedelta(days=30),
-    }
+    period_hours = {"1h": 1, "24h": 24, "7d": 7 * 24, "30d": 30 * 24}
     where_clause = ""
-    if period and period in period_map:
-        cutoff = (datetime.now(timezone.utc) - period_map[period]).strftime("%Y-%m-%dT%H:%M:%S")
-        where_clause = f"WHERE timestamp >= '{cutoff}'"
+    where_params: list[str] = []
+    if period and period in period_hours:
+        condition, where_params = requests_since(period_hours[period] * 3600)
+        where_clause = f"WHERE {condition}"
 
     try:
         conn = sqlite3.connect(db_path)
@@ -220,7 +216,8 @@ def calculate_fleet_savings(db_path: str, period: Optional[str] = None) -> dict[
             {where_clause}
             GROUP BY model
             ORDER BY requests DESC
-            """
+            """,
+            where_params,
         ).fetchall()
     except Exception:
         rows = []
@@ -284,7 +281,11 @@ def calculate_fleet_savings(db_path: str, period: Optional[str] = None) -> dict[
     reduction_pct = total_saved / total_cost_without * 100.0 if total_cost_without > 0 else 0.0
 
     # Velocity: compute last_hour, last_24h, all_time regardless of period filter
-    def _saved_for_window(window_clause: str) -> float:
+    def _saved_for_window(hours: int | None) -> float:
+        window_clause, window_params = "", []
+        if hours is not None:
+            condition, window_params = requests_since(hours * 3600)
+            window_clause = f"WHERE {condition}"
         try:
             conn2 = sqlite3.connect(db_path)
             conn2.row_factory = sqlite3.Row
@@ -298,7 +299,8 @@ def calculate_fleet_savings(db_path: str, period: Optional[str] = None) -> dict[
                 FROM requests
                 {window_clause}
                 GROUP BY model
-                """
+                """,
+                window_params,
             ).fetchall()
             conn2.close()
         except Exception:
@@ -310,14 +312,10 @@ def calculate_fleet_savings(db_path: str, period: Optional[str] = None) -> dict[
             total += cw
         return round(total, 4)
 
-    now = datetime.now(timezone.utc)
-    cutoff_1h = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
-    cutoff_24h = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S")
-
     velocity = {
-        "last_hour_saved": _saved_for_window(f"WHERE timestamp >= '{cutoff_1h}'"),
-        "last_24h_saved": _saved_for_window(f"WHERE timestamp >= '{cutoff_24h}'"),
-        "all_time_saved": _saved_for_window(""),
+        "last_hour_saved": _saved_for_window(1),
+        "last_24h_saved": _saved_for_window(24),
+        "all_time_saved": _saved_for_window(None),
     }
 
     return {
@@ -344,11 +342,11 @@ def calculate_savings_breakdown(
         Dict with cache_optimization, token_compression, and total savings in $.
     """
     # All savings in per_model are from cache hits (cache_read at cached vs input rate).
-    # Compression savings are not separately tracked in the current DB schema
-    # (compressed_tokens column is present but represents tokens after compression).
+    # The per_model rows do not price compressed_tokens (the input tokens that
+    # compression removed), so compression savings are not reported here.
     # We attribute all measurable savings to cache_optimization.
     cache_savings = sum(_numeric(entry.get("saved", 0.0)) for entry in per_model_data)
-    compression_savings = 0.0  # would need pre/post compression token counts per request
+    compression_savings = 0.0
 
     return {
         "cache_optimization": round(cache_savings, 4),

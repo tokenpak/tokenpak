@@ -19,7 +19,8 @@ Design notes:
   schema change.
 - Agent attribution comes from the X-Tokenpak-Agent request header set
   by agent-claude-worker.sh. Sessions-without-header are bucketed to
-  "unknown" and only the fleet-wide cap restrains them.
+  "unknown". Only the fleet-wide caps that the operator set restrain them
+  (``SpendGuardConfig.fleet_cap``); the built-in values do not.
 - Session→agent mapping is maintained in-memory as requests flow.
   After proxy restart, the mapping resets — that's degraded but safe
   for attribution only (per-agent under-count briefly).
@@ -67,6 +68,12 @@ from pathlib import Path
 from typing import Optional, TypedDict
 
 from tokenpak import _paths
+from tokenpak.core._ledger_time import local_cutoff
+from tokenpak.services.providers._registry import (
+    get_input_tokens_include_cache,
+    list_registered_providers,
+)
+from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 _log = logging.getLogger(__name__)
 
@@ -346,13 +353,69 @@ def _get_agents_for_window(window_seconds: int) -> dict[str, list[str]]:
     return out
 
 
+def _new_input_sql(conn: sqlite3.Connection) -> str:
+    """SQL for the input tokens of a row that were not read from a cache.
+
+    The token caps leave cache reads out. ``input_tokens`` does not: it holds
+    an estimate of the whole request, or the provider's own input count, which
+    OpenAI-style providers report with the cache reads included. Use the
+    provider's numbers when the row has a complete set. A request that the
+    provider refused used no input, and every other row counts as recorded.
+    """
+    # A plain SELECT: the diagnostic snapshot allows no other statement.
+    columns = {col[0] for col in conn.execute("SELECT * FROM requests LIMIT 0").description}
+
+    def counted(column: str) -> str:
+        return f"typeof({column}) = 'integer' AND {column} >= 0"
+
+    def named(inclusive: bool) -> str:
+        names = [p for p in list_registered_providers() if p.replace("-", "").isalnum()]
+        return ",".join(
+            f"'{name}'" for name in names if get_input_tokens_include_cache(name) is inclusive
+        )
+
+    cases = []
+    if columns >= {
+        "provider_usage_source",
+        "provider_usage_provider",
+        "provider_input_tokens",
+        "provider_cache_read_tokens",
+        "provider_cache_creation_tokens",
+    }:
+        observed = (
+            "provider_usage_source = 'provider_usage_object' "
+            f"AND {counted('provider_input_tokens')} AND {counted('provider_cache_read_tokens')}"
+        )
+        cases += [
+            f"WHEN {observed} AND provider_usage_provider IN ({named(True)}) "
+            "AND provider_input_tokens >= provider_cache_read_tokens "
+            "THEN provider_input_tokens - provider_cache_read_tokens",
+            f"WHEN {observed} AND provider_usage_provider IN ({named(False)}) "
+            f"AND {counted('provider_cache_creation_tokens')} "
+            "THEN provider_input_tokens + provider_cache_creation_tokens",
+        ]
+    if "status_code" in columns:
+        cases.append(f"WHEN {counted('status_code')} AND status_code >= 300 THEN 0")
+    return f"CASE {' '.join(cases)} ELSE input_tokens END" if cases else "input_tokens"
+
+
 def _query_recorded_usage(
-    conn: sqlite3.Connection, cutoff_iso: str, sessions: list[str], *, agent_id: str | None = None
+    conn: sqlite3.Connection,
+    cutoff_iso: str,
+    sessions: list[str],
+    *,
+    agent_id: str | None = None,
+    all_input: bool = False,
 ) -> RollingUsage:
-    """One SQL definition for cap checks and native diagnostic snapshots."""
+    """One SQL definition for cap checks and native diagnostic snapshots.
+
+    Token totals leave cache reads out. The reservation store asks for
+    ``all_input``, because its projections hold the whole input.
+    """
+    input_sql = "input_tokens" if all_input else _new_input_sql(conn)
     columns = (
         "COALESCE(SUM(estimated_cost), 0.0), "
-        "COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0), "
+        f"COALESCE(SUM({input_sql}), 0) + COALESCE(SUM(output_tokens), 0), "
         "COALESCE(SUM(cache_read_tokens), 0)"
     )
     fleet = conn.execute(
@@ -386,8 +449,12 @@ def compute_rolling_usage(
     window_seconds: int,
     *,
     monitor_db_path: Optional[str] = None,
+    all_input: bool = False,
 ) -> Optional[RollingUsage]:
     """Compute rolling-window usage for ONE agent + the whole fleet.
+
+    The token totals leave cache reads out, unless ``all_input`` asks for the
+    count that the reservation store uses.
 
     Returns:
         {
@@ -412,7 +479,7 @@ def compute_rolling_usage(
       the caps entirely.
     """
     db_path = str(_path(monitor_db_path))
-    cache_key = f"{agent_id}|{window_seconds}|{db_path}"
+    cache_key = f"{agent_id}|{window_seconds}|{all_input}|{db_path}"
 
     now = time.time()
     with _USAGE_CACHE_LOCK:
@@ -438,14 +505,12 @@ def compute_rolling_usage(
         )
         return blank
 
-    cutoff_iso = time.strftime(
-        "%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - float(window_seconds))
-    )
+    cutoff_iso = local_cutoff(window_seconds)
     try:
         mapping = _get_agents_for_window(window_seconds) if agent_id else {}
         sessions = mapping.get(agent_id.lower(), [])
-        with closing(sqlite3.connect(str(p), timeout=2.0)) as conn:
-            usage = _query_recorded_usage(conn, cutoff_iso, sessions)
+        with closing(sqlite3.connect(readonly_uri(p), uri=True, timeout=2.0)) as conn:
+            usage = _query_recorded_usage(conn, cutoff_iso, sessions, all_input=all_input)
         with _USAGE_CACHE_LOCK:
             if generation == _USAGE_GENERATION:
                 _USAGE_CACHE[cache_key] = (now + _USAGE_CACHE_TTL_SEC, usage)
@@ -490,7 +555,7 @@ def _capture_rolling_snapshot(
     with _ADMISSION_LOCK:
         now = time.time()
         cutoff = now - window_seconds
-        cutoff_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(cutoff))
+        cutoff_iso = local_cutoff(window_seconds, now=now)
         with _SESSION_AGENT_LOCK:
             mapping = {sid: aid for sid, (aid, seen) in _SESSION_AGENT.items() if seen >= cutoff}
         with _INFLIGHT_LOCK:

@@ -234,7 +234,7 @@ def _analyze_redundancy() -> Dict[str, Any]:
         SELECT COUNT(*) AS cnt FROM (
             SELECT model, input_tokens, output_tokens, COUNT(*) AS n
             FROM requests
-            WHERE date(timestamp) = date('now')
+            WHERE date(timestamp) = date('now', 'localtime')
             GROUP BY model, input_tokens, output_tokens
             HAVING n > 1
         )
@@ -246,7 +246,7 @@ def _analyze_redundancy() -> Dict[str, Any]:
     stale_row = conn.execute(
         """
         SELECT COUNT(*) AS cnt FROM requests
-        WHERE date(timestamp) < date('now', '-7 days')
+        WHERE date(timestamp) < date('now', 'localtime', '-7 days')
         """
     ).fetchone()
     stale = int(stale_row["cnt"] or 0)
@@ -257,11 +257,11 @@ def _analyze_redundancy() -> Dict[str, Any]:
         """
         SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS tok
         FROM requests
-        WHERE date(timestamp) = date('now')
+        WHERE date(timestamp) = date('now', 'localtime')
           AND (model, input_tokens, output_tokens) IN (
               SELECT model, input_tokens, output_tokens
               FROM requests
-              WHERE date(timestamp) = date('now')
+              WHERE date(timestamp) = date('now', 'localtime')
               GROUP BY model, input_tokens, output_tokens
               HAVING COUNT(*) > 1
           )
