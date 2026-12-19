@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from http.server import ThreadingHTTPServer
@@ -288,8 +289,12 @@ def test_a_lock_that_stays_taken_is_an_error(state, tmp_path, monkeypatch):
     with (folder / ".ingest.lock").open("a+b") as other:
         other.seek(0)
         msvcrt.locking(other.fileno(), msvcrt.LK_NBLCK, 1)
-        status, result = _save_usage(state, "/ingest", EVENT)
-        assert (status, result["ids"]) == (500, [])
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            answers = list(executor.map(lambda _: _save_usage(state, "/ingest", EVENT), range(5)))
+        # All wait at the same time, not one after the other.
+        assert time.monotonic() - started < 0.9
+        assert [(status, result["ids"]) for status, result in answers] == [(500, [])] * 5
         other.seek(0)
         msvcrt.locking(other.fileno(), msvcrt.LK_UNLCK, 1)
     assert _save_usage(state, "/ingest", EVENT)[0] == 200
@@ -299,7 +304,7 @@ def test_whole_numbers_can_have_a_point(state, tmp_path):
     entry = dict(EVENT, tokens=25.0, extra={"cache_tokens": 10.0})
     assert _save_usage(state, "/ingest", entry)[0] == 200
     (row,) = _rows(tmp_path / "entries")
-    assert row["tokens"] == 25 and type(row["tokens"]) is int
+    assert repr((row["tokens"], row["extra"])) == "(25, {'cache_tokens': 10})"
 
 
 def test_a_home_of_an_unknown_user_is_a_plain_folder(monkeypatch):

@@ -50,7 +50,7 @@ tags:
   - name: metrics
     description: Prometheus and dashboard metrics
   - name: ingest
-    description: Document ingestion into vault context
+    description: Usage entries of your own application
   - name: degradation
     description: Circuit breaker and degradation state
 
@@ -604,15 +604,35 @@ paths:
               schema:
                 $ref: "#/components/schemas/IngestResponse"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: The body is not JSON of the expected form
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
         "403":
           description: The request has an `Origin` header, so it can come from a web page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
         "413":
           description: The body is larger than 1 MiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
         "415":
           description: The body is not `application/json`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
         "422":
           description: An entry is not valid. Nothing is stored. `failed_index` has its position
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
         "500":
           description: An entry could not be stored. `ids` has the entries before it
 
@@ -650,15 +670,35 @@ paths:
               schema:
                 $ref: "#/components/schemas/IngestResponse"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: The body is not JSON of the expected form
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
         "403":
           description: The request has an `Origin` header, so it can come from a web page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
         "413":
           description: The body is larger than 1 MiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
         "415":
           description: The body is not `application/json`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
         "422":
           description: An entry is not valid. Nothing is stored. `failed_index` has its position
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageRefusal"
         "500":
           description: An entry could not be stored. `ids` has the entries before it
 
@@ -1875,6 +1915,17 @@ components:
           type: [string, "null"]
         extra:
           type: [object, "null"]
+
+    UsageRefusal:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: tokens must be a nonnegative integer
+        failed_index:
+          type: integer
+          description: The position of the entry that is not valid, from 0
 
     IngestResponse:
       type: object
