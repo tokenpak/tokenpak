@@ -156,7 +156,8 @@ def _analyze_model(session: Dict[str, Any]) -> Dict[str, Any]:
     avg_output = 0.0
     cost_per_req = 0.0
     total_cost = session.get("total_cost", 0.0)
-    requests = session.get("session_requests", 1) or 1
+    answered = session.get("session_requests", 1) - session.get("refused_requests", 0)
+    requests = answered or 1
 
     if conn:
         today = date.today().isoformat()

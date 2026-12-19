@@ -665,6 +665,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                         cache_read_tokens,
                         cache_creation_tokens,
                         latency_ms,
+                        upstream.status_code,
                     )
                 except retry_policy.retryable_exceptions as stream_exc:
                     with ps._session_lock:
@@ -797,6 +798,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                 cache_read_tokens,
                 cache_creation_tokens,
                 latency_ms,
+                resp.status_code,
             )
 
             resp_headers = {
@@ -867,6 +869,7 @@ def _record_telemetry(
     cache_read_tokens: int,
     cache_creation_tokens: int,
     latency_ms: int,
+    status_code: int = 200,
 ) -> None:
     """Record telemetry for a completed request. Thread-safe."""
     if input_tokens == 0:
@@ -885,15 +888,19 @@ def _record_telemetry(
 
         with ps._session_lock:
             ps.session["requests"] += 1
-            ps.session["input_tokens"] += input_tokens
-            ps.session["sent_input_tokens"] += sent_input_tokens
-            ps.session["saved_tokens"] += saved
-            ps.session["protected_tokens"] += protected_tokens
-            ps.session["output_tokens"] += output_tokens
-            ps.session["cost"] += cost
-            ps.session["cost_saved"] += cost_saved
-            ps.session["cache_read_tokens"] += cache_read_tokens
-            ps.session["cache_creation_tokens"] += cache_creation_tokens
+            if not 200 <= status_code <= 299:
+                # The provider processed and charged nothing.
+                ps.session["refused_requests"] += 1
+            else:
+                ps.session["input_tokens"] += input_tokens
+                ps.session["sent_input_tokens"] += sent_input_tokens
+                ps.session["saved_tokens"] += saved
+                ps.session["protected_tokens"] += protected_tokens
+                ps.session["output_tokens"] += output_tokens
+                ps.session["cost"] += cost
+                ps.session["cost_saved"] += cost_saved
+                ps.session["cache_read_tokens"] += cache_read_tokens
+                ps.session["cache_creation_tokens"] += cache_creation_tokens
 
         if input_tokens > 0:
             ratio = round(saved / input_tokens, 4)

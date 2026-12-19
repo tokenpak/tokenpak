@@ -170,7 +170,7 @@ def _query_machine(machine: FleetMachine, timeout: float = 3.0) -> FleetStats:
 
         # Extract stats
         session_stats = stats_data.get("session", {})
-        stats.requests = session_stats.get("requests", 0)
+        stats.requests = session_stats.get("requests", 0) - session_stats.get("refused_requests", 0)
         stats.saved = session_stats.get("saved_tokens", 0)
         stats.cost = session_stats.get("cost", 0.0)
         stats.cost_saved = session_stats.get("cost_saved", 0.0)
