@@ -257,6 +257,11 @@ def test_a_dense_subagent_says_nothing_about_the_main_conversation(cfg):
     assert 140_000 <= projected(next_question, cfg) < 140_100
 
 
+def _docx(characters: int) -> dict:
+    raw = base64.b64encode(_office(b"x" * characters)).decode()
+    return {"type": "input_file", "filename": "a.docx", "file_data": raw}
+
+
 def edited(cfg, first, count, rest, total, new, **fields):
     """Two counted requests; then the last question of the second one is edited."""
     complete(request([_user(first)]) | fields, count, at=1)
@@ -358,6 +363,67 @@ def test_a_file_that_is_gone_leaves_room_for_the_text_behind_it(cfg):
     assert risk.projected_input_tokens >= 900_000
     # The cost can also come from the file, so the text does not count four times.
     assert risk.projected_input_tokens - risk.unreadable_input_tokens < 300_000
+
+
+@pytest.mark.parametrize("text, asks", [("edited", True), ("", True), (None, False)])
+def test_an_edited_question_can_keep_a_file_that_cost_more_than_its_allowance(cfg, text, asks):
+    """Office text can take more tokens than its size divided by four."""
+    raw = base64.b64encode(_office(b"x" * 160_000)).decode()
+    file = {"type": "file", "file": {"filename": "a.docx", "file_data": raw}}
+
+    def chat(*parts):
+        history = [_user("x" * 280_000), ANSWER, {"role": "user", "content": list(parts)}]
+        return {"model": "gpt-4o", "messages": history if parts else history[:1]}
+
+    complete(chat(), 70_000, at=1, provider="openai")
+    complete(chat(file, _text("read")), 118_000, at=2, provider="openai")
+    risk = run(
+        chat(*([_text("edited")] if text is None else [file, _text(text)])), cfg
+    ).decision.risk
+    if asks:
+        assert 117_990 <= risk.projected_input_tokens < 118_100
+        assert 70_000 <= risk.projected_input_tokens - risk.unreadable_input_tokens < 70_100
+    else:
+        assert risk.projected_input_tokens < 70_100
+
+
+@pytest.mark.parametrize("before, after", [([], []), ([2_000_000], []), ([], [100_000])])
+def test_a_file_that_stays_keeps_its_cost(cfg, before, after):
+    """It cost more than its allowance. The allowance of another file can hide that."""
+
+    def body(*sizes):
+        files = [_docx(size) for size in sizes]
+        new = [ANSWER, {"role": "user", "content": [*files, _text("read")]}] if sizes else []
+        return {"model": "gpt-4.1", "input": [_user("x" * 800_000), *new]}
+
+    complete(body(), 200_000, at=1, provider="openai")
+    complete(body(1_600_000, *before), 960_000, at=2, provider="openai")
+    complete(body(4), 200_020, at=3, provider="openai")
+    # A small new file cannot cost as much as the one that is gone.
+    assert run(body(4_000), cfg).kind == "forward"
+    outcome = run(body(1_600_000, *after), cfg)
+    assert outcome.kind == "block"
+    own = sum(after) // 4
+    assert 0 <= outcome.decision.risk.projected_input_tokens - 959_990 - own < 110
+
+
+@pytest.mark.parametrize("size", [1_600_000, 4_000_000])
+def test_the_text_of_a_file_can_cost_what_the_file_did(cfg, size):
+    """The size of an office file includes its markup, so the text alone looks cheap."""
+
+    def body(*parts):
+        new = [ANSWER, {"role": "user", "content": list(parts)}] if parts else []
+        return {"model": "gpt-4.1", "input": [_user("x" * 800_000), *new]}
+
+    complete(body(), 200_000, at=1, provider="openai")
+    complete(body(_docx(size)), 960_000, at=2, provider="openai")
+    # Less text than a quarter of that cost is another text.
+    less = body(_text("x" * 700_000))
+    assert run(less, cfg).kind == "forward"
+    assert usage_anchor.project(json.dumps(less).encode(), "gpt-4.1", "s").unreadable_tokens >= 0
+    risk = run(body(_text("x" * 1_600_000)), cfg).decision.risk
+    assert 959_990 <= risk.projected_input_tokens < 960_100
+    assert risk.unreadable_input_tokens >= 0
 
 
 def test_a_late_completion_of_an_older_turn_changes_nothing(cfg):
@@ -810,14 +876,42 @@ def test_a_quote_without_an_end_keeps_the_whole_sheet():
     assert media._first_rows(b'1,5"\n' + b"2,b\n" * 5_000) == (5 + 1_000 * 4,) * 2
 
 
+@pytest.mark.parametrize(
+    "header, cell",
+    [
+        ("a{}b", '"two\nlines"'),
+        ("a{}b", '"\nlines"'),
+        ("Tickets", '"two\nlines"'),
+        ("Tickets, 2026", '"""two"" long\nlines"'),
+    ],
+)
 @pytest.mark.parametrize("separator", [";", "\t", "|"])
-def test_a_separator_that_is_not_sure_gives_a_range(separator):
+def test_a_separator_that_is_not_sure_gives_a_range(separator, header, cell):
     """A reader that expects commas sees two rows here, and another one sees one."""
-    row = f'1{separator}"two\nlines"\n'.encode()
-    data = base64.b64encode(f"a{separator}b\n".encode() + row * 3_000).decode()
+    head = header.format(separator) + "\n"
+    row = f"1{separator}{cell}\n".encode()
+    data = base64.b64encode(head.encode() + row * 3_000).decode()
     part = {"type": "file", "file": {"filename": "a.csv", "file_data": data}}
     known, allowance = media.document_size(part, "gpt-4.1", anthropic=False)
-    assert (known, known + allowance) == ((4 + 500 * len(row)) // 4, (4 + 1_000 * len(row)) // 4)
+    least, most = (len(head) + rows * len(row) for rows in (500, 1_000))
+    assert (known, known + allowance) == (least // 4, most // 4)
+
+
+@pytest.mark.parametrize("end", [b"\n", b",3\n"])
+@pytest.mark.parametrize("text", [b"select 1;", b"two\nlines |", b'a ""word"";', b";", b'x;""y""'])
+def test_a_cell_that_ends_with_another_separator_is_no_doubt(text, end):
+    """A sheet of SQL queries has no second reading."""
+    row = b'1,"' + text + b'"' + end
+    assert media._first_rows(b"id,text\n" + row * 3_000) == (8 + 1_000 * len(row),) * 2
+
+
+def test_a_row_of_empty_cells_is_a_row():
+    """Rows of tabs behind the data counted as blank lines, so all of them were read."""
+    for separator in (b",", b"\t"):
+        row = separator * 5 + b"\n"
+        sheet = b"a" + row + b"1" * 200 + row * 30_000
+        assert media._first_rows(sheet) == (200 + 1 + 1_001 * len(row),) * 2
+        assert media._first_rows(row * 30_000) == (1_001 * len(row),) * 2
 
 
 def test_the_rows_are_those_of_the_csv_module(monkeypatch):
