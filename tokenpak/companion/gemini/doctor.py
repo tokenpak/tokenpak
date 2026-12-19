@@ -8,6 +8,7 @@ Exits 0 when all checks PASS or WARN; exits 1 if any check FAILs.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -19,10 +20,14 @@ from ._redact import redact_url
 from .clients import (
     AUTO_PRIORITY,
     CLIENT_ANTIGRAVITY,
+    CLIENT_AUTO,
     CLIENT_BINARIES,
+    CLIENT_ENV_VAR,
     CLIENT_GEMINI,
     CLIENT_LABELS,
+    find_antigravity_app,
     find_client_binary,
+    normalize_client_choice,
     resolve_paths,
     resolve_target_clients,
 )
@@ -48,9 +53,13 @@ def check_client_binary(
     client: str,
     *,
     environ: Mapping[str, str] | None = None,
-) -> tuple[bool, str]:
+) -> tuple[bool | str, str]:
     binary = find_client_binary(client, environ)
     if not binary:
+        if client == CLIENT_ANTIGRAVITY:
+            app = find_antigravity_app(environ)
+            if app:
+                return _WARN, f"{CLIENT_BINARIES[client]} not found (IDE/app config at {app})"
         return False, f"{CLIENT_BINARIES[client]} not found"
     try:
         result = subprocess.run(
@@ -201,6 +210,64 @@ def check_mcp_ping() -> tuple[bool, str]:
     return False, "no JSON-RPC response from MCP server"
 
 
+def _has_companion_config(
+    client: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True if *client* has any TokenPak or malformed companion config surface."""
+    mcp_state, _ = mcp_registration_state(client, environ=environ)
+    if mcp_state != "absent":
+        return True
+    if client == CLIENT_ANTIGRAVITY:
+        hook_state, _ = antigravity_hooks_state(environ=environ)
+    elif client == CLIENT_GEMINI:
+        hook_state, _ = gemini_hooks_state(environ=environ)
+    else:
+        hook_state = "absent"
+    if hook_state != "absent":
+        return True
+    try:
+        return bool(list_client_skills(client, environ=environ))
+    except OSError:
+        return False
+
+
+def _select_doctor_targets(
+    client: str | None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Resolve ``(inspected_clients, skipped_clients)`` for ``tokenpak gemini doctor``.
+
+    Under ``--client auto``, a config-only client whose CLI binary is absent
+    and whose config holds no TokenPak MCP/hooks/skills (for example, an
+    unrelated ``~/.gemini/settings.json`` created by another tool) is skipped
+    when another detected client is installed or configured. Explicit client
+    selection (``--client gemini``, ``--client all``, etc.) is never filtered.
+    """
+    env = os.environ if environ is None else environ
+    choice = normalize_client_choice(
+        client if client is not None else env.get(CLIENT_ENV_VAR),
+        allow_all=True,
+    )
+    targets = resolve_target_clients(client, environ=environ, include_config_only=True)
+    if choice != CLIENT_AUTO:
+        return targets, []
+    if not targets:
+        return list(AUTO_PRIORITY), []
+
+    active = [
+        c
+        for c in targets
+        if find_client_binary(c, environ) is not None or _has_companion_config(c, environ=environ)
+    ]
+    if active:
+        skipped = [c for c in targets if c not in active]
+        return active, skipped
+    return targets, []
+
+
 def run(
     *,
     client: str | None = None,
@@ -208,18 +275,17 @@ def run(
 ) -> int:
     """Run diagnostics for the selected/detected client(s) and print a report."""
     try:
-        targets = resolve_target_clients(client, environ=environ, include_config_only=True)
+        targets, skipped = _select_doctor_targets(client, environ=environ)
     except ValueError as exc:
         print(f"tokenpak gemini doctor: {exc}", file=sys.stderr)
         return 2
 
-    if not targets:
-        # Neither client detected yet — inspect both so the output clearly shows what is absent.
-        targets = list(AUTO_PRIORITY)
-
     paths = resolve_paths(environ)
     print("tokenpak gemini doctor:")
     print(f"  clients: {', '.join(CLIENT_LABELS[c] for c in targets)}")
+    if skipped:
+        skipped_labels = ", ".join(CLIENT_LABELS[c] for c in skipped)
+        print(f"  skipped (not installed): {skipped_labels} (no binary; TokenPak not configured)")
     print(f"  GEMINI.md: {paths.gemini_md}")
     if CLIENT_ANTIGRAVITY in targets:
         print(f"  antigravity config: {paths.antigravity_config_dir}")
