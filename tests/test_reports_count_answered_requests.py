@@ -19,7 +19,7 @@ import pytest
 from tokenpak.cli import _impl, fleet
 from tokenpak.cli.commands import cost, optimize, status
 from tokenpak.core._ledger_rows import answered_only, refused_requests
-from tokenpak.proxy import server
+from tokenpak.proxy import app_endpoints, server
 from tokenpak.proxy.cache_stats import _get_cache_stats_by_window
 from tokenpak.proxy.monitor import Monitor
 from tokenpak.telemetry import query_dsl
@@ -44,10 +44,10 @@ REFUSED = [
 ]
 
 
-def ledger(folder, rows):
-    folder.mkdir()
+def ledger(folder, rows, age=timedelta(seconds=5)):
+    folder.mkdir(exist_ok=True)
     monitor = Monitor(str(folder / "monitor.db"))
-    stamp = (datetime.now() - timedelta(seconds=5)).isoformat()
+    stamp = (datetime.now() - age).isoformat()
     with closing(sqlite3.connect(monitor.db_path)) as conn, conn:
         conn.executemany(
             "INSERT INTO requests (timestamp, session_id, endpoint, cache_origin, model, "
@@ -185,7 +185,9 @@ def test_the_status_screen_shows_how_many_requests_were_refused(tmp_path):
 def test_a_history_with_only_refused_requests_says_so(tmp_path, command):
     """Not "no traffic": the client does reach the proxy."""
     text = screen_text(ledger(tmp_path / "a", REFUSED), command)
-    assert "The provider refused all 6 requests" in text
+    minimal = getattr(command, "func", None) is status._run_minimal
+    refused = "no usage, 6 refused" if minimal else "The provider refused all 6 requests"
+    assert refused in text
     assert "no traffic" not in text and "No data available" not in text
     live = {"requests": 6, "refused_requests": 6, "start_time": 0}
     if getattr(command, "func", None) is status.run:
@@ -193,6 +195,33 @@ def test_a_history_with_only_refused_requests_says_so(tmp_path, command):
         assert "The provider refused all 6 requests" in text and "no traffic" not in text
     text = screen_text(ledger(tmp_path / "c", []), command)
     assert "refused" not in text
+
+
+def test_the_number_of_refused_requests_is_for_the_same_days(tmp_path):
+    monitor = ledger(tmp_path / "a", [*ANSWERED, *REFUSED])
+    ledger(tmp_path / "a", REFUSED[:2], age=timedelta(days=10))
+    for days, refused in ((1, 6), (30, 8)):
+        text = screen_text(monitor, partial(status.run, no_meme=True, days=days))
+        assert re.search(rf"Refused by provider +{refused} ", text), text
+
+
+def test_a_restart_with_only_refused_requests_keeps_the_history_on_the_screen(tmp_path):
+    live = {"requests": 3, "refused_requests": 3, "start_time": 0}
+    monitor = ledger(tmp_path / "a", ANSWERED)
+    text = screen_text(monitor, partial(status.run, no_meme=True), {"session": live})
+    assert "The provider refused all 3 requests" in text
+    assert re.search(r"Requests +0\n +Refused by provider +3 ", text)
+    assert "Models (all time)" in text and "claude-opus-5" in text
+    assert "Total saved" not in text
+
+
+def test_the_session_info_names_the_refused_requests(monkeypatch):
+    session = {"requests": 5, "refused_requests": 3, "input_tokens": 10}
+    handler = SimpleNamespace(server=SimpleNamespace(proxy_server=SimpleNamespace(session=session)))
+    sent = []
+    monkeypatch.setattr(app_endpoints, "_send_json", lambda _, code, body: sent.append(body))
+    app_endpoints._handle_session_info_get(handler)
+    assert (sent[0]["session"]["requests"], sent[0]["session"]["refused_requests"]) == (5, 3)
 
 
 def test_other_readers_of_the_counters_leave_refused_requests_out(monkeypatch):
