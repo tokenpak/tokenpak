@@ -6,7 +6,7 @@ This module reads the new part of that file, prices each answer with the same
 function as the proxy ledger, and stores the totals in ``budget.db``.
 
 The session in the file owns the totals. A subagent has its own file, but its
-hooks give the ID of the main session.
+hooks give the ID of the main session. A session can have more than one file.
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from tokenpak.models import estimate_cost
 
 __all__ = ["SessionUsage", "estimate_next", "record_usage"]
 
-SOURCE = "codex"
 _USUAL_WINDOW = 272_000
 
 
@@ -67,19 +66,21 @@ def record_usage(transcript: str, *, lock_wait_ms: int = 1000) -> SessionUsage |
     """
     directory = journal_write_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    connection = _sqlite.connect(directory / "budget.db")
+    connection = _sqlite.connect(directory / "budget.db", wait_ms=lock_wait_ms)
     try:
-        connection.execute(f"PRAGMA busy_timeout={int(lock_wait_ms)}")
         previous = _sqlite.transcript_state(connection, transcript)
         _, answers, state = read_transcript(Path(transcript), previous)
         if state != previous:
             # A file that Codex wrote anew has a new state, without totals.
             totals = state.setdefault("costs", {})
             changed = {_add(totals, answer) for answer in answers}
+            # After a revert, the session goes on in a new file. The requests
+            # in the old one were made too.
+            source = f"codex:{Path(transcript).name}"
             with _sqlite._write_transaction(connection):
                 _sqlite.ensure_costs_schema(connection)
                 if _sqlite.save_transcript_state(connection, transcript, state, previous=previous):
-                    _store(connection, state["session"], totals, changed)
+                    _store(connection, state["session"], source, totals, changed)
     finally:
         connection.close()
     last = state["last"]
@@ -93,6 +94,7 @@ def record_usage(transcript: str, *, lock_wait_ms: int = 1000) -> SessionUsage |
 def _store(
     connection: sqlite3.Connection,
     session_id: str,
+    source: str,
     totals: dict[str, dict[str, Any]],
     changed: set[str],
 ) -> None:
@@ -110,7 +112,7 @@ def _store(
                 row["cached"],
                 row["output"],
                 row["cost"],
-                SOURCE,
+                source,
             ),
         )
 
@@ -124,13 +126,15 @@ def estimate_next(
     from the cache. Without one, the size of the file must do, up to the size
     of a usual context window: a long file holds much more than one request.
     """
-    tokens = cached = 0
+    tokens = len(prompt) // 4
+    cached = 0
     if usage is not None:
-        tokens, cached = usage.context_tokens, usage.cached_tokens
+        tokens += usage.context_tokens
+        cached = usage.cached_tokens
     elif transcript:
         try:
-            tokens = min(Path(transcript).stat().st_size // 4, _USUAL_WINDOW)
+            tokens += Path(transcript).stat().st_size // 4
         except (OSError, ValueError):
             pass  # A new session has no file yet.
-    tokens += len(prompt) // 4
+        tokens = min(tokens, _USUAL_WINDOW)
     return tokens, estimate_cost(model, tokens, 0, min(cached, tokens))

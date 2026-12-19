@@ -218,8 +218,9 @@ COSTS_ESTIMATE_UPSERT_SQL = """
        OR NOT COALESCE(companion_costs.timestamp < 1e999, 0)
 """
 
-#: One row holds all that a client's session file reports for a session, a
-#: day and a model. ``source`` names the reader. Other rows have no source.
+#: One row holds all that one session file of a client reports for a day and a
+#: model. ``source`` names the reader and the file, because a session can have
+#: more than one file. Other rows have no source.
 COSTS_USAGE_INDEX_DDL = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_companion_costs_usage "
     "ON companion_costs(session_id, date, model, source) WHERE source IS NOT NULL"
@@ -287,6 +288,7 @@ def connect(
     timeout: float = 5.0,
     check_same_thread: bool = True,
     foreign_keys: bool = False,
+    wait_ms: int = BUSY_TIMEOUT_MS,
 ) -> sqlite3.Connection:
     """Open a companion database with concurrency-safe pragmas.
 
@@ -295,11 +297,12 @@ def connect(
     surfaces where WAL is impossible (read-only mounts) the connection
     still works with the rollback journal — and a WAL switch that loses a
     cross-process race is harmless because whichever opener succeeds
-    converts the file persistently for everyone.
+    converts the file persistently for everyone. ``wait_ms`` is the longest
+    wait for a lock, for a caller that has only a short time.
     """
     conn = sqlite3.connect(str(db_path), timeout=timeout, check_same_thread=check_same_thread)
     try:
-        conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+        conn.execute(f"PRAGMA busy_timeout={int(wait_ms)}")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         if foreign_keys:

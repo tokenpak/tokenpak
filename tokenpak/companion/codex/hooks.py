@@ -67,18 +67,29 @@ _STOP_HOOK = _HOOKS_DIR / "hooks_stop.sh"
 TOKENPAK_HOOK_MARKER = "tokenpak"
 
 _HOOK_RUNNER_MODULE = "tokenpak.companion.codex.hook_runner"
+# ASCII characters that a shell does not take as they are in a path.
+_SHELL_SPECIAL = re.compile(r"[^\w@%+=:,./~\x80-\U0010ffff-]")
 
 
 def _hook_command(event: str, script: Path, *, windows: bool = os.name == "nt") -> str:
     """The command that Codex gives to ``cmd /C`` or to ``$SHELL -lc``."""
     if windows:
         executable, *flags = python_spawn_prefix()
-        # Start the module, not its file: without the package, Python ends
-        # with 1 for a module but with 2 for a file, and 2 stops the prompt.
         if re.search(r"[^\w:\\/.~-]", executable):
             executable = f'"{executable}"'  # cmd also splits at & and (.
-        return " ".join([executable, "-X utf8", *flags, "-m", _HOOK_RUNNER_MODULE, event])
-    return f"bash {shlex.quote(str(script))}"
+        # Start the module, not its file: without the package, Python ends
+        # with 1 for a module but with 2 for a file, and 2 stops the prompt.
+        start = f"-m {_HOOK_RUNNER_MODULE}"
+        if "-P" not in flags:
+            # Python 3.10 would first look for modules in the user's project.
+            start = (
+                f'-c "import sys; sys.path.pop(0); from {_HOOK_RUNNER_MODULE} import main; '
+                'sys.exit(main())"'
+            )
+        return " ".join([executable, "-X utf8", *flags, start, event])
+    path = str(script)
+    # Most paths worked without quotes, and a new text needs a new approval.
+    return f"bash {shlex.quote(path) if _SHELL_SPECIAL.search(path) else path}"
 
 
 # Declarative event table — adding an event here is the only code touch

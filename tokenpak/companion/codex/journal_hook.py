@@ -8,6 +8,7 @@ source of conversation text; this writer never fabricates token or cost facts.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -17,7 +18,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from uuid import UUID
 
 # Shell hooks execute this packaged file with the launcher's interpreter. Bind
@@ -31,6 +32,7 @@ from tokenpak.status.binding import valid_session
 
 MAX_TRANSCRIPT_BYTES = 1024 * 1024 * 1024
 MAX_LINE_BYTES = 4 * 1024 * 1024
+HOOK_READ_BYTES = 256 * 1024 * 1024
 # Only these events carry a turn or its usage. All other records can be large
 # (tool output, pictures, the text after a compaction) and stay unread.
 _EVENTS = {b"task_started", b"task_complete", b"token_count"}
@@ -84,21 +86,29 @@ def _usage(value: object) -> dict[str, int] | None:
 
 def _new_state() -> dict[str, Any]:
     return {
+        "head": "",  # hash of the first record, to notice another file
         "offset": 0,  # the first byte that was not read
+        "partial": False,  # the file has more than one hook reads
         "session": "",  # the native ID in the first record of the file
         "started_at": None,
         "ancestors": [],
         "forked": False,
         "own_turns": [],
         "current": {},  # the turn at this place: ID, model, directory
-        "records": False,  # Codex writes a usage record for each request
+        "own_from": 0,  # place of the first record that is not from a parent
+        "continues": False,  # the history starts in another file
+        "record": None,  # usage record whose count has not come yet
         "total": None,  # usage of the session, as the last answer reports it
         "last": None,  # usage of the last answer alone
     }
 
 
 def read_transcript(
-    path: Path, state: dict[str, Any] | None = None, *, session_id: str | None = None
+    path: Path,
+    state: dict[str, Any] | None = None,
+    *,
+    session_id: str | None = None,
+    strict: bool = False,
 ) -> tuple[list[dict], list[dict], dict[str, Any]]:
     """Read one explicit native transcript from the place in *state*.
 
@@ -106,6 +116,11 @@ def read_transcript(
     the next read. Codex only adds to the file, so a later read starts where
     this one ends. *session_id* refuses the transcript of another session;
     without it, the first record names the session.
+
+    A hook has only seconds. So it reads a part of a very large file, and its
+    next call goes on there. It leaves out a record that it cannot read: Codex
+    ends a half line after a crash and continues behind it. *strict* refuses
+    both, for a user who recovers one file.
     """
     turns: list[dict] = []
     answers: list[dict] = []
@@ -115,20 +130,30 @@ def read_transcript(
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("Codex transcript must be a regular file")
-        if state is None or state.get("offset", 0) > info.st_size:
-            state = _new_state()  # A first read, or a file that was written anew.
+        head = hashlib.sha256(handle.readline(MAX_LINE_BYTES)).hexdigest()
+        if state is None or not _continues(handle, state, head):
+            state = {**_new_state(), "head": head}
         else:
             state = {**_new_state(), **copy.deepcopy(state)}
         if session_id is not None and state["session"] not in ("", session_id):
             raise ValueError("Codex transcript session does not match hook session")
-        if info.st_size - state["offset"] > MAX_TRANSCRIPT_BYTES:
+        if strict and info.st_size - state["offset"] > MAX_TRANSCRIPT_BYTES:
             raise ValueError("Codex transcript exceeds journal recovery read limit")
         handle.seek(state["offset"])
+        most = MAX_TRANSCRIPT_BYTES if strict else HOOK_READ_BYTES
         bytes_read = 0
+        state["partial"] = False
         while raw := handle.readline(MAX_LINE_BYTES + 1):
+            if bytes_read >= most:
+                state["partial"] = True
+                break
             length = len(raw)
             content = _CONTENT_RECORD.match(raw)
             skip = content is not None and content[1] not in _EVENTS
+            if not skip and length > MAX_LINE_BYTES:
+                if strict:
+                    raise ValueError("Codex transcript line exceeds journal read limit")
+                skip = True
             # Discard large tool/message bodies in bounded chunks. They cannot
             # register a session or certify a completed native turn.
             while skip and not raw.endswith(b"\n"):
@@ -136,21 +161,28 @@ def read_transcript(
                 if not raw:
                     break
                 length += len(raw)
-                if bytes_read + length > MAX_TRANSCRIPT_BYTES:
-                    break
-            bytes_read += length
-            if bytes_read > MAX_TRANSCRIPT_BYTES:
-                raise ValueError("Codex transcript exceeds journal recovery read limit")
-            if not skip and length > MAX_LINE_BYTES:
-                raise ValueError("Codex transcript line exceeds journal read limit")
             if not raw.endswith(b"\n"):
                 break  # The live writer may not have finished the final record.
+            bytes_read += length
             if not skip:
-                _apply(json.loads(raw), state, turns, answers, session_id)
+                try:
+                    _apply(json.loads(raw), state, turns, answers, session_id)
+                except (ValueError, TypeError, RecursionError):
+                    if strict or not state["session"]:
+                        raise  # Without its first record, a file has no owner.
             state["offset"] += length
     if not state["session"]:
         raise ValueError("Codex transcript has no matching native session metadata")
     return turns, answers, state
+
+
+def _continues(handle: BinaryIO, state: dict[str, Any], head: str) -> bool:
+    """Whether *state* belongs to this file. Codex can write a file anew, with more in it."""
+    offset = state.get("offset")
+    if state.get("head") != head or type(offset) is not int or offset < 1:
+        return False
+    handle.seek(offset - 1)
+    return handle.read(1) == b"\n"
 
 
 def _apply(
@@ -179,6 +211,9 @@ def _apply(
         if not valid_session(native_id):
             raise ValueError("Codex transcript has no valid native session ID")
         state["session"] = native_id
+        state["continues"] = payload.get("history_base") is not None
+        own_from = payload.get("subagent_history_start_ordinal")
+        state["own_from"] = own_from if type(own_from) is int else 0
         if valid_session(parent):
             state["forked"] = True
             if parent not in state["ancestors"]:
@@ -200,7 +235,8 @@ def _apply(
         return
     if kind == "token_usage_record":
         # The better source: it also has the requests that made a compaction.
-        state["records"] = True
+        # The count of the same request comes next.
+        state["record"] = _usage(payload.get("usage"))
         _add_answer(event, payload.get("usage"), payload.get("model"), state, answers)
         return
     if kind != "event_msg":
@@ -227,14 +263,19 @@ def _apply(
         last = _usage(info.get("last_token_usage")) if isinstance(info, dict) else None
         if total is None or last is None:
             return  # Only the rate limits, or a form that this reader does not know.
-        # A count is an answer only when the total grew by it. Codex also counts
-        # anew after a compaction, and repeats the last count of a session that
-        # it continues in a new file.
-        before = state["total"] or dict.fromkeys(total, 0)
-        grew = all(total[name] - before[name] == last[name] for name in _REQUEST_COUNTS)
-        if grew and last["total_tokens"] and not state["records"]:
+        # A count is an answer only when the total grew. Codex also counts anew
+        # after a compaction, and repeats the last count of a session that goes
+        # on in a new file.
+        before = state["total"]
+        if before is not None:
+            new = any(total[name] > before[name] for name in _REQUEST_COUNTS)
+        else:
+            new = not state["continues"] and all(
+                total[name] == last[name] for name in _REQUEST_COUNTS
+            )
+        if new and last["total_tokens"] and state["record"] != last:
             _add_answer(event, info["last_token_usage"], None, state, answers)
-        state["total"], state["last"] = total, last
+        state["total"], state["last"], state["record"] = total, last, None
 
 
 def _add_answer(
@@ -247,7 +288,9 @@ def _add_answer(
         return
     state["last"] = counts
     current = state["current"]
-    if state["forked"] and not current:
+    ordinal = event.get("ordinal")
+    inherited = type(ordinal) is int and ordinal < state["own_from"]
+    if inherited or (state["forked"] and not current):
         return  # The parent session made and recorded this request.
     try:
         stamp = _stamp(event)
@@ -266,7 +309,7 @@ def _stamp(record: dict) -> float:
 
 def transcript_turns(path: Path, session_id: str) -> tuple[list[dict], dict]:
     """Read a whole native transcript, refusing cross-session imports."""
-    turns, _, state = read_transcript(path, session_id=session_id)
+    turns, _, state = read_transcript(path, session_id=session_id, strict=True)
     return turns, _current(state)
 
 
@@ -306,8 +349,11 @@ def record(payload: dict, *, recover: bool = False) -> int:
     if transcript and (recover or event == "Stop"):
         if not recover:
             place = _saved_state(directory / "journal.db", transcript)
-        turns, _, state = read_transcript(Path(transcript), place, session_id=session_id)
-        current = _current(state)
+        turns, _, state = read_transcript(
+            Path(transcript), place, session_id=session_id, strict=recover
+        )
+        # The last turn that was read is not the last turn of a longer file.
+        current = {} if state["partial"] else _current(state)
     if event == "Stop" and not recover:
         # Stop is an observed turn boundary, not the end of the whole session.
         # It can run before task_complete has been flushed to the native log.
