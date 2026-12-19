@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tokenpak.proxy import circuit_breaker, monitor, server
+from tokenpak.proxy import circuit_breaker, monitor, router, server
 from tokenpak.proxy.spend_guard import usage_anchor
 from tokenpak.proxy.spend_guard.reservation import ReservationStore
 
@@ -236,6 +236,37 @@ def test_one_approval_is_enough_for_a_file_of_unknown_size(proxy_domain, stream,
     assert len(received) == 4
 
 
+def test_a_background_request_does_not_bring_the_question_back(proxy_domain):
+    """Claude Code asks for a suggested prompt behind each answer, with the same history."""
+    send, received, behavior = proxy_domain
+    behavior["usage"] = {"cache_read_input_tokens": 600}
+    history = [_user(_text("[TIP: allow=once] read this"), FILE_ID)]
+    assert send(messages=history)[0] == 200
+    for number in range(3):
+        history = [*history, {"role": "assistant", "content": "ok"}]
+        assert send(messages=[*history, _user(_text("suggest a prompt"))])[0] == 200
+        history = [*history, _user(_text(f"next {number}"))]
+        status, response, _ = send(messages=history)
+        assert status == 200, response
+
+
+@pytest.mark.parametrize("gateway", [False, True])
+def test_only_the_count_of_a_provider_settles_a_file(proxy_domain, monkeypatch, gateway):
+    """A gateway can count the text alone, so the guard asks again."""
+    send, _, behavior = proxy_domain
+    if gateway:  # added by the user in the configuration
+        behavior["url"] = "https://gateway.example/v1/messages"
+        hosts = router.INTERCEPT_HOSTS | {"gateway.example"}
+        monkeypatch.setattr(router, "INTERCEPT_HOSTS", hosts)
+        monkeypatch.setattr(server, "INTERCEPT_HOSTS", hosts)
+    behavior["usage"] = {"input_tokens": 600, "cache_read_input_tokens": 0}
+    history = [_user(_text("[TIP: allow=once] read this"), FILE_ID)]
+    assert send(messages=history)[0] == 200
+    assert bool(usage_anchor._ANCHORS) != gateway
+    history += [{"role": "assistant", "content": "ok"}, _user(_text("next"))]
+    assert send(messages=history)[0] == (402 if gateway else 200)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("scope", ["once", "session"])
 def test_one_directive_is_enough_for_a_file_of_unknown_size(proxy_domain, stream, scope):
@@ -267,8 +298,10 @@ def test_a_finished_chat_answer_sets_an_anchor(proxy_domain, stream, problem, ke
     assert usage_anchor.projection_floor(raw, "gpt-4.1", "fixture") == (600 if kept else 0)
 
 
-def test_a_changed_body_keeps_its_provider_and_model(proxy_domain, monkeypatch):
+@pytest.mark.parametrize("text", ["[TIP: reason=test] hello", "key AKIA" + "Q7" * 8])
+def test_a_changed_body_keeps_its_provider_and_model(proxy_domain, monkeypatch, text):
     """The router refused it because of the length that the client declared."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
     send, received, _ = proxy_domain
     routes = []
     route = server.ProviderRouter.route
@@ -278,9 +311,9 @@ def test_a_changed_body_keeps_its_provider_and_model(proxy_domain, monkeypatch):
         return routes[-1]
 
     monkeypatch.setattr(server.ProviderRouter, "route", record)
-    status, response, raw = send(text="[TIP: reason=test] hello")
+    status, response, raw = send(text=text)
     assert status == 200, response
-    assert len(received[0]) < len(raw)
+    assert len(received[0]) != len(raw)
     assert {(item.provider, item.model) for item in routes} == {("anthropic", MODEL)}
 
 
