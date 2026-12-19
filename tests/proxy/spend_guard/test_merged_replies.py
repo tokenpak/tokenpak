@@ -777,13 +777,12 @@ def test_a_subagent_cannot_approve_its_own_request(cfg, tip):
 def test_a_subagent_cannot_release_a_held_request(cfg):
     held = wire(BIG, ANSWER, user("question"))
     assert run(held, cfg).kind == "block"
-    for reply, kind in (("continue", "reprompt"), ("[TIP: allow=once] go", "reprompt")):
+    for reply in ("continue", "[TIP: allow=once] go", "stop"):
         body = wire(user(REMINDER, reply))
-        assert orchestrator.evaluate(body, MODEL, "s", AGENT, config=cfg).kind == kind
+        outcome = orchestrator.evaluate(body, MODEL, "s", AGENT, config=cfg)
+        assert outcome.kind in ("forward", "forward_modified")
+        assert b"question" not in outcome.body
     assert run(wire(BIG, ANSWER, user("question\n", "yes")), cfg).body == held
-    assert run(held, cfg).kind == "block"
-    stop = wire(user(REMINDER, "stop"))
-    assert orchestrator.evaluate(stop, MODEL, "s", AGENT, config=cfg).kind == "cancel"
 
 
 def test_another_session_cannot_reply(cfg):

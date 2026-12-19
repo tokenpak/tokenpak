@@ -110,7 +110,8 @@ class ContextApprovals:
         with self._connect() as conn:
             conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (key,))
 
-    def redeem(self, key: str, risk: RiskEstimate) -> bool:
+    def redeem(self, key: str, risk: RiskEstimate, keep: bool = False) -> bool:
+        """Use the grant for a request. One above its ``max`` ends it, except with ``keep``."""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT expires_at, max_tokens, remaining_cost FROM context_approvals WHERE scope_key = ?",
@@ -127,7 +128,8 @@ class ContextApprovals:
                 )
                 or (cost is not None and risk.projected_cost_usd > cost)
             ):
-                conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (key,))
+                if not keep:
+                    conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (key,))
                 return False
             if cost is not None:
                 conn.execute(
