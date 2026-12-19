@@ -12,7 +12,8 @@ from tokenpak.proxy.router import estimate_cost
     "model,reads,writes,expected",
     [
         ("claude-fable-5-1", 1_000_000, 0, 0.25),
-        ("gpt-5.6", 0, 1_000_000, 6.25),  # Registered alias for the catalog entry.
+        # Registered alias for the catalog entry, with its price for a long prompt.
+        ("gpt-5.6", 0, 1_000_000, 12.5),
         ("gpt-4o", 1_000_000, 0, 1.25),
         ("gpt-4o-mini", 1_000_000, 0, 0.075),
         ("gpt-4.1", 1_000_000, 0, 0.50),
@@ -27,6 +28,25 @@ from tokenpak.proxy.router import estimate_cost
 )
 def test_explicit_catalog_cache_prices(model, reads, writes, expected):
     assert estimate_cost(model, 1_000_000, 0, reads, writes) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "model, limit, low, high",
+    [
+        ("claude-haiku-5-5", 100_000, (0.10, 0.50, 0.01, 0.125), (0.50, 2.50, 0.05, 0.625)),
+        ("gpt-6.2-astra", 272_000, (8, 40, 0.40, 10), (16, 60, 0.80, 20)),
+        ("gpt-5.5", 272_000, (5, 30, 0.50, 6.25), (10, 45, 1, 12.5)),
+    ],
+)
+def test_a_prompt_over_the_limit_costs_more_for_all_its_tokens(model, limit, low, high):
+    for size, (fresh, output, read, write) in (
+        (limit, low),
+        (limit + 1, high),
+        (5_000_000, high),
+    ):
+        expected = (size - 90_000) * fresh + 1_000 * output + 80_000 * read + 10_000 * write
+        cost = estimate_cost(model, size, 1_000, 80_000, 10_000)
+        assert cost == pytest.approx(expected / 1_000_000)
 
 
 def test_explicit_zero_cache_prices_are_not_replaced_by_multipliers(monkeypatch):

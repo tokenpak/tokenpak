@@ -1147,7 +1147,17 @@ def test_new_text_behind_a_counted_file_is_not_priced_as_cached(cfg, limit):
     risk = outcome.decision.risk
     assert risk.projected_input_tokens == 390_001
     assert risk.current_context_tokens == 90_000
-    assert risk.projected_cost_usd > 1.5
+    # As cached input, the new text costs less than a tenth of this.
+    assert risk.projected_cost_usd > 1.2
+
+
+@pytest.mark.parametrize("words, rate", [(90_000, 0.1), (110_000, 0.5)])
+def test_a_prompt_over_the_limit_has_the_higher_price(words, rate):
+    body = {"model": "claude-haiku-5-5", "max_tokens": 1_000, "messages": [_user("x" * 4 * words)]}
+    risk = estimate(wire(body), "claude-haiku-5-5")
+    assert risk.rates == {"input": rate, "output": 5 * rate, "cached": rate / 10}
+    expected = risk.projected_input_tokens * rate + 1_000 * 5 * rate
+    assert risk.projected_cost_usd == pytest.approx(expected / 1_000_000, rel=1e-3)
 
 
 def test_small_files_by_id_settle_with_the_count_of_the_provider(cfg):

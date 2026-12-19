@@ -51,16 +51,21 @@ __all__ = [
 
 
 def get_rates(
-    model: str | None = None, *, context: PricingContext | None = None
+    model: str | None = None,
+    *,
+    context: PricingContext | None = None,
+    input_tokens: int | None = None,
 ) -> dict[str, float]:
     """Return ``{"input": X, "output": Y, "cached": Z}`` for a model.
 
+    ``input_tokens`` is the size of one prompt, cached tokens included. Some
+    models cost more per token above a size. Leave it out for a sum of requests.
     Scalar calls never raise and return sonnet-class defaults for unknown
     models. Context-aware calls reject ambiguous band definitions.
     """
     if not model:
         return {"input": 3.0, "output": 15.0, "cached": 0.30}
-    info = get_registry().resolve(model)
+    info = get_registry().resolve(model).for_prompt(input_tokens)
     band = info.rate_band_for(context)
     input_rate = band.input_per_mtok if band is not None else info.input_per_mtok
     output_rate = band.output_per_mtok if band is not None else info.output_per_mtok
@@ -81,9 +86,11 @@ def get_tier(model: str) -> int:
     return get_registry().resolve(model).tier
 
 
-def get_model_costs(model: str, *, context: PricingContext | None = None) -> dict[str, float]:
+def get_model_costs(
+    model: str, *, context: PricingContext | None = None, input_tokens: int | None = None
+) -> dict[str, float]:
     """Return ``{"input": X, "output": Y}`` — simplified form for fast-path callers."""
-    info = get_registry().resolve(model)
+    info = get_registry().resolve(model).for_prompt(input_tokens)
     band = info.rate_band_for(context)
     if band is not None:
         return {"input": band.input_per_mtok, "output": band.output_per_mtok}

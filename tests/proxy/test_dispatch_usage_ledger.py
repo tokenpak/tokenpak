@@ -228,7 +228,20 @@ def _start_test_proxy(
 
 @pytest.mark.needs_proxy
 @pytest.mark.timeout(120)
-def test_proxy_persists_explicit_catalog_cache_rates_in_both_wire_modes(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "model, cost",
+    [
+        # Independently derived from the published prices, for example
+        # 100 * $10/M + 20 * $50/M + 1M * $0.25/M = $0.252.
+        ("claude-fable-5-1", 0.252),
+        ("claude-opus-5-5", 0.2008),
+        # A prompt over 100,000 tokens: 100 * $0.50/M + 20 * $2.50/M + 1M * $0.05/M.
+        ("claude-haiku-5-5", 0.0501),
+    ],
+)
+def test_proxy_persists_explicit_catalog_cache_rates_in_both_wire_modes(
+    tmp_path, monkeypatch, model, cost
+):
     db = tmp_path / "cache-rates-monitor.db"
     with _usage_upstream("anthropic") as upstream:
         upstream_base = f"http://127.0.0.1:{upstream.server_port}"
@@ -241,7 +254,7 @@ def test_proxy_persists_explicit_catalog_cache_rates_in_both_wire_modes(tmp_path
                 (True, _ANTHROPIC_CACHE_SSE_BODY),
             ]:
                 payload = {
-                    "model": "claude-fable-5-1",
+                    "model": model,
                     "max_tokens": 32,
                     "messages": [{"role": "user", "content": "cache pricing probe"}],
                     "stream": stream,
@@ -266,9 +279,7 @@ def test_proxy_persists_explicit_catalog_cache_rates_in_both_wire_modes(tmp_path
     assert len(rows) == 2
     for row in rows:
         assert row[:4] == (100, 20, 1_000_000, 0)
-        # Independently derived from the published input/output/cache absolutes:
-        # 100 * $10/M + 20 * $50/M + 1M * $0.25/M = $0.252.
-        assert row[4] == pytest.approx(0.252)
+        assert row[4] == pytest.approx(cost)
         assert row[5:7] == ("provider_usage_rate_estimate", "seed")
     assert [row[7] for row in rows] == ["json", "sse"]
 
@@ -670,7 +681,7 @@ def test_cost_observation_uses_provider_counts_and_labels_price_provenance():
 
     inferred = _cost_observation(
         provider="openai",
-        model="gpt-6-sol",
+        model="gpt-unlisted",
         status_code=200,
         usage=_provider_usage_observation(
             "openai",
@@ -751,7 +762,7 @@ def test_custom_provider_can_declare_catalog_cost_policy(monkeypatch):
 
     observed = _cost_observation(
         provider=provider,
-        model="gpt-6-sol",
+        model="gpt-unlisted",
         status_code=200,
         usage=_provider_usage_observation(
             provider,
