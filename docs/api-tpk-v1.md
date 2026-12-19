@@ -114,7 +114,7 @@ confirmation still need their own complete, fresh inputs.
 Reservation and request metadata is retained for 30 days by default, or the
 rolling window if longer. For an unresolved reservation, the time starts when it
 expires. Cleanup happens during writes. Each table has a default limit of 100,000
-records. A full table first gives up the records that are older than the rolling
+records for each ledger. A full table first gives up the records that are older than the rolling
 window, and then refuses new admission. Configure `reservation_history_seconds` and
 `reservation_max_records` in the `spend_guard` block to change these limits.
 `reservation_ttl_seconds` defaults to 600; its environment override is

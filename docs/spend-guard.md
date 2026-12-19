@@ -78,13 +78,18 @@ and the log says so. Environment variables override the file, for example
 The token caps count the input and output tokens of finished requests. Input that
 the provider read from its cache is left out when the provider reported it, and a
 request that the provider refused counts as zero. A request that is still running
-counts with its full projected input and output. If a request reached the
-provider but its usage is not known, for example after a lost connection, the
+counts with its full projected input and output. If the proxy gets no answer to a
+request that reached the provider, for example after a lost connection, the
 projection stays counted for up to 10 minutes.
 
+After an answer, the numbers in the ledger count. An answer can come without its
+usage: a Chat Completions stream without `stream_options.include_usage`, or a
+stream that stops early. The ledger then has an estimate of the input and little
+or no output, so the caps do not see the output of that answer.
+
 With `reservations_enabled`, the reservation store checks every request and
-counts all input, cached input too. The same rules apply: a request with unknown
-usage counts with its projection for up to 10 minutes
+counts all input, cached input too. The same rules apply: a request without an
+answer counts with its projection for up to 10 minutes
 (`reservation_ttl_seconds`) and does not stop later requests. A request that
 runs longer than that time is not counted until it ends.
 

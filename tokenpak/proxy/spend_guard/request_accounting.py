@@ -338,8 +338,8 @@ class RequestAccounting:
             )
             self.price = price
         except (ValueError, TypeError, OverflowError):
-            # Preserve ordinary scalar telemetry with no receipt. Durable
-            # monetary admission and native eligibility reject unpriced rows.
+            # Preserve ordinary scalar telemetry with no receipt. The guard
+            # snapshot rejects unpriced rows.
             return None
         return price
 
@@ -405,7 +405,8 @@ class RequestAccounting:
         if self.store is None or self._finished:
             return
         try:
-            if self.ref is not None and self.attempts == 0:
+            strict = self.config.accounting_basis == "provider_tokens"
+            if self.ref is not None and self.attempts <= (0 if strict else self.unreached):
                 self.store.release_unsent(self.ref)
             self.store.finish_request(self.coverage_id)
             self._finished = True

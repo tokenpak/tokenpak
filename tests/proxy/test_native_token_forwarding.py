@@ -80,6 +80,8 @@ def domain(tmp_path, monkeypatch, request, forwarding_proxy):
         received.append((bytes(request.content), dict(request.headers)))
         entered.set()
         assert release.wait(10)
+        if behavior.get("not_reached"):
+            raise httpx.ConnectError("not reached")
         if behavior.get("status"):
             return httpx.Response(behavior["status"], json={"error": "synthetic refusal"})
         usage = {
@@ -348,6 +350,20 @@ def test_retry_budget_does_not_reuse_one_token_reservation(domain, monkeypatch):
     assert len(domain[3]) == 1
     result = snapshot(domain)
     assert result[0] == 503 or not result[2]["token_coverage_complete"]
+
+
+def test_a_failed_connection_ends_the_request_and_keeps_its_hold(domain):
+    domain[6]["not_reached"] = True
+    assert send(domain)[0] >= 500
+    deadline = time.monotonic() + 5
+    with sqlite3.connect(domain[1]) as conn:
+        # The request ends behind its answer.
+        while not conn.execute(
+            "SELECT 1 FROM budget_guard_coverage WHERE ended_at IS NOT NULL"
+        ).fetchall():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert conn.execute("SELECT status FROM budget_reservations").fetchall() == [("active",)]
 
 
 def test_partial_native_stream_cannot_complete_token_coverage(domain):

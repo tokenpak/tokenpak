@@ -315,19 +315,23 @@ def _maintain_history(
             "(SELECT reservation_id FROM budget_reservations WHERE ledger_key=? "
             "AND CASE WHEN status IN ('settled', 'released') THEN settled_at "
             "ELSE expires_at END < ? LIMIT 1000)",
-            "SELECT COUNT(*) FROM (SELECT 1 FROM budget_reservations LIMIT ?)",
+            "SELECT COUNT(*) FROM (SELECT 1 FROM budget_reservations WHERE ledger_key=? LIMIT ?)",
         ),
         (
             "DELETE FROM budget_guard_coverage WHERE coverage_id IN "
             "(SELECT coverage_id FROM budget_guard_coverage WHERE ledger_key=? "
             "AND COALESCE(ended_at, started_at) < ? LIMIT 1000)",
-            "SELECT COUNT(*) FROM (SELECT 1 FROM budget_guard_coverage LIMIT ?)",
+            "SELECT COUNT(*) FROM (SELECT 1 FROM budget_guard_coverage WHERE ledger_key=? LIMIT ?)",
         ),
     ):
         for cutoff in cutoffs:
-            deleted += conn.execute(prune_sql, (ledger_key, cutoff)).rowcount
-            size = conn.execute(count_sql, (max_records,)).fetchone()[0]
-            if size < max_records:
+            pruned = full = True
+            while full and pruned:  # a limit that was lowered can need many steps
+                pruned = conn.execute(prune_sql, (ledger_key, cutoff)).rowcount
+                deleted += pruned
+                size = conn.execute(count_sql, (ledger_key, max_records)).fetchone()[0]
+                full = size >= max_records
+            if not full:
                 break
         else:
             raise ReservationUnavailable("reservation metadata capacity exhausted")
@@ -760,7 +764,7 @@ class ReservationStore:
             )
 
     def release_unsent(self, ref: ReservationRef) -> bool:
-        """Release only when the owning request has not attempted a provider send."""
+        """Release only when the provider did not get the owning request."""
         if ref.store_path != str(self.path) or ref.ledger_key != self.ledger_key:
             raise ValueError("reservation reference belongs to another accounting scope")
         with closing(_private_connection(self.path, write=True)) as conn:

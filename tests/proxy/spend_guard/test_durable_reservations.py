@@ -666,8 +666,56 @@ def test_a_full_store_first_gives_up_what_no_cap_needs(domain, state):
     for _ in range(2):
         assert _reserve(store, caps=_caps(per_fleet_max_cost_usd=100))[0]
     assert len(_rows(store)) == 3
+    with sqlite3.connect(store.path) as conn:  # the snapshot needs all of the window
+        conn.execute(
+            "UPDATE budget_reservations SET status='released', settled_at=?", (time.time() - 60,)
+        )
     with pytest.raises(ReservationUnavailable, match="capacity"):
         _reserve(store)
+
+
+def test_a_lowered_limit_removes_all_old_records_at_once(domain):
+    store, _ = domain
+    _reserve(store)
+    old = time.time() - 90_000
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE budget_reservations SET status='released', expires_at=?, settled_at=?",
+            (old, old),
+        )
+        names = [row[1] for row in conn.execute("PRAGMA table_info(budget_reservations)")]
+        values = [f"{name} || '-' || n" if name == "reservation_id" else name for name in names]
+        conn.execute(
+            "WITH RECURSIVE count(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM count WHERE n < 2500) "
+            f"INSERT INTO budget_reservations ({', '.join(names)}) "  # noqa: S608
+            f"SELECT {', '.join(values)} FROM budget_reservations, count"
+        )
+    store.max_records = 10
+    assert _reserve(store)[0]
+    assert len(_rows(store)) < 10
+
+
+def test_the_records_of_another_ledger_do_not_fill_the_store(domain):
+    store, _ = domain
+    for _ in range(2):
+        _reserve(store)
+        store.begin_request("session-a", "instance-a")
+    store.max_records = 2
+    with sqlite3.connect(store.path) as conn:
+        for table in ("budget_reservations", "budget_guard_coverage"):
+            conn.execute(f"UPDATE {table} SET ledger_key='another'")  # noqa: S608
+    assert _reserve(store)[0]
+    store.begin_request("session-a", "instance-a")
+
+
+def test_the_age_of_a_finished_request_starts_at_its_end(domain):
+    store, _ = domain
+    store.begin_request("session-a", "instance-a")
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE budget_guard_coverage SET started_at=0, ended_at=?", (time.time(),))
+    store.begin_request("session-a", "instance-a")
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM budget_guard_coverage").fetchone() == (2,)
 
 
 def test_capacity_refuses_without_discarding_unresolved_history(domain):
