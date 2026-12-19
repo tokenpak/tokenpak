@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -410,3 +411,17 @@ def test_a_full_proxy_still_answers(proxy):
 
 def test_open_files_is_a_share():
     assert 0 <= readiness._open_files() < 1
+
+
+@pytest.mark.parametrize("counted, names, share", [(50, None, 0.5), (0, 20, 0.2)])
+def test_the_names_of_the_open_files_are_read_only_without_a_count(
+    monkeypatch, counted, names, share
+):
+    system = SimpleNamespace(
+        stat=lambda _path: SimpleNamespace(st_size=counted),
+        listdir=lambda _path: range(names),  # fails for None
+    )
+    limits = SimpleNamespace(RLIMIT_NOFILE=7, getrlimit=lambda _name: (100, 100))
+    monkeypatch.setattr(readiness, "os", system)
+    monkeypatch.setitem(sys.modules, "resource", limits)
+    assert readiness._open_files() == share
