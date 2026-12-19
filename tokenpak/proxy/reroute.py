@@ -699,7 +699,7 @@ def _cache_terms(
             # A write costs normal input. Without a lower price for cached input, there is no cache.
             pricing = get_pricing(name)
             read = pricing.cache_read_per_mtok if pricing is not None else None
-            cached = read is not None and read < pricing.input_per_mtok
+            cached = pricing is not None and read is not None and read < pricing.input_per_mtok
             return _CacheTerms(default_seconds, 1.0, cached)
         return _CacheTerms(*_CACHE_LIFETIMES["12h" if requested == "12h" else "30m"], True)
     if provider == "google":
