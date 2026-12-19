@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 
 import pytest
 
-from tokenpak.proxy.spend_guard import orchestrator, session_state, usage_anchor
+from tokenpak.proxy.spend_guard import audit, orchestrator, session_state, usage_anchor
 from tokenpak.proxy.spend_guard.intent import Intent, human_block, parse_intent
 from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
 from tokenpak.proxy.spend_guard.provider_answer import render
@@ -516,7 +517,13 @@ def test_the_note_in_a_reply_to_an_expired_hold_is_kept(cfg, monkeypatch):
     assert run(wire(BIG, ANSWER, user("Q")), cfg).kind == "block"
     later(monkeypatch, 700)
     outcome = run(wire(BIG, ANSWER, user("Q", '[TIP: reason="more"] next')), cfg)
-    assert (outcome.kind, outcome.tip.reason) == ("block", "more")
+    assert outcome.kind == "block"
+    audit.flush_audit_queue()
+    with sqlite3.connect(cfg.audit_db_path) as db:
+        (tip,) = db.execute(
+            "SELECT tip_directive_json FROM spend_guard_audit ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert json.loads(tip)["reason"] == "more"
 
 
 def test_cancel_with_text_approves_nothing(cfg):
