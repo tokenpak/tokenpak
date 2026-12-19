@@ -16,7 +16,8 @@ from decimal import Decimal
 from math import isfinite
 from typing import Any, Optional
 
-from tokenpak.telemetry._spend_report import SpendView, spend_view
+from tokenpak.telemetry._spend_report import SpendView as _SpendView
+from tokenpak.telemetry._spend_report import spend_view as _spend_view
 from tokenpak.telemetry.budget import BudgetTracker
 from tokenpak.telemetry.budget import read_spend_window as _read_spend_window
 
@@ -46,9 +47,10 @@ class BurnRateAnalysis:
     data_points: int = 0  # how many records contributed
     start_date: Optional[date] = None
     end_date: Optional[date] = None
-    source: str = "budget.db"
-    observed_days: Optional[int] = None  # days since the first record, at most the window
+    source: Optional[str] = "budget.db"  # None when no store has a record
+    observed_days: Optional[int] = None  # days since the first request, at most the window
     unpriced: int = 0  # requests without a usable cost, not part of the totals
+    unpriced_before: int = 0  # the same in the period that the trend compares with
 
     def __post_init__(self) -> None:
         # Retain the historical runtime tolerance for callers that explicitly
@@ -78,16 +80,20 @@ def get_burn_rate(
     start = stop - timedelta(days=window_days)
     previous = start - timedelta(days=window_days)
     if tracker is None:
-        with spend_view(2 * window_days, today=today, ledger=False) as view:
+        with _spend_view(2 * window_days, today=today, ledger=False) as view:
             if view.summary.rows:
                 return _from_requests(view, previous, start, today, window_days)
+            read = "monitor.db" if view.summary.source == "monitor" else None
     source = tracker.iter_spend_window if tracker is not None else _read_spend_window
     boundary = start.isoformat()
     total = prior = Decimal(0)
     models: dict[str, Decimal] = {}
     activities: dict[str, Decimal] = {}
     count = 0
+    if tracker is not None:
+        read = "budget.db"
     for row in source(previous, stop):
+        read = "budget.db"
         if not isfinite(row["cost_usd"]):
             raise _UnreportableSpend(
                 "Recorded spend includes an amount that is not a finite number."
@@ -109,29 +115,32 @@ def get_burn_rate(
         models,
         activities,
         window_days=window_days,
-        observed_days=window_days,
         data_points=count,
         start_date=start,
         end_date=today,
+        source=read,
     )
 
 
 def _from_requests(
-    view: SpendView, previous: date, start: date, today: date, window_days: int
+    view: _SpendView, previous: date, start: date, today: date, window_days: int
 ) -> BurnRateAnalysis:
     """The same comparison on the requests that the proxy recorded."""
     boundary = start.isoformat()
     total = prior = Decimal(0)
     models: dict[str, Decimal] = {}
     activities: dict[str, Decimal] = {}
-    priced = unpriced = 0
-    first = view.first_day() or boundary
+    priced = unpriced = priced_before = unpriced_before = 0
     for row in view.by_day_and_label():
-        cost = Decimal(str(row["cost_usd"]))
+        # The sum of floats can be off in the last digits, and an alert compares it.
+        cost = Decimal(str(round(row["cost_usd"], 10)))
+        without = row["requests"] - row["priced"] - row["failed"]
         if row["day"] < boundary:
             prior += cost
+            priced_before += row["priced"]
+            unpriced_before += without
             continue
-        unpriced += row["requests"] - row["priced"] - row["failed"]
+        unpriced += without
         if not row["priced"]:
             continue
         priced += row["priced"]
@@ -140,10 +149,18 @@ def _from_requests(
         models[model] = models.get(model, 0) + cost
         activities[activity] = activities.get(activity, 0) + cost
     # A history that starts inside the window says nothing about the days before.
-    since = max(start, date.fromisoformat(first))
+    first = view.first_day() or boundary
+    since = max(start, date.fromisoformat(first)) if first > boundary else start
+    # Two periods can be compared when both are complete: the first day can be a part
+    # of a day, and at most one request in ten has no price.
+    comparable = (
+        first < previous.isoformat()
+        and unpriced * 9 <= priced
+        and unpriced_before * 9 <= priced_before
+    )
     return _analysis(
         total,
-        prior if first <= previous.isoformat() else Decimal(0),
+        prior if comparable else Decimal(0),
         models,
         activities,
         window_days=window_days,
@@ -153,6 +170,7 @@ def _from_requests(
         end_date=today,
         source="monitor.db",
         unpriced=unpriced,
+        unpriced_before=unpriced_before,
     )
 
 
@@ -163,17 +181,18 @@ def _analysis(
     activities: dict[str, Decimal],
     *,
     window_days: int,
-    observed_days: int,
+    observed_days: Optional[int] = None,
     **fields: Any,
 ) -> BurnRateAnalysis:
-    """Averages and projection over the days that the history covers."""
+    """Averages and projection over the days that the history covers, or the window."""
+    days = observed_days or window_days
     trend = float((total - prior) * 100 / prior) if window_days >= 7 and prior else None
     analysis = BurnRateAnalysis(
         window_days=window_days,
         total_cost=float(total),
-        daily_avg=float(total / observed_days),
-        weekly_avg=float(total * 7 / observed_days),
-        monthly_projection=float(total * 30 / observed_days),
+        daily_avg=float(total / days),
+        weekly_avg=float(total * 7 / days),
+        monthly_projection=float(total * 30 / days),
         week_over_week_trend=trend,
         by_model={key: float(value) for key, value in models.items()},
         by_activity={key: float(value) for key, value in activities.items()},
@@ -213,6 +232,8 @@ def format_burn_rate_display(analysis: BurnRateAnalysis, threshold: Optional[flo
     Returns:
         Formatted string for console output
     """
+    from tokenpak.cli._spend import display_field
+
     lines = []
 
     if analysis.data_points == 0:
@@ -254,6 +275,10 @@ def format_burn_rate_display(analysis: BurnRateAnalysis, threshold: Optional[flo
         lines.append(
             f"Growth trend:    {arrow}{abs(trend):>6.1f}% vs prior {analysis.window_days} days"
         )
+        if analysis.unpriced_before:
+            lines.append(
+                f"  The prior days have {analysis.unpriced_before:,} without a cost estimate."
+            )
 
     # Model breakdown (top 3)
     if analysis.by_model:
@@ -263,17 +288,18 @@ def format_burn_rate_display(analysis: BurnRateAnalysis, threshold: Optional[flo
         total = sum(analysis.by_model.values())
         for model, cost in sorted_models[:3]:
             pct = (cost / total * 100) if total > 0 else 0
-            lines.append(f"  {model:<35} ${cost:>7.2f} ({pct:>5.1f}%)")
+            lines.append(f"  {display_field(model):<35} ${cost:>7.2f} ({pct:>5.1f}%)")
 
     # Activity breakdown
     if set(analysis.by_activity) - {"other"}:
         lines.append("")
         lines.append("Cost breakdown by activity:")
         total = sum(analysis.by_activity.values())
-        for activity, cost in sorted(
-            analysis.by_activity.items(), key=lambda x: x[1], reverse=True
-        ):
+        ranked = sorted(analysis.by_activity.items(), key=lambda x: x[1], reverse=True)
+        for activity, cost in ranked[:10]:
             pct = (cost / total * 100) if total > 0 else 0
-            lines.append(f"  {activity:<35} ${cost:>7.2f} ({pct:>5.1f}%)")
+            lines.append(f"  {display_field(activity):<35} ${cost:>7.2f} ({pct:>5.1f}%)")
+        if len(ranked) > 10:
+            lines.append(f"  ... and {len(ranked) - 10} more (--json shows all)")
 
     return "\n".join(lines)

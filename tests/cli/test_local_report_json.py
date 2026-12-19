@@ -396,13 +396,63 @@ def test_forecast_spreads_spend_over_days_without_requests(tmp_path):
     assert report(tmp_path, "forecast", "--period", "90d")["observed_days"] == 61
 
 
-@pytest.mark.parametrize("first, trend", [(13, 100), (14, 100), (12, None)])
+@pytest.mark.parametrize("first, trend", [(13, None), (14, 100), (12, None)])
 def test_forecast_compares_only_with_a_complete_period(tmp_path, first, trend):
     rows = [(day(n), "m", 200, 10.0, RATE) for n in (0, 6, first)]  # both ends of the period
     if first == 14:
         rows.append((day(7), "m", 200, 10.0, RATE))
     seed_requests(tmp_path, *rows)
     assert report(tmp_path, "forecast")["week_over_week_trend"] == trend
+
+
+@pytest.mark.parametrize(
+    "now, before, trend", [((9, 1), (9, 1), 0), ((10, 0), (9, 2), None), ((9, 2), (10, 0), None)]
+)
+def test_forecast_compares_only_periods_with_prices(tmp_path, now, before, trend):
+    """A week on a subscription, and then a week at list prices, is no growth."""
+    rows = [(day(20), "m", 200, 1.0, RATE)]
+    for age, (priced, unpriced) in ((1, now), (8, before)):
+        rows += [(day(age), "m", 200, 1.0, RATE)] * priced
+        rows += [(day(age), "m", 200, None, "subscription_billed_cost_unknown")] * unpriced
+        rows += [(day(age), "m", 429, None, RATE)] * 5
+    seed_requests(tmp_path, *rows)
+    data = report(tmp_path, "forecast")
+    assert data["week_over_week_trend"] == trend
+    assert (data["unpriced"], data["unpriced_before"]) == (now[1], before[1])
+    # Equal labels on one day are still separate requests.
+    assert data["data_points"] == now[0]
+    text = run_cli(tmp_path, "forecast")
+    assert ("The prior days have 1 without a cost estimate." in text) is (trend is not None)
+
+
+@pytest.mark.parametrize("ages, source", [(None, None), ((15, 20), "monitor.db")])
+def test_forecast_without_data_names_the_store_that_it_read(tmp_path, ages, source):
+    if ages:
+        seed_requests(tmp_path, *[(day(age), "m", 200, 5.0, RATE) for age in ages])
+    data = report(tmp_path, "forecast")
+    assert (data["available"], data["source"], data["observed_days"]) == (False, source, None)
+
+
+def test_a_projection_at_the_alert_is_not_over_it(tmp_path):
+    """The float sum of these amounts gives a projection of 9.000000000000002."""
+    rows = [(day(n), "m", 200, cost, RATE) for n in range(7) for cost in (0.1, 0.2)]
+    seed_requests(tmp_path, *rows, (day(30), "m", 200, 1.0, RATE))
+    assert report(tmp_path, "forecast", "--alert", "9")["alert_exceeded"] is False
+    assert report(tmp_path, "forecast", "--alert", "8.99")["alert_exceeded"] is True
+
+
+def test_forecast_prints_short_and_clean_labels(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "monitor.db")) as conn, conn:
+        conn.execute("CREATE TABLE requests (timestamp, model, agent_id, estimated_cost)")
+        conn.executemany(
+            "INSERT INTO requests VALUES (?, ?, ?, ?)",
+            [(day(0), "m\x1b[31m\nfake", f"agent\n{n:02}", n + 1) for n in range(12)],
+        )
+    text = run_cli(tmp_path, "forecast")
+    assert "\x1b" not in text and "\nfake" not in text
+    assert "agent\\n11" in text and "agent\\n02" in text and "agent\\n01" not in text
+    assert "... and 2 more" in text and "Based on 1 day of history." in text
+    assert len(report(tmp_path, "forecast")["by_activity"]) == 12
 
 
 def test_forecast_of_requests_without_a_price(tmp_path):
