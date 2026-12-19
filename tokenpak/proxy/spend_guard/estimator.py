@@ -215,6 +215,12 @@ def measure(body_json: dict[str, Any], model: str) -> InputSize:
     return size
 
 
+def answer_count(body_json: dict[str, Any]) -> int:
+    """How many answers the request asks for. Each one has its own output limit."""
+    answers = body_json.get("n")
+    return answers if type(answers) is int and answers > 1 else 1
+
+
 def structural_tokens(body_json: dict[str, Any], model: str) -> tuple[int, int, int]:
     """Return total/cached/fresh input. Allowances count as fresh input."""
     size = measure(body_json, model)
@@ -289,9 +295,7 @@ def estimate(
         or body_json.get("max_completion_tokens")
         or _DEFAULT_OUTPUT_TOKENS
     )
-    answers = body_json.get("n")
-    if type(answers) is int and answers > 1:
-        projected_output *= answers
+    projected_output *= answer_count(body_json)
 
     # Pricing — always dynamic (per ``feedback_always_dynamic``). Some
     # models cost more per token above a prompt size.

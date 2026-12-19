@@ -3,7 +3,9 @@
 
 import base64
 import json
+import math
 import sqlite3
+import zipfile
 from contextlib import closing
 from email.message import Message
 from io import BytesIO
@@ -20,6 +22,8 @@ from tokenpak.proxy.spend_guard import usage_anchor
 from tokenpak.proxy.spend_guard._gemini import streams
 from tokenpak.proxy.spend_guard.estimator import estimate, measure
 from tokenpak.proxy.spend_guard.intent import approval_fingerprint, approval_turn
+from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
+from tokenpak.proxy.spend_guard.request_accounting import RequestAccounting
 from tokenpak.proxy.spend_guard.tip_header import parse_and_strip_tip_header
 from tokenpak.proxy.streaming import iter_sse_events
 
@@ -80,6 +84,10 @@ def proxy(tmp_path, monkeypatch):
             },
         }
         url, raw = str(request.url), json.dumps(answer).encode()
+        if "/chat/" in url:
+            choice = {"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}
+            usage = {"prompt_tokens": counted[0], "completion_tokens": 10, "total_tokens": 1}
+            return httpx.Response(200, json={"choices": [choice], "usage": usage})
         if ":generateContent" in url:
             return httpx.Response(200, json=answer)
         kind, raw = (
@@ -206,6 +214,32 @@ def test_stored_content_that_the_request_names_stays_in_the_count(proxy, stored,
     assert proxy.send(user("another"), **stored)[0] == status
 
 
+@pytest.mark.parametrize("name", ["cachedContent", "cached_content"])
+def test_the_count_of_stored_content_is_only_for_requests_that_name_it(proxy, name):
+    """The request after it can have the same conversation, with the stored text in it."""
+    proxy.counted[0] = 9_500
+    assert proxy.send(user("What is in it?"), **{name: "a"})[0] == 200
+    question, text = user("What is in it?"), "word " * 2_400  # 3,000 tokens
+    proxy.counted[0] = 5
+    assert proxy.send(question, model("hi"), user(text), **{name: "a"})[0] == 402
+    for request in ([question, model("hi"), user(text)], [user(text), model("ok"), question]):
+        assert proxy.send(*request, **{name: "b"})[0] == 200
+        assert proxy.send(*request)[0] == 200
+    # A count without stored content is good for each of them.
+    proxy.counted[0] = 9_500
+    assert proxy.send(user("hello"))[0] == 200
+    assert proxy.send(user("hello"), model("hi"), user("next"), **{name: "b"})[0] == 402
+
+
+def test_a_chat_request_to_google_has_its_count_too(proxy):
+    url = f"{HOST}/v1beta/openai/chat/completions"
+    proxy.counted[0] = 9_500
+    question = {"role": "user", "content": "hello"}
+    messages = [question, {"role": "assistant", "content": "hi"}, question]
+    assert proxy.send(url=url, model=MODEL, messages=[question])[0] == 200
+    assert proxy.send(url=url, model=MODEL, messages=messages)[0] == 402
+
+
 def test_the_output_limit_of_the_request_counts():
     def output(**options):
         body = json.dumps({"contents": [user("a")], "generationConfig": options}).encode()
@@ -218,11 +252,16 @@ def test_the_output_limit_of_the_request_counts():
         options = {"maxOutputTokens": value, "candidateCount": value}
         assert tokens(contents=[user("word " * 400)], generationConfig=options) == (501, 0)
     assert output(maxOutputTokens="inf") > 1_000_000
+    for value in (10**400, "1e400"):  # more than a float can hold
+        assert output(maxOutputTokens=value) in (output(), 10**9)
+    assert output(maxOutputTokens=77, candidateCount=2) == 154
     assert output(maxOutputTokens=77, candidateCount=3) == 231
     assert output(candidateCount=3) == 3 * output(candidateCount=1) == 3 * output()
 
 
-@pytest.mark.parametrize("answers, factor", [(3, 3), (1, 1), (0, 1), (-2, 1), ("3", 1), (None, 1)])
+@pytest.mark.parametrize(
+    "answers, factor", [(3, 3), (2, 2), (1, 1), (0, 1), (-2, 1), ("3", 1), (None, 1)]
+)
 def test_each_answer_of_a_chat_request_counts(answers, factor):
     body = {"model": "gpt-5.5", "messages": [], "max_completion_tokens": 77, "n": answers}
     assert estimate(json.dumps(body).encode(), "gpt-5.5").projected_output_tokens == 77 * factor
@@ -243,6 +282,52 @@ def test_only_the_text_of_the_user_holds_a_directive(proxy):
     for role in ("user", "function", None):
         assert proxy.send(user(LARGE), model(call), {**user(result), "role": role})[0] == 402
     assert proxy.sent == []
+
+
+@pytest.mark.parametrize("role", ["function", "tool", "system", "assistant", "MODEL", 1])
+@pytest.mark.parametrize("text", ["yes", "[TIP: allow=once] go"])
+def test_only_the_user_approves(proxy, role, text):
+    assert proxy.send(user(LARGE))[0] == 402
+    assert proxy.send(user(LARGE), {**user(text), "role": role})[0] == 402
+    assert proxy.sent == []
+    plain, other = (tokens(contents=[{**user(LARGE), "role": name}]) for name in ("user", role))
+    assert 0 <= other[0] - plain[0] < 5
+
+
+def test_the_result_of_a_function_does_not_repeat_an_earlier_yes(proxy):
+    call, result = {"functionCall": {"name": "a"}}, {"functionResponse": {"name": "a"}}
+    request = [user("yes"), model(call), {**user(result), "role": "function"}]
+    assert proxy.send(user(LARGE))[0] == 402
+    assert proxy.send(*request)[0] == 402
+    assert proxy.sent == []
+
+
+@pytest.mark.parametrize("role", [None, "", "user"])
+def test_the_user_approves(proxy, role):
+    assert proxy.send(user(LARGE))[0] == 402
+    assert proxy.send(user(LARGE), {**user("yes"), "role": role})[0] == 200
+
+
+@pytest.mark.parametrize("option", ["generationConfig", "generation_config"])
+def test_a_reservation_has_the_output_of_each_answer(option):
+    def reserved(body):
+        guard, taken = object.__new__(RequestAccounting), []
+        guard.config = SpendGuardConfig(reservations_enabled=True)
+        guard.session_id, guard.agent_id, guard.owner_id = "s", "", "o"
+        guard.store = SimpleNamespace(
+            reserve=lambda **values: (None, taken.append(values["projection"]))
+        )
+        headers = {"X-TokenPak-Session": "s"}
+        assert guard.admit(json.dumps(body).encode(), MODEL, "r", headers) is None
+        return taken[0].output_tokens
+
+    for limit in (1_000, "1000", 1_000.0):
+        options = {"maxOutputTokens": limit, "candidateCount": 8}
+        assert reserved({"contents": [user("hi")], option: options}) == 8_000
+    unlimited = {"contents": [user("hi")]}
+    assert reserved({**unlimited, option: {"maxOutputTokens": None}}) == reserved(unlimited) > 8_000
+    chat = {"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 1_000}
+    assert (reserved(chat), reserved({**chat, "n": 8})) == (1_000, 8_000)
 
 
 def test_a_content_without_a_role_is_of_the_user(proxy):
@@ -304,6 +389,12 @@ def test_a_field_with_null_is_not_set():
     assert tokens(contents=[user(part)]) == (516, 0)
     part = {"inlineData": None, "inline_data": image}
     assert tokens(contents=[user(part)]) == (516, 0)
+    assert tokens(contents=[user({"text": ""})]) == (1, 0)
+    text = "word " * 400
+    for thought in (1, "true"):
+        assert tokens(contents=[model({"text": text, "thought": thought})]) == (500, 0)
+    for thought in (False, {}, None):  # The names of the fields count too.
+        assert 500 < tokens(contents=[model({"text": text, "thought": thought})])[0] < 504
 
 
 def png(width, height):
@@ -317,6 +408,15 @@ PDF = (
     b"3 0 obj<</Type/Page/Parent 2 0 R>>endobj\n4 0 obj<</Type/Page/Parent 2 0 R>>endobj\n"
     b"trailer<</Root 1 0 R>>\n%%EOF"
 )
+
+
+def office(size):
+    """A text file of this size, and a picture."""
+    file = BytesIO()
+    with zipfile.ZipFile(file, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/document.xml", "a" * size)
+        archive.writestr("word/media/image1.png", bytes(size))
+    return file.getvalue()
 
 
 PAGES = (516, 258), (1_120, 560)
@@ -339,7 +439,10 @@ PAGES = (516, 258), (1_120, 560)
             *PAGES,
         ),
         ("text/plain", b"word " * 400, (500, 0), (500, 0)),
-        ("application/zip", b"\0" * 400, (0, 258_000), (0, 560_000)),
+        ("application/zip", b"\0" * 400, (0, 400), (0, 400)),
+        ("application/zip", bytes(2**20), (0, 258_000), (0, 560_000)),
+        ("application/vnd.openxmlformats", office(40_000), (0, 10_000), (0, 10_000)),
+        ("application/zip", b"PK\0", (0, 258_000), (0, 560_000)),
         ("audio/wav", bytes(192_000), (10, 1_526), (10, 1_526)),
         ("video/mp4", bytes(192_000), (0, 1_536), (0, 1_536)),
         ("image/png", None, (0, 6_192), (1_120, 0)),
@@ -396,6 +499,33 @@ def test_the_resolution_of_a_file(level, image, page):
             del part["mediaResolution"]
 
 
+@pytest.mark.parametrize(
+    "clip, seconds, frames",
+    [
+        ({"startOffset": "1200s", "endOffset": "1500s"}, 300, 1),
+        ({"start_offset": "0s", "end_offset": "10.3s"}, 10.3, 1),
+        ({"endOffset": "60s", "fps": 5}, 60, 5),
+        ({"endOffset": "60s", "fps": 0.5}, 60, 0.5),
+        ({"fps": 24}, 3_600, 24),
+        ({"startOffset": "1200s"}, 3_600, 1),
+        ({"startOffset": "60s", "endOffset": "60s"}, 3_600, 1),
+        ({"startOffset": None, "endOffset": "a", "fps": 0}, 3_600, 1),
+        ("a", 3_600, 1),
+        (None, 3_600, 1),
+    ],
+)
+def test_the_part_of_a_video_that_the_model_gets(clip, seconds, frames):
+    for field in ("videoMetadata", "video_metadata"):
+        part = {"fileData": {"mimeType": "Video/MP4", "fileUri": "https://example.com/a"}}
+        part[field] = clip
+        for level, older, newer in (("LOW", 66, 70), ("MEDIUM", 258, 70), ("HIGH", 258, 280)):
+            options = {"mediaResolution": f"MEDIA_RESOLUTION_{level}"}
+            for name, frame in ((MODEL, older), ("gemini-3-pro", newer)):
+                expected = math.ceil(seconds * (32 + frames * frame))
+                size = tokens(name, contents=[user(part)], generationConfig=options)
+                assert size == (0, expected)
+
+
 def test_both_alphabets_of_a_file():
     data = PDF.replace(b"%%EOF", bytes(range(256)) * 8 + b"\n" + b"%%EOF")
     assert len(data) % 3
@@ -404,11 +534,12 @@ def test_both_alphabets_of_a_file():
         assert tokens(contents=[user(part)]) == (516, 0)
 
 
-@pytest.mark.parametrize("cut", [0, 1, 40])
-def test_a_list_of_events_that_is_not_complete(cut):
-    raw = json.dumps([{"usageMetadata": {"promptTokenCount": 5}}, {"candidates": []}]).encode()
-    events = list(iter_sse_events(b"\n" + raw[: len(raw) - cut]))
-    assert len(events) == (0 if cut else 2)
+@pytest.mark.parametrize("cut, complete", [(0, 2), (1, 2), (2, 1), (20, 1), (40, 0), (63, 0)])
+def test_a_list_of_events_that_is_not_complete(cut, complete):
+    raw = json.dumps([{"usageMetadata": {"promptTokenCount": 5}}, {"candidates": []}])
+    raw = raw[: len(raw) - cut].replace("}, {", "}\t\r\n,\r\n{")
+    events = list(iter_sse_events(b"\n" + raw.encode()))
+    assert len(events) == complete and all(events)
 
 
 def test_the_view_changes_nothing_in_the_request():
@@ -472,3 +603,8 @@ def test_the_form_of_a_stream():
 def test_the_model_of_the_body_counts_first():
     route = ProviderRouter().route(PLAIN, {}, b'{"model": "another"}')
     assert route.model == "another"
+
+
+def test_the_answer_of_the_guard_has_the_model_of_the_body_first(proxy):
+    answer = json.loads(proxy.send(user("[TIP: estimate]"), model="another")[1])
+    assert answer["modelVersion"] == "another"

@@ -53,7 +53,8 @@ The formulas below follow provider documentation retrieved on December 18, 2026:
   sets. For earlier models the pages do not agree. So 258 tokens count as input,
   and the rest of the tiles (258 tokens each) as an allowance. The side of a tile
   is the short side of the image divided by 1.5, from 256 to 768 pixels. `LOW` is
-  64 tokens and `MEDIUM` is 256.
+  64 tokens and `MEDIUM` is 256
+  ([API reference](https://ai.google.dev/api/generate-content)).
 
 If patch rounding degenerates for an extremely narrow image, the estimate uses
 the selected cap. The caps bound an estimate; they do not certify that an image
@@ -74,9 +75,15 @@ Gemini counts 560 tokens for each PDF page, or the number of the selected
 resolution, and 258 tokens before Gemini 3. Sound in the request is an allowance
 by its size. A video is an allowance too, and so is sound, a PDF or an earlier
 model's image with an address: one hour of sound or video, 1,000 pages, or 24
-tiles. A longer video can cost more. Google bills the thought signatures that a
-client sends back, and does not publish their size: the allowance is one token for
-each 4 characters. The text of `cachedContent` counts from the first answer on.
+tiles. A longer video can cost more. If `videoMetadata` has an end, only the
+seconds up to it count, with the `fps` of the request (Google's default is one
+frame for each second). Google does not publish the size of the thought signatures
+that a client sends back: the allowance is one token for each 4 characters.
+
+The text of `cachedContent` counts from the first answer on, for requests that name
+the same content. A request without that name has its text in it, so the guard does
+not use the count of the earlier one. The same rule applies to a stored `prompt` of
+OpenAI and to an `item_reference`.
 
 The built-in PDF reader takes the page count from the page tree, also when the
 tree is inside a compressed object stream. It reads files of up to 32 MiB and up
