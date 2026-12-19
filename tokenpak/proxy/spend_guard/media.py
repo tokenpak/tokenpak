@@ -26,6 +26,7 @@ import re
 import struct
 import zlib
 from collections.abc import Iterator
+from itertools import pairwise
 from typing import Any
 
 __all__: list[str] = []
@@ -48,7 +49,8 @@ _AUDIO_BYTES_PER_TOKEN = 125
 _AUDIO_MOST_BYTES_PER_TOKEN = 19_200
 _UNKNOWN_AUDIO_TOKENS = 25_000_000 // _AUDIO_BYTES_PER_TOKEN  # a file of 25 MB
 _OFFICE_FILE_PARTS = 10_000
-_UNKNOWN_IMAGE = 2048, 2048
+_UNKNOWN_IMAGE = 4240, 2832  # a photo of 12 megapixels
+_PDF_IMAGE = 2048, 2048
 _SHEET_ROWS = 1_000  # OpenAI reads no more of each sheet
 
 
@@ -281,11 +283,29 @@ def audio_size(block: dict[str, Any]) -> tuple[int, int]:
     return known, size // _AUDIO_BYTES_PER_TOKEN - known
 
 
+def _pdf_name(name: str) -> bytes:
+    """Pattern for a PDF name. Each character can be written as ``#`` and its code."""
+    return b"/" + b"".join(b"(?:%c|#(?i:%02x))" % (ord(c), ord(c)) for c in name) + rb"(?![\w#.+-])"
+
+
+_PDF_NUMBER = rb"\s*\+?(\d{1,9})\b(?!\s+\d+\s+R\b)"
+_PDF_TYPE = _pdf_name("Type") + rb"\s*"
+_PDF_COMMENT = re.compile(_PDF_TYPE + b"%")  # can hide the type
+_PDF_OBJECT = re.compile(rb"(?<!\d)\d{1,10}\s+\d{1,5}\s+obj\b")
+_PDF_STREAM = re.compile(_PDF_TYPE + _pdf_name("ObjStm"))
+_PDF_TREE = re.compile(_PDF_TYPE + _pdf_name("Pages"))
+_PDF_LEAF = re.compile(_PDF_TYPE + _pdf_name("Page"))
+_PDF_PARENT = re.compile(_pdf_name("Parent"))
+_PDF_COUNT = re.compile(_pdf_name("Count") + _PDF_NUMBER)
+_PDF_N = re.compile(_pdf_name("N") + _PDF_NUMBER)
+_PDF_FIRST = re.compile(_pdf_name("First") + _PDF_NUMBER)
+_PDF_TABLE = re.compile(rb"[\d\s]*")
+
+
 def _pdf_sections(raw: bytes) -> Iterator[bytes]:
     """The content of each object, in one pass also when ends are missing."""
-    start = re.compile(rb"(?<!\d)\d{1,10}\s+\d{1,5}\s+obj\b")
     position = 0
-    while match := start.search(raw, position):
+    while match := _PDF_OBJECT.search(raw, position):
         end = raw.find(b"endobj", match.end())
         if end < 0:
             return
@@ -293,81 +313,93 @@ def _pdf_sections(raw: bytes) -> Iterator[bytes]:
         position = end + len(b"endobj")
 
 
-def _pdf_objects(raw: bytes) -> tuple[list[bytes], bool]:
-    """Dictionaries of a PDF's objects, and whether all of them were readable.
+def _pdf_trees(raw: bytes) -> tuple[list[bytes], int] | None:
+    """The page tree dictionaries of a PDF, and the number of page objects.
 
-    Files since PDF 1.5 keep most objects inside compressed object streams. Of
-    those, only streams with a part of the page tree are returned.
+    Files since PDF 1.5 keep most objects inside compressed object streams.
+    None when a part is unreadable: it can hold a newer page tree than the one
+    that the file shows.
     """
-    objects: list[bytes] = []
-    complete = True
-    streams = 0
+    if _PDF_COMMENT.search(raw):
+        return None
+    trees: list[bytes] = []
+    leaves = sum(1 for _ in _PDF_LEAF.finditer(raw))
+    streams = shown = 0
     budget = min(_PDF_OBJECT_BYTES, _PDF_TABLE_BYTES + _PDF_OBJECT_RATIO * len(raw))
     tables = _PDF_TABLE_BYTES
     for section in _pdf_sections(raw):
         dictionary, marker, data = section.partition(b"stream")
-        if not re.search(rb"/Type\s*/ObjStm\b", dictionary):
-            objects.append(dictionary)
+        if not _PDF_STREAM.search(dictionary):
+            if _PDF_TREE.search(dictionary):
+                trees.append(dictionary)
+                shown += 1
             continue
         streams += 1
-        count = re.search(rb"/N\s+(\d{1,9})\b(?!\s+\d+\s+R)", dictionary)
-        first = re.search(rb"/First\s+(\d{1,9})\b(?!\s+\d+\s+R)", dictionary)
-        filters = re.findall(rb"/(\w+Decode)\b", dictionary)
+        count = _PDF_N.search(dictionary)
+        first = _PDF_FIRST.search(dictionary)
+        filters = re.findall(rb"/([\w#]+Decode)\b", dictionary)
         predictor = re.search(rb"/Predictor\s+(?!1\b)", dictionary)
         if not (marker and count and first) or predictor or filters not in ([], [b"FlateDecode"]):
-            complete = False
-            continue
+            return None
         data = data[2:] if data.startswith(b"\r\n") else data[1:]
         if filters:
             inflate = zlib.decompressobj()
             try:
                 data = inflate.decompress(data, budget)
             except zlib.error:  # damaged or encrypted
-                complete = False
-                continue
-            complete = complete and inflate.eof
+                return None
+            if not inflate.eof:
+                return None
             budget = max(1, budget - len(data))
-        if not re.search(rb"/Type\s*/Pages\b", data):
+        if not _PDF_TABLE.fullmatch(data, 0, int(first[1])) or _PDF_COMMENT.search(data):
+            return None  # for example encoded in a way that the dictionary hides
+        expected = sum(1 for _ in _PDF_TREE.finditer(data))
+        if filters:
+            leaves += sum(1 for _ in _PDF_LEAF.finditer(data))
+        else:
+            shown += expected
+        if not expected:
             continue
         tables -= int(first[1])
         if tables < 0:
-            complete = False
-            break
+            return None
         header = data[: int(first[1])].split()[: 2 * int(count[1])]
         try:
             starts = sorted({int(first[1]) + int(value) for value in header[1::2]})
         except ValueError:
-            complete = False
-            continue
-        objects.extend(
-            data[start:end] for start, end in zip(starts, [*starts[1:], len(data)], strict=True)
-        )
-    # A file that is cut off can hold a stream without its end.
-    return objects, complete and streams == len(re.findall(rb"/Type\s*/ObjStm\b", raw))
+            return None
+        items = (data[a:b] for a, b in pairwise([*starts, len(data)]))
+        found = [item for item in items if _PDF_TREE.search(item)]
+        if len(found) != expected:
+            return None
+        trees += found
+    # An object without its end is not in a section.
+    if streams != sum(1 for _ in _PDF_STREAM.finditer(raw)):
+        return None
+    if shown != sum(1 for _ in _PDF_TREE.finditer(raw)):
+        return None
+    return trees, leaves
 
 
 def _pdf_pages(raw: bytes) -> tuple[int, int]:
-    """Least and most pages by the root of the page tree, 0 when it cannot be read.
+    """Least and most pages by the root of the page tree, 0 when it is unknown.
 
-    An unreadable object stream can hold a newer page tree than the one that
-    the file shows, so the count needs all of them. An old revision or an
-    attached file gives a second root.
+    An old revision or an attached file gives a second root.
     """
     if len(raw) > _PDF_BYTES or b"%%EOF" not in raw[-1024:]:
         return 0, 0
-    objects, complete = _pdf_objects(raw)
-    if not complete:
+    found = _pdf_trees(raw)
+    if found is None:
         return 0, 0
-    roots: list[int] = []
-    others = [0]
-    for dictionary in objects:
-        if re.search(rb"/Type\s*/Pages\b", dictionary):
-            count = re.search(rb"/Count\s+(\d{1,9})\b(?!\s+\d+\s+R)", dictionary)
-            if count:
-                is_root = not re.search(rb"/Parent\b", dictionary)
-                (roots if is_root else others).append(int(count[1]))
-    # A branch of the tree says only how many pages there are at least.
-    return (min(roots), max(roots)) if roots else (max(others), max(others))
+    trees, leaves = found
+    roots = []
+    for tree in trees:
+        count = _PDF_COUNT.search(tree)
+        if not count:  # stored elsewhere
+            return 0, 0
+        if not _PDF_PARENT.search(tree):
+            roots.append(int(count[1]))
+    return (min(roots), max(*roots, leaves)) if roots else (0, 0)
 
 
 def _named(names: list[object], *endings: str) -> bool:
@@ -378,6 +410,19 @@ def _named(names: list[object], *endings: str) -> bool:
 def _is_pdf(raw: bytes, names: list[object]) -> bool:
     """Whether a file is a PDF. Readers accept other bytes in front of its header."""
     return b"%PDF-" in raw[:1024] or _named(names, "pdf")
+
+
+def _first_rows(raw: bytes) -> bytes:
+    """The header and the rows of a sheet that OpenAI reads. A quoted cell can hold line ends."""
+    rows = quotes = position = 0
+    while rows <= _SHEET_ROWS:
+        end = raw.find(b"\n", position)
+        if end < 0:
+            return raw
+        quotes += raw.count(b'"', position, end)
+        rows += quotes % 2 == 0
+        position = end + 1
+    return raw[:position]
 
 
 def _office_bytes(raw: bytes) -> int | None:
@@ -408,7 +453,7 @@ def _pdf_page(model: str, detail: object, *, anthropic: bool) -> tuple[int, int]
     if detail not in ("low", "high"):
         newer = _openai_version(model.lower().rsplit("/", 1)[-1]) >= (5, 6)
         detail = "high" if newer else "low"
-    image = _openai_image_tokens(None, model, detail)
+    image = _openai_image_tokens(_PDF_IMAGE, model, detail)
     if _openai_rules(model, detail)[0] == "unknown":
         return 0, PDF_TEXT_TOKENS_PER_PAGE + image
     # The guide gives no text size, and a page can have none.
@@ -434,8 +479,8 @@ def document_size(block: dict[str, Any], model: str, *, anthropic: bool) -> tupl
     if raw and not _is_pdf(raw, names):
         # OpenAI reads only the text of other files.
         if b"\0" not in raw:
-            if _named(names, "csv", "tsv", "tab-separated-values"):
-                raw = b"\n".join(raw.split(b"\n", _SHEET_ROWS + 1)[: _SHEET_ROWS + 1])
+            if is_openai_model(model) and _named(names, "csv", "tsv", "tab-separated-values"):
+                raw = _first_rows(raw)
             return len(raw) // 4, 0
         if not raw.startswith(b"PK"):
             return 0, min(len(raw), UNKNOWN_PDF_PAGES * page)

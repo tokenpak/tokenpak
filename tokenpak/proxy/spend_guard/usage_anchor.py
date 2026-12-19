@@ -17,14 +17,16 @@ __all__: list[str] = []
 
 _LOCK = threading.Lock()
 _MAX_ANCHORS = 256
-# One session can hold several conversations at a time: a main one and its subagents.
-_MAX_CONVERSATIONS = 8
+# One session can hold several conversations at a time: a main one, its subagents
+# and requests that a client sends in the background. Each keeps some earlier
+# counts, because the next question can continue any of them.
+_MAX_SESSION_ANCHORS = 128
+_MAX_CONVERSATION_ANCHORS = 8
 # Text costs up to about four times the character estimate (code, CJK scripts).
 # More than that means tokens that the request did not show.
 _MAX_SCALE = 4.0
-# The estimate is never this many times too high. A lower count comes from a
-# gateway that does not count files, or that does not count at all.
-_MAX_OVERESTIMATE = 8
+# No request is this large.
+_LARGEST_COUNT = 1_000_000_000
 _TEXT_TYPES = ("text", "input_text", "output_text")
 
 
@@ -166,6 +168,19 @@ def _continued(anchors: tuple[UsageAnchor, ...], known: dict[int, _Prefix]) -> l
     ]
 
 
+def _surplus(chain: list[UsageAnchor]) -> UsageAnchor | None:
+    """The anchor to drop from a full conversation: the one closest to its neighbors.
+
+    The first one and the last one stay, so the anchors cover the whole
+    conversation. A request that branched off early still finds a near one.
+    """
+    if len(chain) < _MAX_CONVERSATION_ANCHORS:
+        return None
+    chain = sorted(chain, key=lambda item: item.history_count)
+    gaps = [after.history_count - before.history_count for before, after in zip(chain, chain[2:])]
+    return chain[gaps.index(min(gaps)) + 1]
+
+
 def _shape(body: bytes) -> tuple[dict[str, Any], str, list[Any]]:
     parsed = json.loads(body)
     if not isinstance(parsed, dict):
@@ -199,15 +214,29 @@ def _refers_to_stored_input(parsed: dict[str, Any], history: list[Any]) -> bool:
     )
 
 
-def _counts_files(anchor: UsageAnchor) -> bool:
-    """Whether the count is high enough to include the files of that request.
+def _ratio(anchor: UsageAnchor) -> tuple[float, float]:
+    """How far the estimate of a request was off, as a range when it held unknown sizes."""
+    return (
+        anchor.input_tokens / max(1, anchor.estimated_tokens + anchor.unreadable_tokens),
+        anchor.input_tokens / max(1, anchor.estimated_tokens),
+    )
 
-    A file of unknown size has at least one page.
+
+def _appended(anchors: tuple[UsageAnchor, ...], anchor: UsageAnchor, added: int) -> tuple[int, int]:
+    """Input of the part behind a count, and the uncertain part on top.
+
+    A longer request that completed later (before a rewind, or in the
+    background) can have held the same text. How far its estimate was off then
+    says more about the text than the estimate does.
     """
-    from .media import UNKNOWN_PDF_PAGES
-
-    least = anchor.estimated_tokens + anchor.unreadable_tokens // UNKNOWN_PDF_PAGES
-    return anchor.input_tokens * _MAX_OVERESTIMATE >= least
+    later = [
+        _ratio(item)
+        for item in anchors
+        if item.started_at > anchor.started_at and item.history_count > anchor.history_count
+    ]
+    low, high = max(later, key=lambda ratio: ratio[1], default=(1.0, 1.0))
+    expected = math.ceil(added * min(max(low, 1.0), _MAX_SCALE))
+    return expected, math.ceil(added * min(max(high, 1.0), _MAX_SCALE)) - expected
 
 
 def _other_history(anchor: UsageAnchor, current: int, *, refers: bool) -> tuple[int, int]:
@@ -220,8 +249,7 @@ def _other_history(anchor: UsageAnchor, current: int, *, refers: bool) -> tuple[
     most = anchor.input_tokens + current
     low, high, hidden = 1.0, _MAX_SCALE, refers
     if not anchor.stored_history:
-        low = anchor.input_tokens / max(1, anchor.estimated_tokens + anchor.unreadable_tokens)
-        high = anchor.input_tokens / max(1, anchor.estimated_tokens)
+        low, high = _ratio(anchor)
         # Tokens that the last request did not show can come back in this one.
         hidden = hidden or low > _MAX_SCALE
     expected = max(current, min(math.ceil(current * min(low, _MAX_SCALE)), most))
@@ -264,7 +292,7 @@ def _observed_input(usage: Mapping[str, object], provider: str) -> int:
         if type(value) is not int or value < 0:
             return 0
         total += value
-    return total
+    return total if total <= _LARGEST_COUNT else 0
 
 
 def record_completed(
@@ -278,9 +306,11 @@ def record_completed(
 ) -> None:
     """Observe a successfully completed provider response, never estimates.
 
+    Only the providers themselves count every file, so the count of a gateway or
+    a custom provider is not used.
+
     Missing/invalid usage leaves the existing anchors intact. A completion
-    replaces the anchor of the conversation that it continues, and a late
-    completion of an older request replaces no newer one.
+    replaces the anchor of the same history, unless that one is newer.
     """
     if (
         not session_id
@@ -314,14 +344,15 @@ def record_completed(
     )
     with _LOCK:
         anchors = _ANCHORS.get(key, ())
-        earlier = _continued(anchors, prefixes)
-        newer = [old for old in earlier if old.started_at > started_at]
-        if any(old.history_count == count for old in newer):
+        chain = _continued(anchors, prefixes)
+        same = next((old for old in chain if old.history_count == count), None)
+        if same and same.started_at > started_at:
             return
-        kept = [old for old in anchors if old not in earlier or old in newer]
+        dropped = same or _surplus(chain)
+        kept = [old for old in anchors if old is not dropped]
         kept.append(anchor)
         kept.sort(key=lambda item: item.started_at)
-        _ANCHORS[key] = tuple(kept[-_MAX_CONVERSATIONS:])
+        _ANCHORS[key] = tuple(kept[-_MAX_SESSION_ANCHORS:])
         _ANCHORS.move_to_end(key)
         while len(_ANCHORS) > _MAX_ANCHORS:
             _ANCHORS.popitem(last=False)
@@ -333,8 +364,7 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
     A matching prefix is established with a digest, not retained content.
 
     - The request continues a known conversation: what the provider counted for
-      it, plus the estimate of the appended part. A count that is too low to
-      include the files of the request does not replace their estimate.
+      it, plus the estimate of the appended part.
     - The history was rewritten (compaction, cleared tool results), or belongs
       to another conversation of the session (a subagent): the old count says
       nothing about this request, and the provider receives only what the
@@ -366,10 +396,10 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
         added, files, unreadable = _size({field: rest}, model)
         overhead, _, _ = _size({**parsed, field: []}, model)
         added += max(0, overhead - anchor.overhead_tokens)
-        if _counts_files(anchor):
-            return Projection(anchor.input_tokens + added, unreadable, files, anchor.input_tokens)
-        _, _, unreadable = _size(parsed, model)
-        return Projection(anchor.input_tokens + added, unreadable)
+        added, uncertain = _appended(anchors, anchor, added)
+        return Projection(
+            anchor.input_tokens + added, unreadable + uncertain, files, anchor.input_tokens
+        )
     current, _, unreadable = _size(parsed, model)
     refers = _refers_to_stored_input(parsed, history)
     expected, uncertain = _other_history(latest, current, refers=refers)

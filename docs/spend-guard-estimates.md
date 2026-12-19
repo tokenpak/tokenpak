@@ -21,8 +21,8 @@ Images count wherever they occur: as top-level content, inside Anthropic
 
 The proxy reads bounded PNG, JPEG, GIF and WebP headers without decoding pixels.
 It does not fetch URLs or file IDs. If dimensions are unavailable, it uses the
-cost of an image of 2,048 x 2,048 pixels for the selected model and detail level
-as an [allowance](#sizes-that-the-request-does-not-show).
+cost of a photo of 12 megapixels (4,240 x 2,832) for the selected model and detail
+level as an [allowance](#sizes-that-the-request-does-not-show).
 
 The formulas below follow provider documentation retrieved on December 18, 2026:
 
@@ -63,13 +63,16 @@ tokenizer.
 
 The built-in PDF reader takes the page count from the page tree, also when the
 tree is inside a compressed object stream. It reads files of up to 32 MiB and up
-to 64 MiB of decompressed object streams, and does not render pages. URLs, file
-IDs and PDFs with a part that it cannot read (damaged, encrypted, or encoded in
-another way) get an allowance of 600 pages, the largest page limit in the
-Anthropic guide.
+to 64 MiB of decompressed object streams, and does not render pages. If a file
+shows more than one page tree or more page objects than its tree (an old revision,
+an attached file), the lowest number counts as input and the rest as an allowance.
+URLs, file IDs and PDFs with a part that the reader does not know (damaged,
+encrypted, encoded in another way, a page count that is stored in another object)
+get an allowance of 600 pages, the largest page limit in the Anthropic guide.
 
 Plain-text document sources and other text files count as text. OpenAI reads the
-first 1,000 rows of a CSV or TSV file, so only those count. An office file gets
+first 1,000 rows of a CSV or TSV file, so for its models only the header and those
+rows count. A quoted cell can hold line ends. An office file gets
 an allowance for its decompressed content without pictures, four bytes per token.
 Other binary files get an allowance of one token per byte.
 
@@ -86,8 +89,9 @@ request itself.
 
 After the first completed answer, the provider's count replaces the allowance
 for the rest of the conversation. The allowance comes back when the history is
-rewritten with the file still in it, after a proxy restart, and when the count
-is too low to include the file (a gateway that counts text only).
+rewritten with the file still in it, and after a proxy restart. Only the counts
+of Anthropic and OpenAI themselves do this. A gateway or a custom provider can
+count the text alone, so the guard asks for each request with such a file.
 
 ### Other content
 
@@ -114,16 +118,20 @@ Anthropic total input includes input, cache-read and cache-creation tokens.
 OpenAI input totals already include cached tokens. Chat Completions responses
 that report `prompt_tokens` establish anchors too; a streamed one does so only
 when the client asks for usage (`stream_options.include_usage`). Only
-successful, complete responses establish anchors; failed responses and
-incomplete streams do not.
+successful, complete responses of Anthropic and OpenAI establish anchors; failed
+responses, incomplete streams and responses of a gateway or a custom provider do
+not.
 
-A session can hold several conversations at a time, such as a main conversation
-and its subagents. Each keeps its own anchor, up to the 8 newest per session and
-model. The process keeps anchors for at most 256 sessions and models. An anchor
+A session can hold several conversations at a time, such as a main conversation,
+its subagents, and requests that a client sends in the background with the same
+history. A conversation keeps up to 8 anchors, spread over its length, so a request
+that branches off an earlier point (a rewind, a question after a background
+request) still finds a count. A session keeps its 128 newest anchors per model.
+The process keeps anchors for at most 256 sessions and models. An anchor
 contains token totals, history length, a history digest, overhead count, the
 estimate of the same request and the request start time. It retains no request
-text or media in this cache. A delayed completion cannot replace a newer
-request's anchor. Restarting the proxy clears the cache; it warms on subsequent
+text or media in this cache. A delayed completion cannot replace the
+anchor of a newer request with the same history. Restarting the proxy clears the cache; it warms on subsequent
 completed requests. Existing held-request storage remains separate.
 
 Matching history prefixes identify appended content without storing history.
@@ -132,7 +140,9 @@ the shape in which a client sends the same content: text as a string or as a
 block, a reply on its own or merged into the message that was held, and a TIP
 directive that the proxy removed before the send. Moving a marker never adds the
 full history to the previous usage again. Only the part that the provider has
-already counted can be priced as cached.
+already counted can be priced as cached. If a longer request completed after the
+count that matches, the appended part gets the correction that is described next,
+because that request can have held the same text.
 If history is rewritten or compacted, or a new subagent starts, the last observed
 input says nothing about the new request. The projection is then the structural
 estimate of the request, multiplied by the ratio of observed to estimated input
@@ -155,7 +165,10 @@ block, the token soft band used when the model's window is unknown, and the
 opt-in `block_cost_usd` soft band. Context and token hard stops,
 `hard_block_cost_usd`, the session cap and rolling caps remain binding. These
 unliftable blocks return `requires_approval: false`, offer no approval prompt
-and store no hold. An estimator error blocks the request before provider send.
+and store no hold. The exception is a request that reaches a hard stop or
+`hard_block_cost_usd` only with its
+[allowance](#sizes-that-the-request-does-not-show): it is held, and a one-request
+approval releases it. An estimator error blocks the request before provider send.
 
 Put a TIP directive at the start of the first text segment in the **latest user
 turn**. This applies to Anthropic messages and Responses input.

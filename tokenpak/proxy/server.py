@@ -2783,13 +2783,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _sg_exc,
                 )
 
-        # A replayed request, or one without its TIP directive, has another length
-        # than the client declared. The router refuses a body that does not match,
-        # and the request would go on without its provider and model.
-        if body is not _sg_client_body and self.headers.get("Content-Length") is not None:
-            del self.headers["Content-Length"]
-            self.headers["Content-Length"] = str(len(body))
-
         # ── TIP Session Reroute: continue-vs-cold-start advisor & circuit breaker ──
         # Evaluates whether continuing the active session (accounting for warm
         # cache reads, expired-cache 1.25x TTL rewrite penalties, and topic
@@ -2966,6 +2959,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     type(_dlp_exc).__name__,
                     _dlp_exc,
                 )
+
+        # A replayed request, one without its TIP directive or a redacted one has another length
+        # than the client declared. The router refuses a body that does not match,
+        # and the request would go on without its provider and model.
+        if body is not _sg_client_body and self.headers.get("Content-Length") is not None:
+            del self.headers["Content-Length"]
+            self.headers["Content-Length"] = str(len(body))
 
         # Run compression pipeline hook if registered
         if should_log and is_model_request and body:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import time
 import zipfile
 import zlib
 
@@ -56,7 +57,12 @@ def complete(value, total, *, at=1.0, session="s", provider="anthropic") -> None
     if provider != "anthropic":
         usage = {"input_tokens": total}
     usage_anchor.record_completed(
-        wire(value), value["model"], session, usage, provider=provider, started_at=at
+        wire(value),
+        value["model"],
+        session,
+        usage,
+        provider=provider,
+        started_at=at,
     )
 
 
@@ -153,18 +159,66 @@ def _subagent_turn(number):
 
 
 def test_a_session_keeps_a_limited_number_of_conversations():
-    for number in range(50):
+    for number in range(150):
         complete(_subagent_turn(number), 1_000, at=number)
     (anchors,) = usage_anchor._ANCHORS.values()
-    assert len(anchors) == usage_anchor._MAX_CONVERSATIONS
-    assert [anchor.started_at for anchor in anchors] == list(range(42, 50))
+    assert [anchor.started_at for anchor in anchors] == list(range(22, 150))
 
 
-def test_one_conversation_keeps_one_anchor():
-    for count in range(1, 20):
+def test_one_conversation_keeps_a_few_anchors():
+    """They cover all of it, so a later branch finds a near one."""
+    for count in range(1, 200):
         complete(request(turns(count, 100)), 1_000 * count, at=count)
     (anchors,) = usage_anchor._ANCHORS.values()
-    assert [anchor.input_tokens for anchor in anchors] == [19_000]
+    kept = [anchor.input_tokens // 1_000 for anchor in anchors]
+    assert len(kept) == 8 and kept[0] == 1 and kept[-2:] == [198, 199]
+    assert max(b - a for a, b in zip(kept, kept[1:])) <= 64
+
+
+def test_many_turns_of_a_subagent_do_not_remove_the_main_conversation(cfg):
+    main = request(turns(39))
+    complete(main, 700_000, at=1)
+    for count in range(1, 400, 2):
+        complete(request(turns(count, 100, "sub"), "You are a search agent"), 1_000, at=1 + count)
+    again = request([*turns(39), {"role": "assistant", "content": "done"}, _user("x" * 400)])
+    assert 700_101 <= projected(again, cfg) <= 700_101 + 303
+
+
+ANSWER = {"role": "assistant", "content": "done"}
+
+
+@pytest.mark.parametrize("more", [1, 2, 30])
+def test_a_background_request_does_not_remove_the_count_of_a_file(cfg, more):
+    """Claude Code asks for a suggested prompt behind the last answer. Each question asked again."""
+    history = [{"role": "user", "content": [FILE_ID, _text("read this")]}]
+    complete(request(history), 45_000, at=1)
+    side = [*history, ANSWER]
+    for number in range(more):
+        side = [*side, _user(f"suggest {number}"), ANSWER]
+        complete(request(side[:-1]), 45_100 + number, at=2 + number)
+    outcome = run(request([*history, ANSWER, _user("next question")]), cfg)
+    assert outcome.kind == "forward"
+    assert 45_000 < outcome.decision.risk.projected_input_tokens < 45_100
+
+
+def test_a_rewind_uses_the_count_before_it(cfg):
+    history = [{"role": "user", "content": [FILE_ID, _text("read this")]}]
+    complete(request(history), 45_000, at=1)
+    complete(request([*history, ANSWER, _user("x" * 400_000)]), 145_000, at=2)
+    outcome = run(request([*history, ANSWER, _user("another question")]), cfg)
+    assert outcome.kind == "forward"
+    assert 45_000 < outcome.decision.risk.projected_input_tokens < 45_100
+
+
+def test_text_behind_an_earlier_count_keeps_the_correction(cfg):
+    """Text that costs four times its estimate must not pass behind an old count."""
+    first = [_user("start"), ANSWER]
+    complete(request(first[:1]), 100, at=1)
+    dense = [*first, _user("x" * 900_000)]
+    complete(request(dense), 900_000, at=2)
+    risky = request([*first, _user("y" + "x" * 920_000)])
+    risk = run(risky, cfg).decision.risk
+    assert risk.projected_input_tokens >= 900_000
 
 
 def test_a_late_completion_of_an_older_turn_changes_nothing(cfg):
@@ -174,7 +228,10 @@ def test_a_late_completion_of_an_older_turn_changes_nothing(cfg):
     again = request([*turns(21, 400), {"role": "assistant", "content": "done"}, _user("x" * 400)])
     assert projected(again, cfg) == 60_000 + 101
     (anchors,) = usage_anchor._ANCHORS.values()
-    assert [anchor.started_at for anchor in anchors] == [2, 5]
+    assert [(anchor.started_at, anchor.input_tokens) for anchor in anchors] == [
+        (2, 20_000),
+        (5, 60_000),
+    ]
 
 
 def test_the_longest_known_history_is_the_baseline(cfg):
@@ -371,9 +428,25 @@ PAGE = b"<< /Type /Page /Parent 2 0 R >>"
         (pdf(ROOT).replace(b"endobj\n", b"endobj"), 3),
         (pdf(b"<< /A 1 >>", ROOT).replace(b"endobj\n2", b"endobj2"), 3),
         (pdf(stream={2: ROOT}, extra=b"/DecodeParms << /Predictor 1 >> "), 3),
-        (pdf(BRANCH), 2),  # no root, but every object was readable
+        (pdf(b"<< /Type/Pages/Count +3/Kids [] >>"), 3),
+        (pdf(b"<< /T#79pe /P#61ge#73 /#43ount 3 >>"), 3),
+        (pdf(b"<< /Type /Pages /Count 3 /Names 5 0 R >>"), 3),
         (pdf(ROOT, BRANCH.replace(b"/Count 2", b"/Count 9")), 3),  # an old branch
         # Not readable: a newer page tree can be in the part that is not.
+        (pdf(BRANCH), 0),  # a page tree without its root
+        (pdf(ROOT, BIG_ROOT.replace(b"500", b"5 0 R")), 0),
+        (pdf(ROOT, stream={2: BIG_ROOT.replace(b"500", b"5 0 R")}), 0),
+        (pdf(ROOT, stream={2: BIG_ROOT.replace(b"/Pages", b"% a comment\n/Pages")}), 0),
+        (pdf(ROOT, BIG_ROOT.replace(b"/Pages", b"% a comment\n/Pages")), 0),
+        (pdf(ROOT) + BIG_ROOT + b"%%EOF", 0),  # outside an object
+        (pdf(ROOT, stream={2: BIG_ROOT}).replace(b"90 0 obj", b"90 0 xxx"), 0),
+        (pdf(stream={2: ROOT}, compress=False).replace(b"2 0 <<", b"2 x <<"), 0),
+        (pdf(ROOT, stream={4: PAGE}).replace(b"/Filter /FlateDecode", b"/Filter 9 0 R"), 0),
+        (pdf(stream={2: ROOT, 3: BIG_ROOT}).replace(b"/N 2", b"/N 1"), 0),
+        # A table without an entry raised an error that nobody could approve.
+        (pdf(stream={2: ROOT}).replace(b"/First 4", b"/First 0"), 0),
+        (pdf(stream={2: ROOT}, compress=False).replace(b"/First 4", b"/First 1"), 0),
+        (pdf(stream={2: ROOT}).replace(b"/N 1", b"/N 0"), 0),
         (pdf(ROOT, stream={4: BRANCH}, extra=b"/DecodeParms << /Predictor 12 >> "), 0),
         (pdf(ROOT, stream={2: BIG_ROOT}).replace(b"stream\nx", b"stream\n\0"), 0),
         (pdf(BRANCH, stream={2: ROOT}, extra=b"/DecodeParms << /Predictor 12 >> "), 0),
@@ -398,16 +471,15 @@ def test_a_compressed_object_stream_cannot_fill_the_memory(monkeypatch):
     monkeypatch.setattr(media, "_PDF_OBJECT_BYTES", 10_000)
     bomb = pdf(stream={4: BRANCH + b" " * 50_000_000, 2: ROOT})
     assert len(bomb) < 100_000
-    objects, complete = media._pdf_objects(bomb)
-    assert not complete and sum(map(len, objects)) <= 10_000
+    assert media._pdf_trees(bomb) is None
     assert media._pdf_pages(bomb) == (0, 0)
 
 
 def test_the_limit_holds_for_all_object_streams_of_a_file(monkeypatch):
     monkeypatch.setattr(media, "_PDF_OBJECT_BYTES", 10_000)
     part = pdf(stream={4: BRANCH + b" " * 6_000})
-    assert media._pdf_objects(part)[1]
-    assert not media._pdf_objects(part + pdf(stream={2: ROOT + b" " * 6_000}))[1]
+    assert media._pdf_trees(part)
+    assert media._pdf_trees(part + pdf(stream={2: ROOT + b" " * 6_000})) is None
 
 
 @pytest.mark.timeout(20)
@@ -419,8 +491,7 @@ def test_a_large_offset_table_is_not_read():
         len(table),
         b"/Filter /FlateDecode ",
     )
-    objects, complete = media._pdf_objects(raw + data + b"\nendstream\nendobj\n%%EOF\n")
-    assert not objects and not complete
+    assert media._pdf_trees(raw + data + b"\nendstream\nendobj\n%%EOF\n") is None
 
 
 def test_the_offset_tables_of_a_file_have_a_limit(monkeypatch):
@@ -435,6 +506,19 @@ def test_two_page_trees_are_a_range():
     raw = pdf(ROOT, BIG_ROOT)
     assert media._pdf_pages(raw) == (3, 500)
     assert media.document_size(document(raw), MODEL, anthropic=True) == (4_500, 500 * 4_568 - 4_500)
+
+
+def test_a_file_has_at_least_the_pages_that_it_holds():
+    """The root can be old, so more page objects raise the allowance."""
+    assert media._pdf_pages(pdf(ROOT, *[PAGE] * 7)) == (3, 7)
+    assert media._pdf_pages(pdf(ROOT, stream={n: PAGE for n in range(20, 29)})) == (3, 9)
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("part", [b"/Type%", b"/Type ", b"/Type /Pages /Count ", b"1 0 obj /Type"])
+def test_a_file_full_of_keys_takes_one_pass(part):
+    raw = b"%PDF-1.5\n" + part * (4_000_000 // len(part)) + b"%%EOF"
+    assert media._pdf_pages(raw) == (0, 0)
 
 
 @pytest.mark.timeout(20)
@@ -517,7 +601,24 @@ def test_a_sheet_counts_its_first_thousand_rows(field):
     else:
         part["file_data"] = "data:text/csv;base64," + data
     known, allowance = media.document_size(part, "gpt-6-astra", anthropic=False)
-    assert (known, allowance) == (1_001 * 8 // 4 - 1, 0)
+    assert (known, allowance) == (1_001 * 8 // 4, 0)
+
+
+def test_a_row_of_a_sheet_can_have_many_lines():
+    """The cut at 1,001 lines lost most of a sheet with line ends in its cells."""
+    row = b'1,"' + b"one line\n" * 100 + b'a ""word"" b"\n'
+    for rows in (900, 5_000):
+        data = base64.b64encode(row * rows).decode()
+        part = {"type": "file", "file": {"filename": "a.csv", "file_data": data}}
+        read = min(rows, 1_001) * len(row)
+        assert media.document_size(part, "gpt-4.1", anthropic=False) == (read // 4, 0)
+
+
+def test_only_openai_stops_reading_a_sheet():
+    data = base64.b64encode(b"a,b,c,d\n" * 70_000).decode()
+    part = {"type": "file", "file": {"filename": "a.csv", "file_data": data}}
+    for model in ("anthropic/claude-sonnet-4-6", "gemini-3-pro"):
+        assert media.document_size(part, model, anthropic=False) == (140_000, 0)
 
 
 @pytest.mark.parametrize("start", [b"\n", b"\xef\xbb\xbf", b"x" * 900, b"\0"])
@@ -575,6 +676,24 @@ def test_image_urls_count_as_large_images_not_as_the_largest(cfg, model, images)
     """A client without a session cannot answer a question about them."""
     value = request([{"role": "user", "content": [CHAT_IMAGE_URL] * images}], model=model)
     assert run(value, cfg, "").kind == "forward"
+
+
+@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-4o", "gpt-4o-mini", "gpt-5.5"])
+def test_an_image_url_costs_no_less_than_a_normal_photo(model):
+    photos = [image_block(width=w, height=h, size=385_200) for w, h in ((4000, 3000), (1200, 800))]
+    url = media.image_tokens(CHAT_IMAGE_URL, model, anthropic=False)
+    # The largest size is rounded in another way for another shape.
+    assert url * 1.01 >= max(media.image_tokens(p, model, anthropic=False) for p in photos)
+
+
+def test_an_unclosed_directive_in_an_old_turn_takes_one_pass():
+    """60,000 spaces behind it took seven seconds, on each request."""
+    history = [_user("[TIP:" + " " * 1_000_000), {"role": "assistant", "content": "ok"}]
+    value = request(history)
+    started = time.perf_counter()
+    complete(value, 250_000)
+    assert usage_anchor.project(wire(value), MODEL, "s").counted_tokens == 250_000
+    assert time.perf_counter() - started < 5
 
 
 @pytest.mark.parametrize(
@@ -697,20 +816,19 @@ def test_new_text_behind_a_counted_file_is_not_priced_as_cached(cfg, limit):
     assert risk.projected_cost_usd > 1.5
 
 
-@pytest.mark.parametrize("count, believed", [(6, False), (20_000, False), (100_000, True)])
-def test_a_count_without_the_files_does_not_replace_their_estimate(cfg, count, believed):
-    """A gateway that counts text only, or nothing, hid a PDF of 300 pages."""
-    value = request([{"role": "user", "content": [document(pdf(BIG_ROOT))]}])
+def test_small_files_by_id_settle_with_the_count_of_the_provider(cfg):
+    value = request([{"role": "user", "content": [FILE_ID] * 5}])
+    complete(value, 1_700)
+    value["messages"] += [{"role": "assistant", "content": "done"}, _user("next")]
+    assert run(value, cfg).decision.risk.projected_input_tokens == 1_702
+
+
+@pytest.mark.parametrize("count", [10**400, 10**10])
+def test_an_impossible_count_is_not_used(cfg, count):
+    value = request([_user("x" * 400)])
     complete(value, count)
-    value["messages"] += [{"role": "assistant", "content": "done"}, _user("next")]
-    assert (run(value, cfg).kind == "forward") == believed
-
-
-def test_a_count_of_nothing_does_not_settle_a_file_of_unknown_size(cfg):
-    value = request([{"role": "user", "content": [FILE_ID]}])
-    complete(value, 6)
-    value["messages"] += [{"role": "assistant", "content": "done"}, _user("next")]
-    assert run(value, cfg).kind == "block"
+    assert usage_anchor.project(wire(value), MODEL, "s") is None
+    assert run(value, cfg).kind == "forward"
 
 
 @pytest.mark.parametrize("part", [None, IMAGE_URL, "pdf"])
