@@ -86,6 +86,48 @@ def test_seed_alias_uses_catalog_rates(catalog, cache_read, expected_cache):
     }
 
 
+@pytest.mark.parametrize(
+    ("provider", "model", "row"),
+    [
+        ("google", "gemini-2.5-flash-lite", "gemini-2.5-flash-lite"),
+        ("google", "gemini-2.5-flash-lite-preview-09-2025", "gemini-2.5-flash-lite"),
+        ("google", "gemini-2.5-flash-preview-05-20", "gemini-2.5-flash"),
+        ("openai", "gpt-4o-mini-2024-07-18", "gpt-4o-mini"),
+        ("openai", "o3-mini-2025-01-31", "o3-mini"),
+        ("openai", "gpt-5.5", "gpt-5.5"),
+    ],
+)
+def test_a_model_has_the_price_of_the_closest_name(catalog, provider, model, row):
+    info = catalog.resolve(row)
+    assert info.source == "seed" and row in (info.model_id, *info.aliases)
+    rates = adapter._get_model_rates(provider, model)
+    assert (rates["input"], rates["output"]) == (info.input_per_mtok, info.output_per_mtok)
+
+
+def test_a_closer_name_in_the_list_wins_over_the_catalog(catalog, monkeypatch):
+    listed = {"input": 9.0, "output": 90.0, "cached": 0.9}
+    models = adapter._BUILTIN_PROVIDERS["anthropic"]["models"]
+    monkeypatch.setitem(models, f"{OPUS}-turbo", listed)
+    assert catalog.resolve(f"{OPUS}-turbo-1").model_id == OPUS
+    assert adapter._get_model_rates("anthropic", f"{OPUS}-turbo-1") == listed
+
+
+def test_a_model_without_a_row_has_the_price_of_the_list(catalog):
+    info = catalog.resolve("grok-3-mini-fast")
+    assert info.source != "seed"
+    listed = adapter._BUILTIN_PROVIDERS["xai"]["models"]["grok-3-mini"]
+    assert adapter._get_model_rates("xai", "grok-3-mini-fast") == listed
+    assert adapter._get_model_rates("anthropic", "gpt-5.5") == adapter._get_model_rates("a", "b")
+
+
+def test_the_prompt_size_selects_the_price_of_a_listed_model(catalog):
+    model = "gemini-2.5-pro"
+    info = catalog.resolve(model)
+    catalog.register(replace(info, rate_bands=catalog.resolve("gemini-3.1-pro-preview").rate_bands))
+    assert adapter._get_model_rates("google", model, 200_001)["input"] == 4
+    assert adapter._get_model_rates("google", model, 200_000)["input"] == 1.5
+
+
 def test_yaml_override_wins_for_exact_and_prefixed_ids(isolated_providers, catalog):
     isolated_providers.write_text(
         "providers:\n  anthropic:\n    models:\n"

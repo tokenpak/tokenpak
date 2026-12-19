@@ -26,6 +26,7 @@ _SEED_CATALOG_PATH = Path(__file__).parent / "data" / "seed_catalog.json"
 
 # Strip trailing date suffixes like -20261015 or -20241022
 _DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
+_GOOGLE_NAME_RE = re.compile(r"^(?:models|google)/(?=gemini)")
 # A savings quote can use either snapshot date format, with consistent separators.
 _SNAPSHOT_SUFFIX_RE = re.compile(r"-([0-9]{4})(-?)([0-9]{2})\2([0-9]{2})\Z")
 
@@ -295,7 +296,12 @@ class ModelRegistry:
 
         A match in steps 1-4 on a catalog row that could not be read goes on
         to step 5, so the model is never resolved to a neighbouring row.
+
+        Google also writes its models as ``models/gemini-...`` and, for clients of
+        the OpenAI API, ``google/gemini-...``.
         """
+        if model:
+            model = _GOOGLE_NAME_RE.sub("", model)
         return self._resolve(model, require_source_match=False)
 
     def _resolve(self, model: str, *, require_source_match: bool) -> ModelInfo:

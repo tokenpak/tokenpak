@@ -195,9 +195,11 @@ def test_a_current_model_has_its_window_and_its_bedrock_name(model, bedrock):
 
 
 @pytest.mark.parametrize("model", [name for name in PRICES if name.startswith("gemini")])
-def test_a_current_gemini_model_has_its_window(model):
+def test_a_current_gemini_model_has_its_window_under_each_name(model):
+    assert model in get_registry().context_window_models()
     for name in (model, f"models/{model}", f"google/{model}"):
         assert get_registry().get_max_context(name) == 1_048_576
+        assert get_rates(name) == get_rates(model)
 
 
 #: A name with a date or another suffix, and the model whose price it has.
