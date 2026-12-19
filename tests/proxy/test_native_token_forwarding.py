@@ -369,6 +369,30 @@ def test_token_mode_refuses_bypass_and_request_money_before_upstream(domain, dir
     assert domain[3] == []
 
 
+def test_token_mode_asks_about_a_dollar_limit(domain):
+    """It counts no money. Each message that the client merged behind it was refused too."""
+
+    def merged(*texts):
+        blocks = [{"type": "text", "text": text} for text in ("[TIP: max=$5] work", *texts)]
+        content = {"messages": [{"role": "user", "content": blocks}]}
+        return send(domain, body={"model": MODEL, "max_tokens": 16, **content})
+
+    status, raw = merged()
+    error = json.loads(raw)["error"]
+    assert (status, error["reason"]) == (402, "tip_dollar_limit_unavailable")
+    assert "Use max=Nk_tokens" in error["message"] and error["requires_approval"] is True
+    assert merged("no")[0] == 200  # the notice of the cancelled hold
+    assert domain[3] == []
+    assert merged("no", "more")[0] == 402
+    assert merged("no", "more", "[TIP: max=$1] yes")[0] == 402
+    assert domain[3] == []
+    assert merged("no", "more", "[TIP: max=$1] yes", "yes")[0] == 200
+    assert len(domain[3]) == 1
+    tokens = {"messages": [{"role": "user", "content": "[TIP: max=1_tokens] work"}]}
+    raw = send(domain, body={"model": MODEL, "max_tokens": 16, **tokens})[1]
+    assert json.loads(raw)["error"]["reason"] == "projected_exceeds_tip_ceiling"
+
+
 @pytest.mark.parametrize("failure", [RuntimeError, ImportError])
 def test_token_mode_proxy_hook_failure_never_sends(domain, monkeypatch, failure):
     from tokenpak.proxy.spend_guard.request_accounting import RequestAccounting
@@ -376,7 +400,7 @@ def test_token_mode_proxy_hook_failure_never_sends(domain, monkeypatch, failure)
     def fail(*_):
         raise failure("synthetic preflight failure")
 
-    monkeypatch.setattr(RequestAccounting, "observe_directive", fail)
+    monkeypatch.setattr(RequestAccounting, "observe_outcome", fail)
     assert send(domain)[0] == 402
     assert domain[3] == []
 
@@ -728,6 +752,7 @@ def test_pending_cancellation_never_admits_a_provider_request(
     from tokenpak.proxy.spend_guard import orchestrator
     from tokenpak.proxy.spend_guard.pending import PendingStore
     from tokenpak.proxy.spend_guard.reservation import ReservationStore, ReservationUnavailable
+    from tokenpak.proxy.streaming import iter_sse_events
 
     from .spend_guard.native_text_fixtures import BETA, native_text_body
 
@@ -764,7 +789,10 @@ def test_pending_cancellation_never_admits_a_provider_request(
     headers = {"anthropic-beta": BETA, "X-Claude-Code-Session-Id": "session-a"}
     status, response = send(domain, body=body, url=URL + "?beta=true", headers=headers)
     assert status == 200
-    assert json.loads(response)["spend_guard"]["type"] == "tokenpak_spend_guard_cancelled"
+    # A streamed request gets its answer as a stream.
+    events = list(iter_sse_events(response))
+    assert "cancelled the held request" in events[2]["delta"]["text"]
+    assert events[-1]["type"] == "message_stop"
     assert pending.get_by_id(held.pending_id).status == "discarded"
     assert calls == [] and domain[3] == []
     assert registry.all_statuses()["anthropic"]["total_failures"] == 0

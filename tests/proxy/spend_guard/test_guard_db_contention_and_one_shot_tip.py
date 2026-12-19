@@ -596,11 +596,9 @@ def test_reply_used_by_another_request_rolls_back_the_hold(cfg, monkeypatch):
     reply = _tip_reply()
     approvals = ContextApprovals(cfg.audit_db_path)
     from tokenpak.proxy.spend_guard.approvals import scope_key
-    from tokenpak.proxy.spend_guard.intent import approval_fingerprint
-    from tokenpak.proxy.spend_guard.tip_header import parse_and_strip_tip_header
+    from tokenpak.proxy.spend_guard.intent import approval_turn
 
-    _tip, stripped = parse_and_strip_tip_header(wire(reply))
-    turn = approval_fingerprint(stripped)
+    turn = approval_turn(wire(reply), 0)
     key = scope_key("session", MODEL, HEADERS)
     # Another request claimed this turn between this one's first check and
     # its write: the first check reads the turn as unused.

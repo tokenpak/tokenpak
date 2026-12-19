@@ -975,16 +975,21 @@ def decide(
         tip.bypass or tip.allow_scope or tip.max_cost_usd is not None or tip.max_tokens is not None
     )
     if context_scope:
-        cost_ok = tip.max_cost_usd is None or cost <= tip.max_cost_usd
+        # A token-only domain has no price to compare with a dollar limit.
+        priced = cfg.accounting_basis != "provider_tokens"
+        cost_ok = tip.max_cost_usd is None or (priced and cost <= tip.max_cost_usd)
         tokens_ok = tip.max_tokens is None or tokens <= tip.max_tokens
         if not cost_ok or not tokens_ok:
             return PreflightDecision(
                 decision="block",
-                reason="projected_exceeds_tip_ceiling",
+                reason="projected_exceeds_tip_ceiling"
+                if cost_ok or priced
+                else "tip_dollar_limit_unavailable",
                 requires_approval=True,
                 threshold_hit="tip_ceiling",
                 risk=estimate,
             )
+        context_scope = not tip.limit_only
 
     request_soft_approved = request_soft_approved or (
         tip is not None

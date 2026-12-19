@@ -96,6 +96,8 @@ class TIPDirective:
     """
 
     raw: str = ""
+    bare: bool = False  # the user typed nothing behind it
+    limit_only: bool = False  # it approves nothing here, but its limits still count
     allow_scope: Optional[Literal["once", "15m", "session"]] = None
     bypass: bool = False
     max_cost_usd: Optional[float] = None
@@ -154,6 +156,9 @@ class GuardOutcome:
     # user turn already used. The directive authorizes nothing further, so the
     # durable reservation check must not read it as a force override.
     tip_spent: bool = False
+    # The directive of this request. Only the guard can find one that the client
+    # merged into the held question, because it knows the question.
+    tip: Optional[TIPDirective] = None
 
     @classmethod
     def passthrough(cls, body: bytes) -> "GuardOutcome":

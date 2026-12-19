@@ -37,8 +37,10 @@ import json
 import logging
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Optional
 
+from .approvals import ContextApprovals, ReplyClaimLost, scope_key
 from .block_response import (
     block as build_block,
 )
@@ -65,8 +67,10 @@ from .block_response import (
 )
 from .contracts import GuardOutcome, OutcomeKind, PendingRequest, PreflightDecision, TIPDirective
 from .estimator import estimate as run_estimate
+from .intent import Intent, approval_fingerprint, approval_turn, has_human_text, parse_intent
 from .pending import PendingStore, hash_request
 from .policy import SpendGuardConfig, decide, load_config
+from .usage_anchor import project_or_none, reply_start
 
 _log = logging.getLogger(__name__)
 
@@ -81,8 +85,6 @@ _LAST_EXPIRE_SWEEP = 0.0
 
 
 def _estimate_anchored(body: bytes, model: str, session_id: str):
-    from .usage_anchor import project_or_none
-
     projection = project_or_none(body, model, session_id)
     return (
         run_estimate(body, model, projection=projection)
@@ -150,6 +152,7 @@ def evaluate(
     force override either.
     """
     spent: list[bool] = []
+    tips: list[TIPDirective] = []
     outcome = _evaluate(
         body,
         model,
@@ -158,9 +161,11 @@ def evaluate(
         config=config,
         target_url=target_url,
         _spent=spent,
+        _tips=tips,
     )
     if spent and outcome.kind in ("forward", "forward_modified", "replay"):
         outcome.tip_spent = True
+    outcome.tip = tips[0] if tips else None
     return outcome
 
 
@@ -173,6 +178,7 @@ def _evaluate(
     config: Optional[SpendGuardConfig],
     target_url: str,
     _spent: list[bool],
+    _tips: list[TIPDirective],
     _tip_claimed: bool = False,
 ) -> GuardOutcome:
     """Run the full pre-send pipeline (see :func:`evaluate`).
@@ -189,6 +195,25 @@ def _evaluate(
     if not cfg.enabled:
         return GuardOutcome.passthrough(body)
 
+    # Reconcile stale pending rows (first call in the process + periodic), and
+    # find the held request that this one can be the reply to.
+    store = PendingStore(cfg.audit_db_path)
+    _maybe_expire_pending(store)
+    existing_pending = store.latest_hold(session_id, model=model, headers=headers)
+    approvals = ContextApprovals(store.path)
+    approval_key = scope_key(session_id, model, headers)
+    reply_at = reply_start(body, existing_pending.raw_request_blob) if existing_pending else 0
+    # The hold can be for this whole message. Then the end of it is no answer. It can look
+    # like one, because a directive without text is no part of the comparison.
+    resent = existing_pending is not None and approvals.reply_used(
+        approval_key, _question(existing_pending, body)
+    )
+    if resent:
+        reply_at = 0
+    # A reply of "no" releases nothing. So it counts at the end of any message while a
+    # request is held, also behind a question that replaced the held one.
+    any_no = existing_pending and existing_pending.expires_at > time.time()
+
     # TIP header parse + strip. Imported lazily so the earlier stages can
     # run before this lands. Until tip_header.py exists, treat as no-op.
     tip_directive = None
@@ -196,11 +221,30 @@ def _evaluate(
     try:
         from .tip_header import parse_and_strip_tip_header
 
-        tip_directive, forward_body = parse_and_strip_tip_header(body)
+        tip_directive, forward_body = parse_and_strip_tip_header(body, reply_at)
+        if (
+            reply_at
+            and existing_pending.expires_at <= time.time()
+            and not _tip_acts(tip_directive)
+            and not (tip_directive and tip_directive.cancel)
+            and parse_intent(forward_body, reply_at) == Intent.AMBIGUOUS
+        ):
+            # New text behind a question whose hold has expired is no answer. The
+            # directive in front of the question counts again, for example its limit.
+            first, stripped = parse_and_strip_tip_header(forward_body)
+            if first is not None and not first.cancel:
+                reply_at, tip_directive, forward_body = 0, first, stripped
+        if tip_directive is not None:
+            _tips.append(tip_directive)
     except ImportError:
         pass
     except Exception as e:
         _log.debug("spend_guard: TIP header parse failed: %s", e)
+    subagent = _is_subagent(headers)
+    if subagent and _tip_acts(tip_directive):
+        # A model wrote this message. Only the user can approve.
+        tip_directive = _without_approval(tip_directive)
+        _spent.append(True)
     if _tip_claimed:
         # Re-evaluation after another request of this turn claimed its
         # one-request directive: the body is forwarded stripped as usual,
@@ -210,55 +254,44 @@ def _evaluate(
 
     # TIP cancel — discard any pending and acknowledge.
     if tip_directive is not None and tip_directive.cancel:
-        store = PendingStore(cfg.audit_db_path)
-        from .approvals import ContextApprovals, scope_key
-
-        ContextApprovals(store.path).revoke(scope_key(session_id, model, headers))
-        existing = store.latest_hold(session_id, model=model, headers=headers)
+        approvals.revoke(approval_key)
+        existing = existing_pending
         if existing is None:
             # Legacy holds lack caller scope. They can be cancelled within
             # their session/model, but must never grant a scoped approval.
             existing = store.latest_hold(session_id, model=model, headers={})
         store.discard_expired(session_id, keep_id=existing.pending_id if existing else "")
-        if existing:
-            store.discard(existing.pending_id)
+        if not resent and (existing or tip_directive.bare):
+            if existing:
+                store.discard(existing.pending_id)
             _audit(
                 cfg,
                 "cancel",
                 session_id,
                 decision_str="cancel",
                 reason="tip_directive_cancel",
-                pending_id=existing.pending_id,
-                projected_tokens=existing.projected_tokens,
+                pending_id=existing.pending_id if existing else "",
+                projected_tokens=existing.projected_tokens if existing else 0,
                 tip=tip_directive,
             )
             return GuardOutcome(
                 kind="cancel",
                 response_body=build_cancelled(existing),
                 http_status=200,
-                pending_id=existing.pending_id,
+                pending_id=existing.pending_id if existing else None,
                 audit_event="cancel",
             )
-        # Nothing to cancel — treat as no-op forward (with TIP stripped).
-        return GuardOutcome(kind="forward_modified", body=forward_body)
+        # Nothing to cancel, and the user typed more than the directive: evaluate that.
+        # When it is sent again, its own text is what the hold is for.
+        tip_directive = _without_approval(tip_directive)
+        _spent.append(True)
 
-    # Pending check + intent parse. Lazy import for the same
-    # reason — the earlier stage can land before the intent parser exists.
-    store = PendingStore(cfg.audit_db_path)
-    # Reconcile stale pending rows (first call in the process + periodic).
-    _maybe_expire_pending(store)
-    existing_pending = store.latest_hold(session_id, model=model, headers=headers)
-    from .intent import Intent, approval_fingerprint, has_human_text, parse_intent
-
+    # Pending check + intent parse.
     if existing_pending is None and parse_intent(forward_body) == Intent.NEGATIVE:
         existing_pending = store.latest_hold(session_id, model=model, headers={})
     store.discard_expired(
         session_id, keep_id=existing_pending.pending_id if existing_pending else ""
     )
-    from .approvals import ContextApprovals, ReplyClaimLost, scope_key
-
-    approvals = ContextApprovals(store.path)
-    approval_key = scope_key(session_id, model, headers)
 
     def _evaluate_after_lost_claim() -> GuardOutcome:
         # Another request of this turn claimed its one-request directive
@@ -271,6 +304,7 @@ def _evaluate(
             config=cfg,
             target_url=target_url,
             _spent=_spent,
+            _tips=_tips,
             _tip_claimed=True,
         )
 
@@ -278,19 +312,35 @@ def _evaluate(
     scope_replay = None
     late_reply_hash = ""
     earlier_hold_expired = False
-    # ── A one-request TIP directive authorizes one send for its user turn.
+    # ── A directive approves once for its user turn.
     #    OpenAI Chat (``role: "tool"``) and Responses (``function_call_output``)
     #    tool loops resend the same user turn with tool results appended, so
-    #    the directive is parsed again on every loop request. The turn's
-    #    fingerprint ignores trailing tool items; once it has authorized a
-    #    send, later requests of that turn are evaluated without it.
-    tip_turn = ""
-    if _one_request_tip(tip_directive):
-        tip_turn = approval_fingerprint(forward_body)
-        if approvals.reply_used(approval_key, tip_turn):
-            tip_directive = None
-            tip_turn = ""
+    #    the directive is parsed again on every loop request, and when a client
+    #    merges another message behind it. The directive counts for the text that
+    #    it came with, so a text added later needs its own approval, also when
+    #    the directive was refused before. Once a one-request directive has
+    #    authorized a send, later requests of its turn are evaluated without it.
+    #    ``allow=15m`` and ``allow=session`` save one grant and count for the
+    #    rest of their own turn while that grant is active.
+    tip_turn = directive_turn = ""
+    persistent = tip_directive is not None and tip_directive.allow_scope in ("15m", "session")
+    if persistent or _one_request_tip(tip_directive):
+        if session_id:
+            directive_turn = approval_turn(body, reply_at)
+            # The user can change the model between two requests of one message.
+            any_model = scope_key(session_id, "", headers)
+            added = approvals.text_added(any_model, directive_turn, approval_turn(body))
+        else:
+            # A script without a session can send the same text each day. Only the
+            # content of the message tells which run it is.
+            directive_turn, added = approval_fingerprint(body), False
+        used = approvals.reply_used(approval_key, directive_turn)
+        if added or used and not (persistent and approvals.active(approval_key)):
+            tip_directive = None if used else _without_approval(tip_directive)
+            directive_turn = ""
             _spent.append(True)
+        elif not persistent:
+            tip_turn = directive_turn
     # ── Anti-loop runs before any pending reply is matched: a byte-identical
     #    retry of a blocked request (for example a blocked "continue" turn)
     #    is the held request again, not a reply approving it. Return the
@@ -332,10 +382,14 @@ def _evaluate(
         try:
             from .replay import resolve_pending
 
-            intent = parse_intent(forward_body)
+            intent = parse_intent(forward_body, reply_at)
+            if any_no and parse_intent(forward_body, 1) == Intent.NEGATIVE:
+                intent = Intent.NEGATIVE
+            if subagent and intent == Intent.POSITIVE:
+                intent = Intent.AMBIGUOUS
             if not has_human_text(forward_body) and not _tip_acts(tip_directive):
                 return _held_response(existing_pending)
-            reply_hash = approval_fingerprint(forward_body)
+            reply_hash = directive_turn or approval_fingerprint(forward_body)
             approving = intent == Intent.POSITIVE or (
                 tip_directive is not None
                 and (tip_directive.allow_scope or tip_directive.bypass)
@@ -344,11 +398,11 @@ def _evaluate(
             expired = existing_pending.expires_at <= time.time()
             if not _tip_acts(tip_directive) and (
                 existing_pending.request_hash == h
-                or approval_fingerprint(existing_pending.raw_request_blob) == reply_hash
+                or approval_turn(existing_pending.raw_request_blob) == approval_turn(forward_body)
             ):
-                # The held request itself, resent byte for byte after the
-                # anti-loop window, or a later request of the same user turn
-                # (a tool loop appending results), is not a reply to the
+                # The held request itself, resent after the anti-loop window or
+                # in another shape, or a later request of the same user
+                # turn (a tool loop appending results), is not a reply to the
                 # hold: a held "continue" turn never approves itself. An
                 # expired copy is evaluated as a new request. Only a TIP
                 # directive that acts (see ``_tip_acts``) added to the turn
@@ -356,7 +410,8 @@ def _evaluate(
                 if not expired:
                     return _held_response(existing_pending)
                 approving = False
-            if approving and approvals.reply_used(approval_key, reply_hash):
+            # The text behind a used directive ("go") is used too.
+            if approving and (_spent or approvals.reply_used(approval_key, reply_hash)):
                 if not expired:
                     return _held_response(existing_pending)
                 # A used reply cannot authorize another send, but it must
@@ -699,7 +754,9 @@ def _evaluate(
                 _cancel_admission()
                 return _held_response(scope_replay)
         if tip_directive is not None and session_id:
-            approvals.create(approval_key, tip_directive, est)
+            # The approval of an expired hold has recorded the turn already.
+            turn = "" if late_pending is not None else directive_turn
+            approvals.create(approval_key, tip_directive, est, turn)
         if scope_replay is not None:
             _audit(
                 cfg,
@@ -824,6 +881,7 @@ def _evaluate(
             ttl_seconds=cfg.pending_ttl_seconds,
             projected_input_tokens=est.projected_input_tokens,
         )
+        approvals.remember_reply(approval_key, _question(pending, body))
     except Exception as e:
         # The policy already decided BLOCK. A pending-store failure must
         # never downgrade that into a forward (which is what raising into
@@ -882,6 +940,24 @@ def _evaluate(
     )
 
 
+def _question(pending: PendingRequest, body: bytes) -> str:
+    """The key that connects a hold with the message it is for, as the client sent it."""
+    return f"{pending.pending_id}:{approval_turn(body)}"
+
+
+def _is_subagent(headers: Optional[dict[str, str]]) -> bool:
+    """Whether Claude Code sends this request for a subagent in the user's session."""
+    return any(
+        str(name).lower() == "x-claude-code-agent-id" and str(value).strip()
+        for name, value in (headers or {}).items()
+    )
+
+
+def _without_approval(tip: TIPDirective) -> TIPDirective:
+    """The directive for a request that it cannot approve. Its limits still count."""
+    return replace(tip, allow_scope=None, bypass=False, limit_only=True)
+
+
 def _tip_acts(tip: Optional[TIPDirective]) -> bool:
     """True for a directive that approves, caps or asks for an estimate.
 
@@ -896,9 +972,8 @@ def _tip_acts(tip: Optional[TIPDirective]) -> bool:
     return bool(
         tip.allow_scope
         or tip.bypass
-        or tip.max_cost_usd is not None
-        or tip.max_tokens is not None
         or tip.estimate_only
+        or (not tip.limit_only and (tip.max_cost_usd is not None or tip.max_tokens is not None))
     )
 
 
