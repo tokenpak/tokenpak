@@ -16,7 +16,8 @@ is the part that made its numbers honest:
   strength that fades as the cell's own history deepens;
 - turns are compared by depth: each early turn with its neighbors, and later
   turns in buckets that grow with the depth, so a long session is compared
-  with long sessions. Deeper than enough sessions of the cell, there is no band;
+  with long sessions. After ``KMAX``, a band needs enough sessions of the cell
+  that had more turns than this one;
 - coverage is MEASURED by a walk-forward replay over the cell's own history
   (fit strictly on the past, score strictly on the future) and reported as
   observed coverage — a band whose measured coverage drifts is reported
@@ -82,7 +83,7 @@ while _BUCKET_STARTS[-1] < 10_000:
 #: One session gives a bucket at most this many samples, so that a very long
 #: session does not count as many.
 BUCKET_SAMPLES = 4
-#: A bucket needs this many sessions of the cell. Deeper turns have no forecast.
+#: After ``KMAX``, a turn needs this many training sessions that went beyond it.
 MIN_BUCKET_SESSIONS = 8
 #: Neighbor window, in buckets, when gathering samples for a turn index.
 K_WINDOW = 1
@@ -601,12 +602,12 @@ def _sampled_turns() -> dict[int, int]:
 _SAMPLED_TURNS = _sampled_turns()
 
 
-def _deepest_bucket(cell_sessions: Sequence[HistorySession]) -> int:
-    """The last bucket that enough sessions of a cell reached."""
-    lengths = sorted((s.turns for s in cell_sessions), reverse=True)
+def _last_turn(train_sessions: Sequence[HistorySession]) -> int:
+    """The last turn that enough training sessions went beyond, or ``KMAX``."""
+    lengths = sorted((s.turns for s in train_sessions), reverse=True)
     if len(lengths) < MIN_BUCKET_SESSIONS:
         return KMAX
-    return max(KMAX, bisect_right(_BUCKET_STARTS, lengths[MIN_BUCKET_SESSIONS - 1]))
+    return max(KMAX, lengths[MIN_BUCKET_SESSIONS - 1] - 1)
 
 
 def _bucket(k: int) -> int:
@@ -714,9 +715,9 @@ def _band_for(
     one_sided: bool = False,
 ) -> _Band | None:
     train_s, calib_s = _split(cell_sessions)
-    bucket = _bucket(k)
-    if bucket > _deepest_bucket(cell_sessions):
+    if k > _last_turn(train_s):
         return None
+    bucket = _bucket(k)
     cell_train = _near(_samples(train_s), bucket)
     cell_calib = _near(_samples(calib_s), bucket)
     pool = _near(_samples(pool_sessions), bucket)
@@ -742,7 +743,7 @@ class _StepBands:
         pool_near_by_k: Sequence[list[float]],
     ) -> None:
         train_s, calib_s = _split(list(prefix))
-        self._deepest = _deepest_bucket(prefix)
+        self._last_turn = _last_turn(train_s)
         self._train_by_k: list[list[float]] = [[] for _ in range(len(_BUCKET_STARTS) + 1)]
         self._calib_by_k: list[list[float]] = [[] for _ in range(len(_BUCKET_STARTS) + 1)]
         for s in train_s:
@@ -759,9 +760,9 @@ class _StepBands:
         return [y for samples in near for y in samples]
 
     def band(self, k: int, target: float, *, one_sided: bool = False) -> _Band | None:
-        bucket = _bucket(k)
-        if bucket > self._deepest:
+        if k > self._last_turn:
             return None
+        bucket = _bucket(k)
         key = (bucket, target, one_sided)
         if key not in self._memo:
             cell_train = self._near(self._train_by_k, bucket)
@@ -909,6 +910,9 @@ def cell_readiness(
             if m.cov50_tail is not None and m.pts50_tail >= MIN_SCORED_POINTS // 2:
                 shortfall = (TARGET_50 * 100.0) - m.cov50_tail
                 drift = DriftState.DRIFTING if shortfall > DRIFT_TOLERANCE else DriftState.STABLE
+            elif deep:
+                # Too few recent sessions were long. The early turns still show a drift.
+                drift = cell_readiness(cell_sessions, pool_sessions).drift_state
             else:
                 drift = DriftState.STABLE
         else:
@@ -1001,7 +1005,12 @@ def build_calibrated_forecast(
     pool = [s for s in history if _cell_key(s.model, s.effort) != key]
 
     readiness = _cached_readiness(monitor_db_path, key, cell, pool, turn_index > KMAX)
+    too_deep = _status_forecast(
+        ForecastStatus.LEARNING, "learning: insufficient samples at this turn depth"
+    )
     if readiness.sessions < MIN_CELL_SESSIONS or readiness.scored_points < MIN_SCORED_POINTS:
+        if readiness.sessions >= MIN_CELL_SESSIONS and turn_index > KMAX:
+            return too_deep
         return _status_forecast(
             ForecastStatus.LEARNING,
             (
@@ -1021,9 +1030,7 @@ def build_calibrated_forecast(
     band90 = _band_for(fit_cell, pool, turn_index, TARGET_90, one_sided=True)
     turns_iv = _expected_turns(fit_cell, pool, turn_index)
     if band50 is None or band90 is None or turns_iv is None:
-        return _status_forecast(
-            ForecastStatus.LEARNING, "learning: insufficient samples at this turn depth"
-        )
+        return too_deep
 
     lo_rem = max(0.0, spent_tokens * (math.exp(band50.lo_y) - 1.0))
     hi_rem = max(lo_rem, spent_tokens * (math.exp(band50.hi_y) - 1.0))
