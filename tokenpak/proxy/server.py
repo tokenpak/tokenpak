@@ -250,12 +250,15 @@ def _is_from_web_page(headers: Mapping[str, str]) -> bool:
 
     A browser adds ``Origin`` or ``Sec-Fetch-Site``, and other clients do not. It
     can leave both out for a simple GET, so its ``User-Agent`` decides too.
+    PowerShell uses the same form, with its own name in it.
     """
-    return any(
-        str(name).lower() in ("origin", "sec-fetch-site")
-        or (str(name).lower() == "user-agent" and str(value).lower().startswith("mozilla/"))
-        for name, value in headers.items()
-    )
+    for name, value in headers.items():
+        name, value = str(name).lower(), str(value).lower()
+        if name in ("origin", "sec-fetch-site"):
+            return True
+        if name == "user-agent" and value.startswith("mozilla/") and "powershell/" not in value:
+            return True
+    return False
 
 
 def _set_upstream_credential_header(
@@ -3549,7 +3552,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 or _from_web_page
                 or _has_upstream_credential(fwd_headers, target_url)
             ):
-                if _key_name and not _custom_provider.has_api_key:
+                if _from_web_page:
+                    auth_err += " A request from a browser gets no configured key."
+                elif _key_name and not _custom_provider.has_api_key:
                     auth_err += f" The key {_key_name} of this provider is not set or not valid."
                 self._refuse_sign_in(auth_err)
                 return

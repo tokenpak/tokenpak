@@ -237,6 +237,10 @@ def test_a_google_key_never_goes_to_another_provider(proxy):
         assert proxy.send("POST", url, {}, google_key).status == 200
     assert len(proxy.received) == 3
     assert not [r for r in proxy.received[1:] if KEY in str(r.headers.raw)]
+    # Another host can be a gateway to Google, so there the key stays.
+    proxy._intercept_hosts = {"gateway.test"}
+    assert proxy.send("POST", "https://gateway.test/v1/files", {}, google_key).status == 200
+    assert proxy.received[-1].headers["x-goog-api-key"] == KEY
 
 
 @pytest.mark.parametrize(

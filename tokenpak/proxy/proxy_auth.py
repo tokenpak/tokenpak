@@ -303,9 +303,11 @@ def strip_proxy_auth_for_upstream(
     """
     if not client_authorization:
         return fwd_headers
-    # Walk all case variants — fwd_headers may have been built with lower-cased
-    # keys (Anthropic allowlist path) or original casing (legacy path).
-    for variant in ("authorization", "Authorization", "AUTHORIZATION"):
-        if variant in fwd_headers and fwd_headers[variant] == client_authorization:
-            del fwd_headers[variant]
+    # The name can have any case. The gate does not count space around the value,
+    # and the forwarded value may have lost it.
+    for name in tuple(fwd_headers):
+        if name.lower() == "authorization" and (
+            fwd_headers[name].strip() == client_authorization.strip()
+        ):
+            del fwd_headers[name]
     return fwd_headers

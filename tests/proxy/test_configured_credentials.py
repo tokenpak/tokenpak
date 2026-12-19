@@ -66,10 +66,30 @@ def gateway(monkeypatch, request):
 @pytest.mark.parametrize("wire_format", FORMATS)
 def test_a_request_without_a_key_gets_the_key_of_the_custom_provider(gateway, wire_format):
     proxy = gateway(wire_format)
-    for headers in ({}, {"User-Agent": "client/1.0"}):
+    powershell = (
+        "Mozilla/5.0 (Windows NT 10.0; Microsoft Windows 10.0.26300; en-US) PowerShell/7.5.4"
+    )
+    agents = ("client/1.0", powershell, powershell.replace(" PowerShell", " WindowsPowerShell"))
+    for headers in ({}, *({"User-Agent": agent} for agent in agents)):
         response = proxy.ask(headers)
         assert response.status == 200, response.body
-    assert [_credentials(request) for request in proxy.received] == [FORMATS[wire_format][1]] * 2
+    assert [_credentials(request) for request in proxy.received] == [FORMATS[wire_format][1]] * 4
+
+
+@pytest.mark.parametrize("end", ["", " ", "\t"])
+@pytest.mark.parametrize("name", ["Authorization", "aUTHORIZATION"])
+def test_no_provider_gets_the_token_of_the_proxy(gateway, monkeypatch, name, end):
+    """A client on another computer sends this token as its bearer token."""
+    monkeypatch.setattr("tokenpak.proxy.proxy_auth._is_localhost", lambda _ip: False)
+    monkeypatch.setenv("TOKENPAK_PROXY_AUTH_TOKEN", "proxy-token")
+    proxy = gateway()
+    headers = {name: "Bearer proxy-token" + end}
+    assert proxy.ask(headers).status == 200
+    assert _credentials(proxy.received[0]) == BEARER
+    for host in ("api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com"):
+        assert proxy.send("POST", f"https://{host}/v1/files", {}, headers).status == 200
+    assert [_credentials(request) for request in proxy.received[1:]] == [{}] * 3
+    assert proxy.ask({name: "Bearer other"}).status == 401
 
 
 def test_the_key_of_the_client_wins(gateway):
@@ -133,6 +153,7 @@ def test_a_web_page_gets_no_configured_key(gateway, api_key_env, page):
     response = proxy.ask(page)
     assert (response.status, proxy.received) == (401, [])
     assert b"GATEWAY_KEY" not in response.body
+    assert b"A request from a browser gets no configured key." in response.body
     # Also not for a request that the proxy does not read, such as a file.
     assert proxy.send("POST", "https://gateway.test/v1/files", {}, page).status == 200
     assert [_credentials(request) for request in proxy.received] == [{}]
@@ -175,6 +196,18 @@ def test_the_credential_router_supplies_the_key(router, monkeypatch, url, wire_f
     monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "0")
     assert router.send("POST", url, body, headers).status == 401
     assert len(router.received) == 1
+
+
+@pytest.mark.parametrize("wire_format", ["anthropic-messages", "google-generative-ai"])
+def test_another_name_for_an_api_key_is_no_token(router, wire_format):
+    """``credentials.toml`` can hold any kind, and nothing checks it."""
+    router._intercept_hosts = None
+    router.known_credentials[:] = [replace(c, kind="apikey") for c in router.known_credentials]
+    (_, body), expected = FORMATS[wire_format]
+    url = ANTHROPIC if wire_format.startswith("anthropic") else GOOGLE
+    headers = {"X-Tokenpak-Credential": wire_format.split("-")[0]}
+    assert router.send("POST", url, body, headers).status == 200
+    assert [_credentials(request) for request in router.received] == [expected]
 
 
 @pytest.mark.parametrize("kind", [KIND_BEARER, KIND_OAUTH])
