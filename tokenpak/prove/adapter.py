@@ -254,13 +254,24 @@ def _get_provider(name: str) -> _ProviderConfig:
     return {}
 
 
-def _get_model_rates(provider: str, model: str) -> dict[str, float]:
-    """Get pricing rates for a model, with prefix fallback."""
+def _get_model_rates(
+    provider: str, model: str, input_tokens: int | None = None
+) -> dict[str, float]:
+    """Get pricing rates for a model and a prompt size, with prefix fallback."""
     reg = _get_provider(provider)
     models = reg.get("models", {})
     key = model if model in models else next((key for key in models if model.startswith(key)), None)
     if key is None:
-        return {"input": 3.0, "output": 15.0, "cached": 0.30}
+        # A model that is only in the catalog, such as a newer one.
+        info = _get_registry().resolve(model).for_prompt(input_tokens)
+        if info.source != "seed" or info.provider != provider:
+            return {"input": 3.0, "output": 15.0, "cached": 0.30}
+        cache_read = info.cache_read_per_mtok
+        return {
+            "input": info.input_per_mtok,
+            "output": info.output_per_mtok,
+            "cached": info.input_per_mtok if cache_read is None else cache_read,
+        }
 
     rates = models[key]
     if key in _load_user_providers().get(provider, {}).get("models", {}):
@@ -305,13 +316,23 @@ def list_providers() -> list[dict[str, object]]:
 
 
 def estimate_cost(
-    provider: str, model: str, input_tok: int, output_tok: int, cache_read_tok: int = 0
+    provider: str,
+    model: str,
+    input_tok: int,
+    output_tok: int,
+    cache_read_tok: int = 0,
+    cache_write_tok: int = 0,
 ) -> float:
-    rates = _get_model_rates(provider, model)
-    fresh = max(0, input_tok - cache_read_tok)
+    prompt, written = input_tok, 0
+    if _get_provider(provider).get("format", provider) == "anthropic":
+        # Anthropic reports the cached tokens outside the input tokens.
+        prompt, written = input_tok + cache_read_tok + cache_write_tok, cache_write_tok
+    rates = _get_model_rates(provider, model, prompt)
+    fresh = max(0, prompt - cache_read_tok - written)
     return (
         fresh * rates["input"] / 1_000_000
         + cache_read_tok * rates["cached"] / 1_000_000
+        + written * rates["input"] * 1.25 / 1_000_000  # the price of a 5-minute write
         + output_tok * rates["output"] / 1_000_000
     )
 
@@ -381,9 +402,9 @@ def _run_turn_anthropic(
                     t = evt.get("type", "")
                     if t == "message_start":
                         u = evt.get("message", {}).get("usage", {})
-                        result.input_tokens = u.get("input_tokens", 0)
-                        result.cache_read_tokens = u.get("cache_read_input_tokens", 0)
-                        result.cache_creation_tokens = u.get("cache_creation_input_tokens", 0)
+                        result.input_tokens = u.get("input_tokens") or 0
+                        result.cache_read_tokens = u.get("cache_read_input_tokens") or 0
+                        result.cache_creation_tokens = u.get("cache_creation_input_tokens") or 0
                     elif t == "content_block_delta":
                         txt = evt.get("delta", {}).get("text", "")
                         if txt:
@@ -473,7 +494,7 @@ def _run_turn_openai(
                         result.input_tokens = usage.get("prompt_tokens", 0)
                         result.output_tokens = usage.get("completion_tokens", 0)
                         det = usage.get("prompt_tokens_details") or {}
-                        result.cache_read_tokens = det.get("cached_tokens", 0)
+                        result.cache_read_tokens = det.get("cached_tokens") or 0
             break  # success
         except httpx.TimeoutException:
             last_error = "Request timed out"
@@ -728,10 +749,10 @@ def _execute_turn_cli(
                     setattr(cfg, "_session_id", sid)
                 # Extract real token usage
                 usage = data.get("usage", {}) or {}
-                result.input_tokens = usage.get("input_tokens", 0)
+                result.input_tokens = usage.get("input_tokens") or 0
                 result.output_tokens = usage.get("output_tokens", 0)
-                result.cache_read_tokens = usage.get("cache_read_input_tokens", 0)
-                result.cache_creation_tokens = usage.get("cache_creation_input_tokens", 0)
+                result.cache_read_tokens = usage.get("cache_read_input_tokens") or 0
+                result.cache_creation_tokens = usage.get("cache_creation_input_tokens") or 0
                 # Cost from API response
                 cost_usd = data.get("cost_usd", 0)
                 if cost_usd:
@@ -853,6 +874,7 @@ def run_arm(
                     turn_result.input_tokens,
                     turn_result.output_tokens,
                     turn_result.cache_read_tokens,
+                    turn_result.cache_creation_tokens,
                 )
 
             if turn_result.response_text:

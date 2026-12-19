@@ -32,6 +32,7 @@ import logging
 import os
 import re
 from datetime import date, datetime, timezone
+from os.path import commonprefix
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -345,7 +346,8 @@ class PricingCatalog:
         Resolution order:
         1. Exact match in catalog
         2. Strip date suffix (e.g. ``-20250514``) and retry
-        3. Longest prefix match from catalog keys
+        3. Longest catalog key that starts the name, else the one that shares
+           most of its start, and at least its first two parts
 
         Aliases match in steps 1 and 2 only; step 3 compares the ids of
         ``models`` and of rows that could not be read, and the first of the
@@ -389,20 +391,26 @@ class PricingCatalog:
         # Try models where either model starts with catalog key
         # or catalog key starts with model's base prefix. Only ids take part,
         # also those of skipped rows; aliases never do.
+        prefixes: list[str] = []
         matches: list[str] = []
         model_parts = model.split("-")
         for key in self._prefix_keys():
             # catalog key is prefix of model
             if model.startswith(key):
-                matches.append(key)
+                prefixes.append(key)
             # model base (first 2 parts) is prefix of catalog key
             elif len(model_parts) >= 2:
                 base_prefix = "-".join(model_parts[:2])
                 if key.startswith(base_prefix):
                     matches.append(key)
 
-        if matches:
-            resolved = max(matches, key=len)
+        # A key that starts the name is the model itself, with a date or another
+        # suffix. A key that only shares its first two parts is a neighbour.
+        if prefixes or matches:
+            if prefixes:
+                resolved = max(prefixes, key=len)
+            else:
+                resolved = max(matches, key=lambda key: len(commonprefix((key, model))))
             if resolved not in self.models:
                 return self._unpriced(model)
             logger.debug("Fuzzy match: %s -> %s (prefix match)", model, resolved)

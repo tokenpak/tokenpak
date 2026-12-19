@@ -5597,7 +5597,9 @@ def cmd_compare(args: CommandArgs) -> None:
             print()
             continue
 
-        baseline = calculate_request_cost_baseline(model, input_tokens, output_tokens)
+        baseline = calculate_request_cost_baseline(
+            model, input_tokens, output_tokens, prompt_tokens=input_tokens
+        )
         print(
             f"  List-price basis  ${baseline:.4f}  (computed from billed tokens × published rates)"
         )

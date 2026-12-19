@@ -90,6 +90,45 @@ class TestAllServedModelsPriced:
             assert info.output_per_mtok > 0, f"{info.model_id}: output_per_mtok must be > 0"
 
 
+class TestRatesByPromptSize:
+    def test_the_first_band_has_the_scalar_rates(self):
+        """Callers without a prompt size must get the price of a short prompt."""
+        checked = 0
+        for info in get_registry().all_models():
+            first = [band for band in info.rate_bands if band.min_input_tokens == 0]
+            if not first:
+                continue
+            band = min(first, key=lambda b: b.cache_ttl_seconds or 0)
+            checked += 1
+            assert (
+                band.input_per_mtok,
+                band.output_per_mtok,
+                band.cache_read_per_mtok,
+                band.cache_write_per_mtok,
+            ) == (
+                info.input_per_mtok,
+                info.output_per_mtok,
+                info.cache_read_per_mtok,
+                info.cache_write_per_mtok,
+            ), info.model_id
+        assert checked
+
+    def test_a_longer_prompt_never_costs_less_per_token(self):
+        longer = 0
+        for info in get_registry().all_models():
+            sizes = sorted({band.min_input_tokens for band in info.rate_bands} | {0})
+            for size, following in zip(sizes, sizes[1:]):
+                low, high = info.for_prompt(size), info.for_prompt(following)
+                longer += 1
+                assert high.input_per_mtok > low.input_per_mtok, info.model_id
+                assert high.output_per_mtok > low.output_per_mtok, info.model_id
+                for rate in ("cache_read_per_mtok", "cache_write_per_mtok"):
+                    below, above = getattr(low, rate), getattr(high, rate)
+                    assert (above is None) is (below is None), info.model_id
+                    assert below is None or above > below, info.model_id
+        assert longer
+
+
 class TestAnthropicSeedModelsHaveContextWindows:
     def test_anthropic_dateless_seed_models_have_context_windows(self):
         """Every dateless, explicit Anthropic seed row must resolve a

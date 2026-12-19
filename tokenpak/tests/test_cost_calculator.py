@@ -57,9 +57,13 @@ class TestGetRates:
         assert rates["output"] == 0.60
 
     def test_cached_rate_cheaper_than_input(self):
-        """Cached rate should always be cheaper than input rate."""
+        """Cached input is cheaper, except for the models that have no discount."""
+        no_discount = {"gpt-5.5-pro", "gpt-5.4-pro", "gpt-5.2-pro"}
         for model in MODEL_RATES:
             rates = get_rates(model)
+            if model in no_discount:
+                assert rates["cached"] == rates["input"]
+                continue
             assert rates["cached"] < rates["input"], (
                 f"{model}: cached ({rates['cached']}) should be < input ({rates['input']})"
             )

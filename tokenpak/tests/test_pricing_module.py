@@ -29,8 +29,12 @@ class TestModelRates:
             assert "output" in rates, f"{model} missing 'output'"
 
     def test_cached_cheaper_than_input(self):
+        no_discount = {"gpt-5.5-pro", "gpt-5.4-pro", "gpt-5.2-pro"}
         for model, rates in MODEL_RATES.items():
-            assert rates["cached"] < rates["input"], f"{model}: cached should be < input"
+            if model in no_discount:
+                assert rates["cached"] == rates["input"]
+            else:
+                assert rates["cached"] < rates["input"], f"{model}: cached should be < input"
 
     def test_default_rate_has_all_keys(self):
         assert "input" in DEFAULT_RATE

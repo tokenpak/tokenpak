@@ -99,6 +99,34 @@ def test_resolved_discount_cannot_survive_an_unmatched_workload(engine):
         price.for_context(PricingContext(1000, service_tier="batch"))
 
 
+def test_a_workload_without_a_lifetime_gets_the_long_price_of_the_shortest_one(bands):
+    short, long = bands
+    price = Pricing(
+        provider="example",
+        model="m",
+        input_rate=0.012,
+        output_rate=0.02,
+        version="v",
+        effective_date="2026-01-01",
+        rate_bands=(
+            replace(long, band_id="batch", service_tiers=("batch",)),  # no lifetime
+            replace(short, band_id="short-1h", cache_ttl_seconds=3600),
+            replace(long, band_id="long-1h", cache_ttl_seconds=3600),
+            replace(long, band_id="long-5m", cache_ttl_seconds=300),
+        ),
+    )
+
+    def selected(tokens, **context):
+        return price.for_context(PricingContext(tokens, **context)).selected_band
+
+    assert selected(272_001) == "long-5m"
+    assert selected(272_000) is None  # a short prompt keeps the rates of the row
+    assert price.for_context(PricingContext(1_000)).input_rate == 0.012
+    assert selected(272_001, cache_ttl_seconds=3600) == "long-1h"
+    assert selected(272_001, cache_ttl_seconds=600) is None  # a known lifetime never changes
+    assert selected(272_001, service_tier="flex") is None
+
+
 def test_equal_overlap_refuses_cost_instead_of_using_scalar(engine, bands):
     engine.add_pricing(
         "example",

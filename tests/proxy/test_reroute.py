@@ -1573,32 +1573,32 @@ def test_a_ledger_without_cache_columns_says_cold(tmp_path: Path):
 @pytest.mark.parametrize(
     "body, reported, write, read",
     [
-        (_marked(None), None, 6.25, 0.5),
-        ({"model": OPUS}, None, 6.25, 0.5),
-        (_marked("1h"), None, 10.0, 0.5),
+        (_marked(None), None, 5.0, 0.2),
+        ({"model": OPUS}, None, 5.0, 0.2),
+        (_marked("1h"), None, 8.0, 0.2),
         (
             _marked("1h") | {"tools": [{"name": "a", "cache_control": {"type": "ephemeral"}}]},
             None,
-            6.25,
-            0.5,
+            5.0,
+            0.2,
         ),
         # Automatic caching has its marker beside the messages.
-        ({"model": OPUS, "cache_control": {"type": "ephemeral", "ttl": "1h"}}, "5m", 10.0, 0.5),
-        ({"model": OPUS, "cache_control": {"type": "ephemeral"}}, "1h", 6.25, 0.5),
+        ({"model": OPUS, "cache_control": {"type": "ephemeral", "ttl": "1h"}}, "5m", 8.0, 0.2),
+        ({"model": OPUS, "cache_control": {"type": "ephemeral"}}, "1h", 5.0, 0.2),
         (
             {"model": OPUS, "tools": [{"function": {"cache_control": {"ttl": "1h"}}}]},
             "5m",
-            10.0,
-            0.5,
+            8.0,
+            0.2,
         ),
-        ({"model": OPUS}, "1h", 10.0, 0.5),
-        ({"model": OPUS}, "mixed", 6.25, 0.5),
+        ({"model": OPUS}, "1h", 8.0, 0.2),
+        ({"model": OPUS}, "mixed", 5.0, 0.2),
         # The next write has the lifetime that the request asks for.
-        (_marked("1h"), "5m", 10.0, 0.5),
-        (_marked(None), "1h", 6.25, 0.5),
+        (_marked("1h"), "5m", 8.0, 0.2),
+        (_marked(None), "1h", 5.0, 0.2),
         ({"model": "gpt-5.6-sol"}, None, 6.25, 0.5),
-        ({"model": "gpt-6.2-sol"}, None, 3.125, 0.25),
-        ({"model": "gpt-6.2-sol", "prompt_cache_options": {"ttl": "12h"}}, None, 6.25, 0.25),
+        ({"model": "gpt-6.2-sol"}, None, 2.5, 0.1),
+        ({"model": "gpt-6.2-sol", "prompt_cache_options": {"ttl": "12h"}}, None, 5.0, 0.1),
         # No price for a write, and a cache without markers.
         ({"model": "gpt-5"}, None, 1.25, 0.125),
         (_marked("1h") | {"model": "gpt-5.6-sol"}, None, 6.25, 0.5),
@@ -1627,7 +1627,41 @@ def test_the_cost_of_each_turn_follows_the_provider(body, reported, write, read)
 
 def test_a_warm_request_reads_the_history_and_writes_the_message():
     decision = _decide(_marked("1h"), cache_state_override="warm", horizon_turns_override=1)
-    assert decision.continue_cost_usd == pytest.approx((85_000 * 0.5 + 400 * 10 + 600 * 25) / 1e6)
+    assert decision.continue_cost_usd == pytest.approx((85_000 * 0.2 + 400 * 8 + 600 * 20) / 1e6)
+
+
+def test_without_a_cache_each_turn_pays_the_input_price_for_everything():
+    decision = _decide({"model": OPUS}, horizon_turns_override=3)
+    assert not decision.caching_active
+
+    def turns(first):
+        tokens = first + (first + 1_000) + (first + 2_000)
+        return pytest.approx((tokens * 4 + 3 * 600 * 20) / 1e6)
+
+    assert decision.continue_cost_usd == turns(85_400)
+    assert decision.cold_start_cost_usd == turns(20_400 + decision.effective_handoff_tokens)
+
+
+def test_a_request_without_a_model_has_the_default_price():
+    decision = _decide(_marked("1h") | {"model": ""}, cache_state_override="cold")
+    assert decision.turn1_continue_usd == pytest.approx((85_400 * 3 * 2 + 600 * 15) / 1e6)
+
+
+def test_a_long_prompt_costs_more_per_token():
+    """Each turn of each side has the price for its own size."""
+    decision = _decide(
+        {"model": "gpt-5.6-sol"},
+        cache_state_override="warm",
+        horizon_turns_override=2,
+        history_tokens_override=251_100,
+    )
+    first = 271_100 * 0.5 + 400 * 6.25 + 600 * 30  # 271,500 tokens
+    second = 271_500 * 1.0 + 1_000 * 12.5 + 600 * 45  # 272,500 tokens
+    assert decision.turn1_continue_usd == pytest.approx(first / 1e6)
+    assert decision.continue_cost_usd == pytest.approx((first + second) / 1e6)
+    fresh = 20_400 + decision.effective_handoff_tokens
+    cold = fresh * 6.25 + 600 * 30 + fresh * 0.5 + 1_000 * 6.25 + 600 * 30
+    assert decision.cold_start_cost_usd == pytest.approx(cold / 1e6)
 
 
 @pytest.mark.parametrize(
@@ -1636,6 +1670,7 @@ def test_a_warm_request_reads_the_history_and_writes_the_message():
         ("gpt-5", True),
         ("gpt-6.2-sol", True),
         ("gpt-4-turbo", False),  # no price for cached input
+        ("gpt-5.5-pro", False),  # cached input has the normal price
         (OPUS, False),
         ("gemini-3-pro", False),
     ],
@@ -1645,7 +1680,7 @@ def test_openai_caches_without_markers(model, cached):
     decision = _decide({"model": model}, horizon_turns_override=2)
     assert (decision.cache_state, decision.caching_active) == ("cold", cached)
     marked = _decide({**_marked(None), "model": OPUS}, cache_state_override="cold")
-    assert marked.turn1_continue_usd == pytest.approx((85_400 * 6.25 + 600 * 25) / 1e6)
+    assert marked.turn1_continue_usd == pytest.approx((85_400 * 5 + 600 * 20) / 1e6)
 
 
 def test_a_warm_one_hour_session_continues(tmp_path: Path):

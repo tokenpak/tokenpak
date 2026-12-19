@@ -572,7 +572,7 @@ def estimate_cost(
 
     Args:
         model: Model name (e.g., "claude-sonnet-4-5")
-        input_tokens: Number of input tokens
+        input_tokens: Number of input tokens of one request, cached ones included
         output_tokens: Number of output tokens
         cache_read_tokens: Tokens read from cache
         cache_creation_tokens: Tokens written to cache
@@ -586,6 +586,8 @@ def estimate_cost(
     from tokenpak.models import get_pricing
 
     pricing = get_pricing(model) if model else None
+    if pricing is not None:
+        pricing = pricing.for_prompt(input_tokens)
     input_rate = pricing.input_per_mtok if pricing is not None else DEFAULT_COSTS["input"]
     output_rate = pricing.output_per_mtok if pricing is not None else DEFAULT_COSTS["output"]
     # An explicit cache price takes precedence, including an explicit zero.
