@@ -33,15 +33,6 @@ import pytest
 _REPO_ROOT = Path(__file__).parent.parent.parent
 _CLAUDE_BASH_HOOK = str(_REPO_ROOT / "tokenpak" / "companion" / "hooks" / "pre_send.sh")
 _CODEX_BASH_PRE_SEND = str(_REPO_ROOT / "tokenpak" / "companion" / "codex" / "hooks_pre_send.sh")
-_CODEX_BASH_POST_TOOL = str(
-    _REPO_ROOT / "tokenpak" / "companion" / "codex" / "hooks_post_tool_use.sh"
-)
-
-_SQLITE3_CLI = shutil.which("sqlite3")
-_requires_sqlite3 = pytest.mark.skipif(
-    _SQLITE3_CLI is None,
-    reason="sqlite3 CLI not installed; bash hooks degrade to no-op for db ops",
-)
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +70,7 @@ def _run_bash_hook(script: str, hook_input: dict, tmp_path: Path):
     env = os.environ.copy()
     env["TOKENPAK_COMPANION_ENABLED"] = "1"
     env["TOKENPAK_COMPANION_JOURNAL_DIR"] = str(tmp_path)
+    env["TOKENPAK_COMPANION_PYTHON"] = sys.executable  # as the launchers set it
     return subprocess.run(
         ["bash", script],
         input=json.dumps(hook_input),
@@ -724,39 +716,6 @@ def test_marker_overwritten_by_newer_session(tmp_path):
         )
         assert result.returncode == 0
     assert (tmp_path / "run" / "current-session").read_text() == "second-sess"
-
-
-# ---------------------------------------------------------------------------
-# Codex bash hooks: dedupe key effective via sqlite3 CLI (CI runners)
-# ---------------------------------------------------------------------------
-
-
-@_requires_sqlite3
-def test_codex_post_tool_use_dedupes_identical_events(tmp_path):
-    _legacy_journal_db(tmp_path / "journal.db")  # hook must migrate additively
-
-    payload = {
-        "session_id": "codex-dedupe",
-        "tool_name": "shell",
-        "tool_use_id": "use-1",
-        "turn_id": "turn-1",
-        "tool_response": "ok",
-    }
-    for _ in range(2):  # duplicated delivery of the same tool-use event
-        result = _run_bash_hook(_CODEX_BASH_POST_TOOL, payload, tmp_path=tmp_path)
-        assert result.returncode == 0
-
-    distinct = dict(payload, tool_use_id="use-2")
-    result = _run_bash_hook(_CODEX_BASH_POST_TOOL, distinct, tmp_path=tmp_path)
-    assert result.returncode == 0
-
-    conn = sqlite3.connect(str(tmp_path / "journal.db"))
-    rows = conn.execute(
-        "SELECT content, content_hash FROM entries WHERE session_id = 'codex-dedupe'"
-    ).fetchall()
-    conn.close()
-    assert len(rows) == 2, f"identical events must collapse, distinct tool uses kept: {rows}"
-    assert all(r[1] for r in rows), "bash writers must populate content_hash"
 
 
 # ---------------------------------------------------------------------------

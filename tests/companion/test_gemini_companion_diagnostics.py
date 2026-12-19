@@ -410,14 +410,8 @@ class TestCompanionCostModelPersistence:
             conn.close()
         assert rows == [("legacy-v1", "", "estimate")]
 
-    @pytest.mark.parametrize(
-        "script_rel",
-        [
-            "tokenpak/companion/hooks/pre_send.sh",
-            "tokenpak/companion/codex/hooks_pre_send.sh",
-            "tokenpak/companion/codex/hooks_pre_tool_use.sh",
-        ],
-    )
+    # The Codex scripts start Python, so they have no queries of their own.
+    @pytest.mark.parametrize("script_rel", ["tokenpak/companion/hooks/pre_send.sh"])
     def test_python_and_bash_budget_readers_agree_on_modeled_estimates_and_legacy_dbs(
         self, tmp_path: Path, script_rel: str
     ) -> None:

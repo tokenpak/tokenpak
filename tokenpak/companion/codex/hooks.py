@@ -8,9 +8,14 @@ deferred to L5 — see L1 audit delta hooks #10):
 
 - **SessionStart** → capsule auto-load + branded banner
 - **UserPromptSubmit** → token estimation, budget gating, journal seed
-- **PreToolUse** → per-tool budget gate + trace stamp
-- **PostToolUse** → token-out journal
+- **PreToolUse** → per-tool budget gate
+- **PostToolUse** → note to the model when a tool result is over the limit
 - **Stop** → session closeout and accounting metadata
+
+``hook_runner.py`` does the work of all five events. On Linux and macOS a
+small shell script starts it, because Codex asks the user to approve a hook
+again when the text of its command changes. Windows starts Python directly:
+``bash`` is often the WSL starter there, and never ran these hooks.
 
 Hooks must be enabled via the ``hooks`` feature flag.
 
@@ -34,10 +39,14 @@ __all__ = (
 
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 from typing import TypedDict, cast
+
+from tokenpak.companion._python_spawn import python_spawn_prefix
 
 HookEntry = dict[str, object]
 HookGroup = dict[str, object]
@@ -57,6 +66,32 @@ _STOP_HOOK = _HOOKS_DIR / "hooks_stop.sh"
 # Substring used to identify tokenpak-owned hook commands across merges.
 TOKENPAK_HOOK_MARKER = "tokenpak"
 
+_HOOK_RUNNER_MODULE = "tokenpak.companion.codex.hook_runner"
+# ASCII characters that a shell does not take as they are in a path.
+_SHELL_SPECIAL = re.compile(r"[^\w@%+=:,./~\x80-\U0010ffff-]")
+
+
+def _hook_command(event: str, script: Path, *, windows: bool = os.name == "nt") -> str:
+    """The command that Codex gives to ``cmd /C`` or to ``$SHELL -lc``."""
+    if windows:
+        executable, *flags = python_spawn_prefix()
+        if re.search(r"[^\w:\\/.~-]", executable):
+            executable = f'"{executable}"'  # cmd also splits at & and (.
+        # Start the module, not its file: without the package, Python ends
+        # with 1 for a module but with 2 for a file, and 2 stops the prompt.
+        start = f"-m {_HOOK_RUNNER_MODULE}"
+        if "-P" not in flags:
+            # Python 3.10 would first look for modules in the user's project.
+            start = (
+                f'-c "import sys; sys.path.pop(0); from {_HOOK_RUNNER_MODULE} import main; '
+                'sys.exit(main())"'
+            )
+        return " ".join([executable, "-X utf8", *flags, start, event])
+    path = str(script)
+    # Most paths worked without quotes, and a new text needs a new approval.
+    return f"bash {shlex.quote(path) if _SHELL_SPECIAL.search(path) else path}"
+
+
 # Declarative event table — adding an event here is the only code touch
 # needed for install / merge / uninstall to pick it up.
 _TOKENPAK_HOOK_EVENTS: dict[str, HookGroup] = {
@@ -64,7 +99,7 @@ _TOKENPAK_HOOK_EVENTS: dict[str, HookGroup] = {
         "hooks": [
             {
                 "type": "command",
-                "command": f"bash {_SESSION_START_HOOK}",
+                "command": _hook_command("SessionStart", _SESSION_START_HOOK),
                 "timeout": 5,
                 "statusMessage": "tokenpak: loading capsule...",
             }
@@ -74,7 +109,7 @@ _TOKENPAK_HOOK_EVENTS: dict[str, HookGroup] = {
         "hooks": [
             {
                 "type": "command",
-                "command": f"bash {_PRE_SEND_HOOK}",
+                "command": _hook_command("UserPromptSubmit", _PRE_SEND_HOOK),
                 "timeout": 10,
                 "statusMessage": "tokenpak: estimating cost...",
             }
@@ -84,7 +119,7 @@ _TOKENPAK_HOOK_EVENTS: dict[str, HookGroup] = {
         "hooks": [
             {
                 "type": "command",
-                "command": f"bash {_PRE_TOOL_USE_HOOK}",
+                "command": _hook_command("PreToolUse", _PRE_TOOL_USE_HOOK),
                 "timeout": 5,
                 "statusMessage": "tokenpak: checking budget...",
             }
@@ -94,7 +129,7 @@ _TOKENPAK_HOOK_EVENTS: dict[str, HookGroup] = {
         "hooks": [
             {
                 "type": "command",
-                "command": f"bash {_POST_TOOL_USE_HOOK}",
+                "command": _hook_command("PostToolUse", _POST_TOOL_USE_HOOK),
                 "timeout": 5,
             }
         ]
@@ -103,7 +138,7 @@ _TOKENPAK_HOOK_EVENTS: dict[str, HookGroup] = {
         "hooks": [
             {
                 "type": "command",
-                "command": f"bash {_STOP_HOOK}",
+                "command": _hook_command("Stop", _STOP_HOOK),
                 "timeout": 15,
                 "statusMessage": "tokenpak: closing session...",
             }
