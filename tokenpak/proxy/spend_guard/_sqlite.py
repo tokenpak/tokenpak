@@ -220,10 +220,10 @@ def writer(path: Path | str, schemas: Sequence[SchemaFn] = ()) -> Iterator[sqlit
         handle.lock.release()
 
 
-def is_writable(path: Path | str, wait: float = 0.5) -> bool:
-    """Whether a request can get the write lock soon and write. Changes nothing."""
+def is_writable(path: Path | str) -> bool:
+    """Whether a request can get the write lock and write. Waits like a request. Changes nothing."""
     try:
-        conn = sqlite3.connect(_key(path), timeout=wait, isolation_level=None)
+        conn = sqlite3.connect(_key(path), timeout=_WRITER_WAIT_SEC, isolation_level=None)
         try:
             conn.execute("BEGIN IMMEDIATE")
             # For a file that is read-only, the lock alone is no error.
