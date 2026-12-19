@@ -245,6 +245,21 @@ def _isolate_config_cache():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _isolate_proxy_health():
+    """A failure in one test does not make the proxy of the next one degraded."""
+    modules = _sys.modules
+    with pytest.MonkeyPatch.context() as patch:
+        if circuits := modules.get("tokenpak.proxy.circuit_breaker"):
+            patch.setattr(circuits, "_registry", None)
+            patch.setattr(circuits, "_rl_registry", None)
+        if degradation := modules.get("tokenpak.proxy.degradation"):
+            patch.setattr(degradation, "_tracker", degradation.DegradationTracker())
+        if monitor := modules.get("tokenpak.proxy.monitor"):
+            patch.setattr(monitor, "_DB_LAST_DROP", None)
+        yield
+
+
 def _taxonomy_marker_for_path(nodeid: str) -> str:
     """Return the expected taxonomy marker name for a given test nodeid path."""
     for prefix, marker in TAXONOMY_DIR_RULES:

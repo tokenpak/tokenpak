@@ -2076,11 +2076,16 @@ def run_full(
 
     # --- Degradation block ---
     if is_degraded is True or deg.get("recent_events"):
+        from tokenpak.cli.commands.doctor import _proxy_problems
+
         print()
         print(SEP_LEGACY)
-        deg.get("status", "unknown")
-        deg_msg = deg.get("message", "")
-        print(f"{'Degradation:':<28}{deg_msg}")
+        # /degradation knows failed functions only, not a refused provider or a lost ledger row.
+        for code, message in _proxy_problems(proxy_base) if is_degraded is True else []:
+            if code != "function_failed":
+                print(f"{'Problem:':<28}{message}")
+        if deg.get("status") != "healthy" or deg.get("recent_events"):
+            print(f"{'Degradation:':<28}{deg.get('message', '')}")
 
         comp_fail = deg.get("lifetime_compression_failures", 0)
         fo = deg.get("lifetime_provider_failovers", 0)
@@ -2103,7 +2108,7 @@ def run_full(
 
     print(SEP_LEGACY)
     if is_degraded is True:
-        print("ℹ️  Running degraded — requests still served. Run `tokenpak doctor` for details.")
+        print("ℹ️  Running degraded. Run `tokenpak doctor` for details.")
     else:
         print("ℹ️  Run `tokenpak status` for savings overview.")
     print()

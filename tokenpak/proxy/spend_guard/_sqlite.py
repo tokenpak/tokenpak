@@ -40,6 +40,7 @@ __all__ = [
     "BUSY_TIMEOUT_MS",
     "SchemaFn",
     "ensure_schema",
+    "is_writable",
     "query",
     "query_one",
     "reset_for_testing",
@@ -217,6 +218,23 @@ def writer(path: Path | str, schemas: Sequence[SchemaFn] = ()) -> Iterator[sqlit
             raise
     finally:
         handle.lock.release()
+
+
+def is_writable(path: Path | str) -> bool:
+    """Whether a request can get the write lock and write. Waits like a request. Changes nothing."""
+    try:
+        conn = sqlite3.connect(_key(path), timeout=_WRITER_WAIT_SEC, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            # For a file that is read-only, the lock alone is no error.
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            conn.execute(f"PRAGMA user_version = {version}")
+            conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return True
 
 
 def _is_transient(exc: BaseException) -> bool:

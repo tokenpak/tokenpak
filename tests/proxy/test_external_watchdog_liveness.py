@@ -27,7 +27,7 @@ def endpoint(request):
 
     class HealthHandler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path != "/health":
+            if self.path not in {"/health", "/ready"}:
                 self.send_error(404)
                 return
             self.send_response(status)
@@ -146,5 +146,7 @@ def test_kubernetes_liveness_keeps_pressured_proxy_running(endpoint):
 def test_kubernetes_readiness_reports_health(endpoint):
     port, status = endpoint
     readiness = _documented_probes()["readinessProbe"]
-    assert readiness["httpGet"]["path"] == "/health"
+    assert readiness["httpGet"]["path"] == "/ready"
+    # A kubelet does not connect from loopback, so the proxy needs the token.
+    assert [h["name"] for h in readiness["httpGet"]["httpHeaders"]] == ["Authorization"]
     assert _run_kubernetes_probe(readiness, port) == (status == 200)
