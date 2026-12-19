@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import base64
+import csv
 import io
 import json
+import random
+import re
 import time
 import zipfile
 import zlib
@@ -331,6 +334,17 @@ def test_a_short_dense_request_says_little_about_a_long_text(cfg):
     risk = run(request([*history, _user("y" * 160_000)]), cfg).decision.risk
     assert 140_000 <= risk.projected_input_tokens < 140_100
     assert 0 <= risk.unreadable_input_tokens < 100
+
+
+@pytest.mark.parametrize("behind", [[], [ANSWER, {"role": "user", "content": "more"}]])
+@pytest.mark.parametrize("length", [10, 48_000])
+def test_a_file_that_is_gone_explains_its_cost(cfg, behind, length):
+    """After an edit or a fork, a conversation without the file was asked about."""
+    question = {"role": "user", "content": [FILE_ID, _text("read")]}
+    new = [_user("x" * length)]
+    outcome = edited(cfg, "x" * 160_000, 40_000, [question, *behind], 990_000, new)
+    assert outcome.kind == "forward"
+    assert 0 <= outcome.decision.risk.projected_input_tokens - 40_000 - length // 4 < 100
 
 
 def test_a_file_that_is_gone_leaves_room_for_the_text_behind_it(cfg):
@@ -764,21 +778,72 @@ def test_a_row_of_a_sheet_can_have_many_lines():
     "row",
     [
         b'1,5" pipe\n',
-        b'1;"two\nlines"\n',
-        b'1\t "two\n, ""lines"""\n',
+        b'1,5" pipe,"two\nlines"\n',
+        b'1,"elbow, steel",5" pipe\n',
+        b'1," ""two""\n,lines"\n',
+        b'1,"""two""\nlines","",""""\n',
+        b'1,"two"\n',
+        b'1, "two"\n',
         b'"two\n\n\nlines"\n',
         b'"a"\r\n',
+        b'"a\r\nb","c"\r',
+        b"a,b\n\n \n",
     ],
 )
 def test_a_quote_inside_a_cell_starts_nothing(row):
-    """One such cell made the rest of the sheet count, and a large one was refused."""
-    assert len(media._first_rows(row * 3_000)) == 1_001 * len(row)
+    """One such cell made the rest of the sheet count, or hid a cell of many lines."""
+    assert media._first_rows(row * 3_000) == (1_001 * len(row),) * 2
+
+
+@pytest.mark.parametrize("start", [b"", b"\n", b"\xef\xbb\xbf", b"\xef\xbb\xbf \r\n\n"])
+def test_the_first_cell_of_a_sheet_can_hold_line_ends(start):
+    row = b'"one\ntwo",b\n'
+    assert media._first_rows(start + row * 3_000) == (1_001 * len(row),) * 2
+    # A space in front makes it a plain cell, so these are two rows.
+    plain = b" " + row
+    assert media._first_rows(start + plain + row * 3_000) == (len(plain) + 999 * len(row),) * 2
 
 
 def test_a_quote_without_an_end_keeps_the_whole_sheet():
     raw = b'1,"a\n' + b"2,b\n" * 5_000
-    assert media._first_rows(raw) == raw
-    assert len(media._first_rows(b'1,5"\n' + b"2,b\n" * 5_000)) == 5 + 1_000 * 4
+    assert media._first_rows(raw) == (len(raw),) * 2
+    assert media._first_rows(b'1,5"\n' + b"2,b\n" * 5_000) == (5 + 1_000 * 4,) * 2
+
+
+@pytest.mark.parametrize("separator", [";", "\t", "|"])
+def test_a_separator_that_is_not_sure_gives_a_range(separator):
+    """A reader that expects commas sees two rows here, and another one sees one."""
+    row = f'1{separator}"two\nlines"\n'.encode()
+    data = base64.b64encode(f"a{separator}b\n".encode() + row * 3_000).decode()
+    part = {"type": "file", "file": {"filename": "a.csv", "file_data": data}}
+    known, allowance = media.document_size(part, "gpt-4.1", anthropic=False)
+    assert (known, known + allowance) == ((4 + 500 * len(row)) // 4, (4 + 1_000 * len(row)) // 4)
+
+
+def test_the_rows_are_those_of_the_csv_module(monkeypatch):
+    monkeypatch.setattr(media, "_SHEET_ROWS", 3)
+    rng = random.Random(1)
+    for _ in range(5_000):
+        sheet = "".join(rng.choices('a ,"\n\r', k=rng.randint(1, 60)))
+        sheet = re.sub(r"\A\s*[\r\n]", "", sheet)  # no blank lines in front
+        lines = io.StringIO(sheet, newline="").readlines()
+        reader, read, rows = csv.reader(lines), 0, 0
+        for _ in reader:
+            rows += bool("".join(lines[read : reader.line_num]).strip())
+            read = reader.line_num
+            if rows == 4:
+                break
+        size = len("".join(lines[:read]).rstrip())
+        least, most = media._first_rows(sheet.encode())
+        assert least == most
+        assert len(sheet[:least].rstrip()) == size, sheet
+
+
+def test_a_sheet_of_one_row_takes_one_pass():
+    for raw in (b",;\t|" + b"a" * 8_000_000, b'""' * 4_000_000, b'x"' * 4_000_000):
+        started = time.perf_counter()
+        assert media._first_rows(raw) == (len(raw),) * 2
+        assert time.perf_counter() - started < 5
 
 
 def test_only_openai_stops_reading_a_sheet():
