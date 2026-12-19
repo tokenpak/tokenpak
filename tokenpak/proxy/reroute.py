@@ -630,22 +630,27 @@ def compute_topic_drift(
     )
 
 
-def _decompose(body: Mapping[str, Any]) -> tuple[int, int, int, set[str]]:
+def _decompose(body: Mapping[str, Any]) -> tuple[int, int, int, set[str], int]:
+    """The tokens of each section, the cache markers, and the tokens up to the last one."""
     from tokenpak.proxy.token_cache import count_tokens
 
     counts = {"system": 0, "history": 0, "current": 0}
     markers: set[str] = set()
+    marked = 0
     for section, text, marker in request_parts(body):
         counts[section] += count_tokens(text)
         if marker:
             markers.add(marker)
-    return counts["system"], counts["history"], counts["current"], markers
+            marked = counts["history"] + counts["current"]
+    if markers:
+        marked += counts["system"]
+    return counts["system"], counts["history"], counts["current"], markers, marked
 
 
 def decompose_request_tokens(body: Mapping[str, Any]) -> tuple[int, int, int, bool]:
     """Return ``(system_and_tools_tokens, history_tokens, current_turn_tokens, has_cache_markers)``."""
-    *counts, markers = _decompose(body)
-    return counts[0], counts[1], counts[2], bool(markers)
+    system, history, current, markers, _ = _decompose(body)
+    return system, history, current, bool(markers)
 
 
 # Seconds that a cached prefix stays after its last use, and the price of writing
@@ -995,7 +1000,7 @@ def evaluate_reroute(
         1, horizon_turns_override if horizon_turns_override is not None else cfg.horizon_turns
     )
 
-    sys_tok, hist_tok, cur_tok, markers = _decompose(body)
+    sys_tok, hist_tok, cur_tok, markers, _ = _decompose(body)
     if system_tokens_override is not None:
         sys_tok = max(0, int(system_tokens_override))
     if history_tokens_override is not None:

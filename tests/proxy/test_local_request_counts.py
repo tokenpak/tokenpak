@@ -88,7 +88,8 @@ def test_handler_tool_calls_results_and_cache_marks(tmp_path, monkeypatch):
     )
     for result in [report, calibrated]:
         assert result["input_tokens"] == result["breakdown"]["input_tokens"] == expected
-        assert result["breakdown"]["cache_creates_estimate"] == len("Sénote")
+        # The last message has the last marker, so the provider writes all of the input.
+        assert result["breakdown"]["cache_creates_estimate"] == expected
     assert not db.exists()
 
 

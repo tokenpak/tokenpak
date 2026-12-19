@@ -13,6 +13,16 @@ from tokenpak.core.contracts import (
 )
 from tokenpak.proxy import forecast_endpoint
 
+TIMING = {
+    "ttfb_p50_ms": 1,
+    "ttfb_p90_ms": 2,
+    "stream_duration_p50_ms": 3,
+    "total_duration_p50_ms": 4,
+    "total_duration_p90_ms": 5,
+    "source": "test",
+    "samples": 0,
+}
+
 
 def test_request_forecast_keeps_its_existing_response_contract(monkeypatch) -> None:
     monkeypatch.setattr(forecast_endpoint, "count_request_tokens", lambda body: 100)
@@ -23,8 +33,8 @@ def test_request_forecast_keeps_its_existing_response_contract(monkeypatch) -> N
     )
     monkeypatch.setattr(
         forecast_endpoint,
-        "estimate_ttfb_ms",
-        lambda model, input_tokens, db_path: 175,
+        "estimate_request_timing",
+        lambda *args, **kwargs: TIMING | {"ttfb_p50_ms": 175},
     )
     monkeypatch.setattr(
         "tokenpak.proxy.router.estimate_cost",
@@ -64,8 +74,8 @@ def test_request_forecast_is_not_accepted_as_session_economics(monkeypatch) -> N
     )
     monkeypatch.setattr(
         forecast_endpoint,
-        "estimate_ttfb_ms",
-        lambda model, input_tokens, db_path: 100,
+        "estimate_request_timing",
+        lambda *args, **kwargs: TIMING | {"ttfb_p50_ms": 100},
     )
     monkeypatch.setattr("tokenpak.proxy.router.estimate_cost", lambda *args, **kwargs: 0.0)
 
