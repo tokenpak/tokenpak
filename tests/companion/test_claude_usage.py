@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -19,7 +20,7 @@ import pytest
 
 from tokenpak import models
 from tokenpak.companion import _session_file, _sqlite, launcher, windows_claude
-from tokenpak.companion.budget import gate
+from tokenpak.companion.budget import answers, gate
 from tokenpak.companion.config import CompanionConfig
 from tokenpak.companion.hooks import pre_send, usage
 
@@ -358,6 +359,29 @@ def test_one_subagent_file_that_cannot_be_read_hides_no_other(native, journal):
     assert stored(journal) == pytest.approx(cost)
 
 
+def test_many_new_subagents_are_counted_in_more_than_one_hook(native, journal, monkeypatch):
+    """Claude Code stops a hook that takes too long, and then nothing is stored."""
+    cost = native.answer(0, 0, 10, long=1_000)
+    for number in range(5):
+        cost += native.subagent(f"agent-{number}").answer(0, 0, 10, long=1_000)
+    clock, read = [0], answers._read
+
+    def slow(*args):
+        before = len(args[-1])
+        state = read(*args)
+        clock[0] += 3 * (len(args[-1]) > before)
+        return state
+
+    monkeypatch.setattr(answers, "_read", slow)
+    clocks = SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+    monkeypatch.setattr(answers, "time", clocks)
+    seen = []
+    for _ in range(3):
+        usage.record_usage(str(native.path), SESSION)
+        seen.append(round(stored(journal) / cost * 6))
+    assert seen == [2, 4, 6]
+
+
 def test_a_session_file_that_cannot_be_read_is_an_error(native, monkeypatch):
     native.answer(1_000, 0, 10)
     usage.record_usage(str(native.path), SESSION)
@@ -522,16 +546,17 @@ def test_the_requests_of_a_turn_and_of_subagents_count_before_a_tool_call(native
     assert all(code == (0 if below else 2) for below, code in results)
 
 
-def test_the_end_of_a_turn_stores_its_cost(native, journal, monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize("name", ["Stop", "SessionEnd"])
+def test_the_end_of_a_turn_stores_its_cost(native, journal, monkeypatch, capsys, tmp_path, name):
     cost = native.answer(0, 0, 10, long=1_000)
-    assert run(event(native, "Stop"), monkeypatch) == 0
+    assert run(event(native, name), monkeypatch) == 0
     assert stored(journal) == pytest.approx(cost)
     assert capsys.readouterr() == ("", "")
     snapshots = [p for p in (tmp_path / "launch").glob("*.json")]
     assert snapshots == []  # Without a budget, the status line needs none.
     monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "5")
     (tmp_path / "launch").mkdir(exist_ok=True)
-    assert run(event(native, "Stop"), monkeypatch) == 0
+    assert run(event(native, name), monkeypatch) == 0
     (snapshot,) = (tmp_path / "launch").glob("*.json")
     assert json.loads(snapshot.read_text())["daily_usd"] == pytest.approx(cost, abs=1e-6)
 
@@ -565,6 +590,38 @@ def test_the_budget_holds_when_the_count_fails(native, monkeypatch, capsys):
     assert warning.startswith("tokenpak: the cost of this session could not be read")
 
 
+@pytest.mark.parametrize("stored", [True, False])
+def test_the_size_of_the_file_refuses_nothing_when_the_count_fails(native, monkeypatch, stored):
+    native.add({"type": "user", "message": {"content": "x" * 5_000_000}})
+    cost = native.answer(0, 0, 10, long=5_000)
+    if stored:
+        usage.record_usage(str(native.path), SESSION)
+    monkeypatch.setattr(usage, "record_usage", lambda *_, **__: 1 / 0)
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", str(cost + 0.01))
+    for _ in range(3):
+        assert run(event(native, prompt="go"), monkeypatch) == 0
+
+
+def test_the_hook_command_stops_nothing_when_the_package_is_gone(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    path = launcher._write_settings(CompanionConfig(budget_daily_usd=1), run_dir=run_dir)
+    hooks = json.loads(Path(path).read_text())["hooks"]
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    environment = {**os.environ, "PYTHONPATH": str(empty)}
+    for name in ("UserPromptSubmit", "PreToolUse", "Stop", "SessionEnd"):
+        ((hook,),) = [group["hooks"] for group in hooks[name]]
+        # Windows gets the arguments as a list.
+        command = (
+            [hook["command"], *hook["args"]] if os.name == "nt" else shlex.split(hook["command"])
+        )
+        gone = [part.replace("tokenpak.", "tokenpak_gone.") for part in command]
+        assert gone != command
+        result = subprocess.run(gone, input=b"{}", capture_output=True, env=environment)
+        assert (result.returncode, result.stdout) == (1, b"")
+
+
 @pytest.mark.parametrize("raw", [b"", b"{", b"[]", b"null", b"[" * 200_000, b'"x"', b"\xff"])
 @pytest.mark.parametrize("budget", ["", "1"])
 def test_a_payload_in_an_unknown_form_stops_nothing(monkeypatch, capsys, raw, budget):
@@ -573,7 +630,9 @@ def test_a_payload_in_an_unknown_form_stops_nothing(monkeypatch, capsys, raw, bu
     assert capsys.readouterr().out == ""
 
 
-@pytest.mark.parametrize("name", ["UserPromptSubmit", "PreToolUse", "Stop", "", "Other", None, 5])
+@pytest.mark.parametrize(
+    "name", ["UserPromptSubmit", "PreToolUse", "Stop", "SessionEnd", "", "Other", None, 5]
+)
 def test_fields_of_a_wrong_type_stop_nothing(monkeypatch, capsys, name):
     monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "1")
     for value in (None, 5, ["x"], {"x": 1}, "\ud800"):
@@ -592,15 +651,24 @@ def test_an_error_in_a_hook_stops_nothing(native, monkeypatch, capsys):
 
 
 def test_the_history_in_the_old_home_counts(tmp_path, monkeypatch):
-    old, new = tmp_path / "old.db", tmp_path / "new"
-    native = Native(tmp_path / "x.jsonl")
-    cost = native.answer(0, 0, 10, long=50_000)
-    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(new))
-    usage.record_usage(str(native.path), SESSION)
-    (new / "budget.db").rename(old)
-    for suffix in ("-wal", "-shm"):
-        (new / f"budget.db{suffix}").unlink(missing_ok=True)
-    monkeypatch.setattr(gate._config, "resolve_journal_file", lambda _name: old)
+    """Also after the first count in the new home, and a session in both counts once."""
+    monkeypatch.delenv("TOKENPAK_COMPANION_JOURNAL_DIR")
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    first, second = Native(tmp_path / "x.jsonl"), Native(tmp_path / "y.jsonl")
+    cost = first.answer(0, 0, 10, long=50_000) + second.answer(0, 0, 10, long=10_000)
+    cost += first.answer(0, 0, 10, long=20_000, model="claude-haiku-5-5")
+    (tmp_path / ".tpk").mkdir()
+    (tmp_path / ".tpk" / "config.json").write_text("{}")  # So it is the home in use.
+    for native, session in ((first, SESSION), (second, "second")):
+        usage.record_usage(str(native.path), session)
+    (tmp_path / ".tokenpak").mkdir()
+    (tmp_path / ".tpk" / "companion").rename(tmp_path / ".tokenpak" / "companion")
+    assert gate.spent_today() == pytest.approx(cost)
+    cost += second.answer(0, 10_000, 10)
+    usage.record_usage(str(second.path), "second")
+    assert (tmp_path / ".tpk" / "companion" / "budget.db").is_file()
     assert gate.spent_today() == pytest.approx(cost)
 
 
@@ -623,7 +691,7 @@ def test_the_title_the_hint_and_the_warning_are_one_answer(native, monkeypatch, 
 # ── The commands in the settings ─────────────────────────────
 
 
-@pytest.mark.parametrize("budget, events", [(0.0, 2), (5.0, 3)])
+@pytest.mark.parametrize("budget, events", [(0.0, 3), (5.0, 4)])
 def test_the_launcher_adds_the_tool_hook_only_with_a_budget(tmp_path, monkeypatch, budget, events):
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
     config = CompanionConfig(journal_dir=tmp_path / "journal", budget_daily_usd=budget)
@@ -639,7 +707,7 @@ def test_the_launcher_adds_the_tool_hook_only_with_a_budget(tmp_path, monkeypatc
         else:
             path = launcher._write_settings(config, run_dir=tmp_path / "run")
             settings = json.loads(Path(path).read_text())
-        wanted = ["UserPromptSubmit", "Stop", "PreToolUse"][:events]
+        wanted = ["UserPromptSubmit", "Stop", "SessionEnd", "PreToolUse"][:events]
         found = [
             kind
             for kind, entries in settings["hooks"].items()

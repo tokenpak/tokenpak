@@ -31,10 +31,14 @@ def lock_wait_ms() -> int:
 
 def spent_today() -> float:
     """Cost of all sessions today: the recorded cost of a session, or its estimate."""
-    # An older installation has its history in the old home directory.
     directory = _config.journal_write_dir()
-    path = _config.resolve_journal_file("budget.db") or directory / "budget.db"
-    return _sqlite.daily_spend_with_pending(path, directory, datetime.date.today().isoformat())
+    return _sqlite.daily_spend_with_pending(
+        directory / "budget.db",
+        directory,
+        datetime.date.today().isoformat(),
+        # An older installation has its history in the old home directory.
+        older=[path / "budget.db" for path in _config.journal_read_dirs() if path != directory],
+    )
 
 
 def exceeded(spent: float, budget: float) -> str:

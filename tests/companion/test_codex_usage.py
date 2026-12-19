@@ -872,6 +872,15 @@ def test_doctor_needs_the_script_of_a_hook_but_no_sqlite_program(tmp_path, monke
     assert ("1 hook command(s)" if exists else "1 installed hook script path(s) missing") in message
 
 
+def test_the_size_of_the_file_refuses_nothing_when_the_count_fails(tmp_path, monkeypatch):
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    native.add("response_item", {"type": "message", "content": "x" * 5_000_000})
+    monkeypatch.setattr(usage, "record_usage", lambda *_, **__: 1 / 0)
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "0.01")
+    assert run("UserPromptSubmit", event(native, prompt="x"), monkeypatch) == 0
+
+
 @pytest.mark.parametrize("name", ["UserPromptSubmit", "PreToolUse"])
 def test_a_budget_still_holds_when_the_count_fails(tmp_path, monkeypatch, capsys, name):
     native = Native(tmp_path / "native.jsonl")

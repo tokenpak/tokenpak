@@ -45,7 +45,7 @@ from typing import Any, TextIO
 from .._formatting.colors import Color
 from . import _proxy_endpoint as _endpoint
 from . import _style, _titles
-from ._python_spawn import python_spawn_prefix
+from ._python_spawn import python_module_command, python_spawn_prefix
 from .config import CompanionConfig
 
 # ---------------------------------------------------------------------------
@@ -691,7 +691,8 @@ def _write_session_title(
 
 def cost_events(config: CompanionConfig) -> tuple[str, ...]:
     """Events whose hook counts the cost. Each tool call needs it only with a budget."""
-    return ("UserPromptSubmit", "Stop", *(["PreToolUse"] if config.budget_daily_usd > 0 else []))
+    tool = ["PreToolUse"] if config.budget_daily_usd > 0 else []
+    return ("UserPromptSubmit", "Stop", "SessionEnd", *tool)
 
 
 def _merge_command_hook(
@@ -801,17 +802,14 @@ def _write_settings(
     User overrides win: only injects when the user has not configured
     a ``SessionStart`` entry in their global settings.
     """
-    # Use the same interpreter that is running the launcher. Safe-path mode is
-    # included only when that interpreter supports it (3.11+). Without the file,
-    # hook_cmd stays None, because Claude Code would show an error at each prompt.
-    hooks_dir = Path(__file__).parent / "hooks"
-    hook_py = hooks_dir / "pre_send.py"
-    hook_cmd = shlex.join([*python_spawn_prefix(), str(hook_py)]) if hook_py.is_file() else None
+    # Start the module, not its file: when the package is gone, Python ends with
+    # 1 for a module but with 2 for a file, and 2 stops each prompt.
+    hook_cmd = shlex.join(python_module_command("tokenpak.companion.hooks.pre_send"))
 
     # SessionStart hook that re-emits the session label after /clear.
-    # Skipped when the bundled script is missing on this host (same
-    # defensive pattern as pre_send.py above). The payload path is passed
-    # explicitly so the hook never has to re-derive the run dir.
+    # Skipped when the bundled script is missing on this host. The payload path
+    # is passed explicitly so the hook never has to re-derive the run dir.
+    hooks_dir = Path(__file__).parent / "hooks"
     session_name_hook = hooks_dir / "session_start_name.sh"
     generated_dir = _generated_dir(config, run_dir)
     session_title_path = generated_dir / "session_title.json"
@@ -861,7 +859,7 @@ def _write_settings(
     # Compose the TokenPak pre-send hook with native/custom hooks. A custom
     # hook's block/deny decision remains in the event and TokenPak's budget
     # guard is present exactly once on repeated generation.
-    if config.hooks_enabled and hook_cmd is not None:
+    if config.hooks_enabled:
         for event in cost_events(config):
             _merge_command_hook(settings, event, hook_cmd)
 

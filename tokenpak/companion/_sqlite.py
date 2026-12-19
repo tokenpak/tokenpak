@@ -842,8 +842,13 @@ def daily_spend_with_pending(
     db_path: Path | str,
     pending_base_dir: Path | str,
     date: str,
+    *,
+    older: Iterable[Path] = (),
 ) -> float:
     """Return truthful daily spend without mutating SQLite on the hook path.
+
+    *older* names the databases of former homes. A session that is also in a
+    newer one counts there only.
 
     Pending intents are read *before* SQLite.  A concurrent flusher therefore
     cannot create a missing window: the estimate is observed in the intent, in
@@ -877,10 +882,12 @@ def daily_spend_with_pending(
             },
         )
 
-    db_path = Path(db_path)
-    if db_path.exists():
+    for path in (Path(db_path), *older):
+        if not path.exists():
+            continue
+        newer = set(state)
         try:
-            uri = db_path.resolve().as_uri() + "?mode=ro"
+            uri = path.resolve().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=0.1)
             try:
                 conn.execute("PRAGMA query_only=ON")
@@ -906,6 +913,8 @@ def daily_spend_with_pending(
                             )
                         )
                     for row_session_id, timestamp, model, estimated_cost, kind in rows:
+                        if str(row_session_id) in newer:
+                            continue
                         item = session_state(str(row_session_id))
                         effective_kind = kind
                         if effective_kind is None:

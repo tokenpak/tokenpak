@@ -110,7 +110,8 @@ for one day. All sessions of the day count, of all programs:
 - A tool call is refused when the cost of today has reached the limit. So a long
   turn also stops.
 - If the cost cannot be read, or the limit is not an amount, you see a warning
-  and the prompt goes on. Codex also shows one when it keeps no file of the
+  and the prompt goes on, as long as the cost that is already stored is below
+  the limit. Codex also shows one when it keeps no file of the
   session.
 
 The cost is an estimate from public prices per token. A Claude or ChatGPT plan
@@ -126,6 +127,10 @@ Subagents:
 Not in the session file, and so not in the cost: for Claude Code, the request
 that compacts a conversation and small requests such as the one for a title.
 Codex writes down the requests that compact a conversation, so they count.
+
+Also not in the cost: a Claude Code session that keeps no file
+(`--no-session-persistence`), and the last turn of a session whose program was
+killed, until this session goes on.
 
 A hook reads at most 256 MiB of the session files. The next hook goes on from
 there, so the cost of a longer file is complete after some prompts.
