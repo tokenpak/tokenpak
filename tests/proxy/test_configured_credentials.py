@@ -4,10 +4,17 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
-from tokenpak.creds.model import KIND_API_KEY, REFRESH_NONE, Credential
+from tokenpak.creds.model import (
+    KIND_API_KEY,
+    KIND_BEARER,
+    KIND_OAUTH,
+    REFRESH_NONE,
+    Credential,
+)
 from tokenpak.proxy import config
 from tokenpak.proxy.custom_providers import CustomProvider
 
@@ -22,7 +29,11 @@ FORMATS = {
     "anthropic-messages": (MESSAGES, {"x-api-key": "configured"}),
     "google-generative-ai": (GEMINI, {"x-goog-api-key": "configured"}),
 }
-WEB_PAGES = [{"Origin": "https://page.test"}, {"Sec-Fetch-Site": "cross-site"}]
+WEB_PAGES = [
+    {"Origin": "https://page.test"},
+    {"Sec-Fetch-Site": "cross-site"},
+    {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+]
 NAMES = ("authorization", "x-api-key", "x-goog-api-key")
 
 
@@ -53,9 +64,10 @@ def gateway(monkeypatch, request):
 @pytest.mark.parametrize("wire_format", FORMATS)
 def test_a_request_without_a_key_gets_the_key_of_the_custom_provider(gateway, wire_format):
     proxy = gateway(wire_format)
-    response = proxy.ask()
-    assert response.status == 200, response.body
-    assert [_credentials(request) for request in proxy.received] == [FORMATS[wire_format][1]]
+    for headers in ({}, {"User-Agent": "client/1.0"}):
+        response = proxy.ask(headers)
+        assert response.status == 200, response.body
+    assert [_credentials(request) for request in proxy.received] == [FORMATS[wire_format][1]] * 2
 
 
 def test_the_key_of_the_client_wins(gateway):
@@ -73,7 +85,34 @@ def test_the_refusal_names_a_configured_key_that_is_not_set(gateway, monkeypatch
     assert (response.status, proxy.received) == (401, [])
     error = json.loads(response.body)["error"]
     assert error["type"] == "authentication_error"
-    assert "The key GATEWAY_KEY of this provider is not set." in error["message"]
+    assert "The key GATEWAY_KEY of this provider is not set or not valid." in error["message"]
+
+
+@pytest.mark.parametrize("value", ["configured\n", "configured\r\n", " configured "])
+def test_space_around_the_configured_key_is_not_sent(gateway, monkeypatch, value):
+    proxy = gateway()
+    monkeypatch.setenv("GATEWAY_KEY", value)
+    assert proxy.ask().status == 200
+    assert [_credentials(request) for request in proxy.received] == [BEARER]
+
+
+@pytest.mark.parametrize("value", ["configured\nsecret", "configured\u2019secret"])
+def test_a_key_that_http_cannot_carry_is_refused(gateway, monkeypatch, value):
+    proxy = gateway()
+    monkeypatch.setenv("GATEWAY_KEY", value)
+    response = proxy.ask()
+    assert (response.status, proxy.received) == (401, [])
+    assert b"GATEWAY_KEY" in response.body and b"secret" not in response.body
+
+
+@pytest.mark.parametrize("wire_format", FORMATS)
+def test_a_google_key_is_a_key_only_for_googles_format(gateway, wire_format):
+    proxy = gateway(wire_format)
+    google = wire_format == "google-generative-ai"
+    assert proxy.ask({"x-goog-api-key": "own"}).status == (200 if google else 401)
+    assert [_credentials(request) for request in proxy.received] == [
+        {"x-goog-api-key": "own"}
+    ] * google
 
 
 def test_a_provider_that_needs_no_key_gets_the_request(gateway):
@@ -85,7 +124,7 @@ def test_a_provider_that_needs_no_key_gets_the_request(gateway):
     assert len(proxy.received) == 1
 
 
-@pytest.mark.parametrize("page", WEB_PAGES, ids=["origin", "sec-fetch-site"])
+@pytest.mark.parametrize("page", WEB_PAGES, ids=["origin", "sec-fetch-site", "user-agent"])
 @pytest.mark.parametrize("api_key_env", ["GATEWAY_KEY", ""])
 def test_a_web_page_gets_no_configured_key(gateway, api_key_env, page):
     proxy = gateway(api_key_env=api_key_env)
@@ -111,7 +150,8 @@ def router(recording_proxy, monkeypatch):
     ]
     monkeypatch.setattr("tokenpak.creds.router.discover_all", lambda: known)
     monkeypatch.setattr("tokenpak.creds.router.load_rules", list)
-    monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: "configured")
+    monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: "configured\n")
+    recording_proxy.known_credentials = known
     return recording_proxy
 
 
@@ -135,6 +175,25 @@ def test_the_credential_router_supplies_the_key(router, monkeypatch, url, wire_f
     assert len(router.received) == 1
 
 
+@pytest.mark.parametrize("kind", [KIND_BEARER, KIND_OAUTH])
+@pytest.mark.parametrize("url", [ANTHROPIC, GOOGLE], ids=["anthropic", "google"])
+def test_the_credential_router_sends_a_token_as_a_bearer_token(router, url, kind):
+    router._intercept_hosts = None
+    router.known_credentials[:] = [replace(c, kind=kind) for c in router.known_credentials]
+    headers = {"X-Tokenpak-Credential": "anthropic" if url == ANTHROPIC else "google"}
+    body = MESSAGES[1] if url == ANTHROPIC else GEMINI[1]
+    assert router.send("POST", url, body, headers).status == 200
+    assert [_credentials(request) for request in router.received] == [BEARER]
+
+
+def test_the_credential_router_does_not_send_a_damaged_secret(router, monkeypatch):
+    monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: "configured\nsecret")
+    router._intercept_hosts = None
+    headers = {"X-Tokenpak-Credential": "anthropic"}
+    response = router.send("POST", ANTHROPIC, MESSAGES[1], headers)
+    assert (response.status, router.received) == (401, [])
+
+
 CODEX = "https://chatgpt.com/backend-api/codex"
 
 
@@ -146,7 +205,7 @@ def test_the_codex_login_is_not_for_every_program(recording_proxy, monkeypatch):
     assert recording_proxy.received == []
     for page in WEB_PAGES:
         recording_proxy.send("POST", CODEX + "/other", {}, page)
-    assert [_credentials(request) for request in recording_proxy.received] == [{}, {}]
+    assert [_credentials(request) for request in recording_proxy.received] == [{}] * len(WEB_PAGES)
 
 
 @pytest.mark.parametrize("value", ["application/json", "application/json; charset=utf-8"])

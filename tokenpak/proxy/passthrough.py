@@ -209,27 +209,27 @@ class CredentialPassthrough:
         lower_headers = {k.lower(): v for k, v in headers.items()}
 
         # Accept a raw key (no format constraints)
-        for name in ("x-api-key", "x-goog-api-key"):
-            if name in lower_headers:
-                if lower_headers[name].strip():
-                    return True, None
-                return False, f"{name} header is present but empty"
+        raw_keys = [name for name in ("x-api-key", "x-goog-api-key") if name in lower_headers]
+        if any(lower_headers[name].strip() for name in raw_keys):
+            return True, None
 
         # Accept Authorization: Bearer <token>
         if "authorization" in lower_headers:
             val = lower_headers["authorization"].strip()
+            if _BEARER_RE.match(val):
+                return True, None
             if not val:
                 return False, "Authorization header is present but empty"
-            if not _BEARER_RE.match(val):
-                return False, (
-                    "Malformed Authorization header — expected 'Bearer <token>'. "
-                    "Supported formats: 'Bearer sk-...', 'Bearer AIza...'"
-                )
-            return True, None
+            return False, (
+                "Malformed Authorization header — expected 'Bearer <token>'. "
+                "Supported formats: 'Bearer sk-...', 'Bearer AIza...'"
+            )
 
+        if raw_keys:
+            return False, f"{raw_keys[0]} header is present but empty"
         return False, (
-            "Missing API credentials. Provide an Authorization (Bearer token), "
-            "x-api-key or x-goog-api-key header with a valid API key."
+            "Missing API credentials. Provide an Authorization (Bearer token) or "
+            "x-api-key header with a valid API key, or x-goog-api-key for Google."
         )
 
     # ------------------------------------------------------------------

@@ -30,6 +30,9 @@ import os
 from typing import Callable, Mapping, Optional
 from urllib.parse import urlparse
 
+from tokenpak.creds.model import KIND_API_KEY
+from tokenpak.proxy.url_credentials import usable_key
+
 log = logging.getLogger(__name__)
 
 _ENABLED_ENV = "TOKENPAK_CREDS_ROUTER_ENABLED"
@@ -169,10 +172,10 @@ def maybe_inject(
         log.warning("creds router raised, falling back to passthrough: %s", exc)
         return False
 
-    secret = resolve_secret(decision.credential)
+    secret = usable_key(resolve_secret(decision.credential))
     if not secret:
         log.info(
-            "creds router chose %s but secret couldn't be resolved; passthrough",
+            "creds router chose %s but it has no usable secret; passthrough",
             decision.credential.id,
         )
         return False
@@ -202,16 +205,16 @@ def _inject_secret(
     """Write the right header shape for the platform.
 
     Anthropic uses ``x-api-key`` for API keys and Google ``x-goog-api-key``;
-    their OAuth tokens go in ``Authorization: Bearer``. Every other platform
-    we know about uses ``Authorization: Bearer`` for both kinds.
+    their OAuth and bearer tokens go in ``Authorization: Bearer``. Every other
+    platform we know about uses ``Authorization: Bearer`` for all kinds.
     """
     known = platform in ("anthropic", "openai", "google", "xai", "grok")
     # An unknown platform keeps the other headers of the caller.
     for name in _CLIENT_CRED_HEADERS if known else ("authorization",):
         _strip(fwd_headers, name)
-    if platform == "anthropic" and kind != "oauth":
+    if platform == "anthropic" and kind == KIND_API_KEY:
         fwd_headers["x-api-key"] = secret
-    elif platform == "google" and kind != "oauth":
+    elif platform == "google" and kind == KIND_API_KEY:
         fwd_headers["x-goog-api-key"] = secret
     else:
         fwd_headers["Authorization"] = f"Bearer {secret}"

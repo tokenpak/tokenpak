@@ -10,7 +10,7 @@ import time
 import httpx
 import pytest
 
-from tokenpak.proxy.url_credentials import take_google_key, without_credentials
+from tokenpak.proxy.url_credentials import error_text, take_google_key, without_credentials
 
 KEY = "AIzaTESTKEY"
 GOOGLE = "https://generativelanguage.googleapis.com"
@@ -111,6 +111,43 @@ def test_the_recovery_record_of_a_broken_request_has_no_key(proxy, tmp_path, mon
     assert not [path for path in records if KEY in path.read_text(encoding="utf-8")]
 
 
+def _refused_header(_request):
+    raise httpx.LocalProtocolError(f"Illegal header value b'Bearer {KEY}'")
+
+
+def test_an_error_about_a_header_does_not_show_its_value(proxy, tmp_path, capfd):
+    proxy.answer = _refused_header
+    response = proxy.send("POST", f"/v1beta{MODEL}:generateContent", GEMINI, {"x-api-key": KEY})
+    assert response.status == 502
+    assert json.loads(response.body)["error"]["detail"] == "Illegal header value"
+    assert KEY not in "".join(capfd.readouterr())
+    assert [path for path in tmp_path.rglob("*.json") if KEY in path.read_text("utf-8")] == []
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (httpx.LocalProtocolError("Illegal header value b'Bearer it\\'s'"), "Illegal header value"),
+        (httpx.LocalProtocolError("Illegal header value 'k'"), "Illegal header value"),
+        (httpx.LocalProtocolError("Too little data"), "Too little data"),
+        (httpx.ConnectError("no 'route'"), "no 'route'"),
+    ],
+)
+def test_error_text(error, expected):
+    assert error_text(error) == expected
+
+
+@pytest.mark.parametrize("name", ["x-goog-api-key", "Authorization"])
+@pytest.mark.parametrize("url", [f"/v1beta{MODEL}:generateContent", "/v1/messages"])
+def test_space_around_a_key_header_is_not_sent(proxy, url, name):
+    value = f"Bearer {KEY}" if name == "Authorization" else KEY
+    headers = {"x-api-key": "k", name: f"{value} \t"}
+    assert proxy.send("POST", url, GEMINI, headers).status == 200
+    (request,) = proxy.received
+    sent = request.headers.get_list(name)
+    assert sent == ([value] if name == "Authorization" or "v1beta" in url else [])
+
+
 @pytest.mark.parametrize("value", ["", "  ", None])
 def test_a_request_without_a_key_gets_401(proxy, value):
     headers = {} if value is None else {"x-goog-api-key": value}
@@ -118,7 +155,15 @@ def test_a_request_without_a_key_gets_401(proxy, value):
         response = proxy.send("POST", url, GEMINI, headers)
         assert response.status == 401
         assert b"x-goog-api-key" in response.body
+        assert (b"present but empty" in response.body) is (value is not None)
     assert proxy.received == []
+
+
+@pytest.mark.parametrize("name", ["x-goog-api-key", "x-api-key"])
+def test_an_empty_key_header_does_not_refuse_another_key(proxy, name):
+    headers = {name: "", "Authorization": "Bearer t"}
+    assert proxy.send("POST", f"/v1beta{MODEL}:generateContent", GEMINI, headers).status == 200
+    assert proxy.received[0].headers["authorization"] == "Bearer t"
 
 
 @pytest.mark.parametrize(("header", "query"), [(KEY, "other"), ("", KEY)])
@@ -150,7 +195,17 @@ def test_files_caches_and_models_reach_google(proxy, method, path):
     body = None if method in ("GET", "DELETE") else {"ttl": "60s"}
     assert proxy.send(method, path, body, {"x-goog-api-key": KEY}).status == 200
     assert proxy.send(method, GOOGLE + path, body, {"x-goog-api-key": KEY}).status == 200
-    assert [(r.method, str(r.url)) for r in proxy.received] == [(method, GOOGLE + path)] * 2
+    assert proxy.send(method, f"{path}?key={KEY}", body).status == 200
+    assert [(r.method, str(r.url)) for r in proxy.received] == [(method, GOOGLE + path)] * 3
+    assert [r.headers["x-goog-api-key"] for r in proxy.received] == [KEY] * 3
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "PUT", "PATCH", "DELETE"])
+@pytest.mark.parametrize("url", ["/v1beta/files/a", "/upload/v1/files", f"{GOOGLE}/v1/files/a"])
+def test_a_proxy_that_stops_sends_nothing(proxy, monkeypatch, method, url):
+    monkeypatch.setattr(type(proxy.shutdown), "is_shutting_down", True)
+    assert proxy.send(method, url, None, {"x-goog-api-key": KEY}).status == 503
+    assert proxy.received == []
 
 
 @pytest.mark.parametrize("method", ["GET", "PUT", "PATCH", "DELETE"])
@@ -167,6 +222,21 @@ def test_a_google_key_never_goes_to_another_provider(proxy):
     assert proxy.send("POST", "/v1beta/openai/chat/completions", body, headers).status == 200
     (request,) = proxy.received
     assert str(request.url) == GOOGLE + "/v1beta/openai/chat/completions"
+
+    google_key = {"x-goog-api-key": KEY}
+    for url in (
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/codex/responses",
+        "/v1/messages",
+        f"{OPENAI}/v1/chat/completions",
+    ):
+        assert proxy.send("POST", url, body, google_key).status == 401
+    # Requests that the proxy does not read.
+    for url in (f"{OPENAI}/v1/embeddings", f"{ANTHROPIC}/v1/files"):
+        assert proxy.send("POST", url, {}, google_key).status == 200
+    assert len(proxy.received) == 3
+    assert not [r for r in proxy.received[1:] if KEY in str(r.headers.raw)]
 
 
 @pytest.mark.parametrize(
@@ -203,12 +273,16 @@ def test_only_anthropic_requests_get_cache_markers(proxy, url, body, marked, que
         assert json.loads(request.content) == body
 
 
-def test_the_asgi_server_does_the_same(proxy, monkeypatch):
+def test_the_asgi_server_does_the_same(proxy, monkeypatch, tmp_path):
     from tokenpak.proxy import server_async
 
     received = []
 
+    error = []
+
     def upstream(request):
+        if error:
+            error[0](request)
         received.append(request)
         return _answer(request)
 
@@ -226,11 +300,16 @@ def test_the_asgi_server_does_the_same(proxy, monkeypatch):
                 ("POST", "/upload/v1beta/files", {}, {"x-goog-api-key": KEY}),
                 ("DELETE", "/v1beta/files/a", None, {"x-goog-api-key": KEY}),
                 ("POST", "/v1/chat/completions", CHAT, {"Authorization": "Bearer t"}),
-                ("POST", "/v1/messages", anthropic, {"x-api-key": "k"}),
+                ("POST", "/v1/messages", anthropic, {"x-api-key": "k ", "x-goog-api-key": KEY}),
             ):
                 assert (
                     await user.request(method, path, json=body, headers=headers)
                 ).status_code == 200
+            error.append(_refused_header)
+            response = await user.post("/v1/messages", json=anthropic, headers={"x-api-key": KEY})
+            assert (response.status_code, KEY in response.text) == (502, False)
+            (record,) = (tmp_path / "home").rglob("recovery/**/*.json")
+            assert KEY not in record.read_text("utf-8")
 
     asyncio.run(run())
     assert [str(request.url) for request in received] == [
@@ -243,6 +322,7 @@ def test_the_asgi_server_does_the_same(proxy, monkeypatch):
     ]
     assert [request.headers.get("x-goog-api-key") for request in received] == [KEY] * 4 + [None] * 2
     assert [b"cache_control" in request.content for request in received] == [False] * 5 + [True]
+    assert received[-1].headers["x-api-key"] == "k"
 
 
 @pytest.mark.parametrize(
@@ -252,7 +332,7 @@ def test_the_asgi_server_does_the_same(proxy, monkeypatch):
         (f"{GOOGLE}/v1/x?alt=sse&key=a&q=%20z", (f"{GOOGLE}/v1/x?alt=sse&q=%20z", "a")),
         (f"{GOOGLE}/v1/x?%6Bey=a", (f"{GOOGLE}/v1/x", "a")),
         (f"{GOOGLE}/v1/x?$key=a&key=b", (f"{GOOGLE}/v1/x", "a")),
-        (f"{GOOGLE}/v1/x?key=&key=b", (f"{GOOGLE}/v1/x", "b")),
+        (f"{GOOGLE}/v1/x?key=&key=%20&key=b", (f"{GOOGLE}/v1/x", "b")),
         # No key to move: the URL stays as it is.
         (f"{GOOGLE}/v1/x?key=", (f"{GOOGLE}/v1/x?key=", "")),
         (f"{GOOGLE}/v1/x?key=a%0D%0Ab", (f"{GOOGLE}/v1/x?key=a%0D%0Ab", "")),
@@ -275,6 +355,11 @@ def test_take_google_key(url, expected):
         ("https://h.test/x?key=s", "https://h.test/x?key=REDACTED"),
         ("https://h.test/x?a=1&API-Key=s&b=2", "https://h.test/x?a=1&API-Key=REDACTED&b=2"),
         ("https://h.test/x?access%5Ftoken=s", "https://h.test/x?access%5Ftoken=REDACTED"),
+        ("https://h.test/x?X-Api-Key=s", "https://h.test/x?X-Api-Key=REDACTED"),
+        ("https://h.test/x?x-goog-api-key=s", "https://h.test/x?x-goog-api-key=REDACTED"),
+        ("https://h.test/x?subscription-key=s", "https://h.test/x?subscription-key=REDACTED"),
+        ("https://h.test/x?client_secret=s", "https://h.test/x?client_secret=REDACTED"),
+        ("https://h.test/x?auth_token=s", "https://h.test/x?auth_token=REDACTED"),
         ("https://user:s@h.test:8443/x", "https://h.test:8443/x"),
         ("https://user:s@h.test/x?token=s", "https://h.test/x?token=REDACTED"),
         ("https://[bad/x?key=s", "https://[bad/x"),

@@ -685,6 +685,7 @@ _PROVIDER_PATTERNS: list[tuple[str, str]] = [
     ("together.xyz", "together"),
     ("cohere.com", "cohere"),
 ]
+KNOWN_PROVIDERS = frozenset(provider for _domain, provider in _PROVIDER_PATTERNS)
 
 
 def _url_hostname(url: str) -> str:

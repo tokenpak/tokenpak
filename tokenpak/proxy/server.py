@@ -203,7 +203,12 @@ from .upstream_retry import (
     persist_failed_request_metadata,
     response_has_truncated_json,
 )
-from .url_credentials import CREDENTIAL_QUERY_KEYS, take_google_key
+from .url_credentials import (
+    CREDENTIAL_QUERY_KEYS,
+    drop_google_key,
+    error_text,
+    take_google_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -241,8 +246,16 @@ def _has_upstream_credential(headers: Mapping[str, str], target_url: str) -> boo
 
 
 def _is_from_web_page(headers: Mapping[str, str]) -> bool:
-    """Whether a browser sent the request for a web page. Other clients set no such header."""
-    return any(str(name).lower() in ("origin", "sec-fetch-site") for name in headers)
+    """Whether a browser sent the request for a web page.
+
+    A browser adds ``Origin`` or ``Sec-Fetch-Site``, and other clients do not. It
+    can leave both out for a simple GET, so its ``User-Agent`` decides too.
+    """
+    return any(
+        str(name).lower() in ("origin", "sec-fetch-site")
+        or (str(name).lower() == "user-agent" and str(value).lower().startswith("mozilla/"))
+        for name, value in headers.items()
+    )
 
 
 def _set_upstream_credential_header(
@@ -3400,10 +3413,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         # Validate credentials for intercepted provider requests
         # Client-supplied key takes precedence over any environment-level key.
-        auth_err = None
         if should_log and is_model_request:
-            auth_err = validate_auth(dict(self.headers))[1]
-
             # --- Request schema validation (strict/warn/off) ---
             if body:
                 try:
@@ -3453,6 +3463,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _route,
                 client_has_auth=client_has_auth,
             )
+        # Space around a value is not a part of it, and the HTTP client refuses it.
+        fwd_headers = {name: value.strip(" \t") for name, value in fwd_headers.items()}
         if _decoded_request_encoding:
             for header_name in tuple(fwd_headers):
                 if header_name.lower() in {"content-encoding", "content-md5"}:
@@ -3483,6 +3495,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except Exception:
             _custom_provider = None
         _is_custom_route = _custom_provider is not None
+        if _custom_provider is None:
+            drop_google_key(fwd_headers, target_url)
         # Any web page can send a request to this port. It gets no credential of the user.
         _from_web_page = _is_from_web_page(self.headers)
         _custom_injected = not _from_web_page and _inject_custom_provider_credential(
@@ -3514,7 +3528,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 _router_injected = False  # fail-open
 
-        if auth_err and not (_custom_injected or _router_injected):
+        auth_err = None
+        if should_log and is_model_request and not (_custom_injected or _router_injected):
+            _google_key_fits = provider_from_url(target_url) == "google" or (
+                _custom_provider is not None and _custom_provider.format == "google-generative-ai"
+            )
+            auth_err = validate_auth(
+                {
+                    name: value
+                    for name, value in self.headers.items()
+                    if _google_key_fits or name.lower() != "x-goog-api-key"
+                }
+            )[1]
+        if auth_err:
             # The request has no usable credential. A custom provider without a
             # configured key, such as a local model, needs none.
             _key_name = _custom_provider.api_key_env if _custom_provider is not None else None
@@ -3524,7 +3550,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 or _has_upstream_credential(fwd_headers, target_url)
             ):
                 if _key_name and not _custom_provider.has_api_key:
-                    auth_err += f" The key {_key_name} of this provider is not set."
+                    auth_err += f" The key {_key_name} of this provider is not set or not valid."
                 self._refuse_sign_in(auth_err)
                 return
 
@@ -4647,7 +4673,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     status="error",
                 )
             exc_type = type(exc).__name__
-            exc_msg = str(exc)
+            exc_msg = error_text(exc)
             # Log the failed request
             try:
                 _err_extra: dict[str, object] = {
