@@ -82,8 +82,10 @@ that a client sends back: the allowance is one token for each 4 characters.
 
 The text of `cachedContent` counts from the first answer on, for requests that name
 the same content. A request without that name has its text in it, so the guard does
-not use the count of the earlier one. The same rule applies to a stored `prompt` of
-OpenAI and to an `item_reference`.
+not use the count of the earlier one. The same rule applies to the `cached_content`
+of Google's Chat Completions address, to a stored `prompt` of OpenAI, and to the ID of
+each `item_reference`. If another question names the same content, the old count stays
+as an allowance, which you can approve.
 
 The built-in PDF reader takes the page count from the page tree, also when the
 tree is inside a compressed object stream. It reads files of up to 32 MiB and up
