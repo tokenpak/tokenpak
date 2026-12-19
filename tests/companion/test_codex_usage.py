@@ -20,6 +20,7 @@ import pytest
 
 from tokenpak import models
 from tokenpak.companion import _sqlite
+from tokenpak.companion._python_spawn import python_module_command, python_spawn_prefix
 from tokenpak.companion.codex import hook_runner, hooks, journal_hook, usage
 from tokenpak.proxy import router
 
@@ -240,6 +241,19 @@ def test_a_record_names_its_own_model(tmp_path, journal):
     assert rows(journal, "model") == [("gpt-6.1-terra",), (MODEL,)]
 
 
+def test_a_count_that_codex_repeats_is_one_answer(tmp_path, journal):
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    answers = [native.answer(1_000, 0, 10)]
+    first = native.path.read_bytes().splitlines(keepends=True)[-1]
+    for _ in range(2):
+        with native.path.open("ab") as handle:
+            handle.write(first)
+    answers.append(native.answer(2_000, 1_000, 10))
+    usage.record_usage(str(native.path))
+    assert rows(journal) == [(pytest.approx(cost(MODEL, *answers)),)]
+
+
 def test_a_count_of_nothing_is_not_an_answer(tmp_path, journal, monkeypatch):
     native = Native(tmp_path / "native.jsonl")
     native.turn(1)
@@ -395,14 +409,16 @@ def _broken(native: Native) -> list[bytes]:
         native.line("retained_context", {"text": "x" * 5_000}),
         native.line("session_meta", {"id": "another"}),
         late.replace(native.stamp().encode(), b"yesterday"),
+        late.replace(native.stamp().encode(), b"0001-01-01T00:00:00Z"),
     ]
 
 
-@pytest.mark.parametrize("number", range(7))
+@pytest.mark.parametrize("number", range(8))
 def test_a_record_that_nobody_can_read_hides_no_later_answer(
     tmp_path, journal, monkeypatch, number
 ):
-    monkeypatch.setattr(journal_hook, "MAX_LINE_BYTES", 4_096)
+    if number != 3:  # The deep record must reach the JSON parser.
+        monkeypatch.setattr(journal_hook, "MAX_LINE_BYTES", 4_096)
     native = Native(tmp_path / "native.jsonl")
     native.turn(1)
     answers = [native.answer(1_000, 0, 10)]
@@ -948,22 +964,70 @@ def test_the_command_elsewhere_stays_the_same_for_the_trust_of_codex():
         assert hooks._hook_command("Stop", PurePosixPath(path), windows=False) == f"bash {path}"
 
 
-@pytest.mark.parametrize("flags", [["-P"], []])
-def test_the_windows_command_takes_no_module_from_the_project(tmp_path, monkeypatch, flags):
-    if flags and sys.version_info < (3, 11):
-        pytest.skip("this Python has no -P")
-    monkeypatch.setattr(hooks, "python_spawn_prefix", lambda: [sys.executable, *flags])
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    """A folder with files that have the names of modules of ours. They leave a trace."""
     project = tmp_path / "project"
     (project / "tokenpak").mkdir(parents=True)
-    for name in ("json.py", "sqlite3.py", "tokenpak/__init__.py"):
-        (project / name).write_text("raise SystemExit(2)")
+    for name in ("json.py", "sqlite3.py", "runpy.py", "tokenpak/__init__.py"):
+        code = f"open({str(project / 'ran')!r}, 'a').write({name!r}); raise SystemExit(2)"
+        (project / name).write_text(code, encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(Path(hooks.__file__).parents[3]))
+    return project
+
+
+def _python_versions():
+    return [(3, 10)] + [(3, 11)] * (sys.version_info >= (3, 11))
+
+
+@pytest.mark.parametrize("version", _python_versions())
+def test_the_windows_command_takes_no_module_from_the_project(
+    journal, monkeypatch, project, version
+):
+    prefix = python_spawn_prefix(version_info=version)
+    monkeypatch.setattr(hooks, "python_spawn_prefix", lambda: prefix)
+    monkeypatch.setenv("TOKENPAK_COMPANION_ASYNC_FLUSH", "1")
     command = hooks._hook_command("UserPromptSubmit", Path("unused"), windows=True)
-    environment = {**os.environ, "PYTHONPATH": str(Path(hooks.__file__).parents[3])}
-    result = subprocess.run(
-        command, shell=True, cwd=project, env=environment, input=b"{}", capture_output=True
-    )
+    prompt = json.dumps({"session_id": SESSION, "prompt": "x" * 8}).encode()
+    result = subprocess.run(command, shell=True, cwd=project, input=prompt, capture_output=True)
     assert (result.returncode, result.stdout) == (0, b""), result.stderr
-    assert b"tokenpak: ~0 tokens" in result.stderr
+    assert b"tokenpak: ~2 tokens" in result.stderr
+    # The hook starts another process, which writes the journal.
+    deadline = time.monotonic() + 20
+    while not _journal_lines(journal) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert _journal_lines(journal) == 1
+    assert not (project / "ran").exists()
+
+
+@pytest.mark.parametrize("version", _python_versions())
+def test_the_journal_worker_takes_no_module_from_the_project(
+    journal, monkeypatch, project, version
+):
+    assert run("UserPromptSubmit", {"session_id": SESSION, "prompt": "x"}, monkeypatch) == 0
+    command = python_module_command("tokenpak.companion._sqlite", version_info=version)
+    command += ["--flush-pre-send", str(journal), "token"]
+    result = subprocess.run(command, cwd=project, capture_output=True)
+    assert (result.returncode, result.stderr) == (0, b"")
+    assert _journal_lines(journal) == 1
+    assert not (project / "ran").exists()
+
+
+def _journal_lines(journal: Path) -> int:
+    if not (journal / "journal.db").exists():
+        return 0
+    with sqlite3.connect(journal / "journal.db") as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'entries'").fetchall():
+            return 0
+        return conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+
+
+def test_a_budget_says_when_codex_names_no_file(monkeypatch, capsys):
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "5")
+    payload = {"session_id": SESSION, "transcript_path": None, "prompt": "x"}
+    assert run("UserPromptSubmit", payload, monkeypatch) == 0
+    message = json.loads(capsys.readouterr().out)["systemMessage"]
+    assert "Codex named no file for this session, so more than the budget" in message
 
 
 def _bash() -> str | None:
