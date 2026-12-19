@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+from types import SimpleNamespace
 
 from tokenpak.companion.hooks import pre_send
 from tokenpak.companion.mcp import server as mcp_server
@@ -58,7 +59,8 @@ def test_session_marker_never_raises(tmp_path, monkeypatch):
 
 
 def _run_hook(monkeypatch, payload: dict) -> int:
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode()))
+    monkeypatch.setattr("sys.stdin", stdin)
     monkeypatch.setenv("TOKENPAK_COMPANION_ASYNC_FLUSH", "0")
     return pre_send.main()
 
@@ -73,8 +75,8 @@ def test_session_marker_written_by_hook_main(tmp_path, monkeypatch):
 def test_session_marker_not_written_without_session_id(tmp_path, monkeypatch):
     """The anon-{pid} journal fallback is NOT a handoff identity — no marker."""
     monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path))
-    rc = _run_hook(monkeypatch, {"prompt": "hi"})
-    assert rc == 0
+    for session in ({}, {"session_id": "bad'identity"}, {"session_id": 5}):
+        assert _run_hook(monkeypatch, {"prompt": "hi", **session}) == 0
     assert not (tmp_path / "run" / "current-session").exists()
 
 

@@ -33,13 +33,13 @@ if __name__ == "__main__" and not __package__:
 
 import datetime
 import json
-import math
 import os
 import sqlite3
 import time
 from typing import TYPE_CHECKING, Any
 
 from tokenpak.companion import _sqlite
+from tokenpak.companion.budget import gate
 from tokenpak.companion.codex import journal_hook
 from tokenpak.companion.config import journal_write_dir
 from tokenpak.status.binding import ENV, current_session, valid_session, write_session
@@ -67,31 +67,6 @@ def _say(message: str) -> None:
     print(message, file=sys.stderr)
 
 
-def _budget() -> tuple[float, str]:
-    """The daily budget in USD, 0 for no limit, and what is wrong with the setting."""
-    raw = os.environ.get("TOKENPAK_COMPANION_BUDGET", "").strip()
-    try:
-        value = float(raw or 0)
-    except ValueError:
-        value = math.nan
-    if not math.isfinite(value) or value < 0:
-        return 0.0, f"TOKENPAK_COMPANION_BUDGET is not an amount, so there is no limit: {raw!r}"
-    return value, ""
-
-
-def _lock_wait_ms() -> int:
-    """How long a hook waits for another writer. Codex stops a slow hook."""
-    raw = os.environ.get("TOKENPAK_COMPANION_SQLITE_BUSY_MS", "")
-    return min(int(raw), 4000) if raw.isascii() and raw.isdecimal() else 1000
-
-
-def _spent_today() -> float:
-    directory = journal_write_dir()
-    return _sqlite.daily_spend_with_pending(
-        directory / "budget.db", directory, datetime.date.today().isoformat()
-    )
-
-
 def _usage(payload: dict[str, Any]) -> tuple[SessionUsage | None, str]:
     """Store the cost of all answers so far; return what the session holds, and a problem.
 
@@ -105,7 +80,7 @@ def _usage(payload: dict[str, Any]) -> tuple[SessionUsage | None, str]:
     from tokenpak.companion.codex.usage import record_usage
 
     try:
-        return record_usage(transcript, lock_wait_ms=_lock_wait_ms()), ""
+        return record_usage(transcript, lock_wait_ms=gate.lock_wait_ms()), ""
     except Exception as exc:  # What is stored still counts against the budget.
         _sqlite.note_deferred_write(journal_write_dir() / "budget.db", "codex_usage", exc)
         return None, f"the cost of this session could not be read ({type(exc).__name__})"
@@ -179,14 +154,15 @@ def _user_prompt_submit(payload: dict[str, Any]) -> int:
         except OSError:
             pass
     usage, problem = _usage(payload)
-    tokens, cost = estimate_next(usage, transcript, prompt, model)
-    (budget, wrong), share = _budget(), ""
+    # The size of the file is a good guess only before the first answer.
+    tokens, cost = estimate_next(usage, "" if problem else transcript, prompt, model)
+    (budget, wrong), share = gate.daily_budget(), ""
     if budget:
-        spent = _spent_today()
+        spent = gate.spent_today()
         if spent + cost > budget:
             return _refuse(
                 "UserPromptSubmit",
-                f"tokenpak: budget exceeded (${spent:.2f} / ${budget:.2f} daily)",
+                gate.exceeded(spent, budget),
             )
         if spent / budget > 0.5:
             share = f"  budget {spent / budget:.0%}"
@@ -252,18 +228,18 @@ def _title(session_id: str, prompt: str) -> None:
 
 
 def _pre_tool_use(payload: dict[str, Any]) -> int:
-    budget, _ = _budget()
+    budget, _ = gate.daily_budget()
     if not budget:
         return 0
     # One turn can make hundreds of requests. Count those so far.
     _usage(payload)
-    spent = _spent_today()
+    spent = gate.spent_today()
     if spent < budget:
         return 0
     tool = _text(payload, "tool_name") or "a tool"
     return _refuse(
         "PreToolUse",
-        f"tokenpak: budget exceeded (${spent:.2f} / ${budget:.2f} daily), blocking {tool}",
+        f"{gate.exceeded(spent, budget)}, blocking {tool}",
     )
 
 

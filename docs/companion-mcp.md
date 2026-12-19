@@ -91,36 +91,54 @@ is left for the next invocation. Verify the result with `journal_read` using
 that same native session ID. Recovery preserves existing journal entries and
 accounting; it does not mark an unfinished turn complete.
 
-### Cost and daily budget of a Codex session
+### Cost and daily budget of a Claude Code or Codex session
 
-Codex writes the provider's token counts of each request into its session file.
-The hooks read these counts, price each request like the proxy does, and store
-the totals for each session, day and model in the companion's `budget.db`. They
-count input, cached input, cache writes and output, and the requests that Codex
-makes to compact a conversation.
+Claude Code and Codex write the provider's token counts of each request into
+their session files. The hooks read these counts, price each request like the
+proxy does, and store the totals for each session, day and model in the
+companion's `budget.db`. They count input, cached input, cache writes and
+output.
 
-`tokenpak codex --budget 5` sets a limit in USD for one day:
+`tokenpak claude --budget 5` and `tokenpak codex --budget 5` set a limit in USD
+for one day. All sessions of the day count, of all programs:
 
 - A prompt is refused when the cost of today and the estimate for its first
   request are over the limit. The estimate uses the size of the conversation
-  after the last answer, and its cached part has the cache price.
+  after the last answer, and its cached part has the cache price. For Claude
+  Code it also uses the lifetime of the cache: after a long break, the
+  conversation is written to the cache again, and this costs more.
 - A tool call is refused when the cost of today has reached the limit. So a long
   turn also stops.
-- If the cost cannot be read, if Codex keeps no file of the session, or if the
-  limit is not an amount, Codex shows a warning and the prompt goes on.
+- If the cost cannot be read, or the limit is not an amount, you see a warning
+  and the prompt goes on, as long as the stored cost and the text of the prompt
+  alone are below the limit. Codex also shows one when it keeps no file of the
+  session.
 
-The cost is an estimate from public prices per token. A ChatGPT plan is not
-billed in this way. A subagent has its own session file. With a budget, its
-requests count at its next tool call; without one, only at a prompt that it
-gets. So the last requests of a subagent can be missing.
+The cost is an estimate from public prices per token. A Claude or ChatGPT plan
+is not billed in this way.
 
-A hook reads at most 256 MiB of a session file. The next hook goes on from
+Subagents:
+
+- Claude Code: the cost of subagents is part of the cost of their session.
+- Codex: a subagent has its own session file. With a budget, its requests count
+  at its next tool call; without one, only at a prompt that it gets. So the last
+  requests of a subagent can be missing.
+
+Not in the session file, and so not in the cost: for Claude Code, the request
+that compacts a conversation and small requests such as the one for a title.
+Codex writes down the requests that compact a conversation, so they count.
+
+Also not in the cost: a Claude Code session that keeps no file
+(`--no-session-persistence`), and the last turn of a session whose program was
+killed, until this session goes on.
+
+A hook reads at most 256 MiB of the session files. The next hook goes on from
 there, so the cost of a longer file is complete after some prompts.
 
-On Linux and macOS the commands in `hooks.json` did not change, except for an
-installation path with a space or another character that a shell needs quoted.
-On Windows the commands now start Python directly. Codex asks you once to trust
-a changed command (`/hooks`).
+For Codex on Linux and macOS, the commands in `hooks.json` did not change,
+except for an installation path with a space or another character that a shell
+needs quoted. On Windows the commands now start Python directly. Codex asks you
+once to trust a changed command (`/hooks`).
 
 ### Tools the companion exposes
 

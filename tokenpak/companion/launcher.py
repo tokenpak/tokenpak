@@ -45,7 +45,7 @@ from typing import Any, TextIO
 from .._formatting.colors import Color
 from . import _proxy_endpoint as _endpoint
 from . import _style, _titles
-from ._python_spawn import python_spawn_prefix
+from ._python_spawn import python_module_command, python_spawn_prefix
 from .config import CompanionConfig
 
 # ---------------------------------------------------------------------------
@@ -689,6 +689,12 @@ def _write_session_title(
     return str(path)
 
 
+def cost_events(config: CompanionConfig) -> tuple[str, ...]:
+    """Events whose hook counts the cost. Each tool call needs it only with a budget."""
+    tool = ["PreToolUse"] if config.budget_daily_usd > 0 else []
+    return ("UserPromptSubmit", "Stop", "SessionEnd", *tool)
+
+
 def _merge_command_hook(
     settings: dict[str, Any],
     event: str,
@@ -796,28 +802,14 @@ def _write_settings(
     User overrides win: only injects when the user has not configured
     a ``SessionStart`` entry in their global settings.
     """
-    # Prefer the bash hook (~30ms) when available; fall back to the
-    # Python hook (~400ms) when only the .py is installed. When neither
-    # exists, hook_cmd stays None and the UserPromptSubmit entry is
-    # skipped below — avoids the 2026-04-18 regression where Claude Code
-    # logged "bash: ...: No such file or directory" on every prompt
-    # after the .sh file was stripped from a host.
-    hooks_dir = Path(__file__).parent / "hooks"
-    hook_sh = hooks_dir / "pre_send.sh"
-    hook_py = hooks_dir / "pre_send.py"
-    if hook_sh.is_file():
-        hook_cmd = f"bash {hook_sh}"
-    elif hook_py.is_file():
-        # Use the same interpreter that is running the launcher. Safe-path
-        # mode is included only when that interpreter supports it (3.11+).
-        hook_cmd = shlex.join([*python_spawn_prefix(), str(hook_py)])
-    else:
-        hook_cmd = None
+    # Start the module, not its file: when the package is gone, Python ends with
+    # 1 for a module but with 2 for a file, and 2 stops each prompt.
+    hook_cmd = shlex.join(python_module_command("tokenpak.companion.hooks.pre_send"))
 
     # SessionStart hook that re-emits the session label after /clear.
-    # Skipped when the bundled script is missing on this host (same
-    # defensive pattern as pre_send.sh above). The payload path is passed
-    # explicitly so the hook never has to re-derive the run dir.
+    # Skipped when the bundled script is missing on this host. The payload path
+    # is passed explicitly so the hook never has to re-derive the run dir.
+    hooks_dir = Path(__file__).parent / "hooks"
     session_name_hook = hooks_dir / "session_start_name.sh"
     generated_dir = _generated_dir(config, run_dir)
     session_title_path = generated_dir / "session_title.json"
@@ -867,8 +859,9 @@ def _write_settings(
     # Compose the TokenPak pre-send hook with native/custom hooks. A custom
     # hook's block/deny decision remains in the event and TokenPak's budget
     # guard is present exactly once on repeated generation.
-    if config.hooks_enabled and hook_cmd is not None:
-        _merge_command_hook(settings, "UserPromptSubmit", hook_cmd)
+    if config.hooks_enabled:
+        for event in cost_events(config):
+            _merge_command_hook(settings, event, hook_cmd)
 
     # Install SessionStart hook — restores the branded top-HR label
     # after /clear. Only injected when the user has not configured

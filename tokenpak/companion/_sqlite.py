@@ -2,7 +2,7 @@
 """Shared SQLite plumbing for the companion stores (journal.db, budget.db).
 
 These databases are written by several concurrent OS processes: the
-per-prompt hooks (python and bash variants), the proxy app plane, and the
+hooks of each client, the proxy app plane, and the
 long-lived MCP server. Historically each writer opened raw connections with
 default settings (rollback journal, ``busy_timeout=0``), so a second
 concurrent writer hit ``SQLITE_BUSY`` immediately and the best-effort
@@ -11,8 +11,8 @@ writers dropped the row silently.
 Rules enforced by this module:
 
 - Every python opener goes through :func:`connect`, which enables WAL and a
-  >= 5s busy timeout so writers queue instead of failing. (The bash hook
-  variants apply the equivalent ``.timeout`` via the sqlite3 CLI.)
+  >= 5s busy timeout so writers queue instead of failing. (A hook waits
+  for a shorter time, because the client stops a slow hook.)
 - There is exactly ONE canonical DDL for the journal ``sessions`` /
   ``entries`` tables and the budget ``companion_costs`` table. Writers must
   not carry divergent private copies of these statements — first-writer-wins
@@ -244,6 +244,32 @@ COSTS_USAGE_UPSERT_SQL = """
         estimated_cost = excluded.estimated_cost
 """
 
+#: The same row, for a reader that counts each answer once: the values are steps.
+COSTS_USAGE_ADD_SQL = """
+    INSERT INTO companion_costs
+        (timestamp, date, session_id, model, input_tokens, cached_tokens,
+         output_tokens, estimated_cost, kind, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'actual', ?)
+    ON CONFLICT(session_id, date, model, source) WHERE source IS NOT NULL
+    DO UPDATE SET
+        timestamp = MAX(timestamp, excluded.timestamp),
+        input_tokens = input_tokens + excluded.input_tokens,
+        cached_tokens = cached_tokens + excluded.cached_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        estimated_cost = estimated_cost + excluded.estimated_cost
+"""
+
+#: Answers that are in the costs already. Another file can have a copy of them.
+COUNTED_ANSWERS_DDL = """
+    CREATE TABLE IF NOT EXISTS counted_answers (
+        identity BLOB PRIMARY KEY,
+        timestamp REAL NOT NULL
+    ) WITHOUT ROWID
+"""
+
+#: A copy that is older than this changes only the costs of old days.
+COUNTED_ANSWERS_DAYS = 90
+
 #: Where the next read of a session file starts, and what it must know.
 TRANSCRIPT_PROGRESS_DDL = """
     CREATE TABLE IF NOT EXISTS transcript_progress (
@@ -367,11 +393,30 @@ def ensure_costs_schema(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "companion_costs", "source", "TEXT")
     conn.execute(COSTS_ESTIMATE_INDEX_DDL)
     conn.execute(COSTS_USAGE_INDEX_DDL)
+    conn.execute(COUNTED_ANSWERS_DDL)
 
 
 # ---------------------------------------------------------------------------
 # Place in a client's session file
 # ---------------------------------------------------------------------------
+
+
+def count_answer(conn: sqlite3.Connection, identity: bytes, timestamp: float) -> bool:
+    """Whether this answer is new; call it inside a write transaction."""
+    return (
+        conn.execute(
+            "INSERT OR IGNORE INTO counted_answers (identity, timestamp) VALUES (?, ?)",
+            (identity, timestamp),
+        ).rowcount
+        == 1
+    )
+
+
+def forget_old_answers(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "DELETE FROM counted_answers WHERE timestamp < ?",
+        (time.time() - COUNTED_ANSWERS_DAYS * 86400,),
+    )
 
 
 def transcript_state(conn: sqlite3.Connection, path: str) -> dict[str, Any] | None:
@@ -426,8 +471,6 @@ def entry_content_hash(entry_type: str, content: str, metadata_json: str = "{}")
     """Canonical dedupe key for a journal entry.
 
     sha256 over ``entry_type <US> content <US> metadata_json`` (US = 0x1f).
-    The bash hook variants compute the same preimage via
-    ``printf '%s\\037%s\\037%s' | sha256sum`` — keep the two in lockstep.
     ``timestamp`` is deliberately excluded: two deliveries of the same
     event differ only in arrival time and must collapse to one row.
     """
@@ -799,8 +842,13 @@ def daily_spend_with_pending(
     db_path: Path | str,
     pending_base_dir: Path | str,
     date: str,
+    *,
+    older: Iterable[Path] = (),
 ) -> float:
     """Return truthful daily spend without mutating SQLite on the hook path.
+
+    *older* names the databases of former homes. A session that is also in a
+    newer one counts there only.
 
     Pending intents are read *before* SQLite.  A concurrent flusher therefore
     cannot create a missing window: the estimate is observed in the intent, in
@@ -834,10 +882,12 @@ def daily_spend_with_pending(
             },
         )
 
-    db_path = Path(db_path)
-    if db_path.exists():
+    for path in (Path(db_path), *older):
+        if not path.exists():
+            continue
+        newer = set(state)
         try:
-            uri = db_path.resolve().as_uri() + "?mode=ro"
+            uri = path.resolve().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=0.1)
             try:
                 conn.execute("PRAGMA query_only=ON")
@@ -863,6 +913,8 @@ def daily_spend_with_pending(
                             )
                         )
                     for row_session_id, timestamp, model, estimated_cost, kind in rows:
+                        if str(row_session_id) in newer:
+                            continue
                         item = session_state(str(row_session_id))
                         effective_kind = kind
                         if effective_kind is None:

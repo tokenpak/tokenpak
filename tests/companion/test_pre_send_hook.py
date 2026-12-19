@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Conditional prior-work hint coverage for the lean pre-send hook."""
+"""The hint about prior work, and the line of a prompt in the journal."""
 
 from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
+from tokenpak.companion import _sqlite
 from tokenpak.companion.journal.store import JournalStore
 
-HOOK = Path(__file__).parents[2] / "tokenpak" / "companion" / "hooks" / "pre_send.sh"
+HOOK = Path(__file__).parents[2] / "tokenpak" / "companion" / "hooks" / "pre_send.py"
 HINT = "Prior work may be relevant; retrieve only facts the current context lacks."
 
 
@@ -46,9 +49,10 @@ def _run_hook(tmp_path: Path, prompt: str, *, store_state: str) -> subprocess.Co
         "TOKENPAK_COMPANION_JOURNAL_DIR": str(journal_dir),
         "TOKENPAK_COMPANION_SHOW_COST": "0",
         "TOKENPAK_COMPANION_BUDGET": "0",
+        "TOKENPAK_COMPANION_ASYNC_FLUSH": "0",
     }
     return subprocess.run(
-        ["bash", str(HOOK)],
+        [sys.executable, str(HOOK)],
         input=json.dumps(payload),
         text=True,
         capture_output=True,
@@ -57,12 +61,21 @@ def _run_hook(tmp_path: Path, prompt: str, *, store_state: str) -> subprocess.Co
     )
 
 
+def _hint(result: subprocess.CompletedProcess[str]) -> str:
+    answer = json.loads(result.stdout)
+    assert list(answer) == ["hookSpecificOutput"]
+    specific = answer["hookSpecificOutput"]
+    assert specific.pop("hookEventName") == "UserPromptSubmit"
+    assert list(specific) == ["additionalContext"]
+    return specific["additionalContext"]
+
+
 def test_prior_work_reference_with_entry_emits_one_short_hint(tmp_path):
     result = _run_hook(
         tmp_path, "What did we decide in the previous session?", store_state="with_entry"
     )
     assert result.returncode == 0
-    assert result.stdout.strip() == HINT
+    assert _hint(result) == HINT
     assert len(HINT.split()) <= 25
 
 
@@ -71,7 +84,7 @@ def test_multiline_prior_work_reference_with_entry_emits_hint(tmp_path):
         tmp_path, "Use the notes below.\nSee the previous session.", store_state="with_entry"
     )
     assert result.returncode == 0
-    assert result.stdout.strip() == HINT
+    assert _hint(result) == HINT
 
 
 def test_initialized_empty_journal_is_silent(tmp_path):
@@ -92,7 +105,7 @@ def test_prior_work_reference_without_store_is_silent(tmp_path):
 def test_capsules_only_store_emits_hint(tmp_path):
     result = _run_hook(tmp_path, "Continue the prior migration", store_state="capsules_only")
     assert result.returncode == 0
-    assert result.stdout.strip() == HINT
+    assert _hint(result) == HINT
 
 
 def test_unrelated_prompt_with_entry_is_silent(tmp_path):
@@ -135,10 +148,19 @@ def test_reopening_empty_store_does_not_create_marker(tmp_path):
     assert not (tmp_path / "journal.db.nonempty").exists()
 
 
-def test_no_match_path_adds_no_search_subprocess():
-    script = HOOK.read_text()
-    hint_block = script[
-        script.index("# A prior-work reference") : script.index("# Token estimation")
-    ]
-    assert "find " not in hint_block
-    assert "grep " not in hint_block
+def test_a_prompt_gets_one_line_and_its_text_stays_out(tmp_path):
+    directory = tmp_path / "companion"
+    result = _run_hook(tmp_path, "private prompt body", store_state="with_entry")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    store = JournalStore(directory / "journal.db")  # Takes the waiting lines.
+    with sqlite3.connect(directory / "journal.db") as connection:
+        rows = connection.execute(
+            "SELECT content, metadata_json FROM entries WHERE entry_type = 'auto'"
+        ).fetchall()
+    assert len(rows) == 1
+    assert "private" not in repr(rows)
+    assert _sqlite.flush_pre_send_events(directory) == 0
+    # The data of the session stay as another part of TokenPak wrote them.
+    (session,) = store.recent_sessions()
+    assert (session.project_dir, session.model) == (str(tmp_path), "fixture-model")
+    assert (session.total_requests, session.total_cost_usd) == (0, 0)

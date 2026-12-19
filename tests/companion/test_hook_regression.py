@@ -297,7 +297,7 @@ def test_budget_gate_counts_prior_unflushed_intent(tmp_path):
         extra_env={"TOKENPAK_COMPANION_BUDGET": "1"},
     )
     assert first.returncode == 0
-    assert not (tmp_path / "budget.db").exists(), "test requires an unflushed intent"
+    assert list(tmp_path.glob("run/pre-send-pending/*.json")), "test requires an unflushed intent"
 
     second = _run_hook(
         {

@@ -169,10 +169,7 @@ def _seed_budget_db(tmp_path: Path, daily_cost: float) -> Path:
 
 
 def test_codex_prompt_hook_block_outputs_json_decision(tmp_path):
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path, size_bytes=200_000)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
+    hook_input = {**_SIX_FIELD_INPUT, "prompt": "x" * 200_000}
     result = _run_prompt(
         hook_input,
         tmp_path=tmp_path,
@@ -186,10 +183,7 @@ def test_codex_prompt_hook_block_outputs_json_decision(tmp_path):
 
 
 def test_codex_prompt_hook_block_stderr_preserved(tmp_path):
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path, size_bytes=200_000)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
+    hook_input = {**_SIX_FIELD_INPUT, "prompt": "x" * 200_000}
     result = _run_prompt(
         hook_input,
         tmp_path=tmp_path,

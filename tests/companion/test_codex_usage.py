@@ -21,6 +21,7 @@ import pytest
 from tokenpak import models
 from tokenpak.companion import _sqlite
 from tokenpak.companion._python_spawn import python_module_command, python_spawn_prefix
+from tokenpak.companion.budget import gate
 from tokenpak.companion.codex import hook_runner, hooks, journal_hook, usage
 from tokenpak.proxy import router
 
@@ -409,11 +410,14 @@ def _broken(native: Native) -> list[bytes]:
         native.line("retained_context", {"text": "x" * 5_000}),
         native.line("session_meta", {"id": "another"}),
         late.replace(native.stamp().encode(), b"yesterday"),
-        late.replace(native.stamp().encode(), b"0001-01-01T00:00:00Z"),
+        *(
+            late.replace(native.stamp().encode(), odd)
+            for odd in (b"0001-01-01T00:00:00Z", b"0001-01-01T00:00:00", b"9999-12-31T00:00:00Z")
+        ),
     ]
 
 
-@pytest.mark.parametrize("number", range(8))
+@pytest.mark.parametrize("number", range(10))
 def test_a_record_that_nobody_can_read_hides_no_later_answer(
     tmp_path, journal, monkeypatch, number
 ):
@@ -807,7 +811,7 @@ def test_without_a_new_answer_the_store_stays_free(tmp_path, journal, capsys):
 )
 def test_the_wait_for_a_lock_has_a_limit(monkeypatch, raw, expected):
     monkeypatch.setenv("TOKENPAK_COMPANION_SQLITE_BUSY_MS", raw)
-    assert hook_runner._lock_wait_ms() == expected
+    assert gate.lock_wait_ms() == expected
 
 
 @pytest.mark.parametrize("name", list(hook_runner._EVENTS))
@@ -826,10 +830,10 @@ def test_the_estimate_of_the_first_prompt_counts_until_the_first_answer(
     native = Native(tmp_path / "native.jsonl")
     native.turn(1)
     assert run("UserPromptSubmit", event(native, prompt="x" * 400_000), monkeypatch) == 0
-    assert hook_runner._spent_today() == pytest.approx(0.2, rel=0.01)
+    assert gate.spent_today() == pytest.approx(0.2, rel=0.01)
     answer = native.answer(150_000, 0, 10)
     assert run("Stop", event(native, turn_id=native.current), monkeypatch) == 0
-    assert hook_runner._spent_today() == pytest.approx(cost(MODEL, answer))
+    assert gate.spent_today() == pytest.approx(cost(MODEL, answer))
 
 
 @pytest.mark.parametrize(
@@ -847,15 +851,14 @@ def test_only_a_result_over_the_limit_gets_a_note(monkeypatch, capsys, limit, si
         assert output == ""
 
 
-@pytest.mark.parametrize("folder, warns", [("codex", False), ("hooks", True)])
-def test_doctor_asks_for_the_sqlite_program_only_for_scripts_that_use_it(
-    tmp_path, monkeypatch, folder, warns
-):
+@pytest.mark.parametrize("exists", [True, False])
+def test_doctor_needs_the_script_of_a_hook_but_no_sqlite_program(tmp_path, monkeypatch, exists):
     from tokenpak.cli.commands import doctor
 
-    script = tmp_path / "tokenpak" / folder / "hook.sh"
-    script.parent.mkdir(parents=True)
-    script.touch()
+    script = tmp_path / "tokenpak" / "hook.sh"
+    if exists:
+        script.parent.mkdir()
+        script.touch()
     command = {"type": "command", "command": f"bash {script.as_posix()}"}
     (tmp_path / ".codex").mkdir()
     (tmp_path / ".codex" / "hooks.json").write_text(
@@ -864,8 +867,18 @@ def test_doctor_asks_for_the_sqlite_program_only_for_scripts_that_use_it(
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(doctor, "_claude_settings_path", lambda: tmp_path / "absent.json")
     monkeypatch.setattr("shutil.which", lambda *_args, **_options: None)
-    found = [status for status, message, _ in doctor.companion_hook_integrity()]
-    assert found == ["warn" if warns else "pass"]
+    ((status, message, _),) = doctor.companion_hook_integrity()
+    assert status == ("pass" if exists else "warn")
+    assert ("1 hook command(s)" if exists else "1 installed hook script path(s) missing") in message
+
+
+def test_the_size_of_the_file_refuses_nothing_when_the_count_fails(tmp_path, monkeypatch):
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    native.add("response_item", {"type": "message", "content": "x" * 5_000_000})
+    monkeypatch.setattr(usage, "record_usage", lambda *_, **__: 1 / 0)
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "0.01")
+    assert run("UserPromptSubmit", event(native, prompt="x"), monkeypatch) == 0
 
 
 @pytest.mark.parametrize("name", ["UserPromptSubmit", "PreToolUse"])
@@ -1022,12 +1035,16 @@ def _journal_lines(journal: Path) -> int:
         return conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
 
 
-def test_a_budget_says_when_codex_names_no_file(monkeypatch, capsys):
+def test_a_budget_says_when_codex_names_no_file(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "5")
     payload = {"session_id": SESSION, "transcript_path": None, "prompt": "x"}
     assert run("UserPromptSubmit", payload, monkeypatch) == 0
     message = json.loads(capsys.readouterr().out)["systemMessage"]
     assert "Codex named no file for this session, so more than the budget" in message
+    # Codex makes the file of a new session after the first prompt.
+    payload["transcript_path"] = str(tmp_path / "later.jsonl")
+    assert run("UserPromptSubmit", payload, monkeypatch) == 0
+    assert capsys.readouterr().out == ""
 
 
 def _bash() -> str | None:

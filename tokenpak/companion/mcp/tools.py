@@ -21,8 +21,7 @@ from typing import Any, Callable, Optional
 from ..config import CompanionConfig
 
 # Default input-rate for cost estimation when no model hint is available.
-# Matches pre_send.py's fallback (sonnet input rate). Kept local rather than
-# imported so tools.py has no cross-module coupling with the hook.
+# The input rate of Sonnet, as in the estimate of the hook without a model.
 _COMPANION_DEFAULT_INPUT_RATE_USD_PER_MTOK = 3.0
 
 

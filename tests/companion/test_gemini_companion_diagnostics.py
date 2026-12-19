@@ -7,15 +7,16 @@ from __future__ import annotations
 
 import datetime
 import http.server
+import io
 import json
 import os
-import re
 import socket
 import sqlite3
 import threading
 import time
 import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -235,18 +236,8 @@ class TestGeminiDoctorTargetSelection:
 
 
 # ---------------------------------------------------------------------------
-# 2. companion_costs.model persistence & Python/Bash reader parity
+# 2. companion_costs.model persistence & reader parity
 # ---------------------------------------------------------------------------
-
-
-def _extract_bash_daily_spend_queries(script_path: Path) -> tuple[str, str]:
-    """Extract the primary and fallback sqlite3 queries from a bash hook."""
-    text = script_path.read_text(encoding="utf-8")
-    matches = re.findall(
-        r'"(SELECT COALESCE\(SUM\(session_spend\), 0\) FROM \(.*?\);)"', text, re.S
-    )
-    assert len(matches) == 2, f"expected 2 daily spend queries in {script_path.name}"
-    return matches[0], matches[1]
 
 
 class TestCompanionCostModelPersistence:
@@ -302,9 +293,8 @@ class TestCompanionCostModelPersistence:
             "prompt": "hello world",
             "model": "claude-opus-5-5",
         }
-        monkeypatch.setattr(
-            pre_send.sys, "stdin", type("S", (), {"read": lambda self: json.dumps(payload)})()
-        )
+        stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode()))
+        monkeypatch.setattr(pre_send.sys, "stdin", stdin)
         assert pre_send.main() == 0
 
         bad_payload = {
@@ -312,11 +302,8 @@ class TestCompanionCostModelPersistence:
             "prompt": "hello world",
             "model": "bad\ud800model",
         }
-        monkeypatch.setattr(
-            pre_send.sys,
-            "stdin",
-            type("S", (), {"read": lambda self: json.dumps(bad_payload)})(),
-        )
+        stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(bad_payload).encode()))
+        monkeypatch.setattr(pre_send.sys, "stdin", stdin)
         assert pre_send.main() == 0
         assert _sqlite.flush_pre_send_events(tmp_path) == 2
 
@@ -410,14 +397,7 @@ class TestCompanionCostModelPersistence:
             conn.close()
         assert rows == [("legacy-v1", "", "estimate")]
 
-    # The Codex scripts start Python, so they have no queries of their own.
-    @pytest.mark.parametrize("script_rel", ["tokenpak/companion/hooks/pre_send.sh"])
-    def test_python_and_bash_budget_readers_agree_on_modeled_estimates_and_legacy_dbs(
-        self, tmp_path: Path, script_rel: str
-    ) -> None:
-        script_path = _REPO_ROOT / script_rel
-        assert b"\r\n" not in script_path.read_bytes(), f"{script_rel} must use LF line endings"
-        primary_sql, fallback_sql = _extract_bash_daily_spend_queries(script_path)
+    def test_budget_readers_agree_on_modeled_estimates_and_legacy_dbs(self, tmp_path: Path) -> None:
         today = datetime.date.today().isoformat()
 
         # 1) Migrated DB (has `kind` column):
@@ -454,7 +434,6 @@ class TestCompanionCostModelPersistence:
                     (130.0, today, "sess-legacy-est", 0.10),
                 )
             sql_total = conn.execute(_sqlite.DAILY_SPEND_SQL, (today,)).fetchone()[0]
-            bash_total = conn.execute(primary_sql.replace("$TODAY", today)).fetchone()[0]
         finally:
             conn.close()
 
@@ -463,9 +442,8 @@ class TestCompanionCostModelPersistence:
         assert sql_total == pytest.approx(0.75)
         assert py_total == pytest.approx(0.75)
         assert tracker_total == pytest.approx(0.75)
-        assert bash_total == pytest.approx(0.75)
 
-        # 2) Legacy DB (no `kind` column): primary SQL fails -> fallback SQL matches Python.
+        # 2) Legacy DB (no `kind` column).
         legacy_db = tmp_path / "legacy" / "budget.db"
         legacy_db.parent.mkdir(parents=True)
         lconn = sqlite3.connect(str(legacy_db))
@@ -489,13 +467,9 @@ class TestCompanionCostModelPersistence:
                 (today,),
             )
             lconn.commit()
-            with pytest.raises(sqlite3.OperationalError, match="no such column: kind"):
-                lconn.execute(primary_sql.replace("$TODAY", today)).fetchone()
-            legacy_bash = lconn.execute(fallback_sql.replace("$TODAY", today)).fetchone()[0]
         finally:
             lconn.close()
         legacy_py = _sqlite.daily_spend_with_pending(legacy_db, legacy_db.parent, today)
-        assert legacy_bash == pytest.approx(0.20)
         assert legacy_py == pytest.approx(0.20)
 
 
