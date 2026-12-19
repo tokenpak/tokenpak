@@ -654,7 +654,15 @@ def _dispatch_plugin_command(verb: str, argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 3
-    rc = func(argv)
+    from tokenpak._console import console_output
+
+    # The plugin reads its options itself. These words ask for structured data.
+    structured = any(
+        word.startswith("--json") or word.rpartition("=")[2] in _MACHINE_OUTPUT_FORMATS
+        for word in argv
+    )
+    with console_output(machine=structured):
+        rc = func(argv)
     return rc if isinstance(rc, int) else 0
 
 
@@ -6137,7 +6145,7 @@ def _build_user_template_parser(sub: Subparsers) -> None:
         metavar="KEY=VALUE",
         help="Variable substitution (repeatable)",
     )
-    p_use.set_defaults(func=cmd_template_use)
+    p_use.set_defaults(func=cmd_template_use, raw=True)
     p_tmpl.set_defaults(
         func=_bare_help(
             "template",
@@ -6375,6 +6383,12 @@ _MACHINE_OUTPUT_ATTRS = (
     "quiet",
     "raw",
 )
+_EXACT_OUTPUT_ATTRS = frozenset(_MACHINE_OUTPUT_ATTRS) - {
+    "markdown",
+    "minimal",
+    "one_line",
+    "quiet",
+}
 _MACHINE_OUTPUT_FORMATS = frozenset({"csv", "json", "jsonl", "markdown", "raw"})
 
 
@@ -6383,6 +6397,16 @@ def _machine_output_requested(args: CommandArgs) -> bool:
     if any(bool(getattr(args, attr, False)) for attr in _MACHINE_OUTPUT_ATTRS):
         return True
     return str(getattr(args, "format", "")).lower() in _MACHINE_OUTPUT_FORMATS
+
+
+def _exact_output_requested(args: CommandArgs) -> bool:
+    """Whether another program reads the output: each character counts, or it is an error.
+
+    A short or a Markdown output is for people, who can read a plain form.
+    """
+    if any(bool(getattr(args, attr, False)) for attr in _EXACT_OUTPUT_ATTRS):
+        return True
+    return str(getattr(args, "format", "")).lower() in _MACHINE_OUTPUT_FORMATS - {"markdown"}
 
 
 def _update_nudge_suppressed(args: CommandArgs) -> bool:
@@ -7509,6 +7533,14 @@ def _bare_help(
 
 
 def main() -> None:
+    from tokenpak._console import console_output
+
+    # Also for the menu, the help texts and the errors before a command runs.
+    with console_output(machine=False):
+        _main()
+
+
+def _main() -> None:
     # Strip --no-tui from argv before any other parsing so per-subcommand
     # parsers don't need to know about it. Words after ``--`` are arguments,
     # not options: they are left as they are.
@@ -7756,10 +7788,10 @@ def main() -> None:
     # 1 on error but the dispatcher dropped the value, so callers in
     # `set -e` scripts saw exit 0 even after a printed error. Handlers
     # that return None or 0 keep the prior fall-through behavior.
-    from tokenpak.cli._ui import console_output
+    from tokenpak._console import console_output
 
     try:
-        with console_output(machine=machine_output):
+        with console_output(machine=_exact_output_requested(args)):
             _rc = args.func(args)
     except SystemExit as exc:
         if exc.code is None or exc.code == 0:
@@ -8648,6 +8680,8 @@ def cmd_goals_export(args: CommandArgs) -> None:
     import json
     from pathlib import Path
 
+    from tokenpak._console import console_text
+
     manager = _get_goal_manager()
     goals_list = manager.list_goals()
 
@@ -8661,7 +8695,7 @@ def cmd_goals_export(args: CommandArgs) -> None:
         path = Path(args.output)
         with open(path, "w") as f:
             json.dump(export, f, indent=2)
-        print(f"✅ Exported to {path}")
+        print(console_text(f"✅ Exported to {path}"))
     else:
         print(json.dumps(export, indent=2))
 
