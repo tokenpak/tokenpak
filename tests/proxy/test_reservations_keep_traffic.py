@@ -266,6 +266,20 @@ def test_a_lost_request_holds_its_projection_until_the_time_limit(world):
     assert world.send((CLAUDE, claude("word " * 2_000), NORMAL[2]), **cap)[0] == 200
 
 
+@pytest.mark.parametrize("retries", ["0", "2"])
+def test_a_request_that_did_not_reach_the_provider_holds_nothing(world, monkeypatch, retries):
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RETRIES", retries)
+
+    def not_reached():
+        raise httpx.ConnectError("not reached")
+
+    cap = {"rolling_caps_per_fleet_max_tokens_total": 6_000}
+    large = claude("word " * 4_000)
+    for _ in range(2):
+        assert world.send((CLAUDE, large, not_reached), **cap)[0] not in (200, 402)
+    assert world.send((CLAUDE, large, NORMAL[2]), **cap)[0] == 200
+
+
 @pytest.mark.parametrize("tip", ["allow=once", "allow=15m", "allow=session", "bypass=on"])
 def test_no_directive_skips_the_rolling_caps(world, tip):
     case = (CLAUDE, claude(f"[TIP: {tip}] go"), NORMAL[2])

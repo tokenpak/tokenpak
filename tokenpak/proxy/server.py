@@ -3481,10 +3481,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _session_key = _upstream_session_key(self.headers)
         # A provider can end an idle connection at the moment a request is sent
         # on it. A retry hides that, so a request that is sent only once gets a
-        # new connection. Spend reservations count as that: the guard cannot
-        # verify the usage of a request with two sends, and then refuses later
-        # ones. A retry after a failed send also gets a new connection, because
-        # the other idle connections of the session can be dead too.
+        # new connection. Spend reservations count as that: with two sends the
+        # usage of the first one is unknown, so the guard snapshot has no
+        # complete evidence. A retry after a failed send also gets a new
+        # connection, because the other idle connections can be dead too.
         _new_connection = _retry_policy.sends_once or self._guard_accounting.store is not None
 
         # ── Outbound concurrency gate ────────────────────────────────────
