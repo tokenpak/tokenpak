@@ -91,6 +91,30 @@ is left for the next invocation. Verify the result with `journal_read` using
 that same native session ID. Recovery preserves existing journal entries and
 accounting; it does not mark an unfinished turn complete.
 
+### Cost and daily budget of a Codex session
+
+Codex writes the provider's token counts of each request into its session file.
+The hooks read these counts, price each request like the proxy does, and store
+the totals for each session, day and model in the companion's `budget.db`. They
+count input, cached input, cache writes and output, and the requests that Codex
+makes to compact a conversation.
+
+`tokenpak codex --budget 5` sets a limit in USD for one day:
+
+- A prompt is refused when the cost of today and the estimate for its first
+  request are over the limit. The estimate uses the size of the conversation
+  after the last answer, and its cached part has the cache price.
+- A tool call is refused when the cost of today has reached the limit. So a long
+  turn also stops.
+
+The cost is an estimate from public prices per token. A ChatGPT plan is not
+billed in this way. A subagent has its own session file, so its requests count
+at its next tool call or prompt; the last ones of a subagent can be missing.
+
+On Linux and macOS the commands in `hooks.json` did not change. On Windows they
+now start Python directly, so Codex asks you once to trust the new commands
+(`/hooks`).
+
 ### Tools the companion exposes
 
 | Tool | What it does |

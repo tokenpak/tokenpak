@@ -7,6 +7,7 @@ source of conversation text; this writer never fabricates token or cost facts.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 # Shell hooks execute this packaged file with the launcher's interpreter. Bind
@@ -29,13 +31,21 @@ from tokenpak.status.binding import valid_session
 
 MAX_TRANSCRIPT_BYTES = 1024 * 1024 * 1024
 MAX_LINE_BYTES = 4 * 1024 * 1024
-# Native content records carry no journal identity. Recognize only the native
-# header shape; unknown shapes still go through the bounded JSON parser.
+# Only these events carry a turn or its usage. All other records can be large
+# (tool output, pictures, the text after a compaction) and stay unread.
+_EVENTS = {b"task_started", b"task_complete", b"token_count"}
+# Recognize only the native header shape; unknown shapes still go through the
+# bounded JSON parser.
 _CONTENT_RECORD = re.compile(
     rb'^\s*\{(?:\s*"(?:timestamp|ordinal)"\s*:\s*(?:"[^"\\]*"|[0-9]+)\s*,)*'
-    rb'\s*"type"\s*:\s*"(response_item|event_msg)"\s*,'
-    rb'\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([^"\\]+)"'
+    rb'\s*"type"\s*:\s*"(?:(?:response_item|compacted|world_state)"'
+    rb'|event_msg"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([^"\\]+)")'
 )
+# A turn starts and gets its context within a few records. A fork needs the
+# IDs of its own last turns only.
+_OWN_TURNS_KEPT = 32
+# What each request adds to the totals of a session.
+_REQUEST_COUNTS = ("input_tokens", "cached_input_tokens", "output_tokens")
 
 
 def _starts_in_session(turn_id: str, native_start: object, session_start: float) -> bool:
@@ -53,99 +63,229 @@ def _starts_in_session(turn_id: str, native_start: object, session_start: float)
     )
 
 
-def transcript_turns(path: Path, session_id: str) -> tuple[list[dict], dict]:
-    """Read one explicit native transcript, refusing cross-session imports."""
+def _usage(value: object) -> dict[str, int] | None:
+    """Token counts of a native usage object, or ``None`` when it is not one."""
+    if not isinstance(value, dict):
+        return None
+    counts = {}
+    for name in (
+        "input_tokens",
+        "cached_input_tokens",
+        "cache_write_input_tokens",
+        "output_tokens",
+        "total_tokens",
+    ):
+        count = value.get(name, 0)
+        if type(count) is not int or not 0 <= count < 2**53:
+            return None
+        counts[name] = count
+    return counts
+
+
+def _new_state() -> dict[str, Any]:
+    return {
+        "offset": 0,  # the first byte that was not read
+        "session": "",  # the native ID in the first record of the file
+        "started_at": None,
+        "ancestors": [],
+        "forked": False,
+        "own_turns": [],
+        "current": {},  # the turn at this place: ID, model, directory
+        "records": False,  # Codex writes a usage record for each request
+        "total": None,  # usage of the session, as the last answer reports it
+        "last": None,  # usage of the last answer alone
+    }
+
+
+def read_transcript(
+    path: Path, state: dict[str, Any] | None = None, *, session_id: str | None = None
+) -> tuple[list[dict], list[dict], dict[str, Any]]:
+    """Read one explicit native transcript from the place in *state*.
+
+    Return the completed turns, the usage of each answer, and the state for
+    the next read. Codex only adds to the file, so a later read starts where
+    this one ends. *session_id* refuses the transcript of another session;
+    without it, the first record names the session.
+    """
     turns: list[dict] = []
-    current: dict = {}
-    matched = False
-    started_at = None
-    ancestors: set[str] = set()
-    forked = False
-    own_turns: set[str] = set()
+    answers: list[dict] = []
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags), "rb") as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("Codex transcript must be a regular file")
-        if info.st_size > MAX_TRANSCRIPT_BYTES:
+        if state is None or state.get("offset", 0) > info.st_size:
+            state = _new_state()  # A first read, or a file that was written anew.
+        else:
+            state = {**_new_state(), **copy.deepcopy(state)}
+        if session_id is not None and state["session"] not in ("", session_id):
+            raise ValueError("Codex transcript session does not match hook session")
+        if info.st_size - state["offset"] > MAX_TRANSCRIPT_BYTES:
             raise ValueError("Codex transcript exceeds journal recovery read limit")
+        handle.seek(state["offset"])
         bytes_read = 0
         while raw := handle.readline(MAX_LINE_BYTES + 1):
-            bytes_read += len(raw)
+            length = len(raw)
+            content = _CONTENT_RECORD.match(raw)
+            skip = content is not None and content[1] not in _EVENTS
+            # Discard large tool/message bodies in bounded chunks. They cannot
+            # register a session or certify a completed native turn.
+            while skip and not raw.endswith(b"\n"):
+                raw = handle.readline(MAX_LINE_BYTES + 1)
+                if not raw:
+                    break
+                length += len(raw)
+                if bytes_read + length > MAX_TRANSCRIPT_BYTES:
+                    break
+            bytes_read += length
             if bytes_read > MAX_TRANSCRIPT_BYTES:
                 raise ValueError("Codex transcript exceeds journal recovery read limit")
-            content = _CONTENT_RECORD.match(raw)
-            if content and (
-                content[1] == b"response_item" or content[2] in {b"item_started", b"item_completed"}
-            ):
-                # Discard large tool/message bodies in bounded chunks. They
-                # cannot register a session or certify a completed native turn.
-                while not raw.endswith(b"\n"):
-                    raw = handle.readline(MAX_LINE_BYTES + 1)
-                    if not raw:
-                        break
-                    bytes_read += len(raw)
-                    if bytes_read > MAX_TRANSCRIPT_BYTES:
-                        raise ValueError("Codex transcript exceeds journal recovery read limit")
-                continue
-            if len(raw) > MAX_LINE_BYTES:
+            if not skip and length > MAX_LINE_BYTES:
                 raise ValueError("Codex transcript line exceeds journal read limit")
             if not raw.endswith(b"\n"):
                 break  # The live writer may not have finished the final record.
-            event = json.loads(raw)
-            if not isinstance(event, dict):
-                raise ValueError("Codex transcript record must be an object")
-            payload = event.get("payload", {})
-            if not isinstance(payload, dict):
-                continue
-            kind = event.get("type")
-            if kind == "session_meta":
-                if payload.get("id") != session_id:
-                    if matched and payload.get("id") in ancestors:
-                        parent = payload.get("forked_from_id")
-                        if valid_session(parent):
-                            ancestors.add(parent)
-                        continue  # A declared ancestor copied into a fork.
-                    raise ValueError("Codex transcript session does not match hook session")
-                matched = True
-                parent = payload.get("forked_from_id")
-                if valid_session(parent):
-                    ancestors.add(parent)
-                    forked = True
-                if payload.get("timestamp"):
-                    started_at = datetime.fromisoformat(
-                        payload["timestamp"].replace("Z", "+00:00")
-                    ).timestamp()
-            elif matched and kind == "event_msg" and payload.get("type") == "task_started":
-                # Forked logs rewrite envelope timestamps while preserving
-                # native started_at. Only starts after this session's creation
-                # belong to it; ambiguous/missing ancestry timing stays absent.
-                native_start = payload.get("started_at")
-                if (
-                    valid_session(payload.get("turn_id"))
-                    and started_at is not None
-                    and _starts_in_session(payload["turn_id"], native_start, started_at)
-                ):
-                    own_turns.add(payload["turn_id"])
-            elif matched and kind == "turn_context":
-                if forked and payload.get("turn_id") not in own_turns:
-                    current = {}
-                    continue
-                current = {
-                    "turn_id": payload.get("turn_id", ""),
-                    "model": payload.get("model", ""),
-                    "cwd": payload.get("cwd", ""),
-                }
-            elif matched and kind == "event_msg" and payload.get("type") == "task_complete":
-                turn_id = payload.get("turn_id")
-                if valid_session(turn_id) and current.get("turn_id") == turn_id:
-                    stamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
-                    turns.append({**current, "timestamp": stamp.timestamp()})
-    if not matched:
+            if not skip:
+                _apply(json.loads(raw), state, turns, answers, session_id)
+            state["offset"] += length
+    if not state["session"]:
         raise ValueError("Codex transcript has no matching native session metadata")
-    if started_at is not None:
-        current["started_at"] = started_at
-    return turns, current
+    return turns, answers, state
+
+
+def _apply(
+    event: object,
+    state: dict[str, Any],
+    turns: list[dict],
+    answers: list[dict],
+    session_id: str | None,
+) -> None:
+    """Add one native record to *state*, and to *turns* or *answers*."""
+    if not isinstance(event, dict):
+        raise ValueError("Codex transcript record must be an object")
+    payload = event.get("payload", {})
+    if not isinstance(payload, dict):
+        return
+    kind = event.get("type")
+    if kind == "session_meta":
+        native_id = payload.get("id")
+        parent = payload.get("forked_from_id")
+        if native_id != (state["session"] or session_id or native_id):
+            if state["session"] and native_id in state["ancestors"]:
+                if valid_session(parent) and parent not in state["ancestors"]:
+                    state["ancestors"].append(parent)
+                return  # A declared ancestor copied into a fork.
+            raise ValueError("Codex transcript session does not match hook session")
+        if not valid_session(native_id):
+            raise ValueError("Codex transcript has no valid native session ID")
+        state["session"] = native_id
+        if valid_session(parent):
+            state["forked"] = True
+            if parent not in state["ancestors"]:
+                state["ancestors"].append(parent)
+        if payload.get("timestamp"):
+            state["started_at"] = _stamp(payload)
+        return
+    if not state["session"]:
+        return
+    if kind == "turn_context":
+        if state["forked"] and payload.get("turn_id") not in state["own_turns"]:
+            state["current"] = {}
+            return
+        state["current"] = {
+            "turn_id": payload.get("turn_id", ""),
+            "model": payload.get("model", ""),
+            "cwd": payload.get("cwd", ""),
+        }
+        return
+    if kind == "token_usage_record":
+        # The better source: it also has the requests that made a compaction.
+        state["records"] = True
+        _add_answer(event, payload.get("usage"), payload.get("model"), state, answers)
+        return
+    if kind != "event_msg":
+        return
+    current = state["current"]
+    event_type = payload.get("type")
+    turn_id = payload.get("turn_id")
+    if event_type == "task_started":
+        # Forked logs rewrite envelope timestamps while preserving
+        # native started_at. Only starts after this session's creation
+        # belong to it; ambiguous/missing ancestry timing stays absent.
+        if (
+            valid_session(turn_id)
+            and state["started_at"] is not None
+            and _starts_in_session(turn_id, payload.get("started_at"), state["started_at"])
+        ):
+            state["own_turns"] = [*state["own_turns"], turn_id][-_OWN_TURNS_KEPT:]
+    elif event_type == "task_complete":
+        if valid_session(turn_id) and current.get("turn_id") == turn_id:
+            turns.append({**current, "timestamp": _stamp(event)})
+    elif event_type == "token_count":
+        info = payload.get("info")
+        total = _usage(info.get("total_token_usage")) if isinstance(info, dict) else None
+        last = _usage(info.get("last_token_usage")) if isinstance(info, dict) else None
+        if total is None or last is None:
+            return  # Only the rate limits, or a form that this reader does not know.
+        # A count is an answer only when the total grew by it. Codex also counts
+        # anew after a compaction, and repeats the last count of a session that
+        # it continues in a new file.
+        before = state["total"] or dict.fromkeys(total, 0)
+        grew = all(total[name] - before[name] == last[name] for name in _REQUEST_COUNTS)
+        if grew and last["total_tokens"] and not state["records"]:
+            _add_answer(event, info["last_token_usage"], None, state, answers)
+        state["total"], state["last"] = total, last
+
+
+def _add_answer(
+    event: dict, usage: object, model: object, state: dict[str, Any], answers: list[dict]
+) -> None:
+    """Add the usage of one request. Counts in an unknown form are not an error:
+    the turns in the same file are still good."""
+    counts = _usage(usage)
+    if counts is None:
+        return
+    state["last"] = counts
+    current = state["current"]
+    if state["forked"] and not current:
+        return  # The parent session made and recorded this request.
+    try:
+        stamp = _stamp(event)
+    except ValueError:
+        return
+    model = model if isinstance(model, str) and model else current.get("model", "")
+    answers.append({**counts, "model": model, "timestamp": stamp})
+
+
+def _stamp(record: dict) -> float:
+    value = record.get("timestamp")
+    if not isinstance(value, str):
+        raise ValueError("Codex transcript record has no time")
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def transcript_turns(path: Path, session_id: str) -> tuple[list[dict], dict]:
+    """Read a whole native transcript, refusing cross-session imports."""
+    turns, _, state = read_transcript(path, session_id=session_id)
+    return turns, _current(state)
+
+
+def _current(state: dict[str, Any]) -> dict:
+    current = dict(state["current"])
+    if state["started_at"] is not None:
+        current["started_at"] = state["started_at"]
+    return current
+
+
+def _saved_state(db_path: Path, transcript: str) -> dict[str, Any] | None:
+    """Where the last Stop of this session ended in the transcript."""
+    if not db_path.is_file():
+        return None
+    connection = _sqlite.connect(db_path)
+    try:
+        return _sqlite.transcript_state(connection, transcript)
+    finally:
+        connection.close()
 
 
 def record(payload: dict, *, recover: bool = False) -> int:
@@ -161,8 +301,13 @@ def record(payload: dict, *, recover: bool = False) -> int:
     turns: list[dict] = []
     current: dict = {}
     transcript = payload.get("transcript_path")
+    directory = journal_write_dir()
+    place = state = None
     if transcript and (recover or event == "Stop"):
-        turns, current = transcript_turns(Path(transcript), session_id)
+        if not recover:
+            place = _saved_state(directory / "journal.db", transcript)
+        turns, _, state = read_transcript(Path(transcript), place, session_id=session_id)
+        current = _current(state)
     if event == "Stop" and not recover:
         # Stop is an observed turn boundary, not the end of the whole session.
         # It can run before task_complete has been flushed to the native log.
@@ -180,7 +325,6 @@ def record(payload: dict, *, recover: bool = False) -> int:
                     "model": payload.get("model") or current.get("model", ""),
                 }
             )
-    directory = journal_write_dir()
     directory.mkdir(parents=True, exist_ok=True)
     connection = _sqlite.connect(directory / "journal.db")
     added = 0
@@ -263,6 +407,10 @@ def record(payload: dict, *, recover: bool = False) -> int:
                     "UPDATE sessions SET model = ? WHERE session_id = ?",
                     (next(iter(models)) if len(models) == 1 else "mixed", session_id),
                 )
+            if state is not None and not recover:
+                # Another reader can be further along. Its place then stays,
+                # and the entries above are the same as its entries.
+                _sqlite.save_transcript_state(connection, transcript, state, previous=place)
         if turns or event == "SessionStart":
             try:
                 (directory / "journal.db.nonempty").touch(exist_ok=True)

@@ -617,6 +617,7 @@ def companion_hook_integrity() -> "list[tuple[str, str, str]]":
       relocated or partially removed install) fail on every prompt. WARN
       listing the missing paths.
     """
+    import shlex
     import shutil as _shutil
 
     results: "list[tuple[str, str, str]]" = []
@@ -663,9 +664,14 @@ def companion_hook_integrity() -> "list[tuple[str, str, str]]":
     missing: "list[str]" = []
     uses_bash_scripts = False
     for cmd in hook_cmds:
-        for token in cmd.split():
+        try:
+            tokens = cmd.split() if os.name == "nt" else shlex.split(cmd)
+        except ValueError:
+            tokens = cmd.split()
+        for token in tokens:
             if token.endswith((".sh", ".py")) and ("/" in token or "\\" in token):
-                if token.endswith(".sh"):
+                # The Codex scripts only start Python, which has SQLite itself.
+                if token.endswith(".sh") and Path(token).parent.name != "codex":
                     uses_bash_scripts = True
                 if not Path(token).exists():
                     missing.append(token)
