@@ -230,8 +230,10 @@ curl http://localhost:8766/health
 
 Use a TCP liveness probe so Kubernetes keeps the proxy running while it is
 listening, including when descriptor pressure makes `/health` return HTTP 503.
-Use an HTTP readiness probe on `/health` so Kubernetes can take the unhealthy
-proxy out of Service traffic while it recovers.
+Use an HTTP readiness probe on `/ready` so Kubernetes can take the unhealthy
+proxy out of Service traffic while it recovers. Do not use `/health` for this:
+for most problems it answers HTTP 200 and names the problem in `status`. The probe comes from outside the container, so set
+`TOKENPAK_PROXY_AUTH_TOKEN` and send the same value.
 
 ```yaml
 livenessProbe:
@@ -243,11 +245,14 @@ livenessProbe:
   failureThreshold: 3
 readinessProbe:
   httpGet:
-    path: /health
+    path: /ready
     port: 8766
+    httpHeaders:
+      - name: Authorization
+        value: Bearer <TOKENPAK_PROXY_AUTH_TOKEN>
   periodSeconds: 10
   timeoutSeconds: 5
-  failureThreshold: 1
+  failureThreshold: 2
 ```
 
 ## Multi-Container Setup (With Redis)

@@ -113,6 +113,7 @@ _DB_WRITE_RETRY_BACKOFF_S = 0.05
 # error). Never reset at runtime — diagnostic surfaces can expose it via
 # Monitor.dropped_row_count() to make silent write loss visible.
 _DB_DROPPED_ROWS = 0
+_DB_LAST_DROP: float | None = None
 _DB_DROPPED_ROWS_LOCK = threading.Lock()
 
 # Single source of truth for the requests INSERT column list. Both the async
@@ -191,9 +192,10 @@ def _record_dropped_row(reason: str, exc: BaseException, count: int = 1) -> None
     row count so the dropped-row counter reflects it exactly, not just
     "something was dropped this call".
     """
-    global _DB_DROPPED_ROWS
+    global _DB_DROPPED_ROWS, _DB_LAST_DROP
     with _DB_DROPPED_ROWS_LOCK:
         _DB_DROPPED_ROWS += count
+        _DB_LAST_DROP = time.monotonic()
     print(f"[TokenPak] DB write dropped ({reason}, {count} row(s)): {exc}", file=sys.stderr)
 
 
@@ -201,6 +203,12 @@ def get_dropped_row_count() -> int:
     """Total telemetry rows dropped by the write path since process start."""
     with _DB_DROPPED_ROWS_LOCK:
         return _DB_DROPPED_ROWS
+
+
+def seconds_since_dropped_row() -> float | None:
+    """Seconds since the write path lost a row, or ``None`` if it never did."""
+    with _DB_DROPPED_ROWS_LOCK:
+        return None if _DB_LAST_DROP is None else time.monotonic() - _DB_LAST_DROP
 
 
 def _is_transient_lock_error(exc: BaseException) -> bool:
