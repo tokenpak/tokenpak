@@ -134,6 +134,7 @@ from .upstream_retry import (
     build_terminal_recovery_payload,
     extract_tip_plan_id,
     persist_failed_request_metadata,
+    remaining_content_encoding,
     response_has_truncated_json,
 )
 
@@ -399,6 +400,25 @@ def _build_forward_headers(request: Request, target_url: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+def _client_headers(upstream_headers: httpx.Headers) -> dict[str, str]:
+    """The headers of the provider that also fit the decoded body."""
+    headers = {
+        k: v
+        for k, v in upstream_headers.items()
+        if k.lower()
+        not in (
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+            "content-encoding",
+        )
+    }
+    if encoding := remaining_content_encoding(upstream_headers):
+        headers["content-encoding"] = encoding
+    return headers
+
+
 def _run_pipeline_sync(
     ps: ProxyServer, body: bytes, model: str, trace: PipelineTrace | None
 ) -> tuple[bytes, int, int, int]:
@@ -443,6 +463,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     retry_policy = UpstreamRetryPolicy.from_env(
         body=body,
         headers=dict(request.headers),
+        target_url=target_url,
     )
     tip_plan_id = extract_tip_plan_id(dict(request.headers), body, request_id)
 
@@ -632,12 +653,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
             if stream_cm is None or upstream is None:
                 raise httpx.ReadError("Upstream stream did not open")
 
-            resp_headers = {
-                k: v
-                for k, v in upstream.headers.items()
-                if k.lower()
-                not in ("content-length", "transfer-encoding", "connection", "keep-alive")
-            }
+            resp_headers = _client_headers(upstream.headers)
 
             async def _inner_stream() -> AsyncIterator[bytes]:
                 nonlocal output_tokens, cache_read_tokens, cache_creation_tokens
@@ -710,7 +726,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                 _inner_stream(),
                 status_code=upstream.status_code,
                 headers=resp_headers,
-                media_type="text/event-stream",
+                media_type=None if upstream.status_code >= 400 else "text/event-stream",
             )
             response.headers["X-Accel-Buffering"] = "no"
             response.headers["Cache-Control"] = "no-cache"
@@ -801,12 +817,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                 resp.status_code,
             )
 
-            resp_headers = {
-                k: v
-                for k, v in resp.headers.items()
-                if k.lower()
-                not in ("content-length", "transfer-encoding", "connection", "keep-alive")
-            }
+            resp_headers = _client_headers(resp.headers)
             resp_headers["Access-Control-Allow-Origin"] = "*"
             return Response(
                 content=resp_body,
