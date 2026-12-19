@@ -7,6 +7,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from tests.proxy._proxy_subprocess import free_port
 from tests.proxy.test_session_forecast_state import _create_ledger, _fresh_rates
 from tokenpak.core.contracts.session_economics import (
@@ -373,13 +375,14 @@ def test_rolling_token_cap_constraint_can_bind_first(tmp_path: Path, monkeypatch
     assert economics.runway.binding_constraint is BindingConstraint.ROLLING_CAP
 
 
-def test_per_agent_rolling_cap_without_attribution_is_unavailable(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("durable", [False, True])
+def test_per_agent_rolling_cap_does_not_hide_the_runway_of_an_untagged_session(
+    tmp_path: Path, monkeypatch, durable: bool
 ) -> None:
     db = _two_turn_ledger(
         tmp_path,
-        first_input=10,
-        second_input=10,
+        first_input=100_000,
+        second_input=200_000,
         output=10,
         agent_id="",
     )
@@ -394,6 +397,7 @@ def test_per_agent_rolling_cap_without_attribution_is_unavailable(
         rolling_caps_per_fleet_max_cost_usd=0.0,
         rolling_caps_per_fleet_max_tokens_total=0,
         rolling_caps_per_fleet_max_cache_read_tokens=0,
+        reservations_enabled=durable,
     )
 
     economics = build_session_economics(
@@ -405,8 +409,65 @@ def test_per_agent_rolling_cap_without_attribution_is_unavailable(
         rolling_usage={"agent_tokens_total": 90},
     )
 
-    assert economics.runway.status is RunwayStatus.UNAVAILABLE
-    assert "agent attribution" in economics.runway.reason
+    assert economics.runway.status is RunwayStatus.AVAILABLE
+    assert economics.runway.binding_constraint is BindingConstraint.CONTEXT_SOFT
+
+
+@pytest.mark.parametrize(("durable", "turns"), [(False, 10), (True, 1)])
+def test_token_cap_runway_counts_cached_input_like_the_cap_does(
+    tmp_path: Path, monkeypatch, durable: bool, turns: int
+) -> None:
+    """900 of the 1,000 tokens that a turn uses are cache reads."""
+    turn = {
+        "input_tokens": 990,
+        "output_tokens": 10,
+        "estimated_cost": 0.01,
+        "cache_read_tokens": 900,
+        "cache_creation_tokens": 0,
+        "provider_input_tokens": 90,
+        "provider_output_tokens": 10,
+        "provider_cache_read_tokens": 900,
+        "provider_cache_creation_tokens": 0,
+        "agent_id": "",
+    }
+    db = _create_ledger(
+        tmp_path,
+        [
+            {**turn, "provider_usage_ref": "turn-1"},
+            {**turn, "provider_usage_ref": "turn-2", "timestamp": "2026-08-10T12:01:00Z"},
+        ],
+    )
+    monkeypatch.setattr(
+        "tokenpak.proxy.session_forecast.get_model_max_context", lambda _model: 1_000_000
+    )
+    asked = []
+
+    def usage(*_args, all_input=False, **_kwargs):
+        asked.append(all_input)
+        return {"fleet_tokens_total": 0}
+
+    monkeypatch.setattr("tokenpak.proxy.spend_guard.rolling_caps.compute_rolling_usage", usage)
+    economics = build_session_economics(
+        "session-golden",
+        monitor_db_path=str(db),
+        now=_NOW,
+        spend_guard_config=_config(
+            rolling_caps_enabled=True,
+            rolling_caps_per_agent_max_cost_usd=0.0,
+            rolling_caps_per_agent_max_tokens_total=0,
+            rolling_caps_per_agent_max_cache_read_tokens=0,
+            rolling_caps_per_fleet_max_cost_usd=0.0,
+            rolling_caps_per_fleet_max_tokens_total=1_000,
+            rolling_caps_per_fleet_max_cache_read_tokens=0,
+            explicit_fleet_caps=("rolling_caps_per_fleet_max_tokens_total",),
+            reservations_enabled=durable,
+        ),
+        rate_provenance=_fresh_rates(),
+    )
+
+    assert asked == [durable]
+    assert economics.runway.binding_constraint is BindingConstraint.ROLLING_CAP
+    assert economics.runway.turns == turns
 
 
 def test_per_agent_rolling_cap_with_partial_attribution_is_unavailable(
@@ -445,8 +506,9 @@ def test_per_agent_rolling_cap_with_partial_attribution_is_unavailable(
     assert "agent attribution" in economics.runway.reason
 
 
-def test_fleet_rolling_cap_remains_measurable_without_agent_attribution(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("configured", [True, False])
+def test_untagged_session_is_held_to_a_configured_fleet_cap_only(
+    tmp_path: Path, monkeypatch, configured: bool
 ) -> None:
     db = _two_turn_ledger(
         tmp_path,
@@ -466,6 +528,7 @@ def test_fleet_rolling_cap_remains_measurable_without_agent_attribution(
         rolling_caps_per_fleet_max_cost_usd=0.0,
         rolling_caps_per_fleet_max_tokens_total=100,
         rolling_caps_per_fleet_max_cache_read_tokens=0,
+        explicit_fleet_caps=("rolling_caps_per_fleet_max_tokens_total",) if configured else (),
     )
 
     economics = build_session_economics(
@@ -477,6 +540,9 @@ def test_fleet_rolling_cap_remains_measurable_without_agent_attribution(
         rolling_usage={"fleet_tokens_total": 90},
     )
 
+    if not configured:
+        assert economics.runway.binding_constraint is not BindingConstraint.ROLLING_CAP
+        return
     assert economics.runway.status is RunwayStatus.AVAILABLE
     assert economics.runway.turns == 1
     assert economics.runway.binding_constraint is BindingConstraint.ROLLING_CAP

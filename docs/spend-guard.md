@@ -50,6 +50,41 @@ The per-request and session dollar limits shown above are disabled at `0.0`.
 Set a positive limit to opt in. Rolling caps are configured separately and
 continue to apply to approved requests.
 
+### Rolling caps
+
+Rolling caps limit what one agent, and all traffic together, can use in a
+sliding window (one hour by default):
+
+| Setting under `spend_guard.rolling_caps` | Built-in value | Applies to |
+|---|---|---|
+| `per_agent.max_cost_usd`, `per_agent.max_tokens_total` | 20, 5,000,000 | Requests with an `X-TokenPak-Agent` header |
+| `per_fleet.max_cost_usd`, `per_fleet.max_tokens_total` | 60, 15,000,000 | Requests with the header. Requests without it only when you set the value |
+
+Most coding tools do not send the header, so the built-in caps do not block
+them. To limit all traffic, set the `per_fleet` value that you want. Only the
+values that you set apply to requests without the header:
+
+```yaml
+spend_guard:
+  rolling_caps:
+    per_fleet:
+      max_cost_usd: 100
+```
+
+Use a plain number. `0` turns a cap off. A value that is not a number is ignored,
+and the log says so. Environment variables override the file, for example
+`TOKENPAK_SPEND_GUARD_ROLLING_PER_FLEET_COST_USD=100`.
+
+The token caps count the input and output tokens of finished requests. Input that
+the provider read from its cache is left out when the provider reported it, and a
+request that the provider refused counts as zero. A request that is still running
+counts with its full projected input and output. If a request reached the
+provider but its usage is not known, for example after a lost connection, the
+projection stays counted for up to 10 minutes.
+
+With `reservations_enabled`, the reservation store checks every request and
+counts all input, cached input too.
+
 ### Context-window thresholds
 
 When the selected model has a known context window, Spend Guard compares the

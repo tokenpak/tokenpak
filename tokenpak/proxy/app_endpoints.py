@@ -45,6 +45,7 @@ from tokenpak.companion.recall import (
     LIST_LIMIT_DEFAULT,
     PakListFilters,
 )
+from tokenpak.core._ledger_time import requests_since
 
 if TYPE_CHECKING:  # noqa: F401 — types only used in string-quoted hints
     from tokenpak.companion.recall import PakRow, RecallStore
@@ -1173,11 +1174,11 @@ def _handle_models_list(handler: Any, qs: dict[str, list[str]]) -> None:
             db_path = str(resolved_db) if resolved_db else ""
             if db_path and os.path.exists(db_path):
                 c = _sq.connect(db_path)
-                rows = c.execute(
-                    "SELECT DISTINCT model FROM requests "
-                    "WHERE model IS NOT NULL AND model != '' "
-                    "  AND timestamp >= datetime('now', '-30 days')"
-                ).fetchall()
+                recent, recent_params = requests_since(30 * 86400)
+                query = (
+                    "SELECT DISTINCT model FROM requests WHERE model IS NOT NULL AND model != ''"
+                )
+                rows = c.execute(f"{query} AND {recent}", recent_params).fetchall()
                 c.close()
                 observed_ids = [r[0] for r in rows if r[0] and r[0] not in known_ids]
         except Exception:

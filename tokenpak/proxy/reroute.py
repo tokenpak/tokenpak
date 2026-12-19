@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Iterator, Literal, Mapping, Optional, Union
 
 from tokenpak import _json_output, _paths
+from tokenpak.core._ledger_time import request_epoch
 from tokenpak.proxy._monitor_usage import history_select as _history_select
 from tokenpak.proxy._request_text import output_limit, request_messages, request_parts
 
@@ -633,19 +634,6 @@ def decompose_request_tokens(body: Mapping[str, Any]) -> tuple[int, int, int, bo
     return counts["system"], counts["history"], counts["current"], has_cache_markers
 
 
-def _parse_iso_epoch(ts: str) -> Optional[float]:
-    if not ts:
-        return None
-    try:
-        cleaned = ts.strip().replace("Z", "+00:00")
-        dt = datetime.fromisoformat(cleaned)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
-    except Exception:
-        return None
-
-
 def _read_session_cache_context(
     db_path: Optional[Union[str, Path]],
     session_id: str,
@@ -683,7 +671,7 @@ def _read_session_cache_context(
 
         now = now_epoch if now_epoch is not None else time.time()
         ts_epoch = (
-            _parse_iso_epoch(str(row["timestamp"]))
+            request_epoch(str(row["timestamp"]))
             if "timestamp" in cols and row["timestamp"]
             else None
         )
@@ -1271,7 +1259,7 @@ def scan_recent_reroute_opportunities(
             est_hist = max(0, in_tok - est_sys - 300)
             age_s: Optional[float] = None
             if has_ts and last["timestamp"]:
-                ep = _parse_iso_epoch(str(last["timestamp"]))
+                ep = request_epoch(str(last["timestamp"]))
                 if ep is not None:
                     age_s = max(0.0, now_ep - ep)
             if cr_tok > 0 or cc_tok > 0:

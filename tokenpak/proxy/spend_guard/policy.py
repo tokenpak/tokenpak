@@ -38,6 +38,7 @@ single-runaway-prompt cases where the model's max context is unknown.
 
 from __future__ import annotations
 
+import logging
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -364,11 +365,58 @@ class SpendGuardConfig:
     rolling_caps_per_fleet_max_cost_usd: float = 60.0
     rolling_caps_per_fleet_max_tokens_total: int = 15_000_000
     rolling_caps_per_fleet_max_cache_read_tokens: int = 0
+    # The per-fleet fields above that config or an env override set. Requests
+    # without an agent header are held to these only: the built-in values must
+    # not start to block traffic that the operator never limited.
+    explicit_fleet_caps: tuple[str, ...] = field(default=(), repr=False)
+
+    def fleet_cap(self, name: str, *, tagged: bool) -> float:
+        """Return per-fleet cap ``name`` as it applies to a request; 0 is off.
+
+        ``tagged`` tells whether the request names its agent.
+        """
+        attr = f"rolling_caps_per_fleet_{name}"
+        if not tagged and attr not in self.explicit_fleet_caps:
+            return 0
+        return getattr(self, attr)
 
 
 # ---------------------------------------------------------------------------
 # Config loader — single source of truth for thresholds
 # ---------------------------------------------------------------------------
+
+
+_log = logging.getLogger(__name__)
+_REPORTED_CAPS: set[tuple[str, str]] = set()
+
+
+def _set_rolling_cap(
+    cfg: SpendGuardConfig, attr: str, value: object, caster: Callable[[Any], Any]
+) -> None:
+    """Apply a configured rolling cap and record a per-fleet one as set.
+
+    A value that is not a number keeps the built-in cap, which holds only the
+    requests that name an agent. The log says so once, because the operator
+    may expect a limit on all traffic. An empty value leaves the setting out.
+    """
+    try:
+        if value is True:
+            raise ValueError("true is not a number")
+        setattr(cfg, attr, caster(value))
+    except (TypeError, ValueError):
+        shown = repr(value)[:40]
+        if value is None or not str(value).strip() or (attr, shown) in _REPORTED_CAPS:
+            return
+        _REPORTED_CAPS.add((attr, shown))
+        _log.warning(
+            "spend_guard: %s is not a number (%s) and is ignored. Requests without "
+            "an agent header have no such cap.",
+            attr,
+            shown,
+        )
+        return
+    if attr.startswith("rolling_caps_per_fleet_"):
+        cfg.explicit_fleet_caps = tuple(sorted({*cfg.explicit_fleet_caps, attr}))
 
 
 def _coerce_bool(v: object) -> bool:
@@ -512,6 +560,9 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
                 # Set, even to a value that does not parse: an unparsable
                 # value keeps the fixed default, as before context scaling.
                 cfg.warn_tokens_explicit = True
+            if k.startswith("rolling_caps_per_"):
+                _set_rolling_cap(cfg, k, sg[k], int)
+                continue
             try:
                 setattr(cfg, k, int(sg[k]))
             except (TypeError, ValueError):
@@ -525,10 +576,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
         "rolling_caps_per_fleet_max_cost_usd",
     ):
         if k in sg:
-            try:
-                setattr(cfg, k, float(sg[k]))
-            except (TypeError, ValueError):
-                pass
+            _set_rolling_cap(cfg, k, sg[k], float)
 
     # Rolling-cap nested style: also accept `rolling_caps:` subsection
     rc_block = sg.get("rolling_caps") or {}
@@ -562,10 +610,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
             if isinstance(sub_block, dict):
                 for yaml_key, (attr, caster) in mapping.items():
                     if yaml_key in sub_block:
-                        try:
-                            setattr(cfg, attr, caster(sub_block[yaml_key]))
-                        except (TypeError, ValueError):
-                            pass
+                        _set_rolling_cap(cfg, attr, sub_block[yaml_key], caster)
 
     # Legacy dollar bands + warn-cost band
     for k in (
@@ -667,6 +712,9 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> SpendGuardConfig
         if env_key in env:
             if attr == "warn_tokens":
                 cfg.warn_tokens_explicit = True  # see the config file case above
+            if attr.startswith("rolling_caps_per_"):
+                _set_rolling_cap(cfg, attr, env[env_key], env_caster)
+                continue
             try:
                 setattr(cfg, attr, env_caster(env[env_key]))
                 if attr in _LEGACY_DOLLAR_FIELDS:

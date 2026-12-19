@@ -144,3 +144,28 @@ def test_recorded_version_and_alert_status_remain_read_only(
     budget = checks["budget_controller"]
     assert budget["status"] == ("warn" if triggered else "pass")
     assert budget["message"] == f"Budget controller   1 alert rows, {triggered} triggered"
+
+
+@pytest.mark.parametrize(
+    ("rows", "summary"),
+    [
+        ([(1000, 0, "proxy"), (500, 0, "client")], "0 saved (0.0%) — 2 reqs"),
+        ([(1000, 250, "proxy")], "250 saved (25.0%) — 1 reqs"),
+        ([(1000, -40, "proxy"), (1000, 100, "proxy")], "100 saved (5.0%) — 2 reqs"),
+        # `status` credits only a change that the proxy made.
+        ([(1000, 400, "client"), (1000, 400, "unknown"), (1000, 400, None)], "0 saved (0.0%)"),
+        ([(1000, None, "proxy")], "no compressed request data yet"),
+    ],
+)
+def test_token_savings_are_the_tokens_compression_removed(monitor_db, capsys, rows, summary):
+    _initialize(monitor_db, "current", False)
+    with closing(sqlite3.connect(monitor_db)) as conn:
+        conn.executemany(
+            "INSERT INTO requests (timestamp, model, input_tokens, compressed_tokens, cache_origin)"
+            " VALUES ('2026-01-01T12:00:00', 'test-model', ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+    doctor.run_doctor()
+    line = next(x for x in capsys.readouterr().out.splitlines() if "Token savings" in x)
+    assert summary in line
