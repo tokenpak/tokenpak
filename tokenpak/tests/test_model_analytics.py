@@ -9,8 +9,6 @@ import types
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
-
 # ---------------------------------------------------------------------------
 # Patch the broken ingest + proxy import chain
 # ---------------------------------------------------------------------------
@@ -169,18 +167,6 @@ class TestModelStats:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    reason=(
-        "ModelAnalyzer.load_from_file() calls CompressionStats.read_events(), "
-        "which does not exist on the current CompressionStats — a pre-existing "
-        "product bug, not a test-collection issue. ModelAnalyzer has no callers "
-        "elsewhere in the package, so nothing in the live call path hits this. "
-        "Left red-on-purpose (not deleted) to preserve the regression signal for "
-        "a product fix; strict=True so it flags loudly if load_from_file starts "
-        "working again without this marker being updated."
-    ),
-    strict=True,
-)
 class TestModelAnalyzer:
     def _write_events(self, tmp_path: Path, events: list) -> Path:
         log_file = tmp_path / "stats.jsonl"
@@ -291,7 +277,8 @@ class TestModelAnalyzer:
         assert summary["total_requests"] == 1
         assert summary["total_models"] == 1
         assert summary["total_cost_sent"] > 0
-        assert summary["overall_cache_hit_rate"] == 200.0  # 2 hits / 1 request * 100
+        assert summary["total_cache_hits"] == 2
+        assert summary["overall_cache_hit_rate"] == 100.0  # one request with two hits
 
     def test_get_summary_cost_saved(self, tmp_path):
         events = [

@@ -9818,7 +9818,9 @@ def _build_demo_parser(sub: Subparsers) -> None:
     )
 
     # ── Demo ───────────────────────────────────────────────────────────────────
-    p_demo = sub.add_parser("demo", help="Show OSS compression recipes and apply to sample input")
+    p_demo = sub.add_parser(
+        "demo", help="Try the offline demo, browse recipes or inspect sample requests"
+    )
     p_demo.add_argument(
         "--list",
         action="store_true",
@@ -9831,23 +9833,30 @@ def _build_demo_parser(sub: Subparsers) -> None:
     )
     p_demo.add_argument("--recipe", default=None, help="Show details for a specific recipe by name")
     p_demo.add_argument("--file", default=None, help="Show which recipes match a given file path")
-    p_demo.add_argument(
+    samples = p_demo.add_mutually_exclusive_group()
+    samples.add_argument(
         "--seed",
         action="store_true",
-        help="Populate dashboard with 500 realistic demo events (24h window)",
+        help="Save synthetic sample requests in the active compression event log",
     )
     p_demo.add_argument(
         "--seed-count",
         type=int,
         default=500,
         metavar="N",
-        help="Number of demo events to generate (default: 500)",
+        help="Number of demo events to generate",
     )
     p_demo.add_argument(
-        "--seed-hours", type=int, default=24, metavar="H", help="Time window in hours (default: 24)"
+        "--seed-hours", type=int, default=24, metavar="H", help="Time window in hours"
+    )
+    samples.add_argument(
+        "--clear", action="store_true", help="Remove only marked samples from the active event log"
+    )
+    samples.add_argument(
+        "--report", action="store_true", help="Show saved sample requests and cache hits by model"
     )
     p_demo.add_argument(
-        "--clear", action="store_true", help="Remove all demo data from telemetry storage"
+        "--json", action="store_true", help="Print the sample report or seed/clear result as JSON"
     )
     p_demo.set_defaults(func=cmd_demo)
 
@@ -10072,35 +10081,78 @@ def _print_oss_recipe_catalog(
     )
 
 
+def _demo_events(args: CommandArgs) -> None:
+    from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_USAGE
+    from tokenpak.telemetry._event_log import EventLogLinkError
+    from tokenpak.telemetry.demo import clear_demo_data, demo_report, seed_demo_data
+
+    def fail(message: str, code: int) -> None:
+        if args.json:
+            print(json.dumps({"source": "demo", "error": message}))
+        else:
+            print(message, file=sys.stderr)
+        sys.exit(code)
+
+    if args.recipe or args.file or args.category or args.list:
+        fail("Use recipe options separately from demo event commands.", EXIT_USAGE)
+    try:
+        if args.seed:
+            operation = "seed"
+            result = seed_demo_data(count=args.seed_count, hours=args.seed_hours)
+        elif args.clear:
+            operation = "clear"
+            result = clear_demo_data()
+        else:
+            operation = "report"
+            result = demo_report()
+    except ValueError as exc:
+        fail(str(exc), EXIT_USAGE)
+        return
+    except EventLogLinkError as exc:
+        fail(str(exc), EXIT_FAILURE)
+        return
+    except OSError:
+        fail(
+            "Could not read or update the compression event log. Check permissions and retry.",
+            EXIT_FAILURE,
+        )
+        return
+
+    if args.json:
+        print(json.dumps({"source": "demo", "operation": operation, **result}, allow_nan=False))
+    elif operation == "clear":
+        print(
+            f"Removed {result['deleted_events']:,} sample events. Kept {result['remaining_events']:,} other records."
+        )
+    elif not result["events"]:
+        print("No saved samples. Run tokenpak demo --seed --seed-count 20 to try the report.")
+    else:
+        label = "Generated" if operation == "seed" else "Saved"
+        print(f"{label} {result['events']:,} sample requests (offline simulation)")
+        print(f"Requests with cache hits  {result['cache_hit_rate']:.1%}")
+        print(f"Cache-read tokens          {result['cache_read_total']:,}")
+        if operation == "seed":
+            print(
+                "Inspect all samples with tokenpak demo --report. Remove them with tokenpak demo --clear."
+            )
+        else:
+            print()
+            print(f"{'Model':<30} {'Requests':>10} {'With hits':>10} {'Read tokens':>14}")
+            for row in result["models"]:
+                print(
+                    f"{row['model']:<30} {row['requests']:>10,} {row['cache_hit_requests']:>10,} {row['cache_read_tokens']:>14,}"
+                )
+
+
 def cmd_demo(args: CommandArgs) -> None:
-    """Show OSS compression recipes and demonstrate recipe selection."""
+    """Try the offline demo, browse recipes, or manage local sample events."""
+    if args.seed or args.clear or getattr(args, "report", False) or getattr(args, "json", False):
+        _demo_events(args)
+        return
+
     from tokenpak.compression.recipes import get_oss_engine
 
     engine = get_oss_engine()
-
-    # ── Demo data seeding
-    if args.seed:
-        from tokenpak.telemetry.demo import seed_demo_data
-
-        result = seed_demo_data(count=args.seed_count, hours=args.seed_hours)
-        print(f"✅ Seeded {result['events']} demo events")
-        print(f"   Cache hit rate: {result['cache_hit_rate'] * 100:.1f}%")
-        print(f"   Total events now: {result['total_events']}")
-        print(f"   Total cache-read: {result['cache_read_total']:,}")
-        print()
-        print("Dashboard should now show demo data with realistic patterns.")
-        return
-
-    if args.clear:
-        """Clear all demo data from telemetry storage."""
-        from tokenpak.telemetry.demo import clear_demo_data
-
-        result = clear_demo_data()
-        print(f"✅ Cleared {result['deleted_events']} demo events")
-        print(f"   Remaining events: {result['remaining_events']}")
-        if result["remaining_events"] == 0:
-            print("   Dashboard is now empty (ready for real traffic)")
-        return
 
     # ── Default: offline compression demo on sample prompt
     if (

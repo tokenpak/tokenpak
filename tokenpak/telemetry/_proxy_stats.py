@@ -476,6 +476,10 @@ def default_log_path() -> "_pathlib.Path":
     """
     from tokenpak import _paths
 
+    # A scoped profile can start empty even when the user's usual profile
+    # has a log. Keep reads, demo cleanup and shutdown appends together.
+    if _os.environ.get(_paths.ENV_VAR, "").strip():
+        return _paths.write_home() / "compression_events.jsonl"
     found = _paths.resolve_existing("compression_events.jsonl")
     return found if found is not None else _paths.write_home() / "compression_events.jsonl"
 
@@ -542,21 +546,47 @@ class CompressionStats:
         (flush + fsync). Write failures are tolerated: they are counted
         as a dropped write on stderr and ``False`` is returned instead of
         raising, so a bad telemetry path can never break shutdown.
+
+        The append and rotation hold the lock that demo seed and clear use,
+        so neither replaces the log over the other. When the lock cannot be
+        taken within a short wait, the record is appended without it and the
+        rotation waits for a later shutdown. A linked log or backup keeps its
+        link, and a rotation that cannot keep it is skipped. A record that
+        ends without a line ending gets one before the new record.
         """
         line = _json.dumps(record, default=str)
+        from tokenpak.telemetry import _event_log
+
         try:
             with self._lock:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    size = self.log_path.stat().st_size
-                except FileNotFoundError:
-                    size = 0
-                if size >= MAX_LOG_BYTES:
-                    self.log_path.replace(self.log_path.with_suffix(".jsonl.1"))
-                with self.log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(line + "\n")
-                    fh.flush()
-                    _os.fsync(fh.fileno())
+                with _event_log.shutdown_lock(self.log_path) as locked:
+                    if not locked:
+                        print(
+                            "[TokenPak] telemetry lock unavailable; appending without rotation",
+                            file=_sys.stderr,
+                        )
+                    else:
+                        try:
+                            size = self.log_path.stat().st_size
+                        except FileNotFoundError:
+                            size = 0
+                        if size >= MAX_LOG_BYTES:
+                            if not _event_log.is_linked(self.log_path):
+                                self.log_path.replace(self.log_path.with_suffix(".jsonl.1"))
+                            else:
+                                try:
+                                    _event_log.rotate_linked(self.log_path)
+                                except OSError as exc:
+                                    print(
+                                        f"[TokenPak] telemetry rotation skipped: {exc}",
+                                        file=_sys.stderr,
+                                    )
+                    separator = "\n" if _event_log.ends_open(self.log_path) else ""
+                    with self.log_path.open("a", encoding="utf-8") as fh:
+                        fh.write(separator + line + "\n")
+                        fh.flush()
+                        _os.fsync(fh.fileno())
             return True
         except OSError as exc:
             print(
