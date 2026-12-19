@@ -6,8 +6,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import threading
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -20,6 +22,10 @@ _MAX_CONVERSATIONS = 8
 # Text costs up to about four times the character estimate (code, CJK scripts).
 # More than that means tokens that the request did not show.
 _MAX_SCALE = 4.0
+# The estimate is never this many times too high. A lower count comes from a
+# gateway that does not count files, or that does not count at all.
+_MAX_OVERESTIMATE = 8
+_TEXT_TYPES = ("text", "input_text", "output_text")
 
 
 @dataclass(frozen=True)
@@ -28,8 +34,11 @@ class UsageAnchor:
     history_count: int
     history_digest: bytes
     overhead_tokens: int
-    # Estimate of the same request, or 0 when the request did not show all of its input.
+    # Estimate of the same request, and the allowance on top of it.
     estimated_tokens: int
+    unreadable_tokens: int
+    # The provider added stored history, so the estimate covers only a part.
+    stored_history: bool
     started_at: float
 
 
@@ -40,24 +49,91 @@ class Projection:
     input_tokens: int
     # Allowance on top, for files whose size the request does not show.
     unreadable_tokens: int = 0
-    # Files in the part that the provider has not counted yet. None when no
-    # earlier request of this conversation is known.
+    # Files in the part that the provider has not counted yet. None when the
+    # provider's count says nothing about the files of this request.
     new_file_tokens: int | None = None
+    # What the provider counted for the earlier part of this conversation. No
+    # more than this can come from the cache.
+    counted_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class _Prefix:
+    digest: bytes
+    # Where the rest of the history starts: an item, and a block of its content.
+    item: int
+    block: int
 
 
 _ANCHORS: OrderedDict[tuple[str, str], tuple[UsageAnchor, ...]] = OrderedDict()
 
 
-def _prefix_digests(history: list[Any], counts: set[int]) -> dict[int, bytes]:
-    """Digest of the first ``count`` items of the history, for each count asked."""
+def _parts(history: list[Any]) -> Iterator[tuple[object, int, int]]:
+    """The content of a history in order, with the position behind each part.
+
+    Clients send one conversation in different shapes: text as a string or as a
+    block, and a second user message (such as the "yes" that approves a held
+    request) on its own or merged into the first. A ``[TIP: ...]`` directive is
+    removed before the send and is there again in the next request. All of these
+    give the same parts.
+    """
+    from .tip_header import strip_tip_header
+
+    for index, item in enumerate(history):
+        if isinstance(item, str):
+            item = {"role": "user", "content": item}
+        content = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(content, (str, list)) or not isinstance(item.get("role"), str):
+            yield item, index + 1, 0
+            continue
+        other = {
+            key: value
+            for key, value in item.items()
+            if key not in ("role", "content", "cache_control")
+            and (key, value) != ("type", "message")
+        }
+        role = item["role"]
+        empty = True
+        blocks = [content] if isinstance(content, str) else content
+        for number, block in enumerate(blocks, 1):
+            text = block
+            if isinstance(block, dict) and block.get("type") in _TEXT_TYPES:
+                if not block.keys() - {"type", "text", "cache_control"}:
+                    text = block.get("text")
+            if isinstance(text, str):
+                text = strip_tip_header(text) if role == "user" else text
+                # Claude Code ends a text with a line break when it merges another.
+                text = text.removesuffix("\n")
+                if not text:
+                    continue
+                block = ["text", text]
+            empty = False
+            done = (index, number) if number < len(blocks) else (index + 1, 0)
+            yield [role, other, block], *done
+        if empty and other:  # for example tool calls without text
+            yield [role, other], index + 1, 0
+
+
+def _prefixes(history: list[Any], counts: set[int]) -> dict[int, _Prefix]:
+    """The first ``count`` parts of the history, for each count asked and for all."""
     digest = hashlib.sha256()
-    digests = {}
-    for count in range(len(history) + 1):
-        if count:
-            _add(digest, history[count - 1])
+    found = {}
+    count = item = block = 0
+    for count, (part, item, block) in enumerate(_parts(history), 1):
+        _add(digest, part)
         if count in counts:
-            digests[count] = digest.digest()
-    return digests
+            found[count] = _Prefix(digest.digest(), item, block)
+    found[count] = _Prefix(digest.digest(), item, block)
+    return found
+
+
+def _rest(history: list[Any], prefix: _Prefix) -> list[Any]:
+    """The part of the history behind a prefix."""
+    rest = history[prefix.item :]
+    if prefix.block:
+        first = rest[0]
+        rest[0] = {"role": first["role"], "content": first["content"][prefix.block :]}
+    return rest
 
 
 def _add(digest: hashlib._Hash, value: object) -> None:
@@ -80,9 +156,14 @@ def _add(digest: hashlib._Hash, value: object) -> None:
             digest.update(encoded)
 
 
-def _continued(anchors: tuple[UsageAnchor, ...], digests: dict[int, bytes]) -> list[UsageAnchor]:
+def _continued(anchors: tuple[UsageAnchor, ...], known: dict[int, _Prefix]) -> list[UsageAnchor]:
     """The anchors of the conversation that has these prefixes."""
-    return [a for a in anchors if digests.get(a.history_count) == a.history_digest]
+    return [
+        anchor
+        for anchor in anchors
+        if anchor.history_count in known
+        and known[anchor.history_count].digest == anchor.history_digest
+    ]
 
 
 def _shape(body: bytes) -> tuple[dict[str, Any], str, list[Any]]:
@@ -109,6 +190,58 @@ def _size(parsed: dict[str, Any], model: str) -> tuple[int, int, int]:
 def _continues_stored_history(parsed: dict[str, Any]) -> bool:
     """Whether the provider adds history that this request does not carry."""
     return bool(parsed.get("previous_response_id") or parsed.get("conversation"))
+
+
+def _refers_to_stored_input(parsed: dict[str, Any], history: list[Any]) -> bool:
+    """Whether the request names content by ID that the provider fills in."""
+    return isinstance(parsed.get("prompt"), dict) or any(
+        isinstance(item, dict) and item.get("type") == "item_reference" for item in history
+    )
+
+
+def _counts_files(anchor: UsageAnchor) -> bool:
+    """Whether the count is high enough to include the files of that request.
+
+    A file of unknown size has at least one page.
+    """
+    from .media import UNKNOWN_PDF_PAGES
+
+    least = anchor.estimated_tokens + anchor.unreadable_tokens // UNKNOWN_PDF_PAGES
+    return anchor.input_tokens * _MAX_OVERESTIMATE >= least
+
+
+def _other_history(anchor: UsageAnchor, current: int, *, refers: bool) -> tuple[int, int]:
+    """Input of a request with another history, and the uncertain part on top.
+
+    The estimate is corrected by how far it was off last time. If the last
+    request held files of unknown size, that is a range: its lower end counts as
+    input, and the rest as an allowance.
+    """
+    most = anchor.input_tokens + current
+    low, high, hidden = 1.0, _MAX_SCALE, refers
+    if not anchor.stored_history:
+        low = anchor.input_tokens / max(1, anchor.estimated_tokens + anchor.unreadable_tokens)
+        high = anchor.input_tokens / max(1, anchor.estimated_tokens)
+        # Tokens that the last request did not show can come back in this one.
+        hidden = hidden or low > _MAX_SCALE
+    expected = max(current, min(math.ceil(current * min(low, _MAX_SCALE)), most))
+    upper = most if hidden else min(math.ceil(current * min(high, _MAX_SCALE)), most)
+    return expected, max(0, upper - expected)
+
+
+def stream_finished(sse_bytes: bytes) -> bool:
+    """Whether an OpenAI Chat stream reached its end. It has no final event type."""
+    from tokenpak.proxy.streaming import iter_sse_events
+
+    if not re.search(rb"(?m)^data:\s*\[DONE\]\s*$", sse_bytes[-1024:]):
+        return False
+    for event in iter_sse_events(sse_bytes):
+        choices = event.get("choices") if isinstance(event, dict) else None
+        if isinstance(choices, list) and any(
+            isinstance(choice, dict) and choice.get("finish_reason") for choice in choices
+        ):
+            return True
+    return False
 
 
 def _observed_input(usage: Mapping[str, object], provider: str) -> int:
@@ -160,25 +293,30 @@ def record_completed(
     if total <= 0:
         return
     parsed, field, history = _shape(body)
-    if not history:
-        return
-    overhead, _, _ = _size({**parsed, field: []}, model)
-    estimated, _, unreadable = _size(parsed, model)
-    if unreadable or _continues_stored_history(parsed):
-        estimated = 0
     key = session_id, model
     # Hash outside of the lock. An anchor that another request adds meanwhile
     # stays, so the worst case is one anchor too many.
-    counts = {anchor.history_count for anchor in _ANCHORS.get(key, ())}
-    digests = _prefix_digests(history, counts | {len(history)})
+    prefixes = _prefixes(history, {anchor.history_count for anchor in _ANCHORS.get(key, ())})
+    count = max(prefixes)
+    if not count:  # no content: every other history would continue it
+        return
+    overhead, _, _ = _size({**parsed, field: []}, model)
+    estimated, _, unreadable = _size(parsed, model)
     anchor = UsageAnchor(
-        total, len(history), digests[len(history)], overhead, estimated, started_at
+        input_tokens=total,
+        history_count=count,
+        history_digest=prefixes[count].digest,
+        overhead_tokens=overhead,
+        estimated_tokens=estimated,
+        unreadable_tokens=unreadable,
+        stored_history=_continues_stored_history(parsed),
+        started_at=started_at,
     )
     with _LOCK:
         anchors = _ANCHORS.get(key, ())
-        earlier = _continued(anchors, digests)
+        earlier = _continued(anchors, prefixes)
         newer = [old for old in earlier if old.started_at > started_at]
-        if any(old.history_count == len(history) for old in newer):
+        if any(old.history_count == count for old in newer):
             return
         kept = [old for old in anchors if old not in earlier or old in newer]
         kept.append(anchor)
@@ -195,12 +333,15 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
     A matching prefix is established with a digest, not retained content.
 
     - The request continues a known conversation: what the provider counted for
-      it, plus the estimate of the appended part.
+      it, plus the estimate of the appended part. A count that is too low to
+      include the files of the request does not replace their estimate.
     - The history was rewritten (compaction, cleared tool results), or belongs
       to another conversation of the session (a subagent): the old count says
       nothing about this request, and the provider receives only what the
       request carries. Use the estimate of the request, corrected by how far
-      the estimate was off last time.
+      the estimate was off last time. If the last request cost more than it
+      showed, or this one names stored content, the old count stays as an
+      allowance.
     - The provider adds stored history (``previous_response_id``): the last
       count plus this request.
 
@@ -217,18 +358,30 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
     if _continues_stored_history(parsed):
         current, _, unreadable = _size(parsed, model)
         return Projection(latest.input_tokens + current, unreadable)
-    digests = _prefix_digests(history, {anchor.history_count for anchor in anchors})
-    known = _continued(anchors, digests)
+    prefixes = _prefixes(history, {anchor.history_count for anchor in anchors})
+    known = _continued(anchors, prefixes)
     if known:
         anchor = max(known, key=lambda item: (item.history_count, item.started_at))
-        added, files, unreadable = _size({field: history[anchor.history_count :]}, model)
+        rest = _rest(history, prefixes[anchor.history_count])
+        added, files, unreadable = _size({field: rest}, model)
         overhead, _, _ = _size({**parsed, field: []}, model)
         added += max(0, overhead - anchor.overhead_tokens)
-        return Projection(anchor.input_tokens + added, unreadable, files)
+        if _counts_files(anchor):
+            return Projection(anchor.input_tokens + added, unreadable, files, anchor.input_tokens)
+        _, _, unreadable = _size(parsed, model)
+        return Projection(anchor.input_tokens + added, unreadable)
     current, _, unreadable = _size(parsed, model)
-    scale = latest.input_tokens / latest.estimated_tokens if latest.estimated_tokens else 1.0
-    scaled = math.ceil(current * min(scale, _MAX_SCALE))
-    return Projection(min(scaled, latest.input_tokens + current), unreadable)
+    refers = _refers_to_stored_input(parsed, history)
+    expected, uncertain = _other_history(latest, current, refers=refers)
+    return Projection(expected, unreadable + uncertain)
+
+
+def project_or_none(body: bytes, model: str, session_id: str) -> Projection | None:
+    """:func:`project`, or None for a history of an unsupported shape."""
+    try:
+        return project(body, model, session_id)
+    except (ValueError, TypeError, AttributeError):
+        return None
 
 
 def projection_floor(body: bytes, model: str, session_id: str) -> int:

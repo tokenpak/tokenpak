@@ -258,11 +258,16 @@ def estimate(
         size = InputSize(fresh=_count_text_tokens(body_text))
 
     readable = size.cached + size.fresh
+    most_cached = size.cached
     unreadable = size.unreadable
     if projection is not None:
+        unreadable = projection.unreadable_tokens
         if projection.new_file_tokens is not None:
             readable += projection.new_file_tokens - size.files
-            unreadable = projection.unreadable_tokens
+        if projection.counted_tokens is not None:
+            # The rest is new to the provider, also when a file in front of it
+            # has an estimate far above its count.
+            most_cached = min(most_cached, projection.counted_tokens)
         readable = max(readable, projection.input_tokens)
     if unreadable:
         from ._context_window import get_model_max_context
@@ -270,7 +275,7 @@ def estimate(
         # The provider refuses input beyond the window, so it cannot cost more.
         unreadable = min(unreadable, get_model_max_context(model) or _LARGEST_WINDOW)
     projected_input = max(readable + unreadable, fallback_session_tokens)
-    cached = min(size.cached, projected_input)
+    cached = min(most_cached, projected_input)
     fresh = projected_input - cached
     hit_ratio = cached / projected_input if projected_input else 0.0
     projected_output = int(

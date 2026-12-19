@@ -15,6 +15,7 @@ import pytest
 
 from tokenpak.proxy import monitor as monitor_module
 from tokenpak.proxy import server as server_module
+from tokenpak.proxy.spend_guard import usage_anchor
 from tokenpak.proxy.spend_guard.request_accounting import RequestAccounting
 from tokenpak.proxy.spend_guard.reservation import ReservationStore
 
@@ -26,6 +27,8 @@ pytestmark = [
 
 @pytest.fixture
 def domain(tmp_path, monkeypatch, forwarding_proxy):
+    # Every test sends the same session and text; a count of an earlier test is not theirs.
+    usage_anchor.reset_for_testing()
     assert monitor_module._stop_db_write_queue(timeout=3)
     db = tmp_path / "monitor.db"
     audit = tmp_path / "spend_guard.db"

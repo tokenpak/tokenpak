@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import zipfile
 import zlib
 
 import pytest
@@ -117,7 +119,9 @@ def test_the_correction_is_limited_and_never_lowers_the_estimate(cfg):
         complete(small, total)
         other = request([{"role": "user", "content": "y" * 40_000}])
         plain = measure(other, MODEL)
-        assert projected(other, cfg) == (plain.cached + plain.fresh) * factor
+        risk = run(other, cfg).decision.risk
+        known = risk.projected_input_tokens - risk.unreadable_input_tokens
+        assert known == (plain.cached + plain.fresh) * factor
 
 
 def test_the_projection_is_never_above_the_old_total_plus_the_request(cfg):
@@ -197,7 +201,9 @@ def test_stored_provider_history_still_counts(cfg):
     complete(first, 900_000, provider="openai")
     for key in ("previous_response_id", "conversation"):
         value = {"model": model, key: "id-1", "input": [_user("y" * 400)]}
-        assert projected(value, cfg) == 900_000 + measure(value, model).fresh
+        risk = run(value, cfg).decision.risk
+        assert risk.projected_input_tokens == 900_000 + measure(value, model).fresh
+        assert risk.unreadable_input_tokens == 0
 
 
 def test_a_request_without_history_is_no_baseline():
@@ -215,7 +221,10 @@ def test_stored_history_gives_no_correction_factor(cfg):
     )
     value = {"model": model, "input": [_user("y" * 4_000)]}
     plain = measure(value, model)
-    assert projected(value, cfg) == plain.cached + plain.fresh
+    risk = run(value, cfg).decision.risk
+    # The factor is unknown, so the range up to the largest one is an allowance.
+    assert risk.projected_input_tokens == 4 * (plain.cached + plain.fresh)
+    assert risk.unreadable_input_tokens == 3 * (plain.cached + plain.fresh)
 
 
 @pytest.mark.parametrize("count", [None, True, -1, 1.5, float("nan"), "900", [], {}, 0])
@@ -280,9 +289,23 @@ def test_chat_images_use_the_rules_of_the_openai_model():
 
 def test_chat_audio_counts_by_length_not_as_text():
     part = {"type": "input_audio", "input_audio": {"data": "A" * 4_000_000, "format": "mp3"}}
-    assert measure({"messages": [{"role": "user", "content": [part]}]}, "gpt-4o").fresh == 24_000
-    for broken in ({}, {"input_audio": None}, {"input_audio": {"data": 7}}):
-        assert media.audio_size(broken) == (0, 0)
+    size = measure({"messages": [{"role": "user", "content": [part]}]}, "gpt-4o")
+    # 3 MB: 16 seconds of uncompressed stereo, or more than ten minutes of speech.
+    assert (size.fresh, size.fresh + size.unreadable) == (156, 24_000)
+
+
+@pytest.mark.parametrize(
+    "audio",
+    [None, {}, 7, [], {"data": 7}, {"data": None}, {"data": ""}, {"url": "https://example.com/a"}]
+    + ["https://example.com/a.mp3", {"data": "https://example.com/a.mp3"}],
+)
+def test_audio_of_unknown_length_gets_an_allowance(audio):
+    """An unknown shape counted as nothing."""
+    assert media.audio_size({"input_audio": audio}) == (0, 200_000)
+
+
+def test_audio_without_an_envelope_counts_by_length():
+    assert sum(media.audio_size({"input_audio": "A" * 4_000_000})) == 24_000
 
 
 @pytest.mark.parametrize(
@@ -333,6 +356,7 @@ def pdf(*objects: bytes, stream: dict[int, bytes] | None = None, extra=b"", comp
 
 
 ROOT = b"<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 3 >>"
+BIG_ROOT = b"<< /Type /Pages /Count 500 >>"
 BRANCH = b"<< /Type /Pages /Parent 2 0 R /Kids [6 0 R 7 0 R] /Count 2 >>"
 PAGE = b"<< /Type /Page /Parent 2 0 R >>"
 
@@ -344,10 +368,14 @@ PAGE = b"<< /Type /Page /Parent 2 0 R >>"
         (pdf(stream={1: b"<< /Type /Catalog >>", 2: ROOT, 4: BRANCH, 5: PAGE}), 3),
         (pdf(stream={4: BRANCH, 2: ROOT}), 3),
         (pdf(stream={2: ROOT}, compress=False), 3),
-        (pdf(ROOT, stream={4: BRANCH}, extra=b"/DecodeParms << /Predictor 12 >> "), 3),
+        (pdf(ROOT).replace(b"endobj\n", b"endobj"), 3),
+        (pdf(b"<< /A 1 >>", ROOT).replace(b"endobj\n2", b"endobj2"), 3),
         (pdf(stream={2: ROOT}, extra=b"/DecodeParms << /Predictor 1 >> "), 3),
         (pdf(BRANCH), 2),  # no root, but every object was readable
-        # Not readable: the size of a branch alone would be too small.
+        (pdf(ROOT, BRANCH.replace(b"/Count 2", b"/Count 9")), 3),  # an old branch
+        # Not readable: a newer page tree can be in the part that is not.
+        (pdf(ROOT, stream={4: BRANCH}, extra=b"/DecodeParms << /Predictor 12 >> "), 0),
+        (pdf(ROOT, stream={2: BIG_ROOT}).replace(b"stream\nx", b"stream\n\0"), 0),
         (pdf(BRANCH, stream={2: ROOT}, extra=b"/DecodeParms << /Predictor 12 >> "), 0),
         (pdf(BRANCH, stream={2: ROOT})[:-40] + b"%%EOF", 0),
         (pdf(stream={2: ROOT}).replace(b"/FlateDecode", b"/LZWDecode"), 0),
@@ -362,7 +390,7 @@ PAGE = b"<< /Type /Page /Parent 2 0 R >>"
     ],
 )
 def test_page_count_of_a_pdf(raw, pages):
-    assert media._pdf_pages(raw) == pages
+    assert media._pdf_pages(raw) == (pages, pages)
 
 
 @pytest.mark.timeout(20)
@@ -372,7 +400,7 @@ def test_a_compressed_object_stream_cannot_fill_the_memory(monkeypatch):
     assert len(bomb) < 100_000
     objects, complete = media._pdf_objects(bomb)
     assert not complete and sum(map(len, objects)) <= 10_000
-    assert media._pdf_pages(bomb) == 0
+    assert media._pdf_pages(bomb) == (0, 0)
 
 
 def test_the_limit_holds_for_all_object_streams_of_a_file(monkeypatch):
@@ -382,9 +410,42 @@ def test_the_limit_holds_for_all_object_streams_of_a_file(monkeypatch):
     assert not media._pdf_objects(part + pdf(stream={2: ROOT + b" " * 6_000}))[1]
 
 
-def document(raw: bytes) -> dict:
+@pytest.mark.timeout(20)
+def test_a_large_offset_table_is_not_read():
+    """A table of 60 MB took seconds and more than a gigabyte."""
+    table = b"1 0 " * 15_000_000
+    data = zlib.compress(table + ROOT)
+    raw = b"%%PDF-1.5\n9 0 obj\n<< /Type /ObjStm /N 15000000 /First %d %s>>\nstream\n" % (
+        len(table),
+        b"/Filter /FlateDecode ",
+    )
+    objects, complete = media._pdf_objects(raw + data + b"\nendstream\nendobj\n%%EOF\n")
+    assert not objects and not complete
+
+
+def test_the_offset_tables_of_a_file_have_a_limit(monkeypatch):
+    monkeypatch.setattr(media, "_PDF_TABLE_BYTES", 10)
+    one = pdf(stream={2: ROOT, 4: BRANCH})
+    assert media._pdf_pages(pdf(stream={2: ROOT})) == (3, 3)
+    assert media._pdf_pages(one + pdf(stream={2: ROOT})) == (0, 0)
+
+
+def test_two_page_trees_are_a_range():
+    """An old revision must not refuse the file, and a new one must not be missed."""
+    raw = pdf(ROOT, BIG_ROOT)
+    assert media._pdf_pages(raw) == (3, 500)
+    assert media.document_size(document(raw), MODEL, anthropic=True) == (4_500, 500 * 4_568 - 4_500)
+
+
+@pytest.mark.timeout(20)
+def test_objects_without_an_end_take_one_pass():
+    """256 KB of them took 27 seconds."""
+    assert media._pdf_pages(b"%PDF-1.5\n" + b"1 0 obj " * 500_000 + b"%%EOF") == (0, 0)
+
+
+def document(raw: bytes, **more) -> dict:
     data = base64.b64encode(raw).decode()
-    return {"type": "document", "source": {"type": "base64", "data": data}}
+    return {"type": "document", "source": {"type": "base64", "data": data}, **more}
 
 
 def test_a_modern_pdf_costs_its_pages(cfg):
@@ -407,7 +468,7 @@ def test_every_document_shape_is_read(shape):
     }[shape]
     model = MODEL if shape == "nested" else "gpt-6-astra"
     known, allowance = media.document_size(part, model, anthropic=shape == "nested")
-    assert known == 3 * 1500
+    assert known == 3 * (1500 if shape == "nested" else 308)
     assert known + allowance == 3 * (3000 + (1568 if shape == "nested" else 3000))
 
 
@@ -417,8 +478,79 @@ def test_files_that_are_not_pdf():
         return media.document_size(part, "gpt-6-astra", anthropic=False)
 
     assert size(b"a,b,c\n" * 4_000) == (6_000, 0)
-    assert size(b"PK\x03\x04\0\0" + b"z" * 20_000) == (0, 20_006)
-    assert size(b"PK\x03\x04\0\0" + b"z" * 9_000_000) == (0, 600 * 6_000)
+    # An old binary format holds at most one token per byte.
+    assert size(b"\xd0\xcf\0\0" + b"z" * 20_000) == (0, 20_004)
+    assert size(b"\xd0\xcf\0\0" + b"z" * 9_000_000) == (0, 600 * 6_000)
+
+
+def _office(text: bytes, picture: bytes = b"") -> bytes:
+    file = io.BytesIO()
+    with zipfile.ZipFile(file, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/document.xml", text)
+        archive.writestr("word/media/image1.png", picture)
+    return file.getvalue()
+
+
+def test_an_office_file_counts_its_text_not_its_compressed_size():
+    """Log text takes a hundredth of its size in the archive."""
+
+    def size(raw, **names):
+        part = {"type": "input_file", "file_data": base64.b64encode(raw).decode(), **names}
+        return media.document_size(part, "gpt-6-astra", anthropic=False)
+
+    raw = _office(b"2026-12-18 INFO request done\n" * 100_000)
+    assert len(raw) < 30_000
+    assert size(raw) == (0, 725_000)
+    assert size(_office(b"x" * 4_000, b"p" * 1_000_000)) == (0, 1_000)
+    # Without a readable directory the size is unknown.
+    for broken in (raw[:-30], b"PK\x03\x04\0" + b"z" * 20_000, b"PK\0PK\x05\x06"):
+        assert size(broken) == (0, 600 * 6_000)
+
+
+@pytest.mark.parametrize("field", ["filename", "file_data"])
+def test_a_sheet_counts_its_first_thousand_rows(field):
+    """OpenAI reads no more, and a file of 5 MB was refused."""
+    data = base64.b64encode(b"a,b,c,d\n" * 700_000).decode()
+    part = {"type": "input_file", "file_data": data}
+    if field == "filename":
+        part["filename"] = "Data.CSV"
+    else:
+        part["file_data"] = "data:text/csv;base64," + data
+    known, allowance = media.document_size(part, "gpt-6-astra", anthropic=False)
+    assert (known, allowance) == (1_001 * 8 // 4 - 1, 0)
+
+
+@pytest.mark.parametrize("start", [b"\n", b"\xef\xbb\xbf", b"x" * 900, b"\0"])
+def test_a_pdf_with_other_bytes_in_front_costs_its_pages(start):
+    """It counted as an office file, one token per byte."""
+    raw = start + pdf(b"<< /Type /Pages /Count 600 >>")
+    assert sum(media.document_size(document(raw), MODEL, anthropic=True)) == 600 * 4_568
+
+
+def test_a_file_that_is_named_pdf_is_never_text():
+    part = {"type": "input_file", "filename": "a.PDF", "file_data": base64.b64encode(b"x").decode()}
+    assert media.document_size(part, "gpt-6-astra", anthropic=False) == (0, 600 * 6_000)
+
+
+@pytest.mark.parametrize(
+    "model, detail, page",
+    [
+        ("gpt-6-astra", None, (308, 6_000)),
+        ("gpt-6-astra", "auto", (308, 6_000)),
+        ("gpt-6-astra", "low", (308, 3_308)),
+        # Before GPT-5.6, "auto" means "low".
+        ("gpt-4o", None, (85, 3_085)),
+        ("gpt-4o", "high", (255, 3_765)),
+        ("gpt-4o-mini", 7, (2_833, 5_833)),
+        ("gpt-4-turbo", None, (0, 51_169)),
+    ],
+)
+def test_a_pdf_page_follows_the_detail_of_the_file(model, detail, page):
+    part = {"type": "input_file", "file_data": document(pdf(ROOT))["source"]["data"]}
+    if detail:
+        part["detail"] = detail
+    known, allowance = media.document_size(part, model, anthropic=False)
+    assert (known, known + allowance) == (3 * page[0], 3 * page[1])
 
 
 @pytest.mark.parametrize("source", [None, "text", 7, [], {"type": "file", "file_id": "f"}])
@@ -433,6 +565,16 @@ def test_a_document_without_data_gets_the_allowance(source):
 
 FILE_ID = {"type": "document", "source": {"type": "file", "file_id": "file-1"}}
 IMAGE_URL = {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
+CHAT_IMAGE_URL = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+
+
+@pytest.mark.parametrize(
+    "model, images", [("gpt-4o-mini", 3), ("gpt-4o", 100), ("gpt-6.2-sol", 15), ("gpt-5.5", 42)]
+)
+def test_image_urls_count_as_large_images_not_as_the_largest(cfg, model, images):
+    """A client without a session cannot answer a question about them."""
+    value = request([{"role": "user", "content": [CHAT_IMAGE_URL] * images}], model=model)
+    assert run(value, cfg, "").kind == "forward"
 
 
 @pytest.mark.parametrize(
@@ -444,10 +586,7 @@ IMAGE_URL = {"type": "image", "source": {"type": "url", "url": "https://example.
         ([FILE_ID], "unlisted-model"),
         ([IMAGE_URL] * 400, MODEL),
         ([{"type": "file", "file": {"file_id": "file-1"}}], "gpt-6.2-sol"),
-        (
-            [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}] * 40,
-            "gpt-4o-mini",
-        ),
+        ([CHAT_IMAGE_URL] * 40, "gpt-4o-mini"),
     ],
 )
 def test_an_unknown_size_asks_for_approval(cfg, parts, model):
@@ -470,12 +609,38 @@ def test_a_known_size_still_stops_the_request(cfg):
 
 
 @pytest.mark.parametrize("model", [MODEL, "unlisted-model"])
-def test_the_hard_dollar_limit_ignores_the_allowance_only(cfg, model):
-    value = request([{"role": "user", "content": [FILE_ID]}], model=model)
-    cfg.hard_block_cost_usd = 1.0
-    assert run(value, cfg).kind == "block"
+@pytest.mark.parametrize("pages", [120, None])
+def test_the_hard_dollar_limit_asks_when_only_the_allowance_reaches_it(cfg, model, pages):
+    """It must not go through without a question, and a "yes" must release it."""
+    part = document(pdf(b"<< /Type /Pages /Count %d >>" % pages)) if pages else FILE_ID
+    value = request([{"role": "user", "content": [part]}], model=model)
+    cfg.hard_block_cost_usd = 2.0
+    first = run(value, cfg)
+    assert first.kind == "block" and first.decision.requires_approval
+    value["messages"] += [{"role": "assistant", "content": "approve?"}, _user("yes")]
+    assert run(value, cfg).kind == "replay"
     cfg.hard_block_cost_usd = 0.0001
     assert run(value, cfg, "another session").kind == "hard_block"
+
+
+def test_a_session_grant_does_not_lift_the_dollar_limit(cfg):
+    cfg.hard_block_cost_usd = 3.0
+    text = {"type": "text", "text": "[TIP: allow=session] read"}
+    value = request([{"role": "user", "content": [text, FILE_ID]}])
+    first = run(value, cfg)
+    assert first.kind == "block" and first.decision.requires_approval
+    assert first.decision.threshold_hit == "hard_block_cost_usd>=3.0"
+
+
+def test_an_allowance_asks_at_the_hard_stop_when_the_soft_band_is_above_it(cfg):
+    cfg.default_context_window_percent = 100
+    cfg.hard_stop_context_window_percent = 50
+    value = request(
+        [{"role": "user", "content": [document(pdf(BIG_ROOT).replace(b"500", b"150"))]}]
+    )
+    first = run(value, cfg)
+    assert first.decision.risk.projected_input_tokens < WINDOW
+    assert first.kind == "block" and first.decision.requires_approval
 
 
 def test_the_session_dollar_cap_counts_the_allowance(cfg):
@@ -514,6 +679,189 @@ def test_the_provider_count_replaces_the_estimate_of_a_readable_file(cfg):
     outcome = run(value, cfg)
     assert outcome.kind == "forward"
     assert outcome.decision.risk.projected_input_tokens == 90_101
+
+
+@pytest.mark.parametrize("limit", ["hard_block_cost_usd", "block_cost_usd"])
+def test_new_text_behind_a_counted_file_is_not_priced_as_cached(cfg, limit):
+    """The old estimate of the file made 300,000 new tokens look cached."""
+    setattr(cfg, limit, 1.0)
+    thin = document(pdf(b"<< /Type /Pages /Count 300 >>"), cache_control={"type": "ephemeral"})
+    value = request([{"role": "user", "content": [thin]}])
+    complete(value, 90_000)
+    value["messages"] += [{"role": "assistant", "content": "done"}, _user("x" * 1_200_000)]
+    outcome = run(value, cfg)
+    assert outcome.kind in ("block", "hard_block")
+    risk = outcome.decision.risk
+    assert risk.projected_input_tokens == 390_001
+    assert risk.current_context_tokens == 90_000
+    assert risk.projected_cost_usd > 1.5
+
+
+@pytest.mark.parametrize("count, believed", [(6, False), (20_000, False), (100_000, True)])
+def test_a_count_without_the_files_does_not_replace_their_estimate(cfg, count, believed):
+    """A gateway that counts text only, or nothing, hid a PDF of 300 pages."""
+    value = request([{"role": "user", "content": [document(pdf(BIG_ROOT))]}])
+    complete(value, count)
+    value["messages"] += [{"role": "assistant", "content": "done"}, _user("next")]
+    assert (run(value, cfg).kind == "forward") == believed
+
+
+def test_a_count_of_nothing_does_not_settle_a_file_of_unknown_size(cfg):
+    value = request([{"role": "user", "content": [FILE_ID]}])
+    complete(value, 6)
+    value["messages"] += [{"role": "assistant", "content": "done"}, _user("next")]
+    assert run(value, cfg).kind == "block"
+
+
+@pytest.mark.parametrize("part", [None, IMAGE_URL, "pdf"])
+def test_a_file_does_not_switch_the_correction_off(cfg, part):
+    """Text that costs four times its estimate went through behind one image."""
+    history = turns(40, 22_000)
+    value = request(history)
+    if part:
+        image = document(pdf(BRANCH)) if part == "pdf" else part
+        value["messages"] = [{"role": "user", "content": [image]}, *history[1:]]
+    complete(value, 890_000)
+    risky = request([{"role": "user", "content": "cleared"}, *turns(48, 22_000)[1:]])
+    assert run(risky, cfg).kind in ("block", "hard_block")
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("input", [{"type": "item_reference", "id": f"item-{n}"} for n in range(200)]),
+        ("prompt", {"id": "prompt-1"}),
+        ("tools", [{"type": "mcp", "server_url": "https://example.com"}]),
+    ],
+)
+def test_content_that_the_provider_fills_in_keeps_the_old_count(cfg, field, value):
+    """The request shows only its ID, so the old count is the best information."""
+    model = "gpt-4.1"
+    first = {"model": model, "input": [], field: value}
+    first["input"] = [_user("the time is 10:01"), *first["input"]]
+    complete(first, 950_000, provider="openai")
+    first["input"] = [_user("the time is 10:02"), *first["input"][1:]]
+    outcome = run(first, cfg)
+    assert outcome.kind == "block" and outcome.decision.requires_approval
+    assert outcome.decision.risk.projected_input_tokens >= 950_000
+
+
+@pytest.mark.parametrize("more", [[{"type": "item_reference", "id": "item-1"}], "prompt"])
+def test_a_reference_keeps_the_old_count_next_to_much_text(cfg, more):
+    """The ratio does not show it when the request held much text as well."""
+    items, other = (more, {}) if more != "prompt" else ([], {"prompt": {"id": "prompt-1"}})
+    first = {"model": "gpt-4.1", "input": [_user("x" * 960_000), *items], **other}
+    complete(first, 950_000, provider="openai")
+    outcome = run({"model": "gpt-4.1", "input": [_user("short"), *items], **other}, cfg)
+    assert outcome.kind == "block" and outcome.decision.requires_approval
+
+
+# ---------------------------------------------------------------------------
+# One conversation in the shapes that clients send
+# ---------------------------------------------------------------------------
+
+
+def _text(text, **more):
+    return {"type": "text", "text": text, **more}
+
+
+SHAPES = {
+    "text as a string": [
+        _user("read this"),
+        {"role": "assistant", "content": "done"},
+        _user("next"),
+    ],
+    "merged approval": [
+        {"role": "user", "content": [_text("read this\n"), _text("yes")]},
+        {"role": "assistant", "content": [_text("done")]},
+        _user("next"),
+    ],
+    "approval as a message": [_user("read this"), _user("yes"), _user("next")],
+    "directive is back": [_user("[TIP: allow=once] read this"), _user("next")],
+    "merged question": [{"role": "user", "content": [_text("read this"), _text("next")]}],
+}
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+def test_the_next_request_continues_the_conversation_in_every_shape(shape, provider):
+    """Claude Code sends the last text as a block, and as a string one request later."""
+    model = MODEL if provider == "anthropic" else "gpt-4.1"
+    field = "messages" if provider == "anthropic" else "input"
+    cached = [_text("read this", cache_control={"type": "ephemeral"})]
+    complete(
+        {"model": model, field: [{"role": "user", "content": cached}]}, 50_000, provider=provider
+    )
+    projection = usage_anchor.project(wire({"model": model, field: SHAPES[shape]}), model, "s")
+    assert projection.counted_tokens == 50_000
+    assert 50_000 < projection.input_tokens < 50_020
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [_user("read that"), _user("next")],
+        [{"role": "assistant", "content": "read this"}, _user("next")],
+        [_user("read this and that")],
+        [_user("read"), _user("this")],
+        [_user("read this" + " " * 4_000)],
+        [_user("read this" + "\n" * 4_000)],
+        [{"role": "user", "content": [IMAGE_URL, _text("read this")]}],
+        [{"role": "user", "content": "read this", "name": "other"}],
+        [_user(""), _user("next")],
+    ],
+)
+def test_another_conversation_is_not_taken_for_the_known_one(messages):
+    complete(request([_user("read this")]), 50_000)
+    projection = usage_anchor.project(wire(request(messages)), MODEL, "s")
+    assert projection.counted_tokens is None
+
+
+@pytest.mark.parametrize("content", ["", None, []])
+def test_tool_calls_without_text_are_part_of_the_conversation(content):
+    def history(name):
+        call = {"id": "1", "function": {"name": name, "arguments": "{}"}}
+        answer = {"role": "assistant", "content": content, "tool_calls": [call]}
+        return [_user("read this"), answer, {"role": "tool", "tool_call_id": "1", "content": "ok"}]
+
+    complete(request(history("read"), model="gpt-4.1"), 50_000, provider="openai")
+    for name, known in (("read", True), ("write", False)):
+        value = wire(request([*history(name), _user("next")], model="gpt-4.1"))
+        projection = usage_anchor.project(value, "gpt-4.1", "s")
+        assert (projection.counted_tokens is not None) == known
+
+
+def test_only_the_new_blocks_of_a_merged_message_count(cfg):
+    complete(request([{"role": "user", "content": [FILE_ID, _text("read this")]}]), 9_000)
+    merged = [FILE_ID, _text("read this"), _text("x" * 400), IMAGE_URL]
+    risk = run(request([{"role": "user", "content": merged}]), cfg).decision.risk
+    assert risk.projected_input_tokens == 9_000 + 100 + 4_784
+    assert risk.unreadable_input_tokens == 4_784
+
+
+@pytest.mark.parametrize("content", ["", [], [_text("")], "[TIP: allow=once] "])
+def test_a_request_without_content_is_no_baseline(content):
+    """Every other conversation would continue it."""
+    complete(request([{"role": "user", "content": content}]), 900_000)
+    assert not usage_anchor._ANCHORS
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        [None, 7, [], {}, "text"],
+        [{"role": None, "content": "a"}, {"role": 7, "content": []}],
+        [{"role": "user", "content": [None, 7, [], {"type": "text", "text": None}, "a"]}],
+        [{"role": "user", "content": [{"type": "text", "text": "\ud800"}]}],
+        [{"role": "user", "content": {"type": "text"}}],
+        [{"role": "user", "content": [{"type": [], "text": {}}]}],
+    ],
+)
+def test_odd_histories_are_compared_without_an_error(history):
+    value = {"model": "gpt-4.1", "input": history}
+    complete(value, 50_000, provider="openai")
+    again = {"model": "gpt-4.1", "input": [*history, _user("next")]}
+    assert usage_anchor.project(wire(again), "gpt-4.1", "s").counted_tokens == 50_000
 
 
 def test_a_provider_count_does_not_hide_the_text_of_the_request(cfg):

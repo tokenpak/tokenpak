@@ -81,12 +81,9 @@ _LAST_EXPIRE_SWEEP = 0.0
 
 
 def _estimate_anchored(body: bytes, model: str, session_id: str):
-    from .usage_anchor import project
+    from .usage_anchor import project_or_none
 
-    try:
-        projection = project(body, model, session_id)
-    except (ValueError, TypeError, AttributeError):
-        projection = None  # Unsupported history still receives structural estimation.
+    projection = project_or_none(body, model, session_id)
     return (
         run_estimate(body, model, projection=projection)
         if projection
