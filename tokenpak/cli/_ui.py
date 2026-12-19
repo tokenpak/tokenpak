@@ -11,8 +11,6 @@ Design invariants:
 
 from __future__ import annotations
 
-import codecs
-import io
 import json
 import os
 import re
@@ -20,8 +18,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from contextlib import contextmanager
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Mapping, Sequence
+
+from tokenpak._console import console_output, console_text, unicode_safe
+
+__all__ = ["console_output", "console_text", "unicode_safe"]
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -53,55 +54,6 @@ def color_enabled(stream: Any = None) -> bool:
         return False
 
 
-def unicode_safe(stream: Any = None) -> bool:
-    """Return True when *stream* can encode UTF-8 box-drawing characters."""
-    out = stream if stream is not None else sys.stdout
-    enc = (getattr(out, "encoding", None) or "").lower().replace("_", "-")
-    return "utf" in enc
-
-
-_PLAIN_GLYPHS = str.maketrans(
-    {
-        "─": "-",
-        "│": "|",
-        "┌": "+",
-        "┐": "+",
-        "└": "+",
-        "┘": "+",
-        "├": "+",
-        "┤": "+",
-        "→": "->",
-        "⚡": "*",
-        "ℹ": "i",
-        "✖": "x",
-        "💰": "$",
-        "✓": "OK",
-        "✗": "x",
-        "⚠": "!",
-        "✅": "OK",
-        "❌": "x",
-        "⬜": "-",
-        "🔁": "-",
-        "✂": "-",
-        "\ufe0f": "",
-        "•": "*",
-        "·": "-",
-        "—": "-",
-        "…": "...",
-    }
-)
-
-
-def console_text(text: str) -> str:
-    """Keep readable Unicode intact, substituting glyphs only when needed."""
-    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    try:
-        text.encode(encoding)
-    except UnicodeEncodeError:
-        return text.translate(_PLAIN_GLYPHS).encode(encoding, "backslashreplace").decode(encoding)
-    return text
-
-
 def utf8_argument(value: str) -> str:
     """Accept a command-line filter only if UTF-8 can encode it.
 
@@ -115,39 +67,6 @@ def utf8_argument(value: str) -> str:
 
         raise argparse.ArgumentTypeError("expected UTF-8 text") from None
     return value
-
-
-def _plain_text_error(error: UnicodeError) -> tuple[str, int]:
-    if not isinstance(error, UnicodeEncodeError):
-        raise error
-    missing = error.object[error.start : error.end]
-    plain = missing.translate(_PLAIN_GLYPHS).encode("ascii", "backslashreplace")
-    return plain.decode("ascii"), error.end
-
-
-@contextmanager
-def console_output(*, machine: bool) -> Iterator[None]:
-    """Keep human-readable CLI output usable on legacy pipes and consoles.
-
-    Only change a strict, non-Unicode standard stream for the lifetime of the
-    command. Never re-encode structured data, redirected buffers or raw bytes.
-    """
-    out = sys.stdout
-    if (
-        machine
-        or not isinstance(out, io.TextIOWrapper)
-        or unicode_safe(out)
-        or out.errors != "strict"
-    ):
-        yield
-        return
-    codecs.register_error("tokenpak_console", _plain_text_error)
-    out.reconfigure(errors="tokenpak_console")
-    try:
-        yield
-    finally:
-        if not out.closed:
-            out.reconfigure(errors="strict")
 
 
 def visible_len(text: str) -> int:
