@@ -101,6 +101,25 @@ class SpendView:
         )
         return [dict(row) for row in rows]
 
+    def by_day_and_label(self) -> list[dict[str, Any]]:
+        """Records, priced records, failed records and cost per day, model and agent."""
+        rows = self._rows(
+            "substr(timestamp,1,10) AS day, model, agent, COUNT(*) AS requests, "
+            "COUNT(cost_usd) AS priced, SUM(failed) AS failed, TOTAL(cost_usd) AS cost_usd",
+            "GROUP BY day, model, agent ORDER BY day",
+        )
+        return [dict(row) for row in rows]
+
+    def first_day(self) -> str | None:
+        """The day of the oldest record in this store, also when it is before the period."""
+        if self._connection is None:
+            return None
+        largest, _, stop = self._bounds
+        (first,) = self._connection.execute(
+            f"SELECT MIN(substr(timestamp,1,10)) FROM ({self._query})", (largest, "", stop)
+        ).fetchone()
+        return first
+
 
 def period_bounds(period: str | int, today: date) -> tuple[str, str]:
     if period == "monthly":
@@ -202,12 +221,14 @@ def spend_view(
     *,
     today: date | None = None,
     monitor: Path | None = None,
+    ledger: bool = True,
 ) -> Iterator[SpendView]:
     """Choose one store per window, keeping totals and detail on one snapshot.
 
     Any in-period monitor activity takes precedence, including unpriced
     requests. Fall back to the spend ledger only when the monitor has no
     records in the window. Never add the two overlapping histories.
+    ``ledger=False`` reads the monitor only.
     """
     # Older SQLite versions can round the decimal literal for DBL_MAX to infinity.
     # Bind the exact binary value so invalid amounts cannot poison the sum.
@@ -215,7 +236,10 @@ def spend_view(
     primary = monitor if monitor is not None else report_monitor_path()
     empty = SpendView(PeriodSpend())
     with ExitStack() as stack:
-        for source, path in (("monitor", primary), ("budget", get_db_path("budget.db"))):
+        stores = [("monitor", primary)]
+        if ledger:
+            stores.append(("budget", get_db_path("budget.db")))
+        for source, path in stores:
             if path is None or not path.is_file():
                 continue
             conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)

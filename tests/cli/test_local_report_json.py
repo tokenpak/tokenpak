@@ -346,6 +346,88 @@ def test_unreportable_spend_is_named_in_both_modes(tmp_path, costs, message):
     assert message in text.stderr and "Burn Rate" not in text.stdout
 
 
+def seed_requests(home: Path, *rows: tuple[str, str, object, object, str]) -> None:
+    home.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(home / "monitor.db")) as conn, conn:
+        conn.execute(
+            "CREATE TABLE requests (id INTEGER PRIMARY KEY, timestamp, model, status_code, "
+            "estimated_cost, cost_basis)"
+        )
+        conn.executemany(
+            "INSERT INTO requests (timestamp, model, status_code, estimated_cost, cost_basis) "
+            "VALUES (?,?,?,?,?)",
+            rows,
+        )
+
+
+RATE = "provider_usage_rate_estimate"
+
+
+def test_forecast_reads_the_recorded_requests(tmp_path):
+    """Nothing writes budget.db, so the command had no data on every installation."""
+    rows = [(day(n), "opus" if n % 2 else "haiku", 200, 10.0, RATE) for n in range(5)]
+    rows += [(day(0), "opus", 200, 5.0, RATE), (day(0), "opus", 429, 99.0, RATE)]
+    rows += [(day(1), "gpt", 200, None, "subscription"), (day(-1), "opus", 200, 400.0, RATE)]
+    seed_requests(tmp_path, *rows)
+    for period in ("7d", "30d", "90d"):
+        data = report(tmp_path, "forecast", "--period", period, "--alert", "329")
+        assert data["source"] == "monitor.db" and data["available"] is True
+        assert data["total_cost"] == 55 and data["data_points"] == 6 and data["unpriced"] == 1
+        assert data["by_model"] == {"opus": 25, "haiku": 30}
+        # Five days of history, so the average is not spread over the whole period.
+        assert data["observed_days"] == 5 and data["daily_avg"] == 11
+        assert data["weekly_avg"] == 77 and data["monthly_projection"] == 330
+        assert data["alert_exceeded"] is True and data["week_over_week_trend"] is None
+    assert report(tmp_path, "cost", "--week")["spent_usd"] == 55
+    text = run_cli(tmp_path, "forecast")
+    assert "Based on 5 days of history." in text
+    assert "Incomplete. Requests without a usable cost estimate: 1" in text
+    assert "by activity" not in text
+
+
+def test_forecast_spreads_spend_over_days_without_requests(tmp_path):
+    """A break is part of the history, unlike the time before the first request."""
+    rows = [(day(0), "m", 200, 14.0, RATE), (day(60), "m", 200, 1.0, RATE)]
+    seed_requests(tmp_path, *rows)
+    data = report(tmp_path, "forecast")
+    assert data["observed_days"] == 7 and data["daily_avg"] == 2
+    assert data["week_over_week_trend"] is None
+    assert "history." not in run_cli(tmp_path, "forecast")
+    assert report(tmp_path, "forecast", "--period", "90d")["observed_days"] == 61
+
+
+@pytest.mark.parametrize("first, trend", [(13, 100), (14, 100), (12, None)])
+def test_forecast_compares_only_with_a_complete_period(tmp_path, first, trend):
+    rows = [(day(n), "m", 200, 10.0, RATE) for n in (0, 6, first)]  # both ends of the period
+    if first == 14:
+        rows.append((day(7), "m", 200, 10.0, RATE))
+    seed_requests(tmp_path, *rows)
+    assert report(tmp_path, "forecast")["week_over_week_trend"] == trend
+
+
+def test_forecast_of_requests_without_a_price(tmp_path):
+    seed_requests(tmp_path, (day(0), "gpt", 200, None, "subscription"), (day(0), "m", 500, 1, ""))
+    data = report(tmp_path, "forecast")
+    assert data["available"] is False and data["monthly_projection"] is None
+    assert (data["source"], data["unpriced"]) == ("monitor.db", 1)
+    text = run_cli(tmp_path, "forecast")
+    assert "No spend data" in text and "Requests without a usable cost estimate: 1" in text
+
+
+@pytest.mark.parametrize("requests", [[], [(0, 20)]])
+def test_forecast_falls_back_to_the_older_ledger_for_a_period_without_requests(tmp_path, requests):
+    rows = [(day(age), "m", 200, cost, RATE) for cost, age in requests]
+    seed_requests(tmp_path, *rows)
+    seed_spend(tmp_path / "budget.db", ("one", day(0), "old", 7, "a"))
+    data = report(tmp_path, "forecast")
+    assert (data["source"], data["total_cost"], data["by_model"]) == ("budget.db", 7, {"old": 7})
+    seed = [(day(1), "m", 200, 3.0, RATE)]
+    (tmp_path / "monitor.db").unlink()
+    seed_requests(tmp_path, *seed)
+    data = report(tmp_path, "forecast")
+    assert (data["source"], data["total_cost"]) == ("monitor.db", 3)
+
+
 def test_sub_cent_overage_is_not_shown_as_zero(tmp_path):
     seed_spend(tmp_path / "budget.db", ("one", day(0), "m", 0.07, "a"))
     assert report(tmp_path, "forecast", "--alert", "0.299")["monthly_projection"] == 0.3

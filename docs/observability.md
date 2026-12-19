@@ -17,7 +17,7 @@ tokenpak requests show REQUEST_ID --json
 | Command | Source | What to read |
 | --- | --- | --- |
 | `usage` | `monitor.db` | Request counts and recorded input and output tokens by model. The period includes today and excludes failed requests. Latency is null when the column is absent. |
-| `forecast` | `budget.db` | Recorded USD spend, model and activity breakdowns, and a 30-day projection based on the daily average over 7, 30 or 90 local calendar days. |
+| `forecast` | `monitor.db`, or `budget.db` when it has no requests in the period | Estimated USD spend by model and agent, and a 30-day projection of the daily average over 7, 30 or 90 local calendar days. A history that starts inside the period gives the average since its first day (`observed_days`), and no trend. `unpriced` counts requests without a usable cost; they are not part of the totals. |
 | `requests` | `requests.jsonl` | One snapshot of the latest journal entries, oldest first, or one entry by ID. JSON omits request and response bodies and session IDs. Use `requests tail` without `--json` to follow new entries. |
 
 `usage --days N` counts N local calendar dates, including today, and ignores

@@ -8392,7 +8392,7 @@ def cmd_budget_history(args: CommandArgs) -> None:
 
 
 def cmd_forecast(args: CommandArgs) -> int | None:
-    """Report spend and compare two consecutive periods in the local budget ledger."""
+    """Report recorded spend and compare two consecutive periods."""
     import sqlite3
     from dataclasses import asdict
     from math import isfinite
@@ -8418,7 +8418,6 @@ def cmd_forecast(args: CommandArgs) -> int | None:
             )
             payload = {
                 "section": "forecast",
-                "source": "budget.db",
                 "available": available,
                 **asdict(analysis),
                 "alert_threshold_usd": threshold,
