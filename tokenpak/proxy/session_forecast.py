@@ -803,14 +803,16 @@ def _resolve_runway(
     )
     # A session that never named an agent has no per-agent cap, and only the
     # fleet caps that the operator set. A partly tagged one stays unresolved.
-    # Durable reservations hold every request to all caps.
-    all_caps = bool(attributed_agents) or config.reservations_enabled
+    # The reservation store holds every request to all fleet caps, and counts
+    # cached input in the token caps.
+    tagged = bool(attributed_agents)
+    durable = config.reservations_enabled
     if config.rolling_caps_enabled:
         fleet_caps = {
-            name: config.fleet_cap(name, tagged=all_caps)
+            name: config.fleet_cap(name, tagged=tagged or durable)
             for name in ("max_cost_usd", "max_tokens_total", "max_cache_read_tokens")
         }
-        per_agent_rolling = all_caps and any(
+        per_agent_rolling = tagged and any(
             value > 0
             for value in (
                 config.rolling_caps_per_agent_max_cost_usd,
@@ -831,6 +833,7 @@ def _resolve_runway(
                     agent_id,
                     config.rolling_caps_window_seconds,
                     monitor_db_path=monitor_db_path,
+                    all_input=durable,
                 )
             except Exception:
                 logger.exception("session-economics rolling-cap usage resolution failed")
@@ -858,16 +861,22 @@ def _resolve_runway(
                     guard_state=GuardState.SOFT_BLOCK,
                     reason="rolling-cap usage returned an invalid shape",
                 )
+            # Measure the burn like the usage it is added to.
+            cap_burn = token_burn
+            if token_burns is not None and token_burn is not None and cache_burns and not durable:
+                cap_burn = _ewma(
+                    [max(0.0, total - read) for total, read in zip(token_burns, cache_burns)]
+                )
             rolling_specs = (
                 ("agent_cost_usd", config.rolling_caps_per_agent_max_cost_usd, usd_burn),
-                ("agent_tokens_total", config.rolling_caps_per_agent_max_tokens_total, token_burn),
+                ("agent_tokens_total", config.rolling_caps_per_agent_max_tokens_total, cap_burn),
                 (
                     "agent_cache_read_tokens",
                     config.rolling_caps_per_agent_max_cache_read_tokens,
                     _ewma(cache_burns) if cache_burns else None,
                 ),
                 ("fleet_cost_usd", fleet_caps["max_cost_usd"], usd_burn),
-                ("fleet_tokens_total", fleet_caps["max_tokens_total"], token_burn),
+                ("fleet_tokens_total", fleet_caps["max_tokens_total"], cap_burn),
                 (
                     "fleet_cache_read_tokens",
                     fleet_caps["max_cache_read_tokens"],

@@ -65,7 +65,7 @@ def _query_rollup(conn: sqlite3.Connection, since_days: int) -> List[Dict[str, A
                    cache_read_tokens, cache_creation_tokens,
                    estimated_cost, would_have_saved
             FROM rollup_daily
-            WHERE date >= date('now', 'localtime', ?)
+            WHERE date >= COALESCE(date('now', 'localtime', ?), '')
             ORDER BY date DESC, agent_id, model
             """,
             (f"-{since_days} days",),
@@ -96,7 +96,7 @@ def _query_live_fallback(conn: sqlite3.Connection, since_days: int) -> List[Dict
                 COALESCE(SUM(estimated_cost),      0.0) AS estimated_cost,
                 COALESCE(SUM(would_have_saved),      0) AS would_have_saved
             FROM requests
-            WHERE timestamp >= date('now', 'localtime', ?)
+            WHERE timestamp >= COALESCE(date('now', 'localtime', ?), '')
             GROUP BY date(timestamp), {agent_expr}, {host_expr}, model
             ORDER BY date(timestamp) DESC, {agent_expr}, model
             """,

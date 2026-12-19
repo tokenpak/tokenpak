@@ -490,7 +490,7 @@ class ReservationStore:
             _validate_recorded_rows(conn, cutoff)
             if require_prices:
                 _validate_recorded_prices(conn, cutoff, deadline=deadline)
-            usage = _query_recorded_usage(conn, cutoff, [], agent_id=agent_id)
+            usage = _query_recorded_usage(conn, cutoff, [], agent_id=agent_id, all_input=True)
             for key, value in usage.items():
                 _number(value, key)
             committed = {
@@ -900,7 +900,9 @@ class ReservationStore:
                 if len(rows) > 100000:
                     raise ReservationUnavailable("snapshot row limit exceeded")
                 _validate_recorded_rows(ledger, cutoff)
-                recorded = _query_recorded_usage(ledger, cutoff, [], agent_id=agent or "")
+                recorded = _query_recorded_usage(
+                    ledger, cutoff, [], agent_id=agent or "", all_input=True
+                )
                 for key, value in recorded.items():
                     _number(value, key)
                 committed = {

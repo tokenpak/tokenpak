@@ -409,12 +409,65 @@ def test_per_agent_rolling_cap_does_not_hide_the_runway_of_an_untagged_session(
         rolling_usage={"agent_tokens_total": 90},
     )
 
-    if durable:  # the reservation store holds every request to all caps
-        assert economics.runway.status is RunwayStatus.UNAVAILABLE
-        assert "agent attribution" in economics.runway.reason
-        return
     assert economics.runway.status is RunwayStatus.AVAILABLE
     assert economics.runway.binding_constraint is BindingConstraint.CONTEXT_SOFT
+
+
+@pytest.mark.parametrize(("durable", "turns"), [(False, 10), (True, 1)])
+def test_token_cap_runway_counts_cached_input_like_the_cap_does(
+    tmp_path: Path, monkeypatch, durable: bool, turns: int
+) -> None:
+    """900 of the 1,000 tokens that a turn uses are cache reads."""
+    turn = {
+        "input_tokens": 990,
+        "output_tokens": 10,
+        "estimated_cost": 0.01,
+        "cache_read_tokens": 900,
+        "cache_creation_tokens": 0,
+        "provider_input_tokens": 90,
+        "provider_output_tokens": 10,
+        "provider_cache_read_tokens": 900,
+        "provider_cache_creation_tokens": 0,
+        "agent_id": "",
+    }
+    db = _create_ledger(
+        tmp_path,
+        [
+            {**turn, "provider_usage_ref": "turn-1"},
+            {**turn, "provider_usage_ref": "turn-2", "timestamp": "2026-08-10T12:01:00Z"},
+        ],
+    )
+    monkeypatch.setattr(
+        "tokenpak.proxy.session_forecast.get_model_max_context", lambda _model: 1_000_000
+    )
+    asked = []
+
+    def usage(*_args, all_input=False, **_kwargs):
+        asked.append(all_input)
+        return {"fleet_tokens_total": 0}
+
+    monkeypatch.setattr("tokenpak.proxy.spend_guard.rolling_caps.compute_rolling_usage", usage)
+    economics = build_session_economics(
+        "session-golden",
+        monitor_db_path=str(db),
+        now=_NOW,
+        spend_guard_config=_config(
+            rolling_caps_enabled=True,
+            rolling_caps_per_agent_max_cost_usd=0.0,
+            rolling_caps_per_agent_max_tokens_total=0,
+            rolling_caps_per_agent_max_cache_read_tokens=0,
+            rolling_caps_per_fleet_max_cost_usd=0.0,
+            rolling_caps_per_fleet_max_tokens_total=1_000,
+            rolling_caps_per_fleet_max_cache_read_tokens=0,
+            explicit_fleet_caps=("rolling_caps_per_fleet_max_tokens_total",),
+            reservations_enabled=durable,
+        ),
+        rate_provenance=_fresh_rates(),
+    )
+
+    assert asked == [durable]
+    assert economics.runway.binding_constraint is BindingConstraint.ROLLING_CAP
+    assert economics.runway.turns == turns
 
 
 def test_per_agent_rolling_cap_with_partial_attribution_is_unavailable(

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Optional
 
 from tokenpak import _paths
+from tokenpak.core._ledger_time import local_cutoff
 from tokenpak.core.reasoning import REASONING_EFFORTS
 
 _log = logging.getLogger(__name__)
@@ -188,12 +189,7 @@ def session_cumulative_cost(
     p = Path(os.path.expanduser(monitor_db_path)) if monitor_db_path else _path()
     if not p.exists():
         return 0.0
-    cutoff_ts = time.time() - window_seconds
-    # monitor.db stores timestamp as ISO string. The cutoff_ts above is
-    # epoch — convert to ISO for the WHERE clause.
-    import datetime as _dt
-
-    cutoff_iso = _dt.datetime.fromtimestamp(cutoff_ts).isoformat()
+    cutoff_iso = local_cutoff(window_seconds)
     try:
         conn = sqlite3.connect(str(p), timeout=5.0)
         try:

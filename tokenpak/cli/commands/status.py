@@ -837,7 +837,8 @@ def _query_rollup_daily_tip_attribution(
     if date_col and _window_seconds(days, hours) is not None:
         total_hours = max(1, (days * 24) + hours)
         # Rollup days are local calendar days, like the rows they summarize.
-        where = f"WHERE {date_col} >= datetime('now', ?, 'localtime')"
+        # SQLite returns NULL for a start before its calendar: select all days.
+        where = f"WHERE {date_col} >= COALESCE(date('now', ?, 'localtime'), '')"
         params = [f"-{total_hours} hours"]
 
     select_parts = ["COALESCE(SUM(requests), 0)" if "requests" in cols else "0"]

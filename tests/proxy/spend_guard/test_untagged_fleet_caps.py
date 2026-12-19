@@ -202,6 +202,23 @@ def test_token_usage_leaves_cache_reads_out(ledger, row, counted):
     assert usage["fleet_tokens_total"] == counted + 10
 
 
+@pytest.mark.parametrize(
+    ("status", "counted"),
+    [(200, 7), (0, 7), (None, 7), ("text", 7), (400, 0), (429, 0), (503, 0)],
+)
+def test_input_of_a_refused_request_is_not_usage(ledger, status, counted):
+    spend(ledger, input_tokens=7, status_code=status)
+    usage = rc.compute_rolling_usage("", 3600, monitor_db_path=str(ledger))
+    assert usage["fleet_tokens_total"] == counted
+
+
+@pytest.mark.parametrize("window", [10**10, 10**18])
+def test_a_window_longer_than_the_calendar_holds_all_usage(ledger, tmp_path, window):
+    spend(ledger, estimated_cost=70.0, timestamp="2001-01-01T00:00:00")
+    guard = {COST: 50, "rolling_caps_window_seconds": window}
+    assert send(tmp_path, guard).kind == "block"
+
+
 def test_cached_codex_input_does_not_fill_the_token_cap(ledger, tmp_path):
     spend(ledger, **provider_row("openai-codex", 9_000_000, 8_900_000, input_tokens=9_000_000))
     assert send(tmp_path, {TOKENS: 200_000}).kind == "forward"
@@ -214,7 +231,15 @@ def test_cached_codex_input_does_not_fill_the_token_cap(ledger, tmp_path):
         ({}, ()),
         ({COST: 60.0}, (COST,)),
         ({COST: 0}, (COST,)),
-        ({COST: "lots"}, (COST,)),
+        ({COST: "lots"}, ()),
+        ({COST: "none"}, ()),
+        ({COST: "$100"}, ()),
+        ({COST: []}, ()),
+        ({COST: True}, ()),
+        ({TOKENS: "5e7"}, ()),
+        ({TOKENS: "50_000_000"}, (TOKENS,)),
+        ({TOKENS: 10**40}, (TOKENS,)),
+        ({"rolling_caps": {"per_fleet": {"max_tokens_total": "50M"}}}, ()),
         ({COST: None}, ()),
         ({COST: ""}, ()),
         ({CACHE: 5, TOKENS: 6}, (CACHE, TOKENS)),
@@ -230,6 +255,21 @@ def test_policy_records_the_fleet_caps_that_were_set(ledger, guard, expected):
     for attr, name in names.items():
         assert cfg.fleet_cap(name, tagged=True) == getattr(cfg, attr)
         assert cfg.fleet_cap(name, tagged=False) == (getattr(cfg, attr) if attr in expected else 0)
+
+
+@pytest.mark.parametrize("text", ["off", "none", "5e7x"])
+def test_a_value_that_is_no_number_is_reported_once_and_limits_nothing(
+    ledger, tmp_path, monkeypatch, caplog, text
+):
+    from tokenpak.proxy.spend_guard import policy
+
+    monkeypatch.setattr(policy, "_REPORTED_CAPS", set())
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ROLLING_PER_FLEET_COST_USD", text)
+    spend(ledger, estimated_cost=500.0)
+    assert send(tmp_path, {}).kind == "forward"
+    assert send(tmp_path, {}).kind == "forward"
+    warnings = [r.getMessage() for r in caplog.records if COST in r.getMessage()]
+    assert len(warnings) == 1 and text in warnings[0]
 
 
 def test_an_environment_override_counts_as_set(ledger, monkeypatch):

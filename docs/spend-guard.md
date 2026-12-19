@@ -71,8 +71,19 @@ spend_guard:
       max_cost_usd: 100
 ```
 
-The token caps count input and output tokens. Input that the provider read from
-its cache is left out when the provider reported it.
+Use a plain number. `0` turns a cap off. A value that is not a number is ignored,
+and the log says so. Environment variables override the file, for example
+`TOKENPAK_SPEND_GUARD_ROLLING_PER_FLEET_COST_USD=100`.
+
+The token caps count the input and output tokens of finished requests. Input that
+the provider read from its cache is left out when the provider reported it, and a
+request that the provider refused counts as zero. A request that is still running
+counts with its full projected input and output. If a request reached the
+provider but its usage is not known, for example after a lost connection, the
+projection stays counted for up to 10 minutes.
+
+With `reservations_enabled`, the reservation store checks every request and
+counts all input, cached input too.
 
 ### Context-window thresholds
 

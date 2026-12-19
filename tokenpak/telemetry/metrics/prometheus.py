@@ -154,11 +154,15 @@ class PrometheusRegistry:
         try:
             db_path = self._monitor.db_path
             conn = sqlite3.connect(db_path)
-            rows = conn.execute("""
+            # Only a 'proxy' row holds real savings, the rule of `status`.
+            removed = "compressed_tokens"
+            if "cache_origin" in {r[1] for r in conn.execute("PRAGMA table_info(requests)")}:
+                removed = "CASE WHEN cache_origin = 'proxy' THEN compressed_tokens ELSE 0 END"
+            rows = conn.execute(f"""
                 SELECT model,
                        COALESCE(SUM(input_tokens), 0),
                        COALESCE(SUM(output_tokens), 0),
-                       COALESCE(SUM(compressed_tokens), 0)
+                       COALESCE(SUM({removed}), 0)
                 FROM requests
                 GROUP BY model
             """).fetchall()

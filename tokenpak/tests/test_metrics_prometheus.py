@@ -357,6 +357,18 @@ class TestQueryTokensByModel:
         rows = PrometheusRegistry({}, monitor_with_db)._query_tokens_by_model()
         assert rows[0][3] == 0
 
+    def test_only_compression_by_the_proxy_is_a_saving(self, monitor_with_db, tmp_db):
+        for _ in range(3):
+            _insert_request(tmp_db, "m", 200, 100.0, 1000, 25, 400)
+        conn = sqlite3.connect(tmp_db)
+        conn.execute("ALTER TABLE requests ADD COLUMN cache_origin TEXT DEFAULT 'unknown'")
+        conn.execute("UPDATE requests SET cache_origin = 'proxy' WHERE id = 1")
+        conn.execute("UPDATE requests SET cache_origin = 'client' WHERE id = 2")
+        conn.commit()
+        conn.close()
+        rows = PrometheusRegistry({}, monitor_with_db)._query_tokens_by_model()
+        assert rows == [("m", 3000, 75, 400)]
+
     def test_null_model_becomes_unknown(self, monitor_with_db, tmp_db):
         _insert_request(tmp_db, None, 200, 100.0, 100, 50, 80)
         reg = PrometheusRegistry({}, monitor_with_db)

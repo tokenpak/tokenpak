@@ -18,10 +18,10 @@ from pathlib import Path
 
 import pytest
 
-from tokenpak.core._ledger_time import request_epoch, requests_since
+from tokenpak.core._ledger_time import local_cutoff, request_epoch, requests_since
 
 _CHILD = r"""
-import json, sqlite3, sys, time
+import contextlib, io, json, sqlite3, sys, time, urllib.request
 from contextlib import closing
 from datetime import datetime, timedelta
 
@@ -48,7 +48,7 @@ with closing(sqlite3.connect(db)) as conn:
         conn.execute(
             "INSERT INTO requests (timestamp, model, request_type, input_tokens, output_tokens,"
             " estimated_cost, latency_ms, status_code, endpoint, session_id, cache_read_tokens)"
-            " VALUES (?, ?, 'chat', ?, 1, 1.0, 100, 200, '', 'old', 1000000)",
+            " VALUES (?, ?, 'chat', ?, 1, 1.0, 900, 200, '', 'old', 1000000)",
             ((now - timedelta(hours=hours)).isoformat(), model if hours < 100 else f"claude-opus-9-{hours}", hours),
         )
     conn.commit()
@@ -67,10 +67,90 @@ def forecast_rows(hours):
         cols = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
         return len(forecast_endpoint._fetch_recent_rows(conn, cols, model=model, window_hours=hours))
 
-def fleet_days():
+def fleet_days(query, days):
     with closing(sqlite3.connect(db)) as conn:
         conn.row_factory = sqlite3.Row
-        return sum(row["requests"] for row in _impl._query_live_fallback(conn, 0))
+        return sum(row["requests"] for row in query(conn, days))
+
+def rollup_status(**window):
+    with closing(sqlite3.connect(db)) as conn:
+        conn.row_factory = sqlite3.Row
+        return status._query_rollup_daily_tip_attribution(conn, **window)["requests"]
+
+def rollup_expected(start):
+    with closing(sqlite3.connect(db)) as conn:
+        return conn.execute(
+            "SELECT SUM(requests) FROM rollup_daily WHERE date >= ?", (start.date().isoformat(),)
+        ).fetchone()[0]
+
+def no_proxy(*args, **kwargs):
+    raise OSError("no proxy in this test")
+
+def overhead():
+    # The report takes the latency from the ledger when the proxy does not run.
+    urllib.request.urlopen = no_proxy
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        status.run(db_path=db)
+    return next(x for x in out.getvalue().splitlines() if "Proxy overhead" in x).split()[2:]
+
+def calendar():
+    # Pairs of reported and expected counts, all for one local day.
+    while True:
+        now = datetime.now()
+        since_yesterday = count(
+            "WHERE date(timestamp) >= ?", ((now - timedelta(days=1)).date().isoformat(),)
+        )
+        pairs = {
+            "fleet": [
+                fleet_days(_impl._query_live_fallback, 0),
+                count("WHERE date(timestamp) = ?", (now.date().isoformat(),)),
+            ],
+            "fleet_rollup": [fleet_days(_impl._query_rollup, 0), rollup_expected(now)],
+            "fleet_rollup_all": [fleet_days(_impl._query_rollup, 10**12), 100],
+            "fleet_all": [fleet_days(_impl._query_live_fallback, 10**12), count("", ())],
+            "savings": [savings._query_savings("24h")["requests"], since_yesterday],
+            "savings_models": [
+                sum(row["requests"] for row in savings._query_by_model("24h")), since_yesterday,
+            ],
+            "rollup_hour": [rollup_status(hours=1), rollup_expected(now - timedelta(hours=1))],
+            "rollup_day": [rollup_status(days=1), rollup_expected(now - timedelta(days=1))],
+            "rollup_week": [rollup_status(days=7), rollup_expected(now - timedelta(days=7))],
+            "rollup_all": [rollup_status(days=10**12), 100],
+        }
+        if datetime.now().date() == now.date():
+            return pairs
+
+def redundancy():
+    # Two equal requests today, and a group of rows on each side of the limit of seven days.
+    while True:
+        now = datetime.now()
+        noon = now.replace(hour=12, minute=0, second=0, microsecond=0)
+        stamps = [now] * 2 + [noon - timedelta(days=7)] * 50 + [noon - timedelta(days=8)] * 50
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("DELETE FROM requests WHERE session_id = 'extra'")
+            conn.executemany(
+                "INSERT INTO requests (timestamp, model, input_tokens, output_tokens, session_id)"
+                " VALUES (?, 'equal', 70, 7, 'extra')",
+                [(stamp.isoformat(),) for stamp in stamps],
+            )
+            conn.commit()
+        found = optimize._analyze_redundancy()
+        if datetime.now().date() == now.date():
+            return found
+
+with closing(sqlite3.connect(db)) as conn:
+    conn.execute(
+        "CREATE TABLE rollup_daily (date TEXT, agent_id TEXT, host TEXT, model TEXT,"
+        " requests INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+        " cache_creation_tokens INTEGER, estimated_cost REAL, would_have_saved INTEGER,"
+        " platform_cache_tokens INTEGER)"
+    )
+    conn.executemany(
+        "INSERT INTO rollup_daily VALUES (?, 'a', 'h', 'm', 10, 1, 1, 1, 1, 1.0, 1, 1)",
+        [((now - timedelta(days=d)).date().isoformat(),) for d in range(10)],
+    )
+    conn.commit()
 
 sent = []
 app_endpoints._send_json = lambda handler, code, body: sent.append(body)
@@ -90,12 +170,9 @@ print(json.dumps({
     "reroute_age": reroute._read_session_cache_context(db, "writer")[:2],
     "rolling": rolling_caps.compute_rolling_usage("", 3600, monitor_db_path=db)["fleet_cost_usd"],
     "session_cost": session_state.session_cumulative_cost("writer", window_seconds=3600, monitor_db_path=db),
-    "today": {
-        "expected": count("WHERE date(timestamp) = ?", (now.date().isoformat(),)),
-        "fleet": fleet_days(),
-        "savings": savings._query_savings("24h")["requests"],
-        "savings_expected": count("WHERE date(timestamp) >= ?", ((now - timedelta(days=1)).date().isoformat(),)),
-    },
+    "overhead": overhead(),
+    "calendar": calendar(),
+    "redundancy": redundancy(),
 }))
 monitor.stop()
 """
@@ -162,9 +239,50 @@ def test_spend_limits_see_the_last_hour_only(report):
 
 
 def test_calendar_days_are_local(report):
-    today = report["today"]
-    assert today["fleet"] == today["expected"]
-    assert today["savings"] == today["savings_expected"]
+    assert {name: found for name, (found, _) in report["calendar"].items()} == {
+        name: expected for name, (_, expected) in report["calendar"].items()
+    }
+
+
+def test_the_status_report_measures_the_last_hour_only(report):
+    assert report["overhead"] == ["100ms", "(db)"]
+
+
+def test_redundancy_is_counted_per_local_day(report):
+    found = report["redundancy"]
+    assert found["duplicate_memory_blocks"] == 1
+    assert found["redundant_tokens"] == 2 * 77
+    assert found["expired_telemetry_caches"] == 1
+
+
+def test_a_window_that_starts_in_the_repeated_hour_holds_all_of_it():
+    """On 2026-11-01 the clock in this zone goes from 01:59 PDT back to 01:00 PST."""
+    child = """
+import json
+from tokenpak.core._ledger_time import local_cutoff, requests_since
+second_pass = 1793525400  # 09:30 UTC, 01:30 PST
+print(json.dumps([
+    [local_cutoff(3600, now=now), requests_since(3600, now=now)[1][1]]
+    for now in (second_pass - 3600, second_pass, second_pass + 3600, second_pass + 86400)
+]))
+"""
+    env = {**os.environ, "TZ": "PST8PDT"}
+    done = subprocess.run(
+        [sys.executable, "-c", child],
+        env=env,
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    expected = [
+        "2026-11-01T00:30:00",  # 01:30 PDT, the first pass
+        "2026-11-01T01:00:00",  # 01:30 PST: the window began in the first pass
+        "2026-11-01T01:30:00",  # 02:30 PST
+        "2026-11-02T00:30:00",
+    ]
+    assert json.loads(done.stdout) == [[start, start] for start in expected]
 
 
 def test_epoch_reads_each_recorded_shape():
@@ -236,3 +354,4 @@ def test_since_covers_both_naive_shapes_and_keeps_the_index(tmp_path):
 @pytest.mark.parametrize("seconds", [10**12, 10**400, float("inf"), float("nan")])
 def test_since_a_time_before_every_request_selects_all(seconds):
     assert requests_since(seconds) == ("timestamp IS NOT NULL", [])
+    assert local_cutoff(seconds) == ""
