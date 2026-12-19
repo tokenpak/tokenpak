@@ -266,7 +266,10 @@ print(json.dumps([
     for now in (second_pass - 3600, second_pass, second_pass + 3600, second_pass + 86400)
 ]))
 """
-    env = {**os.environ, "TZ": "PST8PDT"}
+    # The POSIX C library needs the rule: without it some hosts stay on standard
+    # time. The Windows one knows only the short form.
+    zone = "PST8PDT" if os.name == "nt" else "PST8PDT,M3.2.0,M11.1.0"
+    env = {**os.environ, "TZ": zone}
     done = subprocess.run(
         [sys.executable, "-c", child],
         env=env,
