@@ -1152,7 +1152,7 @@ def cmd_setup(args: CommandArgs) -> int:
     # after measurement, with the input and configuration identified.
     print("  [1] minimal    — passthrough proxy + Spend Guard + Session Reroute (advise)")
     print("  [2] balanced   — TIP Control Plane + prompt-cache forensics + routing (recommended)")
-    print("  [3] aggressive — TIP Control Plane + optional context compaction enabled")
+    print("  [3] aggressive — balanced + shorter long text outside conversation turns")
     print()
     print("  Savings depend on your traffic. Measure yours with `tokenpak savings`")
     print("  or `tokenpak cache-audit` once requests flow through the proxy.")
@@ -1187,13 +1187,9 @@ def cmd_setup(args: CommandArgs) -> int:
         # field present for older validators without persisting environment
         # credentials into TokenPak configuration.
         "api_keys": {},
-        "modules": {},
+        "profile": profile_name,
     }
-
-    # Apply profile
     profile = get_profile(profile_name)
-    config["modules"] = profile["features"]
-    config["profile"] = profile_name
 
     reroute_mode = getattr(args, "reroute_mode", None)
     if reroute_mode in ("off", "advise", "enforce"):
@@ -1301,6 +1297,7 @@ def cmd_setup(args: CommandArgs) -> int:
 
     env = os.environ.copy()
     env["TOKENPAK_PORT"] = str(port)
+    env["TOKENPAK_PROFILE"] = profile_name
     # Capture the child's stderr so a startup failure can be reported instead of
     # discarded. DEVNULL here meant a crashing proxy left the user with nothing.
     startup_log = config_dir / "proxy-startup.log"
@@ -2587,7 +2584,7 @@ def cmd_explain(args: CommandArgs) -> None:
     """Explain what a named workflow profile sets."""
     # Single source of truth for profile presets is the proxy config layer.
     # Imported lazily to avoid an import cycle at module load time.
-    from tokenpak.proxy.config import _PROFILE_PRESETS
+    from tokenpak.proxy.config import _PROFILE_PRESETS, ACTIVE_PROFILE
 
     profile = getattr(args, "profile", None)
 
@@ -2606,7 +2603,8 @@ def cmd_explain(args: CommandArgs) -> None:
             print(f"  {key:<40} = {value}")
 
     if not profile:
-        print("\nTip: Set with TOKENPAK_PROFILE=<name> or use `tokenpak explain --profile <name>`")
+        print(f"\nActive profile: {ACTIVE_PROFILE}")
+        print("\nTip: Set with `tokenpak setup` or TOKENPAK_PROFILE=<name>")
 
 
 def _display_text(text: str) -> str:
@@ -4561,9 +4559,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--workers", type=int, default=1, help="Number of uvicorn workers")
     p_serve.add_argument(
         "--profile",
-        choices=["safe", "balanced", "aggressive", "agentic", "transparent"],
+        choices=["safe", "balanced", "aggressive", "agentic", "transparent", "minimal"],
         default=None,
-        help=("Workflow profile for this proxy process (default: TOKENPAK_PROFILE or balanced)"),
+        help=(
+            "Workflow profile for this proxy process "
+            "(default: TOKENPAK_PROFILE, the saved profile or balanced)"
+        ),
     )
     p_serve.add_argument(
         "--stats-footer",
@@ -4822,7 +4823,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         type=str,
         default=None,
-        help="Profile name (safe|balanced|aggressive|agentic); omit to show all",
+        help="Profile name (minimal|safe|balanced|aggressive|agentic|transparent); omit to show all",
     )
     p_explain.set_defaults(func=cmd_explain)
 

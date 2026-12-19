@@ -396,9 +396,10 @@ class CapsuleBuilder:
             # anecdote from a user constraint or an assistant decision, so a
             # role-bearing message is never shortened to obtain admission.
             # This covers Anthropic/OpenAI Messages and message items in the
-            # OpenAI Responses ``input`` array. Role-less context objects may
-            # still use the legacy opt-in Pak transform below.
-            if "role" in msg or msg.get("type") == "message":
+            # OpenAI Responses ``input`` array. A ``type`` marks the other items
+            # of a turn, such as reasoning and tool output. Context objects
+            # with neither may still use the legacy opt-in Pak transform below.
+            if "role" in msg or "type" in msg:
                 continue
             # Preserve tool/config/code/error evidence as well. Only a
             # role-less block positively classified as narrative remains an

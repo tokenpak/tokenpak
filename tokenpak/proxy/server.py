@@ -7100,10 +7100,9 @@ def main() -> None:
     import logging
 
     from tokenpak._console import keep_readable
-    from tokenpak.proxy.config import apply_profile_to_environ
+    from tokenpak.proxy import config as _proxy_config
 
     keep_readable()
-    apply_profile_to_environ()
 
     parser = argparse.ArgumentParser(
         prog="python -m tokenpak.proxy.server",
@@ -7130,8 +7129,8 @@ def main() -> None:
     parser.add_argument(
         "--profile",
         default=None,
-        choices=["safe", "balanced", "aggressive", "agentic", "transparent"],
-        help="Named workflow profile (env: TOKENPAK_PROFILE, default: balanced)",
+        choices=list(_proxy_config._PROFILE_PRESETS),
+        help="Named workflow profile (env: TOKENPAK_PROFILE, then the saved profile, default: balanced)",
     )
     args = parser.parse_args()
 
@@ -7142,7 +7141,8 @@ def main() -> None:
     if args.port is not None:
         os.environ["TOKENPAK_PORT"] = str(args.port)
     if args.profile is not None:
-        os.environ["TOKENPAK_PROFILE"] = args.profile
+        _proxy_config.use_profile(args.profile)
+    _proxy_config.apply_profile_to_environ()
     if args.config is not None:
         os.environ["TOKENPAK_CONFIG"] = args.config
 
@@ -7166,13 +7166,15 @@ def main() -> None:
     logging.basicConfig(level=_log_level, format="%(levelname)s %(name)s: %(message)s")
 
     host = os.environ.get("TOKENPAK_BIND_ADDRESS", "127.0.0.1")
-    mode = os.environ.get("TOKENPAK_MODE", "hybrid")
-    profile = os.environ.get("TOKENPAK_PROFILE", "balanced")
+    mode = _proxy_config.env_or_profile("TOKENPAK_MODE", "hybrid")
+    profile = _proxy_config.ACTIVE_PROFILE
 
     _mode_desc = {
-        "strict": "100% lossless — no compression",
-        "hybrid": "protected/code strict, narrative compressed",
-        "aggressive": "everything except protected gets compressed",
+        "strict": "no compression",
+        "safe": "no compression",
+        "hybrid": "no shortening of conversation turns",
+        "aggressive": "also shortens long text outside conversation turns",
+        "transparent": "no shortening, no cache diagnosis",
     }
 
     # Path resolves under TOKENPAK_HOME (falls back to ~/.tokenpak when unset),

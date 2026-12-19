@@ -159,12 +159,15 @@ def _cfg(
 ) -> _ConfigValue:
     """Read one typed setting through the full loader or env-only fallback.
 
-    Precedence, highest first: explicit environment variable, config file,
-    active profile preset, hardcoded default. The profile contributes a
+    Precedence, highest first: the environment (the variable of the setting,
+    then the profile in ``TOKENPAK_PROFILE``), the config file (the setting,
+    then its ``profile``), hardcoded default. The profile contributes a
     *default*, which is why it is folded in here rather than written into
     ``os.environ`` — see ``_profile_default``.
     """
     default = _profile_default(env_var, default, converter)
+    if _profile_goes_before_file(env_var):
+        return default
     if _loaded_cfg is not None:
         return cast(_ConfigValue, _loaded_cfg(key, default, env_var, converter))
     if env_var:
@@ -175,8 +178,10 @@ def _cfg(
 
 
 # ---------------------------------------------------------------------------
-# Named Workflow Profiles — TOKENPAK_PROFILE sets sensible flag bundles
-# Profile is a floor: explicit env vars always win (setdefault semantics)
+# Named Workflow Profiles — TOKENPAK_PROFILE, or the profile that
+# `tokenpak setup` saved, sets sensible flag bundles.
+# Profile is a floor: explicit env vars always win, and a setting in the
+# config file wins over the profile that is in the same file.
 #
 # The TOKENPAK_COMPACT_THRESHOLD_TOKENS entries below are retained for callers
 # that explicitly invoke tokenpak.compression.pipeline.compact_request_body.
@@ -223,16 +228,84 @@ _PROFILE_PRESETS: dict[str, dict[str, str]] = {
         "TOKENPAK_BUDGET_CONTROLLER": "true",
         "TOKENPAK_TRACE": "true",
     },
+    "transparent": {
+        # No shortening and no cache diagnosis.
+        "TOKENPAK_MODE": "transparent",
+        "TOKENPAK_COMPACT_THRESHOLD_TOKENS": "99999999",
+        "TOKENPAK_SKELETON_ENABLED": "false",
+        "TOKENPAK_CAPSULE_BUILDER": "false",
+        "TOKENPAK_SHADOW_ENABLED": "false",
+        "TOKENPAK_BUDGET_CONTROLLER": "false",
+        "TOKENPAK_ROUTER_ENABLED": "false",
+        "TOKENPAK_TRACE": "true",
+    },
+}
+# `tokenpak setup` offers the safe profile under this name.
+_PROFILE_PRESETS["minimal"] = dict(_PROFILE_PRESETS["safe"])
+
+# Where the configuration file keeps each setting that a profile can supply.
+_SAVED_PROFILE_SETTINGS: dict[str, tuple[str, ...]] = {
+    "TOKENPAK_MODE": ("mode",),
+    "TOKENPAK_STABLE_CACHE_CONTROL_AUTO": ("features.stable_cache_control_auto",),
+    "TOKENPAK_COMPACT_THRESHOLD_TOKENS": ("compression.threshold_tokens",),
+    "TOKENPAK_SKELETON_ENABLED": ("features.skeleton",),
+    "TOKENPAK_CAPSULE_BUILDER": ("features.capsule_builder", "capsule_builder.enabled"),
+    "TOKENPAK_SHADOW_ENABLED": ("features.shadow_reader",),
+    "TOKENPAK_BUDGET_CONTROLLER": ("features.budget_controller",),
+    "TOKENPAK_ROUTER_ENABLED": ("features.router",),
+    "TOKENPAK_TRACE": ("features.trace",),
 }
 
-ACTIVE_PROFILE: str = os.environ.get("TOKENPAK_PROFILE", "balanced").lower()
-if ACTIVE_PROFILE in _PROFILE_PRESETS:
-    _logging.getLogger("tokenpak.proxy.config").info("Profile: %s", ACTIVE_PROFILE)
-else:
-    _logging.getLogger("tokenpak.proxy.config").warning(
-        "Unknown TOKENPAK_PROFILE=%r — ignoring", ACTIVE_PROFILE
+
+def _saved_value(*keys: str) -> Optional[str]:
+    """The first of *keys* with a single value in the configuration file, as lower-case text."""
+    if _loaded_cfg is None:
+        return None
+    for key in keys:
+        value = _loaded_cfg(key, None, None, None)
+        if isinstance(value, (str, int, float)) and str(value).strip():
+            return str(value).strip().lower()
+    return None
+
+
+#: ``TOKENPAK_PROFILE`` chose the profile, so it goes before the config file.
+_profile_from_environment = False
+
+
+def _profile_goes_before_file(env_var: Optional[str]) -> bool:
+    """Whether the profile, and not the config file, supplies this setting."""
+    return (
+        _profile_from_environment
+        and env_var in _PROFILE_PRESETS.get(ACTIVE_PROFILE, {})
+        and env_var not in os.environ
     )
-    ACTIVE_PROFILE = "custom"
+
+
+def _select_profile() -> str:
+    """``TOKENPAK_PROFILE``, then the saved ``profile``, then ``balanced``.
+
+    An unknown name gives ``custom``, which supplies no settings.
+    """
+    global _profile_from_environment
+    source = "TOKENPAK_PROFILE"
+    name = os.environ.get("TOKENPAK_PROFILE", "").strip().lower()
+    _profile_from_environment = bool(name)
+    if not name:
+        source = "saved profile"
+        name = _saved_value("profile") or "balanced"
+    if name in _PROFILE_PRESETS:
+        _logging.getLogger("tokenpak.proxy.config").info("Profile: %s", name)
+        return name
+    _logging.getLogger("tokenpak.proxy.config").warning(
+        "Unknown profile in %s: %r — ignoring. Choose one of: %s",
+        source,
+        name[:40],
+        ", ".join(_PROFILE_PRESETS),
+    )
+    return "custom"
+
+
+ACTIVE_PROFILE: str = _select_profile()
 
 
 def profile_preset() -> dict[str, str]:
@@ -284,22 +357,63 @@ def apply_profile_to_environ() -> list[str]:
     ~8 variables the user never set, and ``doctor`` then reported them back as
     the user's own settings and evaluated its env-conflict check against them.
 
-    Existing values are preserved — the profile remains a floor.
+    Existing values are preserved — the profile remains a floor. For the order
+    of the other sources see ``_cfg``.
     """
     preset = _PROFILE_PRESETS.get(ACTIVE_PROFILE)
     if not preset:
         return []
     applied = [k for k in preset if k not in os.environ]
     for key in applied:
-        os.environ[key] = preset[key]
+        os.environ[key] = env_or_profile(key, preset[key])
+    _published_settings.update(applied)
     _logging.getLogger("tokenpak.proxy.config").info(
         "Profile %s applied to environment: %s", ACTIVE_PROFILE, ",".join(applied)
     )
     return applied
 
 
+#: The variables that this process set for itself, see ``use_profile``.
+_published_settings: set[str] = set()
+
+
+def use_profile(name: str) -> None:
+    """Change the profile after the import of this module.
+
+    The ``--profile`` option of the proxy program needs this: the package
+    reads its configuration before the program reads its options.
+    """
+    global ACTIVE_PROFILE, BUDGET_CONTROLLER_ENABLED, COMPACT_THRESHOLD_TOKENS, COMPILATION_MODE
+    global ENABLE_CAPSULE_BUILDER, ROUTER_ENABLED, SHADOW_ENABLED, SKELETON_ENABLED
+    global STABLE_CACHE_CONTROL_AUTO, TRACE_ENABLED
+
+    for key in _published_settings:
+        os.environ.pop(key, None)
+    _published_settings.clear()
+    os.environ["TOKENPAK_PROFILE"] = name
+    ACTIVE_PROFILE = _select_profile()
+
+    COMPACT_THRESHOLD_TOKENS = _cfg(
+        "compression.threshold_tokens", 1500, "TOKENPAK_COMPACT_THRESHOLD_TOKENS", int
+    )
+    COMPILATION_MODE = _cfg("mode", "hybrid", "TOKENPAK_MODE", str).lower()
+    STABLE_CACHE_CONTROL_AUTO = _cfg(
+        "features.stable_cache_control_auto", False, "TOKENPAK_STABLE_CACHE_CONTROL_AUTO", bool
+    )
+    ENABLE_CAPSULE_BUILDER = _cfg(
+        "features.capsule_builder", False, "TOKENPAK_CAPSULE_BUILDER", bool
+    )
+    ROUTER_ENABLED = _cfg("features.router", True, "TOKENPAK_ROUTER_ENABLED", bool)
+    SKELETON_ENABLED = _cfg("features.skeleton", True, "TOKENPAK_SKELETON_ENABLED", bool)
+    SHADOW_ENABLED = _cfg("features.shadow_reader", True, "TOKENPAK_SHADOW_ENABLED", bool)
+    TRACE_ENABLED = _cfg("features.trace", True, "TOKENPAK_TRACE", bool)
+    BUDGET_CONTROLLER_ENABLED = _cfg(
+        "features.budget_controller", True, "TOKENPAK_BUDGET_CONTROLLER", bool
+    )
+
+
 def env_or_profile(env_var: str, default: str) -> str:
-    """Resolve a raw string setting: environment, then profile, then *default*.
+    """Resolve a raw string setting in the order of ``_cfg``.
 
     For the handful of call sites that read a profile key straight from
     ``os.environ`` instead of going through ``_cfg`` — ``ProxyServer``'s
@@ -310,20 +424,26 @@ def env_or_profile(env_var: str, default: str) -> str:
     applies however the server was reached.
     """
     value = os.environ.get(env_var)
+    if value is None and not _profile_goes_before_file(env_var):
+        value = _saved_value(*_SAVED_PROFILE_SETTINGS.get(env_var, ()))
     if value is not None:
         return value
     return _PROFILE_PRESETS.get(ACTIVE_PROFILE, {}).get(env_var, default)
 
 
 def setting_origin(env_var: str) -> str:
-    """Where *env_var*'s effective value comes from: env, profile, or default.
+    """Where *env_var*'s effective value comes from: env, config, profile, or default.
 
     Lets a caller distinguish "the user turned this on" from "the profile
     turns this on" without inspecting a mutated environment.
     """
-    if os.environ.get(env_var) is not None:
+    if os.environ.get(env_var) is not None and env_var not in _published_settings:
         return "env"
-    if env_var in _PROFILE_PRESETS.get(ACTIVE_PROFILE, {}):
+    in_profile = env_var in _PROFILE_PRESETS.get(ACTIVE_PROFILE, {})
+    if not (_profile_from_environment and in_profile):
+        if _saved_value(*_SAVED_PROFILE_SETTINGS.get(env_var, ())) is not None:
+            return "config"
+    if in_profile:
         return "profile"
     return "default"
 

@@ -229,7 +229,7 @@ Override any config value with env vars:
 | `TOKENPAK_COMPACT` | `1` | Legacy compatibility value; no default-HTTP effect |
 | `TOKENPAK_COMPACT_THRESHOLD_TOKENS` | `1500` in `balanced` | Threshold for explicit `compact_request_body` callers only |
 | `TOKENPAK_DB` | `~/.tokenpak/monitor.db` | Database path |
-| `TOKENPAK_PROFILE` | `balanced` | Workflow profile used by the proxy |
+| `TOKENPAK_PROFILE` | saved profile, or `balanced` | Workflow profile used by the proxy. `tokenpak setup` saves it as `profile` in `config.yaml`; `tokenpak explain` shows the settings of each profile |
 | `TOKENPAK_STATS_FOOTER` | `0` | Print per-request receipt to proxy stderr |
 
 ---
