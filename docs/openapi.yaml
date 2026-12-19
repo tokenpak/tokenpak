@@ -694,15 +694,80 @@ components:
           example: 0.00023
         ttfb_estimate_ms:
           type: integer
-          description: Estimated time-to-first-byte in milliseconds, derived from rolling average of recent requests.
+          description: Estimated time-to-first-byte in milliseconds, derived from recent answers of this model in the session and in other sessions.
           example: 800
         cache_hit_likelihood:
           type: number
           format: float
           minimum: 0
           maximum: 1
-          description: Estimated probability of a cache hit for this session (0.0–1.0). Defaults to 0.5 if no session history is available.
+          description: Share of recent answers of this model that read from the cache (0.0–1.0), from the session when it has enough answers. 0.0 without history.
           example: 0.5
+        input_tokens:
+          type: integer
+          description: Total input tokens counted locally.
+          example: 42
+        cached_tokens:
+          type: integer
+          description: Input tokens that the provider probably reads from its cache.
+          example: 0
+        model:
+          type: string
+          example: claude-sonnet-4-5
+        output_tokens_p50:
+          type: integer
+          description: Median of the expected output tokens, not more than max_tokens.
+          example: 500
+        output_tokens_p90:
+          type: integer
+          example: 1500
+        cost_p50_usd:
+          type: number
+          format: float
+          description: The same value as estimated_cost_usd.
+          example: 0.00023
+        cost_p90_usd:
+          type: number
+          format: float
+          description: Estimated cost with a long answer and less cached input.
+          example: 0.00071
+        ttfb_p90_ms:
+          type: integer
+          example: 1280
+        stream_duration_ms:
+          type: integer
+          description: Estimated time from the first byte to the end of the answer.
+          example: 7000
+        duration_estimate_ms:
+          type: integer
+          description: Estimated time of the whole request.
+          example: 7800
+        duration_p90_ms:
+          type: integer
+          example: 28280
+        calibration:
+          type: object
+          description: Where the numbers come from.
+          properties:
+            output_source:
+              type: string
+              description: session+model, session, model or default.
+              example: default
+            output_samples:
+              type: integer
+              example: 0
+            timing_source:
+              type: string
+              description: session+model, session, model, latency_fallback or formula.
+              example: formula
+            timing_samples:
+              type: integer
+              example: 0
+            cache_read_share:
+              type: number
+              format: float
+              description: Share of the input that an answer with a cache hit reads from the cache.
+              example: 1.0
         breakdown:
           type: object
           description: Token-level breakdown used to compute the estimate.
@@ -713,7 +778,7 @@ components:
               example: 42
             output_estimate:
               type: integer
-              description: Estimated output tokens (defaults to 500; set to max_tokens when max_tokens < 500).
+              description: Expected output tokens, from recent answers (500 without history), not more than max_tokens.
               example: 500
             cache_hits_estimate:
               type: integer
@@ -721,7 +786,7 @@ components:
               example: 0
             cache_creates_estimate:
               type: integer
-              description: Estimated tokens that will create new cache entries (from cache_control hints).
+              description: Input tokens that the provider writes to its cache, up to the last cache_control marker; for GPT-5.6 and later, all input that is not cached.
               example: 0
 
     SessionEconomicsRequest:

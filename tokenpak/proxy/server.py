@@ -1057,16 +1057,6 @@ def _new_session() -> _SessionState:
     }
 
 
-# ---------------------------------------------------------------------------
-# Request latency tracking (rolling window, used by /v1/messages/forecast)
-# Shared with forecast_endpoint module so both reads and writes use same buffer.
-# ---------------------------------------------------------------------------
-from tokenpak.proxy.forecast_endpoint import (  # noqa: E402
-    _forecast_latencies,
-    _forecast_latency_lock,
-)
-
-
 def _is_app_endpoint_path(path: str) -> bool:
     """True for proxy-owned app API namespaces that must never fall through."""
     return path.startswith("/tpk/v1/") or path.startswith("/pak/v1/")
@@ -1484,6 +1474,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self._tokenpak_proxy_auth_header = v
                     break
         return True
+
+    def _declare_length(self, body: bytes | None, received: bytes | None) -> None:
+        """Declare the length of a body that TokenPak changed.
+
+        The router refuses a body that does not match the length that the client declared,
+        and the request would go on without its provider and model.
+        """
+        if body is not None and body is not received:
+            del self.headers["Content-Length"]
+            self.headers["Content-Length"] = str(len(body))
 
     def _admit_request(self) -> bool:
         """Run the proxy auth gate, then the request-target policy (TPK-001)."""
@@ -2963,12 +2963,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _dlp_exc,
                 )
 
-        # A replayed request, one without its TIP directive or a redacted one has another length
-        # than the client declared. The router refuses a body that does not match,
-        # and the request would go on without its provider and model.
-        if body is not _sg_client_body and self.headers.get("Content-Length") is not None:
-            del self.headers["Content-Length"]
-            self.headers["Content-Length"] = str(len(body))
+        # A replayed request, one without its TIP directive or a redacted one is another body.
+        self._declare_length(body, _sg_client_body)
 
         # Run compression pipeline hook if registered
         if should_log and is_model_request and body:
@@ -3282,6 +3278,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(err)
                 return
+
+        # The steps above can compress the request or add a cache marker.
+        self._declare_length(body, _sg_client_body)
 
         # Validate credentials for intercepted provider requests
         # Client-supplied key takes precedence over any environment-level key.
@@ -3986,8 +3985,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
             latency_ms = int((time.time() - t0) * 1000)
-            with _forecast_latency_lock:
-                _forecast_latencies.append(latency_ms)
             # "No exception escaped" is NOT "provider healthy": a retryable
             # 5xx that exhausted its retries still flows through the normal
             # send path above. Gate breaker success on the FINAL upstream
@@ -4786,23 +4783,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         """Handle POST /v1/messages/forecast — local cost forecast, no upstream call.
 
         Accepts Messages, Chat Completions and Responses JSON, estimates tokens locally,
-        applies the model pricing config, and returns an estimated cost breakdown.
-        No API key required; no upstream round-trip.
-
-        AC2-compliant response shape:
-          {
-            estimated_cost_usd: float,
-            input_tokens: int,
-            cached_tokens: int,
-            ttfb_estimate_ms: int,
-            cache_hit_likelihood: float,
-            model: str,
-            breakdown: { ... }   # backward-compat nested form
-          }
+        applies the model pricing config, and returns the estimated cost, output and
+        timing. No API key required; no upstream round-trip. The fields are described in
+        ``forecast_endpoint``.
         """
         from tokenpak.proxy._request_text import has_request_content
         from tokenpak.proxy.config import MONITOR_DB
-        from tokenpak.proxy.forecast_endpoint import build_forecast_response
+        from tokenpak.proxy.forecast_endpoint import build_calibrated_request_forecast
+        from tokenpak.proxy.request_pipeline import _resolve_session_id
         from tokenpak.proxy.token_cache import counter_name
 
         def _send_err(msg: str) -> None:
@@ -4826,8 +4814,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            session_id = self.headers.get("x-claude-code-session-id", "").strip()
-            result = build_forecast_response(payload, MONITOR_DB, session_id=session_id)
+            session_id = _resolve_session_id(self.headers, "").strip()
+            result = build_calibrated_request_forecast(payload, MONITOR_DB, session_id=session_id)
         except Exception as exc:
             _send_err(f"forecast error: {exc}")
             return
