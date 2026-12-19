@@ -14,8 +14,9 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
 from math import isfinite
-from typing import Optional
+from typing import Any, Optional
 
+from tokenpak.telemetry._spend_report import SpendView, spend_view
 from tokenpak.telemetry.budget import BudgetTracker
 from tokenpak.telemetry.budget import read_spend_window as _read_spend_window
 
@@ -45,6 +46,9 @@ class BurnRateAnalysis:
     data_points: int = 0  # how many records contributed
     start_date: Optional[date] = None
     end_date: Optional[date] = None
+    source: str = "budget.db"
+    observed_days: Optional[int] = None  # days since the first record, at most the window
+    unpriced: int = 0  # requests without a usable cost, not part of the totals
 
     def __post_init__(self) -> None:
         # Retain the historical runtime tolerance for callers that explicitly
@@ -63,8 +67,9 @@ def get_burn_rate(
 ) -> BurnRateAnalysis:
     """Compare two consecutive calendar windows in one consistent read.
 
-    The CLI reads the existing budget store without initializing a writer.
-    SDK callers can continue to use an existing tracker, including in memory.
+    The CLI reads the requests that the proxy recorded, or the older spend
+    ledger when there are none. It never initializes a writer. SDK callers can
+    continue to use an existing tracker, including in memory.
     """
     if window_days < 1:
         raise ValueError("window_days must be positive")
@@ -72,6 +77,10 @@ def get_burn_rate(
     stop = today + timedelta(days=1)
     start = stop - timedelta(days=window_days)
     previous = start - timedelta(days=window_days)
+    if tracker is None:
+        with spend_view(2 * window_days, today=today, ledger=False) as view:
+            if view.summary.rows:
+                return _from_requests(view, previous, start, today, window_days)
     source = tracker.iter_spend_window if tracker is not None else _read_spend_window
     boundary = start.isoformat()
     total = prior = Decimal(0)
@@ -94,19 +103,82 @@ def get_burn_rate(
         models[model] = models.get(model, 0) + cost
         activities[activity] = activities.get(activity, 0) + cost
 
+    return _analysis(
+        total,
+        prior,
+        models,
+        activities,
+        window_days=window_days,
+        observed_days=window_days,
+        data_points=count,
+        start_date=start,
+        end_date=today,
+    )
+
+
+def _from_requests(
+    view: SpendView, previous: date, start: date, today: date, window_days: int
+) -> BurnRateAnalysis:
+    """The same comparison on the requests that the proxy recorded."""
+    boundary = start.isoformat()
+    total = prior = Decimal(0)
+    models: dict[str, Decimal] = {}
+    activities: dict[str, Decimal] = {}
+    priced = unpriced = 0
+    first = view.first_day() or boundary
+    for row in view.by_day_and_label():
+        cost = Decimal(str(row["cost_usd"]))
+        if row["day"] < boundary:
+            prior += cost
+            continue
+        unpriced += row["requests"] - row["priced"] - row["failed"]
+        if not row["priced"]:
+            continue
+        priced += row["priced"]
+        total += cost
+        model, activity = row["model"], row["agent"] or "other"
+        models[model] = models.get(model, 0) + cost
+        activities[activity] = activities.get(activity, 0) + cost
+    # A history that starts inside the window says nothing about the days before.
+    since = max(start, date.fromisoformat(first))
+    return _analysis(
+        total,
+        prior if first <= previous.isoformat() else Decimal(0),
+        models,
+        activities,
+        window_days=window_days,
+        observed_days=(today - since).days + 1,
+        data_points=priced,
+        start_date=start,
+        end_date=today,
+        source="monitor.db",
+        unpriced=unpriced,
+    )
+
+
+def _analysis(
+    total: Decimal,
+    prior: Decimal,
+    models: dict[str, Decimal],
+    activities: dict[str, Decimal],
+    *,
+    window_days: int,
+    observed_days: int,
+    **fields: Any,
+) -> BurnRateAnalysis:
+    """Averages and projection over the days that the history covers."""
     trend = float((total - prior) * 100 / prior) if window_days >= 7 and prior else None
     analysis = BurnRateAnalysis(
         window_days=window_days,
         total_cost=float(total),
-        daily_avg=float(total / window_days),
-        weekly_avg=float(total * 7 / window_days),
-        monthly_projection=float(total * 30 / window_days),
+        daily_avg=float(total / observed_days),
+        weekly_avg=float(total * 7 / observed_days),
+        monthly_projection=float(total * 30 / observed_days),
         week_over_week_trend=trend,
         by_model={key: float(value) for key, value in models.items()},
         by_activity={key: float(value) for key, value in activities.items()},
-        data_points=count,
-        start_date=start,
-        end_date=today,
+        observed_days=observed_days,
+        **fields,
     )
     figures = [
         analysis.total_cost,
@@ -147,6 +219,8 @@ def format_burn_rate_display(analysis: BurnRateAnalysis, threshold: Optional[flo
         lines.append("Burn Rate Analysis")
         lines.append("─" * 40)
         lines.append(f"No spend data available in the last {analysis.window_days} days.")
+        if analysis.unpriced:
+            lines.append(f"Requests without a usable cost estimate: {analysis.unpriced:,}")
         return "\n".join(lines)
 
     # Header
@@ -160,6 +234,12 @@ def format_burn_rate_display(analysis: BurnRateAnalysis, threshold: Optional[flo
     lines.append(f"Daily average:      ${analysis.daily_avg:>7.2f}/day")
     lines.append(f"Weekly average:     ${analysis.weekly_avg:>7.2f}/week")
     lines.append(f"Monthly projection: ${analysis.monthly_projection:>7.2f}")
+    observed = analysis.observed_days
+    if observed is not None and observed < analysis.window_days:
+        days = "1 day" if observed == 1 else f"{observed} days"
+        lines.append(f"Based on {days} of history.")
+    if analysis.unpriced:
+        lines.append(f"Incomplete. Requests without a usable cost estimate: {analysis.unpriced:,}")
 
     # Alert if over threshold
     if threshold is not None and analysis.monthly_projection > threshold:
@@ -186,7 +266,7 @@ def format_burn_rate_display(analysis: BurnRateAnalysis, threshold: Optional[flo
             lines.append(f"  {model:<35} ${cost:>7.2f} ({pct:>5.1f}%)")
 
     # Activity breakdown
-    if analysis.by_activity:
+    if set(analysis.by_activity) - {"other"}:
         lines.append("")
         lines.append("Cost breakdown by activity:")
         total = sum(analysis.by_activity.values())
