@@ -57,10 +57,16 @@ _SHEET_ROWS = 1_000  # OpenAI reads no more of each sheet
 # any other one belongs to its cell. Two zero bytes stand for a doubled quote.
 _SHEET_PARTS = {
     separator: re.compile(
-        rb"""[^\r\n"\0]*(?:([\r\n]\s*)|(?<![^\r\n%b])\0*"[^"]*"?|["\0][^\r\n%b]*|\Z)"""
+        rb"""[^\r\n"\0]*(?:([\r\n][ \r\n]*)|(?<![^\r\n%b])\0*"[^"]*"?|["\0][^\r\n%b]*|\Z)"""
         % (re.escape(separator), re.escape(separator))
     )
     for separator in (b",", b";", b"\t", b"|")
+}
+# A quoted cell behind a separator. In front of a comma or a line end, the quote
+# is more likely the end of a cell whose text ends with that character.
+_SHEET_CELLS = {
+    separator: re.compile(re.escape(separator) + rb"""\0*"(?![,\r\n]|\Z)""")
+    for separator in _SHEET_PARTS
 }
 
 
@@ -441,14 +447,15 @@ def _first_rows(raw: bytes) -> tuple[int, int]:
     """Least and most bytes of the header and the rows of a sheet that OpenAI reads.
 
     A quoted cell can hold line ends. Where one starts depends on the separator:
-    a comma, or another one that the header shows.
+    a comma, or another one that the header or a quoted cell shows.
     """
     # Without a byte order mark and the blank lines in front.
-    text = re.sub(rb"\A(?:\xef\xbb\xbf)?(?:\s*[\r\n])?", b"", raw).replace(b'""', b"\0\0")
+    text = re.sub(rb"\A(?:\xef\xbb\xbf)?(?:[ \r\n]*[\r\n])?", b"", raw).replace(b'""', b"\0\0")
     header = re.split(rb"[\r\n]", text, maxsplit=1)[0]
     sizes = []
     for separator, part in _SHEET_PARTS.items():
-        if separator == b"," or separator in header:
+        shown = separator in header or _SHEET_CELLS[separator].search(text)
+        if separator == b"," or shown:
             ends = (found.end() for found in part.finditer(text) if found[1])
             sizes.append(next(islice(ends, _SHEET_ROWS, None), len(text)))
     return min(sizes), max(sizes)

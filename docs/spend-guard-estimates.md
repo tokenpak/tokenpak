@@ -74,8 +74,8 @@ get an allowance of 600 pages, the largest page limit in the Anthropic guide.
 Plain-text document sources and other text files count as text. OpenAI reads the
 first 1,000 rows of a CSV or TSV file, so for its models only the header and those
 rows count. A quoted cell can hold line ends. Where one starts depends on the
-separator: if the header shows another one than a comma and the two give different
-rows, the difference is an allowance. An office file gets an allowance for its
+separator: if the header or a quoted cell shows another one than a comma and the
+two give different rows, the difference is an allowance. An office file gets an allowance for its
 decompressed content without pictures, four bytes per token.
 Other binary files get an allowance of one token per byte.
 

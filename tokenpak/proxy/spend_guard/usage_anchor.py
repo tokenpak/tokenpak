@@ -231,13 +231,19 @@ def _refers_to_stored_input(parsed: dict[str, Any], history: list[Any]) -> bool:
 
 
 def _appended(
-    anchors: tuple[UsageAnchor, ...], anchor: UsageAnchor, added: int, *, refers: bool
+    anchors: tuple[UsageAnchor, ...],
+    anchor: UsageAnchor,
+    added: int,
+    *,
+    allowance: int,
+    refers: bool,
 ) -> tuple[int, int]:
     """Input of the part behind a count, and the uncertain part on top.
 
     Other requests can have continued the same count: before the user edited a
-    question, or in the background. This part can hold the same text as theirs.
-    Then it costs at most as much more than its estimate as theirs did.
+    question, or in the background. This part can hold the same text as theirs,
+    or the same file. Then it costs at most as much more than its estimate, and
+    than its own ``allowance`` for files, as theirs did.
     """
     expected = most = added
     for item in anchors:
@@ -251,9 +257,14 @@ def _appended(
         expected = max(expected, min(math.ceil(added * ratio), added + excess))
         # Tokens that nothing in the other request explains can come back in this one.
         hidden = refers or cost > _MAX_SCALE * (shown + unreadable)
-        if not hidden:  # only text that both requests can hold costs more than its estimate
-            excess = min(excess, min(added, shown) * (_MAX_SCALE - 1))
-        most = max(most, added + excess)
+        if not hidden:  # only what both requests can hold costs more than its estimate
+            text = min(added, shown) * (_MAX_SCALE - 1)
+            files = cost - shown - min(allowance, unreadable)
+            files = min(files, allowance * (_MAX_SCALE - 1))
+            # Text that is long enough can be the content of a file that is gone.
+            content = cost - added if cost <= added * _MAX_SCALE else 0
+            excess = min(excess, max(text, files, content))
+        most = max(most, expected, added + excess)
     return expected, math.ceil(most) - expected
 
 
@@ -419,7 +430,7 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
         added, files, unreadable = _size({field: rest}, model)
         overhead, _, _ = _size({**parsed, field: []}, model)
         added += max(0, overhead - anchor.overhead_tokens)
-        added, uncertain = _appended(anchors, anchor, added, refers=refers)
+        added, uncertain = _appended(anchors, anchor, added, allowance=unreadable, refers=refers)
         return Projection(
             anchor.input_tokens + added, unreadable + uncertain, files, anchor.input_tokens
         )
