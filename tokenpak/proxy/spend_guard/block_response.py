@@ -84,7 +84,7 @@ def block(decision: PreflightDecision, pending: PendingRequest | None = None) ->
     if risk and risk.unreadable_input_tokens:
         message += (
             f" {risk.unreadable_input_tokens:,} of the projected input tokens are an allowance"
-            " for files or images whose size the request does not show."
+            " for files, images or thought signatures whose size the request does not show."
         )
     if decision.reason == "tip_dollar_limit_unavailable":
         message += (
