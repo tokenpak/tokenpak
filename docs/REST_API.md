@@ -422,8 +422,8 @@ is configured, a missing, malformed, or incorrect Bearer value is rejected with
 | `degraded` | `GET /ready` lists one or more problems. The HTTP status stays `200` |
 | `shutting_down` | Graceful shutdown is in progress |
 
-The problem `spend_guard_store_unavailable` needs a short wait, so only
-`GET /ready` looks for it.
+Only `GET /ready` looks for the problems of Spend Guard, because this can need
+a short wait.
 
 Add `?deep=true` for additive provider, process-memory, and disk diagnostics.
 On a base installation where the optional process-memory dependency is absent,
@@ -470,8 +470,8 @@ response above remains uncached.
 
 Says whether the proxy can serve a request now, and lists its problems. The
 access rules are the same as for `GET /health`. It sends no request to a
-provider. The answer can take about one second when the Spend Guard store is
-busy.
+provider. It opens the Spend Guard store like a request, so it makes the store
+if there is none. The answer can take one or two seconds when the store is busy.
 
 - `200` — the proxy can serve requests. `problems` can still name a problem that
   stops only some requests or functions.
@@ -499,8 +499,9 @@ busy.
 | `request_stalled` | yes | The proxy has had a request for more than 60 seconds and has not sent it. A slow provider does not count |
 | `no_free_connection` | yes | All connections to providers are in use or still closing |
 | `too_many_open_files` | yes | More than 90% of the open files that the system allows are in use (Linux only) |
-| `spend_guard_store_unavailable` | yes | The Spend Guard is on and its store cannot be written |
-| `provider_failures` | no | A provider had many failures, and the proxy refuses its requests for a short time |
+| `spend_guard_settings_invalid` | yes | Spend Guard cannot use its settings, so it refuses model requests |
+| `spend_guard_store_unavailable` | yes | Spend Guard is on and cannot use its store, so it refuses model requests |
+| `provider_failures` | no | A provider had many failures, and the proxy refuses its requests for a short time. This includes the time when one request tests the provider |
 | `provider_rate_limits` | no | A provider had many rate limits, and the proxy refuses its requests for a short time |
 | `ledger_rows_lost` | no | The ledger lost a request in the last 10 minutes |
 | `memory_guard_stopped` | no | The memory guard is on and does not run |

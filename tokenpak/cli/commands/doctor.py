@@ -117,9 +117,9 @@ def _proxy_get(path: str, port: int | None = None, timeout: int = 3) -> dict[str
         return None
 
 
-def _proxy_problems(port: int) -> list[tuple[str, str]]:
+def _proxy_problems(proxy_base: str) -> list[tuple[str, str]]:
     """Code and message of each problem in ``GET /ready``. Older proxies have none."""
-    url = f"http://127.0.0.1:{port}/ready"
+    url = f"{proxy_base}/ready"
     try:
         try:
             with urllib.request.urlopen(url, timeout=3) as response:
@@ -1142,7 +1142,7 @@ def run_doctor(
                     f"requests_errors={requests_errors} is_degraded={is_degraded}"
                 ),
             )
-            for code, message in _proxy_problems(proxy_port):
+            for code, message in _proxy_problems(f"http://127.0.0.1:{proxy_port}"):
                 _record("proxy_ready", "warn", f"Proxy problem       {message}", detail=code)
         else:
             _record(
