@@ -87,13 +87,13 @@ def proxy_domain(tmp_path, monkeypatch):
         transport=httpx.MockTransport(transport)
     )
 
-    def send(*, stream=False):
+    def send(*, stream=False, text="synthetic input"):
         raw = json.dumps(
             {
                 "model": MODEL,
                 "max_tokens": 16,
                 "stream": stream,
-                "messages": [{"role": "user", "content": "synthetic input"}],
+                "messages": [{"role": "user", "content": text}],
             }
         ).encode()
         handler = object.__new__(server._ProxyHandler)
@@ -149,3 +149,13 @@ def test_incomplete_or_failed_response_does_not_create_anchor(proxy_domain, fail
     assert status == (200 if failure == "partial" else 400), response
     assert len(received) == 1
     assert usage_anchor.projection_floor(raw, MODEL, "fixture") == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_compacted_conversation_is_not_refused(proxy_domain, stream):
+    """The provider counted 1000 of 1000 tokens; a summary of it is small again."""
+    send, received, _ = proxy_domain
+    assert send(stream=stream)[0] == 200
+    status, response, _ = send(stream=stream, text="Summary of the conversation so far")
+    assert status == 200, response
+    assert len(received) == 2

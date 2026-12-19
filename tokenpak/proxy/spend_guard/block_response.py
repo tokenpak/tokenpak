@@ -71,20 +71,24 @@ HTTP_ESTIMATE = 200
 def block(decision: PreflightDecision, pending: PendingRequest | None = None) -> bytes:
     """Describe a block, offering approval only when it can release the request."""
     risk = decision.risk
+    message = (
+        "TIP Spend Guard blocked this request before provider send. "
+        "Reply 'yes' to proceed, 'no' to cancel, or prepend "
+        "'[TIP: allow=once]' to bypass."
+        if decision.requires_approval
+        else "TIP Spend Guard blocked this request before provider send. "
+        "The configured limit cannot be overridden by approval. "
+        "Reduce the request or wait for usage to fall below the limit."
+    )
+    if risk and risk.unreadable_input_tokens:
+        message += (
+            f" {risk.unreadable_input_tokens:,} of the projected input tokens are an allowance"
+            " for files or images whose size the request does not show."
+        )
     payload = {
         "error": {
             "type": ERR_BLOCKED,
-            "message": (
-                "TIP Spend Guard blocked this request before provider send. "
-                "Reply 'yes' to proceed, 'no' to cancel, or prepend "
-                "'[TIP: allow=once]' to bypass."
-            )
-            if decision.requires_approval
-            else (
-                "TIP Spend Guard blocked this request before provider send. "
-                "The configured limit cannot be overridden by approval. "
-                "Reduce the request or wait for usage to fall below the limit."
-            ),
+            "message": message,
             "reason": decision.reason,
             "threshold_hit": decision.threshold_hit,
             "projected_input_tokens": risk.projected_input_tokens if risk else None,
