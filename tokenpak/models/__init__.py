@@ -38,6 +38,7 @@ __all__ = [
     "get_tier",
     "get_model_costs",
     "get_pricing",
+    "estimate_cost",
     "translate_model",
     "detect_provider",
     "get_cheaper_alternative",
@@ -106,6 +107,68 @@ def get_pricing(model: str) -> ModelInfo | None:
     if not model:
         return None
     return get_registry().resolve(model)
+
+
+#: USD per million tokens for a request without a model name.
+_DEFAULT_INPUT_RATE = 3.0
+_DEFAULT_OUTPUT_RATE = 15.0
+
+
+def estimate_cost(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+    cache_write_multiple: float | None = None,
+) -> float:
+    """
+    Estimate cost for a request in dollars.
+
+    Args:
+        model: Model name (e.g., "claude-sonnet-4-5")
+        input_tokens: Number of input tokens of one request, cached ones included
+        output_tokens: Number of output tokens
+        cache_read_tokens: Tokens read from cache
+        cache_creation_tokens: Tokens written to cache
+        cache_write_multiple: Price of a cache write as a multiple of the input price.
+            It depends on the lifetime of the cache. Without it, the catalog price counts.
+
+    Returns:
+        Estimated cost in dollars
+    """
+    # Resolve the same catalog entry for input, output, and cache prices.
+    pricing = get_pricing(model) if model else None
+    if pricing is not None:
+        pricing = pricing.for_prompt(input_tokens)
+    input_rate = pricing.input_per_mtok if pricing is not None else _DEFAULT_INPUT_RATE
+    output_rate = pricing.output_per_mtok if pricing is not None else _DEFAULT_OUTPUT_RATE
+    # An explicit cache price takes precedence, including an explicit zero.
+    # Keep legacy estimates when the registry has no corresponding absolute.
+    cache_read_rate = (
+        pricing.cache_read_per_mtok
+        if pricing is not None and pricing.cache_read_per_mtok is not None
+        else input_rate * 0.1
+    )
+    cache_write_rate = (
+        pricing.cache_write_per_mtok
+        if pricing is not None and pricing.cache_write_per_mtok is not None
+        else input_rate * 1.25
+    )
+    if cache_write_multiple is not None:
+        cache_write_rate = input_rate * cache_write_multiple
+
+    # Calculate regular input (excluding cache tokens)
+    regular_input = max(0, input_tokens - cache_read_tokens - cache_creation_tokens)
+
+    # Apply costs
+    input_cost = regular_input * input_rate
+    cache_read_cost = cache_read_tokens * cache_read_rate
+    cache_creation_cost = cache_creation_tokens * cache_write_rate
+    output_cost = output_tokens * output_rate
+
+    total = (input_cost + cache_read_cost + cache_creation_cost + output_cost) / 1_000_000
+    return total
 
 
 def translate_model(model_id: str, provider: str) -> str:

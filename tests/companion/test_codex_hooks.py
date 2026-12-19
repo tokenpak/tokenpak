@@ -1,7 +1,8 @@
 """Codex-side hook tests (audit deltas hooks #3 + hooks #5 + hooks #1).
 
 Mirrors the shape of tests/companion/test_hooks.py but targets the
-Codex-side bash hooks under tokenpak/companion/codex/.
+Codex-side hooks under tokenpak/companion/codex/. Each test runs the command
+that hooks.json gives to Codex, in the way that Codex runs it.
 
 Covered audit deltas:
 
@@ -19,29 +20,18 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
+import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
 
 from tokenpak.companion.codex import hooks as codex_hooks
 
-_SQLITE3_CLI = shutil.which("sqlite3")
-_requires_sqlite3 = pytest.mark.skipif(
-    _SQLITE3_CLI is None,
-    reason="sqlite3 CLI not installed; bash hooks degrade to no-op for db ops",
-)
-
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_CODEX_DIR = _REPO_ROOT / "tokenpak" / "companion" / "codex"
-_CODEX_BASH_HOOK = str(_CODEX_DIR / "hooks_pre_send.sh")
-_SESSION_START_HOOK = str(_CODEX_DIR / "hooks_session_start.sh")
-_PRE_TOOL_USE_HOOK = str(_CODEX_DIR / "hooks_pre_tool_use.sh")
-_POST_TOOL_USE_HOOK = str(_CODEX_DIR / "hooks_post_tool_use.sh")
-_STOP_HOOK = str(_CODEX_DIR / "hooks_stop.sh")
 _FIXTURES = _REPO_ROOT / "tests" / "fixtures" / "codex"
 
 _SIX_FIELD_INPUT = {
@@ -62,48 +52,51 @@ def _make_transcript(path: Path, size_bytes: int = 5000) -> Path:
     return path
 
 
-def _run_codex_bash_hook(
-    hook_input: dict,
+def _run_hook(
+    event: str,
+    payload: str,
     tmp_path: Path,
     extra_env: dict | None = None,
 ) -> subprocess.CompletedProcess:
+    """Run one hook as Codex does: ``cmd /C`` on Windows, ``sh -lc`` elsewhere."""
+    (entry,) = codex_hooks.generate_hooks_json()["hooks"][event][0]["hooks"]
+    command = entry["command"]
     env = os.environ.copy()
     env["TOKENPAK_COMPANION_ENABLED"] = "1"
     env["TOKENPAK_COMPANION_JOURNAL_DIR"] = str(tmp_path)
+    env["TOKENPAK_COMPANION_PYTHON"] = sys.executable  # as `tokenpak codex` sets it
+    env["TOKENPAK_COMPANION_ASYNC_FLUSH"] = "0"
+    env["PYTHONPATH"] = str(_REPO_ROOT)
+    env.pop("TOKENPAK_COMPANION_BUDGET", None)
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["bash", _CODEX_BASH_HOOK],
-        input=json.dumps(hook_input),
+        f'cmd /C "{command}"' if os.name == "nt" else ["/bin/sh", "-lc", command],
+        input=payload.encode(),
         capture_output=True,
-        text=True,
-        timeout=15,
-        cwd=_REPO_ROOT,
+        timeout=30,
+        cwd=tmp_path,
         env=env,
     )
 
 
-def _run_script(
-    script: str,
-    fixture_name: str,
-    tmp_path: Path,
-    extra_env: dict | None = None,
-) -> subprocess.CompletedProcess:
-    env = os.environ.copy()
-    env["TOKENPAK_COMPANION_ENABLED"] = "1"
-    env["TOKENPAK_COMPANION_JOURNAL_DIR"] = str(tmp_path)
-    if extra_env:
-        env.update(extra_env)
-    payload = (_FIXTURES / fixture_name).read_text()
-    return subprocess.run(
-        ["bash", script],
-        input=payload,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        cwd=_REPO_ROOT,
-        env=env,
-    )
+def _run_prompt(hook_input: dict, tmp_path: Path, extra_env: dict | None = None):
+    result = _run_hook("UserPromptSubmit", json.dumps(hook_input), tmp_path, extra_env)
+    return _Text(result)
+
+
+class _Text:
+    """The result of a hook as text."""
+
+    def __init__(self, result: subprocess.CompletedProcess) -> None:
+        self.returncode = result.returncode
+        self.stdout = result.stdout.decode()
+        self.stderr = result.stderr.decode()
+
+
+def _run_fixture(event: str, fixture_name: str, tmp_path: Path, extra_env: dict | None = None):
+    payload = (_FIXTURES / fixture_name).read_text(encoding="utf-8")
+    return _Text(_run_hook(event, payload, tmp_path, extra_env))
 
 
 def _seed_journal_db(tmp_path: Path) -> Path:
@@ -175,12 +168,12 @@ def _seed_budget_db(tmp_path: Path, daily_cost: float) -> Path:
 # ──────────────────────────────────────────────────────────────
 
 
-def test_codex_bash_hook_block_outputs_json_decision(tmp_path):
+def test_codex_prompt_hook_block_outputs_json_decision(tmp_path):
     transcript_path = tmp_path / "session.jsonl"
     _make_transcript(transcript_path, size_bytes=200_000)
     hook_input = dict(_SIX_FIELD_INPUT)
     hook_input["transcript_path"] = str(transcript_path)
-    result = _run_codex_bash_hook(
+    result = _run_prompt(
         hook_input,
         tmp_path=tmp_path,
         extra_env={"TOKENPAK_COMPANION_BUDGET": "0.0001"},
@@ -192,12 +185,12 @@ def test_codex_bash_hook_block_outputs_json_decision(tmp_path):
     assert "budget" in decision["hookSpecificOutput"]["reason"].lower()
 
 
-def test_codex_bash_hook_block_stderr_preserved(tmp_path):
+def test_codex_prompt_hook_block_stderr_preserved(tmp_path):
     transcript_path = tmp_path / "session.jsonl"
     _make_transcript(transcript_path, size_bytes=200_000)
     hook_input = dict(_SIX_FIELD_INPUT)
     hook_input["transcript_path"] = str(transcript_path)
-    result = _run_codex_bash_hook(
+    result = _run_prompt(
         hook_input,
         tmp_path=tmp_path,
         extra_env={"TOKENPAK_COMPANION_BUDGET": "0.0001"},
@@ -206,12 +199,12 @@ def test_codex_bash_hook_block_stderr_preserved(tmp_path):
     assert "budget" in result.stderr.lower()
 
 
-def test_codex_bash_hook_allow_no_budget(tmp_path):
+def test_codex_prompt_hook_allow_no_budget(tmp_path):
     transcript_path = tmp_path / "session.jsonl"
     _make_transcript(transcript_path, size_bytes=20_000)
     hook_input = dict(_SIX_FIELD_INPUT)
     hook_input["transcript_path"] = str(transcript_path)
-    result = _run_codex_bash_hook(hook_input, tmp_path=tmp_path)
+    result = _run_prompt(hook_input, tmp_path=tmp_path)
     assert result.returncode == 0
     assert result.stdout.strip() == ""
 
@@ -273,26 +266,25 @@ def test_generate_hooks_json_includes_all_five_events():
 
 
 def test_session_start_hook_emits_banner_on_startup(tmp_path):
-    result = _run_script(_SESSION_START_HOOK, "hook_session_start_startup.json", tmp_path)
+    result = _run_fixture("SessionStart", "hook_session_start_startup.json", tmp_path)
     assert result.returncode == 0
     assert "tokenpak" in result.stderr.lower()
     assert "startup" in result.stderr.lower()
 
 
 def test_session_start_hook_emits_banner_on_resume(tmp_path):
-    result = _run_script(_SESSION_START_HOOK, "hook_session_start_resume.json", tmp_path)
+    result = _run_fixture("SessionStart", "hook_session_start_resume.json", tmp_path)
     assert result.returncode == 0
     assert "resume" in result.stderr.lower()
 
 
 def test_session_start_hook_is_quiet_on_clear(tmp_path):
-    result = _run_script(_SESSION_START_HOOK, "hook_session_start_clear.json", tmp_path)
+    result = _run_fixture("SessionStart", "hook_session_start_clear.json", tmp_path)
     assert result.returncode == 0
     assert result.stdout.strip() == ""
     assert result.stderr.strip() == ""
 
 
-@_requires_sqlite3
 def test_session_start_hook_surfaces_prior_capsule(tmp_path):
     """If a prior session for this cwd has capsule_path, emit it via JSON."""
     db = _seed_journal_db(tmp_path)
@@ -304,14 +296,13 @@ def test_session_start_hook_surfaces_prior_capsule(tmp_path):
     )
     conn.commit()
     conn.close()
-    result = _run_script(_SESSION_START_HOOK, "hook_session_start_resume.json", tmp_path)
+    result = _run_fixture("SessionStart", "hook_session_start_resume.json", tmp_path)
     assert result.returncode == 0
     payload = json.loads(result.stdout.strip())
     assert "/tmp/cap.json" in payload["systemMessage"]
     assert payload["continue"] is True
 
 
-@_requires_sqlite3
 def test_session_start_hook_does_not_surface_prior_capsule_on_clear(tmp_path):
     """`/clear` must not inject hook output that can disrupt the TUI redraw."""
     db = _seed_journal_db(tmp_path)
@@ -323,16 +314,15 @@ def test_session_start_hook_does_not_surface_prior_capsule_on_clear(tmp_path):
     )
     conn.commit()
     conn.close()
-    result = _run_script(_SESSION_START_HOOK, "hook_session_start_clear.json", tmp_path)
+    result = _run_fixture("SessionStart", "hook_session_start_clear.json", tmp_path)
     assert result.returncode == 0
     assert result.stdout.strip() == ""
     assert result.stderr.strip() == ""
 
 
-@_requires_sqlite3
 def test_session_start_hook_journals_when_db_present(tmp_path):
     db = _seed_journal_db(tmp_path)
-    result = _run_script(_SESSION_START_HOOK, "hook_session_start_startup.json", tmp_path)
+    result = _run_fixture("SessionStart", "hook_session_start_startup.json", tmp_path)
     assert result.returncode == 0
     conn = sqlite3.connect(str(db))
     rows = conn.execute(
@@ -351,17 +341,16 @@ def test_session_start_hook_journals_when_db_present(tmp_path):
 
 def test_pre_tool_use_hook_allows_when_no_budget(tmp_path):
     _seed_journal_db(tmp_path)
-    result = _run_script(_PRE_TOOL_USE_HOOK, "hook_pre_tool_use_allow.json", tmp_path)
+    result = _run_fixture("PreToolUse", "hook_pre_tool_use_allow.json", tmp_path)
     assert result.returncode == 0
     assert result.stdout.strip() == ""
 
 
-@_requires_sqlite3
 def test_pre_tool_use_hook_blocks_when_over_budget(tmp_path):
     _seed_journal_db(tmp_path)
     _seed_budget_db(tmp_path, daily_cost=1.0)
-    result = _run_script(
-        _PRE_TOOL_USE_HOOK,
+    result = _run_fixture(
+        "PreToolUse",
         "hook_pre_tool_use_budget_block.json",
         tmp_path,
         extra_env={"TOKENPAK_COMPANION_BUDGET": "0.5"},
@@ -375,55 +364,33 @@ def test_pre_tool_use_hook_blocks_when_over_budget(tmp_path):
     assert "budget" in result.stderr.lower()
 
 
-@_requires_sqlite3
-def test_pre_tool_use_hook_journals_trace_stamp(tmp_path):
-    db = _seed_journal_db(tmp_path)
-    result = _run_script(_PRE_TOOL_USE_HOOK, "hook_pre_tool_use_allow.json", tmp_path)
-    assert result.returncode == 0
-    # The trace stamp insert is best-effort and runs in the background;
-    # poll briefly so a slow runner doesn't race the test.
-    import time
-
-    for _ in range(20):
-        conn = sqlite3.connect(str(db))
-        rows = conn.execute(
-            "SELECT content FROM entries WHERE session_id = ?",
-            ("fixture-pre-tool-allow",),
-        ).fetchall()
-        conn.close()
-        if rows:
-            break
-        time.sleep(0.05)
-    assert rows, "PreToolUse should have stamped a journal entry"
-    assert any("pre_tool" in r[0] for r in rows)
-
-
 # ──────────────────────────────────────────────────────────────
 # hooks #1 — PostToolUse fixture replay.
 # ──────────────────────────────────────────────────────────────
 
 
-@_requires_sqlite3
-def test_post_tool_use_hook_journals_token_out(tmp_path):
+@pytest.mark.parametrize(
+    "event, fixture",
+    [
+        ("PreToolUse", "hook_pre_tool_use_allow.json"),
+        ("PostToolUse", "hook_post_tool_use_basic.json"),
+    ],
+)
+def test_a_tool_call_adds_no_line_to_the_journal(tmp_path, event, fixture):
+    # journal_read returns the newest lines, and tool calls would hide the notes.
     db = _seed_journal_db(tmp_path)
-    result = _run_script(_POST_TOOL_USE_HOOK, "hook_post_tool_use_basic.json", tmp_path)
-    assert result.returncode == 0
-    assert result.stdout.strip() == ""  # no hard-cap by default
+    result = _run_fixture(event, fixture, tmp_path)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
     conn = sqlite3.connect(str(db))
-    rows = conn.execute(
-        "SELECT content FROM entries WHERE session_id = ?",
-        ("fixture-post-tool-basic",),
-    ).fetchall()
+    rows = conn.execute("SELECT content FROM entries").fetchall()
     conn.close()
-    assert rows, "PostToolUse should have written a journal entry"
-    assert any("post_tool" in r[0] for r in rows)
-    assert any("tokens out" in r[0] for r in rows)
+    assert rows == []
 
 
 def test_post_tool_use_hook_hardcap_emits_additional_context(tmp_path):
     _seed_journal_db(tmp_path)
-    result = _run_script(
-        _POST_TOOL_USE_HOOK,
+    result = _run_fixture(
+        "PostToolUse",
         "hook_post_tool_use_over_budget.json",
         tmp_path,
         extra_env={"TOKENPAK_COMPANION_RESPONSE_HARDCAP_TOKENS": "10"},
@@ -436,32 +403,27 @@ def test_post_tool_use_hook_hardcap_emits_additional_context(tmp_path):
 
 
 # ──────────────────────────────────────────────────────────────
-# Stop hook timeout regression.
+# Stop hook while another program holds the databases.
 # ──────────────────────────────────────────────────────────────
 
 
-def test_stop_hook_bounds_slow_sqlite(tmp_path):
-    """Stop must exit 0 even when sqlite is slow or wedged."""
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_sqlite = fake_bin / "sqlite3"
-    fake_sqlite.write_text("#!/usr/bin/env bash\nsleep 20\n")
-    fake_sqlite.chmod(0o755)
-    (tmp_path / "journal.db").touch()
-    (tmp_path / "budget.db").touch()
-
-    result = _run_script(
-        _STOP_HOOK,
-        "hook_stop_basic.json",
-        tmp_path,
-        extra_env={
-            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
-            "TOKENPAK_COMPANION_SQLITE_TIMEOUT_SECONDS": "1",
-        },
-    )
-
+def test_stop_hook_ends_while_another_writer_holds_the_databases(tmp_path):
+    """Stop must exit 0 before Codex ends it (15 s)."""
+    holders = []
+    for name in ("journal.db", "budget.db"):
+        conn = sqlite3.connect(str(tmp_path / name))
+        conn.execute("CREATE TABLE held (x)")
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        holders.append(conn)
+    started = time.monotonic()
+    result = _run_fixture("Stop", "hook_stop_basic.json", tmp_path)
+    elapsed = time.monotonic() - started
+    for conn in holders:
+        conn.close()
     assert result.returncode == 0
     assert "session closeout" in result.stderr
+    assert elapsed < 14
 
 
 # ──────────────────────────────────────────────────────────────

@@ -38,6 +38,7 @@ SHIPPED_NAMES = {
     "tokenpak/companion/codex/hooks_pre_tool_use.sh",
     "tokenpak/companion/codex/hooks_post_tool_use.sh",
     "tokenpak/companion/codex/hooks_stop.sh",
+    "tokenpak/companion/codex/hooks_run.sh",
     "tokenpak/companion/codex/skills/example-skill/SKILL.md",
 }
 
@@ -144,12 +145,13 @@ def test_companion_data_present_passes_for_wheel_and_sdist():
         "tokenpak/companion/codex/hooks_pre_tool_use.sh",
         "tokenpak/companion/codex/hooks_post_tool_use.sh",
         "tokenpak/companion/codex/hooks_stop.sh",
+        "tokenpak/companion/codex/hooks_run.sh",
     ],
 )
 def test_missing_codex_hook_script_fails(hook_script):
-    # Each of the five Codex hook entrypoints is individually required: a
-    # wheel missing any one of them makes that hook exit 127 on clean
-    # installs, so the gate must name the exact missing file.
+    # Each of the five Codex hook entrypoints, and the script that they share,
+    # is individually required: a wheel missing any one of them makes hooks
+    # fail on clean installs, so the gate must name the exact missing file.
     with pytest.raises(AssertionError) as excinfo:
         cdc._assert_required_companion_data(SHIPPED_NAMES - {hook_script}, "wheel")
     assert hook_script in str(excinfo.value)
@@ -168,7 +170,7 @@ def test_missing_companion_glob_fails(glob):
     assert glob in msg or "companion runtime files" in msg
 
 
-def test_companion_required_files_cover_all_five_hooks():
+def test_companion_required_files_cover_all_codex_hook_scripts():
     hooks = {
         n for n in cdc.REQUIRED_COMPANION_FILES if n.startswith("tokenpak/companion/codex/hooks_")
     }
@@ -178,6 +180,7 @@ def test_companion_required_files_cover_all_five_hooks():
         "tokenpak/companion/codex/hooks_pre_tool_use.sh",
         "tokenpak/companion/codex/hooks_post_tool_use.sh",
         "tokenpak/companion/codex/hooks_stop.sh",
+        "tokenpak/companion/codex/hooks_run.sh",
     }
 
 
