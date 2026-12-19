@@ -89,7 +89,7 @@ MIN_CELL_SESSIONS = 20
 MIN_SCORED_POINTS = 20
 #: Corpus closure proxy: session inactivity, never verified task completion.
 COMPLETION_IDLE_SECONDS = 6 * 3600
-#: Turn-index ceiling; deeper turns share the last bucket.
+#: The evidence covers no deeper turns.
 KMAX = 15
 #: Neighbor window when gathering samples for a turn index.
 K_WINDOW = 1
@@ -686,10 +686,9 @@ def cell_readiness_time(
 
 
 def _nearest_bucket(table: Mapping[int, object], k: int) -> int | None:
-    if not table:
+    if not table or k > KMAX:
         return None
-    kk = min(k, KMAX)
-    return min(table, key=lambda p: abs(p - kk))
+    return min(table, key=lambda p: abs(p - k))
 
 
 def _inert(status: TimeForecastStatus, *, cell: TimeForecastCell) -> TimeForecast:

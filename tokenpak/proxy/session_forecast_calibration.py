@@ -14,6 +14,9 @@ is the part that made its numbers honest:
   so the band's label is made true by construction rather than asserted;
 - cells (model × effort) partially pool toward the global sample with a
   strength that fades as the cell's own history deepens;
+- turns are compared by depth: each early turn with its neighbors, and later
+  turns in buckets that grow with the depth, so a long session is compared
+  with long sessions;
 - coverage is MEASURED by a walk-forward replay over the cell's own history
   (fit strictly on the past, score strictly on the future) and reported as
   observed coverage — a band whose measured coverage drifts is reported
@@ -33,9 +36,11 @@ import logging
 import math
 import sqlite3
 import threading
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import cached_property
+from itertools import accumulate, pairwise
 from typing import Sequence, TypeVar
 
 from tokenpak.core.contracts.session_economics import (
@@ -67,9 +72,20 @@ MIN_CELL_SESSIONS = 20
 MIN_SCORED_POINTS = 20
 #: Corpus closure proxy: session inactivity, never verified task completion.
 COMPLETION_IDLE_SECONDS = 6 * 3600
-#: Turn-index ceiling; deeper turns share the last bucket.
+#: Up to this turn, a bucket starts at each turn.
 KMAX = 15
-#: Neighbor window when gathering samples for a turn index.
+#: Deeper buckets grow by a quarter each: how much of a session remains depends
+#: on how many times longer it can still get.
+_BUCKET_STARTS = [*range(1, KMAX + 1)]
+while _BUCKET_STARTS[-1] < 10_000:
+    _BUCKET_STARTS.append(math.ceil(_BUCKET_STARTS[-1] * 1.25))
+#: One session gives a bucket at most this many samples, so that a very long
+#: session does not count as many.
+BUCKET_SAMPLES = 4
+#: A bucket needs this many sessions of the cell. Deeper turns use the last one
+#: that has them.
+MIN_BUCKET_SESSIONS = 8
+#: Neighbor window, in buckets, when gathering samples for a turn index.
 K_WINDOW = 1
 #: Partial-pooling strength (in samples) toward the global pool.
 POOL_STRENGTH = 24.0
@@ -184,6 +200,18 @@ class HistorySession:
             round(self.total, 3),
             tuple(round(c, 3) for c in self.turn_costs),
         )
+
+    @cached_property
+    def samples(self) -> tuple[tuple[int, float], ...]:
+        """(bucket, y) of the sampled turns; y = log remaining multiplier."""
+        out: list[tuple[int, float]] = []
+        total = self.total
+        # Stop before the final turn: nothing remains there, a degenerate sample.
+        for k, spent in enumerate(accumulate(self.turn_costs[:-1]), start=1):
+            bucket = _SAMPLED_TURNS.get(k)
+            if bucket is not None and spent > 0:
+                out.append((bucket, math.log(max(total / spent, 1.0))))
+        return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -562,32 +590,42 @@ def _cell_key(model: str, effort: str) -> tuple[str, str]:
     return (model.strip() or "unknown", effort.strip() or "unknown")
 
 
-def _session_kys(s: HistorySession) -> tuple[tuple[int, float], ...]:
-    """One session's (turn-index, y) samples; y = log remaining multiplier."""
-    out: list[tuple[int, float]] = []
-    total = s.total
-    spent = 0.0
-    # Stop before the final turn: nothing remains there, a degenerate sample.
-    for k, cost in enumerate(s.turn_costs[: min(s.turns - 1, KMAX)], start=1):
-        spent += cost
-        if spent <= 0:
-            continue
-        out.append((k, math.log(max(total / spent, 1.0))))
-    return tuple(out)
+def _sampled_turns() -> dict[int, int]:
+    """The bucket of each turn that gives a sample."""
+    turns = {}
+    for bucket, (start, after) in enumerate(pairwise(_BUCKET_STARTS), start=1):
+        for part in range(BUCKET_SAMPLES):
+            turns[start + (after - start) * part // BUCKET_SAMPLES] = bucket
+    return turns
+
+
+_SAMPLED_TURNS = _sampled_turns()
+
+
+def _deepest_bucket(cell_sessions: Sequence[HistorySession]) -> int:
+    """The last bucket that enough sessions of a cell reached."""
+    lengths = sorted((s.turns for s in cell_sessions), reverse=True)
+    if len(lengths) < MIN_BUCKET_SESSIONS:
+        return KMAX
+    return max(KMAX, bisect_right(_BUCKET_STARTS, lengths[MIN_BUCKET_SESSIONS - 1]))
+
+
+def _bucket(k: int, deepest: int) -> int:
+    """The bucket of a turn."""
+    return min(bisect_right(_BUCKET_STARTS, k), deepest)
 
 
 def _samples(sessions: Sequence[HistorySession]) -> list[tuple[int, float]]:
-    """(turn-index, y) samples across sessions (order-preserving)."""
+    """(bucket, y) samples across sessions (order-preserving)."""
     out: list[tuple[int, float]] = []
     for s in sessions:
-        out.extend(_session_kys(s))
+        out.extend(s.samples)
     return out
 
 
-def _near(samples: Sequence[tuple[int, float]], k: int) -> list[float]:
-    kk = min(k, KMAX)
-    lo, hi = kk - K_WINDOW, kk + K_WINDOW
-    return [y for sk, y in samples if lo <= sk <= hi]
+def _near(samples: Sequence[tuple[int, float]], bucket: int) -> list[float]:
+    lo, hi = bucket - K_WINDOW, bucket + K_WINDOW
+    return [y for sampled, y in samples if lo <= sampled <= hi]
 
 
 def _prior_near(k: int) -> list[float]:
@@ -640,6 +678,7 @@ def _conformal_band(
     else:
         alpha = 1.0 - target
         lo_q, hi_q = alpha / 2.0, 1.0 - alpha / 2.0
+    train = sorted(train)  # once for both quantiles
     lo = 0.0 if one_sided else _quantile(train, lo_q)
     hi = _quantile(train, hi_q)
     if calib:
@@ -676,9 +715,10 @@ def _band_for(
     one_sided: bool = False,
 ) -> _Band | None:
     train_s, calib_s = _split(cell_sessions)
-    cell_train = _near(_samples(train_s), k)
-    cell_calib = _near(_samples(calib_s), k)
-    pool = _near(_samples(pool_sessions), k)
+    bucket = _bucket(k, _deepest_bucket(cell_sessions))
+    cell_train = _near(_samples(train_s), bucket)
+    cell_calib = _near(_samples(calib_s), bucket)
+    pool = _near(_samples(pool_sessions), bucket)
     base = _pooled(cell_train, pool, _prior_near(k))
     if len(base) < 6:
         return None
@@ -688,7 +728,7 @@ def _band_for(
 class _StepBands:
     """Per-walk-forward-step band table over precomputed prefix samples.
 
-    Assembles the train/calibration pools for a step ONCE (per turn index,
+    Assembles the train/calibration pools for a step ONCE (per bucket,
     from per-session sample tuples) and answers band queries from them —
     identical mathematics to :func:`_band_for`, restructured so the replay
     is linear in samples instead of rescanning the prefix for every scored
@@ -701,30 +741,29 @@ class _StepBands:
         pool_near_by_k: Sequence[list[float]],
     ) -> None:
         train_s, calib_s = _split(list(prefix))
-        self._train_by_k: list[list[float]] = [[] for _ in range(KMAX + 1)]
-        self._calib_by_k: list[list[float]] = [[] for _ in range(KMAX + 1)]
+        self._deepest = _deepest_bucket(prefix)
+        self._train_by_k: list[list[float]] = [[] for _ in range(len(_BUCKET_STARTS) + 1)]
+        self._calib_by_k: list[list[float]] = [[] for _ in range(len(_BUCKET_STARTS) + 1)]
         for s in train_s:
-            for sk, y in _session_kys(s):
-                self._train_by_k[min(sk, KMAX)].append(y)
+            for bucket, y in s.samples:
+                self._train_by_k[bucket].append(y)
         for s in calib_s:
-            for sk, y in _session_kys(s):
-                self._calib_by_k[min(sk, KMAX)].append(y)
+            for bucket, y in s.samples:
+                self._calib_by_k[bucket].append(y)
         self._pool_near_by_k = pool_near_by_k
         self._memo: dict[tuple[int, float, bool], _Band | None] = {}
 
-    def _near(self, by_k: Sequence[list[float]], k: int) -> list[float]:
-        kk = min(k, KMAX)
-        out: list[float] = []
-        for b in range(max(1, kk - K_WINDOW), min(KMAX, kk + K_WINDOW) + 1):
-            out.extend(by_k[b])
-        return out
+    def _near(self, by_k: Sequence[list[float]], bucket: int) -> list[float]:
+        near = by_k[max(1, bucket - K_WINDOW) : bucket + K_WINDOW + 1]
+        return [y for samples in near for y in samples]
 
     def band(self, k: int, target: float, *, one_sided: bool = False) -> _Band | None:
-        key = (min(k, KMAX), target, one_sided)
+        bucket = _bucket(k, self._deepest)
+        key = (bucket, target, one_sided)
         if key not in self._memo:
-            cell_train = self._near(self._train_by_k, k)
-            cell_calib = self._near(self._calib_by_k, k)
-            base = _pooled(cell_train, self._pool_near_by_k[min(k, KMAX)], _prior_near(k))
+            cell_train = self._near(self._train_by_k, bucket)
+            cell_calib = self._near(self._calib_by_k, bucket)
+            base = _pooled(cell_train, self._pool_near_by_k[bucket], _prior_near(k))
             self._memo[key] = (
                 None
                 if len(base) < 6
@@ -744,7 +783,7 @@ class _ReplayMeasurement:
 
 
 def _pool_near_table(pool_sessions: Sequence[HistorySession]) -> list[list[float]]:
-    """Per-turn-index pool sample lists in DEPLOYED (session-major) order.
+    """Per-bucket pool sample lists in DEPLOYED (session-major) order.
 
     Order matters here and nowhere else in the replay: ``_pooled`` borrows an
     order-sensitive prefix of the pool list, so the replay must assemble pool
@@ -754,12 +793,12 @@ def _pool_near_table(pool_sessions: Sequence[HistorySession]) -> list[list[float
     feed order-insensitive quantiles.) The equivalence regression test pins
     band-level equality against the live path on a pooled corpus.
     """
-    near: list[list[float]] = [[] for _ in range(KMAX + 1)]
+    last = len(_BUCKET_STARTS)
+    near: list[list[float]] = [[] for _ in range(last + 1)]
     for s in pool_sessions:
-        for sk, y in _session_kys(s):
-            bucket = min(sk, KMAX)
-            for k in range(max(1, bucket - K_WINDOW), min(KMAX, bucket + K_WINDOW) + 1):
-                near[k].append(y)
+        for sampled, y in s.samples:
+            for bucket in range(max(1, sampled - K_WINDOW), min(last, sampled + K_WINDOW) + 1):
+                near[bucket].append(y)
     return near
 
 
@@ -771,7 +810,8 @@ def _replay(
 
     Fit strictly on the past, score strictly on the future; the tail figure
     restricts SCORING to the most recent ``RECENT_WINDOW`` sessions while
-    still fitting on all prior history — the drift instrument.
+    still fitting on all prior history — the drift instrument. The scored turns
+    are the sampled ones, at every depth.
     """
     pool_near = _pool_near_table(pool_sessions)
     first_tail = max(0, len(cell_sessions) - RECENT_WINDOW)
@@ -780,10 +820,8 @@ def _replay(
         step = _StepBands(cell_sessions[:i], pool_near)
         for j, s in enumerate(cell_sessions[i : i + WF_BLOCK], start=i):
             total = s.total
-            spent = 0.0
-            for k, cost in enumerate(s.turn_costs, start=1):
-                spent += cost
-                if k >= s.turns or k > KMAX or spent <= 0:
+            for k, spent in enumerate(accumulate(s.turn_costs[:-1]), start=1):
+                if k not in _SAMPLED_TURNS or spent <= 0:
                     continue
                 b50 = step.band(k, TARGET_50)
                 if b50 is not None:
@@ -1067,9 +1105,10 @@ def _predicted_block(
     ):
         return NumericValue.unavailable("binding runway or burn is unavailable", unit="probability")
     limit_remaining = float(runway.turns) * float(burn_tokens_per_turn)
-    ys = _near(_samples(fit_cell), turn_index)
+    bucket = _bucket(turn_index, _deepest_bucket(fit_cell))
+    ys = _near(_samples(fit_cell), bucket)
     weight = POOL_STRENGTH / (len(ys) + POOL_STRENGTH)
-    borrow = _near(_samples(pool), turn_index)
+    borrow = _near(_samples(pool), bucket)
     ys = ys + borrow[: int(round(weight * min(len(borrow), 48)))]
     if len(ys) < 8:
         return NumericValue.unavailable(

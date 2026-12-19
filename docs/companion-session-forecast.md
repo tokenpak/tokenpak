@@ -85,6 +85,9 @@ does not backfill earlier traffic or invent missing usage measurements.
   calibration requirements still apply before forecasts appear.
 - `est` and `~` identify estimates. Remaining ranges carry their 50% interval
   label; the 90% ceiling appears when there is room.
+- Remaining ranges come from your finished sessions with the same model and effort
+  that were at least as long as this one is now. Sessions differ much in length, so
+  the range is wide.
 - `guard limit` is the estimated number of turns before a configured constraint,
   not the number of turns needed to finish your task.
 - `learning`, `no data`, and `unavailable` are real states. Subscription traffic
