@@ -8,17 +8,14 @@ source of conversation text; this writer never fabricates token or cost facts.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
 import re
 import sqlite3
-import stat
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 from uuid import UUID
 
 # Shell hooks execute this packaged file with the launcher's interpreter. Bind
@@ -26,17 +23,16 @@ from uuid import UUID
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from tokenpak.companion import _sqlite
+from tokenpak.companion import _session_file, _sqlite
 from tokenpak.companion.config import journal_write_dir
 from tokenpak.status.binding import valid_session
 
 MAX_TRANSCRIPT_BYTES = 1024 * 1024 * 1024
-MAX_LINE_BYTES = 4 * 1024 * 1024
-HOOK_READ_BYTES = 256 * 1024 * 1024
+MAX_LINE_BYTES = _session_file.MAX_LINE_BYTES
+HOOK_READ_BYTES = _session_file.HOOK_READ_BYTES
 # Only these events carry a turn or its usage. All other records can be large
 # (tool output, pictures, the text after a compaction) and stay unread.
 _EVENTS = {b"task_started", b"task_complete", b"token_count"}
-_YEAR_3000 = 32_503_680_000
 # Recognize only the native header shape; unknown shapes still go through the
 # bounded JSON parser.
 _CONTENT_RECORD = re.compile(
@@ -125,65 +121,35 @@ def read_transcript(
     """
     turns: list[dict] = []
     answers: list[dict] = []
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-    flags |= getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags), "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("Codex transcript must be a regular file")
-        head = hashlib.sha256(handle.readline(MAX_LINE_BYTES)).hexdigest()
-        if state is None or not _continues(handle, state, head):
-            state = {**_new_state(), "head": head}
-        else:
-            state = {**_new_state(), **copy.deepcopy(state)}
+    with _session_file.open_file(path) as handle:
+        place, goes_on = _session_file.start(handle, state)
+        known = copy.deepcopy(state) if state and goes_on else {}
+        state = {**_new_state(), **known, **place}
         if session_id is not None and state["session"] not in ("", session_id):
             raise ValueError("Codex transcript session does not match hook session")
-        if strict and info.st_size - state["offset"] > MAX_TRANSCRIPT_BYTES:
+        if strict and os.fstat(handle.fileno()).st_size - state["offset"] > MAX_TRANSCRIPT_BYTES:
             raise ValueError("Codex transcript exceeds journal recovery read limit")
-        handle.seek(state["offset"])
-        most = MAX_TRANSCRIPT_BYTES if strict else HOOK_READ_BYTES
-        bytes_read = 0
-        state["partial"] = False
-        while raw := handle.readline(MAX_LINE_BYTES + 1):
-            if bytes_read >= most:
-                state["partial"] = True
-                break
-            length = len(raw)
-            content = _CONTENT_RECORD.match(raw)
-            skip = content is not None and content[1] not in _EVENTS
-            if not skip and length > MAX_LINE_BYTES:
-                if strict:
-                    raise ValueError("Codex transcript line exceeds journal read limit")
-                skip = True
-            # Discard large tool/message bodies in bounded chunks. They cannot
-            # register a session or certify a completed native turn.
-            while skip and not raw.endswith(b"\n"):
-                raw = handle.readline(MAX_LINE_BYTES + 1)
-                if not raw:
-                    break
-                length += len(raw)
-            if not raw.endswith(b"\n"):
-                break  # The live writer may not have finished the final record.
-            bytes_read += length
-            if not skip:
-                try:
-                    _apply(json.loads(raw), state, turns, answers, session_id)
-                except (ValueError, TypeError, RecursionError):
-                    if strict or not state["session"]:
-                        raise  # Without its first record, a file has no owner.
-            state["offset"] += length
+        for line in _session_file.new_lines(
+            handle,
+            state,
+            _has_no_event,
+            most=MAX_TRANSCRIPT_BYTES if strict else HOOK_READ_BYTES,
+            longest=MAX_LINE_BYTES,
+            strict=strict,
+        ):
+            try:
+                _apply(json.loads(line), state, turns, answers, session_id)
+            except (ValueError, TypeError, RecursionError):
+                if strict or not state["session"]:
+                    raise  # Without its first record, a file has no owner.
     if not state["session"]:
         raise ValueError("Codex transcript has no matching native session metadata")
     return turns, answers, state
 
 
-def _continues(handle: BinaryIO, state: dict[str, Any], head: str) -> bool:
-    """Whether *state* belongs to this file. Codex can write a file anew, with more in it."""
-    offset = state.get("offset")
-    if state.get("head") != head or type(offset) is not int or offset < 1:
-        return False
-    handle.seek(offset - 1)
-    return handle.read(1) == b"\n"
+def _has_no_event(line: bytes) -> bool:
+    content = _CONTENT_RECORD.match(line)
+    return content is not None and content[1] not in _EVENTS
 
 
 def _apply(
@@ -220,7 +186,7 @@ def _apply(
             if parent not in state["ancestors"]:
                 state["ancestors"].append(parent)
         if payload.get("timestamp"):
-            state["started_at"] = _stamp(payload)
+            state["started_at"] = _session_file.time_of(payload.get("timestamp"))
         return
     if not state["session"]:
         return
@@ -257,7 +223,7 @@ def _apply(
             state["own_turns"] = [*state["own_turns"], turn_id][-_OWN_TURNS_KEPT:]
     elif event_type == "task_complete":
         if valid_session(turn_id) and current.get("turn_id") == turn_id:
-            turns.append({**current, "timestamp": _stamp(event)})
+            turns.append({**current, "timestamp": _session_file.time_of(event.get("timestamp"))})
     elif event_type == "token_count":
         info = payload.get("info")
         total = _usage(info.get("total_token_usage")) if isinstance(info, dict) else None
@@ -294,21 +260,11 @@ def _add_answer(
     if inherited or (state["forked"] and not current):
         return  # The parent session made and recorded this request.
     try:
-        stamp = _stamp(event)
+        stamp = _session_file.time_of(event.get("timestamp"))
     except ValueError:
         return
     model = model if isinstance(model, str) and model else current.get("model", "")
     answers.append({**counts, "model": model, "timestamp": stamp})
-
-
-def _stamp(record: dict) -> float:
-    value = record.get("timestamp")
-    if not isinstance(value, str):
-        raise ValueError("Codex transcript record has no time")
-    stamp = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    if not 0 <= stamp < _YEAR_3000:  # Windows has no local day for other times.
-        raise ValueError("Codex transcript record has a wrong time")
-    return stamp
 
 
 def transcript_turns(path: Path, session_id: str) -> tuple[list[dict], dict]:

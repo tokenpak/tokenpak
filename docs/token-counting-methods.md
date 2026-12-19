@@ -104,7 +104,8 @@ a report:
 
 - **`tokenpak/companion/hooks/pre_send.py`** — the pre-send hook's prompt-text
   branch deliberately avoids `tiktoken` to stay well under its latency
-  budget; the resulting estimate feeds the pre-send allow/block decision.
+  budget; the resulting estimate feeds the pre-send allow/block decision. The
+  conversation before the prompt has the provider's own token counts.
 - **`tokenpak/proxy/app_endpoints.py`**'s `/tokens/estimate` handler labels
   its fallback response `estimator: "chars-per-4-heuristic"` with an explicit
   user-facing note that the count is approximate — the disclosure pattern
@@ -131,10 +132,9 @@ be wasted work, or where multibyte correctness matters more than raw speed:
   public-API convenience function distinct from `count_tokens()`; counts
   UTF-8-encoded byte length rather than character count so multibyte text is
   handled correctly.
-- **`tokenpak/companion/hooks/pre_send.py`** — the transcript-file branch
-  uses `os.path.getsize(...) // 4` (the file is `stat`'d, never opened) for
-  speed, alongside the chars ÷ 4 branch for inline prompt text in the same
-  function.
+- **`tokenpak/companion/hooks/usage.py`** and
+  **`tokenpak/companion/codex/usage.py`** — `os.path.getsize(...) // 4` of the
+  session file, only before the session has a first answer with token counts.
 - **`tokenpak/proxy/server.py`**'s `_estimate_tokens_from_body()` and
   **`tokenpak/proxy/server_async.py`**'s `_estimate_tokens()` — bytes ÷ 4 is
   their fallback when JSON parsing or recognized-structure traversal fails;

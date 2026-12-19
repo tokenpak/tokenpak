@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the UserPromptSubmit pre_send hook.
 
-Tests both the bash hook (pre_send.sh) and the Python fallback (pre_send.py)
-as subprocesses — pipes JSON to stdin, checks exit code and stderr output.
-No Claude Code required.
+Starts pre_send.py as a process: pipes JSON to stdin, checks the exit code and
+the output. No Claude Code required.
 
 Input format (6-field, from COMP-02 probe results):
     session_id, transcript_path, cwd, permission_mode, hook_event_name, prompt
@@ -16,11 +15,9 @@ import os
 import sqlite3
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 _REPO_ROOT = str(Path(__file__).parent.parent.parent)
-_BASH_HOOK = str(Path(_REPO_ROOT) / "tokenpak" / "companion" / "hooks" / "pre_send.sh")
 
 # Canonical 6-field hook input used by Claude Code (from COMP-02 probe results)
 _SIX_FIELD_INPUT = {
@@ -263,7 +260,7 @@ def test_hook_show_cost_disabled_no_stderr(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Python fallback — journal write
+# Journal write
 # ---------------------------------------------------------------------------
 
 
@@ -304,235 +301,6 @@ def test_python_hook_six_field_input(tmp_path):
         tmp_path=tmp_path,
     )
     assert result.returncode == 0
-
-
-# ---------------------------------------------------------------------------
-# Bash hook — runner helper
-# ---------------------------------------------------------------------------
-
-
-def _run_bash_hook(
-    hook_input: dict,
-    tmp_path: Path,
-    extra_env: dict | None = None,
-) -> subprocess.CompletedProcess:
-    """Run the bash pre_send.sh hook with the given JSON input."""
-    env = os.environ.copy()
-    env["TOKENPAK_COMPANION_ENABLED"] = "1"
-    env["TOKENPAK_COMPANION_JOURNAL_DIR"] = str(tmp_path)
-    if extra_env:
-        env.update(extra_env)
-    return subprocess.run(
-        ["bash", _BASH_HOOK],
-        input=json.dumps(hook_input),
-        capture_output=True,
-        text=True,
-        timeout=15,
-        cwd=_REPO_ROOT,
-        env=env,
-    )
-
-
-def _make_transcript(path: Path, size_bytes: int = 5000) -> Path:
-    """Create a JSONL transcript with approximately size_bytes of content."""
-    content = json.dumps({"type": "user", "content": "hello world " * 10}) + "\n"
-    line_size = len(content.encode())
-    lines = max(1, size_bytes // line_size)
-    path.write_text(content * lines)
-    return path
-
-
-# ---------------------------------------------------------------------------
-# Bash hook — allow path
-# ---------------------------------------------------------------------------
-
-
-def test_bash_hook_allow_empty_transcript(tmp_path):
-    """Bash hook exits 0 when transcript_path is empty (no tokens to estimate)."""
-    result = _run_bash_hook(dict(_SIX_FIELD_INPUT), tmp_path=tmp_path)
-    assert result.returncode == 0
-
-
-def test_bash_hook_allow_no_budget_set(tmp_path):
-    """Bash hook exits 0 when budget is not set."""
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
-    result = _run_bash_hook(hook_input, tmp_path=tmp_path)
-    assert result.returncode == 0
-
-
-def test_bash_hook_allow_under_budget(tmp_path):
-    """Bash hook exits 0 when estimated cost is within a large budget."""
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path, size_bytes=4000)  # ~1000 tokens, ~$0.003
-    fake_bin = tmp_path / "fake-bin"
-    fake_bin.mkdir()
-    fake_sqlite = fake_bin / "sqlite3"
-    fake_sqlite.write_text("#!/usr/bin/env sh\nexit 0\n")
-    fake_sqlite.chmod(0o755)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
-    result = _run_bash_hook(
-        hook_input,
-        tmp_path=tmp_path,
-        extra_env={
-            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-            "TOKENPAK_COMPANION_BUDGET": "100.00",
-        },
-    )
-    assert result.returncode == 0
-
-
-def test_bash_hook_disabled_exits_zero(tmp_path):
-    """Bash hook with TOKENPAK_COMPANION_ENABLED=0 exits 0 unconditionally."""
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
-    result = _run_bash_hook(
-        hook_input,
-        tmp_path=tmp_path,
-        extra_env={"TOKENPAK_COMPANION_ENABLED": "0"},
-    )
-    assert result.returncode == 0
-    assert result.stderr == ""
-
-
-def test_bash_hook_missing_transcript_exits_zero(tmp_path):
-    """Bash hook with nonexistent transcript_path exits 0 (fail-open)."""
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = "/nonexistent/transcript.jsonl"
-    result = _run_bash_hook(hook_input, tmp_path=tmp_path)
-    assert result.returncode == 0
-
-
-def test_bash_hook_six_field_input(tmp_path):
-    """Bash hook accepts the canonical 6-field input from COMP-02."""
-    result = _run_bash_hook(dict(_SIX_FIELD_INPUT), tmp_path=tmp_path)
-    assert result.returncode == 0
-
-
-# ---------------------------------------------------------------------------
-# Bash hook — block path (exit 2)
-# ---------------------------------------------------------------------------
-
-
-def test_bash_hook_blocks_when_over_budget(tmp_path):
-    """Bash hook exits 2 when budget is set to a tiny value and transcript is large."""
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path, size_bytes=200_000)  # ~50k tokens, ~$0.15
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
-    result = _run_bash_hook(
-        hook_input,
-        tmp_path=tmp_path,
-        extra_env={"TOKENPAK_COMPANION_BUDGET": "0.0001"},
-    )
-    assert result.returncode == 2
-
-
-def test_bash_hook_block_outputs_json_decision(tmp_path):
-    """Blocked bash hook prints hookSpecificOutput JSON to stdout."""
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path, size_bytes=200_000)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
-    result = _run_bash_hook(
-        hook_input,
-        tmp_path=tmp_path,
-        extra_env={"TOKENPAK_COMPANION_BUDGET": "0.0001"},
-    )
-    assert result.returncode == 2
-    decision = json.loads(result.stdout.strip())
-    assert decision["hookSpecificOutput"]["decision"] == "block"
-    assert decision["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
-
-
-def test_bash_hook_block_stderr_contains_budget_message(tmp_path):
-    """Blocked bash hook prints a budget exceeded message to stderr."""
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path, size_bytes=200_000)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
-    result = _run_bash_hook(
-        hook_input,
-        tmp_path=tmp_path,
-        extra_env={"TOKENPAK_COMPANION_BUDGET": "0.0001"},
-    )
-    assert result.returncode == 2
-    assert "budget" in result.stderr.lower()
-
-
-# ---------------------------------------------------------------------------
-# Bash hook — stderr format
-# ---------------------------------------------------------------------------
-
-
-def test_bash_hook_stderr_format(tmp_path):
-    """Bash hook stderr matches: 'tokenpak: ~N,NNN tokens  est $X.XXXX'."""
-    import re
-
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path, size_bytes=200_000)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
-    result = _run_bash_hook(hook_input, tmp_path=tmp_path)
-    assert result.returncode == 0
-    # Pattern: "tokenpak: ~50,000 tokens  est $0.1500"
-    assert re.search(r"tokenpak: ~[\d,]+ tokens  est \$[\d.]+", result.stderr)
-
-
-def test_bash_hook_stderr_thousands_separators(tmp_path):
-    """Bash hook stderr token count uses comma thousands separators for >= 1000."""
-    transcript_path = tmp_path / "session.jsonl"
-    # 200k bytes → ~50k tokens → "50,000" (has comma)
-    _make_transcript(transcript_path, size_bytes=200_000)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
-    result = _run_bash_hook(hook_input, tmp_path=tmp_path)
-    assert result.returncode == 0
-    assert "," in result.stderr, f"Expected thousands separator in: {result.stderr!r}"
-
-
-def test_bash_hook_show_cost_disabled_no_stderr(tmp_path):
-    """Bash hook with TOKENPAK_COMPANION_SHOW_COST=0 produces no stderr."""
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path, size_bytes=200_000)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
-    result = _run_bash_hook(
-        hook_input,
-        tmp_path=tmp_path,
-        extra_env={"TOKENPAK_COMPANION_SHOW_COST": "0"},
-    )
-    assert result.returncode == 0
-    assert result.stderr == ""
-
-
-# ---------------------------------------------------------------------------
-# Performance: bash < 50ms on 200k transcript
-# ---------------------------------------------------------------------------
-
-
-def test_bash_hook_completes_under_50ms_on_200k(tmp_path):
-    """Bash hook completes in < 50ms with a 200k-byte transcript (target: 30ms)."""
-    transcript_path = tmp_path / "session.jsonl"
-    _make_transcript(transcript_path, size_bytes=200_000)
-    hook_input = dict(_SIX_FIELD_INPUT)
-    hook_input["transcript_path"] = str(transcript_path)
-
-    # Warm-up then time three runs, use median
-    times = []
-    for _ in range(3):
-        t0 = time.perf_counter()
-        result = _run_bash_hook(hook_input, tmp_path=tmp_path)
-        elapsed_ms = (time.perf_counter() - t0) * 1000
-        assert result.returncode == 0
-        times.append(elapsed_ms)
-    median_ms = sorted(times)[1]
-    assert median_ms < 50, f"Bash hook took {median_ms:.1f}ms (limit: 50ms, times: {times})"
 
 
 # Relative runtimes belong in companion_benchmark/stress_test.py: scheduling

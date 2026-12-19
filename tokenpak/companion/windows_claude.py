@@ -118,7 +118,10 @@ def configure_native_settings(
                 and not _owned_native_hook(h)
             ]
     if config.hooks_enabled:
-        hooks.setdefault("UserPromptSubmit", []).append({"hooks": [native_hook("prompt")]})
+        from tokenpak.companion.launcher import cost_events
+
+        for event in cost_events(config):
+            hooks.setdefault(event, []).append({"hooks": [native_hook("prompt")]})
         if run_dir is not None:
             hooks.setdefault("SessionStart", []).append({"hooks": [native_hook("bind")]})
         # Title restoration remains cosmetic; preserve any pre-existing custom title.
