@@ -604,15 +604,35 @@ def test_the_block_probability_follows_the_depth(monkeypatch):
         assert forecast.predicted_block_probability.value == pytest.approx(expected, abs=0.1)
 
 
-def test_every_depth_is_scored():
+def test_early_and_late_turns_are_scored_separately(monkeypatch):
+    """One number for both hid a drift of the early turns behind good late ones."""
     cell = _long_corpus(100)
-    readiness = cal.cell_readiness(cell, [])
-    short = [
-        cal.HistorySession(s.model, s.effort, s.ended_at, s.turn_costs[: cal.KMAX + 1])
-        for s in cell
-    ]
-    assert readiness.scored_points > 1.5 * cal.cell_readiness(short, []).scored_points
-    assert 40.0 <= readiness.observed_coverage_50 <= 80.0
+    early, late = (cal.cell_readiness(cell, [], deep=deep) for deep in (False, True))
+    scored = cell[max(cal.MIN_CELL_SESSIONS // 2, 6) :]
+    assert early.scored_points == cal.KMAX * len(scored)
+    assert 5 * len(scored) < late.scored_points < cal.BUCKET_SAMPLES * 15 * len(scored)
+    for readiness in (early, late):
+        assert 40.0 <= readiness.observed_coverage_50 <= 80.0
+    for k, readiness in ((cal.KMAX, early), (cal.KMAX + 1, late)):
+        forecast = _forecast(cell, spent=k * 1000.0, k=k, burn=1000.0, monkeypatch=monkeypatch)
+        assert forecast.coverage.observed == round(readiness.observed_coverage_50 / 100, 4)
+
+
+@pytest.mark.parametrize("long_sessions, known", [(7, False), (8, True)])
+def test_there_is_no_forecast_beyond_the_sessions_of_the_cell(monkeypatch, long_sessions, known):
+    """The samples of shorter sessions, or of other models, gave a range with confidence."""
+    cell = _long_corpus(100, longest=250)
+    cell += [cal.HistorySession("model-a", "unknown", _HISTORY_END, (1000.0,) * 2_000)] * (
+        long_sessions
+    )
+    pool = [cal.HistorySession("model-b", "unknown", _HISTORY_END, (1000.0,) * 2_000)] * 30
+    forecast = _forecast(
+        cell + pool, spent=1_000_000.0, k=1_000, burn=1000.0, monkeypatch=monkeypatch
+    )
+    assert (forecast.status is ForecastStatus.AVAILABLE) is known
+    if not known:
+        assert forecast.status is ForecastStatus.LEARNING
+        assert forecast.remaining_tokens_ceiling_90.value is None
 
 
 def test_one_very_long_session_does_not_set_the_range_of_the_others():
@@ -621,11 +641,9 @@ def test_one_very_long_session_does_not_set_the_range_of_the_others():
     counts = Counter(bucket for bucket, _ in giant.samples)
     assert max(counts.values()) == cal.BUCKET_SAMPLES
     assert all(counts[turn] == 1 for turn in range(1, cal.KMAX))
-    # Only one session got that far, so the last depth with enough of them counts.
-    deepest = cal._bucket(60, cal._deepest_bucket(short))
-    assert cal._bucket(5_000, cal._deepest_bucket([giant, *short])) <= deepest
+    assert cal._deepest_bucket([giant, *short]) <= cal._bucket(60)
     many = [giant] * cal.MIN_BUCKET_SESSIONS
-    assert cal._bucket(5_000, cal._deepest_bucket(many)) > deepest
+    assert cal._deepest_bucket(many) == cal._bucket(12_000) > cal._bucket(5_000)
 
 
 def test_the_samples_of_a_bucket_are_spread_over_it():
@@ -648,8 +666,10 @@ def test_the_block_probability_borrows_at_the_same_depth(monkeypatch):
         cal.HistorySession("model-a", "unknown", _HISTORY_END, (1000.0,) * turns)
         for turns in [30] * 20 + [210] * cal.MIN_BUCKET_SESSIONS
     ]
+    # These models have no turn at the depth, and their early turns count for nothing.
+    other = [cal.HistorySession("model-c", "unknown", _HISTORY_END, (1.0,) + (1e6,) * 20)] * 30
     pool = [cal.HistorySession("model-b", "unknown", _HISTORY_END, (1000.0,) * 9_000)] * 30
-    for history, crossing in ((cell, False), (cell + pool, True)):
+    for history, crossing in ((cell, False), (cell + other, False), (cell + pool, True)):
         forecast = _forecast(
             history,
             spent=200_000.0,
