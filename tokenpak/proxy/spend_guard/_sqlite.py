@@ -40,6 +40,7 @@ __all__ = [
     "BUSY_TIMEOUT_MS",
     "SchemaFn",
     "ensure_schema",
+    "is_writable",
     "query",
     "query_one",
     "reset_for_testing",
@@ -217,6 +218,23 @@ def writer(path: Path | str, schemas: Sequence[SchemaFn] = ()) -> Iterator[sqlit
             raise
     finally:
         handle.lock.release()
+
+
+def is_writable(path: Path | str, wait: float = 0.5) -> bool:
+    """Whether a request can get the write lock soon. A missing file is no problem."""
+    key = _key(path)
+    if not os.path.exists(key):
+        return True
+    try:
+        conn = sqlite3.connect(key, timeout=wait, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return True
 
 
 def _is_transient(exc: BaseException) -> bool:

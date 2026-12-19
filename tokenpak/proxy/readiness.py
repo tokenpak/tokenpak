@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: Apache-2.0
+"""What is wrong with the proxy now, for ``GET /ready`` and the status in ``GET /health``."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING
+
+from .circuit_breaker import get_circuit_breaker_registry, get_rate_limit_registry
+from .degradation import get_degradation_tracker
+from .monitor import get_dropped_row_count, seconds_since_dropped_row
+
+if TYPE_CHECKING:
+    from .server import ProxyServer
+
+#: The proxy sends each request in much less time than this.
+STALL_SECONDS = 60.0
+#: How long a lost ledger row is news.
+RECENT_SECONDS = 600.0
+#: Share of the open files that the system allows.
+MOST_OPEN_FILES = 0.9
+
+
+@dataclass(frozen=True)
+class Problem:
+    code: str
+    message: str
+    #: New requests fail now. Otherwise only some requests or functions do.
+    blocking: bool = False
+
+
+class LocalWork:
+    """Requests that the proxy has read completely and has not sent yet."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._since: dict[int, float] = {}
+
+    def start(self, request: object) -> None:
+        with self._lock:
+            self._since[id(request)] = time.monotonic()
+
+    def stop(self, request: object) -> None:
+        with self._lock:
+            self._since.pop(id(request), None)
+
+    def longest(self) -> float:
+        """Seconds that the oldest of these requests has waited, or 0."""
+        with self._lock:
+            return time.monotonic() - min(self._since.values()) if self._since else 0.0
+
+
+def _open_files() -> float:
+    """Share of the allowed files that are open. 0 where the system does not say."""
+    try:
+        import resource
+
+        limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        return len(os.listdir("/proc/self/fd")) / limit if limit > 0 else 0.0
+    except (ImportError, OSError):
+        return 0.0
+
+
+def find_problems(proxy: ProxyServer) -> list[Problem]:
+    """Problems that are known without any wait or any request to a provider."""
+    found = []
+    if proxy.shutdown.is_shutting_down:
+        found.append(Problem("shutting_down", "The proxy stops.", blocking=True))
+    waited = proxy.local_work.longest()
+    if waited > STALL_SECONDS:
+        message = f"A request has waited {waited:.0f} seconds inside the proxy."
+        found.append(Problem("request_stalled", message, blocking=True))
+    if proxy._connection_pool.metrics().get("cleanup_saturated") is True:
+        message = "All connections to providers are in use or still closing."
+        found.append(Problem("no_free_connection", message, blocking=True))
+    if _open_files() > MOST_OPEN_FILES:
+        message = "The proxy has almost as many open files as the system allows."
+        found.append(Problem("too_many_open_files", message, blocking=True))
+    for name, circuit in get_circuit_breaker_registry().all_statuses().items():
+        # Only an open circuit has this time. At its end, a request tests the provider.
+        if circuit.get("time_until_probe_seconds"):
+            message = f"{name} had many failures. The proxy refuses its requests for a short time."
+            found.append(Problem("provider_failures", message))
+    for name in get_rate_limit_registry().all_statuses():
+        if get_rate_limit_registry().is_open(name):
+            message = (
+                f"{name} had many rate limits. The proxy refuses its requests for a short time."
+            )
+            found.append(Problem("provider_rate_limits", message))
+    lost = seconds_since_dropped_row()
+    if lost is not None and lost < RECENT_SECONDS:
+        message = f"The ledger lost {get_dropped_row_count()} requests since the start."
+        found.append(Problem("ledger_rows_lost", message))
+    if proxy._memory_guard_failed():
+        found.append(Problem("memory_guard_stopped", "The memory guard does not run."))
+    if get_degradation_tracker().is_degraded():
+        message = "A function failed in the last 10 minutes. See /degradation."
+        found.append(Problem("function_failed", message))
+    return found
+
+
+def _guard_store_problem() -> list[Problem]:
+    """Each model request needs a write lock in this store."""
+    from .spend_guard._sqlite import is_writable
+    from .spend_guard.policy import load_config
+
+    config = load_config()
+    if not config.enabled or is_writable(config.audit_db_path):
+        return []
+    message = "The Spend Guard store cannot be written. Model requests wait, then fail."
+    return [Problem("spend_guard_store_unavailable", message, blocking=True)]
+
+
+def ready_answer(proxy: ProxyServer) -> tuple[int, dict[str, object]]:
+    """The HTTP status and the body of ``GET /ready``. Takes about a second at most."""
+    problems = [*find_problems(proxy), *_guard_store_problem()]
+    blocking = [problem.code for problem in problems if problem.blocking]
+    if "shutting_down" in blocking:
+        status = "shutting_down"
+    else:
+        status = "not_ready" if blocking else "ready"
+    body = {
+        "ready": not blocking,
+        "status": status,
+        "problems": [asdict(problem) for problem in problems],
+    }
+    return (503 if blocking else 200), body

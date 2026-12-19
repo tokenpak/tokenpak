@@ -7,7 +7,7 @@ import io
 import json
 import math
 from types import SimpleNamespace
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -71,10 +71,15 @@ def read_health(monkeypatch, tmp_path, capsys):
         lambda self: {"requests_total": 7, "requests_errors": 3, "avg_ratio": 0.5},
     )
 
-    def read(reader, payload):
+    def read(reader, payload, ready=None):
         def urlopen(url, **kwargs):
             if url.endswith("/health"):
                 return io.BytesIO(json.dumps(payload).encode())
+            if url.endswith("/ready") and ready is not None:
+                status, body = ready
+                if status == 200:
+                    return io.BytesIO(body)
+                raise HTTPError(url, status, "", {}, io.BytesIO(body))
             raise URLError("synthetic endpoint unavailable")
 
         monkeypatch.setattr("urllib.request.urlopen", urlopen)
@@ -82,8 +87,10 @@ def read_health(monkeypatch, tmp_path, capsys):
             return daily_report.generate_report("json")
         if reader == "doctor":
             doctor.run_doctor(output_json=True)
-            payload = json.loads(capsys.readouterr().out)
-            return next(check for check in payload["checks"] if check["check"] == "proxy_health")
+            checks = json.loads(capsys.readouterr().out)["checks"]
+            if ready is not None:
+                return [check for check in checks if check["check"] == "proxy_ready"]
+            return next(check for check in checks if check["check"] == "proxy_health")
         if reader == "stats":
             _cli_core.cmd_stats(SimpleNamespace(raw=True))
             return json.loads(capsys.readouterr().out)
@@ -392,3 +399,23 @@ def test_legacy_circuit_mixed_records(read_health):
     raw = json.loads(read_health("legacy_raw", payload), parse_constant=reject_constant)
     assert raw["active_providers"] == ["kept"]
     assert raw["proxy"] == payload
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_doctor_names_each_problem(read_health, status):
+    problems = [{"code": "a", "message": "One."}, {"code": "b", "message": "Two."}]
+    found = read_health("doctor", CANONICAL, (status, json.dumps({"problems": problems}).encode()))
+    assert [(check["status"], check["detail"]) for check in found] == [("warn", "a"), ("warn", "b")]
+    assert found[0]["message"].endswith("One.")
+
+
+@pytest.mark.parametrize("status", [200, 404, 503])
+@pytest.mark.parametrize(
+    "body",
+    [
+        *(b"", b"x", b"\xff", b"null", b"[]", b"{}", b"1", b"[" * 100_000),
+        *(b'{"problems": %s}' % value for value in (b"null", b"1", b"[1]", b"[{}]", b"[]", b"{}")),
+    ],
+)
+def test_doctor_accepts_a_proxy_without_this_answer(read_health, status, body):
+    assert read_health("doctor", CANONICAL, (status, body)) == []

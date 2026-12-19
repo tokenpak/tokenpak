@@ -172,6 +172,7 @@ from .proxy_auth import (
 from .proxy_auth import (
     strip_proxy_auth_for_upstream as _strip_proxy_auth_for_upstream,
 )
+from .readiness import LocalWork, find_problems, ready_answer
 from .request_body import MOST_DECLARED, BodyTooLarge, body_limit, decode_body, read_chunked
 from .route_policy import get_policy
 from .router import INTERCEPT_HOSTS, ProviderRouter, estimate_cost, should_intercept
@@ -1749,6 +1750,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._send_json(ps.health(deep=deep))
             return
 
+        if path == "/ready":
+            status, answer = ready_answer(ps)
+            self._send_json(answer, status)
+            return
+
         if path == "/status":
             self._send_json(ps.status())
             return
@@ -2404,7 +2410,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             return
         ps = self._ps
         with ps.shutdown.track_request():
-            self._run_accounted_forward(lambda: self._proxy_to_inner(target_url, method))
+            try:
+                self._run_accounted_forward(lambda: self._proxy_to_inner(target_url, method))
+            finally:
+                ps.local_work.stop(self)
 
     def _run_accounted_forward(self, forward) -> None:
         from tokenpak.proxy.spend_guard.request_accounting import RequestAccounting
@@ -2559,6 +2568,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # The client stopped. A part of a request is not for the provider.
             self._send_policy_refusal(400, "invalid_request_body", "The request body is cut.")
             return
+        ps.local_work.start(self)
         _decoded_request_encoding = False
         if body:
             try:
@@ -3574,6 +3584,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._write_accounting_block(_admission_block)
                 return
 
+        ps.local_work.stop(self)
         _upstream_sem = _get_upstream_semaphore(_sem_provider, _session_key)
         _sem_acquired = False
         if _upstream_sem.acquire(timeout=_UPSTREAM_ACQUIRE_TIMEOUT):
@@ -5311,9 +5322,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    def _send_json(self, data: object) -> None:
+    def _send_json(self, data: object, status: int = 200) -> None:
         body = _json_output.dumps(data, indent=2).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -6088,6 +6099,7 @@ class ProxyServer:
         )
         # Graceful shutdown coordinator
         self.shutdown = GracefulShutdown()
+        self.local_work = LocalWork()
         # Explicit opt-in guard. Configuration is parsed during construction,
         # but its thread starts only after the listener binds successfully.
         self._memory_guard = _create_memory_guard()
@@ -6685,11 +6697,8 @@ class ProxyServer:
         except Exception:
             pass
         try:
-            guard_snapshot = self._memory_guard_snapshot()
-            if guard_snapshot.get("enabled") and self._lifecycle_state == "running":
-                state = guard_snapshot.get("state")
-                if not (state == "running" and guard_snapshot.get("thread_alive")):
-                    return True
+            if self._memory_guard_failed():
+                return True
         except Exception:
             pass
         try:
@@ -6717,6 +6726,15 @@ class ProxyServer:
             }
         return self._memory_guard.stats
 
+    def _memory_guard_failed(self) -> bool:
+        """Whether the guard is on and does not run."""
+        guard = self._memory_guard_snapshot()
+        return bool(
+            guard.get("enabled")
+            and self._lifecycle_state == "running"
+            and not (guard.get("state") == "running" and guard.get("thread_alive"))
+        )
+
     def _oauth_refresher_snapshot(self) -> dict[str, object]:
         """Return lifecycle truth for the OAuth/cooldown background thread."""
         return {
@@ -6738,16 +6756,9 @@ class ProxyServer:
             ratios = list(self._compression_ratios)
         compression_ratio_avg = round(sum(ratios) / len(ratios), 4) if ratios else 0.0
         pool_metrics = self._connection_pool.metrics()
-        deg = get_degradation_tracker()
         guard_snapshot = self._memory_guard_snapshot()
-        guard_state = guard_snapshot.get("state")
-        guard_degraded = bool(
-            guard_snapshot.get("enabled")
-            and self._lifecycle_state == "running"
-            and not (guard_state == "running" and guard_snapshot.get("thread_alive"))
-        )
-        is_degraded = deg.is_degraded() or guard_degraded
         is_shutting_down = self.shutdown.is_shutting_down
+        is_degraded = any(problem.code != "shutting_down" for problem in find_problems(self))
         # Circuit breaker summary
         cb_registry = get_circuit_breaker_registry()
         cb_statuses = cb_registry.all_statuses()
