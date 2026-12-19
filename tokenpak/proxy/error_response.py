@@ -1,7 +1,9 @@
 """Canonical upstream error response normalization.
 
-When an upstream provider returns 4xx or 5xx, the proxy wraps the response
-in a consistent envelope regardless of the provider:
+A 4xx or 5xx answer of a provider goes to the client as it is, if it is a JSON
+object or array: clients read the fields of their provider, such as ``code`` of
+OpenAI or ``overloaded_error`` of Anthropic. An answer in another form, such as
+the HTML page of a gateway, gets this envelope:
 
     {
         "error": {
@@ -19,7 +21,7 @@ Provider-specific formats audited:
     - Passthrough: arbitrary — falls back to generic message
     - Embedding adapters (Voyage, Jina, Ollama): arbitrary JSON — generic fallback
 
-All formats are normalized to the canonical envelope defined above.
+``normalize_upstream_error`` reads the message of all these formats.
 """
 
 from __future__ import annotations
@@ -137,6 +139,16 @@ def _status_to_error_type(status_code: int) -> str:
     if 500 <= status_code < 600:
         return "upstream_error"
     return "upstream_error"
+
+
+def replacement_for_error(status_code: int, body: bytes, provider: str) -> Optional[bytes]:
+    """The canonical envelope for an error that is not JSON, or ``None`` to keep the body."""
+    try:
+        if isinstance(json.loads(body), (dict, list)):
+            return None
+    except (ValueError, RecursionError):
+        pass
+    return normalize_upstream_error(status_code, body, provider)
 
 
 def normalize_upstream_error(status_code: int, body: bytes, provider: str) -> bytes:
