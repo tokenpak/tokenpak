@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build compatible Python subprocess prefixes for companion launchers."""
+"""Start Python programs without code from the current folder."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ def python_spawn_prefix(
     executable: str | None = None,
     version_info: Sequence[int] | None = None,
 ) -> list[str]:
-    """Return the interpreter argv prefix for a companion child process.
+    """Return the interpreter argv prefix for a child process.
 
     Python added ``-P`` in 3.11. TokenPak supports Python 3.10, so every
     generated child command must gate the safe-path flag against the exact
@@ -36,6 +36,22 @@ def python_spawn_prefix(
     return prefix
 
 
+def python_code_command(
+    code: str,
+    *,
+    executable: str | None = None,
+    version_info: Sequence[int] | None = None,
+) -> list[str]:
+    """Return the argv that runs *code* without code from the current directory.
+
+    Without ``-P``, the program removes the first entry of ``sys.path``, which
+    is the current directory, before its first import.
+    """
+    prefix = python_spawn_prefix(executable=executable, version_info=version_info)
+    start = "" if "-P" in prefix else "import sys; sys.path.pop(0); "
+    return [*prefix, "-c", start + code]
+
+
 def python_module_command(
     module: str,
     *,
@@ -45,11 +61,11 @@ def python_module_command(
     """Return the argv that runs *module* and no code from the current directory.
 
     The current directory is often the user's project, and its ``json.py`` or
-    ``tokenpak`` folder must not run in the place of ours. Without ``-P``, the
-    program removes the first entry of ``sys.path`` before its first import.
+    ``tokenpak`` folder must not run in the place of ours.
     """
     prefix = python_spawn_prefix(executable=executable, version_info=version_info)
     if "-P" in prefix:
         return [*prefix, "-m", module]
-    start = f"import runpy; runpy.run_module({module!r}, run_name='__main__')"
-    return [*prefix, "-c", f"import sys; sys.path.pop(0); {start}"]
+    # ``alter_sys``: ``sys.argv[0]`` and ``sys.modules["__main__"]`` are those of the module.
+    code = f"import runpy; runpy.run_module({module!r}, run_name='__main__', alter_sys=True)"
+    return python_code_command(code, executable=executable, version_info=version_info)

@@ -1177,6 +1177,22 @@ class TestTelemetryRefresh:
         data = client.post("/v1/telemetry/refresh").json()
         assert "status" in data
 
+    def test_telemetry_refresh_runs_only_the_script_that_the_user_names(
+        self, tmp_path, monkeypatch
+    ):
+        """The current folder can be any project."""
+        script = tmp_path / "collect-agent-telemetry.py"
+        script.write_text("open('ran', 'w').close()")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("TOKENPAK_TELEMETRY_SCRIPT", raising=False)
+        client = _make_client()
+        answer = client.post("/v1/telemetry/refresh").json()
+        assert answer["refresh"]["agent_telemetry"] == "skipped"
+        assert not (tmp_path / "ran").exists()
+        monkeypatch.setenv("TOKENPAK_TELEMETRY_SCRIPT", str(script))
+        assert client.post("/v1/telemetry/refresh").json()["refresh"]["agent_telemetry"] == "ok"
+        assert (tmp_path / "ran").exists()
+
 
 # ---------------------------------------------------------------------------
 # Additional endpoints to push coverage to ≥70%

@@ -863,10 +863,11 @@ def create_app(
                 result["rollups"] = f"error: {e}"
 
             # 3. Refresh agent telemetry JSON (no git commit)
+            # Only the script that the user names: the current folder can be any project.
             agent_telemetry_script = os.path.expanduser(
-                os.environ.get("TOKENPAK_TELEMETRY_SCRIPT", "collect-agent-telemetry.py")
+                os.environ.get("TOKENPAK_TELEMETRY_SCRIPT", "")
             )
-            if os.path.exists(agent_telemetry_script):
+            if os.path.isfile(agent_telemetry_script):
                 try:
                     proc = subprocess.run(
                         [sys.executable, agent_telemetry_script],

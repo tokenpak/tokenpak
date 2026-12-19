@@ -17,9 +17,9 @@ from pathlib import Path
 from urllib.request import urlopen
 
 from tokenpak import _paths
+from tokenpak._python_spawn import python_module_command
 from tokenpak.companion import _proxy_endpoint as _endpoint
 from tokenpak.companion import _titles
-from tokenpak.companion._python_spawn import python_spawn_prefix
 from tokenpak.companion.codex.mcp_config import SERVER_NAME
 from tokenpak.companion.statusline import launch as _statusline_launch
 from tokenpak.status.binding import ENV, create_launch_dir
@@ -132,9 +132,9 @@ def main(argv: list[str] | None = None) -> int:
             return bool(_endpoint.bounded_call(answered, timeout))
 
         if not healthy():
-            executable, *flags = python_spawn_prefix()
+            executable, *start = python_module_command("tokenpak")
             started = subprocess.call(
-                [executable, "-X", "utf8", *flags, "-m", "tokenpak", "start", "--port", str(port)],
+                [executable, "-X", "utf8", *start, "start", "--port", str(port)],
                 env=env,
                 cwd=home,
             )

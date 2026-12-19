@@ -26,11 +26,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from tokenpak._python_spawn import python_module_command
 from tokenpak.status.binding import valid_session
 
 from .. import _titles
 from .. import config as _companion_config
-from .._python_spawn import python_spawn_prefix
 
 __all__: list[str] = []
 
@@ -40,8 +40,8 @@ TITLE_MODULE = "tokenpak.companion.gemini._title"
 
 def title_command() -> str:
     """Build a cross-platform shell command for Antigravity's ``title`` setting."""
-    executable, *flags = python_spawn_prefix()
-    argv = [executable, "-X", "utf8", *flags, "-m", TITLE_MODULE]
+    executable, *start = python_module_command(TITLE_MODULE)
+    argv = [executable, "-X", "utf8", *start]
     if os.name == "nt":
         return subprocess.list2cmdline(argv)
     return shlex.join(argv)

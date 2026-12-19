@@ -42,6 +42,13 @@ pytest.importorskip(
 
 pytestmark = pytest.mark.needs_proxy
 
+
+@pytest.fixture(autouse=True)
+def _safe_path_of_this_process(monkeypatch):
+    """``serve --workers`` sets this variable for its own process; later tests must not get it."""
+    monkeypatch.setenv("PYTHONSAFEPATH", "")
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

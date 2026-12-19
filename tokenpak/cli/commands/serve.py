@@ -113,6 +113,8 @@ def run_serve_cmd(args) -> None:
         #
         # SQLite telemetry: WAL mode allows concurrent readers + independent writers
         # from separate processes without corruption.
+        # The workers are new Python programs in the current folder, which can be any project.
+        os.environ["PYTHONSAFEPATH"] = "1"
         print("  Mode: multi-process (workers restart on crash, graceful shutdown)")
         print()
         uvicorn.run(

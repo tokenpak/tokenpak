@@ -46,7 +46,7 @@ import sys
 from pathlib import Path
 from typing import TypedDict, cast
 
-from tokenpak.companion._python_spawn import python_spawn_prefix
+from tokenpak._python_spawn import python_spawn_prefix
 
 HookEntry = dict[str, object]
 HookGroup = dict[str, object]

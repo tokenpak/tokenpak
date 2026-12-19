@@ -1009,7 +1009,7 @@ def request_async_pre_send_flush(base_dir: Path | str) -> bool:
     try:
         import subprocess
 
-        from tokenpak.companion._python_spawn import python_module_command
+        from tokenpak._python_spawn import python_module_command
 
         env = os.environ.copy()
         env["TOKENPAK_COMPANION_ASYNC_FLUSH"] = "0"
