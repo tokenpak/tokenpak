@@ -13,6 +13,7 @@ from typing import Collection, Dict, Mapping, Optional
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 from tokenpak.models import estimate_cost
+from tokenpak.proxy.url_credentials import has_google_key
 
 # Provider base URLs
 PROVIDER_URLS = {
@@ -472,7 +473,8 @@ class ProviderRouter:
         2. Anthropic-specific headers (x-api-key, anthropic-version)
         3. Body model name (claude → anthropic, codex → openai-codex, gpt → openai)
         4. Bearer token presence (non-Google Bearer → openai)
-        5. An x-goog-api-key header → google, so that it never overrides 1 to 4
+        5. An x-goog-api-key header or a ``key`` parameter → google, so that
+           they never override 1 to 4
         6. Default: anthropic
         """
         # Path-based detection (highest priority). The query is not the path:
@@ -530,8 +532,8 @@ class ProviderRouter:
                 return "openai-codex"
             return "openai"
 
-        # Google's key header decides only when nothing above did.
-        if lower_headers.get("x-goog-api-key"):
+        # Google's key decides only when nothing above did.
+        if lower_headers.get("x-goog-api-key") or has_google_key(path):
             return "google"
 
         # Default to Anthropic (most common reverse-proxy use case)
