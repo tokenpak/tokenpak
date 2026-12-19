@@ -28,10 +28,13 @@ FORMATS = {
     "anthropic-messages": (MESSAGES, {"x-api-key": "configured"}),
     "google-generative-ai": (GEMINI, {"x-goog-api-key": "configured"}),
 }
+POWERSHELL = "Mozilla/5.0 (Windows NT 10.0; Microsoft Windows 10.0.26300; en-US) PowerShell/7.5.4"
 WEB_PAGES = [
     {"Origin": "https://page.test"},
     {"Sec-Fetch-Site": "cross-site"},
     {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+    {"Origin": "https://page.test", "User-Agent": POWERSHELL},
+    {"Sec-Fetch-Site": "cross-site", "User-Agent": POWERSHELL},
 ]
 NAMES = ("authorization", "x-api-key", "x-goog-api-key")
 
@@ -66,10 +69,7 @@ def gateway(monkeypatch, request):
 @pytest.mark.parametrize("wire_format", FORMATS)
 def test_a_request_without_a_key_gets_the_key_of_the_custom_provider(gateway, wire_format):
     proxy = gateway(wire_format)
-    powershell = (
-        "Mozilla/5.0 (Windows NT 10.0; Microsoft Windows 10.0.26300; en-US) PowerShell/7.5.4"
-    )
-    agents = ("client/1.0", powershell, powershell.replace(" PowerShell", " WindowsPowerShell"))
+    agents = ("client/1.0", POWERSHELL, POWERSHELL.replace(" PowerShell", " WindowsPowerShell"))
     for headers in ({}, *({"User-Agent": agent} for agent in agents)):
         response = proxy.ask(headers)
         assert response.status == 200, response.body
@@ -146,7 +146,7 @@ def test_a_provider_that_needs_no_key_gets_the_request(gateway):
     assert len(proxy.received) == 1
 
 
-@pytest.mark.parametrize("page", WEB_PAGES, ids=["origin", "sec-fetch-site", "user-agent"])
+@pytest.mark.parametrize("page", WEB_PAGES, ids=lambda page: "+".join(page))
 @pytest.mark.parametrize("api_key_env", ["GATEWAY_KEY", ""])
 def test_a_web_page_gets_no_configured_key(gateway, api_key_env, page):
     proxy = gateway(api_key_env=api_key_env)
