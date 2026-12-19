@@ -4132,7 +4132,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
                 _cached_before = 0  # Cached by our own estimate. No provider said so.
                 try:
-                    if not output_tokens and _provider_usage["provider_output_tokens"] is None:
+                    if (
+                        _resp_status < 400
+                        and not output_tokens
+                        and _provider_usage["provider_output_tokens"] is None
+                    ):
                         output_tokens = received_output_tokens(
                             sse_observation_buffer if is_streaming else body_for_metrics,
                             streaming=is_streaming,
