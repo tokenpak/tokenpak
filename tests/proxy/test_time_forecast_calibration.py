@@ -252,11 +252,13 @@ def test_observed_coverage_is_clamped_and_scaled_to_a_fraction() -> None:
     assert forecast.coverage.observed == 1.0
 
 
-def test_nearest_bucket_is_used_when_turn_index_falls_between_published_keys() -> None:
+@pytest.mark.parametrize("turn_index, nearest", [(2, 1), (9, 10)])
+def test_nearest_bucket_is_used_when_turn_index_falls_between_published_keys(
+    turn_index, nearest
+) -> None:
     key = tf_cal._time_cell_key("model-a", "high", TimeForecastStreamMode.STREAMING)
-    # turn_index=2 is nearer bucket 1 than bucket 10.
     forecast = _build(
-        turn_index=2,
+        turn_index=turn_index,
         elapsed_ms=60_000.0,
         published_prior={
             key: _evidence(
@@ -267,17 +269,21 @@ def test_nearest_bucket_is_used_when_turn_index_falls_between_published_keys() -
         },
     )
     assert forecast.status is TimeForecastStatus.AVAILABLE
-    # Bucket 1's wider band should dominate, not bucket 10's tighter one.
-    assert forecast.remaining_time_ceiling_90_ms.value > 60_000.0
+    # Bucket 1 has the wider band.
+    assert (forecast.remaining_time_ceiling_90_ms.value > 60_000.0) is (nearest == 1)
 
 
-def test_deep_turn_index_beyond_kmax_shares_the_last_bucket() -> None:
+@pytest.mark.parametrize("past", [0, 1, 50])
+def test_no_time_forecast_past_the_measured_turns(past) -> None:
+    """The band of turn 15 gave a session of 65 turns far too much time."""
     key = tf_cal._time_cell_key("model-a", "high", TimeForecastStreamMode.STREAMING)
     forecast = _build(
-        turn_index=tf_cal.KMAX + 50,
+        turn_index=tf_cal.KMAX + past,
         published_prior={key: _evidence(full_confidence=True)},
     )
-    assert forecast.status is TimeForecastStatus.AVAILABLE
+    assert forecast.status is (
+        TimeForecastStatus.INSUFFICIENT_DATA if past else TimeForecastStatus.AVAILABLE
+    )
 
 
 # ---------------------------------------------------------------------------
