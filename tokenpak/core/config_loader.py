@@ -11,7 +11,9 @@ the JSON is converted to YAML and the original renamed to config.json.migrated.
 import json as _json
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TypeVar, cast, overload
 
@@ -154,6 +156,19 @@ def _maybe_migrate_json_to_yaml() -> None:
     print("tokenpak: migrated config.json \u2192 config.yaml")
 
 
+_diagnostic_read = ContextVar("config_diagnostic_read", default=False)
+
+
+@contextmanager
+def _read_only_config() -> Iterator[None]:
+    """Scope diagnostic reads across indirect callers and import-time loads."""
+    token = _diagnostic_read.set(True)
+    try:
+        yield
+    finally:
+        _diagnostic_read.reset(token)
+
+
 # Cached config
 _config: ConfigDict | None = None
 
@@ -205,6 +220,10 @@ def load_config(path: str | None = None) -> ConfigDict:
     ``config_load_error()`` to distinguish absent from unreadable.
     """
     global _config, _load_error
+    if _diagnostic_read.get():
+        config, _ = _read_config(Path(path) if path else config_read_path())
+        return config
+
     if _config is not None and path is None:
         return _config
 
@@ -212,18 +231,17 @@ def load_config(path: str | None = None) -> ConfigDict:
     if path is None:
         _maybe_migrate_json_to_yaml()
 
-    config_path = Path(path) if path else config_read_path()
-    _load_error = None
-    if config_path.exists():
-        try:
-            _config = _load_yaml(str(config_path))
-        except Exception as exc:
-            _load_error = (config_path, str(exc))
-            _config = {}
-    else:
-        _config = {}
-
+    _config, _load_error = _read_config(Path(path) if path else config_read_path())
     return _config
+
+
+def _read_config(path: Path) -> tuple[ConfigDict, tuple[Path, str] | None]:
+    if path.exists():
+        try:
+            return _load_yaml(str(path)), None
+        except Exception as exc:
+            return {}, (path, str(exc))
+    return {}, None
 
 
 @overload

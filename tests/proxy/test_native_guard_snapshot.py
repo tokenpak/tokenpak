@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -332,3 +333,44 @@ def test_snapshot_uses_only_read_sql_and_preserves_wal_commits(tmp_path, monkeyp
     monkeypatch.setattr(caps.sqlite3, "connect", observed_connect)
     assert _snapshot(db)["recorded_usage"]["fleet_cost_usd"] == 8
     assert attempts == []
+
+
+@pytest.mark.needs_proxy
+def test_snapshot_freshly_reads_legacy_and_override_yaml(proxy, tmp_path, monkeypatch):
+    from tokenpak.proxy.guard_snapshot_endpoint import _effective_config
+
+    homes = tmp_path / "homes"
+    monkeypatch.setattr(Path, "home", lambda: homes)
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_CONFIG")
+    canonical = homes / ".tpk" / "config.yaml"
+    legacy = homes / ".tokenpak" / "config.yaml"
+    override = homes / "custom.yaml"
+    for path, content in (
+        (canonical, "  "),
+        (legacy, "spend_guard:\n  rolling_caps_enabled: true\n"),
+    ):
+        path.parent.mkdir(parents=True)
+        path.write_text(content, encoding="utf-8")
+
+    def snapshot():
+        return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in homes.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    assert _effective_config().rolling_caps_enabled is True
+    assert _post(proxy)[0] == 200
+    assert snapshot() == before
+
+    override.write_text("spend_guard:\n  rolling_caps_enabled: false\n", encoding="utf-8")
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(override))
+    before = snapshot()
+    assert _effective_config().rolling_caps_enabled is False
+    assert _post(proxy)[0] == 200
+    assert snapshot() == before
+
+    canonical.write_text("spend_guard:\n  rolling_caps_enabled: true\n", encoding="utf-8")
+    override.write_text("spend_guard: [", encoding="utf-8")
+    before = snapshot()
+    status, _, body = _post(proxy)
+    assert (status, body) == (503, {"error": "snapshot_resolution_unavailable"})
+    assert snapshot() == before

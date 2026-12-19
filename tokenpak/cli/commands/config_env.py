@@ -29,6 +29,7 @@ from typing import Optional
 from tokenpak import _paths
 from tokenpak.cli.commands.install import _INSTALLED_BASE_URL_KEY
 from tokenpak.config import load_order
+from tokenpak.core.config_loader import _read_only_config, config_read_path
 
 # ---------------------------------------------------------------------------
 # Secret-class classification (pattern-based — no hardcoded master enum)
@@ -204,6 +205,7 @@ def _home_rule() -> tuple[Path, str]:
     return home, "canonical"
 
 
+@_read_only_config()
 def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check], int]:
     """Run the read-only config diagnostics. Returns (checks, exit_code).
 
@@ -228,7 +230,7 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
         checks.append(Check("D1", "home_resolution", "ok", f"home = {home} (rule: {rule})"))
 
     # D2 — config file presence + parse.
-    config_path = home / "config.yaml"
+    config_path = config_read_path()
     if config_path.is_file():
         parse_ok = True
         try:

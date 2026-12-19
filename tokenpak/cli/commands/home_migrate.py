@@ -742,10 +742,16 @@ def _keep_beside(
 
     The item stays unresolved: the user decides what, if anything, to carry over.
     """
+    from tokenpak import _paths
+
     side = dest.with_name(dest.name + _LEGACY_SUFFIX)
     detail = f"{kept}; legacy copy beside it as {side.name}"
     if side.exists() and filecmp.cmp(src, side, shallow=False):
+        if not ctx.apply and rel == _paths.CONFIG_CANONICAL:
+            detail = f"{kept}; existing legacy copy {side.name}"
         return Item(rel, CONFLICT, detail, side=side.name)
+    if not ctx.apply and rel == _paths.CONFIG_CANONICAL:
+        detail = f"{kept}; planned legacy copy {side.name}"
     if ctx.apply:
         _backup(side, ctx)
         _copy_file(src, side, ctx)
@@ -977,17 +983,23 @@ def _merged_text(
     return None, False
 
 
+def _migration_config_path(root: Path) -> Path:
+    """Resolve the registered YAML entry within a migration root."""
+    from tokenpak import _paths
+
+    return root / _paths.CONFIG_CANONICAL
+
+
 def shadowed_settings(legacy: Path, canonical: Path) -> list[str]:
     """Settings in the legacy ``config.yaml`` that the canonical one lacks.
 
     Only the canonical file is read once both exist, so these are ignored.
     Empty when either file is missing or does not parse.
     """
-    from tokenpak import _paths
-
-    name = _paths.CONFIG_CANONICAL
-    old = _load_mapping(legacy / name) if (legacy / name).is_file() else None
-    new = _load_mapping(canonical / name) if (canonical / name).is_file() else None
+    legacy_config = _migration_config_path(legacy)
+    canonical_config = _migration_config_path(canonical)
+    old = _load_mapping(legacy_config) if legacy_config.is_file() else None
+    new = _load_mapping(canonical_config) if canonical_config.is_file() else None
     if old is None or new is None:
         return []
     return _compare_settings(new, old)[0]
@@ -1051,7 +1063,14 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     if differ:
         side = dest.with_name(dest.name + _LEGACY_SUFFIX)
         side_name = side.name
-        detail += f"; canonical kept for {_preview(differ)}, legacy copy beside it as {side.name}"
+        detail += f"; canonical kept for {_preview(differ)}"
+        if ctx.apply:
+            detail += f", legacy copy beside it as {side.name}"
+        else:
+            state = (
+                "existing" if side.exists() and filecmp.cmp(src, side, shallow=False) else "planned"
+            )
+            detail += f", {state} legacy copy {side.name}"
         if ctx.apply and not (side.exists() and filecmp.cmp(src, side, shallow=False)):
             _backup(side, ctx)
             _copy_file(src, side, ctx)
@@ -1582,8 +1601,13 @@ def _unresolved_entry(item: Item) -> dict[str, Any]:
 
 def _review_lines(unresolved: list[Item], *, apply: bool) -> list[str]:
     """Per-item guidance: what happened to the legacy data depends on the kind of item."""
+    from tokenpak import _paths
+
     stuck = [i for i in unresolved if not i.side]
-    beside = [i for i in unresolved if i.side]
+    yaml_copies = [
+        i for i in unresolved if i.side and not apply and i.path == _paths.CONFIG_CANONICAL
+    ]
+    beside = [i for i in unresolved if i.side and i not in yaml_copies]
     lines: list[str] = []
     if stuck:
         lines.append(
@@ -1598,6 +1622,7 @@ def _review_lines(unresolved: list[Item], *, apply: bool) -> list[str]:
             else "  The canonical copy is kept; --apply saves the legacy one beside it:"
         )
         lines += [f"    {i.path}  as {_side_path(i)}" for i in beside]
+    lines += [f"    {i.path}  {i.detail}" for i in yaml_copies]
     return lines
 
 
