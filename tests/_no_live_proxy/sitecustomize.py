@@ -9,6 +9,7 @@ import errno
 import os
 import socket
 import subprocess
+import sys
 
 #: No ``TOKENPAK_`` name, because ``doctor`` reports the ones that it does not know.
 PORTS_ENV = "NO_LIVE_PROXY_PORTS"
@@ -45,7 +46,7 @@ def _install() -> None:
     def guarded_start(self, *args, **options):
         # Many tests give a program an environment of its own. A program that
         # loaded this module at its start can load it again as a test module.
-        env = options.get("env") or os.environ
+        env = os.environ if options.get("env") is None else options["env"]
         path = os.pathsep.join(filter(None, (_FOLDER, env.get("PYTHONPATH"))))
         ports = ",".join(map(str, sorted(_ports | _listed(env))))
         options["env"] = {**env, PORTS_ENV: ports, "PYTHONPATH": path}
@@ -54,6 +55,18 @@ def _install() -> None:
     socket.socket.connect = guarded_connect
     socket.socket.connect_ex = guarded_connect_ex
     subprocess.Popen.__init__ = guarded_start
+    if sys.platform == "win32":
+        # The usual event loop on Windows connects without ``socket.connect``.
+        from asyncio.windows_events import IocpProactor
+
+        overlapped = IocpProactor.connect
+
+        def guarded_overlapped(self, client, address):
+            if blocked(address):
+                raise ConnectionRefusedError(errno.ECONNREFUSED, "a test may not use a live proxy")
+            return overlapped(self, client, address)
+
+        IocpProactor.connect = guarded_overlapped
 
 
 if _listed(os.environ):
