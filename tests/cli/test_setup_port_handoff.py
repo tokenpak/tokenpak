@@ -1070,7 +1070,7 @@ def test_version_and_update_ask_the_local_proxy_despite_a_proxy_url(
 ):
     import subprocess
 
-    from tokenpak.core.runtime import update_pending
+    from tokenpak.core.runtime import _installation, update_pending
 
     monkeypatch.setenv("TOKENPAK_PROXY_URL", "http://192.0.2.10:9999")
     asked = _refuse_urls(monkeypatch)
@@ -1082,6 +1082,7 @@ def test_version_and_update_ask_the_local_proxy_despite_a_proxy_url(
     monkeypatch.setattr(update_pending, "detect", lambda **kw: update_pending.PendingUpdate())
     monkeypatch.setattr(cli, "_fetch_latest_pypi_version", lambda timeout=5: "999.0.0")
     monkeypatch.setattr(cli, "_pip_upgrade_tokenpak", lambda *a, **kw: (True, "pip", ""))
+    monkeypatch.setattr(_installation, "_is_checkout", lambda: False)
     monkeypatch.setattr(cli, "_write_update_cache", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "_TOKENPAK_CFG", tmp_path / "absent.json")
     monkeypatch.setattr(cli, "_LOCK_FILE", tmp_path / "lock.json")

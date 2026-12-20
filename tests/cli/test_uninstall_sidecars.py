@@ -35,7 +35,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("NO_COLOR", "1")
     for name in ("_teardown_codex", "_unroute_settings"):
         monkeypatch.setattr(uninstall, name, lambda: (uninstall._OUTCOME_NOOP, ""))
-    monkeypatch.setattr(uninstall, "_run_pip_uninstall", lambda _receipt: None)
+    monkeypatch.setattr(uninstall, "_remove_package", lambda *_: None)
     folder = tmp_path / ".tpk"
     (folder / "companion").mkdir(parents=True)
     return folder

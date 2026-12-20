@@ -22,7 +22,7 @@ import pytest
 
 from tokenpak import _cli_core as cli
 from tokenpak.core import config_loader
-from tokenpak.core.runtime import lifecycle, update_pending
+from tokenpak.core.runtime import _installation, lifecycle, update_pending
 
 _REMOTE = "http://192.0.2.10:9999"
 
@@ -245,6 +245,7 @@ def test_update_does_not_restart_for_a_remote_proxy(home, monkeypatch, capsys, t
     monkeypatch.setattr(update_pending, "detect", lambda **kw: update_pending.PendingUpdate())
     monkeypatch.setattr(cli, "_fetch_latest_pypi_version", lambda timeout=5: "999.0.0")
     monkeypatch.setattr(cli, "_pip_upgrade_tokenpak", lambda *a, **kw: (True, "pip", ""))
+    monkeypatch.setattr(_installation, "_is_checkout", lambda: False)
     monkeypatch.setattr(cli, "_write_update_cache", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "_TOKENPAK_CFG", tmp_path / "absent.json")
     monkeypatch.setattr(cli, "_LOCK_FILE", tmp_path / "lock.json")

@@ -575,7 +575,7 @@ def test_soft_uninstall_process_proxy_url_is_not_ownership(
 
 @pytest.fixture
 def no_pip(monkeypatch):
-    monkeypatch.setattr(uninstall, "_run_pip_uninstall", lambda receipt: None)
+    monkeypatch.setattr(uninstall, "_remove_package", lambda *_: None)
 
 
 @pytest.mark.parametrize(
