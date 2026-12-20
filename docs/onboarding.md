@@ -293,23 +293,7 @@ sudo systemctl status tokenpak
 
 ### Option B: Docker
 
-```bash
-docker pull tokenpak/tokenpak:latest
-docker run -d \
- --name tokenpak \
- --restart unless-stopped \
- -p 8766:8766 \
- -v ~/.tokenpak:/root/.tokenpak \
- tokenpak/tokenpak:latest
-```
-
-Or use Docker Compose:
-
-```bash
-cp config/tokenpak.config.json.example config/tokenpak.config.json
-# Edit config/tokenpak.config.json with your settings
-docker compose up -d
-```
+There is no ready image of TokenPak in a public registry. Build it from the source code. [Deployment](DEPLOYMENT.md) and the [Docker guide](DOCKER.md) have the steps.
 
 ### Monitoring
 

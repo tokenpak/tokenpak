@@ -14,12 +14,14 @@ The proxy sits between your LLM client and your provider. It reads:
 - **Sizes**: raw token count, compressed token count, cost estimate
 - **Routing**: which provider was used, whether failover occurred
 
-### What TokenPak does NOT read or store
+### What the telemetry does not store
 
 - Your prompts or message content
 - Your API keys (they're in the `Authorization` header and are forwarded as-is)
 - LLM responses
-- File contents. The [vault index](cache.md#vault-registry-semantic-index-cache) is separate: it holds text of the files that you index, on your computer
+- File contents
+
+Other functions store text on your computer: requests that Spend Guard held, the start of requests that failed, the companion's journal and summaries, and the [vault index](cache.md#vault-registry-semantic-index-cache). [This list](guides/enterprise/compliance-mapping.md#what-tokenpak-stores) has the files.
 
 ### What leaves your machine
 
@@ -27,7 +29,7 @@ The proxy sits between your LLM client and your provider. It reads:
 
 In the default configuration, TokenPak makes these outbound connections:
 1. Your LLM request, forwarded to your provider (Anthropic, OpenAI, Google)
-2. License validation — sends your license key hash, not usage data
+2. `tokenpak update` asks the Python package index (`pypi.org`) for the latest version. A check once per day runs only if you allowed it
 
 ### Optional anonymous metrics
 
@@ -48,7 +50,9 @@ What anonymous metrics include:
 - **Consumption mode** — the auto-detected invocation mode (one of `cli`, `tui`, `tmux`, `sdk`, `ide`, `cron`).
  Detected from environment variables at runtime; no user-identifying information.
 
-What they never include: prompts, responses, file names, API keys, user identifiers.
+- **Installation ID** — a random value that stays the same for this installation.
+
+What they never include: prompts, responses, file names, API keys, names or accounts.
 
 To opt out (default): don't set `TOKENPAK_METRICS_ENABLED`, or set it to `0`.
 
@@ -172,8 +176,7 @@ Cost:
 ### Export
 
 ```bash
-tokenpak metrics export --format csv --out report.csv
-tokenpak metrics export --format json --out report.json
+tokenpak last --limit 100 --json > report.json
 ```
 
 ### Dashboard

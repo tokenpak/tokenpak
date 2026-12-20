@@ -10,16 +10,22 @@ services:
     image: tokenpak:latest
     container_name: tokenpak-proxy
     ports:
-      # Host port:Container port — override with TOKENPAK_PORT env var
-      - "${TOKENPAK_PORT:-8766}:8766"
+      # Host port:Container port — override with TOKENPAK_PORT env var. Only this computer can
+      # use it, because the proxy has no encryption
+      - "127.0.0.1:${TOKENPAK_PORT:-8766}:8766"
     environment:
       # --- TokenPak Settings ---
-      # Port the proxy listens on (must match EXPOSE in Dockerfile)
-      TOKENPAK_PORT: "${TOKENPAK_PORT:-8766}"
+      # For the proxy in the container, your computer is another computer. So it listens on
+      # all addresses of the container, and it needs a token: put it into .env
+      TOKENPAK_BIND_ADDRESS: "0.0.0.0"
+      TOKENPAK_PROXY_AUTH_TOKEN: "${TOKENPAK_PROXY_AUTH_TOKEN:-}"
+      TOKENPAK_ALLOWED_HOSTS: "${TOKENPAK_ALLOWED_HOSTS:-}"
+      # Port in the container. TOKENPAK_PORT in .env changes the port on your computer
+      TOKENPAK_PORT: "8766"
       # Log verbosity: debug | info | warning | error
       TOKENPAK_LOG_LEVEL: "${TOKENPAK_LOG_LEVEL:-info}"
-      # Enable Prometheus-compatible metrics endpoint (/metrics)
-      TOKENPAK_METRICS_ENABLED: "${TOKENPAK_METRICS_ENABLED:-true}"
+      # Anonymous metrics (docs/telemetry.md has the fields): off, as without a container
+      TOKENPAK_METRICS_ENABLED: "${TOKENPAK_METRICS_ENABLED:-false}"
       TOKENPAK_CONFIG: "/app/config/config.yaml"
 
       # --- Python Settings ---

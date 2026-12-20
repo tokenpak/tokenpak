@@ -2307,7 +2307,7 @@ def cmd_serve(args: CommandArgs) -> int | None:
         from tokenpak.proxy.server import start_proxy
 
         start_proxy(
-            host="127.0.0.1",
+            host=os.environ.get("TOKENPAK_BIND_ADDRESS") or "127.0.0.1",
             port=args.port,
             blocking=True,
             shutdown_timeout=shutdown_timeout,
