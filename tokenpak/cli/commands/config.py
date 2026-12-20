@@ -222,8 +222,10 @@ def run_set(key: str, value: str) -> int:
 
     print(f"✔ {key} = {parsed}  (saved to {path})")
     with suppress(ValueError):  # Another wrong value in the file.
-        if _in_effect(key) not in (None, parsed):
-            print(f"⚠ A variable of this shell wins: {key} = {_in_effect(key)}", file=sys.stderr)
+        used = _in_effect(key)
+        if used not in (None, parsed):
+            print(f"⚠ In effect is {key} = {used}.", file=sys.stderr)
+            print("  A variable of this shell or another limit changes it.", file=sys.stderr)
     if key == "metrics.enabled" and parsed:
         print("  Anonymous metrics: token counts, model, compression ratio, latency only.")
         print("  No prompt/response content is ever collected.")
